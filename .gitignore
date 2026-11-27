@@ -1,0 +1,17 @@
+# Rust
+/target/
+
+# iOS (SwiftPM and xtool build output)
+.build/
+/ios/xtool/
+*.xcframework/
+
+# Keys and secrets must never be committed
+*.key
+*.psk
+*.pem
+/secrets/
+
+# Editors and OS
+.DS_Store
+*.swp
