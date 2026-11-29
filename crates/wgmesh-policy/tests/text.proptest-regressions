@@ -1,0 +1,16 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+#
+# Where these seeds come from: the crate was broken on purpose, one mutant at a time, to see that the tests
+# fail when the code is wrong (the rust-dev checklist), and each seed is a case that caught a mutant. The
+# first seed of tests/differential.proptest-regressions is older: there a test compared a ports entry as
+# text, `tcp/65535-65535` against `tcp/65535`. No seed records a defect of the crate itself. The selector
+# `tag:none` in a "shrinks to" note is `tag:serv` in today's generator.
+cc dc5ea736f9dae8ef73d2ec31d45860b90304ca0a93e203c8599a067ffb4cfb8f # shrinks to protocol = "tcp", first = 10266, last = Some(1)
+cc 60584bac0c5448ea27627b159ff2c47c84e4566a2d116a83c203c871f6898af9 # shrinks to text = "version = 1\n\n[[allow]]\nsrc   = [\"kind:node\", \"phone-stock\"]\ndst   = [\"*\", \"tag:server\"]\nports = [\"icmp\", \"tcp/22\", \"udp/60000-61000\"]\n\n[[allow]]\nsrc   = [\"kind:spoke\"]\ndst   = [\"box2\"]\nports = []\n\n[[test]]\nsrc   = \"phone-stock\"\nallow = [\"box2:tcp/22\"]\ndeny  = [\"nas:udp/53\", \"hub:*\"]\n"
+cc 6a5ffe6b5b5ec69329ee350fe1a234b31b9f46a3f772f124bf79331c92262ef7 # shrinks to tokens = ["="]
+cc 874319dd40026381242232b10feb8e358fedda3e8d37dda9b60c65d141e2ed41 # shrinks to text = "¡version = 1\n\n[[allow]]\nsrc   = [\"kind:node\", \"phone-stock\"]\ndst   = [\"*\", \"tag:server\"]\nports = [\"icmp\", \"tcp/22\", \"udp/60000-61000\"]\n\n[[allow]]\nsrc   = [\"kind:spoke\"]\ndst   = [\"box2\"]\nports = [\"*\"]\n\n[[test]]\nsrc   = \"phone-stock\"\nallow = [\"box2:tcp/22\"]\ndeny  = [\"nas:udp/53\", \"hub:*\"]\n"

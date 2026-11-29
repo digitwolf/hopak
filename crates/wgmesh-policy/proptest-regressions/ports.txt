@@ -1,0 +1,17 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+#
+# Where these seeds come from: the crate was broken on purpose, one mutant at a time, to see that the tests
+# fail when the code is wrong (the rust-dev checklist), and each seed is a case that caught a mutant. The
+# first seed of tests/differential.proptest-regressions is older: there a test compared a ports entry as
+# text, `tcp/65535-65535` against `tcp/65535`. No seed records a defect of the crate itself. The selector
+# `tag:none` in a "shrinks to" note is `tag:serv` in today's generator.
+cc cef130f8671b8ff6ca1fe25e2e64281f4fb7b8f2458ee089d12aad0a5ba5bd8f # shrinks to a = [PortRange { first: 9, last: 9 }, PortRange { first: 1, last: 8 }], b = []
+cc 4732961c21698be120b7f3fef4e1836cb12c01ce363fb260e086cdb2685b5c6b # shrinks to ranges = [PortRange { first: 5, last: 5 }, PortRange { first: 1, last: 4 }]
+cc 1f368dfe80f539e873f235534fb46552b7f8dd9e58e4db96bbd1312a0052e233 # shrinks to a = [PortRange { first: 1, last: 3 }], b = [PortRange { first: 1, last: 2 }], icmp = (false, false)
+cc feba0d50cc4a223706fe86393e6e0b93e1fe8232d265f4435d98e73d2b0e3c11 # shrinks to a = [PortRange { first: 1, last: 4 }, PortRange { first: 5, last: 8 }], probe = PortRange { first: 1, last: 5 }
+cc a5f5d7f38547e9dec21ccc002c5f35833da666c3eaa1828583263ca1a23fe2d5 # shrinks to a = [PortRange { first: 6, last: 6 }], probe = PortRange { first: 6, last: 6 }

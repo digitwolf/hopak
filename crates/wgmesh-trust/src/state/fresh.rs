@@ -1,0 +1,192 @@
+//! Freshness (DESIGN.md section 10.3): the statements of witnesses, and whether the roster is fresh.
+//!
+//! A hostile coordinator cannot forge a roster; it can withhold a new one. A witness therefore signs, every
+//! hour, which roster it holds. A node whose roster no witness has vouched for within the limit is stale.
+//! Mode, limit and quorum are in the roster, owner-signed, so no server can switch them.
+//!
+//! - **A statement counts** when a member with the witness role signed it and it names the serial and the
+//!   hash of a roster the node holds. One statement is kept for each witness, the newest by its time.
+//! - **The age of the roster** counts from the later of its `issued_at` and the newest time for which a
+//!   quorum of distinct witnesses vouch: with a quorum of 2, the second-newest statement.
+//! - **The verdict** is fresh while that age is within the limit. Past it, a node in the `warn` mode is
+//!   stale and keeps working; a node in the `enforce` mode is cut down to its relays and the coordinator
+//!   host. Under `enforce` with a quorum of 1 the coordinator host's own statement does not count: that
+//!   mode is meant for a coordinator outside the owner's custody.
+
+use wgmesh_proto::{FreshnessMode, FreshnessStmt, Member, NodeId, Roles, WallTime};
+
+use super::{Head, TrustState};
+use crate::error::FreshnessRejection;
+use crate::outcome::{Applied, FreshnessChange, FreshnessOutcome};
+use crate::signed::{Signed, Verified};
+
+/// Whether a node's roster is current, as far as its witnesses say (DESIGN.md section 10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshnessVerdict {
+    /// The roster is within the limit. The node works as its netmap says.
+    Fresh,
+    /// The roster is past the limit and the mode is `warn`: the node shows `STALE` in its status and keeps
+    /// working.
+    Stale,
+    /// The roster is past the limit and the mode is `enforce`: the node removes all peers except relays
+    /// and the coordinator host and keeps trying to sync; a gateway keeps its spokes until their
+    /// `not_after`. [`TrustState::peer_standing`] applies this to each peer.
+    CutDown,
+}
+
+/// What [`TrustState::freshness`] found at one time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Freshness {
+    /// The verdict.
+    pub verdict: FreshnessVerdict,
+    /// The mode the roster sets.
+    pub mode: FreshnessMode,
+    /// The time the roster's age counts from: the later of its `issued_at` and the newest time a quorum of
+    /// witnesses vouch for.
+    pub as_of: WallTime,
+    /// The last second at which the roster is fresh unless a newer statement arrives: `as_of` and the
+    /// limit. `None` if that is past the last second a clock can show.
+    pub fresh_until: Option<WallTime>,
+    /// How many distinct witnesses have a statement that counts.
+    pub witnesses: usize,
+    /// How many the roster asks for.
+    pub quorum: u32,
+}
+
+impl Freshness {
+    /// The first second at which the roster is no longer fresh, unless a newer statement arrives.
+    pub fn stale_from(&self) -> Option<WallTime> {
+        self.fresh_until?.checked_add_secs(1)
+    }
+}
+
+impl Head {
+    /// Whether a statement that the state holds still counts: its signer is a witness in force with that
+    /// identity key, and it names a roster held here.
+    pub(super) fn counts(&self, witness: NodeId, statement: &Verified<FreshnessStmt>) -> bool {
+        let object = statement.object();
+        let signed_by_witness = self.member(witness).is_some_and(|member| {
+            member.roles().contains(Roles::WITNESS) && member.identity_key() == statement.signer()
+        });
+        signed_by_witness && object.serial() == self.serial() && self.holds(object.roster_hash())
+    }
+
+    /// The witness whose statement does not count: the coordinator host, under `enforce` with a quorum
+    /// of 1 (DESIGN.md section 10.3).
+    fn excluded_witness(&self) -> Option<NodeId> {
+        let params = self.roster().params();
+        match (params.freshness_mode(), params.freshness_quorum()) {
+            (FreshnessMode::Enforce, 1) => {
+                let coordinator = self.roster().coordinator().map(Member::node_id);
+                coordinator.filter(|node| self.agreed(*node))
+            }
+            (FreshnessMode::Enforce | FreshnessMode::Warn, _) => None,
+        }
+    }
+}
+
+impl TrustState {
+    /// Applies a freshness statement that arrived.
+    ///
+    /// # Errors
+    ///
+    /// A [`FreshnessRejection`], after which the state is exactly as it was. Two of them say that this node
+    /// lacks a roster the witness holds, and are a reason to sync with the peer that sent the statement:
+    /// [`FreshnessRejection::NewerRoster`] and [`FreshnessRejection::OtherRoster`].
+    pub fn apply_freshness(&mut self, statement: Signed<FreshnessStmt>) -> FreshnessOutcome {
+        let Some(head) = self.head.as_ref() else {
+            return Err(FreshnessRejection::NoRoster);
+        };
+        let key_id = statement.key_id();
+        let Some(member) = head.member_by_key_id(key_id) else {
+            return Err(FreshnessRejection::UnknownSigner { key_id });
+        };
+        let statement = statement
+            .verify(self.mesh, member.identity_key())
+            .map_err(|source| FreshnessRejection::NotVerified { source })?;
+        // The key id of an envelope is a claim that anyone can make. Only now, with the signature checked,
+        // is the statement that member's doing, and a refusal that names the member a true entry in a log.
+        let witness = member.node_id();
+        if !member.roles().contains(Roles::WITNESS) {
+            return Err(FreshnessRejection::NotAWitness { node: witness });
+        }
+        let object = statement.object();
+        let (current, got) = (head.serial(), object.serial());
+        if got < current {
+            return Err(FreshnessRejection::OlderRoster { held: current, got });
+        }
+        if got > current {
+            return Err(FreshnessRejection::NewerRoster { held: current, got });
+        }
+        let hash = object.roster_hash();
+        if !head.holds(hash) {
+            return Err(FreshnessRejection::OtherRoster { serial: got, hash });
+        }
+        let time = object.time();
+        let replaced = match self.statements.get(&witness) {
+            None => None,
+            Some(last) => {
+                let last_time = last.object().time();
+                if time <= last_time {
+                    return if last.object().payload() == object.payload() {
+                        Ok(Applied::Unchanged)
+                    } else {
+                        Err(FreshnessRejection::NotNewer {
+                            witness,
+                            held: last_time,
+                            got: time,
+                        })
+                    };
+                }
+                Some(last_time)
+            }
+        };
+        self.statements.insert(witness, statement);
+        Ok(Applied::Changed(FreshnessChange {
+            witness,
+            time,
+            replaced,
+        }))
+    }
+
+    /// Whether the roster is fresh at `now`, or `None` while no roster is held.
+    ///
+    /// The roster's age is `now` less [`Freshness::as_of`], and never negative: a clock that is behind the
+    /// roster's own date, or behind a statement, makes the roster fresh, not stale. The roster is fresh
+    /// while its age is at most the limit, `freshness_ttl_s`.
+    pub fn freshness(&self, now: WallTime) -> Option<Freshness> {
+        let head = self.head.as_ref()?;
+        let roster = head.roster();
+        let params = roster.params();
+        let (mode, quorum) = (params.freshness_mode(), params.freshness_quorum());
+        let excluded = head.excluded_witness();
+        let counted = self
+            .statements
+            .iter()
+            .filter(|(witness, _)| Some(**witness) != excluded);
+        let mut times: Vec<WallTime> = counted.map(|(_, statement)| statement.object().time()).collect();
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        // The newest time that `quorum` witnesses vouch for is the time of the quorum-th newest statement.
+        let nth = usize::try_from(quorum)
+            .ok()
+            .and_then(|quorum| quorum.checked_sub(1));
+        let vouched = nth.and_then(|nth| times.get(nth)).copied();
+        let issued_at = roster.issued_at();
+        let as_of = vouched.map_or(issued_at, |time| time.max(issued_at));
+        let limit = u64::from(params.freshness_ttl_s());
+        let age = now.secs_since(as_of).unwrap_or(0);
+        let verdict = match (age <= limit, mode) {
+            (true, FreshnessMode::Warn | FreshnessMode::Enforce) => FreshnessVerdict::Fresh,
+            (false, FreshnessMode::Warn) => FreshnessVerdict::Stale,
+            (false, FreshnessMode::Enforce) => FreshnessVerdict::CutDown,
+        };
+        Some(Freshness {
+            verdict,
+            mode,
+            as_of,
+            fresh_until: as_of.checked_add_secs(limit),
+            witnesses: times.len(),
+            quorum,
+        })
+    }
+}

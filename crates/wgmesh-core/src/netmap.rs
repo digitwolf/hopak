@@ -1,0 +1,516 @@
+//! The netmap: what one node must configure, computed from the verified state and the wall clock
+//! (DESIGN.md sections 2.3, 7 and 12.2).
+//!
+//! A [`Netmap`] is a value. It names, for each WireGuard device of the node, the peers with their keys and
+//! allowed addresses; the addresses on the interfaces; the routes; and the compiled policy for the filter.
+//! It holds no path: where a peer's traffic goes at this moment is the endpoint of its entry on the live
+//! device, which WireGuard and the path manager move and the netmap never names.
+//!
+//! [`build_netmap`] is its only source, so every netmap has the properties the differ relies on: within a
+//! device no key stands twice, and no address is allowed to two peers.
+
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+use wgmesh_policy::{Compiled, PolicyError};
+use wgmesh_proto::{AddressPlan, Endpoint, Ipv6Prefix, NodeId, PskCommit, Roles, WgPublicKey};
+use wgmesh_trust::Psk;
+
+use crate::backend::DeviceId;
+use crate::net::IpNet;
+
+mod build;
+
+pub use build::{NetmapBuilder, build_netmap};
+
+/// The persistent keepalive interval that keeps a NAT mapping open, in seconds (DESIGN.md section 5.7).
+pub const KEEPALIVE_S: u16 = 25;
+
+/// What one node must configure (DESIGN.md section 2.3): its WireGuard devices with their peers, the
+/// addresses on its interfaces, its routes and its compiled policy.
+///
+/// | Part | Read with | Goes to |
+/// |---|---|---|
+/// | Peers of the two devices | [`Self::mesh`], [`Self::gateway`] | the backends, through [`diff`] |
+/// | Interface addresses and MTUs | [`Device::addresses`], [`Device::mtu`] | the host |
+/// | Routes | [`Self::routes`] | the host |
+/// | Compiled policy | [`Self::policy`] | the filter |
+/// | Relays and their transport prefixes | [`Self::relays`] | the path manager |
+///
+/// [`diff`]: crate::diff
+///
+/// A netmap may hold the preshared keys of a gateway's spokes, so it cannot be copied; share it as
+/// `Arc<Netmap>`. Two netmaps compare equal when they configure the same things; preshared keys are
+/// compared by the roster's commitment to them, never byte by byte.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Netmap {
+    me: NodeId,
+    roles: Roles,
+    plan: AddressPlan,
+    mesh: Device,
+    gateway: Option<Device>,
+    routes: Vec<Route>,
+    relays: Vec<Relay>,
+    policy: NetmapPolicy,
+}
+
+impl Netmap {
+    /// The node this netmap is for.
+    #[inline]
+    pub fn me(&self) -> NodeId {
+        self.me
+    }
+
+    /// The roles this node has in the roster the netmap was built from.
+    #[inline]
+    pub fn roles(&self) -> Roles {
+        self.roles
+    }
+
+    /// The address plan of the mesh, from which every address in the netmap follows. The path manager
+    /// needs it for relay handles and for [`sanitise`](crate::sanitise).
+    #[inline]
+    pub fn address_plan(&self) -> AddressPlan {
+        self.plan
+    }
+
+    /// The mesh device, which every node has.
+    #[inline]
+    pub fn mesh(&self) -> &Device {
+        &self.mesh
+    }
+
+    /// The spoke device, which a node has exactly while it holds the gateway role, with or without spokes.
+    #[inline]
+    pub fn gateway(&self) -> Option<&Device> {
+        self.gateway.as_ref()
+    }
+
+    /// The device with this id, or `None` for the spoke device of a node that is no gateway.
+    pub fn device(&self, id: DeviceId) -> Option<&Device> {
+        match id {
+            DeviceId::Mesh => Some(&self.mesh),
+            DeviceId::Gateway => self.gateway.as_ref(),
+        }
+    }
+
+    /// The routes of the main table (DESIGN.md section 7.3): the mesh IPv4 prefix and the app /64 with
+    /// their MTU and TCP limit, the transport prefix of this node if it is a relay and of every relay it
+    /// holds as a peer, and on a gateway one pair of host routes for each spoke it has installed.
+    #[inline]
+    pub fn routes(&self) -> &[Route] {
+        &self.routes
+    }
+
+    /// The relays this node holds as peers, in the order of the roster, which is the order of preference
+    /// (DESIGN.md section 6.7). The node itself is never in the list.
+    #[inline]
+    pub fn relays(&self) -> &[Relay] {
+        &self.relays
+    }
+
+    /// The policy this node enforces: the compiled value, without what has lapsed or is not in force, and
+    /// the reason the roster's text could not be used if it could not (DESIGN.md section 8.2).
+    #[inline]
+    pub fn policy(&self) -> &NetmapPolicy {
+        &self.policy
+    }
+}
+
+/// The policy a netmap enforces (DESIGN.md section 8.2): one compiled value, and the fault of the roster's
+/// text beside it when that text cannot be used.
+///
+/// The value leaves out what has lapsed or is not in force: expired spokes, members without a live record,
+/// members restricted to the control and sync ports, entries that rosters of one serial disagree about,
+/// and on a gateway the spokes whose preshared key it does not hold.
+///
+/// Under a text that cannot be used the node enforces the text without a rule, `Compiled::without_rules`:
+/// no flow is allowed, its peers are those that need none (relays, the coordinator host and gateways, or
+/// every member if this node is one of those), and a relay keeps the pairs that hold one of them. The
+/// implicit infrastructure rules of section 8.1 hold either way, so the node still fetches the roster that
+/// repairs the text. The filter enforces [`Self::compiled`] in both cases; `status` shows [`Self::fault`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetmapPolicy {
+    compiled: Compiled,
+    fault: Option<PolicyError>,
+}
+
+impl NetmapPolicy {
+    /// What the filter enforces.
+    #[inline]
+    pub fn compiled(&self) -> &Compiled {
+        &self.compiled
+    }
+
+    /// Why the roster's policy text cannot be used, with the compiler's error, or `None` when it can.
+    #[inline]
+    pub fn fault(&self) -> Option<&PolicyError> {
+        self.fault.as_ref()
+    }
+}
+
+/// One WireGuard device of a netmap: its peers, the addresses on its interface and its MTU.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Device {
+    id: DeviceId,
+    mtu: u16,
+    addresses: Vec<IpNet>,
+    peers: Vec<Peer>,
+}
+
+impl Device {
+    /// Which device this is.
+    #[inline]
+    pub fn id(&self) -> DeviceId {
+        self.id
+    }
+
+    /// The MTU of the interface in bytes (DESIGN.md section 5.6): the mesh MTU on the spoke device, and
+    /// 80 bytes more on the mesh device, so that a nested datagram for a packet of the mesh MTU fits.
+    #[inline]
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    /// The addresses on the interface, each as a host prefix (DESIGN.md section 7.1). The mesh device
+    /// carries the node's two app addresses and one transport address for each relay it holds as a peer,
+    /// in that order; the spoke device carries none.
+    #[inline]
+    pub fn addresses(&self) -> &[IpNet] {
+        &self.addresses
+    }
+
+    /// The peers, in the order of their keys. No key stands twice, and no two peers share an address.
+    #[inline]
+    pub fn peers(&self) -> &[Peer] {
+        &self.peers
+    }
+
+    /// The peer with this key.
+    pub fn peer(&self, key: &WgPublicKey) -> Option<&Peer> {
+        let index = self.peers.binary_search_by(|peer| peer.key.cmp(key)).ok()?;
+        self.peers.get(index)
+    }
+
+    /// The peer entry of the member, spoke or invite with this node id. A node id has at most one entry on
+    /// a device.
+    pub fn peer_of(&self, node: NodeId) -> Option<&Peer> {
+        self.peers.iter().find(|peer| peer.node == node)
+    }
+}
+
+/// One peer entry of a device: what [`PeerOp::Upsert`](crate::PeerOp::Upsert) is built from, and what the
+/// path manager needs to know about the peer from the signed state.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Peer {
+    key: WgPublicKey,
+    node: NodeId,
+    kind: PeerKind,
+    allowed_ips: Vec<IpNet>,
+    keepalive: Keepalive,
+    static_endpoints: Vec<Endpoint>,
+}
+
+impl Peer {
+    /// The peer's WireGuard public key: a member's mesh key from its node record, a spoke's or an invite's
+    /// key from its roster entry.
+    #[inline]
+    pub fn key(&self) -> WgPublicKey {
+        self.key
+    }
+
+    /// The node id of the member, spoke or invite.
+    #[inline]
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// What the peer is, with what only that kind of peer has.
+    #[inline]
+    pub fn kind(&self) -> &PeerKind {
+        &self.kind
+    }
+
+    /// The allowed addresses (DESIGN.md section 7.2), in rising order. They follow from the roster alone
+    /// and never move because of a path change.
+    #[inline]
+    pub fn allowed_ips(&self) -> &[IpNet] {
+        &self.allowed_ips
+    }
+
+    /// The persistent keepalive, as far as it is fixed without knowing the peer's path.
+    #[inline]
+    pub fn keepalive(&self) -> Keepalive {
+        self.keepalive
+    }
+
+    /// The static candidates the peer may be created with, in the order of the roster: the
+    /// `static_endpoints` of a member, or the `dial_endpoint` of a dial-out invite. An address among them
+    /// has passed [`sanitise`](crate::sanitise); a name has not been resolved, and what it resolves to must
+    /// pass it then. A peer with any is a static peer (DESIGN.md section 2.3).
+    #[inline]
+    pub fn static_endpoints(&self) -> &[Endpoint] {
+        &self.static_endpoints
+    }
+
+    /// The endpoint the differ creates the peer with: the first static candidate that is an address and
+    /// needs no resolving. `None` when the peer has no such candidate; a relay handle, a resolved name and
+    /// a cached endpoint are the path manager's to supply (DESIGN.md section 6.1, case a).
+    pub fn initial_endpoint(&self) -> Option<SocketAddr> {
+        self.static_endpoints.iter().find_map(Endpoint::socket_addr)
+    }
+
+    /// The preshared key, which only a spoke has.
+    pub fn psk(&self) -> Option<&Psk> {
+        match &self.kind {
+            PeerKind::Spoke(spoke) => Some(&spoke.psk),
+            PeerKind::Member(_) | PeerKind::Invite => None,
+        }
+    }
+
+    /// The roster's commitment to the preshared key: what two entries are compared by, in place of the
+    /// keys.
+    pub(crate) fn psk_commit(&self) -> Option<PskCommit> {
+        match &self.kind {
+            PeerKind::Spoke(spoke) => Some(spoke.commit),
+            PeerKind::Member(_) | PeerKind::Invite => None,
+        }
+    }
+}
+
+/// What a peer entry stands for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeerKind {
+    /// A member of the mesh, on the mesh device.
+    Member(MemberPeer),
+    /// A stock spoke of this gateway, on the spoke device (DESIGN.md section 9.2).
+    Spoke(SpokePeer),
+    /// An open invite, on the mesh device of the coordinator host and of every relay (DESIGN.md sections
+    /// 3.3 and 3.4). It reaches the control port of the coordinator host and nothing else.
+    Invite,
+}
+
+/// What the signed state says about a member that is a peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberPeer {
+    roles: Roles,
+    access: Access,
+    wg_port: u16,
+    mobile: bool,
+    upgrade_required: bool,
+    local_endpoints: Vec<SocketAddr>,
+}
+
+impl MemberPeer {
+    /// The member's roles.
+    #[inline]
+    pub fn roles(&self) -> Roles {
+        self.roles
+    }
+
+    /// What the entry is good for now.
+    #[inline]
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    /// The UDP port of the member's mesh device, from its node record: the port of its relay handles
+    /// (DESIGN.md section 2.3).
+    #[inline]
+    pub fn wg_port(&self) -> u16 {
+        self.wg_port
+    }
+
+    /// Whether the member's record says it is a mobile device, which keeps its direct paths without a
+    /// keepalive (DESIGN.md section 5.7).
+    #[inline]
+    pub fn is_mobile(&self) -> bool {
+        self.mobile
+    }
+
+    /// Whether the member's record states a capability below the roster's `min_cap`. Such a member stays a
+    /// peer, and `status` reports it as `upgrade required` (DESIGN.md section 3.2): the answer is
+    /// `TrustState::upgrade_required`'s, which also names the members that are no peer of this node.
+    #[inline]
+    pub fn upgrade_required(&self) -> bool {
+        self.upgrade_required
+    }
+
+    /// The interface addresses the member publishes in its node record, as relays and gateways do: local
+    /// candidates, each of which has passed [`sanitise`](crate::sanitise). Whether one is on-link is for
+    /// the path manager to judge.
+    #[inline]
+    pub fn local_endpoints(&self) -> &[SocketAddr] {
+        &self.local_endpoints
+    }
+}
+
+/// What a member's peer entry is good for at the time the netmap was built (DESIGN.md sections 3.2 and
+/// 10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Whatever the policy allows.
+    Full,
+    /// The control and sync ports only. The member's record has expired, or this node's roster is stale
+    /// under the `enforce` mode, and one of the two ends is a relay or the coordinator host; or rosters of
+    /// one serial disagree about the entry of one of the two ends, and that end is a contested host
+    /// (DESIGN.md section 3.2). The entry stays, with the last key known, so that signed objects can still
+    /// be fetched and published. The member is in no rule of [`Netmap::policy`], and if it is a gateway its
+    /// entry carries no spoke.
+    ControlOnly,
+}
+
+/// A spoke's preshared key as its gateway holds it, with the roster's commitment to it.
+///
+/// Two values are equal when their commitments are: a commitment binds the mesh, the spoke's node id and
+/// the key (DESIGN.md section 13.1), and the builder takes a key only if it matches. The key bytes
+/// themselves are never compared.
+#[derive(Debug)]
+pub struct SpokePeer {
+    psk: Psk,
+    commit: PskCommit,
+}
+
+impl SpokePeer {
+    /// The preshared key, for the one operation that hands it to WireGuard.
+    #[inline]
+    pub fn psk(&self) -> &Psk {
+        &self.psk
+    }
+
+    /// The commitment of the spoke's roster entry, which the key matches.
+    #[inline]
+    pub fn psk_commit(&self) -> PskCommit {
+        self.commit
+    }
+}
+
+impl PartialEq for SpokePeer {
+    fn eq(&self, other: &Self) -> bool {
+        self.commit == other.commit
+    }
+}
+
+impl Eq for SpokePeer {}
+
+/// The persistent keepalive of a peer entry, as far as DESIGN.md section 5.7 fixes it without knowing the
+/// peer's path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keepalive {
+    /// The signed state fixes it, whatever the path.
+    ///
+    /// [`KEEPALIVE_S`] towards a static peer from a node that has no static endpoint itself, so that the
+    /// NAT mapping survives an agent restart, and towards a dial-out invite; 0 between two static peers,
+    /// towards a spoke, and towards an invite that dials in.
+    Fixed {
+        /// The interval in seconds; 0 for none.
+        keepalive_s: u16,
+    },
+    /// It follows the path, which the netmap does not know: 0 through a relay handle and on a direct path
+    /// with a phone, [`KEEPALIVE_S`] on a direct path between two NAT-ed Linux nodes. The differ writes 0,
+    /// the value of the relayed path every such peer starts on, and the path manager sets it with
+    /// [`PeerOp::SetKeepalive`](crate::PeerOp::SetKeepalive) as the path changes.
+    ByPath,
+}
+
+impl Keepalive {
+    /// The interval the differ writes into an [`Upsert`](crate::PeerOp::Upsert), in seconds.
+    pub const fn initial_s(self) -> u16 {
+        match self {
+            Self::Fixed { keepalive_s } => keepalive_s,
+            Self::ByPath => 0,
+        }
+    }
+}
+
+/// A relay this node holds as a peer, with what a relay handle through it is made of.
+///
+/// The relay handle of a peer N through relay R is `[N's transport address in R's prefix]:<N's wg_port>`
+/// (DESIGN.md section 2.3): the address is `Ula::transport(R, N)` of [`Netmap::address_plan`], and the port
+/// is [`MemberPeer::wg_port`]. Which relay is live and which handle is written is the path manager's
+/// business; the netmap only says which relays exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Relay {
+    node: NodeId,
+    key: WgPublicKey,
+    prefix: Ipv6Prefix,
+    local: Ipv6Addr,
+}
+
+impl Relay {
+    /// The relay's node id.
+    #[inline]
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// The key of the relay's peer entry on the mesh device.
+    #[inline]
+    pub fn key(&self) -> WgPublicKey {
+        self.key
+    }
+
+    /// The transport prefix the relay owns, a /64. It is among the allowed addresses of the relay's entry
+    /// and has a route to the mesh device.
+    #[inline]
+    pub fn prefix(&self) -> Ipv6Prefix {
+        self.prefix
+    }
+
+    /// This node's own transport address in the relay's prefix, which the mesh interface carries. Nested
+    /// datagrams through this relay leave from it and arrive at it.
+    #[inline]
+    pub fn local(&self) -> Ipv6Addr {
+        self.local
+    }
+}
+
+/// One route of the main table (DESIGN.md section 7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    dst: IpNet,
+    device: DeviceId,
+    src: Option<IpAddr>,
+    mtu: Option<u16>,
+    advmss: Option<u16>,
+}
+
+impl Route {
+    /// The destination prefix.
+    #[inline]
+    pub fn dst(&self) -> IpNet {
+        self.dst
+    }
+
+    /// The device the route points to.
+    #[inline]
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    /// The preferred source address. A gateway's routes to its spokes name its own app address, without
+    /// which it would answer a spoke from its LAN address (DESIGN.md section 7.1).
+    #[inline]
+    pub fn src(&self) -> Option<IpAddr> {
+        self.src
+    }
+
+    /// The route MTU in bytes: the mesh MTU on the two app prefixes, none elsewhere.
+    #[inline]
+    pub fn mtu(&self) -> Option<u16> {
+        self.mtu
+    }
+
+    /// The TCP maximum segment size the node advertises on this route, in bytes (DESIGN.md section 5.6):
+    /// set on the two app prefixes, so that a TCP packet with its nesting stays within the mesh MTU.
+    #[inline]
+    pub fn advmss(&self) -> Option<u16> {
+        self.advmss
+    }
+}
+
+// A netmap is built by the task that owns the state and read by the tasks that own the devices.
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<Netmap>();
+    shared::<NetmapBuilder>();
+};

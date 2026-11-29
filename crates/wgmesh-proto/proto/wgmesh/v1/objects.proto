@@ -1,0 +1,235 @@
+// The roster, the node record and the small objects of DESIGN.md section 13.2.
+//
+// In every message a signature public key is a type byte (1 Ed25519) followed by the key, 33 bytes for
+// Ed25519, and a WireGuard public key is the 32 key bytes alone. A time is whole seconds since the Unix
+// epoch. A `node_id` lies between 1 and 65534.
+syntax = "proto3";
+
+package wgmesh.v1;
+
+// The owner-signed state of the mesh (DESIGN.md section 3.2). It travels as the payload of a `Signed` of
+// kind 1 and is at most 128 KiB long.
+message Roster {
+  // The format number: 1 in version one. A node that does not know the number keeps its last roster.
+  uint32 format = 1;
+  // The mesh this roster belongs to: 32 bytes.
+  bytes mesh_id = 2;
+  // The serial number: a successor is higher by at least 1 and at most 2^32.
+  uint64 serial = 3;
+  // When the roster was signed.
+  uint64 issued_at = 4;
+  // The signature public keys that may sign the next roster, in rank order.
+  repeated bytes authorities = 5;
+  // The parameters of the mesh.
+  Params params = 6;
+  // The nodes of the mesh.
+  repeated Member members = 7;
+  // The stock WireGuard clients attached to gateways.
+  repeated Spoke spokes = 8;
+  // The open invitations.
+  repeated Invite invites = 9;
+  // Every `node_id` that was given up and must never be issued again.
+  repeated uint32 tombstones = 10;
+  // The access policy as TOML text (DESIGN.md section 8.1).
+  string policy_toml = 11;
+  // The version of the command-line tool that wrote this roster.
+  string writer = 12;
+}
+
+// The owner-signed parameters of a mesh.
+message Params {
+  // The mesh IPv4 prefix as text, for example `100.80.7.0/24`: a /16 to /24 inside 100.64.0.0/10.
+  string mesh4 = 1;
+  // The mesh MTU in bytes (DESIGN.md section 5.6).
+  uint32 mtu = 2;
+  // The DNS suffix of node names, for example `mesh.internal`.
+  string dns_suffix = 3;
+  // The lowest capability number a node needs to take part.
+  uint32 min_cap = 4;
+  // What a stale node does (DESIGN.md section 10.3): 1 warn, 2 enforce.
+  uint32 freshness_mode = 5;
+  // The age in seconds past which a roster without a newer freshness statement is stale.
+  uint32 freshness_ttl_s = 6;
+  // How many distinct witnesses must vouch for a roster.
+  uint32 freshness_quorum = 7;
+  // The post-quantum mode (DESIGN.md section 10.4): 0 off. Version one defines no other value.
+  uint32 pq_mode = 8;
+  // The TCP port of the control stream on the coordinator node.
+  uint32 control_port = 9;
+  // The TCP port of peer sync on every Linux node.
+  uint32 sync_port = 10;
+}
+
+// A node of the mesh.
+message Member {
+  // The node's number, from which its addresses follow (DESIGN.md section 7.1).
+  uint32 node_id = 1;
+  // The node's name, the first label of its DNS name.
+  string name = 2;
+  // The signature public key that signs this node's records.
+  bytes identity_pub = 3;
+  // The tags that policy selectors match.
+  repeated string tags = 4;
+  // The node's roles as a bit set: 1 coordinator, 2 relay, 4 gateway, 8 witness. No other bit is defined.
+  uint32 roles = 5;
+  // The endpoints at which the node is reachable from outside, each as `host:port`.
+  repeated string static_endpoints = 6;
+  // The lowest record sequence number still accepted from this node.
+  uint64 min_record_seq = 7;
+  // Gateways only: the `host:port` printed into spoke configurations.
+  string spoke_endpoint = 8;
+}
+
+// A stock WireGuard client attached to one gateway (DESIGN.md section 9).
+message Spoke {
+  // The spoke's number, from which its addresses follow.
+  uint32 node_id = 1;
+  // The spoke's name.
+  string name = 2;
+  // The spoke's WireGuard public key.
+  bytes wg_pub = 3;
+  // The `node_id` of the gateway the spoke is bound to.
+  uint32 gateway = 4;
+  // The tags that policy selectors match.
+  repeated string tags = 5;
+  // SHA-256 over the label `wgmesh/v1/psk`, the mesh id, the `node_id` and the preshared key.
+  bytes psk_commit = 6;
+  // When the entry lapses; 0 means never.
+  uint64 not_after = 7;
+  // How often the entry was renewed.
+  uint32 renewals = 8;
+}
+
+// An open invitation to join as a member (DESIGN.md sections 3.3 and 3.4).
+message Invite {
+  // The number the newcomer will have as a member.
+  uint32 node_id = 1;
+  // The name the newcomer will have.
+  string name = 2;
+  // The signature public key of the invite credential, derived from the invite seed.
+  bytes cred_pub = 3;
+  // The WireGuard public key of the invite, derived from the invite seed.
+  bytes invite_wg_pub = 4;
+  // The tags the member entry will carry.
+  repeated string tags = 5;
+  // The roles the member entry will carry, as in `Member`.
+  uint32 roles = 6;
+  // When the invitation lapses.
+  uint64 not_after = 7;
+  // Dial-out invite only: the `host:port` of the newcomer, to which the introducer starts the handshake.
+  string dial_endpoint = 8;
+}
+
+// A node's own statement of its WireGuard keys (DESIGN.md section 3.2). It travels as the payload of a
+// `Signed` of kind 2, signed by the identity key of the member with this `node_id`, and is at most 4 KiB
+// long.
+message NodeRecord {
+  // The mesh the record belongs to: 32 bytes.
+  bytes mesh_id = 1;
+  // The node that issued the record.
+  uint32 node_id = 2;
+  // The sequence number: the larger of the issue time and the previous number plus one.
+  uint64 seq = 3;
+  // The WireGuard public key of the mesh interface.
+  bytes wg_pub = 4;
+  // Gateways only: the WireGuard public key of the spoke interface.
+  bytes gw_pub = 5;
+  // The UDP port of the mesh interface.
+  uint32 wg_port = 6;
+  // Gateways only: the UDP port of the spoke interface.
+  uint32 gw_port = 7;
+  // The capability number of the node's software: 1 in version one.
+  uint32 cap = 8;
+  // Feature bits: 1 mobile. A reader ignores the bits it does not know.
+  uint32 features = 9;
+  // Relays and gateways: the node's own interface addresses, each as `address:port`.
+  repeated string local_endpoints = 10;
+  // When the record was signed.
+  uint64 issued_at = 11;
+  // When the record expires.
+  uint64 not_after = 12;
+  // The next WireGuard public key of the mesh interface, announced before a rekey (DESIGN.md section 3.6).
+  bytes next_wg_pub = 13;
+}
+
+// The proof that an invitation was used (DESIGN.md section 3.4). It travels as the payload of a `Signed` of
+// kind 3, signed by the invite credential key, and is at most 256 bytes long.
+message Redemption {
+  // The mesh the invitation belongs to: 32 bytes.
+  bytes mesh_id = 1;
+  // The `node_id` of the invitation.
+  uint32 node_id = 2;
+  // The signature public key the newcomer generated as its identity.
+  bytes identity_pub = 3;
+  // When the newcomer signed the redemption.
+  uint64 time = 4;
+}
+
+// A witness's statement that a roster was current at some time (DESIGN.md section 10.3). It travels as the
+// payload of a `Signed` of kind 4, signed by the witness's identity key, and is at most 256 bytes long.
+message FreshnessStmt {
+  // The mesh the statement belongs to: 32 bytes.
+  bytes mesh_id = 1;
+  // The serial number of the roster the witness holds.
+  uint64 serial = 2;
+  // SHA-256 of that roster's payload.
+  bytes roster_hash = 3;
+  // When the witness signed the statement.
+  uint64 time = 4;
+}
+
+// A join token (DESIGN.md section 3.3). Its text form is `wgm1.` followed by the unpadded base64url of this
+// message, which is at most 1024 bytes long. The token is a secret until `not_after`.
+//
+// prost-build does not generate this message: `src/wire.rs` writes it by hand to this schema, so that it
+// derives neither `Clone` nor `PartialEq` and its `Debug` shows nothing of the seed. A change here is a
+// change there.
+message Token {
+  // The member through which the newcomer makes first contact.
+  message Introducer {
+    // The introducer's `node_id`.
+    uint32 node_id = 1;
+    // The introducer's WireGuard public key.
+    bytes wg_pub = 2;
+    // The introducer's static and local endpoints.
+    repeated Endpoint endpoints = 3;
+  }
+
+  // The member with the coordinator role.
+  message Coordinator {
+    // The coordinator's `node_id`.
+    uint32 node_id = 1;
+    // The coordinator host's WireGuard public key.
+    bytes wg_pub = 2;
+  }
+
+  // An endpoint of the introducer.
+  message Endpoint {
+    // The candidate class, as in the in-band `Candidate`: 1 local or 2 static.
+    uint32 class = 1;
+    // The endpoint as `host:port`.
+    string endpoint = 2;
+  }
+
+  // The mesh to join: 32 bytes.
+  bytes mesh_id = 1;
+  // The signature public key of the authority that signed the roster this token pins (DESIGN.md section
+  // 3.3). The newcomer verifies that roster against it before it reads the roster.
+  bytes authority_pub = 2;
+  // The serial number of the roster that holds the invitation.
+  uint64 roster_serial = 3;
+  // SHA-256 of that roster's payload.
+  bytes roster_hash = 4;
+  // The member through which the newcomer makes first contact.
+  Introducer introducer = 5;
+  // The member with the coordinator role.
+  Coordinator coordinator = 6;
+  // The `node_id` of the invitation.
+  uint32 node_id = 7;
+  // The 32-byte seed of the invite credential key and the invite WireGuard key. This is the secret.
+  bytes invite_seed = 8;
+  // When the invitation lapses.
+  uint64 not_after = 9;
+  // Whether the newcomer waits for the introducer's handshake instead of starting one.
+  bool dial_out = 10;
+}

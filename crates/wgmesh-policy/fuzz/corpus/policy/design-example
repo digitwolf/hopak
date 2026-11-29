@@ -1,0 +1,15 @@
+version = 1
+
+[[allow]]                # written by init: nodes reach everything
+src   = ["kind:node"]
+dst   = ["*"]
+ports = ["*"]
+
+[[allow]]                # written by init: what spokes reach; narrow it here
+src   = ["kind:spoke"]
+dst   = ["*"]
+ports = ["*"]
+
+[[test]]
+src   = "phone-stock"
+allow = ["box2:tcp/22"]

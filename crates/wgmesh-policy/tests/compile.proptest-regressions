@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+#
+# Where these seeds come from: the crate was broken on purpose, one mutant at a time, to see that the tests
+# fail when the code is wrong (the rust-dev checklist), and each seed is a case that caught a mutant. The
+# first seed of tests/differential.proptest-regressions is older: there a test compared a ports entry as
+# text, `tcp/65535-65535` against `tcp/65535`. No seed records a defect of the crate itself. The selector
+# `tag:none` in a "shrinks to" note is `tag:serv` in today's generator.
+cc be81de6263a35adfc1e00322a61197ec131f1d49404fa46b8cf7b4898910d83c # shrinks to text = "version = 1\n\n[[allow]]\nsrc   = [\"kind:node\", \"phone-stock\"]\ndst   = [\"*\", \"tag:erver\"]\nports = [\"icmp\", \"tcp/22\", \"udp/60000-61000\"]\n\n[[allow]]\nsrc   = [\"kind:spoke\"]\ndst   = [\"box2\"]\nports = [\"*\"]\n\n[[test]]\nsrc   = \"phone-stock\"\nallow = [\"box2:tcp/22\"]\ndeny  = [\"as:udp/53\", \"hub:*\"]\n"

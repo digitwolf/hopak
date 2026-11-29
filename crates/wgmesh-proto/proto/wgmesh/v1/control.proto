@@ -1,0 +1,161 @@
+// The control and sync streams of DESIGN.md sections 4.2, 4.3 and 13.3.
+syntax = "proto3";
+
+package wgmesh.v1;
+
+import "wgmesh/v1/signed.proto";
+
+// One frame of a control or sync stream: a 4-byte big-endian length, then this message, which is at most
+// 256 KiB long.
+message Envelope {
+  // The message. A receiver that finds none it knows counts the frame and ignores it.
+  oneof msg {
+    // Opens a stream.
+    Hello hello = 1;
+    // The coordinator's answer to `Hello`.
+    Challenge challenge = 2;
+    // The client's proof of its identity key.
+    Auth auth = 3;
+    // Signed objects the receiver lacks.
+    Update update = 4;
+    // A newcomer's redemption and first record.
+    Enrol enrol = 5;
+    // A node's new record.
+    PublishRecord publish_record = 6;
+    // A signed roster from an admin tool.
+    SubmitRoster submit_roster = 7;
+    // The named object is stored.
+    Ack ack = 8;
+    // The compare-and-swap on the roster serial was lost.
+    Conflict conflict = 9;
+    // A keep-alive question.
+    Ping ping = 10;
+    // The answer to `Ping`.
+    Pong pong = 11;
+    // The server cannot serve the request now.
+    Notice notice = 12;
+  }
+}
+
+// What one side of a stream holds, so that the other side can send what is newer.
+message Heads {
+  // The serial number of the sender's roster; 0 when it has none.
+  uint64 roster_serial = 1;
+  // SHA-256 of that roster's payload; empty when the sender has no roster.
+  bytes roster_hash = 2;
+  // The newest record the sender holds for each node.
+  repeated RecordHead record_seqs = 3;
+}
+
+// Names one node record.
+message RecordHead {
+  // The node that issued the record.
+  uint32 node_id = 1;
+  // The record's sequence number.
+  uint64 seq = 2;
+}
+
+// Opens a control or sync stream. A sync server answers it with its own `Hello`.
+message Hello {
+  // The capability number of the sender's software.
+  uint32 cap = 1;
+  // The mesh the sender belongs to: 32 bytes.
+  bytes mesh_id = 2;
+  // The sender's `node_id`.
+  uint32 node_id = 3;
+  // What the sender holds.
+  Heads heads = 4;
+  // 32 random bytes chosen by the client.
+  bytes nonce_c = 5;
+}
+
+// The coordinator's answer to `Hello`.
+message Challenge {
+  // 32 random bytes chosen by the server.
+  bytes nonce_s = 1;
+  // The server's wall clock.
+  uint64 server_time = 2;
+  // What the server holds.
+  Heads heads = 3;
+}
+
+// The client's proof of its identity key.
+message Auth {
+  // The signature of kind 5 over the coordinator's `node_id`, the client's `node_id`, both nonces and the
+  // channel binding. The key and its algorithm follow from the client's `node_id`: the member's identity
+  // key, or on an enrolment stream the invite credential key.
+  bytes sig = 1;
+}
+
+// Signed objects the receiver lacks, in either direction.
+message Update {
+  // Rosters in rising serial order: those that changed the authority set, then the newest.
+  repeated Signed roster_path = 1;
+  // Node records.
+  repeated Signed records = 2;
+  // Freshness statements.
+  repeated Signed freshness = 3;
+  // From the coordinator only: which nodes have a live control stream. Absent means no news.
+  Presence presence = 4;
+  // From the coordinator only: its wall clock; 0 otherwise.
+  uint64 server_time = 5;
+}
+
+// Which nodes have a live control stream.
+message Presence {
+  // The `node_id` of every such node. The list replaces the one sent before.
+  repeated uint32 online = 1;
+}
+
+// A newcomer's redemption and first node record, on an enrolment stream only.
+message Enrol {
+  // The `Redemption`, signed by the invite credential key.
+  Signed redemption = 1;
+  // The newcomer's first `NodeRecord`, signed by its new identity key.
+  Signed record = 2;
+}
+
+// A node's new record.
+message PublishRecord {
+  // The `NodeRecord`, signed by the node's identity key.
+  Signed record = 1;
+}
+
+// A signed roster from an admin tool.
+message SubmitRoster {
+  // The `Roster`, signed by an authority.
+  Signed roster = 1;
+}
+
+// The named object is stored.
+message Ack {
+  // The object.
+  oneof stored {
+    // The serial number of the stored roster.
+    uint64 roster_serial = 1;
+    // The stored node record.
+    RecordHead record = 2;
+  }
+}
+
+// The compare-and-swap on the roster serial was lost.
+message Conflict {
+  // The roster that won.
+  Signed roster = 1;
+}
+
+// A keep-alive question, sent every 55 s.
+message Ping {}
+
+// The answer to `Ping`.
+message Pong {}
+
+// The server cannot serve the request now.
+message Notice {
+  // The reason: 1 overload, 2 the store cannot be written, 3 an upgrade is required.
+  uint32 code = 1;
+  // How many seconds to wait before the next attempt; 0 when the server gives no hint.
+  uint32 retry_after_s = 2;
+  // A line for the log and for `status`. It is never interpreted.
+  string text = 3;
+}

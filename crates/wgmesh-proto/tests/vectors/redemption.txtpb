@@ -1,0 +1,19 @@
+# The base redemption of the validated-model tests, in protobuf text format.
+# Every key in it is made up.
+#
+# The fuzz seed fuzz/corpus/model/redemption is this message as protoc (libprotoc 36.1) encodes it:
+#
+#   protoc -I proto --encode=wgmesh.v1.Redemption wgmesh/v1/objects.proto \
+#       < tests/vectors/redemption.txtpb
+#
+# The tests build the same message in Rust (tests/common/mod.rs) and compare its encoding with the seed.
+
+mesh_id:
+  "\007\007\007\007\007\007\007\007\007\007\007\007\007\007\007\007"
+  "\007\007\007\007\007\007\007\007\007\007\007\007\007\007\007\007"
+node_id: 4
+identity_pub:
+  "\001\264\264\264\264\264\264\264\264\264\264\264\264\264\264\264"
+  "\264\264\264\264\264\264\264\264\264\264\264\264\264\264\264\264"
+  "\264"
+time: 1800000300

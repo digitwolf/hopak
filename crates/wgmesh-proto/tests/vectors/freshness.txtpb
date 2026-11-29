@@ -1,0 +1,18 @@
+# The base freshness statement of the validated-model tests, in protobuf text format.
+# Every key in it is made up.
+#
+# The fuzz seed fuzz/corpus/model/freshness is this message as protoc (libprotoc 36.1) encodes it:
+#
+#   protoc -I proto --encode=wgmesh.v1.FreshnessStmt wgmesh/v1/objects.proto \
+#       < tests/vectors/freshness.txtpb
+#
+# The tests build the same message in Rust (tests/common/mod.rs) and compare its encoding with the seed.
+
+mesh_id:
+  "\007\007\007\007\007\007\007\007\007\007\007\007\007\007\007\007"
+  "\007\007\007\007\007\007\007\007\007\007\007\007\007\007\007\007"
+serial: 12
+roster_hash:
+  "\063\063\063\063\063\063\063\063\063\063\063\063\063\063\063\063"
+  "\063\063\063\063\063\063\063\063\063\063\063\063\063\063\063\063"
+time: 1800003600

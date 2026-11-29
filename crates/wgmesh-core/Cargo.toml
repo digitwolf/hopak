@@ -1,0 +1,20 @@
+[package]
+name = "wgmesh-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "wgmesh: sans-IO core (backend contract, netmap and differ, candidate sanitiser)"
+
+[dependencies]
+thiserror.workspace = true
+wgmesh-policy.workspace = true
+wgmesh-proto.workspace = true
+wgmesh-trust.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

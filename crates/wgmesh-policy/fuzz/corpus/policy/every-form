@@ -1,0 +1,16 @@
+version = 1
+
+[[allow]]
+src   = ["kind:node", "phone-stock"]
+dst   = ["*", "tag:server"]
+ports = ["icmp", "tcp/22", "udp/60000-61000"]
+
+[[allow]]
+src   = ["kind:spoke"]
+dst   = ["box2"]
+ports = ["*"]
+
+[[test]]
+src   = "phone-stock"
+allow = ["box2:tcp/22"]
+deny  = ["nas:udp/53", "hub:*"]

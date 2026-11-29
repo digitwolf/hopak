@@ -1,0 +1,31 @@
+# This crate is sans-IO: it never reads a clock, opens a socket or a file, or starts a thread (DESIGN.md
+# section 12.2 for the clock; the rust-dev skill's rule 9 for the rest). The lists below make clippy reject
+# those calls, so the gate fails on them. Each sans-IO crate (wgmesh-proto, wgmesh-trust, wgmesh-policy,
+# wgmesh-core) carries this file, and check-layers.py checks that it does.
+#
+# A crate-level clippy.toml replaces the root one, it does not extend it: keep doc-valid-idents equal to the
+# root file's.
+doc-valid-idents = ["WireGuard", "GotaTun", ".."]
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "sans-IO crate: time is a function input" },
+    { path = "std::time::Instant::elapsed", reason = "sans-IO crate: time is a function input" },
+    { path = "std::time::SystemTime::now", reason = "sans-IO crate: time is a function input" },
+    { path = "std::time::SystemTime::elapsed", reason = "sans-IO crate: time is a function input" },
+    { path = "std::thread::spawn", reason = "sans-IO crate: the driver owns threads and waiting" },
+    { path = "std::thread::scope", reason = "sans-IO crate: the driver owns threads and waiting" },
+    { path = "std::thread::sleep", reason = "sans-IO crate: the driver owns threads and waiting" },
+    { path = "std::fs::read", reason = "sans-IO crate: bytes come in as arguments" },
+    { path = "std::fs::read_to_string", reason = "sans-IO crate: bytes come in as arguments" },
+    { path = "std::fs::write", reason = "sans-IO crate: bytes go back to the driver" },
+]
+disallowed-types = [
+    { path = "std::net::UdpSocket", reason = "sans-IO crate: the driver owns sockets" },
+    { path = "std::net::TcpStream", reason = "sans-IO crate: the driver owns sockets" },
+    { path = "std::net::TcpListener", reason = "sans-IO crate: the driver owns sockets" },
+    { path = "std::os::unix::net::UnixStream", reason = "sans-IO crate: the driver owns sockets" },
+    { path = "std::os::unix::net::UnixDatagram", reason = "sans-IO crate: the driver owns sockets" },
+    { path = "std::os::unix::net::UnixListener", reason = "sans-IO crate: the driver owns sockets" },
+    { path = "std::fs::File", reason = "sans-IO crate: bytes come in as arguments" },
+    { path = "std::fs::OpenOptions", reason = "sans-IO crate: bytes come in as arguments" },
+    { path = "std::thread::Builder", reason = "sans-IO crate: the driver owns threads and waiting" },
+]

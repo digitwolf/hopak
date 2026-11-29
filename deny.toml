@@ -1,0 +1,38 @@
+# cargo-deny: licences, advisories, bans and sources for everything the workspace links (DESIGN.md section
+# 12.3). The gate runs `cargo deny check` on every run.
+
+[graph]
+all-features = true
+
+[licenses]
+# The workspace's own crates are unpublished; only what they link is checked.
+private = { ignore = true }
+# The allow-list of DESIGN.md section 12.3. No GPL, LGPL or AGPL code is linked. A licence that is not listed
+# fails the check; allowing another one is a design change with a decision-log row (DESIGN.md section 18).
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Zlib", "Unicode-3.0", "NCSA"]
+confidence-threshold = 0.9
+# MPL-2.0 is allowed for these two crates and no other: gotatun is the iOS WireGuard engine, and cbindgen is a
+# build tool that is not shipped.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "gotatun" },
+    { allow = ["MPL-2.0"], crate = "cbindgen" },
+]
+
+[advisories]
+yanked = "deny"
+# An ignored advisory names its reason, an expiry date and its ISSUES.md item, in this form:
+#   { id = "RUSTSEC-0000-0000", reason = "what, why it does not apply, ISSUES #N, expires YYYY-MM-DD" }
+# Past the date, fix it or renew it with a new reason. cargo-deny has no expiry field, so the gate does not
+# enforce the date.
+ignore = []
+
+[bans]
+# gotatun 0.10 pins an older generation of the dalek and chacha crates than the workspace uses, which the
+# design accepts (DESIGN.md section 12.3), so duplicate versions warn and do not fail.
+multiple-versions = "warn"
+# Internal crates are named with a path and a version in [workspace.dependencies], so this passes for them.
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

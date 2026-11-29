@@ -15,3 +15,6 @@
 # Editors and OS
 .DS_Store
 *.swp
+
+# Python bytecode (the rust-dev scripts)
+__pycache__/
