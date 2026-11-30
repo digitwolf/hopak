@@ -7,23 +7,28 @@ import WGMeshShared
 final class SettingsUIState: ObservableObject {
     @Published var confirmRemove = false
     @Published var reinstalling = false
+    @Published var removing = false
 }
 
-/// Install, reinstall or remove the VPN configuration; what this build is; its version,
-/// identifiers and signing profile.
+/// The profile (replace or remove it), Connect on demand, the VPN configuration it lives in, what this
+/// build is, and its identifiers and provisioning profile.
 struct SettingsView: View {
     @EnvironmentObject private var model: TunnelModel
     @EnvironmentObject private var nav: RootNavigation
     @StateObject private var ui = SettingsUIState()
-    /// Set on removal too, so a deliberate removal does not bring Onboarding back at next launch.
+    /// Set on removal too, so a deliberate removal does not bring the welcome back at next launch.
     @AppStorage("onboarding.done") private var onboardingDone = false
 
     var body: some View {
         List {
+            profileSection
+            if model.profile != nil {
+                onDemandSection
+            }
             configurationSection
             buildSection
             identifiersSection
-            profileSection
+            signingSection
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Settings")
@@ -33,25 +38,145 @@ struct SettingsView: View {
         .sensoryFeedback(.success, trigger: model.reinstallCount)
     }
 
+    // MARK: Profile
+
+    private var profileSection: some View {
+        Section {
+            if let facts = model.profileFacts, model.profile != nil {
+                KeyValueRow("Endpoint", facts.endpoint, mono: true)
+                KeyValueRow(facts.addresses.count == 1 ? "Address" : "Addresses",
+                            facts.addresses.joined(separator: "\n"), mono: true)
+                KeyValueRow("Mesh", facts.meshPrefixes.joined(separator: "\n"), mono: true)
+                if let hub = facts.hubAddress {
+                    KeyValueRow("Hub", hub, mono: true)
+                }
+                if let imported = facts.importedAt {
+                    KeyValueRow("Imported", imported.formatted(date: .abbreviated, time: .shortened),
+                                secondary: imported.formatted(.relative(presentation: .named)))
+                }
+                KeyValueRow("Hub’s public key", facts.peerPublicKey, mono: true, stacked: true)
+                if let key = facts.publicKey {
+                    // Public, not a secret: what the hub lists for this device (wg show).
+                    KeyValueRow("This device’s public key", key, mono: true, stacked: true)
+                }
+                Button {
+                    nav.profileSheet = .replace
+                } label: {
+                    Label("Replace profile", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(model.isBusy)
+                removeButton(title: "Remove profile")
+            } else {
+                Button {
+                    nav.profileSheet = .add
+                } label: {
+                    Label("Add profile", systemImage: "plus.circle")
+                }
+                .disabled(model.isBusy || model.setup == .loading)
+            }
+        } header: {
+            Text("Profile")
+        } footer: {
+            profileFooter
+        }
+    }
+
+    @ViewBuilder
+    private var profileFooter: some View {
+        if model.profile != nil {
+            Text("The private key is kept only in the tunnel extension’s Keychain on this device; wgmesh never shows it. To move to a new profile, run sudo wgmesh admin spoke add on the hub again and replace this one.")
+        } else if let removal = model.removal {
+            Text(Self.removalText(removal))
+        } else {
+            Text("Run sudo wgmesh admin spoke add on your hub, then scan, paste or import the profile it prints.")
+        }
+    }
+
+    static func removalText(_ removal: RemovalOutcome) -> String {
+        switch removal {
+        case .deleted:
+            "Profile removed. The tunnel extension deleted its copy from its Keychain."
+        case .keptInExtension:
+            "Profile removed. wgmesh couldn’t start its tunnel extension to delete its copy (another VPN may be selected). The copy stays in the extension’s Keychain, unused, until your next import replaces it; deleting the app doesn’t remove it."
+        case .notConfirmed:
+            "Profile removed. The extension didn’t confirm that it deleted its copy; your next import replaces it. Deleting the app doesn’t remove it."
+        }
+    }
+
+    /// One removal for the profile and the configuration it lives in.
+    private func removeButton(title: String) -> some View {
+        let ui = self.ui
+        return Button(role: .destructive) {
+            ui.confirmRemove = true
+        } label: {
+            Label {
+                Text(title)
+            } icon: {
+                if ui.removing { ProgressView() } else { Image(systemName: "trash") }
+            }
+        }
+        .disabled(model.isBusy)
+        // On the button, so the iPad popover points at it.
+        .confirmationDialog(model.profile == nil ? "Remove the VPN configuration?" : "Remove the profile?",
+                            isPresented: $ui.confirmRemove, titleVisibility: .visible) {
+            Button("Remove", role: .destructive) {
+                onboardingDone = true
+                ui.removing = true
+                Task {
+                    await model.remove()
+                    ui.removing = false
+                }
+            }
+        } message: {
+            Text(removalMessage)
+        }
+    }
+
+    private var removalMessage: String {
+        let connected = model.status == .connected
+        if model.profile == nil {
+            return "wgmesh disconnects and disappears from iOS Settings. You can add it again with a profile."
+        }
+        if connected || (model.isEnabled && model.providerMatches) {
+            return "wgmesh asks the tunnel extension to delete its copy of the profile from its Keychain, "
+                + "disconnects, and removes its VPN configuration from iOS Settings. To connect again, add a "
+                + "profile from your hub."
+        }
+        return "wgmesh removes its VPN configuration from iOS Settings. Another VPN is selected, so the tunnel "
+            + "extension isn’t started to delete its copy of the profile: it stays in its Keychain, unused, until "
+            + "your next import replaces it, and deleting the app doesn’t remove it. To delete it, select wgmesh "
+            + "in iOS Settings > VPN first."
+    }
+
+    // MARK: Connect on demand
+
+    private var onDemandSection: some View {
+        let model = self.model
+        // The requested side until the save ends, so the switch does not flick back meanwhile.
+        let isOn = Binding(
+            get: { model.requestedOnDemand ?? model.onDemandEnabled },
+            set: { on in Task { await model.setOnDemand(on) } }
+        )
+        return Section {
+            Toggle("Connect on demand", isOn: isOn)
+                .disabled(model.isBusy || model.setup != .installed)
+                .accessibilityHint("Lets iOS start the tunnel by itself whenever a network is available. Turning it on connects now.")
+        } footer: {
+            Text("iOS connects by itself whenever this \(UIDevice.current.localizedModel) has a network, also after a restart once you have unlocked it. Turning this on connects now. Turning the VPN off in wgmesh turns this off too, so that off stays off.")
+        }
+    }
+
     // MARK: VPN configuration
 
     private var configurationSection: some View {
         Section {
             configurationLabel
             switch model.setup {
-            case .loading:
+            case .loading, .missing:
                 EmptyView()
             case .failed(let message):
                 Text(message).foregroundStyle(.secondary)
                 Button("Try again") { Task { await model.load() } }
-            case .missing:
-                Button {
-                    // Onboarding explains the system prompt first; it is the only path to the first save.
-                    nav.showOnboarding = true
-                } label: {
-                    Label("Add VPN configuration", systemImage: "plus.circle")
-                }
-                .disabled(model.isBusy)
             case .installed:
                 if let name = model.configurationName {
                     KeyValueRow("Name in iOS Settings", name)
@@ -75,20 +200,9 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(model.isBusy)
-                Button(role: .destructive) {
-                    ui.confirmRemove = true
-                } label: {
-                    Label("Remove VPN configuration", systemImage: "trash")
-                }
-                .disabled(model.isBusy)
-                // On the button, so the iPad popover points at it.
-                .confirmationDialog("Remove the VPN configuration?", isPresented: $ui.confirmRemove, titleVisibility: .visible) {
-                    Button("Remove", role: .destructive) {
-                        onboardingDone = true
-                        Task { await model.remove() }
-                    }
-                } message: {
-                    Text("wgmesh disconnects and disappears from iOS Settings. You can add it again later.")
+                if model.profile == nil {
+                    // A configuration without a profile (from the test build): removing it needs no profile copy.
+                    removeButton(title: "Remove VPN configuration")
                 }
             }
         } header: {
@@ -96,9 +210,9 @@ struct SettingsView: View {
         } footer: {
             switch model.setup {
             case .missing:
-                Text("iOS asks you to allow it and may ask for your passcode. Only the mesh’s test addresses go through the tunnel.")
+                Text("Adding a profile adds the VPN configuration. iOS asks you to allow it and may ask for your passcode.")
             case .installed:
-                Text("Reinstall after rebuilding the app with a different signing identity, or if iOS reports the configuration as invalid. Removing it disconnects wgmesh.")
+                Text("Reinstall after rebuilding the app with a different signing identity, or if iOS reports the configuration as invalid. It keeps the profile. Removing the profile removes the configuration too.")
             default:
                 EmptyView()
             }
@@ -140,12 +254,10 @@ struct SettingsView: View {
 
     private var buildSection: some View {
         Section("This build") {
-            Text("This is a test build of wgmesh. When you connect, the tunnel extension checks that its Rust code, the Keychain and the shared container work on this \(UIDevice.current.localizedModel), and reports how much memory it uses.")
-            Text("It doesn’t join a mesh, reach other devices or carry traffic yet. Joining a mesh by scanning a QR code comes in a later version.")
+            Text("wgmesh runs WireGuard in its tunnel extension and connects this \(UIDevice.current.localizedModel) to your hub’s gateway as a spoke, from the profile the hub prints, like the WireGuard app does.")
+            Text("It reaches the hub, and other devices in your mesh only where the hub forwards to them.")
             KeyValueRow("Version", model.launch.versionText)
             KeyValueRow("iOS", UIDevice.current.systemVersion)
-            // This build never enables on-demand; it comes after enrolment.
-            KeyValueRow("Connect on demand", "Off")
         }
     }
 
@@ -166,9 +278,9 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Signing profile
+    // MARK: Provisioning profile
 
-    private var profileSection: some View {
+    private var signingSection: some View {
         Section {
             if let profile = model.launch.profile {
                 if let expiry = profile.expirationDate {
@@ -180,12 +292,12 @@ struct SettingsView: View {
                 }
                 KeyValueRow("Packet tunnel allowed", profile.networkExtension.contains("packet-tunnel-provider") ? "Yes" : "No")
             } else {
-                Text("No profile embedded.").foregroundStyle(.secondary)
+                Text("No provisioning profile embedded.").foregroundStyle(.secondary)
             }
         } header: {
-            Text("Signing profile")
+            Text("Provisioning profile")
         } footer: {
-            Text("When the profile expires, iOS won’t open wgmesh until you rebuild and reinstall it.")
+            Text("When the provisioning profile expires, iOS won’t open wgmesh until you rebuild and reinstall it.")
         }
     }
 }

@@ -3,15 +3,22 @@ import SwiftUI
 
 enum AppTab: Hashable { case status, diagnostics, settings }
 
-/// The selected tab and the Onboarding sheet, shared so the toolbar pill, the Status hero and
+/// The profile sheet: the welcome at first launch, or straight to the ways of adding a profile.
+enum ProfileSheet: String, Identifiable {
+    case welcome, add, replace
+
+    var id: String { rawValue }
+}
+
+/// The selected tab and the profile sheet, shared so the toolbar pill, the Status hero and
 /// Settings can switch tabs or open the sheet.
 @MainActor
 final class RootNavigation: ObservableObject {
     @Published var tab: AppTab = .status
-    @Published var showOnboarding = false
+    @Published var profileSheet: ProfileSheet?
 }
 
-/// Three tabs, each a `NavigationStack`, plus the Onboarding sheet. Owns everything that must
+/// Three tabs, each a `NavigationStack`, plus the profile sheet. Owns everything that must
 /// outlive a tab: the first load, scene-phase refreshes, the alert and the haptics.
 struct RootView: View {
     @EnvironmentObject private var model: TunnelModel
@@ -51,26 +58,35 @@ struct RootView: View {
     /// The first load and the refreshes that follow the scene and the configuration.
     private var lifecycle: some View {
         tabs
-            .task { await model.load() }
+            .task {
+                await model.load()
+                await model.checkOnDemandFailure()
+            }
             .onChange(of: scenePhase) { _, new in
                 // Picks up changes made in iOS Settings while the app was in the background: the
                 // manager is a snapshot, so only a reload sees another VPN selected or wgmesh deleted.
                 // `load()` waits for an operation in flight (the install prompt also re-activates the scene).
-                if new == .active { Task { await model.load() } }
+                // Then whether on-demand starts failed while the app was away.
+                if new == .active {
+                    Task {
+                        await model.load()
+                        await model.checkOnDemandFailure()
+                    }
+                }
             }
             .onChange(of: model.setup) { old, new in
-                // Onboarding opens by itself once: at the first launch without a configuration.
-                if old == .loading && new == .missing && !onboardingDone { nav.showOnboarding = true }
+                // The welcome opens by itself once: at the first launch without a configuration.
+                if old == .loading && new == .missing && !onboardingDone { nav.profileSheet = .welcome }
             }
     }
 
-    /// The Onboarding sheet and the alert for failed actions.
+    /// The profile sheet and the alert for failed actions.
     private var presented: some View {
         let model = self.model
         let isPresented = Binding<Bool>(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })
         return lifecycle
-            .sheet(isPresented: $nav.showOnboarding, onDismiss: { onboardingDone = true }) {
-                OnboardingView()
+            .sheet(item: $nav.profileSheet, onDismiss: { onboardingDone = true }) { (sheet: ProfileSheet) in
+                ProfileSetupView(start: sheet)
                     .environmentObject(model)
                     .environmentObject(nav)
             }

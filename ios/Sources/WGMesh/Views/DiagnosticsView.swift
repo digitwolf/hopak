@@ -2,9 +2,10 @@ import CoreTransferable
 import NetworkExtension
 import SwiftUI
 import UniformTypeIdentifiers
+import WGMeshShared
 
-/// The extension's checks and the app's own, the memory gauge, the raw reply and a shareable
-/// report. While the tunnel is up and the app is in front, the reply is re-read every 5 s.
+/// The extension's checks and the app's own, the memory gauge, the engine's counters and a shareable
+/// report. While the tunnel is up and the app is in front, the report is re-read every 5 s.
 struct DiagnosticsView: View {
     @EnvironmentObject private var model: TunnelModel
     @Environment(\.scenePhase) private var scenePhase
@@ -17,12 +18,15 @@ struct DiagnosticsView: View {
 
     var body: some View {
         List {
+            if let failure = model.lastFailure {
+                failureSection(failure)
+            }
             extensionSection
             memorySection
-            appSection
-            if let report = model.report {
-                replySection(report)
+            if let engine = model.report?.engine {
+                engineSection(engine)
             }
+            appSection
             shareSection
         }
         .listStyle(.insetGrouped)
@@ -37,7 +41,6 @@ struct DiagnosticsView: View {
         }
         .task(id: RefreshKey(status: model.status, phase: scenePhase)) {
             guard model.status == .connected, scenePhase == .active else { return }
-            // 5 s at least: every message makes the extension log a `message` line.
             while !Task.isCancelled {
                 await model.refreshReport()
                 try? await Task.sleep(for: .seconds(5))
@@ -91,9 +94,9 @@ struct DiagnosticsView: View {
                 if model.reportIsCurrent {
                     // Static text: a relative time here would tick every second and reset with each poll.
                     if let started = report.connectionStartedAt {
-                        Text("Run when the tunnel started at \(started, style: .time). Memory and the shared-container read refresh every 5 seconds while this tab is open.")
+                        Text("From the tunnel that started at \(started, style: .time). The report refreshes every 5 seconds while this tab is open.")
                     } else {
-                        Text("Memory and the shared-container read refresh every 5 seconds while this tab is open.")
+                        Text("The report refreshes every 5 seconds while this tab is open.")
                     }
                 } else if !awaitingFirstReply {
                     if let started = report.connectionStartedAt {
@@ -103,11 +106,42 @@ struct DiagnosticsView: View {
                     }
                 }
             } else if model.status != .connected {
-                Text("The extension runs these checks each time the tunnel starts. Connect on the Status tab to see them.")
+                Text("The extension makes these checks while the tunnel runs. Connect on the Status tab to see them.")
             }
             if let error = model.reportError {
-                Text("Couldn’t reach the extension: \(error)")
+                Text(error)
             }
+        }
+    }
+
+    // MARK: Last failure
+
+    /// The extension's own sentence for the last start that failed or tunnel that stopped, also when iOS
+    /// started it and no alert was shown.
+    private func failureSection(_ failure: FailureNote) -> some View {
+        Section {
+            Label {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(failure.message)
+                    Text(Self.failureOrigin(failure))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            .accessibilityElement(children: .combine)
+        } header: {
+            Text("Last failure")
+        }
+    }
+
+    private static func failureOrigin(_ failure: FailureNote) -> String {
+        let when = failure.date.formatted(date: .abbreviated, time: .shortened)
+        switch (failure.duringStart, failure.userStarted) {
+        case (true, true): return "A start you asked for, \(when)."
+        case (true, false): return "A start by iOS (on demand, Settings or Control Center), \(when)."
+        case (false, _): return "The tunnel stopped, \(when)."
         }
     }
 
@@ -119,9 +153,6 @@ struct DiagnosticsView: View {
                 MemoryGauge(sample: memory, stale: !model.reportIsCurrent)
                 if let available = memory.availableMiB {
                     KeyValueRow("Available to the extension", String(format: "%.1f MiB", available))
-                }
-                if let delta = report.runtimeDeltaMiB {
-                    KeyValueRow("Runtime start-up", String(format: "%+.1f MiB", delta))
                 }
             } else {
                 Text("No memory reading yet.")
@@ -146,22 +177,45 @@ struct DiagnosticsView: View {
         }
     }
 
-    // MARK: Raw reply
+    // MARK: Engine
 
-    private func replySection(_ report: ExtensionReport) -> some View {
-        Section("Extension reply") {
-            DisclosureGroup("Raw reply (\(report.values.count) values)") {
-                ForEach(report.values.keys.sorted(), id: \.self) { key in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(key)
-                            .font(.caption.monospaced())
-                        Text(report.values[key] ?? "")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    .textSelection(.enabled)
-                }
+    /// The engine's state and what it counted; the counters exist only while it runs.
+    private func engineSection(_ engine: EngineStatus) -> some View {
+        Section {
+            KeyValueRow("State", Self.stateName(engine.state))
+            if let error = engine.lastError {
+                KeyValueRow("Last error", error, stacked: true)
             }
+            if let port = engine.localPort {
+                KeyValueRow("Local UDP port", "\(port)")
+            }
+            if let drops = engine.drops {
+                KeyValueRow("Packets dropped for the tunnel", "\(drops.tunWrite)")
+                KeyValueRow("Datagrams dropped on send", "\(drops.udpSend)")
+                KeyValueRow("Invalid datagrams received", "\(drops.udpRecvInvalid)")
+            }
+            if let errors = engine.errors {
+                KeyValueRow("Tunnel errors", "\(errors.tun)")
+                KeyValueRow("Malformed packets", "\(errors.tunMalformed)")
+                KeyValueRow("UDP errors", "\(errors.udp)")
+            }
+        } header: {
+            Text("WireGuard engine")
+        } footer: {
+            Text(model.reportIsCurrent
+                ? "Counted since the tunnel started. A few dropped or invalid datagrams are normal on a changing network."
+                : "From the last connection.")
+        }
+    }
+
+    static func stateName(_ state: EngineState) -> String {
+        switch state {
+        case .starting: "Starting"
+        case .running: "Running"
+        case .suspended: "Suspended"
+        case .failed: "Failed"
+        case .stopped: "Stopped"
+        case .unknown: "Unknown"
         }
     }
 
@@ -179,7 +233,7 @@ struct DiagnosticsView: View {
                 Label("Share report", systemImage: "square.and.arrow.up")
             }
         } footer: {
-            Text("Plain text with everything on this screen. It includes the app’s identifiers and signing details, which contain your developer team ID.")
+            Text("Plain text with everything on this screen, your hub’s endpoint and the two public keys. It never contains the private or preshared key. It includes the app’s identifiers and signing details, which contain your developer team ID.")
         }
     }
 }

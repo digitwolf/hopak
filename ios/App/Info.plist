@@ -9,7 +9,7 @@
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>NSCameraUsageDescription</key>
-	<string>wgmesh scans the QR code of a join token with the camera.</string>
+	<string>wgmesh uses the camera to scan the QR code of the profile your hub prints.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

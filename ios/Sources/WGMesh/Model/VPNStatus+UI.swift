@@ -31,6 +31,8 @@ enum HeroState: Equatable {
     case loading
     case loadFailed(String)
     case notSetUp
+    /// A VPN configuration exists, but no profile was imported into it (or the import was rejected).
+    case noProfile
     case notSelected
     /// The saved configuration names another build's extension (the app was re-signed).
     case otherBuild
@@ -41,6 +43,7 @@ enum HeroState: Equatable {
         case .loading: "Checking the VPN configuration…"
         case .loadFailed: "Couldn’t read the VPN configuration"
         case .notSetUp: "Not set up"
+        case .noProfile: "No profile"
         case .notSelected: "Not selected"
         case .otherBuild: "Set up for another build"
         case .vpn(let status): status.heroTitle
@@ -52,6 +55,7 @@ enum HeroState: Equatable {
         case .loading: "Checking…"
         case .loadFailed: "Unavailable"
         case .notSetUp: "Not set up"
+        case .noProfile: "No profile"
         case .notSelected: "Not selected"
         case .otherBuild: "Other build"
         case .vpn(let status): status.pillText
@@ -61,7 +65,7 @@ enum HeroState: Equatable {
     var tone: StateTone {
         switch self {
         // Another VPN being selected is the owner's choice, not a fault: neutral, like off.
-        case .loading, .notSetUp, .notSelected: .neutral
+        case .loading, .notSetUp, .noProfile, .notSelected: .neutral
         case .loadFailed, .otherBuild: .caution
         case .vpn(let status): status.tone
         }
@@ -72,7 +76,7 @@ enum HeroState: Equatable {
         switch self {
         case .loading: nil
         case .loadFailed, .otherBuild: "exclamationmark.triangle.fill"
-        case .notSetUp, .notSelected: "point.3.connected.trianglepath.dotted"
+        case .notSetUp, .noProfile, .notSelected: "point.3.connected.trianglepath.dotted"
         case .vpn(let status): status.symbol
         }
     }
@@ -87,16 +91,17 @@ enum HeroState: Equatable {
         switch self {
         case .loading: nil
         case .loadFailed(let message): message
-        case .notSetUp: "Add the VPN configuration to try the tunnel."
+        case .notSetUp: "Add the profile your hub printed for this device to connect to it."
+        case .noProfile: "The VPN configuration has no profile yet. Add the one your hub printed for this device."
         case .notSelected: "Another VPN may be selected in iOS Settings. Turning this on switches to wgmesh."
         case .otherBuild: "Turning this on updates the VPN configuration for this build."
         case .vpn(let status): status.heroSubtitle
         }
     }
 
-    var note: String? {
-        if case .vpn(.connected) = self { return "The tunnel is up but reaches nothing yet: this build has no peers." }
-        return nil
+    /// Whether the hero's control is the Add profile button.
+    var needsProfile: Bool {
+        self == .notSetUp || self == .noProfile
     }
 }
 

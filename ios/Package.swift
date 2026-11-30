@@ -7,8 +7,10 @@ import PackageDescription
 // that forces SwiftPM's native build system, which the iOS SDK on Linux requires.
 //
 // Two library products, one per bundle (xtool.yml names them): the app `WGMesh` and the
-// packet-tunnel extension `WGMeshTunnel`. `CWgmeshProbe` is the spike S4 Rust static library
-// (ios/rust-probe, packed by ios/rust-probe/build-ios.sh; gitignored); the engine's `CWgmesh` replaces it in M4.
+// packet-tunnel extension `WGMeshTunnel`. `CWgmeshSpoke` is the spoke engine, a Rust static library
+// (ios/spoke-engine, packed by ios/spoke-engine/build-ios.sh; gitignored). Only the extension links it:
+// it adds about 8 MB, and the app only parses a profile's public fields. The spike S4 probe
+// (ios/rust-probe) is no longer linked: both libraries carry ring with the same symbols.
 let package = Package(
     name: "WGMesh",
     platforms: [
@@ -31,16 +33,16 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v6)],
             linkerSettings: [.linkedFramework("NetworkExtension")]
         ),
-        // NEPacketTunnelProvider; NSExtensionPrincipalClass is WGMeshTunnel.PacketTunnelProvider.
+        // NEPacketTunnelProvider in spoke mode; NSExtensionPrincipalClass is WGMeshTunnel.PacketTunnelProvider.
         .target(
             name: "WGMeshTunnel",
-            dependencies: ["WGMeshShared", "CWgmeshProbe"],
+            dependencies: ["WGMeshShared", "CWgmeshSpoke"],
             swiftSettings: [.swiftLanguageMode(.v6)],
             linkerSettings: [.linkedFramework("NetworkExtension")]
         ),
         .binaryTarget(
-            name: "CWgmeshProbe",
-            path: "CWgmeshProbe.xcframework"
+            name: "CWgmeshSpoke",
+            path: "CWgmeshSpoke.xcframework"
         ),
     ]
 )

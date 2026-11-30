@@ -1,15 +1,15 @@
 import SwiftUI
 import UIKit
 
-/// "Welcome to wgmesh": explains the VPN permission before iOS asks for it (HIG: explain first),
-/// then makes the first save. The only path to the system prompt.
+/// "Welcome to wgmesh", the first page of the profile sheet at the first launch: what wgmesh does, where the
+/// profile comes from, and the VPN permission explained before iOS asks for it (HIG: explain first). The
+/// prompt itself comes on the confirmation page, which says so again when it is reached another way.
 ///
-/// Outcomes show inline, never as alerts: `RootView` cannot present an alert while this sheet is up.
-/// VoiceOver hears them as announcements. At accessibility text sizes only the primary button
-/// stays pinned at the bottom; the outcome, Not now and the footnote scroll with the text.
+/// At accessibility text sizes only the primary button stays pinned at the bottom; Not now and the
+/// footnote scroll with the text.
 struct OnboardingView: View {
-    @EnvironmentObject private var model: TunnelModel
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var flow: ProfileFlow
+    @EnvironmentObject private var nav: RootNavigation
     @Environment(\.dynamicTypeSize) private var typeSize
 
     /// "iPhone" or "iPad".
@@ -30,35 +30,35 @@ struct OnboardingView: View {
                     Text("Welcome to wgmesh")
                         .font(.largeTitle.bold())
                         .accessibilityAddTraits(.isHeader)
-                    Text("wgmesh links your own devices into one private network over WireGuard.")
+                    Text("wgmesh connects this \(device) to your hub over WireGuard, so you can reach the hub from anywhere, on Wi-Fi or cellular.")
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 24) {
                     FeatureRow(
-                        symbol: "testtube.2",
-                        title: "This is a test build",
-                        text: "It checks that the VPN tunnel works on this \(device). It doesn’t connect to other "
-                            + "devices or carry your traffic yet."
+                        symbol: "terminal",
+                        title: "Get a profile from your hub",
+                        text: "On the hub, run sudo wgmesh admin spoke add with a name for this \(device). "
+                            + "It prints a QR code and the same text."
                     )
                     FeatureRow(
                         symbol: "qrcode.viewfinder",
-                        title: "Joining a mesh comes later",
-                        text: "A later version adds this \(device) to your mesh when you scan a QR code from your hub."
+                        title: "Scan, paste or import it",
+                        text: "wgmesh shows what it will set up before anything is saved. The private key stays "
+                            + "on this \(device), in the tunnel’s own Keychain."
                     )
                     FeatureRow(
                         symbol: "hand.raised",
                         title: "iOS asks first",
-                        text: "Next, iOS asks you to allow a VPN configuration and may ask for your passcode. "
-                            + "iOS shows the same notice for every VPN app. wgmesh sends only its own test "
-                            + "addresses through the tunnel."
+                        text: "When you confirm, iOS asks you to allow a VPN configuration and may ask for your "
+                            + "passcode. iOS shows the same notice for every VPN app. Only traffic to your mesh "
+                            + "goes through the tunnel."
                     )
                 }
 
                 if large {
                     VStack(spacing: 12) {
-                        outcome
                         notNowButton
                         footnote
                     }
@@ -69,38 +69,19 @@ struct OnboardingView: View {
             .frame(maxWidth: .infinity)
         }
         .safeAreaInset(edge: .bottom) { actions(large: large) }
-        .interactiveDismissDisabled(model.isBusy)
-        .onChange(of: model.installDeclined) { _, declined in
-            if declined { AccessibilityNotification.Announcement("VPN configuration not added.").post() }
-        }
-        .onChange(of: model.installError) { _, error in
-            if error != nil { AccessibilityNotification.Announcement("Couldn’t add the VPN configuration.").post() }
-        }
+        .toolbar(.hidden, for: .navigationBar)
     }
 
     private func actions(large: Bool) -> some View {
         VStack(spacing: 12) {
-            if !large { outcome }
-
             Button {
-                Task { if await model.install() { dismiss() } }
+                flow.path.append(.methods)
             } label: {
-                Group {
-                    if model.isBusy {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("Adding…")
-                        }
-                    } else {
-                        Text("Add VPN configuration")
-                    }
-                }
-                .frame(maxWidth: .infinity)
+                Text("Add profile").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .tint(Color.wgAccentFill)
-            .disabled(model.isBusy)
 
             if !large {
                 notNowButton
@@ -116,7 +97,7 @@ struct OnboardingView: View {
 
     private var notNowButton: some View {
         Button {
-            dismiss()
+            nav.profileSheet = nil
         } label: {
             // Borderless adds no padding of its own: the frame gives the 44 pt target.
             Text("Not now")
@@ -124,43 +105,13 @@ struct OnboardingView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .disabled(model.isBusy)
     }
 
     private var footnote: some View {
-        Text("You can remove it later on the Settings tab or in iOS Settings.")
+        Text("You can add the profile later from the Status tab, and remove it on the Settings tab or in iOS Settings.")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder
-    private var outcome: some View {
-        if model.installDeclined {
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("VPN configuration not added. You can try again now or later from the Status tab.")
-                    if let detail = model.installDeclineDetail {
-                        Text(detail).font(.caption)
-                    }
-                }
-            } icon: {
-                Image(systemName: "info.circle")
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else if let error = model.installError {
-            Label {
-                Text("Couldn’t add the VPN configuration: \(error)")
-                    .foregroundStyle(.primary)
-            } icon: {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-            }
-            .font(.footnote)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
     }
 }

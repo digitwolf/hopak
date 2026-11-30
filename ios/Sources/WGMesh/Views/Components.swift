@@ -34,7 +34,7 @@ struct Card<Content: View>: View {
 // MARK: - Status hero
 
 /// The Status tab's top card: the state as a glyph and words, and the one control that fits it
-/// (the VPN toggle, or a button to set up or retry).
+/// (the VPN toggle, or a button to add a profile or retry).
 struct StatusHero: View {
     @EnvironmentObject private var model: TunnelModel
     @EnvironmentObject private var nav: RootNavigation
@@ -67,11 +67,6 @@ struct StatusHero: View {
                     .foregroundStyle(.primary)
                     .contentTransition(.opacity)
                 subtitle(state)
-                if let note = state.note {
-                    Text(note)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -130,10 +125,10 @@ struct StatusHero: View {
         }
     }
 
-    /// The plain-text subtitle; after an unexpected stop, the reason iOS gave.
+    /// The plain-text subtitle; after an unexpected stop or a start iOS began that failed, the reason.
     private func subtitleText(_ state: HeroState) -> String? {
         if case .vpn(.disconnected) = state, let reason = model.lastStopReason {
-            return "Stopped: \(reason)"
+            return reason
         }
         return state.subtitle
     }
@@ -145,7 +140,6 @@ struct StatusHero: View {
         } else if let subtitle = subtitleText(state) {
             value += ". \(subtitle)"
         }
-        if let note = state.note { value += ". \(note)" }
         return value
     }
 
@@ -166,13 +160,14 @@ struct StatusHero: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
-        case .notSetUp:
-            Button { nav.showOnboarding = true } label: {
-                Text("Set up VPN").frame(maxWidth: .infinity)
+        case .notSetUp, .noProfile:
+            Button { nav.profileSheet = .add } label: {
+                Text("Add profile").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .tint(Color.wgAccentFill)
+            .accessibilityHint("Scan, paste or import the profile your hub printed.")
         case .notSelected, .otherBuild, .vpn:
             vpnToggle
         }
@@ -224,8 +219,9 @@ struct CheckRow: View {
 }
 
 /// A label and its value: side by side when they fit on one line, otherwise stacked (always at
-/// accessibility text sizes and for long values such as identifiers). The value is selectable,
-/// and VoiceOver offers a Copy action, since the combined element hides the selection.
+/// accessibility text sizes, for long values such as identifiers, and for values of several lines, which
+/// the one-line side-by-side row would cut to their first line). The value is selectable, and VoiceOver
+/// offers a Copy action, since the combined element hides the selection.
 struct KeyValueRow: View {
     let key: String
     let value: String
@@ -233,15 +229,19 @@ struct KeyValueRow: View {
     var stacked = false
     /// A second value line, e.g. "in 6 days" under an expiry date.
     var secondary: String?
+    /// What VoiceOver says for the value when the text reads badly aloud ("12 s ago").
+    var spokenValue: String?
 
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    init(_ key: String, _ value: String, mono: Bool = false, stacked: Bool = false, secondary: String? = nil) {
+    init(_ key: String, _ value: String, mono: Bool = false, stacked: Bool = false, secondary: String? = nil,
+         spokenValue: String? = nil) {
         self.key = key
         self.value = value
         self.mono = mono
-        self.stacked = stacked
+        self.stacked = stacked || value.contains("\n")
         self.secondary = secondary
+        self.spokenValue = spokenValue
     }
 
     var body: some View {
@@ -291,6 +291,7 @@ struct KeyValueRow: View {
             .font(valueFont)
             .foregroundStyle(.secondary)
             .textSelection(.enabled)
+            .accessibilityLabel(spokenValue.map { Text($0) } ?? Text(value))
     }
 
     private func secondaryText(_ text: String) -> some View {

@@ -12,8 +12,8 @@ if [ ! -x "$XTOOL" ]; then
     echo "error: patched xtool not found at $XTOOL (set XTOOL=...)" >&2
     exit 1
 fi
-if [ ! -f CWgmeshProbe.xcframework/ios-arm64/libwgm_probe.a ]; then
-    echo "error: CWgmeshProbe.xcframework missing; run rust-probe/build-ios.sh first" >&2
+if [ ! -f CWgmeshSpoke.xcframework/ios-arm64/libwgm_spoke.a ]; then
+    echo "error: CWgmeshSpoke.xcframework missing; run spoke-engine/build-ios.sh first" >&2
     exit 1
 fi
 # The installed Darwin SDK was built by an older xtool. Unpatched 1.24 would re-install it from an

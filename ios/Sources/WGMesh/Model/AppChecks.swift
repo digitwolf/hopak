@@ -28,13 +28,13 @@ extension TunnelModel {
     }
 
     private var profileCheck: Check {
-        let title = "Signing profile"
+        let title = "Provisioning profile"
         guard let profile = launch.profile else {
-            return Check(id: "app.profile", title: title, level: .warning, detail: "No profile embedded.", raw: nil)
+            return Check(id: "app.profile", title: title, level: .warning, detail: "No provisioning profile embedded.", raw: nil)
         }
         guard let expiry = profile.expirationDate else {
             return Check(id: "app.profile", title: title, level: .warning,
-                         detail: "No expiry date found in the profile.", raw: nil)
+                         detail: "No expiry date found in the provisioning profile.", raw: nil)
         }
         let raw = ISO8601DateFormatter().string(from: expiry)
         let relative = expiry.formatted(.relative(presentation: .named))
@@ -56,8 +56,8 @@ extension TunnelModel {
         let ok = granted.contains("packet-tunnel-provider")
         return Check(
             id: "app.entitlement", title: "VPN entitlement", level: ok ? .passed : .failed,
-            detail: ok ? "The app’s profile allows a packet tunnel."
-                : "The app’s profile lacks the packet-tunnel entitlement.",
+            detail: ok ? "The app’s provisioning profile allows a packet tunnel."
+                : "The app’s provisioning profile lacks the packet-tunnel entitlement.",
             raw: granted.isEmpty ? nil : granted.joined(separator: ", ")
         )
     }
@@ -69,7 +69,7 @@ extension TunnelModel {
         case .loading:
             (level, detail) = (.notRun, "Checking…")
         case .missing:
-            (level, detail) = (.info, "Not installed. Set it up on the Status tab.")
+            (level, detail) = (.info, "Not installed. Add a profile on the Status tab.")
         case .failed(let message):
             (level, detail) = (.failed, "Couldn’t read the VPN configuration: \(message)")
         // Same precedence as the Status hero: build mismatch first.
