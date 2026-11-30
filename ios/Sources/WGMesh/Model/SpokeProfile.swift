@@ -66,8 +66,11 @@ struct SpokeProfile: Codable, Sendable, Equatable {
 /// The profile as the Status and Settings tabs show it, from either source: the extension's `ProfileInfo`
 /// while its report is current (it parsed and resolved the text), or the app's saved `SpokeProfile`.
 struct ProfileFacts: Equatable {
+    /// The endpoint in use: the one the owner set in wgmesh, else the profile's.
     var endpoint: String
     var endpointHost: String
+    /// The profile's own endpoint when the owner set another in wgmesh; nil when `endpoint` is the profile's.
+    var profileEndpoint: String?
     /// The address the engine sends to ("[64:ff9b::cb00:7107]:51820" on NAT64); nil until resolved.
     var resolvedEndpoint: String?
     var addresses: [String]
@@ -81,9 +84,16 @@ struct ProfileFacts: Equatable {
     var hasPresharedKey: Bool
     var importedAt: Date?
 
-    init(_ profile: SpokeProfile) {
-        endpoint = profile.endpoint
-        endpointHost = profile.endpointHost
+    init(_ profile: SpokeProfile, endpointOverride: String?) {
+        if let endpointOverride {
+            endpoint = endpointOverride
+            endpointHost = Self.host(of: endpointOverride)
+            profileEndpoint = profile.endpoint
+        } else {
+            endpoint = profile.endpoint
+            endpointHost = profile.endpointHost
+            profileEndpoint = nil
+        }
         resolvedEndpoint = nil
         addresses = profile.addressesWithoutPrefix
         meshPrefixes = profile.allowedIPs
@@ -98,6 +108,7 @@ struct ProfileFacts: Equatable {
     init(_ info: ProfileInfo, savedImport: Date?) {
         endpoint = info.endpoint
         endpointHost = Self.host(of: info.endpoint)
+        profileEndpoint = info.profileEndpoint
         resolvedEndpoint = info.resolvedEndpoint
         addresses = info.addresses.map(SpokeProfile.stripHostPrefix)
         meshPrefixes = info.allowedIPs
@@ -414,86 +425,88 @@ enum ProfileParser {
     }
 }
 
-// MARK: - Addresses
+// MARK: - Endpoint override
 
-/// IP literals, prefixes and endpoints, read with `inet_pton` as the engine reads them with Rust's parsers.
-enum IPText {
-    struct Cidr {
-        let bytes: [UInt8]
-        let prefix: Int
-        let text: String
-    }
+/// The endpoint the owner types in place of the profile's: checked with the engine's rules (`IPText.endpoint`),
+/// with a sentence that says what to fix when it fails.
+enum EndpointInput {
+    static let example = "home.example.net:51820"
 
-    static func v4(_ text: String) -> [UInt8]? {
-        var addr = in_addr()
-        guard inet_pton(AF_INET, text, &addr) == 1 else { return nil }
-        return withUnsafeBytes(of: &addr) { Array($0) }
-    }
-
-    static func v6(_ text: String) -> [UInt8]? {
-        var addr = in6_addr()
-        guard inet_pton(AF_INET6, text, &addr) == 1 else { return nil }
-        return withUnsafeBytes(of: &addr) { Array($0) }
-    }
-
-    /// `addr/prefix` or a bare address (a host prefix). With `network`, the host bits must be zero.
-    static func cidr(_ text: String, network: Bool) -> Cidr? {
-        let parts = text.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        let address = parts[0].trimmingCharacters(in: .whitespaces)
-        guard let bytes = v4(address) ?? v6(address) else { return nil }
-        let max = bytes.count * 8
-        var prefix = max
-        if parts.count == 2 {
-            let p = parts[1].trimmingCharacters(in: .whitespaces)
-            guard !p.isEmpty, p.count <= 3, p.utf8.allSatisfy({ (48...57).contains($0) }), let n = Int(p), n <= max
-            else { return nil }
-            prefix = n
+    /// The endpoint as the configuration stores it (trimmed, host in lower case), or why it isn't one.
+    static func check(_ raw: String) -> Result<String, ProfileProblem> {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = IPText.endpoint(text) {
+            return .success(IPText.endpointText(host: parsed.host.lowercased(), port: parsed.port))
         }
-        if network {
-            for bit in prefix..<max where bytes[bit / 8] & (0x80 >> UInt8(bit % 8)) != 0 {
-                return nil
+        return .failure(ProfileProblem(problem(text)))
+    }
+
+    /// The override to save for `endpoint`: nil when it is the profile's own.
+    static func override(_ endpoint: String, profile: SpokeProfile) -> String? {
+        endpoint.caseInsensitiveCompare(profile.endpoint) == .orderedSame ? nil : endpoint
+    }
+
+    /// A note for an endpoint that passes the check but cannot work: an address inside the mesh, which the
+    /// tunnel carries, so the tunnel can't be reached through it. Never blocks saving.
+    static func meshNote(_ raw: String, profile: SpokeProfile) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host = IPText.endpoint(text)?.host, let address = IPText.cidr(host, network: false) else {
+            return nil
+        }
+        // The profile's AllowedIPs all lie in these ranges (the parser checks), so this covers them too.
+        guard IPText.inMeshRange(address) else { return nil }
+        let advice = "Use its public name or address, such as \(example)."
+        if let hub = profile.hubAddress, (IPText.v4(hub) ?? IPText.v6(hub)) == address.bytes {
+            return "That’s the hub’s address inside the mesh. " + advice
+        }
+        return "That address is inside the mesh, so the tunnel can’t use it to reach your hub. " + advice
+    }
+
+    private static func problem(_ text: String) -> String {
+        let general = "Enter the hub’s name or address and its port, such as \(example)."
+        if text.isEmpty { return general }
+        // A web address, such as a URL suggestion: it has a scheme, which an endpoint has none of.
+        if let separator = text.range(of: "://") {
+            let scheme = text[..<separator.lowerBound]
+            let shown = !scheme.isEmpty && scheme.count <= 10 && scheme.allSatisfy(\.isLetter)
+                ? "\(scheme)://" : "the part up to ://"
+            return "Leave out \(shown) and enter only the name and port, such as \(example)."
+        }
+        let host: Substring
+        let port: Substring?
+        if text.hasPrefix("[") {
+            guard let close = text.firstIndex(of: "]") else {
+                return "Close the IPv6 address with ], then add the port, such as [2001:db8::7]:51820."
+            }
+            host = text[text.index(after: text.startIndex)..<close]
+            let rest = text[text.index(after: close)...]
+            guard IPText.v6(String(host)) != nil else {
+                return "That isn’t an IPv6 address. Only an IPv6 address goes in brackets."
+            }
+            if rest.isEmpty {
+                port = nil
+            } else if rest.hasPrefix(":") {
+                port = rest.dropFirst()
+            } else {
+                return "After the ], add a colon and the port, such as [2001:db8::7]:51820."
+            }
+        } else if text.filter({ $0 == ":" }).count > 1 {
+            return "Put an IPv6 address in brackets, then the port, such as [2001:db8::7]:51820."
+        } else {
+            if let colon = text.lastIndex(of: ":") {
+                host = text[..<colon]
+                port = text[text.index(after: colon)...]
+            } else {
+                host = Substring(text)
+                port = nil
+            }
+            guard IPText.v4(String(host)) != nil || IPText.isDNSName(String(host)) else {
+                return "That isn’t a host name or an IP address. A name has letters, digits, hyphens and dots, "
+                    + "such as home.example.net."
             }
         }
-        return Cidr(bytes: bytes, prefix: prefix, text: "\(address)/\(prefix)")
-    }
-
-    /// Inside 100.64.0.0/10 (where mesh4 lives) or fc00::/7 (where the ULA lives).
-    static func inMeshRange(_ cidr: Cidr) -> Bool {
-        if cidr.bytes.count == 4 {
-            return cidr.prefix >= 10 && cidr.bytes[0] == 100 && cidr.bytes[1] & 0xC0 == 64
-        }
-        return cidr.prefix >= 7 && cidr.bytes[0] & 0xFE == 0xFC
-    }
-
-    /// `a.b.c.d:port`, `[v6]:port` or `name:port`; the host comes back without brackets.
-    static func endpoint(_ text: String) -> (host: String, port: UInt16)? {
-        let host: String
-        let portText: Substring
-        if text.hasPrefix("[") {
-            guard let close = text.range(of: "]:") else { return nil }
-            host = String(text[text.index(after: text.startIndex)..<close.lowerBound])
-            guard v6(host) != nil else { return nil }
-            portText = text[close.upperBound...]
-        } else {
-            guard let colon = text.lastIndex(of: ":") else { return nil }
-            host = String(text[..<colon])
-            guard !host.contains(":"), v4(host) != nil || isDNSName(host) else { return nil }
-            portText = text[text.index(after: colon)...]
-        }
-        guard !portText.isEmpty, portText.count <= 5, portText.utf8.allSatisfy({ (48...57).contains($0) }),
-              let port = UInt16(portText), port != 0 else { return nil }
-        return (host, port)
-    }
-
-    /// Labels of letters, digits and `-`, and a last label that is not all digits (config.rs `is_dns_name`).
-    static func isDNSName(_ name: String) -> Bool {
-        let trimmed = name.hasSuffix(".") ? String(name.dropLast()) : name
-        guard !trimmed.isEmpty, trimmed.utf8.count <= 253 else { return false }
-        let labels = trimmed.split(separator: ".", omittingEmptySubsequences: false)
-        if let last = labels.last, last.utf8.allSatisfy({ (48...57).contains($0) }) { return false }
-        return labels.allSatisfy { label in
-            !label.isEmpty && label.utf8.count <= 63 && !label.hasPrefix("-") && !label.hasSuffix("-")
-                && label.utf8.allSatisfy { $0 == 45 || (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
-        }
+        guard let port else { return "Add the port after a colon, such as \(example)." }
+        guard IPText.isPort(port) else { return "The port must be a number from 1 to 65535." }
+        return general
     }
 }

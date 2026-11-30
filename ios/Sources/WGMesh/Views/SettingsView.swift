@@ -16,6 +16,7 @@ struct SettingsView: View {
     @EnvironmentObject private var model: TunnelModel
     @EnvironmentObject private var nav: RootNavigation
     @StateObject private var ui = SettingsUIState()
+    @StateObject private var endpointEditor = EndpointEditor()
     /// Set on removal too, so a deliberate removal does not bring the welcome back at next launch.
     @AppStorage("onboarding.done") private var onboardingDone = false
 
@@ -36,14 +37,29 @@ struct SettingsView: View {
             ToolbarItem(placement: .topBarTrailing) { StatusPill() }
         }
         .sensoryFeedback(.success, trigger: model.reinstallCount)
+        // Another profile (replaced, or removed and added again) starts with the field closed, so the old
+        // hub's text can't be applied to it.
+        .onChange(of: Self.profileIdentity(model.profile)) { _, _ in endpointEditor.close() }
+    }
+
+    /// What tells one hub's profile for this device from another. Not the whole profile: its import date
+    /// loses its fraction of a second when the configuration is read back, which is no new profile. A
+    /// replacement with the same hub and addresses closes the field from the Replace button instead.
+    private static func profileIdentity(_ profile: SpokeProfile?) -> String? {
+        profile.map { "\($0.peerPublicKey) \($0.addresses.joined(separator: ","))" }
     }
 
     // MARK: Profile
 
     private var profileSection: some View {
         Section {
-            if let facts = model.profileFacts, model.profile != nil {
-                KeyValueRow("Endpoint", facts.endpoint, mono: true)
+            if let facts = model.profileFacts, let profile = model.profile {
+                // The saved endpoint, which the next start uses; the Status tab shows the running one.
+                EndpointRows(editor: endpointEditor, profile: profile, current: model.endpointOverride,
+                             disabled: model.isBusy) { value in
+                    await model.setEndpointOverride(value)
+                }
+                endpointChangeRows
                 KeyValueRow(facts.addresses.count == 1 ? "Address" : "Addresses",
                             facts.addresses.joined(separator: "\n"), mono: true)
                 KeyValueRow("Mesh", facts.meshPrefixes.joined(separator: "\n"), mono: true)
@@ -60,6 +76,7 @@ struct SettingsView: View {
                     KeyValueRow("This device’s public key", key, mono: true, stacked: true)
                 }
                 Button {
+                    endpointEditor.close()
                     nav.profileSheet = .replace
                 } label: {
                     Label("Replace profile", systemImage: "arrow.triangle.2.circlepath")
@@ -81,10 +98,38 @@ struct SettingsView: View {
         }
     }
 
+    /// After the endpoint changed while connected: the tunnel still uses the old one until it reconnects.
+    @ViewBuilder
+    private var endpointChangeRows: some View {
+        if model.endpointChangePending {
+            Label {
+                if let running = model.runningEndpoint {
+                    Text("The tunnel still uses \(running). The new endpoint applies at the next connection.")
+                } else {
+                    Text("The new endpoint applies at the next connection.")
+                }
+            } icon: {
+                Image(systemName: "info.circle").foregroundStyle(.secondary)
+            }
+            .font(.footnote)
+            Button {
+                Task { await model.reconnect() }
+            } label: {
+                Label {
+                    Text("Reconnect now")
+                } icon: {
+                    if model.reconnecting { ProgressView() } else { Image(systemName: "arrow.clockwise") }
+                }
+            }
+            .disabled(model.isBusy)
+            .accessibilityHint("Disconnects briefly and connects again with the new endpoint.")
+        }
+    }
+
     @ViewBuilder
     private var profileFooter: some View {
         if model.profile != nil {
-            Text("The private key is kept only in the tunnel extension’s Keychain on this device; wgmesh never shows it. To move to a new profile, run sudo wgmesh admin spoke add on the hub again and replace this one.")
+            Text("Use your hub’s name as the endpoint if its address changes, for example a dynamic DNS name. The private key is kept only in the tunnel extension’s Keychain on this device; wgmesh never shows it. To move to a new profile, run sudo wgmesh admin spoke add on the hub again and replace this one.")
         } else if let removal = model.removal {
             Text(Self.removalText(removal))
         } else {

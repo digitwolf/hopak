@@ -86,7 +86,9 @@ struct RootView: View {
         let isPresented = Binding<Bool>(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })
         return lifecycle
             .sheet(item: $nav.profileSheet, onDismiss: { onboardingDone = true }) { (sheet: ProfileSheet) in
-                ProfileSetupView(start: sheet)
+                ProfileSetupView(start: sheet, previous: model.profile.flatMap { profile in
+                    model.endpointOverride.map { .init(hubKey: profile.peerPublicKey, endpoint: $0) }
+                })
                     .environmentObject(model)
                     .environmentObject(nav)
             }

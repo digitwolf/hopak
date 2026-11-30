@@ -20,7 +20,13 @@ struct SpokeSummary: Decodable, Sendable {
         let isIP: Bool
 
         /// As written in a profile: "home.example.net:51820" or "[2001:db8::7]:51820".
-        var text: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
+        var text: String { IPText.endpointText(host: host, port: port) }
+
+        init(host: String, port: UInt16, isIP: Bool) {
+            self.host = host
+            self.port = port
+            self.isIP = isIP
+        }
 
         enum CodingKeys: String, CodingKey {
             case host, port
@@ -94,9 +100,11 @@ struct SpokeSummary: Decodable, Sendable {
             + "routes \(allowedIPs.map(\.text).joined(separator: ", ")); MTU \(mtu)"
     }
 
-    /// The report's view of this profile.
-    func info(resolved: ResolvedEndpoint?, importedAt: Date?) -> ProfileInfo {
-        ProfileInfo(addresses: addresses.map(\.text), endpoint: endpoint?.text ?? "",
+    /// The report's view of this profile. `effective` is the endpoint in use, the owner's override when
+    /// `overridden`; the profile's own then goes in `profileEndpoint`.
+    func info(effective: Endpoint?, overridden: Bool, resolved: ResolvedEndpoint?, importedAt: Date?) -> ProfileInfo {
+        ProfileInfo(addresses: addresses.map(\.text), endpoint: (effective ?? endpoint)?.text ?? "",
+                    profileEndpoint: overridden ? endpoint?.text : nil,
                     resolvedEndpoint: resolved?.engineText, mtu: mtu, allowedIPs: allowedIPs.map(\.text),
                     peerPublicKey: peerPublicKey, publicKey: publicKey, persistentKeepalive: persistentKeepalive,
                     hasPresharedKey: hasPresharedKey, importedAt: importedAt)

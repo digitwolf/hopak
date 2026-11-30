@@ -90,6 +90,11 @@ final class TunnelModel: ObservableObject {
     @Published private(set) var installError: String?
     /// The public part of the profile, from the saved configuration; nil without one.
     @Published private(set) var profile: SpokeProfile?
+    /// The endpoint the owner set in place of the profile's ("home.example.net:51820"), saved next to the
+    /// profile in the configuration (`ExtensionProtocol.endpointOverrideKey`); nil when the profile's applies.
+    @Published private(set) var endpointOverride: String?
+    /// A reconnect the owner asked for, to apply a changed endpoint, is in flight.
+    @Published private(set) var reconnecting = false
     /// The configuration's `isOnDemandEnabled`.
     @Published private(set) var onDemandEnabled = false
     /// The side the Connect on demand toggle was just switched to, until the save ends.
@@ -130,9 +135,15 @@ final class TunnelModel: ObservableObject {
     /// whether on-demand comes back on once the tunnel is up.
     private struct PendingImport {
         let previous: SpokeProfile?
+        let previousOverride: String?
         let restoreOnDemand: Bool
     }
     private var pendingImport: PendingImport?
+    /// A reconnect turned on-demand off for its stop; it comes back on once the tunnel is up again.
+    private var reconnectRestoresOnDemand = false
+    /// The endpoint override saved before the first change during the connection that started at `date`:
+    /// the one that connection uses, for `endpointChangePending` while no current report says so.
+    private var connectionEndpoint: (date: Date, override: String?)?
     private let log = Logger(subsystem: Identifiers.logSubsystem, category: "app")
 
     init(launch: LaunchFacts) {
@@ -174,7 +185,34 @@ final class TunnelModel: ObservableObject {
         if reportIsCurrent, let info = report?.profile {
             return ProfileFacts(info, savedImport: profile?.importedAt)
         }
-        return profile.map(ProfileFacts.init)
+        return profile.map { ProfileFacts($0, endpointOverride: endpointOverride) }
+    }
+
+    /// The endpoint the next start uses: the owner's, else the profile's.
+    var savedEndpoint: String? {
+        profile == nil ? nil : endpointOverride ?? profile?.endpoint
+    }
+
+    /// The endpoint the connected tunnel uses, while a current report says so.
+    var runningEndpoint: String? {
+        reportIsCurrent ? report?.profile?.endpoint : nil
+    }
+
+    /// The tunnel is up on another endpoint than the saved one: it changed since the tunnel started. Compares
+    /// the owner's endpoint on both sides (the running one only when the report says it is one), so the
+    /// engine's and the app's spelling of the profile's own endpoint never count as a change.
+    var endpointChangePending: Bool {
+        guard status == .connected, profile != nil else { return false }
+        if reportIsCurrent, let info = report?.profile {
+            let running = info.isEndpointOverridden ? info.endpoint : nil
+            switch (running, endpointOverride) {
+            case (nil, nil): return false
+            case (let running?, let saved?): return running.caseInsensitiveCompare(saved) != .orderedSame
+            default: return true
+            }
+        }
+        guard let baseline = connectionEndpoint, baseline.date == connectedDate else { return false }
+        return baseline.override != endpointOverride
     }
 
     /// The plain-text diagnostics report, built when it is shared.
@@ -210,6 +248,7 @@ final class TunnelModel: ObservableObject {
             manager = all.first { Self.providerID(of: $0) == Identifiers.tunnelBundleID } ?? all.first
             setup = manager == nil ? .missing : .installed
             profile = manager.flatMap(Self.savedProfile)
+            endpointOverride = profile == nil ? nil : manager.flatMap(Self.savedOverride)
         case .failure(let error):
             setup = .failed(error.localizedDescription)
         }
@@ -240,7 +279,10 @@ final class TunnelModel: ObservableObject {
     ///
     /// Outcomes show inline on the confirmation page (`installDeclined`, `installError`); a rejection by the
     /// extension arrives later, as the disconnect error of the start. The text is wiped once handed over.
-    func importProfile(_ draft: ProfileDraft) async -> Bool {
+    ///
+    /// `endpointOverride` is the endpoint the owner set on the confirmation page (nil: the profile's); it is
+    /// saved with the configuration, never written into the profile text.
+    func importProfile(_ draft: ProfileDraft, endpointOverride override: String?) async -> Bool {
         beginOperation()
         defer {
             importPhase = nil
@@ -258,6 +300,7 @@ final class TunnelModel: ObservableObject {
             return false
         }
         let previous = profile
+        let previousOverride = endpointOverride
         let restoreOnDemand = manager?.isOnDemandEnabled ?? false
         var imported = draft.profile
         imported.importedAt = .now
@@ -268,7 +311,7 @@ final class TunnelModel: ObservableObject {
             stopRequested = true
             attempt = .none
         }
-        configure(target, profile: imported)
+        configure(target, profile: imported, endpointOverride: override)
         target.isOnDemandEnabled = false
         importPhase = .saving
         do {
@@ -297,6 +340,8 @@ final class TunnelModel: ObservableObject {
         manager = target
         setup = .installed
         profile = imported
+        endpointOverride = override
+        connectionEndpoint = nil
         onDemandEnabled = false
         removal = nil
         refreshStatus()
@@ -316,7 +361,7 @@ final class TunnelModel: ObservableObject {
                 // A start now would not reach the extension; keep the draft for another try.
                 stopRequested = false
                 installError = "the running tunnel didn’t stop within 10 seconds. Try again."
-                await restoreProfile(previous, onDemand: restoreOnDemand)
+                await restoreProfile(previous, override: previousOverride, onDemand: restoreOnDemand)
                 return false
             }
         }
@@ -325,7 +370,8 @@ final class TunnelModel: ObservableObject {
         stopRequested = false
         attempt = .starting
         importPhase = .starting
-        pendingImport = PendingImport(previous: previous, restoreOnDemand: restoreOnDemand)
+        pendingImport = PendingImport(previous: previous, previousOverride: previousOverride,
+                                      restoreOnDemand: restoreOnDemand)
         do {
             try await start(target, options: [ExtensionProtocol.profileOptionKey: option])
         } catch {
@@ -334,11 +380,11 @@ final class TunnelModel: ObservableObject {
             pendingImport = nil
             attempt = .none
             installError = Self.message(for: error)
-            await restoreProfile(previous, onDemand: restoreOnDemand)
+            await restoreProfile(previous, override: previousOverride, onDemand: restoreOnDemand)
             return false
         }
         draft.secret.wipe()
-        log.notice("wgmesh profile handed to the extension for \(imported.endpoint, privacy: .public)")
+        log.notice("wgmesh profile handed to the extension for \(override ?? imported.endpoint, privacy: .public)")
         return true
     }
 
@@ -417,6 +463,7 @@ final class TunnelModel: ObservableObject {
             endOperation()
         }
         pendingImport = nil
+        reconnectRestoresOnDemand = false
         var outcome = RemovalOutcome.keptInExtension
         if status == .connected {
             outcome = .notConfirmed
@@ -437,6 +484,8 @@ final class TunnelModel: ObservableObject {
             self.manager = nil
             setup = .missing
             profile = nil
+            endpointOverride = nil
+            connectionEndpoint = nil
             onDemandEnabled = false
             removal = outcome
             status = .invalid
@@ -498,6 +547,118 @@ final class TunnelModel: ObservableObject {
         return failure?.tunnelFailure == .forgotten ? .deleted : .notConfirmed
     }
 
+    // MARK: Endpoint
+
+    /// Saves the endpoint the owner set in Settings (nil: the profile's own again) in the configuration's
+    /// `providerConfiguration`, which the extension reads at its next start. Only the existing protocol's
+    /// endpoint fields change: a full `save` would also select wgmesh over another VPN. A running tunnel
+    /// keeps its endpoint until it reconnects (`reconnect()`). True when saved.
+    func setEndpointOverride(_ value: String?) async -> Bool {
+        // Already saved: nothing to change, and the tunnel's endpoint is not affected.
+        if value == endpointOverride { return true }
+        guard let manager, let profile,
+              let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return false }
+        // The endpoint the connection that is up started with, before its first change.
+        if status == .connected, let since = connectedDate, connectionEndpoint?.date != since {
+            connectionEndpoint = (since, endpointOverride)
+        }
+        beginOperation()
+        defer { endOperation() }
+        // Saving may stop a running tunnel; that stop is expected, not a failure to report.
+        let wasOn = status.isOn
+        let previousAttempt = attempt
+        if wasOn {
+            stopRequested = true
+            attempt = .none
+        }
+        let oldConfiguration = proto.providerConfiguration
+        let oldServer = proto.serverAddress
+        var configuration = oldConfiguration ?? [:]
+        if let value {
+            configuration[ExtensionProtocol.endpointOverrideKey] = value
+        } else {
+            configuration.removeValue(forKey: ExtensionProtocol.endpointOverrideKey)
+        }
+        proto.providerConfiguration = configuration
+        proto.serverAddress = Self.serverAddress(profile: profile, endpointOverride: value)
+        manager.protocolConfiguration = proto
+        var saved = false
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            endpointOverride = value
+            saved = true
+        } catch {
+            proto.providerConfiguration = oldConfiguration
+            proto.serverAddress = oldServer
+            manager.protocolConfiguration = proto
+            try? await manager.loadFromPreferences()
+            alert = AppAlert(title: "Couldn’t change the endpoint", message: Self.message(for: error))
+        }
+        refreshStatus()
+        if wasOn && status.isOn {
+            // The tunnel stayed up (on the endpoint it started with), or its start goes on.
+            stopRequested = false
+            attempt = status == .connected ? .up : previousAttempt
+        }
+        if saved {
+            let text = endpointChangePending
+                ? "Endpoint saved. It applies at the next connection."
+                : "Endpoint saved."
+            AccessibilityNotification.Announcement(text).post()
+        }
+        return saved
+    }
+
+    /// Stops the tunnel and starts it again without options, so the extension reads the stored profile and
+    /// the saved endpoint. On-demand goes off for the stop, so iOS doesn't start the tunnel first, and comes
+    /// back on once the tunnel is up.
+    func reconnect() async {
+        guard let manager, status == .connected else { return }
+        beginOperation()
+        reconnecting = true
+        defer {
+            reconnecting = false
+            endOperation()
+        }
+        let restore = manager.isOnDemandEnabled
+        if restore {
+            do {
+                try await saveOnDemand(manager, false)
+            } catch {
+                alert = AppAlert(title: "Couldn’t reconnect", message: Self.message(for: error))
+                return
+            }
+        }
+        stopRequested = true
+        attempt = .none
+        manager.connection.stopVPNTunnel()
+        await waitUntilStopped(manager)
+        // Settles the status now, so the stop's notification cannot pass for a failed start below.
+        refreshStatus()
+        let after = manager.connection.status
+        guard after == .disconnected || after == .invalid else {
+            stopRequested = false
+            alert = AppAlert(title: "Couldn’t reconnect", message: "The tunnel didn’t stop within 10 seconds. Try again.")
+            if restore { await setOnDemand(true, announce: false) }
+            return
+        }
+        lastStopReason = nil
+        stopRequested = false
+        attempt = .starting
+        reconnectRestoresOnDemand = restore
+        do {
+            // No options: the extension reads the profile from its Keychain and the endpoint from the
+            // configuration.
+            try await start(manager, options: nil)
+        } catch {
+            attempt = .none
+            reconnectRestoresOnDemand = false
+            alert = AppAlert(title: "Couldn’t reconnect", message: Self.message(for: error))
+            if restore { await setOnDemand(true, announce: false) }
+        }
+    }
+
     // MARK: Tunnel
 
     /// The VPN toggle: shows the requested side at once, then starts or stops the tunnel.
@@ -552,6 +713,7 @@ final class TunnelModel: ObservableObject {
         stopRequested = true
         attempt = .none
         pendingImport = nil
+        reconnectRestoresOnDemand = false
         guard let manager else {
             requestedOn = nil
             return
@@ -703,13 +865,18 @@ final class TunnelModel: ObservableObject {
 
     /// Everything but `isOnDemandEnabled`, which only the toggle, an import and the off switch change, so
     /// that a repair or a reinstall keeps it. The server address is the endpoint's host, which iOS Settings
-    /// shows; the profile's public part rides in `providerConfiguration`.
-    private func configure(_ m: NETunnelProviderManager, profile: SpokeProfile?) {
+    /// shows; the profile's public part and the owner's endpoint ride in `providerConfiguration`.
+    private func configure(_ m: NETunnelProviderManager, profile: SpokeProfile?, endpointOverride: String?) {
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = Identifiers.tunnelBundleID
-        proto.serverAddress = profile?.endpointHost ?? "wgmesh"
+        proto.serverAddress = profile.map { Self.serverAddress(profile: $0, endpointOverride: endpointOverride) }
+            ?? "wgmesh"
         if let profile, let data = try? JSONEncoder.profile.encode(profile) {
-            proto.providerConfiguration = [ExtensionProtocol.profileSummaryKey: data]
+            var configuration: [String: Any] = [ExtensionProtocol.profileSummaryKey: data]
+            if let endpointOverride {
+                configuration[ExtensionProtocol.endpointOverrideKey] = endpointOverride
+            }
+            proto.providerConfiguration = configuration
         }
         m.protocolConfiguration = proto
         m.localizedDescription = "wgmesh"
@@ -717,8 +884,13 @@ final class TunnelModel: ObservableObject {
         m.onDemandRules = [Self.onDemandRule()]
     }
 
+    /// The host iOS Settings shows for the configuration: the owner's endpoint's, else the profile's.
+    private static func serverAddress(profile: SpokeProfile, endpointOverride: String?) -> String {
+        endpointOverride.flatMap(IPText.endpoint)?.host ?? profile.endpointHost
+    }
+
     private func save(_ m: NETunnelProviderManager) async throws {
-        configure(m, profile: profile)
+        configure(m, profile: profile, endpointOverride: endpointOverride)
         try await m.saveToPreferences()
         try await m.loadFromPreferences()
     }
@@ -747,6 +919,13 @@ final class TunnelModel: ObservableObject {
         guard let proto = m.protocolConfiguration as? NETunnelProviderProtocol,
               let data = proto.providerConfiguration?[ExtensionProtocol.profileSummaryKey] as? Data else { return nil }
         return try? JSONDecoder.profile.decode(SpokeProfile.self, from: data)
+    }
+
+    /// The owner's endpoint saved with the configuration, when it is one the extension accepts.
+    private static func savedOverride(of m: NETunnelProviderManager) -> String? {
+        let configuration = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        guard case .valid(let host, let port) = ExtensionProtocol.endpointOverride(in: configuration) else { return nil }
+        return IPText.endpointText(host: host, port: port)
     }
 
     /// Starts the tunnel, repairing a stale or disabled configuration once. `options` carries a new
@@ -850,6 +1029,10 @@ final class TunnelModel: ObservableObject {
                 pendingImport = nil
                 if pending.restoreOnDemand { Task { await restoreOnDemand() } }
             }
+            if reconnectRestoresOnDemand {
+                reconnectRestoresOnDemand = false
+                Task { await restoreOnDemand() }
+            }
             Task { await refreshReport() }
             if userStarted {
                 userConnectCount += 1
@@ -858,6 +1041,8 @@ final class TunnelModel: ObservableObject {
         case .disconnected:
             guard wasLive else { break }
             requestedOn = nil
+            let reconnectOnDemand = reconnectRestoresOnDemand
+            reconnectRestoresOnDemand = false
             let pending = pendingImport
             pendingImport = nil
             let failedAttempt = stopRequested ? Attempt.none : attempt
@@ -866,13 +1051,17 @@ final class TunnelModel: ObservableObject {
             stopRequested = false
             if announce { AccessibilityNotification.Announcement("Disconnected").post() }
             if failedAttempt != .none, let connection = manager?.connection {
-                Task { await reportDisconnect(of: connection, during: failedAttempt, pending: pending) }
+                Task {
+                    await reportDisconnect(of: connection, during: failedAttempt, pending: pending,
+                                           reconnectOnDemand: reconnectOnDemand)
+                }
             }
         case .invalid:
             // Another VPN took over or the configuration went away: nothing is in flight now.
             if wasLive { requestedOn = nil }
             attempt = .none
             stopRequested = false
+            reconnectRestoresOnDemand = false
         default:
             break
         }
@@ -886,7 +1075,11 @@ final class TunnelModel: ObservableObject {
     /// profile (`TunnelFailure.afterStore`); otherwise the previous one goes back. Without an import, an
     /// extension that has no profile for this configuration clears the saved summary, so the Status tab
     /// offers the import; a stored profile it rejects on an on-demand start turns on-demand off.
-    private func reportDisconnect(of connection: NEVPNConnection, during phase: Attempt, pending: PendingImport?) async {
+    ///
+    /// `reconnectOnDemand`: the start was a reconnect that turned on-demand off for its stop; on-demand comes
+    /// back unless the failure is one no retry can fix.
+    private func reportDisconnect(of connection: NEVPNConnection, during phase: Attempt, pending: PendingImport?,
+                                  reconnectOnDemand: Bool = false) async {
         let failure = await Self.lastDisconnectError(of: connection)
         if let failure {
             lastFailure = failure.note(userStarted: phase == .starting, duringStart: phase != .up)
@@ -901,10 +1094,14 @@ final class TunnelModel: ObservableObject {
                 break
             }
         }
+        if reconnectOnDemand, failure?.tunnelFailure != .noProfile, failure?.tunnelFailure != .invalidProfile {
+            await restoreOnDemand()
+        }
         if let pending {
             let stored = failure?.tunnelFailure.map(TunnelFailure.afterStore.contains) ?? false
             if !stored {
-                await restoreProfile(pending.previous, onDemand: pending.restoreOnDemand)
+                await restoreProfile(pending.previous, override: pending.previousOverride,
+                                     onDemand: pending.restoreOnDemand)
             } else if pending.restoreOnDemand {
                 await restoreOnDemand()
             }
@@ -961,6 +1158,7 @@ final class TunnelModel: ObservableObject {
         beginOperation()
         defer { endOperation() }
         profile = nil
+        endpointOverride = nil
         manager.isOnDemandEnabled = false
         do {
             try await save(manager)
@@ -972,12 +1170,13 @@ final class TunnelModel: ObservableObject {
 
     /// Puts the previous profile summary, and on-demand as it was, back after an import that did not reach
     /// the extension or that the extension rejected.
-    private func restoreProfile(_ previous: SpokeProfile?, onDemand: Bool) async {
+    private func restoreProfile(_ previous: SpokeProfile?, override: String?, onDemand: Bool) async {
         // A removal in flight wins: saving now would bring the configuration back.
         guard let manager, !removing else { return }
         beginOperation()
         defer { endOperation() }
         profile = previous
+        endpointOverride = previous == nil ? nil : override
         manager.isOnDemandEnabled = onDemand && previous != nil
         do {
             try await save(manager)

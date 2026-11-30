@@ -152,12 +152,19 @@ private struct ConnectionCard: View {
     }
 
     /// The endpoint as written, with the address the engine sends to under it when it differs (a resolved
-    /// name, or a NAT64-synthesised address on IPv6-only cellular).
+    /// name, or a NAT64-synthesised address on IPv6-only cellular), and whether it was set in wgmesh rather
+    /// than taken from the profile.
     private var endpointRow: some View {
         let resolved = model.report?.engine?.endpoint ?? facts.resolvedEndpoint
         let shown = model.status == .connected && model.reportIsCurrent ? resolved : nil
-        return KeyValueRow("Endpoint", facts.endpoint, mono: true,
-                           secondary: shown.flatMap { $0 == facts.endpoint ? nil : "Resolved to \($0)" })
+        let address = shown.flatMap { $0 == facts.endpoint ? nil : $0 }
+        let secondary: String? = switch (facts.profileEndpoint != nil, address) {
+        case (true, let address?): "Set in wgmesh, resolved to \(address)"
+        case (true, nil): "Set in wgmesh"
+        case (false, let address?): "Resolved to \(address)"
+        case (false, nil): nil
+        }
+        return KeyValueRow("Endpoint", facts.endpoint, mono: true, secondary: secondary)
     }
 
     private static func bytes(_ count: UInt64) -> String {

@@ -41,6 +41,13 @@ enum ReportText {
         lines.append("Profile")
         if let facts = model.profileFacts {
             lines.append(pad("Endpoint") + facts.endpoint)
+            if let original = facts.profileEndpoint {
+                lines.append(pad("Set in wgmesh") + "yes, the profile has \(original)")
+            }
+            // Changed while connected: the next start uses this one, not the one the tunnel started with.
+            if model.endpointChangePending, let next = model.savedEndpoint {
+                lines.append(pad("Next start") + next + (model.endpointOverride == nil ? " (the profile’s)" : " (set in wgmesh)"))
+            }
             // Only for the connection that is up: an older report may belong to another profile.
             if model.reportIsCurrent, let resolved = model.report?.engine?.endpoint ?? facts.resolvedEndpoint {
                 lines.append(pad("Resolved") + resolved)

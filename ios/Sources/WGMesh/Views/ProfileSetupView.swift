@@ -21,9 +21,31 @@ final class ProfileFlow: ObservableObject {
     /// Why the last text was not a profile; shown on the page it came from.
     @Published var problem: String?
     @Published var showFileImporter = false
+    /// The endpoint the owner set on the confirmation page in place of the profile's; nil for the profile's.
+    /// Saved with the configuration, never written into the profile text.
+    @Published var endpointOverride: String?
+    let endpointEditor = EndpointEditor()
+    /// The endpoint the owner set for the profile being replaced, with that profile's hub key; fixed when
+    /// the sheet opens, like `replacing`.
+    let previous: PreviousEndpoint?
 
-    init(replacing: Bool) {
+    struct PreviousEndpoint {
+        let hubKey: String
+        let endpoint: String
+    }
+
+    init(replacing: Bool, previous: PreviousEndpoint?) {
         self.replacing = replacing
+        self.previous = replacing ? previous : nil
+    }
+
+    /// The previous endpoint, for a profile of the same hub (the same gateway key) that names another one:
+    /// the hub writes the same fixed address into every profile, so a new one from it needs the owner's
+    /// endpoint just as much.
+    func previousEndpoint(for profile: SpokeProfile) -> String? {
+        guard let previous, previous.hubKey == profile.peerPublicKey,
+              EndpointInput.override(previous.endpoint, profile: profile) != nil else { return nil }
+        return previous.endpoint
     }
 
     /// Parses the text and, when it is a profile, moves on to the confirmation page in place of the
@@ -37,9 +59,15 @@ final class ProfileFlow: ObservableObject {
         }
         draft?.secret.wipe()
         draft = nil
+        // A new draft starts from its own endpoint, or the one kept from the profile it replaces.
+        endpointOverride = nil
+        endpointEditor.close()
         switch ProfileDraft.make(secret, source: source) {
         case .success(let made):
             draft = made
+            // A replacement from the same hub keeps the endpoint the owner set; the page says so and offers
+            // the profile's own.
+            endpointOverride = previousEndpoint(for: made.profile)
             problem = nil
             if let last = path.last, last == .scan || last == .paste { path.removeLast() }
             path.append(.confirm)
@@ -91,9 +119,9 @@ struct ProfileSetupView: View {
     @EnvironmentObject private var model: TunnelModel
     @StateObject private var flow: ProfileFlow
 
-    init(start: ProfileSheet) {
+    init(start: ProfileSheet, previous: ProfileFlow.PreviousEndpoint?) {
         self.start = start
-        _flow = StateObject(wrappedValue: ProfileFlow(replacing: start == .replace))
+        _flow = StateObject(wrappedValue: ProfileFlow(replacing: start == .replace, previous: previous))
     }
 
     /// `.conf` has no system type; the picker also offers plain text.
@@ -308,10 +336,11 @@ struct ConfirmProfilePage: View {
     private func content(_ draft: ProfileDraft) -> some View {
         let profile = draft.profile
         let replacing = flow.replacing
+        let host = flow.endpointOverride.map(ProfileFacts.host(of:)) ?? profile.endpointHost
         return List {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Connect to \(profile.endpointHost)")
+                    Text("Connect to \(host)")
                         .font(.title2.bold())
                         .accessibilityAddTraits(.isHeader)
                     if let hub = profile.hubAddress {
@@ -337,12 +366,18 @@ struct ConfirmProfilePage: View {
             }
 
             Section {
-                KeyValueRow("Endpoint", profile.endpoint, mono: true)
+                EndpointRows(editor: flow.endpointEditor, profile: profile, current: flow.endpointOverride,
+                             suggestion: flow.previousEndpoint(for: profile), disabled: model.isBusy) { value in
+                    flow.endpointOverride = value
+                    return true
+                }
                 if let hub = profile.hubAddress {
                     KeyValueRow("Hub address", hub, mono: true)
                 }
             } header: {
                 Text("Hub")
+            } footer: {
+                Text("Use your hub’s name if its address changes, for example a dynamic DNS name. wgmesh keeps it with the VPN configuration; the profile isn’t changed.")
             }
 
             Section {
@@ -385,8 +420,16 @@ struct ConfirmProfilePage: View {
         VStack(spacing: 12) {
             if !typeSize.isAccessibilitySize { outcome }
             Button {
+                // A changed endpoint still in its field counts, once it is valid.
+                let editor = flow.endpointEditor
+                if editor.isEditing {
+                    guard let endpoint = editor.validated() else { return }
+                    flow.endpointOverride = EndpointInput.override(endpoint, profile: draft.profile)
+                    editor.close()
+                }
+                let endpointOverride = flow.endpointOverride
                 Task {
-                    if await model.importProfile(draft) {
+                    if await model.importProfile(draft, endpointOverride: endpointOverride) {
                         AccessibilityNotification.Announcement("Profile added. Connecting.").post()
                         // `dismiss` here would only pop this page off the sheet's stack.
                         nav.profileSheet = nil
@@ -427,9 +470,21 @@ struct ConfirmProfilePage: View {
 
     /// Pinned under the button, or in the list at accessibility sizes, where pinned text would cover much
     /// of the screen.
+    /// Also says what happens to the endpoint the owner set: kept, or not.
     private var replaceNote: String? {
-        guard flow.replacing, !model.isBusy, let current = model.profile else { return nil }
-        return "This replaces the profile for \(current.endpointHost). The tunnel restarts with the new one."
+        guard flow.replacing, !model.isBusy, let current = model.profileFacts else { return nil }
+        var note = "This replaces the profile for \(current.endpointHost). The tunnel restarts with the new one."
+        if let previous = flow.previous?.endpoint, let profile = flow.draft?.profile {
+            let next = flow.endpointOverride ?? profile.endpoint
+            if next.caseInsensitiveCompare(previous) == .orderedSame {
+                note += " Your endpoint \(previous) is kept."
+            } else if flow.previous?.hubKey == profile.peerPublicKey {
+                note += " Your endpoint \(previous) isn’t kept unless you set it above."
+            } else {
+                note += " Your endpoint \(previous) isn’t kept: this profile is for another hub."
+            }
+        }
+        return note
     }
 
     /// The step in progress: iOS's prompt and the save, the old tunnel stopping, then the start.

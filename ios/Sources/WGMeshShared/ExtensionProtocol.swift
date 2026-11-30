@@ -27,6 +27,31 @@ public enum ExtensionProtocol {
     /// options uses the stored profile only when it matches this summary.
     public static let profileSummaryKey = "spokeProfile"
 
+    /// The `providerConfiguration` key for the endpoint the owner set in the app, as "host:port" text (a
+    /// `String`: "home.example.net:51820", "203.0.113.7:51820" or "[2001:db8::7]:51820"), for a hub whose
+    /// address changes while its profile names a fixed one. Not secret, and the profile text is never edited:
+    /// the extension reads this at every start, manual or on demand, and resolves it in place of the
+    /// profile's `Endpoint`. Absent when the profile's own endpoint applies.
+    public static let endpointOverrideKey = "endpointOverride"
+
+    /// The endpoint override saved in `providerConfiguration`, if it is one `IPText.endpoint` accepts.
+    /// `.invalid` carries the stored text, for the log.
+    public static func endpointOverride(in providerConfiguration: [String: Any]?) -> EndpointOverride {
+        guard let value = providerConfiguration?[endpointOverrideKey] else { return .none }
+        guard let text = value as? String,
+              let parsed = IPText.endpoint(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return .invalid(String(describing: value))
+        }
+        return .valid(host: parsed.host, port: parsed.port)
+    }
+
+    public enum EndpointOverride: Sendable, Equatable {
+        case none
+        /// The host comes without brackets.
+        case valid(host: String, port: UInt16)
+        case invalid(String)
+    }
+
     /// The domain of the errors the extension ends a tunnel with; `fetchLastDisconnectError` hands them to
     /// the app as they were, so their code is a `TunnelFailure` and their description is ready to show.
     public static let errorDomain = "org.wgmesh.tunnel"
@@ -245,8 +270,12 @@ public enum EngineState: String, Codable, Sendable {
 public struct ProfileInfo: Codable, Sendable, Equatable {
     /// The tunnel's own addresses in CIDR form, as the profile gives them ("100.80.7.20/32").
     public var addresses: [String]
-    /// The endpoint as written in the profile: "home.example.net:51820" or "[2001:db8::7]:51820".
+    /// The endpoint the tunnel uses: the one the owner set in the app (`ExtensionProtocol.endpointOverrideKey`)
+    /// or else the profile's, as written: "home.example.net:51820" or "[2001:db8::7]:51820".
     public var endpoint: String
+    /// The profile's own `Endpoint` when the owner's override replaces it; nil when `endpoint` is the
+    /// profile's, and in replies from builds before overrides existed.
+    public var profileEndpoint: String?
     /// The address the engine was given for it: "a.b.c.d:port", or "[v6]:port" (NAT64-synthesised on
     /// IPv6-only cellular); nil until resolved.
     public var resolvedEndpoint: String?
@@ -262,11 +291,12 @@ public struct ProfileInfo: Codable, Sendable, Equatable {
     /// When the profile was stored in the extension's Keychain; nil when storing it failed.
     public var importedAt: Date?
 
-    public init(addresses: [String], endpoint: String, resolvedEndpoint: String?, mtu: Int, allowedIPs: [String],
-                peerPublicKey: String, publicKey: String?, persistentKeepalive: Int?, hasPresharedKey: Bool,
-                importedAt: Date?) {
+    public init(addresses: [String], endpoint: String, profileEndpoint: String? = nil, resolvedEndpoint: String?,
+                mtu: Int, allowedIPs: [String], peerPublicKey: String, publicKey: String?, persistentKeepalive: Int?,
+                hasPresharedKey: Bool, importedAt: Date?) {
         self.addresses = addresses
         self.endpoint = endpoint
+        self.profileEndpoint = profileEndpoint
         self.resolvedEndpoint = resolvedEndpoint
         self.mtu = mtu
         self.allowedIPs = allowedIPs
@@ -276,6 +306,9 @@ public struct ProfileInfo: Codable, Sendable, Equatable {
         self.hasPresharedKey = hasPresharedKey
         self.importedAt = importedAt
     }
+
+    /// Whether `endpoint` is the owner's override rather than the profile's.
+    public var isEndpointOverridden: Bool { profileEndpoint != nil }
 }
 
 /// One of the extension's checks: a stable `id`, an outcome, and a sentence for the Diagnostics tab.

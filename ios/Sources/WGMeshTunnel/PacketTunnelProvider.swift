@@ -10,7 +10,8 @@ import WGMeshShared
 /// WireGuard app.
 ///
 /// `startTunnel` follows the order of wgm_spoke.h: the profile (from the start options, validated and stored
-/// in this extension's Keychain, or else from that Keychain), its summary, the endpoint resolved with
+/// in this extension's Keychain, or else from that Keychain), its summary, the endpoint (the one the owner
+/// set in the app, from the configuration's `providerConfiguration`, else the profile's) resolved with
 /// `getaddrinfo`, `setTunnelNetworkSettings`, the utun descriptor, `wgm_spoke_start`. Once the engine runs,
 /// an `NWPathMonitor` tells the engine at once when the network changes and has the endpoint resolved
 /// again, and a timer logs the memory every 10 s and re-resolves the endpoint now and then (`Lookups`).
@@ -41,6 +42,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         var generation = 0
         var startedAt: Date?
         var summary: SpokeSummary?
+        /// The endpoint this start resolves and re-resolves: the owner's override from the configuration,
+        /// or the profile's own (`endpointOverridden` false).
+        var endpoint: SpokeSummary.Endpoint?
+        var endpointOverridden = false
         var resolved: ResolvedEndpoint?
         var importedAt: Date?
         var keychain: ExtensionCheck?
@@ -107,9 +112,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             $0.summary = summary
             $0.importedAt = accepted.importedAt
         }
-        guard let endpoint = summary.endpoint else {
+        guard let profileEndpoint = summary.endpoint else {
             accepted.text.wipe()
             return fail(done, TunnelFailure.invalidProfile.error(Self.noEndpoint))
+        }
+        // Read at every start, so a change saved in the app applies from the next connection on.
+        let (endpoint, overridden) = effectiveEndpoint(profile: profileEndpoint)
+        update {
+            $0.endpoint = endpoint
+            $0.endpointOverridden = overridden
         }
 
         // 2. The endpoint's address. No path is known yet; AI_ADDRCONFIG still filters, since no utun holds
@@ -120,7 +131,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         case .failure(let error):
             accepted.text.wipe()
             Self.log.error("\(error.logLine, privacy: .public)")
-            return fail(done, TunnelFailure.resolution.error(error.message))
+            let note = overridden ? " This is the endpoint set in wgmesh, not the profile’s." : ""
+            return fail(done, TunnelFailure.resolution.error(error.message + note))
         }
         Self.log.notice("endpoint \(endpoint.text, privacy: .public) resolved to \(resolved.engineText, privacy: .public)")
         update { $0.resolved = resolved }
@@ -272,6 +284,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    /// The owner's endpoint from the configuration's `providerConfiguration`, else the profile's. A stored
+    /// value that is not "host:port" (the app never saves one) is logged and ignored.
+    private func effectiveEndpoint(profile: SpokeSummary.Endpoint) -> (SpokeSummary.Endpoint, overridden: Bool) {
+        let configuration = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        switch ExtensionProtocol.endpointOverride(in: configuration) {
+        case .none:
+            return (profile, false)
+        case .valid(let host, let port):
+            let chosen = SpokeSummary.Endpoint(host: host, port: port, isIP: IPText.isIP(host))
+            Self.log.notice("endpoint \(chosen.text, privacy: .public) set in the app, in place of the profile’s \(profile.text, privacy: .public)")
+            return (chosen, true)
+        case .invalid(let stored):
+            Self.log.error("endpoint override ignored, not host:port: \(stored, privacy: .public)")
+            return (profile, false)
+        }
+    }
+
     /// Whether the configuration that started this tunnel was saved with `summary`'s profile: the same hub
     /// key and the same addresses. Without a saved summary, nothing belongs to it.
     private func belongsToConfiguration(_ summary: SpokeSummary) -> Bool {
@@ -350,7 +379,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     private func tick() {
         Self.logMemory()
-        guard read().phase == .running, let endpoint = read().summary?.endpoint,
+        guard read().phase == .running, let endpoint = read().endpoint,
               lastPath?.status == .satisfied, let lastAt = lookups.lastAt else { return }
         let age = Date().timeIntervalSince(lastAt)
         if lookups.lastFailed ? age >= Self.retryInterval : (!endpoint.isIP && age >= Self.refreshInterval) {
@@ -375,7 +404,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// has the host resolved again.
     private func pathChanged(_ path: NWPath) {
         let state = read()
-        guard state.phase == .running, state.summary?.endpoint != nil else { return }
+        guard state.phase == .running, state.endpoint != nil else { return }
         let baseline = lastPath == nil
         guard baseline || path != lastPath else { return }
         lastPath = path
@@ -395,7 +424,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
         let state = read()
-        guard state.phase == .running, let endpoint = state.summary?.endpoint else { return }
+        guard state.phase == .running, let endpoint = state.endpoint else { return }
         lookups.inFlight = true
         lookups.pending = false
         let family = EndpointResolver.preferredFamily(for: lastPath)
@@ -525,7 +554,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             Self.memoryCheck(memory),
         ]
         return TunnelReport(generatedAt: Date(), startedAt: state.startedAt, engine: SpokeEngine.status(),
-                            profile: state.summary?.info(resolved: state.resolved, importedAt: state.importedAt),
+                            profile: state.summary?.info(effective: state.endpoint, overridden: state.endpointOverridden,
+                                                         resolved: state.resolved, importedAt: state.importedAt),
                             profileStored: stored, checks: checks, memory: memory)
     }
 
