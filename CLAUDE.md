@@ -5,13 +5,15 @@ Guidance for Claude Code when working in this repository.
 ## What this is
 
 wgmesh: a managed WireGuard mesh VPN in Rust that connects Linux and iOS devices.
-The repository root is a Cargo workspace. Status on 2026-11-28: the four inner crates are implemented as far as they need no I/O: `wgmesh-proto` (shared types, address plan,
-wire schemas and codecs, the validated model of the signed objects), `wgmesh-trust` (keys, signatures, sealed
-files, `TrustState` with the roster, record, enrolment, spoke and freshness rules), `wgmesh-policy` (parser,
-compiler, test runner, reachability difference) and the first part of `wgmesh-core` (backend contract, netmap,
-differ, candidate sanitiser). Nothing runs yet: there is no path manager, control client or DNS codec, no adapter
-crate, no daemon, no command line and no iOS code. `README.md` has the
-status per crate, `ISSUES.md` the open problems. `DESIGN.md` is the source of truth.
+The repository root is a Cargo workspace. Status on 2026-11-29: milestone 1 (DESIGN.md section 16.2) is written.
+The four sans-IO crates (`wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy`, the first part of `wgmesh-core`) hold the
+wire formats, the trust rules, the policy compiler and the netmap with its differ. Around them: the Linux adapters
+`wgmesh-kernel` (kernel WireGuard over netlink) and `wgmesh-host` (addresses, routes, nftables, doctor and setup
+values), the coordinator `wgmesh-coord`, the agent `bin/wgmeshd` and the command line `bin/wgmesh`. Exit criteria
+1 to 4 pass end to end in unprivileged network namespaces (`tests/m1-netns.sh`); nothing has run on the real hub,
+as root or under systemd. Not built: the path manager, control client and DNS codec, peer sync and joining (M2 and
+later), the userspace engine, the C ABI, the simulator and the iOS code. `README.md` has the status per crate and
+the install steps, `ISSUES.md` the open problems. `DESIGN.md` is the source of truth.
 
 ## Layout
 
@@ -21,11 +23,13 @@ status per crate, `ISSUES.md` the open problems. `DESIGN.md` is the source of tr
 - `designs/`: the four proposals and three judge critiques the design was merged from. Historical; do not edit.
 - `interim-star/`: shell scripts for a plain kernel-WireGuard star (hub plus stock-app spokes) that carries the phone until milestone 1.
 - `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`: the workspace, its lint wall and its licence policy.
-- `crates/`: the library crates. The four sans-IO crates exist; `wgmesh-proto`, `wgmesh-trust` and `wgmesh-policy` each have a `fuzz/` package outside the workspace.
+- `crates/`: the library crates: the four sans-IO crates, `wgmesh-kernel`, `wgmesh-host` and `wgmesh-coord`. `wgmesh-proto`, `wgmesh-trust` and `wgmesh-policy` each have a `fuzz/` package outside the workspace.
+- `bin/`: the agent `wgmeshd` (with a `fuzz/` package and its unit file) and the command line `wgmesh`.
+- `tests/m1-netns.sh`: milestone 1's exit criteria 1 to 4 inside `unshare -Urn`; not part of the gate.
 - `ISSUES.md`: open cross-crate problems, numbered. It takes the place of TODO comments.
 - `.claude/`: the `rust-dev` agent and skill, with the gate scripts.
 
-The rest of the planned workspace (the other crates, `bin/`, `ios/`, `tests/netns`) is described in DESIGN.md section 12.1. Create its parts when a milestone needs them, not before.
+The rest of the planned workspace (the other crates, `ios/`, `tests/netns`) is described in DESIGN.md section 12.1. Create its parts when a milestone needs them, not before.
 
 ## How to work here
 
@@ -60,4 +64,5 @@ The rest of the planned workspace (the other crates, `bin/`, `ios/`, `tests/netn
 .claude/skills/rust-dev/scripts/gate.sh --workspace --msrv   # the Rust gate: targets, rings, fmt, clippy, tests, docs, cargo-deny, MSRV
 .claude/skills/rust-dev/scripts/gate.sh <crate>...           # the same for the crates you touched
 bash -n interim-star/setup-wg.sh interim-star/add-peer.sh    # syntax check after editing the scripts
+tests/m1-netns.sh                                            # M1 exit criteria 1 to 4 in unprivileged namespaces
 ```

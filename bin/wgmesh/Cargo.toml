@@ -1,0 +1,44 @@
+[package]
+name = "wgmesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "wgmesh: the command line (admin init, spoke add, renew, rm and ls, revoke, status, doctor, setup)"
+
+# The library holds the commands, so that the tests can run them against an agent and a coordinator of their
+# own; `main` parses the arguments and calls it.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "wgmesh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+prost.workspace = true
+qrcode.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"] }
+wgmesh-core.workspace = true
+wgmesh-host.workspace = true
+wgmesh-policy.workspace = true
+wgmesh-proto.workspace = true
+wgmesh-trust.workspace = true
+wgmeshd.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgmesh-coord.workspace = true
+
+[lints]
+workspace = true

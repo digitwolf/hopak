@@ -25,19 +25,23 @@ the same change.
 | 0 | `wgmesh-trust` | keys, `Signed<T>` and `Verified<T>`, derivations, sealed files, `TrustState` with the roster, record, enrolment, spoke and freshness rules | implemented; adds `ed25519-dalek`, `x25519-dalek`, `hkdf`, `argon2`, `chacha20poly1305` |
 | 0 | `wgmesh-policy` | parse, compile, policy tests, reachability diff | implemented; adds `toml` (features `parse` and `std`, no serde) |
 | 1 | `wgmesh-core` | sans-IO: backend trait and types, netmap and differ, path manager, control client, DNS codec | first part: backend contract, netmap, differ, candidate sanitiser. No path manager, control client or DNS codec yet |
-| 2 | `wgmesh-kernel` | kernel backend over netlink; Linux only | not created |
-| 2 | `wgmesh-host` | Linux links, routes, sysctls, nft text and pin elements, resolvectl, link monitor | not created |
+| 2 | `wgmesh-kernel` | kernel backend over netlink; Linux only | implemented: `KernelBackend` on its own generic netlink socket, the link over `rtnetlink`, the device MTU from `DeviceSpec`; namespace tests in `tests/netns.rs`, run by `tests/run-netns.sh` inside `unshare -Urn` (C1 to C5, not part of the gate) |
+| 2 | `wgmesh-host` | Linux links, routes, sysctls, nft text and pin elements, resolvectl, link monitor | M1 part: `HostState::from_netmap`, `LinuxHost::apply` (links up, addresses, routes under protocol 87, table `inet wgmesh` through `nft -f -`), the doctor's checks and the values of `setup --ufw --nm`; namespace tests by `netns-test.sh`. No sysctl writes, pins, DNS or link monitor yet |
 | 2 | `wgmesh-engine` | userspace node: GotaTun backend, transports, nesting, pins, filter, smoltcp | not created |
-| 3 | `wgmesh-coord` | coordinator | not created |
+| 3 | `wgmesh-coord` | coordinator: store, admin and agent sockets, distribution; its daemon is the bin target `wgmesh-coord` | M1 part: SQLite store, both sockets, `Update` pushes, `init`, unit file. No control stream or listener hand-over (M2), no `backup` or `restore` (M5); adds `rusqlite`, `tokio`, `tracing`, `tracing-subscriber` |
 | 3 | `wgmesh-ffi` | static library with the C ABI | not created |
 | 3 | `wgmesh-sim` | deterministic simulator | not created |
-| 3 | `wgmeshd`, `wgmesh-coord`, `wgmesh` under `bin/` | the agent, the coordinator and the command line | not created; `bin/` is not a workspace member yet |
+| 3 | `wgmeshd` under `bin/` | the agent: driver, cache, spoke keys, local socket, coordinator stream; library and bin target, unit file in `systemd/` | M1: the hub with stock spokes; adds `clap`, `getrandom`, `serde_json`; a fuzz package `fuzz/` (`cache`); the example `stock-phone` stands in for the stock app in `tests/m1-netns.sh` |
+| 3 | `wgmesh` under `bin/` | the command line: `admin init`, `spoke add \| renew \| rm \| ls`, `revoke`, `status`, `doctor`, `setup` | M1; adds `anyhow`, `qrcode`, `rustix` (termios only); its admin-sequence tests run a real agent and coordinator without root |
 
 - All four test with `proptest`. `wgmesh-proto`, `wgmesh-trust` and `wgmesh-policy` each have a `fuzz/` package
-  outside the workspace (nine targets, type-checked on stable, never run: ISSUES #4). The gate passes on the
-  workspace.
-- `ios/` and `tests/netns` do not exist either. Parts are created when a milestone needs them, not before
-  (`CLAUDE.md`).
+  outside the workspace, and so does `bin/wgmeshd` (ten targets, type-checked on stable, never run: ISSUES #4).
+  The gate passes on the workspace.
+- `tests/m1-netns.sh` runs milestone 1's exit criteria 1 to 4 end to end inside `unshare -Urn` (an unprivileged
+  user and network namespace, a nested one for the stock phone): coordinator, agent, `admin init`, `spoke add`,
+  a kernel WireGuard phone, `kill -9`, a restart from the cache, `spoke rm` and a forged row. It is not part of
+  the gate. `ios/` and the namespace rig `tests/netns` of section 14 do not exist yet. Parts are created when a
+  milestone needs them, not before (`CLAUDE.md`).
 - The coordinator's binary is a bin target of `crates/wgmesh-coord`, not a second package (DESIGN.md section 12.1).
 - A dependency that points outward is a design error. Move the shared type inward or invert with a port owned by
   the inner crate; `scripts/check-layers.py` checks the rule and references/architecture.md explains it.
@@ -196,8 +200,8 @@ Checked on 1.100.1 with this workspace's lint wall:
   a member inherits the entry. It does not fail the gate
   and the entry stays. A dependency listed in a crate and not used in its code draws `unused dependency`, so
   declare a dependency in the change that uses it. Cargo 1.95 prints neither.
-- **Member patterns.** A `members` pattern that matches nothing is an error, so `"bin/*"` is added in the change
-  that creates the first package under `bin/`.
+- **Member patterns.** A `members` pattern that matches nothing is an error; `"bin/*"` joined `members` with
+  `bin/wgmeshd` and `bin/wgmesh`.
 - **Targets without files.** A `[[test]]`, `[[bench]]` or `[[example]]` entry with no `path` and no file makes
   every build command fail for the whole workspace, even `cargo check -p <another crate>`. A `[[bin]]` with no
   file makes `cargo metadata` fail too. `check-targets.py` catches both, and an entry whose explicit `path` is

@@ -1,9 +1,8 @@
 [workspace]
 resolver = "3"
-# Libraries live under crates/. The binaries of DESIGN.md section 12.1 (wgmeshd, wgmesh-coord, wgmesh) go
-# under bin/. Add "bin/*" here in the change that creates the first of them, not before: Cargo refuses a
-# member pattern that matches nothing.
-members = ["crates/*"]
+# Libraries live under crates/, the agent and the command line of DESIGN.md section 12.1 under bin/; the
+# coordinator's daemon is a bin target of crates/wgmesh-coord.
+members = ["crates/*", "bin/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,32 +18,80 @@ wgmesh-proto = { path = "crates/wgmesh-proto", version = "0.1.0" }
 wgmesh-trust = { path = "crates/wgmesh-trust", version = "0.1.0" }
 wgmesh-policy = { path = "crates/wgmesh-policy", version = "0.1.0" }
 wgmesh-core = { path = "crates/wgmesh-core", version = "0.1.0" }
+wgmesh-kernel = { path = "crates/wgmesh-kernel", version = "0.1.0" }
+wgmesh-host = { path = "crates/wgmesh-host", version = "0.1.0" }
+wgmesh-coord = { path = "crates/wgmesh-coord", version = "0.1.0" }
+wgmeshd = { path = "bin/wgmeshd", version = "0.1.0" }
 
 # External crates are added one at a time, by the change that first needs them: a minimum version,
 # `default-features = false` where the crate allows it, and a comment giving its licence and what it is for
 # (DESIGN.md section 12.3 lists the planned ones). `cargo deny check` must pass with the new entry.
+# MIT OR Apache-2.0. The binaries' error reports (DESIGN.md section 12.4); never in a library.
+anyhow = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. Argon2id, the passphrase hash of sealed files (DESIGN.md section 13.1).
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+# MIT OR Apache-2.0. The command lines of `wgmeshd` and `wgmesh` (DESIGN.md section 12.3).
+clap = { version = "4.5", default-features = false, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+] }
 # Apache-2.0 OR MIT. XChaCha20-Poly1305, the cipher of sealed files (DESIGN.md section 13.1).
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 # BSD-3-Clause. Ed25519 signatures with strict verification (DESIGN.md section 13.1).
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+# MIT OR Apache-2.0. Stream adapters for the replies of rtnetlink dumps (DESIGN.md section 7.3); already
+# under rtnetlink, so it adds no crate.
+futures-util = { version = "0.3", default-features = false }
+# MIT OR Apache-2.0. Random bytes from the operating system for new keys, PSKs, salts and the mesh id, in
+# the binaries only (ring 3); the inner crates take them as arguments.
+getrandom = { version = "0.4", default-features = false }
 # MIT OR Apache-2.0. HKDF-SHA256, which derives the invite keys from the invite seed (section 13.1).
 hkdf = { version = "0.13", default-features = false }
+# MIT OR Apache-2.0. The terminal QR code of `wgmesh admin spoke add` (DESIGN.md section 9.1), without the
+# image renderers.
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+# MIT. Netlink message framing, under the generic netlink and WireGuard messages (DESIGN.md section 5.1).
+netlink-packet-core = { version = "0.9", default-features = false }
+# MIT. Generic netlink headers and the controller, which resolves the WireGuard family (section 5.1).
+netlink-packet-generic = { version = "0.5", default-features = false }
+# MIT. The messages of the kernel's WireGuard generic netlink family (DESIGN.md section 5.1).
+netlink-packet-wireguard = { version = "0.5", default-features = false }
+# MIT. Netlink sockets; `tokio_socket` makes them async on the agent's runtime (DESIGN.md section 5.1).
+netlink-sys = { version = "0.9", default-features = false, features = ["tokio_socket"] }
 # MIT OR Apache-2.0. Property tests; a dev-dependency only. Without the default features it forks no process.
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Apache-2.0. Protobuf runtime for the wire schemas of DESIGN.md section 13.
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 # Apache-2.0. Generates the message types from the .proto files at build time; needs protoc (section 11.1).
 prost-build = { version = "0.14", default-features = false }
+# MIT. Links over route netlink: creates the WireGuard devices and sets their MTU (sections 5.1, 5.6).
+rtnetlink = { version = "0.24", default-features = false, features = ["tokio_socket"] }
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. Safe termios calls, so that `wgmesh admin` reads the
+# passphrase from the terminal without echo; already under tempfile, so it adds no crate.
+rustix = { version = "1", default-features = false, features = ["std", "termios"] }
+# MIT. SQLite, built from the bundled source, for the coordinator's store (DESIGN.md section 4.5); ring 3.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+# MIT OR Apache-2.0. `wgmesh status --json` and the status the agent hands the command line (section 12.3).
+serde_json = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. SHA-256, for key ids and the ULA prefix (DESIGN.md sections 2.3 and 7.1).
 sha2 = { version = "0.11", default-features = false }
+# MIT OR Apache-2.0. Temporary directories for tests; a dev-dependency only (decision-log row 77).
+tempfile = { version = "3", default-features = false }
 # MIT OR Apache-2.0. Derives the error enums (DESIGN.md section 12.4).
 thiserror = { version = "2", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. Parses the policy text (DESIGN.md section 8.1): the parser alone, without serde.
 # The TOML version it reads, 1.1, is part of the policy language: an update that reads another is a design
 # change, not a dependency update.
 toml ={ version = "1", default-features = false, features = ["parse", "std"] }
+# MIT. The async runtime (DESIGN.md section 12.4). Each crate enables only the features its role needs.
+tokio = { version = "1.54", default-features = false }
+# MIT. Structured logging (DESIGN.md section 12.4).
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# MIT. The binaries' log subscriber, which writes to standard error for journald (section 11.1).
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # BSD-3-Clause. X25519: the public key of a WireGuard private key (DESIGN.md section 3.1).
 x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 # MIT OR Apache-2.0. Wipes secret bytes on drop (DESIGN.md section 12.1).

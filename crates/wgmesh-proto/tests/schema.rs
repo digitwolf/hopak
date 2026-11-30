@@ -571,10 +571,20 @@ fn notice() -> (Msg, Vec<u8>) {
     (Msg::Notice(notice), bytes)
 }
 
+/// `Init { bytes mesh_id = 1; bytes authority_pub = 2; }`
+fn init() -> (Msg, Vec<u8>) {
+    let init = wire::Init {
+        mesh_id: b"f1".to_vec(),
+        authority_pub: b"f2".to_vec(),
+    };
+    let bytes = [delimited(1, b"f1"), delimited(2, b"f2")].concat();
+    (Msg::Init(init), bytes)
+}
+
 /// The number of a message in `Envelope { oneof msg { Hello hello = 1; Challenge challenge = 2;
 /// Auth auth = 3; Update update = 4; Enrol enrol = 5; PublishRecord publish_record = 6;
 /// SubmitRoster submit_roster = 7; Ack ack = 8; Conflict conflict = 9; Ping ping = 10; Pong pong = 11;
-/// Notice notice = 12; } }`
+/// Notice notice = 12; Init init = 13; } }`
 fn envelope_number(msg: &Msg) -> u32 {
     match msg {
         Msg::Hello(_) => 1,
@@ -589,6 +599,7 @@ fn envelope_number(msg: &Msg) -> u32 {
         Msg::Ping(_) => 10,
         Msg::Pong(_) => 11,
         Msg::Notice(_) => 12,
+        Msg::Init(_) => 13,
     }
 }
 
@@ -614,6 +625,7 @@ fn every_stream_message_has_the_layout_and_the_envelope_number_of_section_13_3()
     messages.push((Msg::Ping(wire::Ping {}), Vec::new()));
     messages.push((Msg::Pong(wire::Pong {}), Vec::new()));
     messages.push(notice());
+    messages.push(init());
 
     let mut numbers = Vec::new();
     for (msg, body) in messages {
@@ -622,7 +634,7 @@ fn every_stream_message_has_the_layout_and_the_envelope_number_of_section_13_3()
         check(&wire::Envelope::from(msg), &delimited(number, &body));
     }
     // `Ack` is there in both of its forms; every other message once.
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 9, 8, 8, 10, 11, 12]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 9, 8, 8, 10, 11, 12, 13]);
 }
 
 /// `Probe { fixed64 txid = 1; fixed64 round = 2; uint32 step = 3 }`,

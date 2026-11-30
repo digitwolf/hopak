@@ -1,0 +1,94 @@
+// The agent's own socket, `/run/wgmesh/agent.sock` (DESIGN.md sections 4.6, 11.1 and 13.6): what the
+// command line asks of the local agent. Root only; framed like the control stream, a 4-byte big-endian length
+// and one message of at most 256 KiB. A client sends `LocalRequest` frames and gets one `LocalReply` for
+// each, in order.
+syntax = "proto3";
+
+package wgmesh.v1;
+
+import "wgmesh/v1/signed.proto";
+import "wgmesh/v1/control.proto";
+
+// One request of the command line.
+message LocalRequest {
+  // The request. An agent that finds none it knows answers with a `Notice`.
+  oneof req {
+    // Gives the agent its mesh, its node id and its anchor: `wgmesh admin init`.
+    LocalInit init = 1;
+    // Asks for the signed state the agent holds: the base of every admin change.
+    LocalFetch fetch = 2;
+    // A roster the admin tool signed, which the agent verifies, applies and caches before anyone else
+    // sees it (section 4.6, step 2).
+    SubmitRoster submit_roster = 3;
+    // The preshared key of a spoke the agent is the gateway of (section 9.1, step 3).
+    SpokePsk spoke_psk = 4;
+    // Asks for what `wgmesh status` and `wgmesh doctor` show.
+    LocalStatus status = 5;
+  }
+}
+
+// The mesh the agent belongs to, its node id there and the authority key it believes (section 3.2).
+message LocalInit {
+  // The mesh id: 32 bytes.
+  bytes mesh_id = 1;
+  // The agent's node id in the roster that is about to be signed.
+  uint32 node_id = 2;
+  // The authority key as it travels: the type byte, then the key. It is the agent's anchor.
+  bytes authority_pub = 3;
+}
+
+// Asks for the signed state.
+message LocalFetch {}
+
+// A spoke's preshared key. The agent keeps it only if it matches the `psk_commit` of a verified spoke entry
+// that names the agent as its gateway. It is a secret: it is wiped after use and never printed.
+message SpokePsk {
+  // The spoke's node id.
+  uint32 node_id = 1;
+  // The 32 bytes of the key.
+  bytes psk = 2;
+}
+
+// Asks for the status.
+message LocalStatus {}
+
+// The answer to one `LocalRequest`.
+message LocalReply {
+  // The answer.
+  oneof reply {
+    // The answer to `LocalInit`.
+    LocalInitDone init_done = 1;
+    // The answer to `LocalFetch`.
+    LocalState state = 2;
+    // A roster or a preshared key was taken: the serial of the roster, or no object for a key.
+    Ack ack = 3;
+    // The request was refused; the text says why.
+    Notice notice = 4;
+    // The answer to `LocalStatus`.
+    LocalStatusReply status = 5;
+  }
+}
+
+// What the agent is, for the roster `init` signs.
+message LocalInitDone {
+  // The agent's identity key as it travels: the type byte, then the key.
+  bytes identity_pub = 1;
+  // The agent's node record for the mesh, signed by that identity key.
+  Signed record = 2;
+}
+
+// The signed state the agent holds.
+message LocalState {
+  // The mesh id: 32 bytes; empty before `init`.
+  bytes mesh_id = 1;
+  // The agent's node id; 0 before `init`.
+  uint32 node_id = 2;
+  // The rosters of the path and of the current serial, in rising order, and every node record held.
+  Update update = 3;
+}
+
+// The status, as one JSON document.
+message LocalStatusReply {
+  // The document. Its fields are those `wgmesh status --json` prints.
+  string json = 1;
+}

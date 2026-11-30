@@ -174,3 +174,28 @@ const _: fn() = || {
     fn shared<T: Send + Sync>() {}
     shared::<Token>();
 };
+
+/// A spoke's preshared key is a secret: `Debug` shows the node id and nothing of the key, not even its
+/// length. The message is generated; its holder wipes `psk` once the key is taken into a `Psk` of
+/// `wgmesh-trust`.
+impl fmt::Debug for SpokePsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { node_id, psk: _ } = self;
+        f.debug_struct("SpokePsk")
+            .field("node_id", node_id)
+            .field("psk", &format_args!("<secret>"))
+            .finish()
+    }
+}
+
+impl From<local_request::Req> for LocalRequest {
+    fn from(req: local_request::Req) -> Self {
+        Self { req: Some(req) }
+    }
+}
+
+impl From<local_reply::Reply> for LocalReply {
+    fn from(reply: local_reply::Reply) -> Self {
+        Self { reply: Some(reply) }
+    }
+}

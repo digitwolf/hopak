@@ -84,6 +84,7 @@ fn an_operation_and_a_device_spec_print_a_fingerprint_in_place_of_a_secret() {
         device: DeviceId::Gateway,
         private_key: WgSecretKey::from_bytes(&private),
         listen_port: 51_820,
+        mtu: 1280,
     };
     let debug = format!("{spec:?}");
     assert!(

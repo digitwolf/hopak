@@ -1,0 +1,4 @@
+# Build output and what a fuzz run leaves behind. The corpus is committed.
+/target/
+/artifacts/
+/coverage/

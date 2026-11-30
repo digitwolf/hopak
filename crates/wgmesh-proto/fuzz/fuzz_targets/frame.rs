@@ -74,7 +74,7 @@ fn check_envelope(body: &[u8]) {
         Msg::PublishRecord(publish) => assert!(publish.record.iter().all(within)),
         Msg::SubmitRoster(submit) => assert!(submit.roster.iter().all(within)),
         Msg::Conflict(conflict) => assert!(conflict.roster.iter().all(within)),
-        Msg::Auth(_) | Msg::Ack(_) | Msg::Ping(_) | Msg::Pong(_) | Msg::Notice(_) => {}
+        Msg::Auth(_) | Msg::Ack(_) | Msg::Ping(_) | Msg::Pong(_) | Msg::Notice(_) | Msg::Init(_) => {}
     }
     let mut out = Vec::new();
     match frame::encode(&Envelope::from(msg.clone()), &mut out) {

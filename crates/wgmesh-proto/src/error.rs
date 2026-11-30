@@ -669,8 +669,14 @@ pub enum ValidationError {
     },
 }
 
+/// Why a text is not a WireGuard key as `wg` writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a WireGuard key is 44 characters of padded standard base64")]
+pub struct KeyTextError;
+
 const _: () = {
     const fn is_error<T: std::error::Error + Send + Sync + 'static>() {}
+    is_error::<KeyTextError>();
     is_error::<ValueError>();
     is_error::<AddressError>();
     is_error::<ObjectError>();

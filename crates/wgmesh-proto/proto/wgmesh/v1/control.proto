@@ -34,6 +34,8 @@ message Envelope {
     Pong pong = 11;
     // The server cannot serve the request now.
     Notice notice = 12;
+    // The mesh and its authority key, from `wgmesh admin init`, on the coordinator's admin socket only.
+    Init init = 13;
   }
 }
 
@@ -149,6 +151,16 @@ message Ping {}
 
 // The answer to `Ping`.
 message Pong {}
+
+// The mesh a coordinator serves and the authority key its first roster is judged by (DESIGN.md sections 4.5
+// and 15.1). Only the admin socket takes it, and only while the store holds no mesh; it is answered with
+// `Ack` with no object, or `Notice`.
+message Init {
+  // The mesh id: 32 bytes.
+  bytes mesh_id = 1;
+  // The authority key as it travels: the type byte, then the key.
+  bytes authority_pub = 2;
+}
 
 // The server cannot serve the request now.
 message Notice {

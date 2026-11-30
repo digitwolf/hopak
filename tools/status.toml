@@ -1,0 +1,125 @@
+# Hand-kept project status for tools/dashboard.py. Everything else on the dashboard is read from the repository.
+# Status values: done, in_progress, not_started, blocked, waiting_owner.
+
+updated = "2026-11-29"
+
+[[milestone]]
+id = "M0"
+title = "Toolchain repair, spikes S1, S3, S4"
+weeks = "1"
+status = "waiting_owner"
+note = "S1 needs the owner's sudo, router and phone; S3 and S4 install onto the iPhone."
+
+[[milestone]]
+id = "M1"
+title = "Managed star with the stock iPhone app (R2)"
+weeks = "2-4"
+status = "waiting_owner"
+note = "All code built and reviewed; exit criteria 1-4 pass in namespaces. Waiting on a real-hub install with the iPhone (needs sudo)."
+
+[[milestone]]
+id = "M2"
+title = "Second Linux node, signed mesh"
+weeks = "5-11"
+status = "not_started"
+note = "Trust rules, policy and netmap it needs already exist."
+
+[[milestone]]
+id = "M3"
+title = "Blind relay and direct paths"
+weeks = "12-15"
+status = "not_started"
+note = ""
+
+[[milestone]]
+id = "M4"
+title = "The iPhone as a mesh member (R1 complete)"
+weeks = "16-21"
+status = "not_started"
+note = "Depends on S3 to S6."
+
+[[milestone]]
+id = "M5"
+title = "Hardening and operations"
+weeks = "22-23"
+status = "not_started"
+note = ""
+
+[[spike]]
+id = "S1"
+question = "Forwarded UDP 51820 reachable from cellular? Router hairpin? CGNAT?"
+status = "waiting_owner"
+note = "Run interim-star/setup-wg.sh in a terminal (needs sudo), forward the port, test from the phone on cellular."
+
+[[spike]]
+id = "S2"
+question = "Nested WireGuard through a kernel relay; pinned upgrade under load"
+status = "not_started"
+note = "Can run in unprivileged network namespaces; an earlier attempt was blocked by the permission check."
+
+[[spike]]
+id = "S3"
+question = "Patched xtool installs a packet-tunnel extension"
+status = "not_started"
+note = "Needs the Swift toolchain repaired and an install on the iPhone."
+
+[[spike]]
+id = "S4"
+question = "Rust static library with ring links into the extension"
+status = "not_started"
+note = ""
+
+[[spike]]
+id = "S5"
+question = "GotaTun Device passes the backend contract against kernel peers"
+status = "not_started"
+note = ""
+
+[[spike]]
+id = "S6"
+question = "On-device behaviour: utun, path changes, sleep and wake, memory"
+status = "not_started"
+note = ""
+
+[[work]]
+what = "wgmesh-kernel: kernel WireGuard backend over netlink (built and reviewed; 13 real-kernel tests pass in a namespace)"
+status = "done"
+
+[[work]]
+what = "wgmesh-host: addresses, routes, nftables filter, doctor, setup (built and reviewed; packets checked through the firewall in a namespace)"
+status = "done"
+
+[[work]]
+what = "wgmesh-coord: coordinator store, admin and agent sockets (built and reviewed)"
+status = "done"
+
+[[work]]
+what = "wgmeshd and wgmesh binaries (built and reviewed; M1 exit criteria 1-4 pass in namespaces)"
+status = "done"
+
+[[decision]]
+question = "Confirm the 23-week schedule (first draft said 18; estimate 20 to 26)."
+
+[[decision]]
+question = "Keep the disk passphrase at boot (hub does not come back unattended) or use TPM unlock?"
+
+[[decision]]
+question = "Install nightly and cargo-fuzz so the fuzz targets and Miri can run (ISSUES #4)?"
+
+[[decision]]
+question = "Run spike S1 (interim star) on the hub."
+
+[[decision]]
+question = "Review the detail decisions agents made (DESIGN.md decision-log rows 32 onward)."
+
+[[not_verified]]
+item = "Nothing has run against a real WireGuard device outside a test namespace, or as root."
+
+[[not_verified]]
+item = "No fuzz target and no Miri run (nightly and cargo-fuzz not installed)."
+
+[[not_verified]]
+item = "Cryptographic code has had no external review."
+
+[[not_verified]]
+item = "Only the x86-64 host target is built; no ARM or iOS build."

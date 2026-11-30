@@ -46,6 +46,41 @@ pub(crate) fn write_base64(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Res
     f.write_str(padding)
 }
 
+/// Appends the padded standard base64 of a 32-byte WireGuard key to `out`, as `wg` and the stock app write
+/// it: 44 characters, the last of them `=`.
+///
+/// It takes the bytes of a public key as readily as those of a private key or a preshared key, for the
+/// configuration text of a stock spoke (DESIGN.md section 9.1). For a secret, `out` should be a buffer that
+/// wipes itself.
+pub fn write_wg_key(key: &[u8; 32], out: &mut String) {
+    out.extend(symbols(key, Alphabet::Standard));
+    out.push('=');
+}
+
+/// Reads the 32 bytes of a WireGuard key from its padded standard base64, the text [`write_wg_key`]
+/// writes. Only that one spelling is taken: 43 symbols of the standard alphabet and `=`, with no spare bits
+/// set in the last symbol.
+pub(crate) fn read_wg_key(text: &str) -> Option<[u8; 32]> {
+    let (symbols, padding) = text.as_bytes().split_at_checked(43)?;
+    if padding != b"=" {
+        return None;
+    }
+    // The URL-safe decoder takes the same groups; map the two symbols in which the alphabets differ, and
+    // refuse the URL-safe ones, which `wg` never writes.
+    let mut url = Vec::with_capacity(43);
+    for &symbol in symbols {
+        url.push(match symbol {
+            b'+' => b'-',
+            b'/' => b'_',
+            b'-' | b'_' => return None,
+            other => other,
+        });
+    }
+    let mut bytes = Vec::with_capacity(32);
+    decode_base64url(&url, &mut bytes).ok()?;
+    bytes.try_into().ok()
+}
+
 /// The length of the unpadded base64 text of `len` bytes, or `None` if it does not fit a `usize`.
 pub(crate) const fn base64url_len(len: usize) -> Option<usize> {
     let tail = match len % 3 {
@@ -192,6 +227,28 @@ mod tests {
             assert_eq!(url(plain.as_bytes()), unpadded);
             assert_eq!(bytes_of(unpadded).as_deref(), Ok(plain.as_bytes()));
             assert_eq!(base64url_len(plain.len()), Some(unpadded.len()));
+        }
+    }
+
+    #[test]
+    fn a_wireguard_key_reads_back_from_the_text_wg_writes() {
+        // The base64 of 32 bytes 0x00 to 0x1F, from Python's base64.b64encode(bytes(range(32))).
+        let key: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        let mut text = String::new();
+        write_wg_key(&key, &mut text);
+        assert_eq!(text, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+        assert_eq!(read_wg_key(&text), Some(key));
+        let ff = "//////////////////////////////////////////8=";
+        assert_eq!(read_wg_key(ff), Some([0xFF; 32]));
+        for bad in [
+            "",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8==",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=",
+            "__________________________________________8=",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8 ",
+        ] {
+            assert_eq!(read_wg_key(bad), None, "{bad:?}");
         }
     }
 

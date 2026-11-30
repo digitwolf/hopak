@@ -1,12 +1,13 @@
 //! Public keys (DESIGN.md sections 3.1 and 12.1). The secret halves live in `wgmesh-trust`.
 
 use std::fmt;
+use std::str::FromStr;
 
 use crate::codes::SigAlg;
-use crate::error::ValueError;
+use crate::error::{KeyTextError, ValueError};
 use crate::hash::sha256_prefix;
 use crate::ids::{KeyId, byte_newtype};
-use crate::text::{write_base64, write_hex};
+use crate::text::{read_wg_key, write_base64, write_hex};
 
 byte_newtype! {
     /// A WireGuard public key: 32 bytes of X25519, the identity of a peer entry. It is the mesh key or the
@@ -102,6 +103,16 @@ impl fmt::Display for SigPublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:", self.alg)?;
         write_hex(f, &self.key)
+    }
+}
+
+impl FromStr for WgPublicKey {
+    type Err = KeyTextError;
+
+    /// Reads the padded base64 that `Display` writes and `wg` prints, such as a key a user created in the
+    /// stock app.
+    fn from_str(text: &str) -> Result<Self, KeyTextError> {
+        read_wg_key(text).map(Self::from_bytes).ok_or(KeyTextError)
     }
 }
 

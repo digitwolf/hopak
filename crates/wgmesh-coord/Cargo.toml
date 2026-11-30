@@ -1,0 +1,30 @@
+[package]
+name = "wgmesh-coord"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "wgmesh: the coordinator (store, admin and agent sockets, distribution) and its daemon"
+
+# The daemon is a bin target of this package, not a package of its own under bin/ (decision-log row 31).
+[[bin]]
+name = "wgmesh-coord"
+path = "src/main.rs"
+
+[dependencies]
+prost.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgmesh-proto.workspace = true
+wgmesh-trust.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

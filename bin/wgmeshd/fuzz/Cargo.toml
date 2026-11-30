@@ -1,0 +1,36 @@
+# Fuzz target for wgmeshd (DESIGN.md section 14): the reader of the agent's cache, which reads a file that
+# anyone with write access to the state directory could have changed. Run with cargo-fuzz on a nightly
+# toolchain:
+#
+#   cd bin/wgmeshd && cargo +nightly fuzz run cache -- -max_total_time=60
+#
+# The package is not a member of the workspace above it, so the gate and cargo-deny do not see it. Neither
+# nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
+[package]
+name = "wgmeshd-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "LicenseRef-Proprietary"
+publish = false
+description = "wgmesh: fuzz target for the cache reader of wgmeshd"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# (MIT OR Apache-2.0) AND NCSA. The libFuzzer runtime and the fuzz_target macro.
+libfuzzer-sys = "0.4"
+wgmesh-proto = { path = "../../../crates/wgmesh-proto" }
+wgmesh-trust = { path = "../../../crates/wgmesh-trust" }
+wgmeshd = { path = ".." }
+
+[[bin]]
+name = "cache"
+path = "fuzz_targets/cache.rs"
+test = false
+doc = false
+bench = false
+
+# An empty table: without it Cargo takes this package for a member of the workspace above and refuses it.
+[workspace]

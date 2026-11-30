@@ -248,7 +248,8 @@ fn signed_within_limit(msg: &Msg) -> Result<(), FrameError> {
         | Msg::Ack(_)
         | Msg::Ping(_)
         | Msg::Pong(_)
-        | Msg::Notice(_) => None,
+        | Msg::Notice(_)
+        | Msg::Init(_) => None,
     };
     match longest {
         Some(len) if len > MAX_SIGNED_LEN => Err(FrameError::SignedTooLong { len }),
@@ -301,7 +302,8 @@ impl Census {
             | Msg::Conflict(_)
             | Msg::Ping(_)
             | Msg::Pong(_)
-            | Msg::Notice(_) => Self::default(),
+            | Msg::Notice(_)
+            | Msg::Init(_) => Self::default(),
         }
     }
 

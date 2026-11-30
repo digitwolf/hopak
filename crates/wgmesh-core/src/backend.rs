@@ -58,10 +58,11 @@ pub struct BackendCaps {
     pub poll_only: bool,
 }
 
-/// What a device is before it has peers: which of the two it is, its private key and its UDP port.
+/// What a device is before it has peers: which of the two it is, its private key, its UDP port and its MTU.
 ///
-/// The private key is the mesh key or the gateway key, and the port is the one the node's record announces
-/// (`wg_port` or `gw_port`). The value holds a secret, so it cannot be copied or compared, and its `Debug`
+/// The private key is the mesh key or the gateway key, the port is the one the node's record announces
+/// (`wg_port` or `gw_port`), and the MTU is the device MTU of DESIGN.md section 5.6, which the netmap gives
+/// ([`Device::mtu`](crate::Device::mtu)). The value holds a secret, so it cannot be copied or compared, and its `Debug`
 /// shows the key's fingerprint.
 #[derive(Debug)]
 pub struct DeviceSpec {
@@ -71,6 +72,9 @@ pub struct DeviceSpec {
     pub private_key: WgSecretKey,
     /// The UDP port the device listens on, never 0.
     pub listen_port: u16,
+    /// The device MTU in bytes: the roster's `mtu` + 80 on the mesh device and the roster's `mtu` on the
+    /// spoke device (DESIGN.md section 5.6). A backend that cannot set it refuses the spec.
+    pub mtu: u16,
 }
 
 /// One change to the peers of a device (DESIGN.md section 5.2).

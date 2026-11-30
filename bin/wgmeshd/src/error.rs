@@ -1,0 +1,295 @@
+//! The agent's errors, one enum per failure domain. Their cause chains are rendered with
+//! [`wgmesh_proto::chain`].
+
+use std::error::Error;
+use std::io;
+use std::path::PathBuf;
+
+use wgmesh_core::{DeviceId, WgError};
+use wgmesh_host::HostError;
+use wgmesh_kernel::KernelError;
+use wgmesh_proto::{FrameError, MeshId, NodeId};
+
+/// Why a file of the state directory could not be read or written: a key, the anchor, a spoke's key.
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    /// Reading or writing the file failed.
+    #[error("{action} {path}")]
+    Io {
+        /// What was being done: "reading", "writing", "creating the directory".
+        action: &'static str,
+        /// The file or directory.
+        path: PathBuf,
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// A key file does not hold exactly one key. It is never replaced: a new key would be another node.
+    #[error("key file {path} holds {len} bytes, not a key of 32")]
+    KeyLength {
+        /// The file.
+        path: PathBuf,
+        /// Its length.
+        len: u64,
+    },
+    /// The operating system gave no random bytes for a new key.
+    #[error("no random bytes for {what}")]
+    Random {
+        /// What the bytes were for.
+        what: &'static str,
+        /// What the system reported.
+        #[source]
+        source: getrandom::Error,
+    },
+    /// The anchor file is not in the one form the agent writes.
+    #[error("anchor file {path}: line {line} is not as the agent writes it")]
+    AnchorSyntax {
+        /// The file.
+        path: PathBuf,
+        /// The line at fault, from 1.
+        line: usize,
+    },
+}
+
+/// Why a cache generation could not be used or written (DESIGN.md section 4.4).
+#[derive(Debug, thiserror::Error)]
+pub enum CacheError {
+    /// Reading the file failed.
+    #[error("reading cache generation {path}")]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// Writing, syncing or renaming failed.
+    #[error("writing the cache {path}")]
+    Write {
+        /// The file or directory.
+        path: PathBuf,
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// The file is longer than any cache the agent writes.
+    #[error("cache generation {path} is {len} bytes long, the limit is {max}")]
+    TooLong {
+        /// The file.
+        path: PathBuf,
+        /// Its length.
+        len: u64,
+        /// The limit.
+        max: usize,
+    },
+    /// The file does not start with the cache's magic.
+    #[error("cache generation {path} is no wgmesh cache")]
+    NotACache {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The file has a format version this agent does not read.
+    #[error("cache generation {path} has format version {got}; this agent reads version {known}")]
+    UnknownVersion {
+        /// The file.
+        path: PathBuf,
+        /// The version found.
+        got: u8,
+        /// The version this agent writes.
+        known: u8,
+    },
+    /// The file is shorter or longer than its header says.
+    #[error("cache generation {path} is {got} bytes long, its header says {expected}")]
+    Length {
+        /// The file.
+        path: PathBuf,
+        /// The length the header gives, header included.
+        expected: usize,
+        /// The length found.
+        got: usize,
+    },
+    /// The checksum does not match the content.
+    #[error("cache generation {path} fails its checksum")]
+    Checksum {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The content is not the message the agent writes.
+    #[error("cache generation {path} does not decode")]
+    Decode {
+        /// The file.
+        path: PathBuf,
+        /// What the protobuf decoder found.
+        #[source]
+        source: prost::DecodeError,
+    },
+    /// The state is too large to be written as one generation.
+    #[error("the cache would be {len} bytes long, the limit is {max}")]
+    StateTooLong {
+        /// The encoded length.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
+}
+
+/// Why a message of the agent's local socket could not be read or written.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalError {
+    /// Connecting to the socket failed.
+    #[error("connecting to {path}")]
+    Connect {
+        /// The socket.
+        path: PathBuf,
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// Reading or writing the stream failed.
+    #[error("the local socket's stream failed")]
+    Stream {
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// The other side took longer than the time-out.
+    #[error("no answer within {secs} s")]
+    TimedOut {
+        /// The time-out in seconds.
+        secs: u64,
+    },
+    /// The other side closed the stream.
+    #[error("the other side closed the stream")]
+    Closed,
+    /// The framing broke: a length over the limit.
+    #[error("the framing of the local socket broke")]
+    Framing {
+        /// What the frame decoder found.
+        #[source]
+        source: FrameError,
+    },
+    /// A message is longer than a frame may be.
+    #[error("a message of {len} bytes does not fit a frame")]
+    TooLong {
+        /// The encoded length.
+        len: usize,
+    },
+    /// A frame is not the message it should be.
+    #[error("a frame of the local socket does not decode")]
+    Decode {
+        /// What the protobuf decoder found.
+        #[source]
+        source: prost::DecodeError,
+    },
+}
+
+/// Why a spoke's preshared key could not be kept (DESIGN.md section 9.1, step 3).
+#[derive(Debug, thiserror::Error)]
+pub enum PskError {
+    /// The key file could not be read, written or removed.
+    #[error("{action} the key of spoke {node} at {path}")]
+    Io {
+        /// What was being done.
+        action: &'static str,
+        /// The spoke.
+        node: NodeId,
+        /// The file.
+        path: PathBuf,
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// The directory of the keys could not be read or created.
+    #[error("reading the spoke keys in {path}")]
+    Dir {
+        /// The directory.
+        path: PathBuf,
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Why the devices could not be brought to a netmap. The device that failed is unknown to its
+/// `DeviceSync` and is brought back from a snapshot by the next apply (DESIGN.md section 12.2).
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceError {
+    /// A WireGuard device refused a step.
+    #[error("device {device}")]
+    Device {
+        /// The device.
+        device: DeviceId,
+        /// What the backend reported.
+        #[source]
+        source: WgError,
+    },
+    /// The host adapter failed.
+    #[error("the host's addresses, routes or filter")]
+    Host {
+        /// What the adapter reported.
+        #[source]
+        source: HostError,
+    },
+}
+
+/// Why the agent could not start or had to stop. Nothing received from the network or from the local socket
+/// is among them (DESIGN.md section 12.4): a refused object or request is answered and logged.
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    /// A file of the state directory could not be used.
+    #[error("the state directory cannot be used")]
+    State(#[from] StateError),
+    /// The cache could not be written. The agent goes on; this is reported where it happened.
+    #[error("the cache could not be written")]
+    Cache(#[from] CacheError),
+    /// A spoke key could not be kept.
+    #[error("a spoke key could not be kept")]
+    Psk(#[from] PskError),
+    /// The local socket could not be bound.
+    #[error("binding the local socket {path}")]
+    Bind {
+        /// The socket.
+        path: PathBuf,
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// A WireGuard device could not be opened.
+    #[error("opening a WireGuard device")]
+    Kernel(#[from] KernelError),
+    /// The host adapter could not be opened.
+    #[error("opening the host adapter")]
+    Host(#[from] HostError),
+    /// A blocking task ended without its result. Only a panic does that, and a release build aborts on one.
+    #[error("a blocking task was lost")]
+    Lost {
+        /// What Tokio reported.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// The state directory belongs to another mesh than the one asked for.
+    #[error("the agent belongs to mesh {held} as node {node}")]
+    OtherMesh {
+        /// The mesh of the anchor on disk.
+        held: MeshId,
+        /// The agent's node id there.
+        node: NodeId,
+    },
+    /// A signal handler could not be installed.
+    #[error("installing a signal handler")]
+    Signal {
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+}
+
+const _: () = {
+    const fn is_error<T: Error + Send + Sync + 'static>() {}
+    is_error::<StateError>();
+    is_error::<CacheError>();
+    is_error::<LocalError>();
+    is_error::<PskError>();
+    is_error::<DeviceError>();
+    is_error::<AgentError>();
+};

@@ -1,0 +1,329 @@
+//! The authority key and what is kept beside it (DESIGN.md sections 3.1, 3.2 and 13.1):
+//!
+//! ```text
+//! /var/lib/wgmesh-admin/      0700
+//!   authority.key             0600  the Ed25519 authority key, sealed under a passphrase
+//!   last-signed               0600  the serial and the hash of the last roster this CLI signed
+//! ```
+//!
+//! The key is loaded by `wgmesh admin` alone, never by a daemon (section 4.6). Its passphrase is read from
+//! the terminal without echo, or from a file for tests; never from the argument list (section 3.4).
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use wgmesh_proto::{RosterHash, Serial};
+use wgmesh_trust::seal::{self, NONCE_LEN, SALT_LEN};
+use wgmesh_trust::{AuthoritySecretKey, Passphrase, SealParams};
+use wgmeshd::random;
+use wgmeshd::text::{hex, parse_hex};
+use zeroize::Zeroizing;
+
+/// The longest passphrase read, in bytes.
+const MAX_PASSPHRASE: usize = 1024;
+
+/// Where the passphrase comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassphraseSource {
+    /// The controlling terminal, without echo.
+    Terminal,
+    /// The first line of a file. For tests only.
+    File(PathBuf),
+}
+
+impl PassphraseSource {
+    /// The file if one is named, else the terminal.
+    pub fn from_option(file: Option<PathBuf>) -> Self {
+        file.map_or(Self::Terminal, Self::File)
+    }
+
+    /// Reads the passphrase. With `confirm`, the terminal asks twice and the two must match.
+    pub fn read(&self, prompt: &str, confirm: bool) -> anyhow::Result<Passphrase> {
+        let text = match self {
+            Self::File(path) => {
+                let content = Zeroizing::new(
+                    fs::read(path)
+                        .with_context(|| format!("reading the passphrase file {}", path.display()))?,
+                );
+                let line = content.split(|byte| *byte == b'\n').next().unwrap_or_default();
+                Zeroizing::new(line.to_vec())
+            }
+            Self::Terminal => {
+                let first = read_terminal(prompt)?;
+                if confirm {
+                    let again = read_terminal("again: ")?;
+                    if first != again {
+                        bail!("the two passphrases differ");
+                    }
+                }
+                first
+            }
+        };
+        if text.is_empty() {
+            bail!("the passphrase is empty");
+        }
+        if text.len() > MAX_PASSPHRASE {
+            bail!("the passphrase is longer than {MAX_PASSPHRASE} bytes");
+        }
+        Ok(Passphrase::from_bytes(text.to_vec()))
+    }
+}
+
+/// Reads one line from `/dev/tty` with echo off, and puts the terminal back as it was.
+fn read_terminal(prompt: &str) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("no terminal to read the passphrase from; it is never taken from the command line")?;
+    let before = rustix::termios::tcgetattr(&tty).context("reading the terminal's settings")?;
+    let mut silent = before.clone();
+    silent.local_modes.remove(rustix::termios::LocalModes::ECHO);
+    rustix::termios::tcsetattr(&tty, rustix::termios::OptionalActions::Flush, &silent)
+        .context("turning the terminal's echo off")?;
+    let mut writer = &tty;
+    let read = (|| -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        writer.write_all(prompt.as_bytes())?;
+        writer.flush()?;
+        Ok(read_line(&mut &tty)?)
+    })();
+    let restored = rustix::termios::tcsetattr(&tty, rustix::termios::OptionalActions::Now, &before);
+    let _ = writer.write_all(b"\n");
+    restored.context("turning the terminal's echo back on")?;
+    read
+}
+
+/// Reads one line, without its line end, into a buffer that wipes itself. It reads one byte at a time, so
+/// that no buffer outside this one, such as a `BufReader`'s, keeps a copy of the passphrase; a terminal in
+/// canonical mode hands the line over at once anyway. A line longer than [`MAX_PASSPHRASE`] stops being
+/// read at one byte past it, which the caller refuses.
+fn read_line(reader: &mut impl Read) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE.saturating_add(1)));
+    let mut byte = Zeroizing::new([0_u8; 1]);
+    while line.len() <= MAX_PASSPHRASE {
+        if reader.read(byte.as_mut_slice())? == 0 {
+            break;
+        }
+        let [read] = *byte;
+        if read == b'\n' {
+            break;
+        }
+        line.push(read);
+    }
+    Ok(line)
+}
+
+/// The admin directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminDir {
+    root: PathBuf,
+}
+
+impl AdminDir {
+    /// The directory at `root`.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// The sealed authority key.
+    pub fn key_path(&self) -> PathBuf {
+        self.root.join("authority.key")
+    }
+
+    /// The serial and hash of the last roster signed here.
+    pub fn last_signed_path(&self) -> PathBuf {
+        self.root.join("last-signed")
+    }
+
+    /// Whether an authority key exists here.
+    pub fn has_key(&self) -> bool {
+        self.key_path().exists()
+    }
+
+    /// Creates the directory with mode 0700 if it is absent and checks that a file can be created in it,
+    /// so that `init` learns of a directory it cannot write before the agent is given its mesh.
+    pub fn prepare(&self) -> anyhow::Result<()> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.root)
+            .with_context(|| format!("creating {}", self.root.display()))?;
+        let probe = self.root.join(".write-probe");
+        drop(
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&probe)
+                .with_context(|| format!("{} cannot be written", self.root.display()))?,
+        );
+        fs::remove_file(&probe).with_context(|| format!("removing {}", probe.display()))
+    }
+
+    /// Seals `key` under `passphrase` into a new key file; an existing one is never replaced.
+    ///
+    /// The Argon2id parameters are the floor of DESIGN.md section 13.1, RFC 9106's second option: 64 MiB
+    /// and 3 passes (decision-log row 91).
+    pub fn create_key(&self, key: &AuthoritySecretKey, passphrase: &Passphrase) -> anyhow::Result<()> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.root)
+            .with_context(|| format!("creating {}", self.root.display()))?;
+        let mut salt = [0_u8; SALT_LEN];
+        let mut nonce = [0_u8; NONCE_LEN];
+        random(&mut salt, "a salt")?;
+        random(&mut nonce, "a nonce")?;
+        let sealed = seal::seal(
+            passphrase,
+            key.expose_bytes(),
+            SealParams::RFC9106_SECOND,
+            salt,
+            nonce,
+        )
+        .context("sealing the authority key")?;
+        let path = self.key_path();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("creating {}; an existing key is never replaced", path.display()))?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        sync_dir(&path)
+    }
+
+    /// Opens the key file with `passphrase`.
+    pub fn open_key(&self, passphrase: &Passphrase) -> anyhow::Result<AuthoritySecretKey> {
+        let path = self.key_path();
+        let sealed = fs::read(&path).with_context(|| {
+            format!(
+                "reading the authority key {}; `wgmesh admin init` creates it",
+                path.display()
+            )
+        })?;
+        let opened =
+            seal::open(passphrase, &sealed).with_context(|| format!("opening {}", path.display()))?;
+        AuthoritySecretKey::try_from(opened.expose_bytes())
+            .with_context(|| format!("{} holds no authority key", path.display()))
+    }
+
+    /// The last roster signed here, if any.
+    pub fn last_signed(&self) -> anyhow::Result<Option<(Serial, RosterHash)>> {
+        let path = self.last_signed_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        parse_last_signed(&text)
+            .map(Some)
+            .with_context(|| format!("{} is not as wgmesh writes it", path.display()))
+    }
+
+    /// Records the roster just signed, crash-consistently.
+    pub fn record_signed(&self, serial: Serial, hash: RosterHash) -> anyhow::Result<()> {
+        let path = self.last_signed_path();
+        let temporary = path.with_extension("tmp");
+        let text = format!("serial {serial}\nhash {}\n", hex(hash.as_bytes()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)
+            .with_context(|| format!("writing {}", temporary.display()))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, &path).with_context(|| format!("writing {}", path.display()))?;
+        sync_dir(&path)
+    }
+}
+
+fn sync_dir(path: &Path) -> anyhow::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// Reads `serial N` and `hash HEX`, the two lines [`AdminDir::record_signed`] writes.
+fn parse_last_signed(text: &str) -> anyhow::Result<(Serial, RosterHash)> {
+    let mut lines = text.lines();
+    let serial = lines
+        .next()
+        .and_then(|line| line.strip_prefix("serial "))
+        .and_then(|number| number.parse::<u64>().ok())
+        .context("no serial line")?;
+    let hash = lines
+        .next()
+        .and_then(|line| line.strip_prefix("hash "))
+        .and_then(parse_hex)
+        .and_then(|bytes| RosterHash::try_from(bytes.as_slice()).ok())
+        .context("no hash line")?;
+    Ok((Serial::from(serial), hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_seals_opens_and_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = AdminDir::new(dir.path().join("admin"));
+        let key = AuthoritySecretKey::from_bytes(&[0xA0; 32]);
+        let passphrase = || Passphrase::from_bytes(b"correct horse".to_vec());
+        admin.create_key(&key, &passphrase()).unwrap();
+        let opened = admin.open_key(&passphrase()).unwrap();
+        assert_eq!(opened.public_key(), key.public_key());
+        let err = admin
+            .open_key(&Passphrase::from_bytes(b"wrong".to_vec()))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("passphrase"), "{err:#}");
+        assert!(admin.create_key(&key, &passphrase()).is_err());
+        let sealed = fs::read(admin.key_path()).unwrap();
+        assert!(!sealed.windows(32).any(|window| window == [0xA0; 32]));
+    }
+
+    #[test]
+    fn a_line_is_read_without_reading_past_it_and_ends_at_the_bound() {
+        // Nothing past the line end is taken from the reader: no other buffer holds what follows it.
+        let mut input: &[u8] = b"secret words\nwhat follows";
+        assert_eq!(read_line(&mut input).unwrap().as_slice(), b"secret words");
+        assert_eq!(input, b"what follows");
+        let mut input: &[u8] = b"no line end";
+        assert_eq!(read_line(&mut input).unwrap().as_slice(), b"no line end");
+        let long = vec![b'x'; MAX_PASSPHRASE + 10];
+        let mut input = long.as_slice();
+        assert_eq!(read_line(&mut input).unwrap().len(), MAX_PASSPHRASE + 1);
+    }
+
+    #[test]
+    fn last_signed_reads_back_and_a_file_passphrase_takes_its_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = AdminDir::new(dir.path());
+        assert_eq!(admin.last_signed().unwrap(), None);
+        let hash = RosterHash::from_bytes([0x33; 32]);
+        admin.record_signed(Serial::from(7), hash).unwrap();
+        assert_eq!(admin.last_signed().unwrap(), Some((Serial::from(7), hash)));
+        fs::write(admin.last_signed_path(), "serial x\n").unwrap();
+        assert!(admin.last_signed().is_err());
+
+        let file = dir.path().join("pass");
+        fs::write(&file, "secret words\nignored\n").unwrap();
+        let source = PassphraseSource::File(file.clone());
+        let key = AuthoritySecretKey::from_bytes(&[0xA1; 32]);
+        let admin = AdminDir::new(dir.path().join("a"));
+        admin.create_key(&key, &source.read("", false).unwrap()).unwrap();
+        let same = Passphrase::from_bytes(b"secret words".to_vec());
+        assert!(admin.open_key(&same).is_ok());
+        fs::write(&file, "\n").unwrap();
+        assert!(source.read("", false).is_err(), "an empty passphrase is refused");
+    }
+}

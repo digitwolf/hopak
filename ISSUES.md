@@ -116,6 +116,11 @@ used for this project.
   in `wgmesh-policy`). The gate does not see them, so they were checked by hand against the four crates as
   they now stand together: `cargo check --offline` passes in each `fuzz/` directory on stable 1.100.1, in a
   scratch copy of the tree. No target has been run for a second, and Miri has not been run.
+- 2026-11-29: `bin/wgmeshd/fuzz` holds a tenth target, `cache`, the reader of the agent's cache (`DESIGN.md`
+  section 4.4), with one seed made from the crate's test fixtures. `cargo check` of the package passes on
+  stable 1.100.1; the target has not been run. `bin/wgmeshd/tests/cache.rs` covers the same ground with two
+  property tests over arbitrary bytes.
+
 
 ## #5 The project notes still describe a workspace without code
 
@@ -264,6 +269,28 @@ used for this project.
 Closed 2026-11-28: the main session brought `CLAUDE.md`, `SKILL.md` and the skill's references up to date
 (status, crate map, citations of section 12.1, the `build_netmap` sketches). The dependency audits stay
 in this item, and `references/project.md` points here for them.
+
+- 2026-11-29: `wgmesh-kernel` links `netlink-packet-wireguard` 0.5.1, `netlink-packet-core` 0.9.0,
+  `netlink-packet-generic` 0.5.0, `netlink-sys` 0.9.0 and `rtnetlink` 0.24.0, which bring `netlink-proto`
+  0.14.1, `netlink-packet-route` 0.34.0, `nix` 0.31 and the `futures` crates. What a reading of them found:
+  - `netlink-packet-wireguard` indexes without a length check in one place: an allowed address whose
+    `WGALLOWEDIP_A_CIDR_MASK` has an empty payload panics (`payload[0]`). Its socket-address parser asserts a
+    length its caller has matched, and every `emit` unwraps writes into a buffer it sized itself. The backend
+    parses only what the kernel sends: its socket is connected to the kernel, so no process can send to it.
+  - Its message types derive `Debug`, `Clone` and `PartialEq` over the private key and the preshared keys,
+    held as plain `[u8; 32]`, so formatting a message prints them. The backend formats none and wipes every
+    one it builds or parses.
+  - `netlink-proto` logs every message with `{:?}` at trace level through `log`, and the bytes of a datagram it
+    cannot decode at error level. Only `rtnetlink`'s link messages pass through it here, and they hold no
+    secret; this is why `nl-wireguard`, which sends WireGuard messages through it, is not linked
+    (`DESIGN.md` decision-log row 82).
+  - `netlink-proto` queues on unbounded channels inside; the backend drives one `rtnetlink` connection per
+    request and drops it, so nothing piles up.
+  - `TokioSocket::from_raw_fd` unwraps, and the backend does not call it. Registering a socket outside a Tokio
+    runtime, or on one without I/O, panics inside Tokio: `KernelBackend::open` refuses outside a runtime, and
+    the runtime having I/O and time is the caller's contract.
+  - `rtnetlink` enables `nix`'s `fs`, `mount`, `sched` and `signal` for its namespace helpers, which the
+    backend does not use.
 
 ## #6 Two points of the control protocol that the schemas could not settle
 
@@ -497,6 +524,21 @@ unbounded for the same reason, no acceptance rule reads the clock.
     on such a relay, and the reachability several GB). Two unit tests in `src/compile.rs` hold the work under
     bounds counted in steps. Open: the two directions without a rule, and the shorter form of
     `relay_pairs` for a relay fleet.
+- 2026-11-29, `wgmesh-host` (the filter generator of M1):
+  - **The two directions** are settled (`DESIGN.md` section 8.3, decision-log row 86). A gateway's output
+    chain filters what leaves on `wgm-gw0`: the reply direction, the compiled `GatewayToSpoke` rules, then a
+    drop. `SpokeToSpoke` rules stand in `forward`, in and out on `wgm-gw0`. Both are in the snapshots under
+    `crates/wgmesh-host/tests/snapshots/`; the forward chain sees no packet in M1, where nothing forwards.
+  - **One list of the implicit ports.** The generator closes 53, the control port, 8766 and the sync port
+    (`crates/wgmesh-host/src/filter.rs`, from `FilterParams`), and `check.rs` of `wgmesh-policy` writes the
+    same four from the roster. Still two lists: one of them should read the other's, which needs a home both
+    crates can depend on (`wgmesh-proto`, beside `inband::PORT`). Open.
+  - **What the test runner still leaves to the rules** (the input chain's drop of the agents' ports from
+    nodes other than through their own channel, and the echo requests from visible peers): unchanged, open.
+  - **The introducer's forward rule** for an invite on a relay that is not the coordinator host: not
+    generated; it is an M3 matter with the relay role. Open.
+  - **The size of `relay_pairs`**: the generator writes the pairs as one anonymous set of address pairs in
+    the relay forward rule, twice the number of pairs as elements. Open for a relay fleet.
 
 ## #13 The fingerprint that the owner compares at enrolment has no definition
 
@@ -822,3 +864,207 @@ hash: a member that only another roster of the serial lists is not in it, and is
   is how a peer's key and its port come to be read from different rosters across a change.
 - A fix needs a sentence in section 12.2 on which it is, the netmap grows or those parts are handed the
   state beside it, before the path manager and the control client are built.
+- 2026-11-29, `wgmesh-host`: the filter generator takes the control and sync ports and the node's own
+  WireGuard port as a `FilterParams` value beside the netmap (`FilterParams::new(&Params, wg_port)`;
+  decision-log row 88), so the driver reads them from the `TrustState` the netmap was built from. That is
+  the second door this item warns of; it stays until the choice above is made.
+
+## #24 The helper that renders an error's cause chain has no shared home
+
+- Found 2026-11-29. Touches `wgmesh-coord`, and every crate that logs an error: `wgmesh-kernel`, `wgmesh-host`,
+  the agent and the CLI.
+- The working agreement (`api-and-errors.md` §7) asks for one `sources` and `chain` helper, in the innermost crate
+  that all of its callers can depend on. `wgmesh-coord` is the first crate that logs errors and has its own,
+  `wgmesh_coord::chain` in `crates/wgmesh-coord/src/error.rs`. The adapters of ring 2 cannot depend on it, so
+  they would write a second copy. `grep -rn 'fn chain' crates/` shows where they are.
+- A fix needs a home every crate may use: `wgmesh-proto`, the one crate all others depend on, though it logs
+  nothing itself, or a small crate of its own. Then `wgmesh-coord` uses it and drops its copy.
+- #29, opened by a parallel change the same day, is the same problem seen from `wgmesh-kernel` and
+  `wgmesh-host`; the two items should be closed together.
+
+Closed 2026-11-29: `sources` and `chain` live in `wgmesh-proto` (`crates/wgmesh-proto/src/report.rs`, decision-log row 95); `wgmesh-coord` re-exports them and keeps no copy, and the kernel backend, the agent and the command line use them.
+
+## #25 A `Notice` has no code for an object the rules refused
+
+- Found 2026-11-29. Touches `wgmesh-proto` (`NoticeCode`), `wgmesh-coord` and the admin CLI.
+- `DESIGN.md` section 13.3 defines `Ack`, `Conflict` and `Notice{overload, store cannot be written, upgrade
+  required}`. A roster with a bad signature or an unknown signer, or a record that the record rules refuse, fits
+  none of them. The coordinator answers it with `Notice` code 0 and the refusal in its text (decision-log row
+  78; `a_lost_compare_and_swap_is_answered_with_the_winner_and_a_forgery_with_a_notice` in
+  `crates/wgmesh-coord/tests/session.rs`). `NoticeCode::try_from(0)` fails, so a client that converts every
+  code reads such a notice as an unknown code.
+- A fix needs a code in section 13.3 and in `NoticeCode` (4, "refused"), which is a schema change of
+  `wgmesh-proto`, and the coordinator then sends it instead of 0.
+
+## #26 The coordinator cannot take the control listener the agent hands over yet
+
+- Found 2026-11-29. Touches `wgmesh-coord` and the agent (M2).
+- By `DESIGN.md` section 4.2 the agent binds the TCP control listener and passes the descriptor over
+  `/run/wgmesh-coord/agent.sock`, because the coordinator may not create IP sockets. Receiving a descriptor needs
+  `SCM_RIGHTS`, and std's ancillary-data API is unstable on 1.100.1 (`unix_socket_ancillary_data`). Stable code
+  needs `recvmsg` through `unsafe` and `libc`, which `wgmesh-coord` forbids, or a crate with a safe wrapper
+  (`rustix` with its `net` feature, or `nix`, which the netlink crates already pull in). M1 needs neither, so the
+  seam is not written: `grep -n SCM_RIGHTS -r crates/wgmesh-coord` finds nothing.
+- A fix needs a dependency decision (a safe wrapper or a few audited lines of `unsafe`), a message on
+  `agent.sock` that carries the descriptor, and a `TcpListener::from_std` for the coordinator's control
+  sessions, with the peer check of section 4.2.
+
+## #27 `wgmesh admin init` has no way yet to give the coordinator its mesh
+
+- Found 2026-11-29. Touches `wgmesh-coord`, the admin CLI and the package.
+- The coordinator learns its mesh id and authority key from `wgmesh-coord init`, run as the user `wgmesh-coord`
+  (decision-log row 79), because it cannot read them from an unverified roster. `DESIGN.md` section 15.1 step 3
+  has `sudo wgmesh admin init` give roster 1 "to the agent and the coordinator" in one step. Run as root,
+  `wgmesh-coord init` would create a database the daemon cannot write; nothing checks the user.
+- A fix needs the CLI to run `runuser -u wgmesh-coord -- wgmesh-coord init …` (or `systemd-run --uid`) before it
+  submits roster 1, or a message on `admin.sock` that carries the anchor, which is a schema change. Either goes in
+  section 15.1.
+
+Closed 2026-11-29: the owner chose the message. `Init{mesh_id, authority_pub}` is field 13 of `Envelope`, taken on `admin.sock` alone while the store holds no mesh (`StoreService::init`, `crates/wgmesh-coord/tests/session.rs`), and `wgmesh admin init` sends it before roster 1 (`DESIGN.md` sections 4.5, 13.3 and 15.1, decision-log row 90). `wgmesh-coord init` stays for a coordinator set up by hand.
+
+## #28 The coordinator's audit table grows without bound, and a forged row is audited at every start
+
+- Found 2026-11-29. Touches `wgmesh-coord`.
+- Every refused object adds a row to `audit` with its envelope, up to 131,200 bytes, and nothing removes rows.
+  Only members of `wgmesh-admin` and uid 0 reach the sockets, so the writers are trusted, but a broken agent that
+  resends a refused object fills the disk. A row of `roster` that does not verify stays in the table
+  (decision-log row 80) and is audited again whenever the state is rebuilt, at every start among others, so one
+  forged row becomes one audit row per start.
+- A fix needs a retention rule for `audit` (an age or a row count, written in section 4.5), and a mark on a
+  stored row once it has been audited, which is a schema migration.
+
+## #29 The error-chain helper has no shared home, and two crates carry a copy
+
+- Found 2026-11-29. Touches `wgmesh-kernel`, `wgmesh-coord`, and every later crate that logs or renders an
+  error.
+- `references/api-and-errors.md` §7 asks for `sources` and `chain` once, in the innermost crate all callers can
+  depend on. The kernel backend needs `chain` to fill `WgError::Other` and has a private copy in
+  `crates/wgmesh-kernel/src/error.rs`; `crates/wgmesh-coord/src/error.rs` has a public one. Neither can use the
+  other: the coordinator is ring 3, and the kernel backend was limited to its own crate.
+  `grep -rn "fn chain" crates/` shows them.
+- A fix needs the helper in `wgmesh-core` (or `wgmesh-proto`, if a ring 0 crate is to log), and both copies
+  replaced by it.
+
+Closed 2026-11-29 together with #24: the kernel backend's private copy is gone; `WgError::Other` takes `wgmesh_proto::chain`.
+
+## #30 `DeviceSpec` has no device MTU, so the kernel backend takes it when it is opened
+
+- Found 2026-11-29. Touches `wgmesh-core` (`DeviceSpec`) and `wgmesh-kernel`.
+- `DESIGN.md` section 5.6 fixes the device MTU of `wgm0` at the roster's `mtu` + 80 and that of `wgm-gw0` at
+  `mtu`, and section 5.2 gives `DeviceSpec` the key and port only. `KernelBackend::open(device, mtu)` therefore
+  takes the MTU (decision-log row 83), and a roster that changes `mtu` needs a new backend value before
+  `configure` applies it. The engine's IP-side MTU of section 5.6 has the same need.
+- A fix needs the owner's choice: an `mtu` field in `DeviceSpec`, set by the driver from the roster for both
+  backends, or the MTU kept out of the port. With the field, `KernelBackend::open` loses its parameter.
+
+Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set by the driver from `Device::mtu` of the netmap; `KernelBackend::open(device)` takes no MTU, and `configure` refuses one below 1280 before it touches the link (`DESIGN.md` section 5.2, decision-log row 89). The namespace tests of `wgmesh-kernel` pass with it.
+
+## #31 `PeerStats` shows a handshake by its age only, so a new handshake cannot be told from a clock step
+
+- Found 2026-11-29. Touches `wgmesh-core` (`PeerStats`) and `wgmesh-kernel`.
+- `DESIGN.md` section 5.2 says the agent detects a new handshake by a change of the kernel's stamp.
+  `PeerStats` carries `handshake_age` and nothing else, so the kernel backend turns the stamp into an age at
+  each read (`crates/wgmesh-kernel/src/handshake.rs`) and the stamp never reaches the core. A wall clock that
+  steps back by more than the age makes the age `None`, and one that steps forward makes it larger, which reads
+  as an older session, never as a newer one; a new handshake shows only as an age that fell.
+- A fix needs a decision on whether the path manager needs to see a new handshake at all. If it does,
+  `PeerStats` gains a value that changes with each handshake (the stamp as a `WallTime`, or a count the backend
+  keeps), and the model backend of the simulator gives it too.
+
+## #32 Replacing table `inet wgmesh` empties the `pinned` set
+
+- Found 2026-11-29. Touches `wgmesh-host` and, from M3, the path manager's pins.
+- `LinuxHost::apply` replaces the table with one `nft -f -` file that declares, deletes and declares it
+  again (`DESIGN.md` section 8.3, decision-log row 87). The new table's `pinned` set is empty, so a filter
+  change during an upgrade exchange drops the pins of section 6.4 until they are written again; for up to
+  their 2 s each, a pinned peer's relayed datagrams pass the input chain. Nothing in M1 writes a pin.
+- A fix needs, before pins exist (M3): the filter's chains replaced without the set (a file that flushes and
+  refills the chains and leaves the set alone), or the driver writing the live pins again after every
+  table swap. Either is to be checked in the namespace rig together with row (c) of spike S2.
+
+## #33 `setup --nm` writes a `NetworkManager` key that a later drop-in replaces
+
+- Found 2026-11-29. Touches `wgmesh-host` (`setup::nm_drop_in`) and the `wgmesh` binary.
+- The drop-in sets `unmanaged-devices=interface-name:wgm*` in `[keyfile]`. NetworkManager does not merge
+  that key across files: a drop-in that sorts after `90-wgmesh.conf` and sets it too replaces ours, and the
+  `wgm` interfaces become managed again. The doctor does not look at NetworkManager, so nothing would show
+  it. The `[device-*]` sections with `managed=0` merge, but in which release they arrived was not checked.
+- A fix needs the NetworkManager version of the target hosts checked: a `[device-wgmesh]` section with
+  `match-device=interface-name:wgm*` and `managed=0` if it is supported there, and a doctor check that asks
+  `nmcli -t -f DEVICE,STATE device` whether `wgm0` is unmanaged.
+
+## #34 The frame decoder keeps a copy of a partial local frame, which may hold a spoke's preshared key
+
+- Found 2026-11-29. Touches `wgmesh-proto` (`frame::FrameDecoder`) and `bin/wgmeshd` (`local::FrameReader`).
+- The agent's local socket carries `SpokePsk` (`DESIGN.md` section 13.6). `FrameReader` reads into a buffer that
+  wipes itself and wraps each finished frame in `Zeroizing`, and both ends wipe the `psk` field once used. A
+  frame that arrives in pieces is assembled inside `FrameDecoder`, whose buffer is a plain `Vec` that is not
+  wiped, so a copy of the key can stay in the agent's freed memory. The socket is root's alone, so the copy is
+  in a process that holds the key anyway.
+- A fix needs `FrameDecoder` to wipe its buffer when a frame is taken out and when it is dropped (a few lines
+  with `zeroize`, which `wgmesh-proto` already links).
+
+## #35 A member known by name alone would reach the kernel with a keepalive and no endpoint
+
+- Found 2026-11-29. Touches `bin/wgmeshd` and, from M2, the path manager of `wgmesh-core`.
+- `DESIGN.md` section 12.2: a static peer the roster knows by name alone leaves the differ with a keepalive
+  and no endpoint, and must not reach a kernel device like that; the path manager fills in a resolved name, a
+  relay handle or the cached endpoint. The M1 agent has no path manager and hands the `DeviceSync` lists to the
+  kernel as they are. On the hub of M1 no member peer exists, so nothing reaches the kernel that way; a second
+  member (M2) would.
+- A fix needs the path manager between `DeviceSync` and the backend, as section 12.2 has it, or, until then,
+  the agent holding such an `Upsert` back.
+
+## #36 `status` and `doctor` show part of what section 15.5 lists
+
+- Found 2026-11-29. Touches `bin/wgmesh`, `bin/wgmeshd` (the status document) and `wgmesh-host`.
+- `wgmesh status` shows the node, the roster serial and its alarms, the coordinator, the cache, the peers with
+  endpoint, handshake age, counters and the gateway-visible mark, and the spokes with expiry, renewals and
+  whether their key is held. It shows no freshness (M5), no open invites (M2), no backup age (M5) and no path
+  or relay (M3). `wgmesh doctor` runs the checks of `wgmesh-host` (kernel, forwarding, ufw, nft, IPv6 on
+  `wgm0`, LAN address) and adds the agent's state; the LAN address is judged against none recorded, because
+  nothing records one yet, and there is no check of the clock, the home name, the boot passphrase or the
+  snapshot placement.
+- A fix needs a place where the LAN address the router forwards to is recorded (`agent.toml` or the roster),
+  and the remaining checks, each with its milestone.
+
+## #37 Every node record of version one carries a gateway key and port
+
+- Found 2026-11-29. Touches `bin/wgmeshd` (`record::sign`).
+- The agent signs its first record at `init`, before the roster that gives it its roles exists, so it always
+  sets `gw_pub` and `gw_port` (`DESIGN.md` section 13.2 lets a record carry them or not). On the hub of M1 that is
+  right. A member without the gateway role (M2) would announce a gateway key that nothing uses, and a node that
+  gains the role later needs it there already.
+- A fix needs a sentence in section 13.2 on whether a record carries the gateway key always or only with the
+  role, and, for the second, the agent signing a new record when its roles change.
+
+
+## #38 A roster the CLI recorded in `last-signed` and the agent did not take blocks every later change
+
+- Found 2026-11-29 by the review of milestone 1. Touches `bin/wgmesh` (`admin::Session::sign_and_hand`) and
+  `DESIGN.md` sections 3.2 and 4.6.
+- The CLI records serial N in `last-signed` before it hands roster N to the local agent, as section 3.2 asks,
+  and keeps no copy of the signed roster. When the agent refuses it, times out before applying it, or cannot
+  cache it (a full disk, which the agent now answers with `Notice` code 2), the agent holds N - 1 and every
+  later command signs N again with other content (its `issued_at` differs) and is refused with "signed here
+  already". Nothing can resubmit roster N, so the owner is stuck until `last-signed` is edited by hand.
+  `a_wrong_passphrase_or_a_conflicting_last_signed_signs_nothing` in `bin/wgmesh/tests/admin.rs` shows the
+  refusal.
+- A fix needs a decision in section 3.2: keep the signed bytes of roster N beside `last-signed` and hand them
+  to the agent again when it holds N - 1 (they are the same roster, so no rule is broken), or let a command
+  that finds the agent at N - 1 and no copy of N sign N again after the owner confirms that roster N reached
+  nobody.
+
+## #39 The WireGuard dump parser leaves copies of the keys in memory it frees
+
+- Found 2026-11-29. Touches `wgmesh-kernel` and its dependency `netlink-packet-wireguard` 0.5.1.
+- `netlink-packet-wireguard` parses a dump into `Vec`s it grows with `push` (`parse_attributes`, the peer and
+  allowed-address lists). A growing `Vec` copies its items to a new buffer and frees the old one, so the
+  device's private key and the peers' preshared keys can stay in freed heap memory of the agent; an error in
+  the middle of a parse drops the half-built values unwiped as well. The backend wipes every parsed value it
+  holds (`Replies`), its own messages are built without growing (`message::PEER_ATTRIBUTES`), and replies to
+  an earlier request are no longer parsed at all, but the parser's own buffers are out of its reach. The same
+  parser indexes `payload[0]` for `WGALLOWEDIP_A_CIDR_MASK`, a panic on an empty attribute that only the kernel
+  could send (the socket is connected to the kernel).
+- A fix needs a parser of our own for the dump (the attribute layout is small and fixed), or a change upstream
+  that reserves its lists and wipes on drop.

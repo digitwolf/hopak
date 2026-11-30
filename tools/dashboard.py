@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Project dashboard for wgmesh.
+
+Reads the repository (git, crates, ISSUES.md, DESIGN.md, Cargo metadata) plus the hand-kept tools/status.toml,
+and writes one self-contained HTML page to target/dashboard/index.html.
+
+    python3 tools/dashboard.py            # build the page; shows the last saved gate result
+    python3 tools/dashboard.py --gate     # run the quality gate first and save its result
+    python3 tools/dashboard.py --serve    # serve on 127.0.0.1:8787; every page load rebuilds the page
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import http.server
+import json
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "target" / "dashboard"
+GATE_FILE = OUT / "gate.txt"
+
+# DESIGN.md section 12.1, in ring order.
+PLANNED = [
+    ("wgmesh-proto", 0, "Shared types, address plan, wire schemas, codecs, validated model"),
+    ("wgmesh-trust", 0, "Keys, signatures, sealed files, roster/record/freshness rules"),
+    ("wgmesh-policy", 0, "Policy parser, compiler, test runner, reachability diff"),
+    ("wgmesh-core", 1, "Backend contract, netmap, differ; later path manager, control client, DNS"),
+    ("wgmesh-kernel", 2, "Kernel WireGuard backend over netlink"),
+    ("wgmesh-host", 2, "Linux addresses, routes, nftables, sysctls, resolvectl"),
+    ("wgmesh-engine", 2, "Userspace engine for iOS (GotaTun)"),
+    ("wgmesh-coord", 3, "Coordinator and its binary"),
+    ("wgmesh-ffi", 3, "C ABI for the iOS extension"),
+    ("wgmesh-sim", 3, "Deterministic simulator"),
+    ("bin/wgmeshd", 3, "The Linux agent"),
+    ("bin/wgmesh", 3, "The command line"),
+]
+
+STATUS_LABEL = {
+    "done": ("✓", "Done", "good"),
+    "in_progress": ("◐", "In progress", "accent"),
+    "not_started": ("○", "Not started", "muted"),
+    "waiting_owner": ("⏸", "Waiting on you", "warning"),
+    "blocked": ("✕", "Blocked", "critical"),
+}
+
+
+def run(cmd: list[str], cwd: Path = ROOT, timeout: int = 120) -> str:
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"<{e}>"
+    return r.stdout
+
+
+def git() -> dict:
+    log = run(["git", "log", "--format=%h%x1f%ad%x1f%s", "--date=short", "-15"]).splitlines()
+    commits = [dict(zip(("hash", "date", "subject"), line.split("\x1f"))) for line in log if line]
+    porcelain = run(["git", "status", "--porcelain", "--untracked-files=normal"]).splitlines()
+    groups: dict[str, int] = {}
+    for line in porcelain:
+        path = line[3:]
+        parts = path.split("/")
+        key = "/".join(parts[:2]) if parts[0] in ("crates", "bin") and len(parts) > 1 else parts[0]
+        groups[key.rstrip("/")] = groups.get(key.rstrip("/"), 0) + 1
+    branch = run(["git", "branch", "--show-current"]).strip()
+    return {"commits": commits, "dirty": dict(sorted(groups.items())), "branch": branch,
+            "total_commits": run(["git", "rev-list", "--count", "HEAD"]).strip()}
+
+
+def count_lines(paths: list[Path]) -> int:
+    n = 0
+    for p in paths:
+        try:
+            n += sum(1 for _ in p.open(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+    return n
+
+
+TEST_ATTR = re.compile(r"#\[(tokio::)?test\b")
+PROPTEST_FN = re.compile(r"^\s*fn\s+\w+\s*\([^)]*\bin\b", re.M)
+
+
+def crate_stats(name: str) -> dict | None:
+    d = ROOT / ("bin/" + name.split("/", 1)[1] if name.startswith("bin/") else "crates/" + name)
+    if not d.is_dir():
+        return None
+    src = [p for p in (d / "src").rglob("*.rs")] if (d / "src").is_dir() else []
+    tests = [p for p in (d / "tests").rglob("*.rs")] if (d / "tests").is_dir() else []
+    fuzz = list((d / "fuzz" / "fuzz_targets").glob("*.rs")) if (d / "fuzz").is_dir() else []
+    ntests = 0
+    for p in src + tests:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        ntests += len(TEST_ATTR.findall(text))
+        if "proptest!" in text:
+            ntests += len(PROPTEST_FN.findall(text))
+    # Test modules inside src count as test lines.
+    test_lines_in_src = 0
+    for p in src:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        i = text.find("#[cfg(test)]")
+        if i >= 0:
+            test_lines_in_src += text[i:].count("\n")
+    src_lines = count_lines(src) - test_lines_in_src
+    return {"src": max(src_lines, 0), "tests": count_lines(tests) + test_lines_in_src,
+            "ntests": ntests, "fuzz": len(fuzz)}
+
+
+def deps() -> dict[str, list[tuple[str, str, str]]]:
+    raw = run(["cargo", "metadata", "--format-version", "1", "--offline"], timeout=180)
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    by_id = {p["id"]: p for p in meta["packages"]}
+    ws = set(meta["workspace_members"])
+    out: dict[str, list[tuple[str, str, str]]] = {}
+    resolve = {n["id"]: n for n in (meta.get("resolve") or {}).get("nodes", [])}
+    for pid in sorted(ws, key=lambda i: by_id[i]["name"]):
+        pkg = by_id[pid]
+        rows = []
+        node = resolve.get(pid, {})
+        for dep in node.get("deps", []):
+            kinds = {k.get("kind") or "normal" for k in dep.get("dep_kinds", [])}
+            if "normal" not in kinds or dep["pkg"] in ws:
+                continue
+            d = by_id[dep["pkg"]]
+            rows.append((d["name"], d["version"], d.get("license") or "?"))
+        out[pkg["name"]] = sorted(rows)
+    return out
+
+
+def issues() -> list[dict]:
+    text = (ROOT / "ISSUES.md").read_text(encoding="utf-8")
+    items = []
+    for m in re.finditer(r"^## #(\d+) (.+?)$(.*?)(?=^## #|\Z)", text, re.M | re.S):
+        body = m.group(3)
+        closed = re.search(r"^Closed (\d{4}-\d{2}-\d{2})", body, re.M)
+        found = re.search(r"Found (\d{4}-\d{2}-\d{2})", body)
+        items.append({"n": int(m.group(1)), "title": m.group(2).strip(),
+                      "closed": closed.group(1) if closed else None,
+                      "found": found.group(1) if found else ""})
+    return items
+
+
+def decisions() -> list[tuple[str, str]]:
+    text = (ROOT / "DESIGN.md").read_text(encoding="utf-8")
+    start = text.find("## 18. Decision log")
+    end = text.find("\n## 19.", start)
+    rows = []
+    for line in text[start:end].splitlines():
+        m = re.match(r"^\| (\d+\*?) \| (.+?) \|", line)
+        if m:
+            rows.append((m.group(1), m.group(2)))
+    return rows
+
+
+def design_words() -> int:
+    return len((ROOT / "DESIGN.md").read_text(encoding="utf-8").split())
+
+
+def gate(run_it: bool) -> dict:
+    OUT.mkdir(parents=True, exist_ok=True)
+    if run_it:
+        print("running the gate (a few minutes)...", file=sys.stderr)
+        out = run([str(ROOT / ".claude/skills/rust-dev/scripts/gate.sh"), "--workspace", "--msrv"], timeout=3600)
+        stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        GATE_FILE.write_text(f"{stamp}\n{out}", encoding="utf-8")
+    if not GATE_FILE.exists():
+        return {"when": None, "steps": [], "summary": "No gate result saved yet. Run with --gate."}
+    lines = GATE_FILE.read_text(encoding="utf-8").splitlines()
+    when, body = lines[0], lines[1:]
+    steps = []
+    for line in body:
+        m = re.match(r"^(PASS|FAIL|SKIP)\s+(.*)$", line)
+        if m:
+            steps.append((m.group(1), m.group(2)))
+    summary = next((l for l in reversed(body) if l.strip()), "")
+    return {"when": when, "steps": steps, "summary": summary}
+
+
+# ---------------------------------------------------------------- rendering
+
+def e(s: object) -> str:
+    return html.escape(str(s))
+
+
+def badge(status: str) -> str:
+    icon, label, tone = STATUS_LABEL.get(status, ("?", status, "muted"))
+    return f'<span class="badge {tone}"><span aria-hidden="true">{icon}</span> {e(label)}</span>'
+
+
+def compact(n: int) -> str:
+    return f"{n / 1000:.1f}K" if n >= 10_000 else f"{n:,}"
+
+
+def bar_chart(rows: list[tuple[str, int, int]]) -> str:
+    """Horizontal stacked bars: source lines and test lines per crate."""
+    if not rows:
+        return "<p class='muted'>No crate has code yet.</p>"
+    top = max(s + t for _, s, t in rows) or 1
+    # Round the axis up to a nice number so the ticks read as round values.
+    step = 10 ** (len(str(top)) - 1)
+    maxv = next(m * step for m in (1, 2, 2.5, 5, 10) if m * step >= top)
+    # The view box is about as wide as the panel, so text renders at its stated size.
+    label_w, chart_w, row_h, bar_h, gap = 130, 870, 30, 16, 2
+    h = row_h * len(rows) + 24
+    parts = [f'<svg class="chart" viewBox="0 0 {label_w + chart_w + 90} {h}" role="img" '
+             f'aria-label="Lines of source and test code per crate">']
+    # Recessive grid.
+    for frac in (0, 0.25, 0.5, 0.75, 1):
+        x = label_w + frac * chart_w
+        parts.append(f'<line class="grid" x1="{x:.1f}" y1="0" x2="{x:.1f}" y2="{h - 20}"/>')
+        parts.append(f'<text class="axis" x="{x:.1f}" y="{h - 6}" text-anchor="middle">'
+                     f'{compact(round(frac * maxv))}</text>')
+    for i, (name, s, t) in enumerate(rows):
+        y = i * row_h + (row_h - bar_h) / 2
+        ws = s / maxv * chart_w
+        wt = t / maxv * chart_w
+        parts.append(f'<text class="label" x="{label_w - 8}" y="{y + bar_h - 3}" text-anchor="end">{e(name)}</text>')
+        tip = f"{name}: {s:,} source lines, {t:,} test lines"
+        parts.append(f'<g class="mark" tabindex="0"><title>{e(tip)}</title>')
+        # Hit target taller than the mark.
+        parts.append(f'<rect class="hit" x="{label_w}" y="{i * row_h}" width="{chart_w}" height="{row_h}"/>')
+        if ws > 0:
+            parts.append(f'<rect class="s1" x="{label_w}" y="{y}" width="{max(ws - gap / 2, 0):.1f}" '
+                         f'height="{bar_h}" rx="0"/>')
+        if wt > 0:
+            x2 = label_w + ws + gap / 2
+            parts.append(f'<rect class="s2" x="{x2:.1f}" y="{y}" width="{max(wt - gap / 2, 0):.1f}" '
+                         f'height="{bar_h}" rx="4"/>')
+            # Square off the inner end so only the data end is rounded.
+            parts.append(f'<rect class="s2" x="{x2:.1f}" y="{y}" width="{min(4, max(wt - gap / 2, 0)):.1f}" '
+                         f'height="{bar_h}"/>')
+        parts.append(f'<text class="value" x="{label_w + ws + wt + 6:.1f}" y="{y + bar_h - 3}">'
+                     f'{compact(s + t)}</text></g>')
+    parts.append("</svg>")
+    legend = ('<div class="legend"><span><i class="sw s1"></i>Source lines</span>'
+              '<span><i class="sw s2"></i>Test lines</span></div>')
+    return legend + "".join(parts)
+
+
+CSS = """
+:root{--surface:#fcfcfb;--panel:#ffffff;--border:#e4e3df;--text:#0b0b0b;--text2:#52514e;--muted:#7a7974;
+--s1:#2a78d6;--s2:#eb6834;--good:#0ca30c;--warning:#fab219;--serious:#ec835a;--critical:#d03b3b;--grid:#ecebe7}
+@media (prefers-color-scheme:dark){:root{--surface:#1a1a19;--panel:#222220;--border:#383835;--text:#f0efec;
+--text2:#c3c2b7;--muted:#99988f;--s1:#3987e5;--s2:#d95926;--grid:#2e2e2b}}
+*{box-sizing:border-box}body{margin:0;background:var(--surface);color:var(--text);
+font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1180px;margin:0 auto;padding:24px 20px 60px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:0 0 12px}
+.sub{color:var(--text2);margin:0 0 20px}.muted{color:var(--muted)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:20px}
+.tile{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.tile .l{color:var(--text2);font-size:12px}.tile .v{font-size:26px;font-weight:600;font-variant-numeric:tabular-nums}
+.tile .d{color:var(--muted);font-size:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media (max-width:860px){.grid2{grid-template-columns:1fr}}
+section{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:16px;overflow-x:auto}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--text2);font-weight:500;font-size:12px}td.n{text-align:right;font-variant-numeric:tabular-nums}
+.badge{display:inline-flex;gap:4px;align-items:center;white-space:nowrap;font-size:12px;padding:1px 8px;border-radius:999px;
+border:1px solid var(--border);color:var(--text)}
+.badge.good{border-color:var(--good)}.badge.good span{color:var(--good)}
+.badge.accent{border-color:var(--s1)}.badge.accent span{color:var(--s1)}
+.badge.warning{border-color:var(--warning)}.badge.warning span{color:var(--warning)}
+.badge.critical{border-color:var(--critical)}.badge.critical span{color:var(--critical)}
+.badge.muted{color:var(--text2)}
+.chart{width:100%;height:auto}.chart .grid{stroke:var(--grid);stroke-width:1}
+.chart .axis{fill:var(--muted);font-size:11px}.chart .label{fill:var(--text);font-size:12px}
+.chart .value{fill:var(--text2);font-size:11px}.chart .s1{fill:var(--s1)}.chart .s2{fill:var(--s2)}
+.chart .hit{fill:transparent}.chart .mark:hover .hit,.chart .mark:focus .hit{fill:var(--grid)}
+.legend{display:flex;gap:16px;color:var(--text2);font-size:12px;margin-bottom:6px}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.sw.s1{background:var(--s1)}.sw.s2{background:var(--s2)}
+code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+ul{margin:0;padding-left:18px}li{margin:3px 0}
+details summary{cursor:pointer;color:var(--text2)}
+"""
+
+
+def render(data: dict) -> str:
+    st, g, iss, dec, crates, dep, gt = (data[k] for k in ("status", "git", "issues", "decisions",
+                                                        "crates", "deps", "gate"))
+    existing = [c for c in crates if c["stats"]]
+    src_total = sum(c["stats"]["src"] for c in existing)
+    test_total = sum(c["stats"]["tests"] for c in existing)
+    ntests = sum(c["stats"]["ntests"] for c in existing)
+    open_issues = [i for i in iss if not i["closed"]]
+    gate_ok = gt["steps"] and all(s == "PASS" for s, _ in gt["steps"])
+    gate_value = ("—" if not gt["steps"] else
+                  f'{sum(s == "PASS" for s, _ in gt["steps"])}/{len(gt["steps"])}')
+    dirty_n = sum(g["dirty"].values())
+
+    tiles = [
+        ("Crates built", f"{len(existing)} of {len(crates)}", "planned in DESIGN.md §12.1"),
+        ("Source lines", compact(src_total), "Rust, excluding tests"),
+        ("Test lines", compact(test_total), f"about {ntests:,} test functions"),
+        ("Gate", gate_value, ("passed" if gate_ok else "see below") + (f" · {gt['when']}" if gt["when"] else "")),
+        ("Open issues", str(len(open_issues)), f"{len(iss) - len(open_issues)} closed"),
+        ("Decision-log rows", str(len(dec)), f"DESIGN.md is {compact(data['words'])} words"),
+        ("Commits", g["total_commits"], f"{dirty_n} uncommitted paths"),
+    ]
+    out = [f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+           f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+           f"<title>wgmesh dashboard</title><style>{CSS}</style></head><body><main>",
+           "<h1>wgmesh project dashboard</h1>",
+           f"<p class='sub'>Generated {e(data['generated'])} from the repository on branch "
+           f"<code>{e(g['branch'])}</code>. Hand-kept status last updated {e(st.get('updated', '?'))} "
+           f"(<code>tools/status.toml</code>).</p>",
+           "<div class='tiles'>"]
+    for label, value, delta in tiles:
+        out.append(f"<div class='tile'><div class='l'>{e(label)}</div><div class='v'>{e(value)}</div>"
+                   f"<div class='d'>{e(delta)}</div></div>")
+    out.append("</div>")
+
+    # Decisions waiting and in-progress work.
+    out.append("<div class='grid2'><section><h2>Waiting on you</h2><ul>")
+    for d in st.get("decision", []):
+        out.append(f"<li>{e(d['question'])}</li>")
+    out.append("</ul></section><section><h2>Work in progress</h2><table><tr><th>Item</th><th>Status</th></tr>")
+    for w in st.get("work", []):
+        out.append(f"<tr><td>{e(w['what'])}</td><td>{badge(w['status'])}</td></tr>")
+    out.append("</table></section></div>")
+
+    # Milestones and spikes.
+    out.append("<div class='grid2'><section><h2>Milestones</h2><table><tr><th></th><th>Milestone</th>"
+               "<th>Weeks</th><th>Status</th></tr>")
+    for m in st.get("milestone", []):
+        note = f"<div class='muted'>{e(m['note'])}</div>" if m.get("note") else ""
+        out.append(f"<tr><td><b>{e(m['id'])}</b></td><td>{e(m['title'])}{note}</td>"
+                   f"<td>{e(m['weeks'])}</td><td>{badge(m['status'])}</td></tr>")
+    out.append("</table></section><section><h2>Spikes (unverified design points)</h2><table>"
+               "<tr><th></th><th>Question</th><th>Status</th></tr>")
+    for s in st.get("spike", []):
+        note = f"<div class='muted'>{e(s['note'])}</div>" if s.get("note") else ""
+        out.append(f"<tr><td><b>{e(s['id'])}</b></td><td>{e(s['question'])}{note}</td><td>{badge(s['status'])}</td></tr>")
+    out.append("</table></section></div>")
+
+    # Crates.
+    out.append("<section><h2>Crates</h2>")
+    out.append(bar_chart([(c["name"], c["stats"]["src"], c["stats"]["tests"]) for c in existing]))
+    out.append("<table><tr><th>Crate</th><th>Ring</th><th>Holds</th><th>State</th><th>Source</th>"
+               "<th>Tests (lines)</th><th>Test fns</th><th>Fuzz targets</th><th>Uncommitted</th></tr>")
+    for c in crates:
+        s = c["stats"]
+        if s:
+            committed = c["tracked"]
+            state = badge("done") if committed and not c["dirty"] else badge("in_progress")
+            cells = (f"<td class='n'>{s['src']:,}</td><td class='n'>{s['tests']:,}</td>"
+                     f"<td class='n'>{s['ntests']}</td><td class='n'>{s['fuzz']}</td>")
+        else:
+            state, cells = badge("not_started"), "<td></td>" * 4
+        dirty = f"{c['dirty']} paths" if c["dirty"] else ""
+        out.append(f"<tr><td><code>{e(c['name'])}</code></td><td class='n'>{c['ring']}</td><td>{e(c['holds'])}</td>"
+                   f"<td>{state}</td>{cells}<td>{e(dirty)}</td></tr>")
+    out.append("</table><p class='muted'>“Done” here means present in the last commit with no uncommitted "
+               "changes; it says nothing about the milestone. Test functions are counted from the source "
+               "(<code>#[test]</code> and proptest functions), so they are approximate.</p></section>")
+
+    # Gate.
+    out.append("<div class='grid2'><section><h2>Quality gate</h2>")
+    if gt["steps"]:
+        out.append(f"<p class='muted'>Last run {e(gt['when'])}: <code>gate.sh --workspace --msrv</code></p><table>")
+        for res, step in gt["steps"]:
+            tone = {"PASS": "done", "FAIL": "blocked", "SKIP": "waiting_owner"}[res]
+            label = {"PASS": "Pass", "FAIL": "Fail", "SKIP": "Skipped"}[res]
+            icon = STATUS_LABEL[tone][0]
+            cls = STATUS_LABEL[tone][2]
+            out.append(f"<tr><td>{e(step)}</td><td><span class='badge {cls}'><span aria-hidden='true'>{icon}</span> "
+                       f"{label}</span></td></tr>")
+        out.append(f"</table><p class='muted'>{e(gt['summary'])}</p>")
+    else:
+        out.append(f"<p class='muted'>{e(gt['summary'])}</p>")
+    out.append("</section><section><h2>Not verified</h2><ul>")
+    for n in st.get("not_verified", []):
+        out.append(f"<li>{e(n['item'])}</li>")
+    out.append("</ul></section></div>")
+
+    # Issues.
+    out.append(f"<section><h2>Issues ({len(open_issues)} open)</h2><table><tr><th>#</th><th>Title</th>"
+               "<th>Found</th><th>Status</th></tr>")
+    for i in sorted(iss, key=lambda i: (bool(i["closed"]), i["n"])):
+        stt = (f"<span class='badge good'><span aria-hidden='true'>✓</span> Closed {e(i['closed'])}</span>"
+               if i["closed"] else "<span class='badge warning'><span aria-hidden='true'>●</span> Open</span>")
+        out.append(f"<tr><td class='n'>{i['n']}</td><td>{e(i['title'])}</td><td>{e(i['found'])}</td><td>{stt}</td></tr>")
+    out.append("</table></section>")
+
+    # Commits and uncommitted changes.
+    out.append("<div class='grid2'><section><h2>Recent commits</h2><table><tr><th>Commit</th><th>Date</th><th>Subject</th></tr>")
+    for c in g["commits"]:
+        out.append(f"<tr><td><code>{e(c['hash'])}</code></td><td>{e(c['date'])}</td><td>{e(c['subject'])}</td></tr>")
+    out.append("</table></section><section><h2>Uncommitted changes</h2>")
+    if g["dirty"]:
+        out.append("<table><tr><th>Path</th><th>Changed files</th></tr>")
+        for k, v in g["dirty"].items():
+            out.append(f"<tr><td><code>{e(k)}</code></td><td class='n'>{v}</td></tr>")
+        out.append("</table>")
+    else:
+        out.append("<p class='muted'>Working tree is clean.</p>")
+    out.append("</section></div>")
+
+    # Decisions and dependencies.
+    out.append("<div class='grid2'><section><h2>Latest decisions</h2><table><tr><th>Row</th><th>Decision</th></tr>")
+    for n, text in dec[-10:][::-1]:
+        short = text if len(text) < 220 else text[:217] + "…"
+        out.append(f"<tr><td class='n'>{e(n)}</td><td>{e(short)}</td></tr>")
+    out.append("</table><p class='muted'>Full log: DESIGN.md section 18.</p></section>")
+    out.append("<section><h2>Direct dependencies</h2>")
+    for pkg, rows in dep.items():
+        out.append(f"<details><summary><code>{e(pkg)}</code> · {len(rows)}</summary><table>"
+                   "<tr><th>Crate</th><th>Version</th><th>Licence</th></tr>")
+        for name, ver, lic in rows:
+            out.append(f"<tr><td><code>{e(name)}</code></td><td>{e(ver)}</td><td>{e(lic)}</td></tr>")
+        out.append("</table></details>")
+    out.append("</section></div></main></body></html>")
+    return "".join(out)
+
+
+def collect(run_gate: bool) -> dict:
+    status = tomllib.loads((ROOT / "tools/status.toml").read_text(encoding="utf-8"))
+    g = git()
+    tracked = set(run(["git", "ls-files"]).splitlines())
+    crates = []
+    for name, ring, holds in PLANNED:
+        path = name if name.startswith("bin/") else f"crates/{name}"
+        crates.append({"name": name, "ring": ring, "holds": holds, "stats": crate_stats(name),
+                       "tracked": any(t.startswith(path + "/") for t in tracked),
+                       "dirty": g["dirty"].get(path, 0)})
+    return {"status": status, "git": g, "issues": issues(), "decisions": decisions(), "crates": crates,
+            "deps": deps(), "gate": gate(run_gate), "words": design_words(),
+            "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--gate", action="store_true", help="run the quality gate first and save its result")
+    ap.add_argument("--serve", action="store_true", help="serve the page on 127.0.0.1:PORT after building")
+    ap.add_argument("--port", type=int, default=8787)
+    args = ap.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    page = OUT / "index.html"
+    page.write_text(render(collect(args.gate)), encoding="utf-8")
+    print(page)
+    if args.serve:
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a, **k):
+                super().__init__(*a, directory=str(OUT), **k)
+
+            def do_GET(self):  # noqa: N802
+                # Rebuild on every load of the page, so a refresh shows the current state.
+                if self.path in ("/", "/index.html"):
+                    page.write_text(render(collect(False)), encoding="utf-8")
+                super().do_GET()
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as srv:
+            print(f"serving http://127.0.0.1:{args.port}/", file=sys.stderr)
+            srv.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

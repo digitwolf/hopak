@@ -479,12 +479,14 @@ fn bring_up(keys: &Keys, state: &TrustState, netmap: &Netmap) -> Result<[ModelDe
         device: DeviceId::Mesh,
         private_key: WgSecretKey::from_bytes(keys.mesh.expose_bytes()),
         listen_port: record.wg_port(),
+        mtu: netmap.mesh().mtu(),
     }))?;
     let mut gateway_device = ModelDevice::default();
     now(gateway_device.configure(&DeviceSpec {
         device: DeviceId::Gateway,
         private_key: WgSecretKey::from_bytes(keys.gateway.expose_bytes()),
         listen_port: gw_port,
+        mtu: netmap.gateway().expect("the hub is a gateway").mtu(),
     }))?;
 
     assert_eq!(

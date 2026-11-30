@@ -32,6 +32,8 @@
 //! | Write a control or sync stream | [`frame::encode`] |
 //! | Decode or encode an in-band datagram | [`inband::decode`], [`inband::encode`], [`InBand`] |
 //! | Read or write the text of a join token | [`token::decode`], [`token::encode`] |
+//! | Write or read a WireGuard key as `wg` prints it | [`write_wg_key`], `WgPublicKey`'s `FromStr` |
+//! | Render an error with its causes for a log or a status line | [`chain`], [`sources`] |
 //!
 //! # Decoded, validated, verified
 //!
@@ -127,6 +129,7 @@ mod ids;
 mod keys;
 mod names;
 mod record;
+mod report;
 mod roles;
 mod roster;
 mod text;
@@ -141,14 +144,16 @@ pub use addr::{AddressPlan, Ipv6Prefix, MAX_RELAY_ID, Mesh4, Ula};
 pub use codes::{CandidateClass, FreshnessMode, InBandType, NoticeCode, SigAlg, SignedKind};
 pub use endpoint::{Endpoint, Host, MAX_ENDPOINTS};
 pub use error::{
-    AddressError, Entry, FrameError, InBandError, ObjectError, Rule, SyntaxError, TokenError, TokenField,
-    TokenRule, ValidationError, ValueError,
+    AddressError, Entry, FrameError, InBandError, KeyTextError, ObjectError, Rule, SyntaxError, TokenError,
+    TokenField, TokenRule, ValidationError, ValueError,
 };
 pub use ids::{KeyId, MeshId, NodeId, PskCommit, RecordSeq, RosterHash, Serial, WallTime};
 pub use inband::{Candidate, InBand};
 pub use keys::{SigPublicKey, WgPublicKey};
 pub use names::{DnsName, NodeName, Tag};
 pub use record::{FreshnessStmt, GatewayInterface, NodeRecord, Redemption};
+pub use report::{chain, sources};
 pub use roles::Roles;
 pub use roster::{Invite, Member, Params, Roster, Spoke};
+pub use text::write_wg_key;
 pub use token::JoinToken;

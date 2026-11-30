@@ -854,6 +854,7 @@ fn the_model_meets_the_port_as_a_backend_would() {
         device: DeviceId::Mesh,
         private_key: WgSecretKey::from_bytes(&[9; 32]),
         listen_port: 51_821,
+        mtu: 1360,
     };
     assert_eq!(now(model.configure(&spec)), Ok(()));
     assert_eq!(model.listen_port, Some(51_821));
