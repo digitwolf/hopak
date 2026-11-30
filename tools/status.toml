@@ -8,21 +8,21 @@ id = "M0"
 title = "Toolchain repair, spikes S1, S3, S4"
 weeks = "1"
 status = "waiting_owner"
-note = "S1 needs the owner's sudo, router and phone; S3 and S4 install onto the iPhone."
+note = "S3 and S4 are signed and waiting for the iPhone on USB; S1 is superseded by the M1 phone test (router forward, cellular)."
 
 [[milestone]]
 id = "M1"
 title = "Managed star with the stock iPhone app (R2)"
 weeks = "2-4"
 status = "waiting_owner"
-note = "All code built and reviewed; exit criteria 1-4 pass in namespaces. Waiting on a real-hub install with the iPhone (needs sudo)."
+note = "Built, reviewed and running on the real hub under systemd since 2026-11-29. Exit criteria 1-4 pass in namespaces; the stock phone has not reached the hub yet (0 bytes on wgm-gw0)."
 
 [[milestone]]
 id = "M2"
 title = "Second Linux node, signed mesh"
 weeks = "5-11"
-status = "not_started"
-note = "Trust rules, policy and netmap it needs already exist."
+status = "in_progress"
+note = "Another session is writing the control client (wgmesh-core), a Docker rig and tests/m2-netns.sh; uncommitted."
 
 [[milestone]]
 id = "M3"
@@ -36,7 +36,7 @@ id = "M4"
 title = "The iPhone as a mesh member (R1 complete)"
 weeks = "16-21"
 status = "in_progress"
-note = "Started: app and extension skeleton (S3, S4). Engine (S5) next."
+note = "App and extension sign with the Network Extension entitlement (patched xtool 1.24); install and engine (S5) next."
 
 [[milestone]]
 id = "M5"
@@ -49,7 +49,7 @@ note = ""
 id = "S1"
 question = "Forwarded UDP 51820 reachable from cellular? Router hairpin? CGNAT?"
 status = "waiting_owner"
-note = "Run interim-star/setup-wg.sh in a terminal (needs sudo), forward the port, test from the phone on cellular."
+note = "Replaced in practice by M1's phone test: forward UDP 51820 to the hub, test on home Wi-Fi with the LAN profile, then on cellular."
 
 [[spike]]
 id = "S2"
@@ -61,13 +61,13 @@ note = "Passed on Linux 7.2: nesting works, relay is blind, upgrades 20/20 with 
 id = "S3"
 question = "Patched xtool installs a packet-tunnel extension"
 status = "in_progress"
-note = "In progress: toolchain repair, patched xtool, app and extension skeleton. Install needs the iPhone on USB."
+note = "Signed build done: both bundles carry packet-tunnel-provider and the App Group; profiles valid to 2027-11-30. Waiting: install on the iPhone and the startTunnel log."
 
 [[spike]]
 id = "S4"
 question = "Rust static library with ring links into the extension"
 status = "in_progress"
-note = ""
+note = "A ring-based library cross-compiles for aarch64-apple-ios and links into the extension; the on-device AEAD check waits for the install."
 
 [[spike]]
 id = "S5"
@@ -94,7 +94,11 @@ what = "wgmesh-coord: coordinator store, admin and agent sockets (built and revi
 status = "done"
 
 [[work]]
-what = "iOS app and packet-tunnel extension skeleton, xtool patch (S3, S4)"
+what = "iOS app and extension: patched xtool 1.24, signed build (S3, S4); install waits for the iPhone on USB"
+status = "waiting_owner"
+
+[[work]]
+what = "M2: control client, Docker rig, m2 namespace test (another session, uncommitted)"
 status = "in_progress"
 
 [[work]]
@@ -115,7 +119,10 @@ question = "Keep the disk passphrase at boot (hub does not come back unattended)
 question = "Install nightly and cargo-fuzz so the fuzz targets and Miri can run (ISSUES #4)?"
 
 [[decision]]
-question = "Run spike S1 (interim star) on the hub."
+question = "M1 phone test: forward UDP 51820 to the hub, try the LAN profile on home Wi-Fi, then cellular."
+
+[[decision]]
+question = "Install the iOS test app: plug in the iPhone, run ios/scripts/deploy.sh, then Save, Start, Ask extension."
 
 [[decision]]
 question = "Review the detail decisions agents made (DESIGN.md decision-log rows 32 onward)."
@@ -130,4 +137,4 @@ item = "No fuzz target and no Miri run (nightly and cargo-fuzz not installed)."
 item = "Cryptographic code has had no external review."
 
 [[not_verified]]
-item = "Only the x86-64 host target is built; no ARM or iOS build."
+item = "The iOS app is built and signed for arm64 but has not been installed or run on a device; the Rust engine is not built for iOS yet."

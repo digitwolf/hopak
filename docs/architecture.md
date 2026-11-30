@@ -350,12 +350,12 @@ flowchart BT
 |---|---|---|---|
 | C1 to C3 | roaming moves the endpoint; `SetEndpoint` keeps the session; `snapshot` shows the endpoint | verified (netns) | from source reading |
 | C4, C5 | queued packet starts a handshake; `rx_bytes` counts data | verified (netns) | S5 |
-| C6 | an endpoint in another peer's prefix nests | sender side only; relay and receiver S2 | S5 |
-| C7 | a pinned peer's nested datagrams cannot move its endpoint | S2 | S5 |
+| C6 | an endpoint in another peer's prefix nests | verified (S2, three namespaces) | S5 |
+| C7 | a pinned peer's nested datagrams cannot move its endpoint | verified (S2) | S5 |
 
 Kernel rows run in `crates/wgmesh-kernel/tests/run-netns.sh` (unprivileged, Linux 7.2). The backend uses its own netlink socket and zeroes buffers, rejecting `nl-wireguard` for logging keys (row 82); **code differs:** the upstream dump parser still leaves key copies in freed memory (ISSUES #39).
 
-**Exists versus §12.1:** `wgmesh-proto`, `-trust`, `-policy`, `-core` (without path manager, control client and DNS codec), `-kernel`, `-host`, `-coord`, `bin/wgmeshd`, `bin/wgmesh`. Not created: `wgmesh-engine`, `-ffi`, `-sim`, `tests/netns`, and `ios/` beyond an uncommitted `ios/rust-probe` (apparently S4 work) that appeared while this was written.
+**Exists versus §12.1:** `wgmesh-proto`, `-trust`, `-policy`, `-core` (without path manager, control client and DNS codec), `-kernel`, `-host`, `-coord`, `bin/wgmeshd`, `bin/wgmesh`. `ios/` holds the app and packet-tunnel extension skeleton with a Rust probe library (S3, S4). Not created: `wgmesh-engine`, `-ffi`, `-sim`, `tests/netns`.
 
 ## 12. Security model
 
@@ -376,21 +376,21 @@ Two properties to check in review. **Confirmation gates membership:** a photogra
 
 ## 13. Status
 
-As of 2026-11-29:
+As of 2026-11-29, evening:
 
 ```mermaid
 flowchart LR
     S1["S1 cellular reach, CGNAT<br/>waiting on owner"]
-    S3["S3 xtool extension<br/>not started"]
-    S4["S4 ring in extension<br/>not started"]
-    S2["S2 nesting and pin<br/>in progress"]
+    S3["S3 xtool extension<br/>signed, install pending"]
+    S4["S4 ring in extension<br/>linked, device check pending"]
+    S2["S2 nesting and pin<br/>passed"]
     S5["S5 GotaTun contract<br/>not started"]
     S6["S6 device behaviour<br/>not started"]
     M0["M0 wk 1: toolchain, spikes<br/>waiting on owner"]
-    M1["M1 wk 2-4: managed star<br/>code complete, on the hub"]
-    M2["M2 wk 5-11: second node<br/>not started"]
+    M1["M1 wk 2-4: managed star<br/>running on the hub, phone test open"]
+    M2["M2 wk 5-11: second node<br/>control client in progress"]
     M3["M3 wk 12-15: relay, direct paths<br/>not started"]
-    M4["M4 wk 16-21: iPhone member<br/>not started"]
+    M4["M4 wk 16-21: iPhone member<br/>app skeleton signed"]
     M5["M5 wk 22-23: hardening<br/>not started"]
     S1 --> M0
     S3 --> M0
@@ -402,37 +402,35 @@ flowchart LR
     classDef done fill:#d4edda,stroke:#2e7d32
     classDef prog fill:#fff3cd,stroke:#b8860b
     classDef wait fill:#f8d7da,stroke:#a33
-    class M1 done
-    class S2 prog
+    class S2 done
+    class M1,M2,M4,S3,S4 prog
     class S1,M0 wait
 ```
 
-*Caption: M1 is the only milestone with code and still lacks its real-phone exit test; S2 and S5 open M2 and decide relay and iOS engine; S1, S3 and S4 were meant to run first and have not.*
+*Caption: S2 passed, so the relay design stands; M1 runs on the hub but lacks its real-phone exit test; S3 and S4 are signed and wait only for the iPhone on USB; S5 decides the iOS engine.*
 
 **Exists:** M1 scope in seven crates and two binaries, about 66,000 lines of Rust with tests: coordinator and store, `admin init`, sealed authority key, hub agent with kernel backend, cache and both devices, `spoke add | renew | rm | ls`, `revoke`, input filter, `status`, `doctor`, `setup --ufw --nm`. The interim star still carries the phone.
 
 **Verified:** unit, property and vector tests in every crate, under a gate covering lints, docs, `cargo deny`, rings and MSRV; `crates/wgmesh-core/tests/end_to_end.rs` (M1 hub with a spoke through the four inner crates, no I/O); real kernel WireGuard in unprivileged namespaces for C1 to C5, nftables with packets, and M1 criteria 1 to 4 end to end (`tests/m1-netns.sh`: `kill -9` of both daemons, restart from cache with the coordinator stopped, `spoke rm` within 2 s, forged database row). On the real hub, M1 is installed and running; log rows 98 to 100 came from that run. **The stock phone has not connected**, so criteria 1 (cellular and SSH), 2 (reboot with disk unlock) and 5 (cutover) are open.
 
-**Not verified:** no fuzz or Miri run (ten fuzz targets type-check; ISSUES #4); no recorded run under ufw or NetworkManager; no ARM or iOS build; no external review.
+**Not verified:** no fuzz or Miri run (ten fuzz targets type-check; ISSUES #4); no external review; the iOS app is built and signed for arm64 (both bundles carry `packet-tunnel-provider` and the App Group, profiles valid to 2027-11-30) but has not run on a device.
 
-**Assumed:** S1 to S6. S2 is in progress: a harness and raw results sit uncommitted in `spikes/s2-nested/`, with no `RESULTS.md`. The raw summaries show upgrade and fallback completing 20 of 20 in the loads tried, but in unshaped UDP bulk the loss exceeds the pass bound ("at most twice what was in flight through the relay") in all 20 runs. Unsettled until written into `DESIGN.md`.
+**S2 passed** on Linux 7.2 (`spikes/s2-nested/RESULTS.md`, decision-log row 101): nesting works at sender, relay and receiver; the relay saw only ciphertext between transport addresses; the pinned upgrade and the fallback completed 20 of 20 in every load, also behind masquerade; without the pin, busy pairs fell back to the relay within 10 ms. It also found three defects in §6.4 (a loss bound that ignored traffic dropped during `PIN_SETTLE`, a one-way path costing two `T_PIN`, and `SetEndpoint` where `SetEndpointIf` is needed), recorded for the path manager. **Assumed:** S1 and S3 to S6.
 
 **Documents and code disagree:**
 
-- `README.md` and `status.toml` say nothing has run on the real hub; log rows 98 to 100 record a run.
-- `status.toml` lists S2 `not_started`; `spikes/s2-nested/` has results.
 - `README.md` lists the enrolment fingerprint as to come; ISSUES #13 is closed and `EnrolFingerprint` exists.
 - §12.1 and §14 describe a root-built `tests/netns` rig; what exists is unprivileged per-crate namespace tests and `tests/m1-netns.sh`.
 - §3.4's 60 s invite-peer grace cannot be expressed by the netmap (ISSUES #19); §5.2's handshake detection by stamp change meets a `PeerStats` that carries only an age (#31); every record carries a gateway key whatever its roles (#37); plus #26, #32 and #39 above.
 
 ## 14. Where to push back
 
-1. **S2 carries the connectivity design.** Each part is kernel behaviour but the combination is new, and early raw numbers miss the loss bound under unshaped UDP bulk. *Evidence:* the S2 write-up against its criteria including the one-way and NAT cases, then a run across a real consumer NAT; cost the fallbacks (quiet upgrades, loopback proxy) now.
+1. **S2 carries the connectivity design.** It passed in namespaces, but only behind Linux masquerade, with one relay and without jitter or loss. *Evidence:* the §6.4 rewrite of row 101 before the path manager, then a run across a real consumer NAT and a phone on cellular.
 2. **The authority key on the hub.** Root on the hub gets it at the next passphrase; the separation holds only against network attackers and a compromised coordinator process (§10.2). *Evidence:* the owner's explicit acceptance, or `authority add --offline` moved from M5 to M2; it is small and changes what theft means.
 3. **The equal-serial machinery is large for a one-owner mesh.** Rank, four-way intersection, bridges, contested hosts and held records serve only key theft or a restored backup, and ISSUES #15 shows gossip cannot yet carry a rival. *Evidence:* a comparison with "refuse, alarm, await the first-rank key", and property tests that drive rivals through gossip and the coordinator, not only `TrustState`.
 4. **Control inside WireGuard.** No public port, but a node with stale keys reaches nothing, hence the §3.2 exceptions; shape 3 needs a new transport and token (§15.6). *Evidence:* a sketch of shape-3 server authentication against the `PeerAuth` seam and reserved channel binding.
 5. **GotaTun on iOS (S5):** blocking queues, retained memory, frequent releases, an audit that predates the code, inside about 50 MiB. *Evidence:* S5's two load tests against the 32 MiB peak and 20 MiB retained limits; decide whether the `Tunn` fallback (+2 weeks) should be the plan.
-6. **The iOS toolchain without a Mac (S3, S4)** is risk 1 in §17.1, was scheduled for week 1 and has not run. *Evidence:* run S3 and S4 before more M2 work; R2 is covered regardless, R1 is not.
+6. **The iOS toolchain without a Mac (S3, S4)** is risk 1 in §17.1. The app now signs, but only through a locally patched xtool 1.24 (Network Extension entitlement, per-bundle signing entitlements in a zsign fork) that links host libraries and depends on a third-party anisette server for Apple ID login. *Evidence:* the install and the extension's `startTunnel` on the phone; a plan for keeping the patch alive across xtool releases.
 7. **Policy compiled on every node** prevents coordinator widening but gives every member the full roster and records, with quadratic `relay_pairs` (#12). *Evidence:* decide whether per-node signed views (§16.4) fit the format that freezes at the end of M3.
 8. **Freshness defaults to `warn` and the only shape-1 witness is the hub** (§10.3). *Evidence:* the second Linux node as a default witness, and M2 criterion 7 (revocation by gossip within 60 s) tested across a relayed path, not only the LAN.
 9. **One home hub with a boot passphrase** does not return from a reboot unattended (§10.2, §17.1). *Evidence:* the owner's choice between TPM unlock and shape 2 as the default; S1, since CGNAT makes shape 2 mandatory anyway.

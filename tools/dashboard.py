@@ -286,6 +286,127 @@ details summary{cursor:pointer;color:var(--text2)}
 """
 
 
+# ---------------------------------------------------------------- live state of this machine
+# Everything here is read without root and without the network. Nothing personal is shown: no Apple ID, team ID,
+# device ID or address.
+
+HUB_UNITS = ("wgmeshd", "wgmesh-coord")
+HUB_LINKS = ("wgm0", "wgm-gw0")
+IPA = ROOT / "ios" / "xtool" / "WGMesh.ipa"
+PATCHED_XTOOL = Path.home() / ".local" / "opt" / "xtool-wgmesh-1.24" / "xtool"
+XTOOL_LOGIN = Path.home() / ".config" / "xtool" / "data" / "XTLAuthToken"
+
+
+def hub() -> dict:
+    units = {}
+    for unit in HUB_UNITS:
+        out = run(["systemctl", "show", unit, "-p", "ActiveState", "-p", "ActiveEnterTimestamp"], timeout=5)
+        props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        units[unit] = {"state": props.get("ActiveState", "unknown"), "since": props.get("ActiveEnterTimestamp", "")}
+    links = {}
+    for link in HUB_LINKS:
+        base = Path("/sys/class/net") / link
+        if not base.exists():
+            links[link] = None
+            continue
+
+        def stat(name: str, base: Path = base) -> int:
+            try:
+                return int((base / "statistics" / name).read_text().strip())
+            except (OSError, ValueError):
+                return -1
+
+        links[link] = {"rx": stat("rx_bytes"), "tx": stat("tx_bytes"), "rx_packets": stat("rx_packets")}
+    return {"units": units, "links": links}
+
+
+def ios() -> dict:
+    import plistlib
+    import zipfile
+
+    info: dict = {"ipa": None, "bundles": [], "phone": False,
+                  "xtool": PATCHED_XTOOL.exists(), "login": XTOOL_LOGIN.exists()}
+    for vendor in Path("/sys/bus/usb/devices").glob("*/idVendor"):
+        try:
+            if vendor.read_text().strip().lower() == "05ac":
+                info["phone"] = True
+        except OSError:
+            pass
+    if not IPA.exists():
+        return info
+    info["ipa"] = dt.datetime.fromtimestamp(IPA.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    try:
+        with zipfile.ZipFile(IPA) as z:
+            profiles = sorted(n for n in z.namelist() if n.endswith("embedded.mobileprovision"))
+            for name in profiles:
+                raw = z.read(name)
+                r = subprocess.run(["openssl", "cms", "-inform", "DER", "-verify", "-noverify"], input=raw,
+                                   capture_output=True, timeout=10, check=False)
+                bundle = name.split("/")[-2]
+                if r.returncode != 0:
+                    info["bundles"].append({"bundle": bundle, "error": "profile could not be read"})
+                    continue
+                pl = plistlib.loads(r.stdout)
+                ents = pl.get("Entitlements", {})
+                ne = ents.get("com.apple.developer.networking.networkextension", [])
+                info["bundles"].append({
+                    "bundle": bundle,
+                    "expires": pl.get("ExpirationDate"),
+                    "packet_tunnel": "packet-tunnel-provider" in ne,
+                    "app_group": bool(ents.get("com.apple.security.application-groups")),
+                    "devices": len(pl.get("ProvisionedDevices", [])),
+                })
+    except (OSError, zipfile.BadZipFile, subprocess.TimeoutExpired, plistlib.InvalidFileException) as err:
+        info["error"] = str(err)
+    return info
+
+
+def flag(ok: bool, yes: str, no: str, tone_no: str = "warning") -> str:
+    if ok:
+        return f"<span class='badge good'><span aria-hidden='true'>✓</span> {e(yes)}</span>"
+    icon = "✕" if tone_no == "critical" else "●"
+    return f"<span class='badge {tone_no}'><span aria-hidden='true'>{icon}</span> {e(no)}</span>"
+
+
+def render_live(h: dict, i: dict) -> str:
+    out = ["<div class='grid2'><section><h2>Hub, live</h2><table><tr><th>What</th><th>State</th></tr>"]
+    for unit, u in h["units"].items():
+        since = f"<div class='muted'>since {e(u['since'])}</div>" if u["since"] else ""
+        out.append(f"<tr><td><code>{e(unit)}</code>{since}</td>"
+                   f"<td>{flag(u['state'] == 'active', 'running', u['state'], 'critical')}</td></tr>")
+    for link, l in h["links"].items():
+        if l is None:
+            out.append(f"<tr><td><code>{e(link)}</code></td><td>{flag(False, '', 'absent', 'critical')}</td></tr>")
+            continue
+        out.append(f"<tr><td><code>{e(link)}</code><div class='muted'>received {l['rx']:,} bytes, "
+                   f"sent {l['tx']:,} bytes</div></td><td>{flag(True, 'up', '')}</td></tr>")
+    gw = h["links"].get("wgm-gw0")
+    if gw is not None:
+        out.append("<tr><td>Stock app spoke has reached the hub</td><td>"
+                   + flag(gw["rx_packets"] > 0, "packets arriving", "no packet yet") + "</td></tr>")
+    out.append("</table><p class='muted'>Read from systemd and <code>/sys/class/net</code> without root. "
+               "Handshakes need <code>sudo wgmesh status</code>.</p></section>")
+
+    out.append("<section><h2>iOS build, live</h2><table><tr><th>What</th><th>State</th></tr>")
+    out.append(f"<tr><td>Patched xtool 1.24</td><td>{flag(i['xtool'], 'present', 'missing')}</td></tr>")
+    out.append(f"<tr><td>xtool login</td><td>{flag(i['login'], 'saved', 'logged out')}</td></tr>")
+    out.append(f"<tr><td>Signed app (<code>ios/xtool/WGMesh.ipa</code>)</td><td>"
+               + flag(i["ipa"] is not None, f"built {i['ipa']}" if i["ipa"] else "", "not built") + "</td></tr>")
+    for b in i["bundles"]:
+        if "error" in b:
+            out.append(f"<tr><td><code>{e(b['bundle'])}</code></td><td>{flag(False, '', b['error'])}</td></tr>")
+            continue
+        exp = b["expires"].strftime("%Y-%m-%d") if hasattr(b["expires"], "strftime") else str(b["expires"])
+        out.append(f"<tr><td><code>{e(b['bundle'])}</code><div class='muted'>profile expires {e(exp)}, "
+                   f"{b['devices']} device(s)</div></td><td>"
+                   + flag(b["packet_tunnel"] and b["app_group"], "VPN and App Group allowed",
+                          "VPN or App Group missing", "critical") + "</td></tr>")
+    out.append(f"<tr><td>iPhone on USB</td><td>{flag(i['phone'], 'connected', 'not connected')}</td></tr>")
+    out.append("</table><p class='muted'>Read from the .ipa's provisioning profiles and USB; install with "
+               "<code>ios/scripts/deploy.sh</code>.</p></section></div>")
+    return "".join(out)
+
+
 def render(data: dict) -> str:
     st, g, iss, dec, crates, dep, gt = (data[k] for k in ("status", "git", "issues", "decisions",
                                                         "crates", "deps", "gate"))
@@ -321,6 +442,7 @@ def render(data: dict) -> str:
         out.append(f"<div class='tile'><div class='l'>{e(label)}</div><div class='v'>{e(value)}</div>"
                    f"<div class='d'>{e(delta)}</div></div>")
     out.append("</div>")
+    out.append(render_live(data["hub"], data["ios"]))
 
     # Decisions waiting and in-progress work.
     out.append("<div class='grid2'><section><h2>Waiting on you</h2><ul>")
@@ -479,7 +601,7 @@ def collect(run_gate: bool) -> dict:
                        "tracked": any(t.startswith(path + "/") for t in tracked),
                        "dirty": g["dirty"].get(path, 0)})
     return {"status": status, "git": g, "issues": issues(), "decisions": decisions(), "crates": crates,
-            "deps": deps(), "gate": gate(run_gate), "words": design_words(),
+            "deps": deps(), "gate": gate(run_gate), "words": design_words(), "hub": hub(), "ios": ios(),
             "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
 
 
