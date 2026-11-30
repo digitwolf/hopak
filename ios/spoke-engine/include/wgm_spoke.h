@@ -1,0 +1,117 @@
+/* Spoke mode: the C interface of the spoke engine (ios/spoke-engine/src/ffi.rs), hand-written.
+ *
+ * The packet-tunnel extension runs WireGuard itself (GotaTun) as a plain spoke of the hub's gateway, from
+ * the wg-quick text the hub prints for the stock WireGuard app (DESIGN.md sections 9.1 and 11.2).
+ *
+ * Order in startTunnel: wgm_spoke_summary (network settings, and the endpoint's host and port), resolve
+ * the host with getaddrinfo, setTunnelNetworkSettings, wgm_spoke_utun_fd, wgm_spoke_start.
+ *
+ * Threads: every function may be called on any thread, but never from inside the log callback.
+ *   wgm_spoke_start and wgm_spoke_stop run one at a time: a call waits for a start or stop in progress.
+ *   The other functions never wait for them; during a start they see no engine yet.
+ * Strings in: NUL-terminated UTF-8, borrowed for the call only. The configuration text holds the private
+ *   and the preshared key; Rust keeps no copy outside wiping buffers, and the caller wipes its own buffer.
+ * Strings out: allocated by the library, holding no secret; free each exactly once with wgm_free.
+ * Panics: none cross this boundary; the release library aborts on a panic. */
+#ifndef WGM_SPOKE_H
+#define WGM_SPOKE_H
+
+#include <stdint.h>
+
+/* Result codes. 0 is success; every failure is negative. */
+#define WGM_OK                    0
+#define WGM_ERR_NULL_ARGUMENT    -1  /* a required pointer was NULL */
+#define WGM_ERR_INVALID_STRING   -2  /* not UTF-8, or too long (4096 bytes for the configuration) */
+#define WGM_ERR_INVALID_CONFIG   -3  /* the text was rejected; wgm_spoke_summary says why */
+#define WGM_ERR_INVALID_ENDPOINT -4  /* not "a.b.c.d:port" or "[v6]:port" with a port from 1 to 65535 */
+#define WGM_ERR_ALREADY_RUNNING  -5  /* one engine per process: stop it first */
+#define WGM_ERR_NOT_RUNNING      -6
+#define WGM_ERR_INVALID_FD       -7  /* negative, or cannot be duplicated or used */
+#define WGM_ERR_NO_PRIVATE_KEY   -8  /* the text has no PrivateKey (a key made in the app) */
+#define WGM_ERR_RUNTIME          -9  /* the runtime could not be built */
+#define WGM_ERR_DEVICE_START    -10  /* GotaTun could not start (the UDP socket could not be bound, ...) */
+#define WGM_ERR_TIMEOUT         -11
+#define WGM_ERR_BUSY            -12  /* the engine's command queue is full */
+
+/* Log levels passed to wgm_log_fn. WGM_LOG_FATAL is an event, not a severity: the engine stopped carrying
+   traffic on its own (a TUN or UDP failure), and the extension should end the tunnel with
+   cancelTunnelWithError. Lines are at most 512 bytes, one line each, at most 20 per second. */
+#define WGM_LOG_FATAL 0
+#define WGM_LOG_ERROR 1
+#define WGM_LOG_WARN  2
+#define WGM_LOG_INFO  3
+#define WGM_LOG_DEBUG 4
+
+/* Called on one thread of the library's own, one call at a time, never on the caller's thread and never
+   on a thread that carries traffic. It must return promptly and must not call back into this library.
+   `line` is valid during the call only.
+   Lines are queued for that thread; a callback that is slow loses lines (64 can wait), never the
+   fatal event. wgm_spoke_stop (and a failed wgm_spoke_start) delivers what is queued and waits up to
+   0.5 s for the callback to return. A callback still running then, for example one that waits
+   synchronously (DispatchQueue.sync) for the queue that called wgm_spoke_stop, is abandoned: the stop
+   returns anyway and no further call starts, but `ctx` must stay valid until that call has returned. */
+typedef void (*wgm_log_fn)(void *ctx, int32_t level, const char *line);
+
+/* Starts the engine.
+   config:   the wg-quick text of the spoke, with PrivateKey; at most 4096 bytes.
+   endpoint: the gateway's resolved address, "a.b.c.d:port" or "[v6]:port" (a NAT64-synthesised address
+             is fine). NULL waits for the peer to dial, which only tests use.
+   tun_fd:   the utun descriptor; the engine works on a duplicate and leaves tun_fd to the caller. The
+             duplicate is made non-blocking, which also affects tun_fd (they share the open file).
+   log, ctx: the log callback (NULL for none); both must stay valid until wgm_spoke_stop returns (see
+             wgm_log_fn for a callback that does not return).
+   Returns WGM_OK once the device runs, or a negative code; within 3 s, after any stop in progress. */
+int32_t wgm_spoke_start(const char *config, const char *endpoint, int32_t tun_fd, wgm_log_fn log, void *ctx);
+
+/* Points the engine at a new resolved gateway address ("a.b.c.d:port" or "[v6]:port"), keeping the
+   session, and sends a keepalive so the gateway roams. Returns WGM_OK once queued, or a negative code. */
+int32_t wgm_spoke_set_endpoint(const char *endpoint);
+
+/* The network path changed (NWPathMonitor): the engine binds a fresh UDP socket, keeps the session and
+   sends a keepalive so the gateway roams within about 250 ms. A socket bound less than 1 s ago (a wake, a
+   start, a previous change) is swapped once it is 1 s old, so that a handshake in flight is not lost.
+   Returns at once. Suspended: no-op, unless the last wake failed, which this retries. */
+void wgm_spoke_net_changed(void);
+
+/* sleepWithCompletionHandler: suspends the device (no socket, no timers; keys and peer kept). Returns once
+   suspended, within 2 s; call the system's completion handler after it returns. */
+void wgm_spoke_sleep(void);
+
+/* wake: resumes after wgm_spoke_sleep with a fresh socket and a fresh handshake. Returns at once. If the
+   resume fails the engine stays "suspended" with last_error set; the next wake or network change retries. */
+void wgm_spoke_wake(void);
+
+/* The status as JSON, for handleAppMessage. Free with wgm_free; NULL only if allocation failed.
+   {"state": "starting"|"running"|"suspended"|"failed"|"stopped",
+    "handshake_age_s": seconds since the session was established, or null without one,
+    "rx_bytes": decrypted bytes and handshakes received, "tx_bytes": WireGuard bytes sent (keepalives too),
+    "endpoint": "a.b.c.d:port" or "[v6]:port" or null,
+    "last_error": text or null, cleared when the engine runs again after the error,
+    "local_port": UDP port or null, "peer_public_key": base64,
+    "drops": {"tun_write", "udp_send", "udp_recv_invalid"}, "errors": {"tun", "tun_malformed", "udp"}}
+   With state "stopped", or "starting" while wgm_spoke_start runs, only the first six keys are present.
+   "failed": the engine has stopped carrying traffic, closed its socket and sends nothing; stop it.
+   An idle healthy session shows ages up to 180 s, so an old age alone does not mean the tunnel is down. */
+char *wgm_spoke_status(void);
+
+/* The public part of a configuration text as JSON, without a running engine; free with wgm_free.
+   {"addresses": [{"address", "prefix"}], "mtu", "allowed_ips": [{"address", "prefix"}],
+    "endpoint": {"host", "port", "is_ip"} or null, "peer_public_key", "persistent_keepalive" or null,
+    "has_private_key", "has_preshared_key", "public_key" (the spoke's own, or null)}
+   An IPv6 host comes without brackets. On a rejected text: {"error": "line N: ...", "code": WGM_ERR_...};
+   the message never holds a value from the text. NULL if config is NULL or allocation failed. */
+char *wgm_spoke_summary(const char *config);
+
+/* Stops the engine, its socket and its duplicate of the TUN descriptor; within 2 s, after any start or
+   stop in progress. After it returns no call into the log callback starts (see wgm_log_fn). No-op when no
+   engine runs. */
+void wgm_spoke_stop(void);
+
+/* The extension's utun descriptor, found by scanning for the utun kernel control (as WireGuardKit does),
+   or -1 when there is none. Call it after setTunnelNetworkSettings has completed. Always -1 off Apple. */
+int32_t wgm_spoke_utun_fd(void);
+
+/* Frees a string returned by wgm_spoke_status or wgm_spoke_summary. NULL is a no-op. */
+void wgm_free(char *ptr);
+
+#endif

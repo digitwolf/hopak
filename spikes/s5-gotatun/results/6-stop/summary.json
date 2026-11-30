@@ -1,0 +1,153 @@
+{
+ "pass": true,
+ "runs": [
+  {
+   "after": {
+    "port_bound": false,
+    "tun_fds": 0,
+    "tun_link_present": false
+   },
+   "before": {
+    "port_bound": true,
+    "tun_fds": 1,
+    "tun_link_present": true
+   },
+   "exit_code": 0,
+   "harness_report": {
+    "tun_fds": 0,
+    "tun_interface_present": false,
+    "udp_sockets": 0
+   },
+   "mode": "idle",
+   "pass": true,
+   "run": 0,
+   "rx_bytes_before_stop": 92,
+   "stop_ms": 15,
+   "stop_wall_ms": 15.9
+  },
+  {
+   "after": {
+    "port_bound": false,
+    "tun_fds": 0,
+    "tun_link_present": false
+   },
+   "before": {
+    "port_bound": true,
+    "tun_fds": 1,
+    "tun_link_present": true
+   },
+   "exit_code": 0,
+   "harness_report": {
+    "tun_fds": 0,
+    "tun_interface_present": false,
+    "udp_sockets": 0
+   },
+   "mode": "idle",
+   "pass": true,
+   "run": 1,
+   "rx_bytes_before_stop": 92,
+   "stop_ms": 11,
+   "stop_wall_ms": 12.1
+  },
+  {
+   "after": {
+    "port_bound": false,
+    "tun_fds": 0,
+    "tun_link_present": false
+   },
+   "before": {
+    "port_bound": true,
+    "tun_fds": 1,
+    "tun_link_present": true
+   },
+   "exit_code": 0,
+   "harness_report": {
+    "tun_fds": 0,
+    "tun_interface_present": false,
+    "udp_sockets": 0
+   },
+   "mode": "idle",
+   "pass": true,
+   "run": 2,
+   "rx_bytes_before_stop": 92,
+   "stop_ms": 18,
+   "stop_wall_ms": 19.2
+  },
+  {
+   "after": {
+    "port_bound": false,
+    "tun_fds": 0,
+    "tun_link_present": false
+   },
+   "before": {
+    "port_bound": true,
+    "tun_fds": 1,
+    "tun_link_present": true
+   },
+   "exit_code": 0,
+   "harness_report": {
+    "tun_fds": 0,
+    "tun_interface_present": false,
+    "udp_sockets": 0
+   },
+   "mode": "flood",
+   "pass": true,
+   "run": 0,
+   "rx_bytes_before_stop": 330933852,
+   "stop_ms": 15,
+   "stop_wall_ms": 15.5
+  },
+  {
+   "after": {
+    "port_bound": false,
+    "tun_fds": 0,
+    "tun_link_present": false
+   },
+   "before": {
+    "port_bound": true,
+    "tun_fds": 1,
+    "tun_link_present": true
+   },
+   "exit_code": 0,
+   "harness_report": {
+    "tun_fds": 0,
+    "tun_interface_present": false,
+    "udp_sockets": 0
+   },
+   "mode": "flood",
+   "pass": true,
+   "run": 1,
+   "rx_bytes_before_stop": 335311452,
+   "stop_ms": 16,
+   "stop_wall_ms": 16.7
+  },
+  {
+   "after": {
+    "port_bound": false,
+    "tun_fds": 0,
+    "tun_link_present": false
+   },
+   "before": {
+    "port_bound": true,
+    "tun_fds": 1,
+    "tun_link_present": true
+   },
+   "exit_code": 0,
+   "harness_report": {
+    "tun_fds": 0,
+    "tun_interface_present": false,
+    "udp_sockets": 0
+   },
+   "mode": "flood",
+   "pass": true,
+   "run": 2,
+   "rx_bytes_before_stop": 322505052,
+   "stop_ms": 17,
+   "stop_wall_ms": 17.3
+  }
+ ],
+ "stop_ms_max": {
+  "flood": 17,
+  "idle": 18
+ }
+}

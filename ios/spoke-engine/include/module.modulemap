@@ -1,0 +1,4 @@
+module CWgmeshSpoke {
+    header "wgm_spoke.h"
+    export *
+}

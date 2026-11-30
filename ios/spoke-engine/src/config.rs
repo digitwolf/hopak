@@ -1,0 +1,1102 @@
+//! The wg-quick text of a stock WireGuard app spoke, as the hub prints it (DESIGN.md section 9.1, rendered
+//! by `bin/wgmesh/src/stock.rs`), parsed strictly.
+//!
+//! The text holds the spoke's private key and its preshared key. Both are decoded straight into buffers
+//! that wipe themselves, no value is ever copied into an error, and `Debug` prints neither key. The parser
+//! borrows the text and makes no copy of it; the caller owns the text and wipes it.
+//!
+//! Accepted, case-insensitively as wg-quick does: `[Interface]` with `PrivateKey` (optional: a key made in
+//! the app leaves it out), `Address` and `MTU`; `[Peer]` with `PublicKey`, `PresharedKey`, `Endpoint`,
+//! `AllowedIPs` and `PersistentKeepalive`. `#` starts a comment, blank lines are skipped. Every other key and
+//! section is an error that names it, because a stock text never carries one and a silently dropped `DNS` or
+//! `AllowedIPs = 0.0.0.0/0` would change what the tunnel does.
+//!
+//! `AllowedIPs` is limited to the mesh ranges (DESIGN.md section 7.1): IPv4 inside the shared space
+//! `100.64.0.0/10`, where `mesh4` lives, and IPv6 inside the unique local `fc00::/7`, where the ULA lives.
+//! Swift routes these prefixes into the tunnel, and the hub's gateway forwards only the mesh, so a wider
+//! prefix (a default route, or one split in halves such as `0.0.0.0/1, 128.0.0.0/1`) would send the
+//! phone's other traffic into a tunnel that drops it.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use zeroize::{Zeroize as _, Zeroizing};
+
+/// The longest configuration text accepted, in bytes. The stock text is about 400 bytes.
+pub const MAX_CONFIG_LEN: usize = 4096;
+
+/// The MTU when the text gives none, and the smallest accepted (DESIGN.md sections 5.6 and 13.2).
+pub const DEFAULT_MTU: u16 = 1280;
+
+/// The largest accepted MTU (DESIGN.md section 5.6).
+pub const MAX_MTU: u16 = 1420;
+
+/// At most this many prefixes in `Address`.
+const MAX_ADDRESSES: usize = 4;
+
+/// At most this many prefixes in `AllowedIPs`.
+const MAX_ALLOWED_IPS: usize = 16;
+
+/// The IPv4 range every `AllowedIPs` prefix must lie in: the shared address space that holds `mesh4`.
+const MESH_RANGE_V4: (Ipv4Addr, u8) = (Ipv4Addr::new(100, 64, 0, 0), 10);
+
+/// The IPv6 range every `AllowedIPs` prefix must lie in: unique local addresses, which hold the mesh's ULA.
+const MESH_RANGE_V6: (Ipv6Addr, u8) = (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7);
+
+/// The two sections of the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// `[Interface]`: the spoke itself.
+    Interface,
+    /// `[Peer]`: the gateway.
+    Peer,
+}
+
+impl fmt::Display for Section {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Section::Interface => "Interface",
+            Section::Peer => "Peer",
+        })
+    }
+}
+
+/// The keys the parser knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// `[Interface] PrivateKey`.
+    PrivateKey,
+    /// `[Interface] Address`.
+    Address,
+    /// `[Interface] MTU`.
+    Mtu,
+    /// `[Peer] PublicKey`.
+    PublicKey,
+    /// `[Peer] PresharedKey`.
+    PresharedKey,
+    /// `[Peer] Endpoint`.
+    Endpoint,
+    /// `[Peer] AllowedIPs`.
+    AllowedIps,
+    /// `[Peer] PersistentKeepalive`.
+    PersistentKeepalive,
+}
+
+impl Key {
+    /// The key's name as wg-quick writes it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Key::PrivateKey => "PrivateKey",
+            Key::Address => "Address",
+            Key::Mtu => "MTU",
+            Key::PublicKey => "PublicKey",
+            Key::PresharedKey => "PresharedKey",
+            Key::Endpoint => "Endpoint",
+            Key::AllowedIps => "AllowedIPs",
+            Key::PersistentKeepalive => "PersistentKeepalive",
+        }
+    }
+
+    fn lookup(section: Section, name: &str) -> Option<Key> {
+        let keys: &[Key] = match section {
+            Section::Interface => &[Key::PrivateKey, Key::Address, Key::Mtu],
+            Section::Peer => &[
+                Key::PublicKey,
+                Key::PresharedKey,
+                Key::Endpoint,
+                Key::AllowedIps,
+                Key::PersistentKeepalive,
+            ],
+        };
+        keys.iter()
+            .copied()
+            .find(|key| key.name().eq_ignore_ascii_case(name))
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The name of a rejected key, when it is one of wg-quick's own keys that a spoke text never carries.
+/// Anything else is reported without its name: the text is hostile until checked, and a line such as a
+/// pasted key that ends in `=` would otherwise put most of a secret into the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Name(Option<&'static str>);
+
+impl Name {
+    /// wg-quick and `wg setconf` keys that are valid elsewhere but not in a spoke text.
+    const KNOWN: [&'static str; 10] = [
+        "DNS",
+        "ListenPort",
+        "FwMark",
+        "Table",
+        "PreUp",
+        "PostUp",
+        "PreDown",
+        "PostDown",
+        "SaveConfig",
+        "Interface",
+    ];
+
+    fn of(raw: &str) -> Name {
+        Name(
+            Name::KNOWN
+                .iter()
+                .copied()
+                .find(|known| known.eq_ignore_ascii_case(raw)),
+        )
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.unwrap_or("(not shown)"))
+    }
+}
+
+/// Why a configuration text was rejected. No variant carries a value from the text: every value may be a
+/// secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// The text is longer than [`MAX_CONFIG_LEN`].
+    #[error("the configuration is longer than {MAX_CONFIG_LEN} bytes")]
+    TooLong,
+    /// A key line before the first section header.
+    #[error("line {line}: a key outside [Interface] and [Peer]")]
+    OutsideSection {
+        /// The 1-based line number.
+        line: usize,
+    },
+    /// A section other than `[Interface]` and `[Peer]`. Its name is not shown, for the reason given at
+    /// [`Name`].
+    #[error("line {line}: unknown section")]
+    UnknownSection {
+        /// The 1-based line number.
+        line: usize,
+    },
+    /// A second `[Interface]` or `[Peer]`; a spoke has exactly one of each.
+    #[error("line {line}: a second [{section}] section")]
+    DuplicateSection {
+        /// The 1-based line number.
+        line: usize,
+        /// The repeated section.
+        section: Section,
+    },
+    /// A line that is neither a section header nor `Key = value`.
+    #[error("line {line}: expected `Key = value` or a section header")]
+    Syntax {
+        /// The 1-based line number.
+        line: usize,
+    },
+    /// A key this parser does not accept in this section.
+    #[error("line {line}: unsupported key {name} in [{section}]")]
+    UnknownKey {
+        /// The 1-based line number.
+        line: usize,
+        /// The section the key is in.
+        section: Section,
+        /// The key's name, if it is one of wg-quick's.
+        name: Name,
+    },
+    /// A single-valued key given twice.
+    #[error("line {line}: {key} is given twice")]
+    DuplicateKey {
+        /// The 1-based line number.
+        line: usize,
+        /// The repeated key.
+        key: Key,
+    },
+    /// A value that does not parse or is out of range.
+    #[error("line {line}: invalid {key}: {reason}")]
+    InvalidValue {
+        /// The 1-based line number.
+        line: usize,
+        /// The key whose value is wrong.
+        key: Key,
+        /// What is wrong, without the value.
+        reason: &'static str,
+    },
+    /// A required section is missing.
+    #[error("missing [{0}] section")]
+    MissingSection(Section),
+    /// A required key is missing.
+    #[error("missing {0}")]
+    MissingKey(Key),
+}
+
+/// A WireGuard public key: 32 bytes, printed as padded base64.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PublicKey([u8; 32]);
+
+impl PublicKey {
+    /// Wraps 32 bytes.
+    pub const fn from_bytes(bytes: [u8; 32]) -> PublicKey {
+        PublicKey(bytes)
+    }
+
+    /// The key's bytes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&STANDARD.encode(self.0))
+    }
+}
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PublicKey({self})")
+    }
+}
+
+/// A secret of 32 bytes (the private key or the preshared key). It wipes itself on drop, cannot be copied
+/// or compared, and its `Debug` prints nothing of the value: DESIGN.md decision row 96 rules out even a
+/// fingerprint of the preshared key in a log line.
+///
+/// The bytes live on the heap, so the value is a pointer: moving a `SecretKey` (into the parser's draft, into
+/// the finished configuration, out of `parse`) copies the pointer, and the one copy of the bytes is the one
+/// that `Drop` wipes. Bytes stored inline would leave an unwiped copy behind at every move.
+pub struct SecretKey(Box<[u8; 32]>);
+
+impl SecretKey {
+    /// A key of zeros, filled in place by the decoder.
+    fn zeroed() -> SecretKey {
+        SecretKey(Box::new([0; 32]))
+    }
+
+    /// Takes 32 secret bytes; the caller wipes its own copy.
+    pub fn from_bytes(bytes: &[u8; 32]) -> SecretKey {
+        let mut key = SecretKey::zeroed();
+        key.0.copy_from_slice(bytes);
+        key
+    }
+
+    /// The secret's bytes, for handing to GotaTun.
+    pub fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretKey(<redacted>)")
+    }
+}
+
+/// An address with a prefix length, as in `Address` and `AllowedIPs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    /// The address.
+    pub const fn addr(&self) -> IpAddr {
+        self.addr
+    }
+
+    /// The prefix length.
+    pub const fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    /// Parses `addr/prefix`, or a bare address as a host prefix. With `network`, host bits must be zero.
+    fn parse(text: &str, network: bool) -> Result<Cidr, &'static str> {
+        let (addr, prefix) = match text.split_once('/') {
+            Some((addr, prefix)) => (addr.trim(), Some(prefix.trim())),
+            None => (text, None),
+        };
+        let addr: IpAddr = addr.parse().map_err(|_| "not an IP address")?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(p) if !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) => {
+                p.parse::<u8>().map_err(|_| "prefix length out of range")?
+            }
+            Some(_) => return Err("not a prefix length"),
+        };
+        if prefix > max {
+            return Err("prefix length out of range");
+        }
+        if network && !host_bits_zero(addr, prefix) {
+            return Err("host bits set");
+        }
+        Ok(Cidr { addr, prefix })
+    }
+}
+
+impl fmt::Display for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+fn host_bits_zero(addr: IpAddr, prefix: u8) -> bool {
+    match addr {
+        IpAddr::V4(a) => {
+            let host = u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
+            u32::from(a) & host == 0
+        }
+        IpAddr::V6(a) => {
+            let host = u128::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
+            u128::from(a) & host == 0
+        }
+    }
+}
+
+/// The host half of `Endpoint`: a literal address or a DNS name for Swift to resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Host {
+    /// An IPv4 or IPv6 literal (an IPv4-mapped IPv6 literal is stored as IPv4).
+    Ip(IpAddr),
+    /// A DNS name, letters, digits, `-` and `.` only.
+    Name(String),
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Host::Ip(ip) => write!(f, "{ip}"),
+            Host::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+/// `Endpoint = host:port`. The engine itself takes an already-resolved socket address: Swift resolves the
+/// name through `getaddrinfo` so that NAT64 synthesis applies (DESIGN.md section 6.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointSpec {
+    host: Host,
+    port: u16,
+}
+
+impl EndpointSpec {
+    /// The host.
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+
+    /// The UDP port, never 0.
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Parses `a.b.c.d:port`, `[v6]:port` or `name:port`.
+    pub fn parse(text: &str) -> Result<EndpointSpec, &'static str> {
+        let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+            let (v6, port) = rest.split_once("]:").ok_or("expected [IPv6]:port")?;
+            let v6: Ipv6Addr = v6.parse().map_err(|_| "not an IPv6 address")?;
+            (Host::Ip(canonical_ip(IpAddr::V6(v6))), port)
+        } else {
+            let (host, port) = text.rsplit_once(':').ok_or("expected host:port")?;
+            if host.contains(':') {
+                return Err("an IPv6 address needs brackets");
+            }
+            let host = match host.parse::<Ipv4Addr>() {
+                Ok(v4) => Host::Ip(IpAddr::V4(v4)),
+                Err(_) if is_dns_name(host) => Host::Name(host.to_owned()),
+                Err(_) => return Err("not an IP address or a DNS name"),
+            };
+            (host, port)
+        };
+        let port = parse_port(port)?;
+        Ok(EndpointSpec { host, port })
+    }
+}
+
+fn parse_port(text: &str) -> Result<u16, &'static str> {
+    if text.is_empty() || text.len() > 5 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("not a port number");
+    }
+    match text.parse::<u16>() {
+        Ok(0) | Err(_) => Err("port must be 1 to 65535"),
+        Ok(port) => Ok(port),
+    }
+}
+
+/// A decimal `u16` written with ASCII digits only. `u16::from_str` also takes a leading `+`, which no other
+/// number in the text may carry.
+fn parse_digits(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Whether `name` is a DNS name: labels of letters, digits and `-`, and a last label that is not all digits.
+/// An all-digit last label makes a legacy numeric address (`1.2.3` or `3232235777`), which `getaddrinfo`
+/// on the phone turns into an IPv4 address that the summary would have reported as a name.
+fn is_dns_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let numeric_tail = name
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.bytes().all(|b| b.is_ascii_digit()));
+    !name.is_empty()
+        && name.len() <= 253
+        && !numeric_tail
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// An IPv4-mapped IPv6 address as plain IPv4, the one form used for comparison (DESIGN.md section 5.3).
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// A parsed spoke configuration.
+pub struct SpokeConfig {
+    private_key: Option<SecretKey>,
+    addresses: Vec<Cidr>,
+    mtu: u16,
+    peer_public_key: PublicKey,
+    preshared_key: Option<SecretKey>,
+    endpoint: Option<EndpointSpec>,
+    allowed_ips: Vec<Cidr>,
+    persistent_keepalive: Option<u16>,
+}
+
+impl SpokeConfig {
+    /// The spoke's private key; `None` when the key was made in the app and the text leaves it out.
+    pub fn private_key(&self) -> Option<&SecretKey> {
+        self.private_key.as_ref()
+    }
+
+    /// The spoke's tunnel addresses (`/32` and `/128` in a stock text).
+    pub fn addresses(&self) -> &[Cidr] {
+        &self.addresses
+    }
+
+    /// The tunnel MTU.
+    pub const fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    /// The gateway's public key.
+    pub const fn peer_public_key(&self) -> PublicKey {
+        self.peer_public_key
+    }
+
+    /// The preshared key, if the text has one.
+    pub fn preshared_key(&self) -> Option<&SecretKey> {
+        self.preshared_key.as_ref()
+    }
+
+    /// Where the gateway listens, unresolved.
+    pub fn endpoint(&self) -> Option<&EndpointSpec> {
+        self.endpoint.as_ref()
+    }
+
+    /// The prefixes routed into the tunnel: mesh4 and the ULA app prefix.
+    pub fn allowed_ips(&self) -> &[Cidr] {
+        &self.allowed_ips
+    }
+
+    /// The keepalive interval in seconds; `None` when absent, 0 or `off`.
+    pub const fn persistent_keepalive(&self) -> Option<u16> {
+        self.persistent_keepalive
+    }
+}
+
+impl fmt::Debug for SpokeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The secrets' own Debug prints nothing of them; spelling the fields out keeps it that way if a
+        // field is added.
+        f.debug_struct("SpokeConfig")
+            .field("private_key", &self.private_key)
+            .field("addresses", &self.addresses)
+            .field("mtu", &self.mtu)
+            .field("peer_public_key", &self.peer_public_key)
+            .field("preshared_key", &self.preshared_key)
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .finish()
+    }
+}
+
+/// Decodes a padded 44-character base64 key into `out`; false when `value` is not one. The intermediate
+/// buffer wipes itself, so a secret key leaves no copy behind but `out`.
+fn decode_key(value: &str, out: &mut [u8; 32]) -> bool {
+    if value.len() != 44 || !value.ends_with('=') {
+        return false;
+    }
+    // base64 asks for room for its estimate (33 bytes for 44 characters) even though the key is 32.
+    let mut buf = Zeroizing::new([0_u8; 33]);
+    let decoded = STANDARD.decode_slice(value.as_bytes(), buf.as_mut_slice());
+    match (decoded, buf.get(..32)) {
+        (Ok(32), Some(key)) => {
+            out.copy_from_slice(key);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the network `cidr` lies inside the mesh range of its family (see the module documentation).
+fn in_mesh_range(cidr: Cidr) -> bool {
+    match cidr.addr {
+        IpAddr::V4(addr) => {
+            let (base, len) = MESH_RANGE_V4;
+            let mask = u32::MAX.checked_shl(u32::from(32 - len)).unwrap_or(0);
+            cidr.prefix >= len && u32::from(addr) & mask == u32::from(base)
+        }
+        IpAddr::V6(addr) => {
+            let (base, len) = MESH_RANGE_V6;
+            let mask = u128::MAX.checked_shl(u32::from(128 - len)).unwrap_or(0);
+            cidr.prefix >= len && u128::from(addr) & mask == u128::from(base)
+        }
+    }
+}
+
+fn parse_list(
+    line: usize,
+    key: Key,
+    value: &str,
+    network: bool,
+    max: usize,
+    into: &mut Vec<Cidr>,
+) -> Result<(), ConfigError> {
+    let invalid = |reason| ConfigError::InvalidValue { line, key, reason };
+    for item in value.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err(invalid("empty entry"));
+        }
+        let cidr = Cidr::parse(item, network).map_err(invalid)?;
+        if network && !in_mesh_range(cidr) {
+            // Only the mesh prefixes are routed into a spoke's tunnel (DESIGN.md section 9.1).
+            return Err(invalid("not inside 100.64.0.0/10 or fc00::/7"));
+        }
+        if into.len() >= max {
+            return Err(invalid("too many entries"));
+        }
+        into.push(cidr);
+    }
+    Ok(())
+}
+
+/// What the parser has seen so far.
+#[derive(Default)]
+struct Draft {
+    interface_seen: bool,
+    peer_seen: bool,
+    private_key: Option<SecretKey>,
+    addresses: Vec<Cidr>,
+    mtu: Option<u16>,
+    peer_public_key: Option<PublicKey>,
+    preshared_key: Option<SecretKey>,
+    endpoint: Option<EndpointSpec>,
+    allowed_ips: Vec<Cidr>,
+    persistent_keepalive: Option<u16>,
+    // Set by an explicit `off` or 0 too, so that a second line is still a duplicate.
+    keepalive_seen: bool,
+}
+
+impl Draft {
+    fn set(&mut self, line: usize, key: Key, value: &str) -> Result<(), ConfigError> {
+        let invalid = |reason| ConfigError::InvalidValue { line, key, reason };
+        let duplicate = ConfigError::DuplicateKey { line, key };
+        match key {
+            Key::PrivateKey | Key::PresharedKey => {
+                let slot = if key == Key::PrivateKey {
+                    &mut self.private_key
+                } else {
+                    &mut self.preshared_key
+                };
+                if slot.is_some() {
+                    return Err(duplicate);
+                }
+                // Decoded straight into the key's own heap buffer: no other copy of the secret is made.
+                let mut secret = SecretKey::zeroed();
+                if !decode_key(value, &mut secret.0) {
+                    return Err(invalid("not 32 bytes of padded base64"));
+                }
+                *slot = Some(secret);
+            }
+            Key::PublicKey => {
+                if self.peer_public_key.is_some() {
+                    return Err(duplicate);
+                }
+                let mut bytes = [0; 32];
+                if !decode_key(value, &mut bytes) {
+                    return Err(invalid("not 32 bytes of padded base64"));
+                }
+                self.peer_public_key = Some(PublicKey(bytes));
+            }
+            Key::Address => parse_list(line, key, value, false, MAX_ADDRESSES, &mut self.addresses)?,
+            Key::AllowedIps => parse_list(line, key, value, true, MAX_ALLOWED_IPS, &mut self.allowed_ips)?,
+            Key::Mtu => {
+                if self.mtu.is_some() {
+                    return Err(duplicate);
+                }
+                let mtu = parse_digits(value)
+                    .filter(|mtu| (DEFAULT_MTU..=MAX_MTU).contains(mtu))
+                    .ok_or_else(|| invalid("MTU must be 1280 to 1420"))?;
+                self.mtu = Some(mtu);
+            }
+            Key::Endpoint => {
+                if self.endpoint.is_some() {
+                    return Err(duplicate);
+                }
+                self.endpoint = Some(EndpointSpec::parse(value).map_err(invalid)?);
+            }
+            Key::PersistentKeepalive => {
+                if self.keepalive_seen {
+                    return Err(duplicate);
+                }
+                let seconds = if value.eq_ignore_ascii_case("off") {
+                    0
+                } else {
+                    parse_digits(value).ok_or_else(|| invalid("not a number of seconds from 0 to 65535"))?
+                };
+                self.keepalive_seen = true;
+                self.persistent_keepalive = (seconds != 0).then_some(seconds);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<SpokeConfig, ConfigError> {
+        if !self.interface_seen {
+            return Err(ConfigError::MissingSection(Section::Interface));
+        }
+        if !self.peer_seen {
+            return Err(ConfigError::MissingSection(Section::Peer));
+        }
+        let peer_public_key = self
+            .peer_public_key
+            .ok_or(ConfigError::MissingKey(Key::PublicKey))?;
+        if self.addresses.is_empty() {
+            return Err(ConfigError::MissingKey(Key::Address));
+        }
+        if self.allowed_ips.is_empty() {
+            return Err(ConfigError::MissingKey(Key::AllowedIps));
+        }
+        Ok(SpokeConfig {
+            private_key: self.private_key,
+            addresses: self.addresses,
+            mtu: self.mtu.unwrap_or(DEFAULT_MTU),
+            peer_public_key,
+            preshared_key: self.preshared_key,
+            endpoint: self.endpoint,
+            allowed_ips: self.allowed_ips,
+            persistent_keepalive: self.persistent_keepalive,
+        })
+    }
+}
+
+/// Parses the wg-quick text of a spoke.
+pub fn parse(text: &str) -> Result<SpokeConfig, ConfigError> {
+    if text.len() > MAX_CONFIG_LEN {
+        return Err(ConfigError::TooLong);
+    }
+    let mut draft = Draft::default();
+    let mut section = None;
+    for (index, raw) in text.lines().enumerate() {
+        let line = index.saturating_add(1);
+        // wg-quick strips everything from `#`; base64 and addresses never contain one.
+        let content = raw.split_once('#').map_or(raw, |(before, _)| before).trim();
+        if content.is_empty() {
+            continue;
+        }
+        if let Some(header) = content.strip_prefix('[') {
+            let name = header
+                .strip_suffix(']')
+                .ok_or(ConfigError::Syntax { line })?
+                .trim();
+            let (next, seen) = if name.eq_ignore_ascii_case("Interface") {
+                (Section::Interface, &mut draft.interface_seen)
+            } else if name.eq_ignore_ascii_case("Peer") {
+                (Section::Peer, &mut draft.peer_seen)
+            } else {
+                return Err(ConfigError::UnknownSection { line });
+            };
+            if *seen {
+                return Err(ConfigError::DuplicateSection { line, section: next });
+            }
+            *seen = true;
+            section = Some(next);
+            continue;
+        }
+        let (name, value) = content.split_once('=').ok_or(ConfigError::Syntax { line })?;
+        let (name, value) = (name.trim(), value.trim());
+        let section = section.ok_or(ConfigError::OutsideSection { line })?;
+        let key = Key::lookup(section, name).ok_or_else(|| ConfigError::UnknownKey {
+            line,
+            section,
+            name: Name::of(name),
+        })?;
+        draft.set(line, key, value)?;
+    }
+    draft.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text that `bin/wgmesh/src/stock.rs`'s own test renders, line for line.
+    const STOCK: &str = "\
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 100.80.7.20/32, fdf8:261a:56bb::14/128
+MTU = 1280
+
+[Peer]
+PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+PresharedKey = //////////////////////////////////////////8=
+Endpoint = home.example.net:51820
+AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64
+PersistentKeepalive = 25
+";
+
+    fn with_line(old: &str, new: &str) -> String {
+        assert!(STOCK.contains(old), "{old}");
+        STOCK.replacen(old, new, 1)
+    }
+
+    #[test]
+    fn the_stock_text_parses_to_its_values() {
+        let config = parse(STOCK).unwrap();
+        assert_eq!(config.private_key().unwrap().expose(), &[0; 32]);
+        assert_eq!(config.preshared_key().unwrap().expose(), &[0xFF; 32]);
+        let expected_key: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        assert_eq!(config.peer_public_key().as_bytes(), &expected_key);
+        let addresses: Vec<String> = config.addresses().iter().map(ToString::to_string).collect();
+        assert_eq!(addresses, ["100.80.7.20/32", "fdf8:261a:56bb::14/128"]);
+        let allowed: Vec<String> = config.allowed_ips().iter().map(ToString::to_string).collect();
+        assert_eq!(allowed, ["100.80.7.0/24", "fdf8:261a:56bb::/64"]);
+        assert_eq!(config.mtu(), 1280);
+        let endpoint = config.endpoint().unwrap();
+        assert_eq!(endpoint.host(), &Host::Name("home.example.net".into()));
+        assert_eq!(endpoint.port(), 51820);
+        assert_eq!(config.persistent_keepalive(), Some(25));
+    }
+
+    #[test]
+    fn a_key_made_in_the_app_leaves_the_private_key_out() {
+        let text = with_line("PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", "");
+        let config = parse(&text).unwrap();
+        assert!(config.private_key().is_none());
+    }
+
+    #[test]
+    fn debug_prints_no_secret() {
+        let config = parse(STOCK).unwrap();
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            "{debug}"
+        );
+        assert!(!debug.contains("//////////"), "{debug}");
+        assert!(!debug.contains("255"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        // The public key is not a secret and helps when reading a log.
+        assert!(
+            debug.contains("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn comments_blank_lines_case_and_crlf_are_tolerated() {
+        let text = "# exported from the hub\r\n\r\n[interface]\r\nprivatekey = \
+                    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= # inline\r\naddress=100.80.7.20/32\r\n\
+                    Address = fdf8:261a:56bb::14/128\r\n  [PEER]  \r\npublickey = \
+                    AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\r\nendpoint = 192.0.2.1:51820\r\n\
+                    allowedips = 100.80.7.0/24\r\nALLOWEDIPS = fdf8:261a:56bb::/48\r\n";
+        let config = parse(text).unwrap();
+        assert_eq!(config.addresses().len(), 2);
+        assert_eq!(config.allowed_ips().len(), 2);
+        assert_eq!(config.mtu(), DEFAULT_MTU);
+        assert!(config.preshared_key().is_none());
+        assert_eq!(config.persistent_keepalive(), None);
+        assert_eq!(
+            config.endpoint().unwrap().host(),
+            &Host::Ip("192.0.2.1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn endpoints_in_all_three_forms() {
+        let v6 = EndpointSpec::parse("[2001:db8::1]:51820").unwrap();
+        assert_eq!(v6.host(), &Host::Ip("2001:db8::1".parse().unwrap()));
+        let mapped = EndpointSpec::parse("[::ffff:192.0.2.7]:1").unwrap();
+        assert_eq!(mapped.host(), &Host::Ip("192.0.2.7".parse().unwrap()));
+        let name = EndpointSpec::parse("hub-1.example.org.:65535").unwrap();
+        assert_eq!(name.host(), &Host::Name("hub-1.example.org.".into()));
+        for bad in [
+            "2001:db8::1:51820",
+            "[2001:db8::1]51820",
+            "example.net:0",
+            "example.net:65536",
+            "example.net",
+            "exa mple.net:1",
+            "-x.example.net:1",
+            ":51820",
+            "example.net:+1",
+        ] {
+            assert!(EndpointSpec::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unknown_keys_and_sections_are_named_but_values_never_are() {
+        let err = parse(&with_line("MTU = 1280", "DNS = 100.80.7.1")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 4: unsupported key DNS in [Interface]",
+            "a stock text never sets DNS (DESIGN.md section 7.4)"
+        );
+        let err = parse(&with_line("[Peer]", "[Peer2]")).unwrap_err();
+        assert_eq!(err, ConfigError::UnknownSection { line: 6 });
+        // A key from the other section is unknown here.
+        let err = parse(&with_line("MTU = 1280", "Endpoint = 192.0.2.1:1")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::UnknownKey {
+                    section: Section::Interface,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        // A pasted key ends in `=`, so it reads as a key name; none of it may reach the message.
+        let secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let err = parse(&with_line("MTU = 1280", secret)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 4: unsupported key (not shown) in [Interface]"
+        );
+        let err = parse(&with_line("MTU = 1280", "AAAAAAAAAAAAAAAA")).unwrap_err();
+        assert_eq!(err, ConfigError::Syntax { line: 4 });
+        let err = parse(&with_line(
+            "[Peer]",
+            "[AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=]",
+        ))
+        .unwrap_err();
+        assert_eq!(err.to_string(), "line 6: unknown section");
+        // A bad key value never appears in the message.
+        let bad = "PresharedKey = //////////////////////////////////////////9=";
+        let err = parse(&with_line(
+            "PresharedKey = //////////////////////////////////////////8=",
+            bad,
+        ))
+        .unwrap_err();
+        assert!(!err.to_string().contains("////"), "{err}");
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue {
+                    key: Key::PresharedKey,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn structural_errors() {
+        assert_eq!(
+            parse(&"#".repeat(MAX_CONFIG_LEN + 1)).unwrap_err(),
+            ConfigError::TooLong
+        );
+        assert_eq!(
+            parse("MTU = 1280\n").unwrap_err(),
+            ConfigError::OutsideSection { line: 1 }
+        );
+        assert_eq!(
+            parse(&format!("{STOCK}[Peer]\n")).unwrap_err(),
+            ConfigError::DuplicateSection {
+                line: 12,
+                section: Section::Peer
+            }
+        );
+        assert_eq!(
+            parse(&with_line("MTU = 1280", "MTU = 1280\nMTU = 1280")).unwrap_err(),
+            ConfigError::DuplicateKey {
+                line: 5,
+                key: Key::Mtu
+            }
+        );
+        assert_eq!(
+            parse(&with_line(
+                "PersistentKeepalive = 25",
+                "PersistentKeepalive = off\nPersistentKeepalive = 0"
+            ))
+            .unwrap_err(),
+            ConfigError::DuplicateKey {
+                line: 12,
+                key: Key::PersistentKeepalive
+            }
+        );
+        let peer_start = STOCK.find("[Peer]").unwrap();
+        assert_eq!(
+            parse(STOCK.get(..peer_start).unwrap()).unwrap_err(),
+            ConfigError::MissingSection(Section::Peer)
+        );
+        assert_eq!(
+            parse(&with_line(
+                "PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n",
+                ""
+            ))
+            .unwrap_err(),
+            ConfigError::MissingKey(Key::PublicKey)
+        );
+        assert_eq!(
+            parse(&with_line("[Interface]", "[Interface")).unwrap_err(),
+            ConfigError::Syntax { line: 1 }
+        );
+    }
+
+    /// Regression (review of the spoke engine): only a prefix of 0 was refused, so a full tunnel split in
+    /// halves passed and Swift routed all the phone's traffic into a gateway that forwards only the mesh.
+    #[test]
+    fn allowed_ips_stay_inside_the_mesh_ranges() {
+        let allowed = "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64";
+        for outside in [
+            "0.0.0.0/1, 128.0.0.0/1",
+            "::/1, 8000::/1",
+            "0.0.0.0/0",
+            "::/0",
+            "100.0.0.0/9",
+            "100.128.0.0/24",
+            "10.0.0.0/8",
+            "192.168.1.0/24",
+            "fc00::/6",
+            "2001:db8::/32",
+            "fe80::/64",
+        ] {
+            let err = parse(&with_line(allowed, &format!("AllowedIPs = {outside}"))).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidValue {
+                        key: Key::AllowedIps,
+                        reason: "not inside 100.64.0.0/10 or fc00::/7",
+                        ..
+                    }
+                ),
+                "{outside}: {err}"
+            );
+        }
+        for inside in [
+            "100.64.0.0/10",
+            "100.80.0.0/16",
+            "100.127.255.255/32",
+            "fc00::/7",
+            "fd5e:1c2b:3a49::/48",
+            "fdf8:261a:56bb::14/128",
+        ] {
+            let text = with_line(allowed, &format!("AllowedIPs = {inside}"));
+            assert!(parse(&text).is_ok(), "{inside}");
+        }
+    }
+
+    /// Regression (review): the keys were stored inline, so every move of a `SecretKey` left its bytes behind
+    /// unwiped. On the heap, a move copies a pointer.
+    #[test]
+    fn a_secret_key_is_a_pointer() {
+        assert_eq!(size_of::<SecretKey>(), size_of::<usize>());
+        let key = SecretKey::from_bytes(&[7; 32]);
+        assert_eq!(key.expose(), &[7; 32]);
+    }
+
+    #[test]
+    fn values_out_of_range() {
+        let cases = [
+            ("MTU = 1280", "MTU = 1500"),
+            ("MTU = 1280", "MTU = 1279"),
+            ("MTU = 1280", "MTU = -1"),
+            (
+                "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64",
+                "AllowedIPs = 0.0.0.0/0",
+            ),
+            (
+                "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64",
+                "AllowedIPs = ::/0",
+            ),
+            (
+                "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64",
+                "AllowedIPs = 100.80.7.1/24",
+            ),
+            (
+                "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64",
+                "AllowedIPs = 100.80.7.0/33",
+            ),
+            (
+                "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64",
+                "AllowedIPs = 100.80.7.0/24,",
+            ),
+            (
+                "Address = 100.80.7.20/32, fdf8:261a:56bb::14/128",
+                "Address = 100.80.7.20/x",
+            ),
+            ("PersistentKeepalive = 25", "PersistentKeepalive = 65536"),
+            // u16::from_str takes a leading `+`; the parser does not.
+            ("PersistentKeepalive = 25", "PersistentKeepalive = +25"),
+            ("MTU = 1280", "MTU = +1280"),
+            // Legacy numeric forms that getaddrinfo would read as IPv4 addresses, not names.
+            ("Endpoint = home.example.net:51820", "Endpoint = 1.2.3:51820"),
+            ("Endpoint = home.example.net:51820", "Endpoint = 3232235777:51820"),
+            (
+                "Endpoint = home.example.net:51820",
+                "Endpoint = home.example.net:0",
+            ),
+            (
+                "PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                "PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            ),
+            (
+                "PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                "PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh==",
+            ),
+        ];
+        for (old, new) in cases {
+            let err = parse(&with_line(old, new)).unwrap_err();
+            assert!(matches!(err, ConfigError::InvalidValue { .. }), "{new}: {err}");
+        }
+        let many = vec!["100.80.7.0/24"; MAX_ALLOWED_IPS + 1].join(", ");
+        let err = parse(&with_line(
+            "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64",
+            &format!("AllowedIPs = {many}"),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue {
+                    reason: "too many entries",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+}

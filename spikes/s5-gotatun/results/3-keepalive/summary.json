@@ -1,0 +1,132 @@
+{
+ "confirmation_keepalives_after_response_s": [
+  0.001
+ ],
+ "hub_handshake_changes_at_s": [
+  200.0
+ ],
+ "hub_rx_steps": [
+  [
+   24.13,
+   32
+  ],
+  [
+   49.25,
+   32
+  ],
+  [
+   74.37,
+   32
+  ],
+  [
+   99.49,
+   32
+  ],
+  [
+   124.61,
+   32
+  ],
+  [
+   149.72,
+   32
+  ],
+  [
+   174.86,
+   32
+  ],
+  [
+   200.0,
+   212
+  ]
+ ],
+ "idle_s": 210.0,
+ "keepalives": 9,
+ "messages": [
+  {
+   "kind": "keepalive",
+   "t": 24.075,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "keepalive",
+   "t": 49.189,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "keepalive",
+   "t": 74.293,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "keepalive",
+   "t": 99.4,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "keepalive",
+   "t": 124.5,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "keepalive",
+   "t": 149.603,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "keepalive",
+   "t": 174.712,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "initiation",
+   "t": 199.816,
+   "udp_payload": 148,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "response",
+   "t": 199.816,
+   "udp_payload": 92,
+   "way": "hub->spoke"
+  },
+  {
+   "kind": "keepalive",
+   "t": 199.817,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  },
+  {
+   "kind": "keepalive",
+   "t": 199.817,
+   "udp_payload": 32,
+   "way": "spoke->hub"
+  }
+ ],
+ "spoke_final": {
+  "handshake_age_s": 10,
+  "rx_bytes": 184,
+  "tx_bytes": 648
+ },
+ "spoke_initiations_at_s": [
+  199.816
+ ],
+ "verdict": {
+  "intervals_s": [
+   25.114,
+   25.104,
+   25.107,
+   25.1,
+   25.103,
+   25.109,
+   25.105
+  ],
+  "keepalive_every_25s": true
+ }
+}

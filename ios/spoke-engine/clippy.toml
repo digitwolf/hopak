@@ -1,0 +1,6 @@
+# Product names that clippy::doc_markdown (pedantic) would otherwise want in backticks. ".." keeps clippy's
+# own list. Add a name here when prose needs it; identifiers and configuration keys stay in backticks.
+#
+# The four sans-IO crates carry a clippy.toml of their own, which replaces this file for them: repeat every
+# change to doc-valid-idents there (check-layers.py fails the gate when the copies differ).
+doc-valid-idents = ["WireGuard", "WireGuardKit", "GotaTun", ".."]

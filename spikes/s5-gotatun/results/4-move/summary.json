@@ -1,0 +1,855 @@
+{
+ "note": "recovery = first arrival of a datagram sent after the old link was deleted; [min, median, max]",
+ "runs": [
+  {
+   "commands_s": 0.0002,
+   "h_to_p": {
+    "first_after_move_s": 0.239,
+    "lost": 24,
+    "max_gap_s": 0.25,
+    "received": 649
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    43009
+   ],
+   "hub_poll_period_ms": 1.44,
+   "hub_polls": 162,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.2319,
+    0.2331
+   ],
+   "kind": "wifi-idle",
+   "random_delay_s": 0.163,
+   "run": 0,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 43009,
+   "spoke_port_before": 51273
+  },
+  {
+   "commands_s": 0.0004,
+   "h_to_p": {
+    "first_after_move_s": 0.111,
+    "lost": 12,
+    "max_gap_s": 0.13,
+    "received": 650
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    60067
+   ],
+   "hub_poll_period_ms": 1.42,
+   "hub_polls": 76,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.1069,
+    0.1083
+   ],
+   "kind": "wifi-idle",
+   "random_delay_s": 0.048,
+   "run": 1,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 60067,
+   "spoke_port_before": 32788
+  },
+  {
+   "commands_s": 0.0004,
+   "h_to_p": {
+    "first_after_move_s": 0.079,
+    "lost": 9,
+    "max_gap_s": 0.1,
+    "received": 657
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    36829
+   ],
+   "hub_poll_period_ms": 1.46,
+   "hub_polls": 50,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0721,
+    0.0735
+   ],
+   "kind": "wifi-idle",
+   "random_delay_s": 0.089,
+   "run": 2,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 36829,
+   "spoke_port_before": 38101
+  },
+  {
+   "commands_s": 0.0004,
+   "h_to_p": {
+    "first_after_move_s": 0.024,
+    "lost": 3,
+    "max_gap_s": 0.04,
+    "received": 668
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    49196
+   ],
+   "hub_poll_period_ms": 1.52,
+   "hub_polls": 14,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0201,
+    0.0216
+   ],
+   "kind": "wifi-idle",
+   "random_delay_s": 0.156,
+   "run": 3,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 49196,
+   "spoke_port_before": 50623
+  },
+  {
+   "commands_s": 0.0002,
+   "h_to_p": {
+    "first_after_move_s": 0.204,
+    "lost": 21,
+    "max_gap_s": 0.22,
+    "received": 657
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    40281
+   ],
+   "hub_poll_period_ms": 1.42,
+   "hub_polls": 141,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.1992,
+    0.2006
+   ],
+   "kind": "wifi-idle",
+   "random_delay_s": 0.221,
+   "run": 4,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 40281,
+   "spoke_port_before": 52004
+  },
+  {
+   "commands_s": 0.0005,
+   "h_to_p": {
+    "first_after_move_s": 0.203,
+    "lost": 21,
+    "max_gap_s": 0.22,
+    "received": 634
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    44885
+   ],
+   "hub_poll_period_ms": 1.43,
+   "hub_polls": 137,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.1945,
+    0.1959
+   ],
+   "kind": "cell-idle",
+   "random_delay_s": 0.013,
+   "run": 0,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 44885,
+   "spoke_port_before": 56406
+  },
+  {
+   "commands_s": 0.0003,
+   "h_to_p": {
+    "first_after_move_s": 0.067,
+    "lost": 7,
+    "max_gap_s": 0.08,
+    "received": 660
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    52129
+   ],
+   "hub_poll_period_ms": 1.47,
+   "hub_polls": 45,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0651,
+    0.0666
+   ],
+   "kind": "cell-idle",
+   "random_delay_s": 0.137,
+   "run": 1,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 52129,
+   "spoke_port_before": 46142
+  },
+  {
+   "commands_s": 0.0005,
+   "h_to_p": {
+    "first_after_move_s": 0.099,
+    "lost": 10,
+    "max_gap_s": 0.11,
+    "received": 654
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    42797
+   ],
+   "hub_poll_period_ms": 1.48,
+   "hub_polls": 65,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0957,
+    0.097
+   ],
+   "kind": "cell-idle",
+   "random_delay_s": 0.104,
+   "run": 2,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 42797,
+   "spoke_port_before": 50593
+  },
+  {
+   "commands_s": 0.0007,
+   "h_to_p": {
+    "first_after_move_s": 0.183,
+    "lost": 19,
+    "max_gap_s": 0.2,
+    "received": 638
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    45956
+   ],
+   "hub_poll_period_ms": 1.43,
+   "hub_polls": 123,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.175,
+    0.1764
+   ],
+   "kind": "cell-idle",
+   "random_delay_s": 0.025,
+   "run": 3,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 45956,
+   "spoke_port_before": 47131
+  },
+  {
+   "commands_s": 0.0006,
+   "h_to_p": {
+    "first_after_move_s": 0.171,
+    "lost": 19,
+    "max_gap_s": 0.2,
+    "received": 638
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    41060
+   ],
+   "hub_poll_period_ms": 1.41,
+   "hub_polls": 118,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.1652,
+    0.1664
+   ],
+   "kind": "cell-idle",
+   "random_delay_s": 0.022,
+   "run": 4,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 41060,
+   "spoke_port_before": 36411
+  },
+  {
+   "commands_s": 0.0005,
+   "h_to_p": {
+    "first_after_move_s": 0.011,
+    "lost": 2,
+    "max_gap_s": 0.02,
+    "received": 676
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    55257
+   ],
+   "hub_poll_period_ms": 2.42,
+   "hub_polls": 1,
+   "hub_roamed_at_first_poll": true,
+   "hub_roamed_s": [
+    0.0,
+    0.0029
+   ],
+   "kind": "wifi-both",
+   "p_to_h": {
+    "first_after_move_s": 0.005,
+    "lost": 0,
+    "max_gap_s": 0.01,
+    "received": 674
+   },
+   "random_delay_s": 0.172,
+   "run": 0,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 55257,
+   "spoke_port_before": 49433
+  },
+  {
+   "commands_s": 0.0005,
+   "h_to_p": {
+    "first_after_move_s": 0.011,
+    "lost": 1,
+    "max_gap_s": 0.02,
+    "received": 673
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    34628
+   ],
+   "hub_poll_period_ms": 2.13,
+   "hub_polls": 1,
+   "hub_roamed_at_first_poll": true,
+   "hub_roamed_s": [
+    0.0,
+    0.0026
+   ],
+   "kind": "wifi-both",
+   "p_to_h": {
+    "first_after_move_s": 0.008,
+    "lost": 0,
+    "max_gap_s": 0.011,
+    "received": 670
+   },
+   "random_delay_s": 0.125,
+   "run": 1,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 34628,
+   "spoke_port_before": 37926
+  },
+  {
+   "commands_s": 0.0005,
+   "h_to_p": {
+    "first_after_move_s": 0.006,
+    "lost": 0,
+    "max_gap_s": 0.011,
+    "received": 682
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    40462
+   ],
+   "hub_poll_period_ms": 2.45,
+   "hub_polls": 1,
+   "hub_roamed_at_first_poll": true,
+   "hub_roamed_s": [
+    0.0,
+    0.003
+   ],
+   "kind": "wifi-both",
+   "p_to_h": {
+    "first_after_move_s": 0.001,
+    "lost": 0,
+    "max_gap_s": 0.01,
+    "received": 679
+   },
+   "random_delay_s": 0.211,
+   "run": 2,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 40462,
+   "spoke_port_before": 44436
+  },
+  {
+   "commands_s": 0.0002,
+   "h_to_p": {
+    "first_after_move_s": 0.007,
+    "lost": 0,
+    "max_gap_s": 0.011,
+    "received": 669
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    38712
+   ],
+   "hub_poll_period_ms": 2.02,
+   "hub_polls": 1,
+   "hub_roamed_at_first_poll": true,
+   "hub_roamed_s": [
+    0.0,
+    0.0022
+   ],
+   "kind": "wifi-both",
+   "p_to_h": {
+    "first_after_move_s": 0.001,
+    "lost": 0,
+    "max_gap_s": 0.012,
+    "received": 666
+   },
+   "random_delay_s": 0.084,
+   "run": 3,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 38712,
+   "spoke_port_before": 52540
+  },
+  {
+   "commands_s": 0.0003,
+   "h_to_p": {
+    "first_after_move_s": 0.016,
+    "lost": 2,
+    "max_gap_s": 0.02,
+    "received": 665
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    55759
+   ],
+   "hub_poll_period_ms": 2.1,
+   "hub_polls": 1,
+   "hub_roamed_at_first_poll": true,
+   "hub_roamed_s": [
+    0.0,
+    0.0024
+   ],
+   "kind": "wifi-both",
+   "p_to_h": {
+    "first_after_move_s": 0.009,
+    "lost": 0,
+    "max_gap_s": 0.012,
+    "received": 664
+   },
+   "random_delay_s": 0.071,
+   "run": 4,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 55759,
+   "spoke_port_before": 52166
+  },
+  {
+   "commands_s": 0.0004,
+   "h_to_p": {
+    "first_after_move_s": 0.009,
+    "lost": 2,
+    "max_gap_s": 0.03,
+    "received": 662
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    33386
+   ],
+   "hub_poll_period_ms": 1.76,
+   "hub_polls": 2,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0023,
+    0.004
+   ],
+   "kind": "cell-both",
+   "p_to_h": {
+    "first_after_move_s": 0.002,
+    "lost": 1,
+    "max_gap_s": 0.02,
+    "received": 660
+   },
+   "random_delay_s": 0.064,
+   "run": 0,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 1
+   },
+   "spoke_port_after": 33386,
+   "spoke_port_before": 37902
+  },
+  {
+   "commands_s": 0.0006,
+   "h_to_p": {
+    "first_after_move_s": 0.015,
+    "lost": 3,
+    "max_gap_s": 0.04,
+    "received": 655
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    42500
+   ],
+   "hub_poll_period_ms": 1.79,
+   "hub_polls": 5,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0084,
+    0.0095
+   ],
+   "kind": "cell-both",
+   "p_to_h": {
+    "first_after_move_s": 0.009,
+    "lost": 2,
+    "max_gap_s": 0.03,
+    "received": 653
+   },
+   "random_delay_s": 0.007,
+   "run": 1,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 2
+   },
+   "spoke_port_after": 42500,
+   "spoke_port_before": 53892
+  },
+  {
+   "commands_s": 0.0003,
+   "h_to_p": {
+    "first_after_move_s": 0.015,
+    "lost": 3,
+    "max_gap_s": 0.04,
+    "received": 679
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    50503
+   ],
+   "hub_poll_period_ms": 1.82,
+   "hub_polls": 6,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0089,
+    0.0112
+   ],
+   "kind": "cell-both",
+   "p_to_h": {
+    "first_after_move_s": 0.009,
+    "lost": 3,
+    "max_gap_s": 0.04,
+    "received": 676
+   },
+   "random_delay_s": 0.24,
+   "run": 2,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 3
+   },
+   "spoke_port_after": 50503,
+   "spoke_port_before": 46343
+  },
+  {
+   "commands_s": 0.0006,
+   "h_to_p": {
+    "first_after_move_s": 0.011,
+    "lost": 3,
+    "max_gap_s": 0.04,
+    "received": 665
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    34590
+   ],
+   "hub_poll_period_ms": 1.59,
+   "hub_polls": 4,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0054,
+    0.0069
+   ],
+   "kind": "cell-both",
+   "p_to_h": {
+    "first_after_move_s": 0.005,
+    "lost": 3,
+    "max_gap_s": 0.04,
+    "received": 661
+   },
+   "random_delay_s": 0.091,
+   "run": 3,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 3
+   },
+   "spoke_port_after": 34590,
+   "spoke_port_before": 52613
+  },
+  {
+   "commands_s": 0.0002,
+   "h_to_p": {
+    "first_after_move_s": 0.014,
+    "lost": 2,
+    "max_gap_s": 0.03,
+    "received": 658
+   },
+   "hub_endpoint_after": [
+    "2001:db8:c::2",
+    37646
+   ],
+   "hub_poll_period_ms": 2.58,
+   "hub_polls": 5,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    0.0107,
+    0.0131
+   ],
+   "kind": "cell-both",
+   "p_to_h": {
+    "first_after_move_s": 0.011,
+    "lost": 2,
+    "max_gap_s": 0.032,
+    "received": 655
+   },
+   "random_delay_s": 0.027,
+   "run": 4,
+   "session_kept": true,
+   "spoke_endpoint_after": "[2001:db8:1::2]:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 2
+   },
+   "spoke_port_after": 37646,
+   "spoke_port_before": 40084
+  },
+  {
+   "commands_s": 0.0,
+   "h_to_p": {
+    "first_after_move_s": 7.248,
+    "lost": 726,
+    "max_gap_s": 7.27,
+    "received": 375
+   },
+   "hub_endpoint_after": [
+    "192.0.2.130",
+    50270
+   ],
+   "hub_poll_period_ms": 1.45,
+   "hub_polls": 5003,
+   "hub_roamed_at_first_poll": false,
+   "hub_roamed_s": [
+    7.247,
+    7.2484
+   ],
+   "kind": "wifi-idle-nonotify",
+   "random_delay_s": 0.191,
+   "run": 0,
+   "session_kept": true,
+   "spoke_endpoint_after": "192.0.2.2:51820",
+   "spoke_errors_delta": {
+    "tun": 0,
+    "tun_malformed": 0,
+    "udp": 0
+   },
+   "spoke_port_after": 50270,
+   "spoke_port_before": 50270
+  }
+ ],
+ "summary": {
+  "cell-both": {
+   "h_to_p_recovery_s": [
+    0.009,
+    0.014,
+    0.015
+   ],
+   "hub_poll_period_ms": [
+    1.59,
+    2.58
+   ],
+   "hub_roam_by_s": [
+    0.004,
+    0.0095,
+    0.0131
+   ],
+   "hub_roamed_at_first_poll": 0,
+   "lost_h_to_p_max": 3,
+   "lost_p_to_h_max": 3,
+   "p_to_h_recovery_s": [
+    0.002,
+    0.009,
+    0.011
+   ],
+   "pass": true,
+   "runs": 5,
+   "session_kept": true
+  },
+  "cell-idle": {
+   "h_to_p_recovery_s": [
+    0.067,
+    0.171,
+    0.203
+   ],
+   "hub_poll_period_ms": [
+    1.41,
+    1.48
+   ],
+   "hub_roam_by_s": [
+    0.0666,
+    0.1664,
+    0.1959
+   ],
+   "hub_roamed_at_first_poll": 0,
+   "lost_h_to_p_max": 21,
+   "pass": true,
+   "runs": 5,
+   "session_kept": true
+  },
+  "wifi-both": {
+   "h_to_p_recovery_s": [
+    0.006,
+    0.011,
+    0.016
+   ],
+   "hub_poll_period_ms": [
+    2.02,
+    2.45
+   ],
+   "hub_roam_by_s": [
+    0.0022,
+    0.0026,
+    0.003
+   ],
+   "hub_roamed_at_first_poll": 5,
+   "lost_h_to_p_max": 2,
+   "lost_p_to_h_max": 0,
+   "p_to_h_recovery_s": [
+    0.001,
+    0.005,
+    0.009
+   ],
+   "pass": true,
+   "runs": 5,
+   "session_kept": true
+  },
+  "wifi-idle": {
+   "h_to_p_recovery_s": [
+    0.024,
+    0.111,
+    0.239
+   ],
+   "hub_poll_period_ms": [
+    1.42,
+    1.52
+   ],
+   "hub_roam_by_s": [
+    0.0216,
+    0.1083,
+    0.2331
+   ],
+   "hub_roamed_at_first_poll": 0,
+   "lost_h_to_p_max": 24,
+   "pass": true,
+   "runs": 5,
+   "session_kept": true
+  },
+  "wifi-idle-nonotify": {
+   "h_to_p_recovery_s": [
+    7.248,
+    7.248,
+    7.248
+   ],
+   "hub_poll_period_ms": [
+    1.45,
+    1.45
+   ],
+   "hub_roam_by_s": [
+    7.2484,
+    7.2484,
+    7.2484
+   ],
+   "hub_roamed_at_first_poll": 0,
+   "lost_h_to_p_max": 726,
+   "runs": 1,
+   "session_kept": true
+  }
+ }
+}

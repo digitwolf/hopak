@@ -1,0 +1,53 @@
+{
+ "pass": true,
+ "runs": [
+  {
+   "h_to_p_first_after_restart_s": 15.486,
+   "hub_endpoint_after": [
+    "192.0.2.66",
+    36608
+   ],
+   "mode": "traffic",
+   "new_handshake_after_restart_s": 15.427,
+   "new_handshake_session_age_s": 18.574,
+   "p_to_h_first_after_restart_s": 15.519,
+   "pass": true,
+   "run": 0,
+   "session_age_at_restart_s": 3.07,
+   "spoke_handshake_age_after": 2,
+   "spoke_state_after": "running"
+  },
+  {
+   "h_to_p_first_after_restart_s": 15.157,
+   "hub_endpoint_after": [
+    "192.0.2.66",
+    43091
+   ],
+   "mode": "traffic",
+   "new_handshake_after_restart_s": 15.127,
+   "new_handshake_session_age_s": 18.328,
+   "p_to_h_first_after_restart_s": 15.218,
+   "pass": true,
+   "run": 1,
+   "session_age_at_restart_s": 3.12,
+   "spoke_handshake_age_after": 2,
+   "spoke_state_after": "running"
+  },
+  {
+   "h_to_p_first_after_restart_s": 14.982,
+   "hub_endpoint_after": [
+    "192.0.2.66",
+    35940
+   ],
+   "mode": "traffic",
+   "new_handshake_after_restart_s": 14.936,
+   "new_handshake_session_age_s": 18.092,
+   "p_to_h_first_after_restart_s": 15.025,
+   "pass": true,
+   "run": 2,
+   "session_age_at_restart_s": 3.08,
+   "spoke_handshake_age_after": 2,
+   "spoke_state_after": "running"
+  }
+ ]
+}

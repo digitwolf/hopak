@@ -1,0 +1,77 @@
+# Spoke mode for the iOS packet-tunnel extension: GotaTun runs the WireGuard side of one stock-app style
+# spoke of the hub's gateway interface, from the wg-quick text the hub prints (DESIGN.md sections 9.1 and
+# 11.2). Not part of the Cargo workspace: the empty [workspace] table below keeps it out, like
+# ios/rust-probe. Build the iOS library with ./build-ios.sh; host tests with `cargo test -j 4`.
+[package]
+name = "wgmesh-spoke-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "wgm_spoke"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[[example]]
+name = "spoke-smoke"
+path = "examples/spoke-smoke.rs"
+
+[dependencies]
+# MIT OR Apache-2.0. Decodes the keys of the wg-quick text (padded standard base64, 44 characters).
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+# MPL-2.0, used unmodified. The userspace WireGuard (DESIGN.md sections 5.1 and 12.3). Pinned: 0.10.3 is
+# the first release with the TAI64N fix needed beside kernel peers, and every bump reruns the interop rig.
+# Without the default features `ring` is the crypto backend; `device` brings the Device and tokio's net.
+gotatun = { version = "=0.10.3", default-features = false, features = ["device", "ring"] }
+# MIT OR Apache-2.0. GotaTun's allowed-IP type, which GotaTun does not re-export.
+ipnetwork = { version = "0.21", default-features = false }
+# MIT OR Apache-2.0. fcntl on the TUN file descriptor, TUNSETIFF for the Linux test TUN, the utun scan.
+# Not on DESIGN.md section 12.3's list; GotaTun already depends on it.
+libc = { version = "0.2", default-features = false }
+# MIT OR Apache-2.0. The status and summary JSON that Swift reads (DESIGN.md section 11.2).
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# MIT OR Apache-2.0. The dual-stack UDP socket (IPV6_V6ONLY off); GotaTun already depends on it.
+socket2 = { version = "0.6", default-features = false }
+# MIT OR Apache-2.0. Derives the error enums (DESIGN.md section 12.4).
+thiserror = { version = "2", default-features = false, features = ["std"] }
+# MIT. The one runtime with two workers that the engine and GotaTun share (DESIGN.md section 11.2). This
+# crate is the composition root of the extension, so it may build the multi-thread runtime.
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+# MIT OR Apache-2.0. Wipes the private key and the preshared key on drop (DESIGN.md section 12.1).
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+indexing_slicing = "warn"
+mem_forget = "deny"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = "s"
+
+[workspace]

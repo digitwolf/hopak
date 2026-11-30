@@ -1,0 +1,35 @@
+{
+ "pass": true,
+ "runs": [
+  {
+   "h_to_p_first_after_restart_s": 162.143,
+   "hub_endpoint_after": [
+    "192.0.2.66",
+    50444
+   ],
+   "mode": "idle",
+   "new_handshake_after_restart_s": 162.122,
+   "new_handshake_session_age_s": 165.211,
+   "pass": true,
+   "run": 0,
+   "session_age_at_restart_s": 3.03,
+   "spoke_handshake_age_after": 2,
+   "spoke_state_after": "running"
+  },
+  {
+   "h_to_p_first_after_restart_s": 162.206,
+   "hub_endpoint_after": [
+    "192.0.2.66",
+    44319
+   ],
+   "mode": "idle",
+   "new_handshake_after_restart_s": 162.106,
+   "new_handshake_session_age_s": 165.232,
+   "pass": true,
+   "run": 1,
+   "session_age_at_restart_s": 3.03,
+   "spoke_handshake_age_after": 2,
+   "spoke_state_after": "running"
+  }
+ ]
+}

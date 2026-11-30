@@ -1,0 +1,79 @@
+diff -ru a/ios/spoke-engine/src/tun.rs b/ios/spoke-engine/src/tun.rs
+--- a/ios/spoke-engine/src/tun.rs
++++ b/ios/spoke-engine/src/tun.rs
+@@ -169,6 +169,7 @@
+             tun,
+             mtu,
+             batch: Vec::with_capacity(MAX_BATCH),
++            scratch: vec![0_u8; 4096].into_boxed_slice(),
+         },
+     ))
+ }
+@@ -178,6 +179,7 @@
+     tun: Arc<Tun>,
+     mtu: u16,
+     batch: Vec<Packet<Ip>>,
++    scratch: Box<[u8]>,
+ }
+ 
+ impl std::fmt::Debug for TunReader {
+@@ -213,16 +215,21 @@
+         // a dropped future loses none.
+         loop {
+             let mut guard = self.tun.fd.readable().await?;
++            let _ = &pool;
+             for _ in 0..MAX_BATCH {
+-                let mut packet = pool.get();
++                let scratch = &mut self.scratch;
+                 let read = guard.try_io(|fd| {
+                     let mut file: &File = fd.get_ref();
+-                    file.read(&mut packet)
++                    file.read(scratch)
+                 });
+                 match read {
+                     Err(_would_block) => break,
+                     Ok(Ok(0)) => return Err(gone("the tunnel descriptor reached its end")),
+-                    Ok(Ok(len)) => match frame_in(packet, len, self.tun.framing) {
++                    Ok(Ok(len)) => match frame_in(
++                        Packet::copy_from(self.scratch.get(..len).unwrap_or_default()),
++                        len,
++                        self.tun.framing,
++                    ) {
+                         Some(packet) => self.batch.push(packet),
+                         None => bump(&self.tun.counters.read_malformed),
+                     },
+diff -ru a/ios/spoke-engine/src/udp.rs b/ios/spoke-engine/src/udp.rs
+--- a/ios/spoke-engine/src/udp.rs
++++ b/ios/spoke-engine/src/udp.rs
+@@ -179,6 +179,7 @@
+         let rx = UdpRx {
+             current: self.slot.current.subscribe(),
+             counters: Arc::clone(&self.slot.counters),
++            scratch: vec![0_u8; 4096].into_boxed_slice(),
+         };
+         Ok((tx, rx))
+     }
+@@ -242,6 +243,7 @@
+ pub(crate) struct UdpRx {
+     current: watch::Receiver<Option<Arc<Bound>>>,
+     counters: Arc<UdpCounters>,
++    scratch: Box<[u8]>,
+ }
+ 
+ impl UdpRecv for UdpRx {
+@@ -256,12 +258,12 @@
+                 self.current.changed().await.map_err(|_| closed())?;
+                 continue;
+             };
+-            let mut packet = pool.get();
++            let _ = &pool;
+             // Both branches are cancel-safe: tokio's `recv_from` and `changed`.
+             tokio::select! {
+-                received = bound.socket.recv_from(&mut packet) => {
++                received = bound.socket.recv_from(&mut self.scratch) => {
+                     if let Ok((len, source)) = received {
+-                        packet.truncate(len);
++                        let packet = Packet::copy_from(self.scratch.get(..len).unwrap_or_default());
+                         let source = SocketAddr::new(canonical_ip(source.ip()), source.port());
+                         return Ok((packet, source));
+                     }

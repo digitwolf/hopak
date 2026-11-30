@@ -1,0 +1,63 @@
+# S5 exact-size build: engine checks (2026-11-30, rustc 1.100.1)
+## cargo fmt --check
+ok
+## cargo clippy -j 4 --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.23s
+## cargo test -j 4
+test config::tests::a_secret_key_is_a_pointer ... ok
+test config::tests::comments_blank_lines_case_and_crlf_are_tolerated ... ok
+test config::tests::endpoints_in_all_three_forms ... ok
+test config::tests::a_key_made_in_the_app_leaves_the_private_key_out ... ok
+test config::tests::debug_prints_no_secret ... ok
+test config::tests::the_stock_text_parses_to_its_values ... ok
+test config::tests::structural_errors ... ok
+test config::tests::unknown_keys_and_sections_are_named_but_values_never_are ... ok
+test ffi::tests::strings_are_checked ... ok
+test ffi::tests::calls_without_an_engine ... ok
+test ffi::tests::the_summary_reports_errors_as_json ... ok
+test logging::tests::levels_order_from_fatal_to_debug ... ok
+test logging::tests::lines_are_bounded_and_single ... ok
+test config::tests::allowed_ips_stay_inside_the_mesh_ranges ... ok
+test summary::tests::without_a_private_key_there_is_no_public_key ... ok
+test tun::tests::utun_headers_are_darwin_families_in_network_order ... ok
+test config::tests::values_out_of_range ... ok
+test summary::tests::the_summary_of_the_stock_text_has_no_secret ... ok
+test tun::tests::utun_framing_roundtrip ... ok
+test tun::tests::plain_framing_roundtrip ... ok
+test udp::tests::received_datagrams_are_exact_size_and_wireguard_shaped ... ok
+test udp::tests::a_fresh_socket_sends_before_the_reactor_has_run ... ok
+test udp::tests::the_socket_is_dual_stack_and_addresses_are_canonical ... ok
+test tun::tests::a_full_socket_drops_instead_of_waiting ... ok
+test engine::tests::a_failed_device_is_suspended_and_holds_no_socket ... ok
+test logging::tests::a_full_queue_drops_lines_but_keeps_room_for_the_fatal_event ... ok
+test engine::tests::a_swap_of_a_fresh_socket_waits_and_a_sleep_cancels_it ... ok
+test engine::tests::a_failed_resume_is_retried_on_a_network_change_and_its_error_cleared ... ok
+test logging::tests::a_blocked_sink_is_abandoned_and_never_called_again ... ok
+test logging::tests::set_sink_delivers_what_is_queued_before_it_returns ... ok
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.97s
+test the_c_abi_runs_a_spoke ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+test a_config_without_a_private_key_does_not_start ... ok
+test suspend_and_resume_on_a_network_change ... ok
+test without_a_keepalive_the_first_packet_starts_the_handshake_and_is_delivered ... ok
+test handshake_data_endpoint_network_change_sleep_wake_and_stop ... ok
+test a_wrong_preshared_key_never_completes_a_handshake ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.71s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+## cargo +1.95 test -j 4
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.97s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.71s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+## RUSTDOCFLAGS=-D warnings cargo doc --no-deps
+   Generated ios/spoke-engine/target/doc/wgm_spoke/index.html
+## ./build-ios.sh
+archive members: 416, Mach-O 64-bit ARM64 objects: 416
+exported: wgm_free wgm_spoke_net_changed wgm_spoke_set_endpoint wgm_spoke_sleep wgm_spoke_start wgm_spoke_status wgm_spoke_stop wgm_spoke_summary wgm_spoke_utun_fd wgm_spoke_wake 
+ring ChaCha20 symbols: 2
+done
+libwgm_spoke.a bytes: 8011024
+## cargo clippy --target aarch64-apple-ios --lib --examples -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+## ./run.sh smoke_kernel.py (spikes/s5-gotatun)
+{"passed": 22, "failed": []}

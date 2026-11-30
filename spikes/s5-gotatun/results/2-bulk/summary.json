@@ -1,0 +1,152 @@
+{
+ "runs": [
+  {
+   "v4": {
+    "engine_drops": {
+     "tun_write": 0,
+     "udp_recv_invalid": 0,
+     "udp_send": 0
+    },
+    "engine_errors": {
+     "tun": 0,
+     "tun_malformed": 0,
+     "udp": 0
+    },
+    "no_stall": true,
+    "rx_at_hub": {
+     "max_gap_ms": 0,
+     "mbit_s": 1774.8,
+     "seconds": 10.01
+    },
+    "rx_at_spoke": {
+     "max_gap_ms": 0,
+     "mbit_s": 1686.5,
+     "seconds": 10.01
+    }
+   },
+   "v6": {
+    "engine_drops": {
+     "tun_write": 0,
+     "udp_recv_invalid": 0,
+     "udp_send": 0
+    },
+    "engine_errors": {
+     "tun": 0,
+     "tun_malformed": 0,
+     "udp": 0
+    },
+    "no_stall": true,
+    "rx_at_hub": {
+     "max_gap_ms": 0,
+     "mbit_s": 1724.1,
+     "seconds": 10.01
+    },
+    "rx_at_spoke": {
+     "max_gap_ms": 0,
+     "mbit_s": 1423.2,
+     "seconds": 10.01
+    }
+   }
+  },
+  {
+   "v4": {
+    "engine_drops": {
+     "tun_write": 0,
+     "udp_recv_invalid": 0,
+     "udp_send": 0
+    },
+    "engine_errors": {
+     "tun": 0,
+     "tun_malformed": 0,
+     "udp": 0
+    },
+    "no_stall": true,
+    "rx_at_hub": {
+     "max_gap_ms": 0,
+     "mbit_s": 1732.7,
+     "seconds": 10.01
+    },
+    "rx_at_spoke": {
+     "max_gap_ms": 0,
+     "mbit_s": 1687.2,
+     "seconds": 10.01
+    }
+   },
+   "v6": {
+    "engine_drops": {
+     "tun_write": 0,
+     "udp_recv_invalid": 0,
+     "udp_send": 0
+    },
+    "engine_errors": {
+     "tun": 0,
+     "tun_malformed": 0,
+     "udp": 0
+    },
+    "no_stall": true,
+    "rx_at_hub": {
+     "max_gap_ms": 0,
+     "mbit_s": 1598.6,
+     "seconds": 10.01
+    },
+    "rx_at_spoke": {
+     "max_gap_ms": 0,
+     "mbit_s": 1511.3,
+     "seconds": 10.01
+    }
+   }
+  },
+  {
+   "v4": {
+    "engine_drops": {
+     "tun_write": 0,
+     "udp_recv_invalid": 0,
+     "udp_send": 0
+    },
+    "engine_errors": {
+     "tun": 0,
+     "tun_malformed": 0,
+     "udp": 0
+    },
+    "no_stall": true,
+    "rx_at_hub": {
+     "max_gap_ms": 0,
+     "mbit_s": 1648.2,
+     "seconds": 10.01
+    },
+    "rx_at_spoke": {
+     "max_gap_ms": 0,
+     "mbit_s": 1775.8,
+     "seconds": 10.01
+    }
+   },
+   "v6": {
+    "engine_drops": {
+     "tun_write": 0,
+     "udp_recv_invalid": 0,
+     "udp_send": 0
+    },
+    "engine_errors": {
+     "tun": 0,
+     "tun_malformed": 0,
+     "udp": 0
+    },
+    "no_stall": true,
+    "rx_at_hub": {
+     "max_gap_ms": 0,
+     "mbit_s": 1622.3,
+     "seconds": 10.01
+    },
+    "rx_at_spoke": {
+     "max_gap_ms": 0,
+     "mbit_s": 1442.8,
+     "seconds": 10.01
+    }
+   }
+  }
+ ],
+ "seconds": 10,
+ "verdict": {
+  "no_stall": true
+ }
+}

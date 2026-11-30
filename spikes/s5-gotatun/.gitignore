@@ -1,0 +1,4 @@
+# Raw spike output that stays local (the root .gitignore says the same for every spike):
+# captures and the per-run harness logs. The summaries in results/*/ are kept.
+results/**/*.pcap
+results/**/logs/

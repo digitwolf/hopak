@@ -1,0 +1,209 @@
+{
+ "runs": [
+  {
+   "engine_start_ms": 0,
+   "handshake_after_spawn_s": 0.011,
+   "hub_endpoint": [
+    "192.0.2.66",
+    56472
+   ],
+   "mtu": {
+    "H->P v4 1280 DF": {
+     "ok": true,
+     "summary": [
+      "3 packets transmitted, 3 received, 0% packet loss, time 413ms",
+      "rtt min/avg/max/mdev = 0.317/0.369/0.461/0.065 ms"
+     ]
+    },
+    "H->P v4 1281 DF": {
+     "lines": [
+      "ping: sendmsg: Message too long"
+     ],
+     "refused_as_expected": true
+    },
+    "H->P v6 1280": {
+     "ok": true,
+     "summary": [
+      "3 packets transmitted, 3 received, 0% packet loss, time 413ms",
+      "rtt min/avg/max/mdev = 0.321/0.396/0.511/0.082 ms"
+     ]
+    },
+    "H->P v6 1281": {
+     "lines": [
+      "ping: sendmsg: Message too long"
+     ],
+     "refused_as_expected": true
+    },
+    "L->P v4 1328 DF (forwarded by H)": {
+     "lines": [
+      "From 198.51.100.1 icmp_seq=1 Frag needed and DF set (mtu = 1280)",
+      "ping: sendmsg: Message too long"
+     ],
+     "refused_as_expected": true
+    },
+    "L->P v6 1348 (forwarded by H)": {
+     "lines": [
+      "From 2001:db8:5::1 icmp_seq=1 Packet too big: mtu=1280",
+      "ping: sendmsg: Message too long"
+     ],
+     "refused_as_expected": true
+    },
+    "P->H v4 1280 DF": {
+     "ok": true,
+     "summary": [
+      "3 packets transmitted, 3 received, 0% packet loss, time 416ms",
+      "rtt min/avg/max/mdev = 0.509/0.561/0.600/0.038 ms"
+     ]
+    },
+    "P->H v4 1281 DF": {
+     "lines": [
+      "ping: sendmsg: Message too long"
+     ],
+     "refused_as_expected": true
+    },
+    "P->H v6 1280": {
+     "ok": true,
+     "summary": [
+      "3 packets transmitted, 3 received, 0% packet loss, time 411ms",
+      "rtt min/avg/max/mdev = 0.453/0.486/0.553/0.046 ms"
+     ]
+    },
+    "P->H v6 1281": {
+     "lines": [
+      "ping: sendmsg: Message too long"
+     ],
+     "refused_as_expected": true
+    },
+    "outer": {
+     "df_set_hub_to_spoke": 0,
+     "df_set_spoke_to_hub": 12,
+     "fragments": 0,
+     "packets": 24,
+     "udp_payload_max": 1312,
+     "v4_outer_max": 1340
+    }
+   },
+   "pings": {
+    "H->P v4": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 828ms",
+      "rtt min/avg/max/mdev = 0.284/0.476/0.582/0.105 ms"
+     ]
+    },
+    "H->P v6": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 828ms",
+      "rtt min/avg/max/mdev = 0.335/0.456/0.530/0.064 ms"
+     ]
+    },
+    "P->H v4": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 829ms",
+      "rtt min/avg/max/mdev = 0.153/0.379/0.564/0.142 ms"
+     ]
+    },
+    "P->H v6": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 828ms",
+      "rtt min/avg/max/mdev = 0.448/0.713/0.880/0.154 ms"
+     ]
+    }
+   },
+   "spoke_local_port": 56472,
+   "spoke_sees_session": true
+  },
+  {
+   "engine_start_ms": 0,
+   "handshake_after_spawn_s": 0.011,
+   "hub_endpoint": [
+    "192.0.2.66",
+    56234
+   ],
+   "pings": {
+    "H->P v4": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 828ms",
+      "rtt min/avg/max/mdev = 0.386/0.534/0.634/0.087 ms"
+     ]
+    },
+    "H->P v6": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 829ms",
+      "rtt min/avg/max/mdev = 0.549/0.615/0.752/0.072 ms"
+     ]
+    },
+    "P->H v4": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 832ms",
+      "rtt min/avg/max/mdev = 0.125/0.428/0.790/0.218 ms"
+     ]
+    },
+    "P->H v6": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 827ms",
+      "rtt min/avg/max/mdev = 0.449/0.591/0.704/0.099 ms"
+     ]
+    }
+   },
+   "spoke_local_port": 56234,
+   "spoke_sees_session": true
+  },
+  {
+   "engine_start_ms": 0,
+   "handshake_after_spawn_s": 0.012,
+   "hub_endpoint": [
+    "192.0.2.66",
+    42213
+   ],
+   "pings": {
+    "H->P v4": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 827ms",
+      "rtt min/avg/max/mdev = 0.397/0.515/0.640/0.086 ms"
+     ]
+    },
+    "H->P v6": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 828ms",
+      "rtt min/avg/max/mdev = 0.348/0.554/0.716/0.137 ms"
+     ]
+    },
+    "P->H v4": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 828ms",
+      "rtt min/avg/max/mdev = 0.123/0.458/0.636/0.179 ms"
+     ]
+    },
+    "P->H v6": {
+     "ok": true,
+     "summary": [
+      "5 packets transmitted, 5 received, 0% packet loss, time 828ms",
+      "rtt min/avg/max/mdev = 0.469/0.622/0.796/0.116 ms"
+     ]
+    }
+   },
+   "spoke_local_port": 42213,
+   "spoke_sees_session": true
+  }
+ ],
+ "verdict": {
+  "handshake_s": [
+   0.011,
+   0.011,
+   0.012
+  ],
+  "handshake_within_1s": true,
+  "pings_all_ok": true
+ }
+}
