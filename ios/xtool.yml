@@ -1,0 +1,19 @@
+# xtool project (DESIGN.md section 11.2). xtool rewrites the identifiers below when it signs:
+#   bundle IDs  -> XTL-<id>.<bundle id>         (app: XTL-<id>.org.wgmesh.app,
+#                                               extension: XTL-<id>.org.wgmesh.app.WGMeshTunnel)
+#   App Groups  -> group.XTL-<id>.<name>        (group.XTL-<id>.org.wgmesh.app)
+#   keychain-access-groups -> one group per bundle, so app and extension share no Keychain items.
+# <id> is the team ID under Apple-ID login. Code reads every identifier at run time
+# (Sources/WGMeshShared); never write the rewritten forms into this repository.
+#
+# The Network Extension entitlement needs the patched xtool (~/.local/opt/xtool-wgmesh/xtool,
+# branch wgmesh-networkextension); stock xtool 1.19.2 does not parse it and the profile lacks it.
+version: 1
+bundleID: org.wgmesh.app
+product: WGMesh
+infoPath: App/Info.plist
+entitlementsPath: App/WGMesh.entitlements
+extensions:
+  - product: WGMeshTunnel
+    infoPath: Tunnel/Info.plist
+    entitlementsPath: Tunnel/WGMeshTunnel.entitlements

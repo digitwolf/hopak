@@ -1,0 +1,4 @@
+module CWgmeshProbe {
+    header "wgm_probe.h"
+    export *
+}
