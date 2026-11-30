@@ -24,7 +24,7 @@ let package = Package(
             name: "WGMeshShared",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
-        // UIKit app, scene life cycle; no SwiftUI (its State macro needs a macOS-only plugin).
+        // SwiftUI app (App life cycle). Never @State, #Preview or @Entry: their macros need a macOS-only plugin.
         .target(
             name: "WGMesh",
             dependencies: ["WGMeshShared"],

@@ -16,6 +16,7 @@ skipLSP: true
 bundleID: org.wgmesh.app
 product: WGMesh
 infoPath: App/Info.plist
+iconPath: AppIcon.png
 entitlementsPath: App/WGMesh.entitlements
 extensions:
   - product: WGMeshTunnel

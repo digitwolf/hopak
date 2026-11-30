@@ -55,11 +55,12 @@ public struct ProvisioningProfile: Sendable {
     public let networkExtension: [String]
 
     /// The profile embedded in this bundle; nil when unsigned or when the plist cannot be found.
-    public static var embedded: ProvisioningProfile? {
+    /// Read once: the file cannot change while the process runs, and `Identifiers.appGroup` asks often.
+    public static let embedded: ProvisioningProfile? = {
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: url) else { return nil }
         return ProvisioningProfile(cms: data)
-    }
+    }()
 
     /// Reads the XML plist that the CMS envelope carries in clear text; the signature is not checked.
     public init?(cms data: Data) {

@@ -7,15 +7,15 @@ updated = "2026-11-29"
 id = "M0"
 title = "Toolchain repair, spikes S1, S3, S4"
 weeks = "1"
-status = "waiting_owner"
-note = "S3 and S4 passed on the iPhone (spikes/s3-s4-ios/RESULTS.md). S1 is superseded by the M1 phone test, which now waits on the router forwards."
+status = "done"
+note = "Done 2026-11-29: Swift toolchain repaired, S3 and S4 passed on the iPhone (spikes/s3-s4-ios/RESULTS.md), S1 answered by the M1 phone test."
 
 [[milestone]]
 id = "M1"
 title = "Managed star with the stock iPhone app (R2)"
 weeks = "2-4"
-status = "waiting_owner"
-note = "Running on the real hub under systemd since 2026-11-29; exit criteria 1-4 pass in namespaces. The stock phone has not reached the hub yet (0 bytes on wgm-gw0): the home network is double NAT (ISP gateway, then the mesh Wi-Fi router) with no UDP 51820 forward."
+status = "in_progress"
+note = "Running on the real hub under systemd; exit criteria 1-4 pass in namespaces. The stock iPhone app reaches the hub from outside through two router forwards and the DDNS name, and SSH runs over the tunnel (2026-11-29, owner-confirmed). Open: reboot with disk unlock (criterion 2) and the cutover (5)."
 
 [[milestone]]
 id = "M2"
@@ -36,7 +36,7 @@ id = "M4"
 title = "The iPhone as a mesh member (R1 complete)"
 weeks = "16-21"
 status = "in_progress"
-note = "The extension installs and runs on the iPhone (S3 passed). The app is being redesigned in SwiftUI with an app icon; the engine (S5) is next."
+note = "The extension runs on the iPhone (S3, S4 passed); the app is redesigned in SwiftUI with an icon. Spoke mode (GotaTun in the extension, the stock spoke QR) is being built first, then full membership."
 
 [[milestone]]
 id = "M5"
@@ -48,8 +48,8 @@ note = ""
 [[spike]]
 id = "S1"
 question = "Forwarded UDP 51820 reachable from cellular? Router hairpin? CGNAT?"
-status = "waiting_owner"
-note = "Replaced in practice by M1's phone test: forward UDP 51820 to the hub, test on home Wi-Fi with the LAN profile, then on cellular."
+status = "done"
+note = "Answered by M1's phone test: the ISP gives a public IPv4 (no CGNAT); the home is double NAT (ISP gateway, then mesh Wi-Fi router), so both forward UDP 51820. Hairpin not tested: at home the LAN profile is used."
 
 [[spike]]
 id = "S2"
@@ -72,8 +72,8 @@ note = "Passed on the iPhone: ring's ChaCha20-Poly1305 matches RFC 8439; with an
 [[spike]]
 id = "S5"
 question = "GotaTun Device passes the backend contract against kernel peers"
-status = "not_started"
-note = ""
+status = "in_progress"
+note = "Reduced to spoke mode first: one GotaTun peer against a kernel WireGuard gateway in namespaces (spikes/s5-gotatun)."
 
 [[spike]]
 id = "S6"
@@ -98,12 +98,20 @@ what = "iOS app and extension: patched xtool 1.24, installed and run on the iPho
 status = "done"
 
 [[work]]
-what = "iOS app redesign in SwiftUI (Apple's guidelines, w230 style) and an app icon"
+what = "iOS app redesign in SwiftUI (Apple's guidelines, w230 style) and the app icon (built and reviewed; first run on the phone pending)"
+status = "done"
+
+[[work]]
+what = "Spoke mode: the wgmesh app runs WireGuard itself (GotaTun) as a spoke of the hub, replacing the stock app; stage 1 engine and S5 on Linux, stage 2 extension and QR import"
 status = "in_progress"
 
 [[work]]
-what = "Dynamic DNS for the hub's host name (tools/ddns, name.com API, user timer installed); waits for the name.com user name"
-status = "waiting_owner"
+what = "Dynamic DNS for the hub's host name (tools/ddns, name.com API, user timer every 5 min)"
+status = "done"
+
+[[work]]
+what = "wgmesh: change the gateway endpoint after init (QR codes carry the endpoint given at init; the owner had to edit it in the app)"
+status = "not_started"
 
 [[work]]
 what = "M2: control client, Docker rig, m2 namespace test (another session, uncommitted)"
@@ -127,10 +135,7 @@ question = "Keep the disk passphrase at boot (hub does not come back unattended)
 question = "Install nightly and cargo-fuzz so the fuzz targets and Miri can run (ISSUES #4)?"
 
 [[decision]]
-question = "M1 phone test: forward UDP 51820 to the hub, try the LAN profile on home Wi-Fi, then cellular."
-
-[[decision]]
-question = "Remote access: forward UDP 51820 on the mesh Wi-Fi router to the hub, and put the ISP gateway in bridge mode (or forward there too); add the name.com user name to ~/.config/namecom-ddns/config."
+question = "Remove spokes the phone no longer uses (wgmesh admin spoke ls, then spoke rm), and rotate the name.com API token that went through the chat."
 
 [[decision]]
 question = "Plug the iPhone in again to install the redesigned app (Personal Hotspot off, or NetworkManager told to ignore the iPhone's USB network)."
@@ -139,7 +144,7 @@ question = "Plug the iPhone in again to install the redesigned app (Personal Hot
 question = "Review the detail decisions agents made (DESIGN.md decision-log rows 32 onward)."
 
 [[not_verified]]
-item = "M1 runs on the real hub under systemd, but the stock iPhone app has not connected yet (no packet has reached wgm-gw0)."
+item = "M1 criteria 2 (reboot with disk unlock) and 5 (cutover from the interim star) have not been run on the hub."
 
 [[not_verified]]
 item = "No fuzz target and no Miri run (nightly and cargo-fuzz not installed)."

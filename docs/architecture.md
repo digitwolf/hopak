@@ -380,14 +380,14 @@ As of 2026-11-29, evening:
 
 ```mermaid
 flowchart LR
-    S1["S1 cellular reach, CGNAT<br/>waiting on owner"]
+    S1["S1 cellular reach, CGNAT<br/>answered: public IPv4, double NAT"]
     S3["S3 xtool extension<br/>passed on the iPhone"]
     S4["S4 ring and tokio in extension<br/>passed, 2.5 of 50 MiB"]
     S2["S2 nesting and pin<br/>passed"]
     S5["S5 GotaTun contract<br/>not started"]
     S6["S6 device behaviour<br/>not started"]
-    M0["M0 wk 1: toolchain, spikes<br/>waiting on owner"]
-    M1["M1 wk 2-4: managed star<br/>running on the hub, phone test open"]
+    M0["M0 wk 1: toolchain, spikes<br/>done"]
+    M1["M1 wk 2-4: managed star<br/>phone reaches the hub from outside"]
     M2["M2 wk 5-11: second node<br/>control client in progress"]
     M3["M3 wk 12-15: relay, direct paths<br/>not started"]
     M4["M4 wk 16-21: iPhone member<br/>extension runs, app redesign"]
@@ -402,20 +402,19 @@ flowchart LR
     classDef done fill:#d4edda,stroke:#2e7d32
     classDef prog fill:#fff3cd,stroke:#b8860b
     classDef wait fill:#f8d7da,stroke:#a33
-    class S2,S3,S4 done
+    class S1,S2,S3,S4,M0 done
     class M1,M2,M4 prog
-    class S1,M0 wait
 ```
 
-*Caption: S2 passed, so the relay design stands; S3 and S4 passed on the iPhone, so the iOS toolchain risk is retired; M1 runs on the hub but its phone test waits on the home routers (double NAT, no forward); S5 decides the iOS engine.*
+*Caption: S2 passed, so the relay design stands; S3 and S4 passed on the iPhone, so the iOS toolchain risk is retired; M1's stock iPhone app reaches the hub from outside (two forwards through double NAT, a DDNS name) with SSH over the tunnel, leaving the reboot and cutover criteria; S5 decides the iOS engine.*
 
 **Exists:** M1 scope in seven crates and two binaries, about 66,000 lines of Rust with tests: coordinator and store, `admin init`, sealed authority key, hub agent with kernel backend, cache and both devices, `spoke add | renew | rm | ls`, `revoke`, input filter, `status`, `doctor`, `setup --ufw --nm`. The interim star still carries the phone.
 
-**Verified:** unit, property and vector tests in every crate, under a gate covering lints, docs, `cargo deny`, rings and MSRV; `crates/wgmesh-core/tests/end_to_end.rs` (M1 hub with a spoke through the four inner crates, no I/O); real kernel WireGuard in unprivileged namespaces for C1 to C5, nftables with packets, and M1 criteria 1 to 4 end to end (`tests/m1-netns.sh`: `kill -9` of both daemons, restart from cache with the coordinator stopped, `spoke rm` within 2 s, forged database row). On the real hub, M1 is installed and running; log rows 98 to 100 came from that run. **The stock phone has not connected**, so criteria 1 (cellular and SSH), 2 (reboot with disk unlock) and 5 (cutover) are open.
+**Verified:** unit, property and vector tests in every crate, under a gate covering lints, docs, `cargo deny`, rings and MSRV; `crates/wgmesh-core/tests/end_to_end.rs` (M1 hub with a spoke through the four inner crates, no I/O); real kernel WireGuard in unprivileged namespaces for C1 to C5, nftables with packets, and M1 criteria 1 to 4 end to end (`tests/m1-netns.sh`: `kill -9` of both daemons, restart from cache with the coordinator stopped, `spoke rm` within 2 s, forged database row). On the real hub, M1 is installed and running; log rows 98 to 100 came from that run. The stock iPhone app reaches the hub from outside and SSH runs over the tunnel (criterion 1, owner-confirmed); criteria 2 (reboot with disk unlock) and 5 (cutover) are open.
 
 **Not verified:** no fuzz or Miri run (ten fuzz targets type-check; ISSUES #4); no external review; on the iPhone only the spike extension has run (no engine, no traffic), so S6 (first unlock, on-demand restart, sleep, path changes, jetsam) is open.
 
-**S2 passed** on Linux 7.2 (`spikes/s2-nested/RESULTS.md`, decision-log row 101): nesting works at sender, relay and receiver; the relay saw only ciphertext between transport addresses; the pinned upgrade and the fallback completed 20 of 20 in every load, also behind masquerade; without the pin, busy pairs fell back to the relay within 10 ms. It also found three defects in §6.4 (a loss bound that ignored traffic dropped during `PIN_SETTLE`, a one-way path costing two `T_PIN`, and `SetEndpoint` where `SetEndpointIf` is needed), recorded for the path manager. **S3 and S4 passed** on the iPhone (`spikes/s3-s4-ios/RESULTS.md`). **Assumed:** S1, S5 and S6.
+**S2 passed** on Linux 7.2 (`spikes/s2-nested/RESULTS.md`, decision-log row 101): nesting works at sender, relay and receiver; the relay saw only ciphertext between transport addresses; the pinned upgrade and the fallback completed 20 of 20 in every load, also behind masquerade; without the pin, busy pairs fell back to the relay within 10 ms. It also found three defects in §6.4 (a loss bound that ignored traffic dropped during `PIN_SETTLE`, a one-way path costing two `T_PIN`, and `SetEndpoint` where `SetEndpointIf` is needed), recorded for the path manager. **S3 and S4 passed** on the iPhone (`spikes/s3-s4-ios/RESULTS.md`). **S1 answered** by that phone test: a public IPv4 without CGNAT, behind double NAT. **Assumed:** S5 and S6.
 
 **Documents and code disagree:**
 

@@ -1,0 +1,56 @@
+<!-- wgmesh app icon source; render with: rsvg-convert -w 1024 -h 1024 icon/AppIcon.svg -o AppIcon.png, then make it opaque -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg" cx="530" cy="480" r="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1e5fc2"/>
+      <stop offset="0.5" stop-color="#14428f"/>
+      <stop offset="1" stop-color="#10306c"/>
+    </radialGradient>
+    <radialGradient id="nodeBlue" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.5" stop-color="#eaf5ff"/>
+      <stop offset="0.82" stop-color="#a6d1ff"/>
+      <stop offset="1" stop-color="#6fb0fa"/>
+    </radialGradient>
+    <radialGradient id="nodeOrange" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff1e6"/>
+      <stop offset="0.3" stop-color="#ffc39c"/>
+      <stop offset="0.7" stop-color="#f6834a"/>
+      <stop offset="1" stop-color="#e2602b"/>
+    </radialGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <filter id="halo" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="24"/>
+    </filter>
+    <g id="links">
+      <line x1="300" y1="270" x2="700" y2="225"/>
+      <line x1="700" y1="225" x2="820" y2="560"/>
+      <line x1="820" y1="560" x2="630" y2="810"/>
+      <line x1="630" y1="810" x2="250" y2="690"/>
+      <line x1="250" y1="690" x2="300" y2="270"/>
+      <line x1="530" y1="480" x2="300" y2="270"/>
+      <line x1="530" y1="480" x2="820" y2="560"/>
+      <line x1="530" y1="480" x2="250" y2="690"/>
+    </g>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <use href="#links" stroke="#4f9dff" stroke-width="48" stroke-linecap="round" opacity="0.5" filter="url(#halo)"/>
+  <use href="#links" stroke="#7dbcff" stroke-width="46" stroke-linecap="round" opacity="0.55" filter="url(#soft)"/>
+  <use href="#links" stroke="#d4eaff" stroke-width="30" stroke-linecap="round"/>
+  <g filter="url(#halo)">
+    <circle cx="300" cy="270" r="86" fill="#62acff" opacity="0.6"/>
+    <circle cx="700" cy="225" r="80" fill="#62acff" opacity="0.6"/>
+    <circle cx="820" cy="560" r="90" fill="#62acff" opacity="0.6"/>
+    <circle cx="630" cy="810" r="92" fill="#62acff" opacity="0.6"/>
+    <circle cx="530" cy="480" r="86" fill="#62acff" opacity="0.6"/>
+    <circle cx="250" cy="690" r="104" fill="#ff7a3a" opacity="0.6"/>
+  </g>
+  <circle cx="300" cy="270" r="66" fill="url(#nodeBlue)"/>
+  <circle cx="700" cy="225" r="62" fill="url(#nodeBlue)"/>
+  <circle cx="820" cy="560" r="70" fill="url(#nodeBlue)"/>
+  <circle cx="630" cy="810" r="72" fill="url(#nodeBlue)"/>
+  <circle cx="530" cy="480" r="66" fill="url(#nodeBlue)"/>
+  <circle cx="250" cy="690" r="88" fill="url(#nodeOrange)"/>
+</svg>
