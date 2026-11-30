@@ -1,0 +1,33 @@
+{
+ "1 ff=1, policy drop, pair rule: ping A->B": "5 packets transmitted, 5 received, 0% packet loss, time 402ms",
+ "1 counters": [
+  "iifname \"wgm0\" oifname \"wgm0\" ip6 saddr { fd5e:1c2b:3a49:1001::3, fd5e:1c2b:3a49:1001::5 } ip6 daddr { fd5e:1c2b:3a49:1001::3, fd5e:1c2b:3a49:1001::5 } udp sport 51821 udp dport 51821 counter packets 12 bytes 2096 accept",
+  "counter packets 0 bytes 0 comment \"dropped\""
+ ],
+ "2 ff=0: ping A->B": "5 packets transmitted, 0 received, 100% packet loss, time 412ms",
+ "2 counters": [
+  "iifname \"wgm0\" oifname \"wgm0\" ip6 saddr { fd5e:1c2b:3a49:1001::3, fd5e:1c2b:3a49:1001::5 } ip6 daddr { fd5e:1c2b:3a49:1001::3, fd5e:1c2b:3a49:1001::5 } udp sport 51821 udp dport 51821 counter packets 0 bytes 0 accept",
+  "counter packets 0 bytes 0 comment \"dropped\""
+ ],
+ "2 R Ip6 stats": "#kernel\nIp6InNoRoutes                   0                  0.0\nIp6InAddrErrors                 5                  0.0\nIp6InDiscards                   0                  0.0\nIp6OutForwDatagrams             12                 0.0",
+ "3 ff=1, policy drop, no pair rule: ping A->B": "5 packets transmitted, 0 received, 100% packet loss, time 416ms",
+ "3 counters": [
+  "counter packets 5 bytes 880 comment \"dropped\""
+ ],
+ "4 policy accept, 10 datagrams from I via R's eth0 to B's transport address: counters": [
+  "iifname \"eth0\" counter packets 0 bytes 0 comment \"from eth0\"",
+  "iifname \"wgm0\" oifname \"wgm0\" ip6 saddr fd5e:1c2b:3a49:1001::/64 ip6 daddr fd5e:1c2b:3a49:1001::/64 udp dport 51821 counter packets 0 bytes 0 accept"
+ ],
+ "4 R Ip6 stats before": "#kernel\nIp6InNoRoutes                   0                  0.0\nIp6InAddrErrors                 5                  0.0\nIp6OutForwDatagrams             17                 0.0",
+ "4 R Ip6 stats after": "#kernel\nIp6InNoRoutes                   0                  0.0\nIp6InAddrErrors                 15                 0.0\nIp6OutForwDatagrams             17                 0.0",
+ "4 ping A->B with the same chain (wgm0->wgm0 still forwarded)": "5 packets transmitted, 5 received, 0% packet loss, time 403ms",
+ "5 start": "net.ipv6.conf.all.forwarding = 0; net.ipv6.conf.wgm0.forwarding = 0; net.ipv6.conf.wgm0.force_forwarding = 1; net.ipv6.conf.eth0.forwarding = 0",
+ "5 after all.forwarding=1": "net.ipv6.conf.all.forwarding = 1; net.ipv6.conf.wgm0.forwarding = 1; net.ipv6.conf.wgm0.force_forwarding = 1; net.ipv6.conf.eth0.forwarding = 1",
+ "5 after all.forwarding=0": "net.ipv6.conf.all.forwarding = 0; net.ipv6.conf.wgm0.forwarding = 0; net.ipv6.conf.wgm0.force_forwarding = 0; net.ipv6.conf.eth0.forwarding = 0",
+ "5 ping A->B now": "5 packets transmitted, 5 received, 0% packet loss, time 402ms",
+ "5 ff=1 again, then all.forwarding=0 written while already 0": "net.ipv6.conf.all.forwarding = 0; net.ipv6.conf.wgm0.forwarding = 0; net.ipv6.conf.wgm0.force_forwarding = 0; net.ipv6.conf.eth0.forwarding = 0",
+ "5 ff=1 again": "net.ipv6.conf.all.forwarding = 0; net.ipv6.conf.wgm0.forwarding = 0; net.ipv6.conf.wgm0.force_forwarding = 1; net.ipv6.conf.eth0.forwarding = 0",
+ "5 after ip_forward 1 then 0": "net.ipv6.conf.all.forwarding = 0; net.ipv6.conf.wgm0.forwarding = 0; net.ipv6.conf.wgm0.force_forwarding = 1; net.ipv6.conf.eth0.forwarding = 0",
+ "5 after wgm0.forwarding=0 written": "net.ipv6.conf.all.forwarding = 0; net.ipv6.conf.wgm0.forwarding = 0; net.ipv6.conf.wgm0.force_forwarding = 1; net.ipv6.conf.eth0.forwarding = 0",
+ "5 after ff=1, default.forwarding=0 written": "net.ipv6.conf.all.forwarding = 0; net.ipv6.conf.wgm0.forwarding = 0; net.ipv6.conf.wgm0.force_forwarding = 1; net.ipv6.conf.eth0.forwarding = 0"
+}

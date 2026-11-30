@@ -1055,6 +1055,13 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
   that finds the agent at N - 1 and no copy of N sign N again after the owner confirms that roster N reached
   nobody.
 
+Closed 2026-11-29: the owner chose the first option (`DESIGN.md` sections 3.1, 3.2 and 4.6, decision-log row 99).
+The CLI writes `last-signed.roster` (0600, the roster as signed) before `last-signed`, and a command that finds
+the agent below `last-signed` hands it that copy again, once it verifies and matches the serial and hash, before
+it signs anything; a missing or mismatched copy stops the command. Tests:
+`a_roster_signed_here_that_the_agent_lost_is_handed_to_it_again_before_anything_is_signed` and
+`a_copy_that_is_not_the_roster_last_signed_names_is_not_handed_out` in `bin/wgmesh/tests/admin.rs`.
+
 ## #39 The WireGuard dump parser leaves copies of the keys in memory it frees
 
 - Found 2026-11-29. Touches `wgmesh-kernel` and its dependency `netlink-packet-wireguard` 0.5.1.
@@ -1068,3 +1075,15 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
   could send (the socket is connected to the kernel).
 - A fix needs a parser of our own for the dump (the attribute layout is small and fixed), or a change upstream
   that reserves its lists and wipes on drop.
+
+## #40 The upgrade exchange of section 6.4 still describes what spike S2 refuted
+
+- Found 2026-11-29 by spike S2 (`spikes/s2-nested/RESULTS.md`, decision-log row 101). Touches `DESIGN.md` section 6.4
+  and the path manager in `wgmesh-core` (M3), which does not exist yet.
+- The pseudo-code and the "Cost" paragraph of section 6.4 still describe three behaviours that S2 measured otherwise:
+  the loss bound omits the peer's relayed traffic dropped during `PIN_SETTLE`; a one-way path costs two `T_PIN`, not
+  one, and leaves the prober roaming onto the dead endpoint; and `attempt` writes `SetEndpoint` where it must write
+  `SetEndpointIf{expect: relay handle}`, which overwrote a correct roam behind Linux masquerade in 2 of 20 runs.
+- A fix needs section 6.4 rewritten to row 101 (responder keeps its first `pin_until`; its fallback `Probe` carries
+  round and step so the prober skips the pair too; `SetEndpointIf` in `attempt`; the corrected bound) before the
+  path manager is built, and the S2 harness kept as its acceptance test.

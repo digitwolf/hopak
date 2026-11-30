@@ -282,6 +282,7 @@ border:1px solid var(--border);color:var(--text)}
 code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
 ul{margin:0;padding-left:18px}li{margin:3px 0}
 details summary{cursor:pointer;color:var(--text2)}
+.tabs{margin-bottom:12px;color:var(--text2)}.tabs a{color:var(--s1)}
 """
 
 
@@ -310,6 +311,7 @@ def render(data: dict) -> str:
     out = [f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
            f"<title>wgmesh dashboard</title><style>{CSS}</style></head><body><main>",
+           "<nav class='tabs'><b>Status</b> · <a href='architecture.html'>Architecture overview</a></nav>",
            "<h1>wgmesh project dashboard</h1>",
            f"<p class='sub'>Generated {e(data['generated'])} from the repository on branch "
            f"<code>{e(g['branch'])}</code>. Hand-kept status last updated {e(st.get('updated', '?'))} "
@@ -423,6 +425,49 @@ def render(data: dict) -> str:
     return "".join(out)
 
 
+
+ARCH_DOC = ROOT / "docs" / "architecture.md"
+
+ARCH_TEMPLATE = """<!doctype html><html lang='en'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'><title>wgmesh architecture</title>
+<style>%(css)s
+article{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:24px 28px}
+article h1{font-size:24px}article h2{font-size:19px;margin:28px 0 10px;border-top:1px solid var(--border);padding-top:18px}
+article h3{font-size:16px;margin:20px 0 8px}article p,article li{max-width:78ch}
+article pre{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px;overflow-x:auto}
+article table{margin:10px 0}.mermaid{background:#fff;border:1px solid var(--border);border-radius:8px;padding:12px;
+margin:12px 0;overflow-x:auto;text-align:center}
+article blockquote{border-left:3px solid var(--s1);margin:10px 0;padding:2px 12px;color:var(--text2)}
+</style></head><body><main>
+<nav class='tabs'><a href='index.html'>Status</a> · <b>Architecture overview</b></nav>
+<p class='sub'>Rendered from <code>docs/architecture.md</code> (generated %(generated)s). Diagrams and Markdown are
+drawn in the browser with Mermaid and marked from a CDN, so this page needs internet access.</p>
+<article id='doc'><p class='muted'>Loading…</p></article>
+<script id='src' type='text/markdown'>%(markdown)s</script>
+<script type='module'>
+import { marked } from 'https://cdn.jsdelivr.net/npm/marked@15/lib/marked.esm.js';
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+const md = document.getElementById('src').textContent;
+const renderer = new marked.Renderer();
+const code = renderer.code.bind(renderer);
+renderer.code = (tok) => tok.lang === 'mermaid'
+  ? `<pre class="mermaid">${tok.text.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</pre>` : code(tok);
+document.getElementById('doc').innerHTML = marked.parse(md, { renderer });
+mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'strict' });
+await mermaid.run({ querySelector: '.mermaid' });
+</script></main></body></html>"""
+
+
+def render_architecture() -> str:
+    if ARCH_DOC.exists():
+        md = ARCH_DOC.read_text(encoding="utf-8")
+    else:
+        md = "# Architecture overview\n\n`docs/architecture.md` has not been written yet."
+    # Only </script> could end the embedding script element early.
+    md = md.replace("</script", "<\\/script")
+    return ARCH_TEMPLATE % {"css": CSS, "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "markdown": md}
+
+
 def collect(run_gate: bool) -> dict:
     status = tomllib.loads((ROOT / "tools/status.toml").read_text(encoding="utf-8"))
     g = git()
@@ -447,6 +492,7 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     page = OUT / "index.html"
     page.write_text(render(collect(args.gate)), encoding="utf-8")
+    (OUT / "architecture.html").write_text(render_architecture(), encoding="utf-8")
     print(page)
     if args.serve:
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -457,6 +503,8 @@ def main() -> int:
                 # Rebuild on every load of the page, so a refresh shows the current state.
                 if self.path in ("/", "/index.html"):
                     page.write_text(render(collect(False)), encoding="utf-8")
+                elif self.path == "/architecture.html":
+                    (OUT / "architecture.html").write_text(render_architecture(), encoding="utf-8")
                 super().do_GET()
 
         with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as srv:

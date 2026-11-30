@@ -51,7 +51,7 @@ What is installed:
 | `crates/wgmesh-coord/systemd/wgmesh-coord.service` | `/etc/systemd/system`: user `wgmesh-coord`, no capabilities, Unix sockets only |
 | user and group `wgmesh-coord`, group `wgmesh-admin` | sysusers.d; members of `wgmesh-admin` may use the coordinator's admin socket |
 | `/var/lib/wgmesh` (agent), `/var/lib/wgmesh-coord` (coordinator) | created by the units' `StateDirectory=`, mode 0700 |
-| `/var/lib/wgmesh-admin` | the sealed authority key and `last-signed`, created by `wgmesh admin init`, mode 0700 |
+| `/var/lib/wgmesh-admin` | the sealed authority key, `last-signed` and the copy of that roster `last-signed.roster`, created by `wgmesh admin init`, mode 0700 |
 
 The host needs nftables and a kernel with WireGuard (Arch's kernels have the module; the agent's unit sets
 `ProtectKernelModules=`, so the module is loaded by the kernel's own autoload when the first WireGuard link is

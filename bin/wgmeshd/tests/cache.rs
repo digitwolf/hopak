@@ -170,6 +170,33 @@ fn a_write_keeps_the_previous_generation_and_a_damaged_newest_falls_back_to_it()
 }
 
 #[test]
+fn a_write_after_a_restore_from_the_previous_generation_keeps_that_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateDir::new(dir.path());
+    assert!(
+        !cache::write(&state, &cache::encode(&batch(1)).unwrap()).unwrap(),
+        "nothing to keep"
+    );
+    assert!(
+        cache::write(&state, &cache::encode(&batch(2)).unwrap()).unwrap(),
+        "roster 1 is kept"
+    );
+    // The newest is damaged: the agent restores roster 1 from the previous generation and writes again.
+    fs::write(state.cache(), b"wgmcache damaged").unwrap();
+    let kept = cache::write(&state, &cache::encode(&batch(2)).unwrap()).unwrap();
+    assert!(!kept, "the damaged generation is not kept");
+    let previous = cache::decode(&fs::read(state.previous_cache()).unwrap(), &path()).unwrap();
+    assert_eq!(previous, batch(1), "the good previous generation stays");
+    let Loaded::Read {
+        batch: read, from, ..
+    } = cache::read(&state)
+    else {
+        panic!("the newest generation reads");
+    };
+    assert_eq!((read, from), (batch(2), Generation::Newest));
+}
+
+#[test]
 fn a_file_over_the_limit_is_refused_before_it_is_read() {
     let dir = tempfile::tempdir().unwrap();
     let state = StateDir::new(dir.path());

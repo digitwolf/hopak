@@ -7,10 +7,10 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use wgmesh_core::{DeviceId, Netmap, NetmapError, Peer, PeerKind, PeerStats, WgError};
-use wgmesh_proto::{NodeId, WallTime, chain, wire};
+use wgmesh_proto::{NodeId, Serial, WallTime, chain, wire};
 use wgmesh_trust::{Psk, SpokeStanding, TrustState, Verified};
 
-use crate::agent::CacheStatus;
+use crate::agent::{CacheFile, CacheStatus};
 use crate::cache::Generation;
 use crate::record::Ports;
 use crate::state::{LocalAnchor, NodeKeys};
@@ -41,8 +41,10 @@ pub(crate) struct View<'a> {
     pub(crate) netmap_error: Option<&'a NetmapError>,
     /// Why the devices are not at the netmap.
     pub(crate) apply_error: Option<&'a str>,
-    /// How the cache was read.
+    /// How the cache was read at start.
     pub(crate) cache: &'a CacheStatus,
+    /// The newest generation on disk: restored at start or written since.
+    pub(crate) cache_file: Option<CacheFile>,
     /// Why the cache was last not written.
     pub(crate) cache_error: Option<&'a str>,
     /// The spoke keys held.
@@ -53,6 +55,8 @@ pub(crate) struct View<'a> {
     pub(crate) coord_connected_at: Option<WallTime>,
     /// What the coordinator said it holds.
     pub(crate) coord_heads: Option<&'a wire::Heads>,
+    /// When it said so.
+    pub(crate) coord_heads_at: Option<WallTime>,
     /// Why the last attempt to reach the coordinator failed.
     pub(crate) coord_error: Option<&'a str>,
     /// The last notice the coordinator sent.
@@ -106,12 +110,13 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "issued_at": record.object().issued_at().as_secs(),
             "not_after": record.object().not_after().as_secs(),
         })),
-        "cache": cache(view.cache, view.cache_error),
+        "cache": cache(view.cache, view.cache_file, view.cache_error),
         "coordinator": {
             "socket": view.coord_path.display().to_string(),
             "connected": view.coord_connected_at.is_some(),
             "connected_at": view.coord_connected_at.map(WallTime::as_secs),
             "roster_serial": view.coord_heads.map(|heads| heads.roster_serial),
+            "heads_at": view.coord_heads_at.map(WallTime::as_secs),
             "last_error": view.coord_error,
             "last_notice": view.coord_notice,
         },
@@ -129,8 +134,10 @@ pub(crate) fn render(view: &View<'_>) -> Value {
     })
 }
 
-fn cache(status: &CacheStatus, write_error: Option<&str>) -> Value {
-    let (state, detail) = match status {
+/// The cache: whether a generation exists, which file holds it and the serial in it, how it stood at start,
+/// and why the last write failed, if it did.
+fn cache(status: &CacheStatus, file: Option<CacheFile>, write_error: Option<&str>) -> Value {
+    let (at_start, detail) = match status {
         CacheStatus::Absent => ("none", None),
         CacheStatus::Restored {
             from: Generation::Newest,
@@ -147,7 +154,17 @@ fn cache(status: &CacheStatus, write_error: Option<&str>) -> Value {
         } => ("restored from the previous generation", newest_error.clone()),
         CacheStatus::Unreadable { text } => ("unreadable: accepting nothing", Some(text.clone())),
     };
-    json!({ "state": state, "detail": detail, "write_error": write_error })
+    let written = file.and_then(|file| file.written_at);
+    json!({
+        "state": if written.is_some() { "written" } else { at_start },
+        "at_start": at_start,
+        "detail": detail,
+        "generation": file.map(|file| file.generation.file_name()),
+        "serial": file.and_then(|file| file.serial).map(Serial::get),
+        "written_at": written.map(WallTime::as_secs),
+        "previous_kept": file.and_then(|file| file.previous_kept),
+        "write_error": write_error,
+    })
 }
 
 /// The peers of each device: from the netmap, what they stand for; from the snapshot, how they are.

@@ -4,7 +4,12 @@
 //! /var/lib/wgmesh-admin/      0700
 //!   authority.key             0600  the Ed25519 authority key, sealed under a passphrase
 //!   last-signed               0600  the serial and the hash of the last roster this CLI signed
+//!   last-signed.roster        0600  that roster, a `wgmesh.v1.Signed` exactly as signed
 //! ```
+//!
+//! The copy of the roster is public data under the authority's signature; it is kept so that a roster the
+//! local agent did not take can be handed to it again, byte for byte, instead of a second roster being
+//! signed for its serial (DESIGN.md section 3.2, decision-log row 99).
 //!
 //! The key is loaded by `wgmesh admin` alone, never by a daemon (section 4.6). Its passphrase is read from
 //! the terminal without echo, or from a file for tests; never from the argument list (section 3.4).
@@ -15,7 +20,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use wgmesh_proto::{RosterHash, Serial};
+use prost::Message;
+use wgmesh_proto::{RosterHash, Serial, wire};
 use wgmesh_trust::seal::{self, NONCE_LEN, SALT_LEN};
 use wgmesh_trust::{AuthoritySecretKey, Passphrase, SealParams};
 use wgmeshd::random;
@@ -24,6 +30,8 @@ use zeroize::Zeroizing;
 
 /// The longest passphrase read, in bytes.
 const MAX_PASSPHRASE: usize = 1024;
+/// The largest copy of a signed roster read: a control frame (DESIGN.md section 4.2).
+const MAX_SIGNED_ROSTER: u64 = 256 * 1024;
 
 /// Where the passphrase comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +146,11 @@ impl AdminDir {
         self.root.join("last-signed")
     }
 
+    /// The last roster signed here, as signed.
+    pub fn signed_roster_path(&self) -> PathBuf {
+        self.root.join("last-signed.roster")
+    }
+
     /// Whether an authority key exists here.
     pub fn has_key(&self) -> bool {
         self.key_path().exists()
@@ -226,23 +239,58 @@ impl AdminDir {
             .with_context(|| format!("{} is not as wgmesh writes it", path.display()))
     }
 
-    /// Records the roster just signed, crash-consistently.
-    pub fn record_signed(&self, serial: Serial, hash: RosterHash) -> anyhow::Result<()> {
-        let path = self.last_signed_path();
-        let temporary = path.with_extension("tmp");
-        let text = format!("serial {serial}\nhash {}\n", hex(hash.as_bytes()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, &path).with_context(|| format!("writing {}", path.display()))?;
-        sync_dir(&path)
+    /// The copy of the last roster signed here, if one is kept. It is not verified here: the caller checks
+    /// it against the authority key and against `last-signed`.
+    pub fn signed_roster(&self) -> anyhow::Result<Option<wire::Signed>> {
+        let path = self.signed_roster_path();
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_SIGNED_ROSTER.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SIGNED_ROSTER {
+            bail!("{} is longer than {MAX_SIGNED_ROSTER} bytes", path.display());
+        }
+        let signed = wire::Signed::decode(bytes.as_slice())
+            .with_context(|| format!("{} holds no signed object", path.display()))?;
+        Ok(Some(signed))
     }
+
+    /// Records the roster just signed, crash-consistently: first its copy, then `last-signed`. A crash
+    /// between the two leaves a copy that `last-signed` does not name, which is never handed out, and a
+    /// roster that never left this process.
+    pub fn record_signed(
+        &self,
+        serial: Serial,
+        hash: RosterHash,
+        signed: &wire::Signed,
+    ) -> anyhow::Result<()> {
+        write_synced(&self.signed_roster_path(), &signed.encode_to_vec())?;
+        let text = format!("serial {serial}\nhash {}\n", hex(hash.as_bytes()));
+        write_synced(&self.last_signed_path(), text.as_bytes())
+    }
+}
+
+/// Writes `bytes` to `path` with mode 0600 through a synced temporary file and a rename.
+fn write_synced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".tmp");
+    let temporary = path.with_file_name(name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)
+        .with_context(|| format!("writing {}", temporary.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))?;
+    sync_dir(path)
 }
 
 fn sync_dir(path: &Path) -> anyhow::Result<()> {
@@ -271,6 +319,8 @@ fn parse_last_signed(text: &str) -> anyhow::Result<(Serial, RosterHash)> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
@@ -309,9 +359,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let admin = AdminDir::new(dir.path());
         assert_eq!(admin.last_signed().unwrap(), None);
+        assert_eq!(admin.signed_roster().unwrap(), None);
         let hash = RosterHash::from_bytes([0x33; 32]);
-        admin.record_signed(Serial::from(7), hash).unwrap();
+        let signed = wire::Signed {
+            kind: 1,
+            payload: vec![0x5A; 40],
+            key_id: vec![0x01; 8],
+            alg: 1,
+            sig: vec![0x02; 64],
+        };
+        admin.record_signed(Serial::from(7), hash, &signed).unwrap();
         assert_eq!(admin.last_signed().unwrap(), Some((Serial::from(7), hash)));
+        assert_eq!(
+            admin.signed_roster().unwrap(),
+            Some(signed),
+            "the copy reads back as written"
+        );
+        for path in [admin.last_signed_path(), admin.signed_roster_path()] {
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for name in ["last-signed.tmp", "last-signed.roster.tmp"] {
+            assert!(!dir.path().join(name).exists(), "{name} is left");
+        }
+        fs::write(admin.signed_roster_path(), vec![0x0A; 300 * 1024]).unwrap();
+        let err = admin.signed_roster().unwrap_err();
+        assert!(format!("{err:#}").contains("longer than"), "{err:#}");
         fs::write(admin.last_signed_path(), "serial x\n").unwrap();
         assert!(admin.last_signed().is_err());
 

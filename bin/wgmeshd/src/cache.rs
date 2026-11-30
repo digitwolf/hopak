@@ -17,11 +17,12 @@
 //! path manager (M3) and are not written yet.
 //!
 //! A generation is written to `cache.bin.tmp`, synced, the newest generation is renamed to
-//! `cache.bin.prev`, the new one renamed to `cache.bin`, and the directory synced. A crash at any point
-//! leaves a readable newest generation or a readable previous one.
+//! `cache.bin.prev` if it can be read, the new one renamed to `cache.bin`, and the directory synced. A crash
+//! at any point leaves a readable newest generation or a readable previous one. A newest generation that
+//! cannot be read is overwritten instead of kept, so that after a restore from `cache.bin.prev` that good
+//! generation is not replaced by the damaged one.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use prost::Message;
@@ -125,8 +126,11 @@ pub fn decode(bytes: &[u8], path: &Path) -> Result<Batch, CacheError> {
     })
 }
 
-/// Writes one generation, keeping the one it replaces as the previous generation. It blocks.
-pub fn write(dir: &StateDir, bytes: &[u8]) -> Result<(), CacheError> {
+/// Writes one generation, keeping the one it replaces as the previous generation. It blocks. `true` when
+/// the replaced generation is now `cache.bin.prev`; `false` when there was none, or when it could not be
+/// read: then it is overwritten and `cache.bin.prev` stays as it was, because after a restore from the
+/// previous generation that one is the only good copy.
+pub fn write(dir: &StateDir, bytes: &[u8]) -> Result<bool, CacheError> {
     let newest = dir.cache();
     let temporary = files::temporary(&newest);
     let failed = |path: &Path| {
@@ -134,22 +138,35 @@ pub fn write(dir: &StateDir, bytes: &[u8]) -> Result<(), CacheError> {
         move |source| CacheError::Write { path, source }
     };
     files::write_synced(&temporary, bytes).map_err(failed(&temporary))?;
-    match fs::rename(&newest, dir.previous_cache()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(failed(&newest)(source)),
-    }
+    let kept = match read_one(&newest) {
+        Ok(Some(_)) => {
+            fs::rename(&newest, dir.previous_cache()).map_err(failed(&newest))?;
+            true
+        }
+        Ok(None) | Err(_) => false,
+    };
     fs::rename(&temporary, &newest).map_err(failed(&newest))?;
-    files::sync_dir(&newest).map_err(failed(dir.root()))
+    files::sync_dir(&newest).map_err(failed(dir.root()))?;
+    Ok(kept)
 }
 
-/// Which generation a state was read from.
+/// Which generation a state was read from, or which file holds the newest one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Generation {
     /// `cache.bin`.
     Newest,
     /// `cache.bin.prev`, because the newest could not be read.
     Previous,
+}
+
+impl Generation {
+    /// The file's name in the state directory.
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Newest => "cache.bin",
+            Self::Previous => "cache.bin.prev",
+        }
+    }
 }
 
 /// What reading the cache found.

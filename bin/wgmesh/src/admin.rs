@@ -4,7 +4,9 @@
 //! 1. Read the base roster from the local agent and verify it against this CLI's authority key, with the
 //!    re-encoding guard of section 3.2.
 //! 2. Sign base + 1 here, refuse to sign at or below `last-signed` with other content, record it in
-//!    `last-signed`, and hand it to the local agent first; the agent verifies, applies and caches it.
+//!    `last-signed` with a copy beside it, and hand it to the local agent first; the agent verifies,
+//!    applies and caches it. When the agent holds less than `last-signed` names, the copy is handed to it
+//!    again before anything is signed, and no second roster is ever signed for one serial (section 3.2).
 //! 3. Submit it to the coordinator.
 //! 4. Report each step on its own: the agent holds the serial; the coordinator took it, is behind or
 //!    refuses; how many online peers answer with that serial.
@@ -182,7 +184,16 @@ impl Session {
         let admin = AdminDir::new(&paths.admin_dir);
         let passphrase = PassphraseSource::from_option(sign.passphrase_file.clone()).read(PROMPT, false)?;
         let authority = admin.open_key(&passphrase)?;
-        let base = Base::verify(mesh, authority.public_key(), update)?;
+        let mut base = Base::verify(mesh, authority.public_key(), update)?;
+        let held = base.roster().serial();
+        if let Some((serial, signed)) =
+            hand_again(&mut agent, &admin, mesh, authority.public_key(), held, out).await?
+        {
+            let (_, update) = fetch(&mut agent).await?;
+            base = Base::verify(mesh, authority.public_key(), update)?;
+            let verdict = submit_to_coordinator(paths, &signed, serial, mesh, authority.public_key()).await;
+            report_coordinator(out, &verdict, serial)?;
+        }
         let others = base
             .roster()
             .members()
@@ -230,7 +241,7 @@ impl Session {
             );
         }
         let signed = self.authority.sign(&roster).into_wire();
-        self.admin.record_signed(serial, hash)?;
+        self.admin.record_signed(serial, hash, &signed)?;
         writeln!(out, "signed: roster {serial}")?;
         hand_to_agent(&mut self.agent, &signed, serial).await?;
         writeln!(out, "agent: holds roster {serial}")?;
@@ -261,6 +272,53 @@ impl Session {
         )?;
         Ok(verdict)
     }
+}
+
+/// Hands the local agent the roster that `last-signed` names, from the copy kept beside it, when the agent
+/// holds an older serial (`held`): the roster was signed here and did not reach it, or it could not keep
+/// it. The copy is handed exactly as it was signed, after it verifies under the authority key and matches
+/// the serial and hash in `last-signed`; nothing new is signed for that serial (DESIGN.md section 3.2,
+/// decision-log row 99). The serial and the roster, when the agent took it.
+async fn hand_again(
+    agent: &mut LocalClient,
+    admin: &AdminDir,
+    mesh: MeshId,
+    authority: SigPublicKey,
+    held: Serial,
+    out: &mut impl Write,
+) -> anyhow::Result<Option<(Serial, wire::Signed)>> {
+    let Some((last, last_hash)) = admin.last_signed()? else {
+        return Ok(None);
+    };
+    if held >= last {
+        return Ok(None);
+    }
+    let path = admin.signed_roster_path();
+    let Some(signed) = admin.signed_roster()? else {
+        bail!(
+            "roster {last} was signed here already, and the local agent holds only {held}: it is behind, and \
+             no copy of roster {last} is kept in {} to hand it again; refusing to sign serial {last} with \
+             other content (DESIGN.md section 3.2)",
+            path.display()
+        );
+    };
+    let copy = Signed::<Roster>::from_wire(signed.clone())
+        .and_then(|roster| roster.verify(mesh, authority))
+        .with_context(|| format!("the copy of roster {last} in {} does not verify", path.display()))?;
+    if copy.object().serial() != last || roster_hash(copy.object()) != last_hash {
+        bail!(
+            "{} holds roster {}, not roster {last} that last-signed names; refusing to sign anything",
+            path.display(),
+            copy.object().serial()
+        );
+    }
+    writeln!(
+        out,
+        "agent: holds roster {held}; roster {last} was signed here and did not reach it: handing it again"
+    )?;
+    hand_to_agent(agent, &signed, last).await?;
+    writeln!(out, "agent: holds roster {last}")?;
+    Ok(Some((last, signed)))
 }
 
 /// The report line for an agent whose devices did not take the roster it holds, from its status document.
@@ -365,7 +423,7 @@ pub async fn init(paths: &Paths, args: &InitArgs, out: &mut impl Write) -> anyho
     writeln!(out, "authority key: sealed in {}", admin.key_path().display())?;
     let signed = authority.sign(&roster).into_wire();
     let serial = roster.serial();
-    admin.record_signed(serial, roster_hash(&roster))?;
+    admin.record_signed(serial, roster_hash(&roster), &signed)?;
     writeln!(
         out,
         "signed: roster {serial}: mesh4 {mesh4}, hub {:?} with every role, spokes reach it at {endpoint}",

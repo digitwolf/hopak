@@ -24,6 +24,9 @@ pub async fn fetch(agent_socket: &Path) -> anyhow::Result<Value> {
     serde_json::from_str(&status.json).context("the agent's status is no JSON")
 }
 
+/// An answer of the coordinator older than this many seconds is shown with its age.
+const STALE_HEADS_S: u64 = 5;
+
 /// A field's text, or `-`.
 fn text(value: &Value) -> String {
     match value {
@@ -69,18 +72,10 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
             writeln!(out, "ALARM: equivocation: {}", text(&roster["equivocation"]))?;
         }
     }
-    let coord = &status["coordinator"];
-    if coord["connected"] == Value::Bool(true) {
-        writeln!(
-            out,
-            "coordinator: connected, holds roster {}",
-            text(&coord["roster_serial"])
-        )?;
-    } else {
-        writeln!(out, "coordinator: not connected ({})", text(&coord["last_error"]))?;
-    }
+    let now = status["now"].as_u64().unwrap_or(0);
+    coordinator(&status["coordinator"], now, out)?;
     let cache = &status["cache"];
-    writeln!(out, "cache: {}", text(&cache["state"]))?;
+    cache_line(cache, now, out)?;
     for key in ["detail", "write_error"] {
         if !cache[key].is_null() {
             writeln!(out, "  {}", text(&cache[key]))?;
@@ -130,6 +125,58 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Seconds from `at` to `now`, if `at` is a time.
+fn age(at: &Value, now: u64) -> Option<u64> {
+    at.as_u64().map(|at| now.saturating_sub(at))
+}
+
+/// The coordinator's line: whether the agent's stream is open and the roster the coordinator holds.
+fn coordinator(coord: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<()> {
+    if coord["connected"] == Value::Bool(true) {
+        // The agent asks the coordinator for its heads before it answers; an older answer says how old.
+        let stale = age(&coord["heads_at"], now)
+            .filter(|secs| *secs > STALE_HEADS_S)
+            .map_or_else(String::new, |secs| format!(" (its answer of {secs} s ago)"));
+        writeln!(
+            out,
+            "coordinator: connected, holds roster {}{stale}",
+            text(&coord["roster_serial"])
+        )?;
+    } else {
+        writeln!(out, "coordinator: not connected ({})", text(&coord["last_error"]))?;
+    }
+    Ok(())
+}
+
+/// The cache's line: whether a generation is on disk, which file and which roster, and how it stood at
+/// start.
+fn cache_line(cache: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<()> {
+    let state = text(&cache["state"]);
+    let file = text(&cache["generation"]);
+    let serial = text(&cache["serial"]);
+    match state.as_str() {
+        "written" => {
+            // `false` means the write replaced no generation it could read; it claims nothing about
+            // `cache.bin.prev`, which may still hold an older good one.
+            let previous = if cache["previous_kept"] == Value::Bool(true) {
+                ", previous generation kept"
+            } else {
+                ""
+            };
+            let ago = age(&cache["written_at"], now).map_or_else(|| "-".to_owned(), |secs| secs.to_string());
+            writeln!(
+                out,
+                "cache: written {ago} s ago: roster {serial} in {file}{previous} (at start: {})",
+                text(&cache["at_start"])
+            )?;
+        }
+        "none" => writeln!(out, "cache: none: no roster applied and written yet")?,
+        _ if !cache["generation"].is_null() => writeln!(out, "cache: {state}: roster {serial} from {file}")?,
+        _ => writeln!(out, "cache: {state}")?,
+    }
+    Ok(())
+}
+
 /// The spokes: name, node, standing, expiry and renewals; those near expiry or never expiring are flagged.
 pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     let spokes = status["spokes"].as_array().map_or(&[][..], Vec::as_slice);
@@ -158,4 +205,53 @@ pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rendered(status: &Value) -> String {
+        let mut out = Vec::new();
+        render(status, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn an_old_answer_of_the_coordinator_and_a_restore_from_the_previous_generation_are_named() {
+        let status = serde_json::json!({
+            "node": { "initialised": true },
+            "now": 1_000,
+            "coordinator": { "connected": true, "roster_serial": 4, "heads_at": 900 },
+            "cache": {
+                "state": "restored from the previous generation",
+                "generation": "cache.bin.prev",
+                "serial": 3,
+                "detail": "the newest failed its checksum",
+            },
+        });
+        let text = rendered(&status);
+        assert!(
+            text.contains("holds roster 4 (its answer of 100 s ago)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cache: restored from the previous generation: roster 3 from cache.bin.prev\n"),
+            "{text}"
+        );
+        assert!(text.contains("  the newest failed its checksum\n"), "{text}");
+
+        let fresh = serde_json::json!({
+            "node": { "initialised": true },
+            "now": 1_000,
+            "coordinator": { "connected": true, "roster_serial": 4, "heads_at": 999 },
+            "cache": { "state": "none" },
+        });
+        let text = rendered(&fresh);
+        assert!(text.contains("holds roster 4\n"), "{text}");
+        assert!(
+            text.contains("cache: none: no roster applied and written yet\n"),
+            "{text}"
+        );
+    }
 }

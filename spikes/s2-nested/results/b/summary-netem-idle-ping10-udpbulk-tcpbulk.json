@@ -1,0 +1,410 @@
+{
+ "netem idle": {
+  "upgrade": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 2.0,
+   "both Direct at ms (min/median/max)": [
+    15.6,
+    16.5,
+    16.8
+   ]
+  },
+  "fallback": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 3.1
+  },
+  "oneway": {
+   "runs": 20,
+   "pass": 1,
+   "mean endpoint flaps per run": 6.35
+  },
+  "nopin": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 2.0,
+   "both Direct at ms (min/median/max)": [
+    15.3,
+    16.4,
+    17.8
+   ]
+  }
+ },
+ "netem ping10": {
+  "upgrade": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 2.0,
+   "loss per run (both directions)": [
+    1,
+    0,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    2,
+    1,
+    2,
+    2
+   ],
+   "in flight through relay per run (both directions)": [
+    1.03,
+    1.04
+   ],
+   "runs with loss <= 2 x in flight": 20,
+   "both Direct at ms (min/median/max)": [
+    16.5,
+    17.7,
+    19.1
+   ]
+  },
+  "fallback": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 7.5,
+   "loss per run (both directions)": [
+    4,
+    0,
+    0,
+    0,
+    4,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    4,
+    0,
+    0,
+    0,
+    0,
+    0,
+    4,
+    3,
+    0
+   ],
+   "in flight through relay per run (both directions)": [
+    1.03,
+    1.04
+   ],
+   "runs with loss <= 2 x in flight": 15
+  },
+  "oneway": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 8.9,
+   "loss per run (both directions)": [
+    13,
+    12,
+    13,
+    16,
+    13,
+    12,
+    13,
+    13,
+    13,
+    13,
+    13,
+    13,
+    13,
+    13,
+    16,
+    14,
+    13,
+    12,
+    13,
+    13
+   ],
+   "in flight through relay per run (both directions)": [
+    1.03,
+    1.04
+   ],
+   "runs with loss <= 2 x in flight": 0
+  },
+  "nopin": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 4.2,
+   "loss per run (both directions)": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "in flight through relay per run (both directions)": [
+    1.03,
+    1.04,
+    1.05
+   ],
+   "runs with loss <= 2 x in flight": 20,
+   "both Direct at ms (min/median/max)": [
+    16.2,
+    16.8,
+    17.1
+   ]
+  }
+ },
+ "netem udpbulk": {
+  "upgrade": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 2.0,
+   "loss per run (both directions)": [
+    208,
+    211,
+    209,
+    209,
+    210,
+    212,
+    211,
+    209,
+    212,
+    212,
+    210,
+    209,
+    209,
+    209,
+    212,
+    209,
+    210,
+    208,
+    208,
+    210
+   ],
+   "in flight through relay per run (both directions)": [
+    200.64,
+    200.83,
+    200.91,
+    200.92,
+    200.94,
+    201.03,
+    201.04,
+    201.06,
+    201.08,
+    201.09,
+    201.1,
+    201.16,
+    201.2,
+    201.27,
+    201.29,
+    201.33
+   ],
+   "runs with loss <= 2 x in flight": 20,
+   "both Direct at ms (min/median/max)": [
+    15.8,
+    16.6,
+    19.3
+   ]
+  },
+  "fallback": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 8.1,
+   "loss per run (both directions)": [
+    196,
+    209,
+    200,
+    201,
+    200,
+    209,
+    212,
+    206,
+    195,
+    196,
+    200,
+    208,
+    220,
+    191,
+    195,
+    204,
+    189,
+    200,
+    199,
+    203
+   ],
+   "in flight through relay per run (both directions)": [
+    200.73,
+    200.74,
+    200.75,
+    200.76,
+    200.77,
+    200.78,
+    200.79,
+    200.83
+   ],
+   "runs with loss <= 2 x in flight": 20
+  },
+  "oneway": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 7.3,
+   "loss per run (both directions)": [
+    2474,
+    2465,
+    2462,
+    2461,
+    2466,
+    2463,
+    2451,
+    1279,
+    2465,
+    1285,
+    2452,
+    2459,
+    1286,
+    2469,
+    2461,
+    1282,
+    2467,
+    2463,
+    1279,
+    2461
+   ],
+   "in flight through relay per run (both directions)": [
+    200.72,
+    200.75,
+    200.76,
+    200.77,
+    200.78,
+    200.81,
+    200.83,
+    200.84,
+    200.85,
+    200.87,
+    200.9,
+    200.92,
+    200.94,
+    200.97,
+    200.98
+   ],
+   "runs with loss <= 2 x in flight": 0
+  },
+  "nopin": {
+   "runs": 20,
+   "pass": 0,
+   "mean endpoint flaps per run": 1.0,
+   "loss per run (both directions)": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "in flight through relay per run (both directions)": [
+    200.7,
+    200.73,
+    200.79,
+    200.82,
+    200.85,
+    200.89,
+    200.91,
+    200.92,
+    200.94,
+    201.0,
+    201.01,
+    201.04,
+    201.05,
+    201.08,
+    201.14,
+    201.2
+   ],
+   "runs with loss <= 2 x in flight": 20,
+   "both Direct at ms (min/median/max)": [
+    15.6,
+    23.1,
+    67.9
+   ]
+  }
+ },
+ "netem tcpbulk": {
+  "upgrade": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 2.0,
+   "longest TCP stall ms (A rx, B rx) max over runs": [
+    270,
+    350
+   ],
+   "both Direct at ms (min/median/max)": [
+    15.6,
+    16.2,
+    17.2
+   ]
+  },
+  "fallback": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 11.2,
+   "longest TCP stall ms (A rx, B rx) max over runs": [
+    160,
+    150
+   ]
+  },
+  "oneway": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 7.0,
+   "longest TCP stall ms (A rx, B rx) max over runs": [
+    2420,
+    1240
+   ]
+  },
+  "nopin": {
+   "runs": 20,
+   "pass": 9,
+   "mean endpoint flaps per run": 26.8,
+   "longest TCP stall ms (A rx, B rx) max over runs": [
+    90,
+    100
+   ],
+   "both Direct at ms (min/median/max)": [
+    15.5,
+    21.2,
+    68.9
+   ]
+  }
+ }
+}

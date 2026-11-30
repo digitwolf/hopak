@@ -1,0 +1,124 @@
+{
+ "underlay": "IPv6",
+ "kernel": "7.2.15-1-omarchy",
+ "A route to B's transport address": "fd5e:1c2b:3a49:1001::5 from :: dev wgm0 proto 87 src fd5e:1c2b:3a49:1001::3 metric 1024 pref medium",
+ "B endpoint for A before any traffic": null,
+ "pings": {
+  "A->B IPv4 56 B": "3 packets transmitted, 3 received, 0% packet loss, time 414ms",
+  "A->B IPv4 1280-byte packet, DF": "3 packets transmitted, 3 received, 0% packet loss, time 402ms",
+  "A->B IPv4 1281-byte packet, DF": "ping: sendmsg: Message too long | ",
+  "A->B IPv6 56 B": "3 packets transmitted, 3 received, 0% packet loss, time 401ms",
+  "A->B IPv6 1280-byte packet, DF": "3 packets transmitted, 3 received, 0% packet loss, time 401ms",
+  "A->B IPv6 1281-byte packet, DF": "ping: sendmsg: Message too long | ",
+  "B->A IPv4 56 B": "3 packets transmitted, 3 received, 0% packet loss, time 402ms",
+  "B->A IPv4 1280-byte packet, DF": "3 packets transmitted, 3 received, 0% packet loss, time 401ms",
+  "B->A IPv4 1281-byte packet, DF": "ping: sendmsg: Message too long | ",
+  "B->A IPv6 56 B": "3 packets transmitted, 3 received, 0% packet loss, time 401ms",
+  "B->A IPv6 1280-byte packet, DF": "3 packets transmitted, 3 received, 0% packet loss, time 402ms",
+  "B->A IPv6 1281-byte packet, DF": "ping: sendmsg: Message too long | "
+ },
+ "B endpoint for A after traffic (roamed)": [
+  "fd5e:1c2b:3a49:1001::3",
+  51821
+ ],
+ "A endpoint for B": [
+  "fd5e:1c2b:3a49:1001::5",
+  51821
+ ],
+ "R's peers (public keys)": {
+  "A": [
+   "2001:db8:a::2",
+   51821
+  ],
+  "B": [
+   "2001:db8:b::2",
+   51821
+  ]
+ },
+ "tcp bulk, 2 s each way at once": {
+  "IPv4": {
+   "A sent MB": 529.9,
+   "A received MB": 426.5
+  },
+  "IPv6": {
+   "A sent MB": 486.3,
+   "A received MB": 436.7
+  }
+ },
+ "R wgm0 (what the relay sees after its own decryption)": {
+  "packets by kind": {
+   "udp 51821 transport<->transport, WireGuard type 1": 2,
+   "udp 51821 transport<->transport, WireGuard type 2": 2,
+   "udp 51821 transport<->transport, WireGuard type 4": 384782
+  },
+  "largest nested datagram (IPv6 total length) per direction": {
+   "in fd5e:1c2b:3a49:1001::3": 1360,
+   "out fd5e:1c2b:3a49:1001::3": 1360,
+   "in fd5e:1c2b:3a49:1001::5": 1360,
+   "out fd5e:1c2b:3a49:1001::5": 1360
+  },
+  "fragments": 0,
+  "packets containing the cleartext marker": 0,
+  "nested sources": [
+   "fd5e:1c2b:3a49:1001::3",
+   "fd5e:1c2b:3a49:1001::5"
+  ]
+ },
+ "I<->R underlay": {
+  "largest outer UDP packet": {
+   "out 2001:db8:a::2->2001:db8:1::2": 1440,
+   "out 2001:db8:b::2->2001:db8:1::2": 1440,
+   "in 2001:db8:1::2->2001:db8:a::2": 1440,
+   "in 2001:db8:1::2->2001:db8:b::2": 1440
+  },
+  "fragments": 0,
+  "IPv4 DF bit set (count by value)": {}
+ },
+ "nested lengths at R": {
+  "most common nested lengths (in on R, count)": [
+   [
+    1280,
+    147972
+   ],
+   [
+    160,
+    6351
+   ],
+   [
+    144,
+    6251
+   ],
+   [
+    1360,
+    24
+   ],
+   [
+    176,
+    12
+   ],
+   [
+    192,
+    12
+   ]
+  ],
+  "max": 1360
+ },
+ "TCP MSS seen in cleartext at A": {
+  "SYN MSS": {
+   "out v4 100.80.7.3": 1160,
+   "in v4 100.80.7.5": 1160,
+   "out v6 fd5e:1c2b:3a49::3": 1140,
+   "in v6 fd5e:1c2b:3a49::5": 1140
+  }
+ },
+ "TCP MSS seen in cleartext at B": {
+  "SYN MSS": {
+   "in v4 100.80.7.3": 1160,
+   "out v4 100.80.7.5": 1160,
+   "in v6 fd5e:1c2b:3a49::3": 1140,
+   "out v6 fd5e:1c2b:3a49::5": 1140
+  }
+ },
+ "R forward chain": "table inet relay {\n\tchain forward {\n\t\ttype filter hook forward priority filter - 10; policy drop;\n\t\tiifname \"wgm0\" oifname \"wgm0\" ip6 saddr { fd5e:1c2b:3a49:1001::3, fd5e:1c2b:3a49:1001::5 } ip6 daddr { fd5e:1c2b:3a49:1001::3, fd5e:1c2b:3a49:1001::5 } udp sport 51821 udp dport 51821 counter packets 1715079 bytes 2121172864 accept\n\t\tcounter packets 0 bytes 0 comment \"dropped\"\n\t}\n}",
+ "R forwarding sysctls": "net.ipv6.conf.all.forwarding = 0\nnet.ipv6.conf.wgm0.force_forwarding = 1\nnet.ipv6.conf.eth0.forwarding = 0\nnet.ipv4.ip_forward = 0"
+}

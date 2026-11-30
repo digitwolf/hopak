@@ -22,6 +22,7 @@ use wgmesh_proto::{MeshId, NodeId, SigPublicKey};
 use wgmesh_trust::{IdentitySecretKey, WgSecretKey};
 use zeroize::Zeroizing;
 
+use crate::cache::Generation;
 use crate::error::StateError;
 use crate::files::{self, Bounded};
 use crate::text::{hex, parse_hex};
@@ -72,12 +73,12 @@ impl StateDir {
 
     /// The newest cache generation.
     pub fn cache(&self) -> PathBuf {
-        self.root.join("cache.bin")
+        self.root.join(Generation::Newest.file_name())
     }
 
     /// The previous cache generation.
     pub fn previous_cache(&self) -> PathBuf {
-        self.root.join("cache.bin.prev")
+        self.root.join(Generation::Previous.file_name())
     }
 
     /// The directory of the spokes' preshared keys.

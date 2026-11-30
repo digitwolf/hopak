@@ -1,0 +1,488 @@
+{
+ "netlink": [
+  {
+   "call_ms": 0.228,
+   "effective_ms": 0.305,
+   "last_accepted_before_ms": 0.191,
+   "arrivals_counter": 3153,
+   "arrivals_captured": 3153,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 0.266,
+   "effective_ms": 0.264,
+   "last_accepted_before_ms": 0.146,
+   "arrivals_counter": 3487,
+   "arrivals_captured": 3487,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.294,
+   "effective_ms": 0.316,
+   "last_accepted_before_ms": 0.231,
+   "arrivals_counter": 3446,
+   "arrivals_captured": 3446,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.276,
+   "effective_ms": 0.315,
+   "last_accepted_before_ms": 0.211,
+   "arrivals_counter": 3266,
+   "arrivals_captured": 3266,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.219,
+   "effective_ms": 0.378,
+   "last_accepted_before_ms": 0.175,
+   "arrivals_counter": 3192,
+   "arrivals_captured": 3192,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.224,
+   "effective_ms": 0.194,
+   "last_accepted_before_ms": 0.083,
+   "arrivals_counter": 3238,
+   "arrivals_captured": 3238,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 0.307,
+   "effective_ms": 0.302,
+   "last_accepted_before_ms": 0.071,
+   "arrivals_counter": 3360,
+   "arrivals_captured": 3360,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 0.296,
+   "effective_ms": 0.35,
+   "last_accepted_before_ms": 0.248,
+   "arrivals_counter": 3304,
+   "arrivals_captured": 3304,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.273,
+   "effective_ms": 0.312,
+   "last_accepted_before_ms": 0.212,
+   "arrivals_counter": 3237,
+   "arrivals_captured": 3237,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.284,
+   "effective_ms": 0.34,
+   "last_accepted_before_ms": 0.206,
+   "arrivals_counter": 3092,
+   "arrivals_captured": 3092,
+   "dropped": 1508
+  },
+  {
+   "call_ms": 0.362,
+   "effective_ms": 0.333,
+   "last_accepted_before_ms": 0.237,
+   "arrivals_counter": 3348,
+   "arrivals_captured": 3348,
+   "dropped": 1511
+  },
+  {
+   "call_ms": 0.287,
+   "effective_ms": 0.287,
+   "last_accepted_before_ms": 0.197,
+   "arrivals_counter": 3499,
+   "arrivals_captured": 3499,
+   "dropped": 1509
+  },
+  {
+   "call_ms": 0.288,
+   "effective_ms": 0.313,
+   "last_accepted_before_ms": 0.248,
+   "arrivals_counter": 3314,
+   "arrivals_captured": 3314,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 0.395,
+   "effective_ms": 0.375,
+   "last_accepted_before_ms": 0.264,
+   "arrivals_counter": 3226,
+   "arrivals_captured": 3226,
+   "dropped": 1512
+  },
+  {
+   "call_ms": 0.456,
+   "effective_ms": 0.479,
+   "last_accepted_before_ms": 0.371,
+   "arrivals_counter": 3393,
+   "arrivals_captured": 3393,
+   "dropped": 1510
+  },
+  {
+   "call_ms": 0.298,
+   "effective_ms": 0.357,
+   "last_accepted_before_ms": 0.228,
+   "arrivals_counter": 3424,
+   "arrivals_captured": 3424,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 0.475,
+   "effective_ms": 0.51,
+   "last_accepted_before_ms": 0.41,
+   "arrivals_counter": 3485,
+   "arrivals_captured": 3485,
+   "dropped": 1512
+  },
+  {
+   "call_ms": 0.453,
+   "effective_ms": 0.427,
+   "last_accepted_before_ms": 0.305,
+   "arrivals_counter": 3389,
+   "arrivals_captured": 3389,
+   "dropped": 1512
+  },
+  {
+   "call_ms": 0.387,
+   "effective_ms": 0.355,
+   "last_accepted_before_ms": 0.271,
+   "arrivals_counter": 3522,
+   "arrivals_captured": 3522,
+   "dropped": 1509
+  },
+  {
+   "call_ms": 0.444,
+   "effective_ms": 0.41,
+   "last_accepted_before_ms": 0.314,
+   "arrivals_counter": 3300,
+   "arrivals_captured": 3300,
+   "dropped": 1508
+  }
+ ],
+ "libnftables": [
+  {
+   "call_ms": 0.532,
+   "effective_ms": 0.514,
+   "last_accepted_before_ms": 0.407,
+   "arrivals_counter": 3329,
+   "arrivals_captured": 3329,
+   "dropped": 1508
+  },
+  {
+   "call_ms": 0.625,
+   "effective_ms": 0.628,
+   "last_accepted_before_ms": 0.525,
+   "arrivals_counter": 3367,
+   "arrivals_captured": 3367,
+   "dropped": 1508
+  },
+  {
+   "call_ms": 0.515,
+   "effective_ms": 0.565,
+   "last_accepted_before_ms": 0.465,
+   "arrivals_counter": 3160,
+   "arrivals_captured": 3160,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 0.37,
+   "effective_ms": 0.358,
+   "last_accepted_before_ms": 0.257,
+   "arrivals_counter": 3330,
+   "arrivals_captured": 3330,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.505,
+   "effective_ms": 0.575,
+   "last_accepted_before_ms": 0.473,
+   "arrivals_counter": 3367,
+   "arrivals_captured": 3367,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.539,
+   "effective_ms": 0.523,
+   "last_accepted_before_ms": 0.428,
+   "arrivals_counter": 3329,
+   "arrivals_captured": 3329,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.407,
+   "effective_ms": 0.42,
+   "last_accepted_before_ms": 0.315,
+   "arrivals_counter": 3051,
+   "arrivals_captured": 3051,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.527,
+   "effective_ms": 0.52,
+   "last_accepted_before_ms": 0.426,
+   "arrivals_counter": 3296,
+   "arrivals_captured": 3296,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.352,
+   "effective_ms": 0.35,
+   "last_accepted_before_ms": 0.25,
+   "arrivals_counter": 3427,
+   "arrivals_captured": 3427,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.562,
+   "effective_ms": 0.545,
+   "last_accepted_before_ms": 0.437,
+   "arrivals_counter": 3471,
+   "arrivals_captured": 3471,
+   "dropped": 1508
+  },
+  {
+   "call_ms": 0.417,
+   "effective_ms": 0.484,
+   "last_accepted_before_ms": 0.386,
+   "arrivals_counter": 3283,
+   "arrivals_captured": 3283,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.413,
+   "effective_ms": 0.41,
+   "last_accepted_before_ms": 0.27,
+   "arrivals_counter": 3340,
+   "arrivals_captured": 3340,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.597,
+   "effective_ms": 0.616,
+   "last_accepted_before_ms": 0.513,
+   "arrivals_counter": 3253,
+   "arrivals_captured": 3253,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.578,
+   "effective_ms": 0.593,
+   "last_accepted_before_ms": 0.49,
+   "arrivals_counter": 3241,
+   "arrivals_captured": 3241,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 0.368,
+   "effective_ms": 0.402,
+   "last_accepted_before_ms": 0.309,
+   "arrivals_counter": 3477,
+   "arrivals_captured": 3477,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.551,
+   "effective_ms": 0.604,
+   "last_accepted_before_ms": 0.512,
+   "arrivals_counter": 3048,
+   "arrivals_captured": 3048,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.442,
+   "effective_ms": 0.446,
+   "last_accepted_before_ms": 0.344,
+   "arrivals_counter": 3290,
+   "arrivals_captured": 3290,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 0.52,
+   "effective_ms": 0.59,
+   "last_accepted_before_ms": 0.487,
+   "arrivals_counter": 3324,
+   "arrivals_captured": 3324,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 0.379,
+   "effective_ms": 0.398,
+   "last_accepted_before_ms": 0.289,
+   "arrivals_counter": 3385,
+   "arrivals_captured": 3385,
+   "dropped": 1505
+  },
+  {
+   "call_ms": 0.365,
+   "effective_ms": 0.387,
+   "last_accepted_before_ms": 0.296,
+   "arrivals_counter": 3031,
+   "arrivals_captured": 3031,
+   "dropped": 1505
+  }
+ ],
+ "nft-cli": [
+  {
+   "call_ms": 1.78,
+   "effective_ms": 1.669,
+   "last_accepted_before_ms": 1.569,
+   "arrivals_counter": 3230,
+   "arrivals_captured": 3230,
+   "dropped": 1508
+  },
+  {
+   "call_ms": 1.775,
+   "effective_ms": 1.642,
+   "last_accepted_before_ms": 1.444,
+   "arrivals_counter": 3080,
+   "arrivals_captured": 3080,
+   "dropped": 1508
+  },
+  {
+   "call_ms": 3.099,
+   "effective_ms": 2.912,
+   "last_accepted_before_ms": 2.817,
+   "arrivals_counter": 3544,
+   "arrivals_captured": 3544,
+   "dropped": 1511
+  },
+  {
+   "call_ms": 2.516,
+   "effective_ms": 2.282,
+   "last_accepted_before_ms": 2.182,
+   "arrivals_counter": 3339,
+   "arrivals_captured": 3339,
+   "dropped": 1513
+  },
+  {
+   "call_ms": 2.008,
+   "effective_ms": 1.941,
+   "last_accepted_before_ms": 1.837,
+   "arrivals_counter": 3270,
+   "arrivals_captured": 3270,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 2.671,
+   "effective_ms": 2.505,
+   "last_accepted_before_ms": 2.358,
+   "arrivals_counter": 3188,
+   "arrivals_captured": 3188,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 2.305,
+   "effective_ms": 2.151,
+   "last_accepted_before_ms": 2.052,
+   "arrivals_counter": 3408,
+   "arrivals_captured": 3408,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 2.002,
+   "effective_ms": 1.862,
+   "last_accepted_before_ms": 1.765,
+   "arrivals_counter": 3211,
+   "arrivals_captured": 3211,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 5.524,
+   "effective_ms": 4.647,
+   "last_accepted_before_ms": 4.523,
+   "arrivals_counter": 3458,
+   "arrivals_captured": 3458,
+   "dropped": 1527
+  },
+  {
+   "call_ms": 2.129,
+   "effective_ms": 1.947,
+   "last_accepted_before_ms": 1.851,
+   "arrivals_counter": 3255,
+   "arrivals_captured": 3255,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 1.811,
+   "effective_ms": 1.665,
+   "last_accepted_before_ms": 1.582,
+   "arrivals_counter": 3456,
+   "arrivals_captured": 3456,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 2.272,
+   "effective_ms": 2.103,
+   "last_accepted_before_ms": 2.001,
+   "arrivals_counter": 3216,
+   "arrivals_captured": 3216,
+   "dropped": 1512
+  },
+  {
+   "call_ms": 1.764,
+   "effective_ms": 1.572,
+   "last_accepted_before_ms": 1.476,
+   "arrivals_counter": 3144,
+   "arrivals_captured": 3144,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 1.936,
+   "effective_ms": 1.785,
+   "last_accepted_before_ms": 1.692,
+   "arrivals_counter": 3130,
+   "arrivals_captured": 3130,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 1.77,
+   "effective_ms": 1.675,
+   "last_accepted_before_ms": 1.572,
+   "arrivals_counter": 3499,
+   "arrivals_captured": 3499,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 2.136,
+   "effective_ms": 2.086,
+   "last_accepted_before_ms": 1.891,
+   "arrivals_counter": 3530,
+   "arrivals_captured": 3530,
+   "dropped": 1507
+  },
+  {
+   "call_ms": 1.8,
+   "effective_ms": 1.659,
+   "last_accepted_before_ms": 1.553,
+   "arrivals_counter": 3479,
+   "arrivals_captured": 3479,
+   "dropped": 1508
+  },
+  {
+   "call_ms": 1.633,
+   "effective_ms": 1.597,
+   "last_accepted_before_ms": 1.456,
+   "arrivals_counter": 3145,
+   "arrivals_captured": 3145,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 1.726,
+   "effective_ms": 1.558,
+   "last_accepted_before_ms": 1.438,
+   "arrivals_counter": 3141,
+   "arrivals_captured": 3141,
+   "dropped": 1506
+  },
+  {
+   "call_ms": 1.776,
+   "effective_ms": 1.69,
+   "last_accepted_before_ms": 1.593,
+   "arrivals_counter": 3325,
+   "arrivals_captured": 3325,
+   "dropped": 1506
+  }
+ ]
+}

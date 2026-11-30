@@ -1,0 +1,121 @@
+{
+ "kernel": "7.2.15-1-omarchy",
+ "1 pin via netlink": {
+  "trials": 20,
+  "capture complete in": 20,
+  "call ms (min/median/max)": [
+   0.219,
+   0.296,
+   0.475
+  ],
+  "effective ms after issue (min/median/max)": [
+   0.194,
+   0.34,
+   0.51
+  ],
+  "effective ms after return (max)": 0.159
+ },
+ "1 pin via libnftables": {
+  "trials": 20,
+  "capture complete in": 20,
+  "call ms (min/median/max)": [
+   0.352,
+   0.515,
+   0.625
+  ],
+  "effective ms after issue (min/median/max)": [
+   0.35,
+   0.52,
+   0.628
+  ],
+  "effective ms after return (max)": 0.06999999999999995
+ },
+ "1 pin via nft-cli": {
+  "trials": 20,
+  "capture complete in": 20,
+  "call ms (min/median/max)": [
+   1.633,
+   2.002,
+   5.524
+  ],
+  "effective ms after issue (min/median/max)": [
+   1.558,
+   1.862,
+   4.647
+  ],
+  "effective ms after return (max)": -0.03600000000000003
+ },
+ "2 nested flow opened by A, pin rule first": {
+  "conntrack at B": [
+   "ipv6     10 udp      17 29 src=fd5e:1c2b:3a49:1001:0000:0000:0000:0003 dst=fd5e:1c2b:3a49:1001:0000:0000:0000:0005 sport=51821 dport=51821 src=fd5e:1c2b:3a49:1001:0000:0000:0000:0005 dst=fd5e:1c2b:3a49:1001:0000:0000:0000:0003 sport=51821 dport=51821 mark=0 zone=0 use=2",
+   "ipv6     10 icmpv6   58 29 src=fd5e:1c2b:3a49:0000:0000:0000:0000:0003 dst=fd5e:1c2b:3a49:0000:0000:0000:0000:0005 type=128 code=0 id=11903 src=fd5e:1c2b:3a49:0000:0000:0000:0000:0005 dst=fd5e:1c2b:3a49:0000:0000:0000:0000:0003 type=129 code=0 id=11903 mark=0 zone=0 use=2"
+  ],
+  "counters at B while pinned": {
+   "arrivals": 101,
+   "pin": 101,
+   "ct-reply": 0
+  },
+  "B endpoint for A after 0.5 s pinned": [
+   "192.0.2.2",
+   51821
+  ]
+ },
+ "2 nested flow opened by A, ct-reply rule before pin": {
+  "conntrack at B": [
+   "ipv4     2 udp      17 29 src=192.0.2.66 dst=192.0.2.130 sport=51821 dport=51821 src=192.0.2.130 dst=192.0.2.66 sport=51821 dport=51821 mark=0 zone=0 use=2",
+   "ipv6     10 icmpv6   58 29 src=fd5e:1c2b:3a49:0000:0000:0000:0000:0003 dst=fd5e:1c2b:3a49:0000:0000:0000:0000:0005 type=128 code=0 id=12017 src=fd5e:1c2b:3a49:0000:0000:0000:0000:0005 dst=fd5e:1c2b:3a49:0000:0000:0000:0000:0003 type=129 code=0 id=12017 mark=0 zone=0 use=2"
+  ],
+  "counters at B while pinned": {
+   "arrivals": 101,
+   "ct-reply": 0,
+   "pin": 101
+  },
+  "B endpoint for A after 0.5 s pinned": [
+   "192.0.2.2",
+   51821
+  ]
+ },
+ "2 nested flow opened by B, pin rule first": {
+  "conntrack at B": [
+   "ipv6     10 icmpv6   58 29 src=fd5e:1c2b:3a49:0000:0000:0000:0000:0005 dst=fd5e:1c2b:3a49:0000:0000:0000:0000:0003 type=128 code=0 id=12132 src=fd5e:1c2b:3a49:0000:0000:0000:0000:0003 dst=fd5e:1c2b:3a49:0000:0000:0000:0000:0005 type=129 code=0 id=12132 mark=0 zone=0 use=2",
+   "ipv4     2 udp      17 29 src=192.0.2.130 dst=192.0.2.66 sport=51821 dport=51821 src=192.0.2.66 dst=192.0.2.130 sport=51821 dport=51821 mark=0 zone=0 use=2"
+  ],
+  "counters at B while pinned": {
+   "arrivals": 101,
+   "pin": 101,
+   "ct-reply": 0
+  },
+  "B endpoint for A after 0.5 s pinned": [
+   "192.0.2.2",
+   51821
+  ]
+ },
+ "2 nested flow opened by B, ct-reply rule before pin": {
+  "conntrack at B": [
+   "ipv4     2 udp      17 29 src=192.0.2.130 dst=192.0.2.66 sport=51821 dport=51821 src=192.0.2.66 dst=192.0.2.130 sport=51821 dport=51821 mark=0 zone=0 use=2",
+   "ipv6     10 icmpv6   58 29 src=fd5e:1c2b:3a49:0000:0000:0000:0000:0005 dst=fd5e:1c2b:3a49:0000:0000:0000:0000:0003 type=128 code=0 id=12255 src=fd5e:1c2b:3a49:0000:0000:0000:0000:0003 dst=fd5e:1c2b:3a49:0000:0000:0000:0000:0005 type=129 code=0 id=12255 mark=0 zone=0 use=2"
+  ],
+  "counters at B while pinned": {
+   "arrivals": 101,
+   "ct-reply": 101,
+   "pin": 0
+  },
+  "B endpoint for A after 0.5 s pinned": [
+   "fd5e:1c2b:3a49:1001::3",
+   51821
+  ]
+ },
+ "3 output skuid rule": {
+  "root (uid 0 in the namespace)": "{'uid': 0, 'udp 8766': 'sent', 'tcp 8767': 'connected'}",
+  "uid 1000 in the namespace": "{'uid': 1000, 'udp 8766': \"PermissionError(1, 'Operation not permitted')\", 'tcp 8767': \"TimeoutError('timed out')\"}",
+  "datagrams B received on 8766 (seq = uid + 1000)": [
+   1000
+  ],
+  "B tcp listener": "accepted 1",
+  "A output counters": [
+   "oifname \"wgm0\" udp dport 8766 meta skuid != 0 counter packets 1 bytes 60 drop comment \"udp8766\"",
+   "oifname \"wgm0\" udp sport 8766 meta skuid != 0 counter packets 0 bytes 0 drop comment \"udp-from-8766\"",
+   "oifname \"wgm0\" tcp dport { 8765, 8767 } meta skuid != 0 counter packets 1 bytes 80 drop comment \"tcp\""
+  ]
+ }
+}

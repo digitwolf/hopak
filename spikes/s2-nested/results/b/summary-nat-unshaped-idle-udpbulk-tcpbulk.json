@@ -1,0 +1,144 @@
+{
+ "unshaped idle": {
+  "upgrade": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 2.0,
+   "both Direct at ms (min/median/max)": [
+    7.9,
+    8.1,
+    8.9
+   ]
+  },
+  "fallback": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 5.4
+  }
+ },
+ "unshaped udpbulk": {
+  "upgrade": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 2.0,
+   "loss per run (both directions)": [
+    10,
+    9,
+    10,
+    10,
+    10,
+    12,
+    11,
+    11,
+    11,
+    9,
+    8,
+    9,
+    11,
+    11,
+    10,
+    11,
+    12,
+    9,
+    11,
+    10
+   ],
+   "in flight through relay per run (both directions)": [
+    0.56,
+    0.67,
+    0.69,
+    0.7,
+    0.71,
+    0.72,
+    0.74,
+    0.76,
+    0.77,
+    0.84,
+    0.9,
+    0.93,
+    0.97,
+    1.04,
+    1.05,
+    1.17,
+    1.2,
+    1.25
+   ],
+   "runs with loss <= 2 x in flight": 0,
+   "both Direct at ms (min/median/max)": [
+    7.7,
+    8.1,
+    10.2
+   ]
+  },
+  "fallback": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 5.4,
+   "loss per run (both directions)": [
+    120,
+    133,
+    125,
+    140,
+    133,
+    125,
+    129,
+    133,
+    125,
+    121,
+    127,
+    125,
+    136,
+    123,
+    128,
+    131,
+    128,
+    117,
+    129,
+    119
+   ],
+   "in flight through relay per run (both directions)": [
+    0.56,
+    0.59,
+    0.62,
+    0.63,
+    0.64,
+    0.66,
+    0.67,
+    0.68,
+    0.69,
+    0.7,
+    0.71,
+    0.72,
+    0.73,
+    0.78,
+    1.07
+   ],
+   "runs with loss <= 2 x in flight": 0
+  }
+ },
+ "unshaped tcpbulk": {
+  "upgrade": {
+   "runs": 20,
+   "pass": 0,
+   "mean endpoint flaps per run": 2.25,
+   "longest TCP stall ms (A rx, B rx) max over runs": [
+    660,
+    630
+   ],
+   "both Direct at ms (min/median/max)": [
+    7.4,
+    8.3,
+    305.2
+   ]
+  },
+  "fallback": {
+   "runs": 20,
+   "pass": 20,
+   "mean endpoint flaps per run": 6.6,
+   "longest TCP stall ms (A rx, B rx) max over runs": [
+    30,
+    20
+   ]
+  }
+ }
+}

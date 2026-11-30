@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use wgmesh_core::{Netmap, NetmapBuilder, NetmapError};
 use wgmesh_host::FilterParams;
@@ -50,6 +50,12 @@ pub(crate) const REBUILD_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_WAKE: Duration = Duration::from_secs(1);
 /// How soon a device that failed to apply is tried again.
 pub(crate) const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(2);
+/// How long a `status` request waits for the coordinator's answer to the `Hello` it sends, so that the
+/// status shows what the coordinator holds now; after it the status shows the heads of its last answer.
+pub(crate) const STATUS_WAIT: Duration = Duration::from_secs(2);
+/// How many `status` requests may wait for that answer at once; one more is answered at once. The listener
+/// serves at most 16 connections, each with one request at a time.
+const MAX_STATUS_WAITERS: usize = 16;
 
 /// The wall clock in whole seconds; a clock before 1970 reads as 0.
 pub fn wall_now() -> WallTime {
@@ -96,6 +102,36 @@ impl CacheStatus {
     }
 }
 
+/// The newest cache generation on disk, as far as the agent knows: the one it restored at start, or the
+/// one it wrote last. `status` shows it, because [`CacheStatus`] says only how the cache stood at start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheFile {
+    /// The file that holds it.
+    pub(crate) generation: Generation,
+    /// The serial of the roster in force in it, if it holds a roster.
+    pub(crate) serial: Option<Serial>,
+    /// When the agent wrote it; `None` for a generation restored at start and not written since.
+    pub(crate) written_at: Option<WallTime>,
+    /// Whether the write kept the generation it replaced as `cache.bin.prev`; `None` before a write, and
+    /// `false` when it replaced none it could read (see [`cache::write`]).
+    pub(crate) previous_kept: Option<bool>,
+}
+
+impl CacheFile {
+    /// The generation restored at start, with the serial of the state rebuilt from it.
+    fn restored(cache: &CacheStatus, state: Option<&TrustState>) -> Option<Self> {
+        match cache {
+            CacheStatus::Restored { from, .. } => Some(Self {
+                generation: *from,
+                serial: state.and_then(TrustState::serial),
+                written_at: None,
+                previous_kept: None,
+            }),
+            CacheStatus::Absent | CacheStatus::Unreadable { .. } => None,
+        }
+    }
+}
+
 /// What the agent reads from its state directory at start. Reading blocks; call it before the runtime
 /// serves anything, or on `spawn_blocking`.
 #[derive(Debug)]
@@ -139,12 +175,27 @@ struct CoordState {
     link: Option<CoordLink>,
     /// What the coordinator said it holds, in its last `Hello`.
     heads: Option<wire::Heads>,
+    /// When that `Hello` arrived.
+    heads_at: Option<WallTime>,
+    /// `Hello`s sent on this stream that the coordinator has not answered yet; it answers them in order.
+    hellos_out: u32,
+    /// `status` requests waiting for the answer to the last `Hello`.
+    status_wait: Option<StatusWait>,
     connected_at: Option<WallTime>,
     last_error: Option<String>,
     last_notice: Option<String>,
     backoff: Duration,
     retry_at: Instant,
     last_sent: Instant,
+}
+
+/// `status` requests that wait for the coordinator's heads (see [`STATUS_WAIT`]).
+#[derive(Debug)]
+struct StatusWait {
+    replies: Vec<oneshot::Sender<wire::LocalReply>>,
+    until: Instant,
+    /// Every `Hello` sent before or for these requests is answered.
+    answered: bool,
 }
 
 /// The agent's driver.
@@ -161,6 +212,7 @@ pub struct Agent {
     psks: BTreeMap<NodeId, Psk>,
     psk_store: PskStore,
     cache: CacheStatus,
+    cache_file: Option<CacheFile>,
     cache_error: Option<String>,
     devices: Option<Devices>,
     netmap: Option<Arc<Netmap>>,
@@ -193,7 +245,7 @@ impl Agent {
             loaded,
             psks,
         } = files;
-        let (state, cache) = match anchor {
+        let (state, cache): (Option<TrustState>, CacheStatus) = match anchor {
             None => (None, CacheStatus::Absent),
             Some(anchor) => {
                 let trust = Anchor::AuthorityKey {
@@ -242,6 +294,7 @@ impl Agent {
                 }
             }
         };
+        let cache_file = CacheFile::restored(&cache, state.as_ref());
         let now = Instant::now();
         Self {
             psk_store: PskStore::new(dir.spokes()),
@@ -254,6 +307,7 @@ impl Agent {
             own_record: None,
             psks,
             cache,
+            cache_file,
             cache_error: None,
             devices,
             netmap: None,
@@ -265,6 +319,9 @@ impl Agent {
                 path: config.coord_socket.clone(),
                 link: None,
                 heads: None,
+                heads_at: None,
+                hellos_out: 0,
+                status_wait: None,
                 connected_at: None,
                 last_error: None,
                 last_notice: None,
@@ -330,7 +387,9 @@ impl Agent {
                 Event::Link(msg) => self.on_link(msg).await,
                 Event::Timer => self.on_timer().await,
             }
+            self.answer_status_waiters(false).await;
         }
+        self.answer_status_waiters(true).await;
         tell(notifier.as_ref(), notify::STOPPING);
         self
     }
@@ -342,7 +401,12 @@ impl Agent {
             (None, Some(_)) => self.coord.retry_at,
             (None, None) => self.rebuild_at,
         };
-        self.rebuild_at.min(coord)
+        let status = self
+            .coord
+            .status_wait
+            .as_ref()
+            .map_or(self.rebuild_at, |wait| wait.until);
+        self.rebuild_at.min(coord).min(status)
     }
 
     async fn on_timer(&mut self) {
@@ -367,6 +431,7 @@ impl Agent {
         match CoordLink::connect(&self.coord.path).await {
             Ok(link) => {
                 self.coord.link = Some(link);
+                self.coord.hellos_out = 0;
                 self.coord.connected_at = Some(wall_now());
                 self.coord.backoff = coord::MIN_BACKOFF;
                 tracing::info!(socket = %self.coord.path.display(), "connected to the coordinator");
@@ -377,9 +442,10 @@ impl Agent {
     }
 
     /// Sends `Hello` with the heads the agent holds: the fetch and the subscription in one (section 4.6).
-    async fn hello(&mut self) {
+    /// `true` when it was sent; the coordinator answers it with its own heads.
+    async fn hello(&mut self) -> bool {
         let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
-            return;
+            return false;
         };
         let hello = wire::Hello {
             cap: record::CAP,
@@ -388,16 +454,27 @@ impl Agent {
             heads: Some(coord::heads(state)),
             nonce_c: Vec::new(),
         };
-        self.send(Msg::Hello(hello)).await;
+        let sent = self.send(Msg::Hello(hello)).await;
+        if sent {
+            self.coord.hellos_out = self.coord.hellos_out.saturating_add(1);
+        }
+        sent
     }
 
-    async fn send(&mut self, msg: Msg) {
+    /// Sends one message; `true` when it was written.
+    async fn send(&mut self, msg: Msg) -> bool {
         let Some(link) = self.coord.link.as_mut() else {
-            return;
+            return false;
         };
         match link.send(msg).await {
-            Ok(()) => self.coord.last_sent = Instant::now(),
-            Err(error) => self.link_failed(&error),
+            Ok(()) => {
+                self.coord.last_sent = Instant::now();
+                true
+            }
+            Err(error) => {
+                self.link_failed(&error);
+                false
+            }
         }
     }
 
@@ -408,6 +485,8 @@ impl Agent {
         self.coord.last_error = Some(chain(error).to_string());
         self.coord.connected_at = None;
         self.coord.heads = None;
+        self.coord.heads_at = None;
+        self.coord.hellos_out = 0;
         let backoff = self.coord.backoff;
         self.coord.retry_at = Instant::now() + backoff + jitter(backoff / 4);
         self.coord.backoff = backoff.saturating_mul(2).min(coord::MAX_BACKOFF);
@@ -416,20 +495,7 @@ impl Agent {
     async fn on_link(&mut self, msg: Result<Msg, LinkError>) {
         match msg {
             Err(error) => self.link_failed(&error),
-            Ok(Msg::Hello(hello)) => {
-                if let Some(anchor) = self.anchor
-                    && !hello.mesh_id.is_empty()
-                    && hello.mesh_id.as_slice() != anchor.mesh.as_bytes()
-                {
-                    tracing::warn!("the coordinator serves another mesh");
-                    return;
-                }
-                self.coord.heads = hello.heads;
-                // A coordinator without a mesh judges nothing; it learns the mesh from `wgmesh admin init`.
-                if !hello.mesh_id.is_empty() {
-                    self.publish_missing().await;
-                }
-            }
+            Ok(Msg::Hello(hello)) => self.on_hello_answer(hello).await,
             Ok(Msg::Update(update)) => {
                 let batch = Batch {
                     rosters: update.roster_path,
@@ -454,6 +520,30 @@ impl Agent {
                 | Msg::Ping(_)
                 | Msg::Init(_),
             ) => tracing::debug!("message the agent does not take from the coordinator, skipped"),
+        }
+    }
+
+    /// The coordinator's answer to a `Hello`: its heads at that moment, which `status` shows, and the cue to
+    /// send what they lack. Once every `Hello` sent is answered, the waiting `status` requests are due.
+    async fn on_hello_answer(&mut self, hello: wire::Hello) {
+        self.coord.hellos_out = self.coord.hellos_out.saturating_sub(1);
+        if let Some(anchor) = self.anchor
+            && !hello.mesh_id.is_empty()
+            && hello.mesh_id.as_slice() != anchor.mesh.as_bytes()
+        {
+            tracing::warn!("the coordinator serves another mesh");
+        } else {
+            self.coord.heads = hello.heads;
+            self.coord.heads_at = Some(wall_now());
+            // A coordinator without a mesh judges nothing; it learns the mesh from `wgmesh admin init`.
+            if !hello.mesh_id.is_empty() {
+                self.publish_missing().await;
+            }
+        }
+        if self.coord.hellos_out == 0
+            && let Some(wait) = self.coord.status_wait.as_mut()
+        {
+            wait.answered = true;
         }
     }
 
@@ -601,10 +691,19 @@ impl Agent {
                 return;
             }
         };
+        let serial = state.serial();
         let dir = self.dir.clone();
         let written = tokio::task::spawn_blocking(move || cache::write(&dir, &bytes)).await;
         let failed = match written {
-            Ok(Ok(())) => None,
+            Ok(Ok(previous_kept)) => {
+                self.cache_file = Some(CacheFile {
+                    generation: Generation::Newest,
+                    serial,
+                    written_at: Some(wall_now()),
+                    previous_kept: Some(previous_kept),
+                });
+                None
+            }
             Ok(Err(error)) => Some(chain(&error).to_string()),
             Err(error) => Some(chain(&error).to_string()),
         };
@@ -698,10 +797,52 @@ impl Agent {
             Some(Req::Fetch(_)) => self.fetch(),
             Some(Req::SubmitRoster(submit)) => self.submit(submit).await,
             Some(Req::SpokePsk(spoke)) => self.spoke_psk(spoke).await,
-            Some(Req::Status(_)) => self.status().await,
+            Some(Req::Status(_)) => {
+                // The status waits for the coordinator's answer to a `Hello`, so that it shows what the
+                // coordinator holds now; `answer_status_waiters` sends it.
+                self.wait_for_heads(reply).await;
+                return;
+            }
             None => notice("the agent knows no such request"),
         };
         drop(reply.send(answer));
+    }
+
+    /// Queues a `status` reply until the coordinator has answered a `Hello` sent now, or answers it at once
+    /// when there is no stream, no `Hello` can be sent, or too many wait.
+    async fn wait_for_heads(&mut self, reply: oneshot::Sender<wire::LocalReply>) {
+        if self.coord.status_wait.is_none() && self.coord.link.is_some() && self.hello().await {
+            self.coord.status_wait = Some(StatusWait {
+                replies: Vec::new(),
+                until: Instant::now() + STATUS_WAIT,
+                answered: false,
+            });
+        }
+        match self.coord.status_wait.as_mut() {
+            Some(wait) if wait.replies.len() < MAX_STATUS_WAITERS => wait.replies.push(reply),
+            Some(_) | None => {
+                let answer = self.status().await;
+                drop(reply.send(answer));
+            }
+        }
+    }
+
+    /// Answers the waiting `status` requests once the coordinator has answered, the stream is gone or the
+    /// wait is over; with `now`, at once.
+    async fn answer_status_waiters(&mut self, now: bool) {
+        let due = self.coord.status_wait.as_ref().is_some_and(|wait| {
+            now || wait.answered || self.coord.link.is_none() || Instant::now() >= wait.until
+        });
+        if !due {
+            return;
+        }
+        let Some(wait) = self.coord.status_wait.take() else {
+            return;
+        };
+        let answer = self.status().await;
+        for reply in wait.replies {
+            drop(reply.send(answer.clone()));
+        }
     }
 
     /// `init`: records the mesh, the node id and the authority key, once, and answers with the identity key
@@ -904,11 +1045,13 @@ impl Agent {
             netmap_error: self.netmap_error.as_ref(),
             apply_error: self.apply_error.as_deref(),
             cache: &self.cache,
+            cache_file: self.cache_file,
             cache_error: self.cache_error.as_deref(),
             psks: &self.psks,
             coord_path: &self.coord.path,
             coord_connected_at: self.coord.link.as_ref().and(self.coord.connected_at),
             coord_heads: self.coord.heads.as_ref(),
+            coord_heads_at: self.coord.heads_at,
             coord_error: self.coord.last_error.as_deref(),
             coord_notice: self.coord.last_notice.as_deref(),
             snapshots: snapshots.as_ref(),

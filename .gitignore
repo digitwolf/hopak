@@ -5,6 +5,8 @@
 .build/
 /ios/xtool/
 *.xcframework/
+/ios/.swiftpm/
+/ios/rust-probe/target/
 
 # Keys and secrets must never be committed
 *.key
@@ -18,3 +20,9 @@
 
 # Python bytecode (the rust-dev scripts)
 __pycache__/
+
+# Raw spike output (pcaps, per-run logs): kept locally, summarised in each RESULTS.md
+spikes/*/results/**/*.pcap
+spikes/*/results/**/*.pcapng
+spikes/*/results/**/logs/
+spikes/s2-nested/results/c/sink.json

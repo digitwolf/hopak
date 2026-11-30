@@ -35,8 +35,8 @@ note = ""
 id = "M4"
 title = "The iPhone as a mesh member (R1 complete)"
 weeks = "16-21"
-status = "not_started"
-note = "Depends on S3 to S6."
+status = "in_progress"
+note = "Started: app and extension skeleton (S3, S4). Engine (S5) next."
 
 [[milestone]]
 id = "M5"
@@ -54,19 +54,19 @@ note = "Run interim-star/setup-wg.sh in a terminal (needs sudo), forward the por
 [[spike]]
 id = "S2"
 question = "Nested WireGuard through a kernel relay; pinned upgrade under load"
-status = "not_started"
-note = "Can run in unprivileged network namespaces; an earlier attempt was blocked by the permission check."
+status = "done"
+note = "Passed on Linux 7.2: nesting works, relay is blind, upgrades 20/20 with the pin. Three fixes to section 6.4 recorded (row 101)."
 
 [[spike]]
 id = "S3"
 question = "Patched xtool installs a packet-tunnel extension"
-status = "not_started"
-note = "Needs the Swift toolchain repaired and an install on the iPhone."
+status = "in_progress"
+note = "In progress: toolchain repair, patched xtool, app and extension skeleton. Install needs the iPhone on USB."
 
 [[spike]]
 id = "S4"
 question = "Rust static library with ring links into the extension"
-status = "not_started"
+status = "in_progress"
 note = ""
 
 [[spike]]
@@ -94,6 +94,14 @@ what = "wgmesh-coord: coordinator store, admin and agent sockets (built and revi
 status = "done"
 
 [[work]]
+what = "iOS app and packet-tunnel extension skeleton, xtool patch (S3, S4)"
+status = "in_progress"
+
+[[work]]
+what = "Spike S2: nested WireGuard and the pinned upgrade, in namespaces (passed)"
+status = "done"
+
+[[work]]
 what = "wgmeshd and wgmesh binaries (built and reviewed; M1 exit criteria 1-4 pass in namespaces)"
 status = "done"
 
@@ -113,7 +121,7 @@ question = "Run spike S1 (interim star) on the hub."
 question = "Review the detail decisions agents made (DESIGN.md decision-log rows 32 onward)."
 
 [[not_verified]]
-item = "Nothing has run against a real WireGuard device outside a test namespace, or as root."
+item = "M1 runs on the real hub under systemd, but the stock iPhone app has not connected yet (no packet has reached wgm-gw0)."
 
 [[not_verified]]
 item = "No fuzz target and no Miri run (nightly and cargo-fuzz not installed)."

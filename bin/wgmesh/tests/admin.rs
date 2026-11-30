@@ -183,6 +183,90 @@ async fn the_agent_holds_the_roster_when_the_coordinator_is_down_and_restarts_fr
     coord.stop().await;
 }
 
+/// The hub as the owner first ran it: an agent started with no cache, `init`, `spoke add`, then `status`.
+#[tokio::test(flavor = "current_thread")]
+async fn status_shows_what_the_coordinator_holds_now_and_the_cache_generation_written() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    let status = rig.status().await;
+    assert_eq!(status["cache"]["state"], "none", "{status}");
+    assert_eq!(status["cache"]["generation"], Value::Null, "{status}");
+
+    // The CLI gives the coordinator roster 1 itself, after the agent's hello found it without a mesh.
+    rig.init().await;
+    let status = rig.status().await;
+    assert_eq!(status["coordinator"]["roster_serial"], 1, "{status}");
+    assert_eq!(status["cache"]["state"], "written", "{status}");
+    assert_eq!(status["cache"]["at_start"], "none", "{status}");
+    assert_eq!(status["cache"]["generation"], "cache.bin", "{status}");
+    assert_eq!(status["cache"]["serial"], 1, "{status}");
+
+    // The agent gives the coordinator roster 2 before the CLI does: its heads were 1 when it pushed.
+    rig.spoke_add("phone-stock", None).await.unwrap();
+    let status = rig.status().await;
+    assert_eq!(status["coordinator"]["roster_serial"], 2, "{status}");
+    assert_eq!(status["cache"]["serial"], 2, "{status}");
+    assert_eq!(status["cache"]["previous_kept"], true, "{status}");
+    let mut text = Vec::new();
+    wgmesh::status::render(&status, &mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(
+        text.contains("coordinator: connected, holds roster 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("roster 2 in cache.bin, previous generation kept (at start: none)"),
+        "{text}"
+    );
+
+    // What status reports is on disk: a restart with the coordinator down restores roster 2 from it.
+    agent.stop().await;
+    coord.stop().await;
+    let agent = AgentTask::start(rig.path()).await;
+    let status = rig.status().await;
+    assert_eq!(status["cache"]["state"], "restored", "{status}");
+    assert_eq!(status["cache"]["serial"], 2, "{status}");
+    assert_eq!(status["roster"]["serial"], 2, "{status}");
+    agent.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_coordinator_that_does_not_answer_delays_status_by_the_wait_alone() {
+    let rig = Rig::new();
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    // A coordinator that takes the stream and never answers.
+    let listener = tokio::net::UnixListener::bind(rig.path().join("coord-agent.sock")).unwrap();
+    let silent = tokio::spawn(async move {
+        let mut streams = Vec::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            streams.push(stream);
+        }
+    });
+    let mut connected = false;
+    for _ in 0..200 {
+        let status = rig.status().await;
+        if status["coordinator"]["connected"] == Value::Bool(true) {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(connected, "the agent connects to the silent coordinator");
+    let started = std::time::Instant::now();
+    let status = rig.status().await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_secs(4),
+        "status waited {took:?}"
+    );
+    assert_eq!(status["coordinator"]["roster_serial"], Value::Null, "{status}");
+    silent.abort();
+    agent.stop().await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_roster_the_agent_refuses_never_reaches_the_coordinator() {
     let rig = Rig::new();
@@ -265,7 +349,9 @@ async fn a_wrong_passphrase_or_a_conflicting_last_signed_signs_nothing() {
     let err = admin::spoke_rm(&rig.paths, &args, &mut out).await.unwrap_err();
     assert!(format!("{err:#}").contains("passphrase"), "{err:#}");
 
-    // `last-signed` names a later roster than the agent holds: the agent is behind, and nothing is signed.
+    // `last-signed` names a later roster than the agent holds and no copy of it is kept, as after an
+    // upgrade from a CLI that kept none: the agent is behind, and nothing is signed.
+    fs::remove_file(rig.paths.admin_dir.join("last-signed.roster")).unwrap();
     let hash = "33".repeat(32);
     fs::write(
         rig.paths.admin_dir.join("last-signed"),
@@ -384,6 +470,97 @@ async fn a_roster_the_agent_cannot_cache_is_not_reported_as_held() {
     );
     agent.stop().await;
     coord.stop().await;
+}
+
+/// ISSUES #38: roster 2 was signed and recorded in `last-signed`, and the agent lost it (it could not cache
+/// it, then restarted). The next command hands it exactly roster 2 again and only then signs roster 3.
+#[tokio::test(flavor = "current_thread")]
+async fn a_roster_signed_here_that_the_agent_lost_is_handed_to_it_again_before_anything_is_signed() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    let obstacle = rig.path().join("agent-state/cache.bin.tmp");
+    fs::create_dir(&obstacle).unwrap();
+    rig.spoke_add("phone-stock", None).await.unwrap_err();
+    let copy = fs::read(rig.paths.admin_dir.join("last-signed.roster")).unwrap();
+    let last = fs::read_to_string(rig.paths.admin_dir.join("last-signed")).unwrap();
+    assert!(last.starts_with("serial 2\n"), "{last}");
+    coord.stop().await;
+    agent.stop().await;
+    fs::remove_dir(&obstacle).unwrap();
+    let agent = AgentTask::start(rig.path()).await;
+    assert_eq!(
+        rig.status().await["roster"]["serial"],
+        1,
+        "the agent lost roster 2"
+    );
+
+    // A command that signs nothing in the end still brings the agent to roster 2 first, with those bytes.
+    let mut out = Vec::new();
+    let args = SpokeRmArgs {
+        name: "nobody".into(),
+        sign: rig.sign(),
+    };
+    let err = admin::spoke_rm(&rig.paths, &args, &mut out).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no spoke \"nobody\""), "{err:#}");
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("roster 2 was signed here and did not reach it"),
+        "{out}"
+    );
+    assert!(out.contains("agent: holds roster 2"), "{out}");
+    let status = rig.status().await;
+    assert_eq!(status["roster"]["serial"], 2, "{status}");
+    assert_eq!(
+        format!("hash {}", status["roster"]["hash"].as_str().unwrap()),
+        last.lines().nth(1).unwrap(),
+        "the agent holds the roster 2 that was signed, not another"
+    );
+    assert_eq!(
+        fs::read(rig.paths.admin_dir.join("last-signed.roster")).unwrap(),
+        copy,
+        "nothing new was signed"
+    );
+
+    // The next change builds on roster 2 and signs roster 3.
+    let out = rig.spoke_add("tablet", None).await.unwrap();
+    assert!(!out.contains("handing it again"), "{out}");
+    assert!(
+        out.contains("base: roster 2") && out.contains("signed: roster 3"),
+        "{out}"
+    );
+    assert_eq!(rig.status().await["roster"]["serial"], 3);
+    agent.stop().await;
+}
+
+/// The copy beside `last-signed` is handed out only when it is the roster `last-signed` names.
+#[tokio::test(flavor = "current_thread")]
+async fn a_copy_that_is_not_the_roster_last_signed_names_is_not_handed_out() {
+    let rig = Rig::new();
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    // `last-signed` names roster 2; the copy beside it is roster 1, as after a crash between the writes.
+    let last = fs::read_to_string(rig.paths.admin_dir.join("last-signed")).unwrap();
+    fs::write(
+        rig.paths.admin_dir.join("last-signed"),
+        last.replace("serial 1\n", "serial 2\n"),
+    )
+    .unwrap();
+    let err = rig.spoke_add("phone-stock", None).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("holds roster 1, not roster 2"),
+        "{err:#}"
+    );
+    // A copy that does not verify is refused too.
+    let mut copy = fs::read(rig.paths.admin_dir.join("last-signed.roster")).unwrap();
+    let last_byte = copy.len() - 1;
+    copy[last_byte] ^= 0x01;
+    fs::write(rig.paths.admin_dir.join("last-signed.roster"), &copy).unwrap();
+    let err = rig.spoke_add("phone-stock", None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("does not verify"), "{err:#}");
+    assert_eq!(rig.status().await["roster"]["serial"], 1);
+    agent.stop().await;
 }
 
 /// Signs the agent's roster + 1 with `edit` applied, as the CLI would, and hands it to the agent. Returns

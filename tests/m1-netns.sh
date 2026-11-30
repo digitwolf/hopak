@@ -120,6 +120,14 @@ grep -E '^(base|signed|agent|coordinator|peers|spoke|it reaches)' "$work/spoke-a
 sed -n '/^\[Interface\]$/,/^PersistentKeepalive = 25$/p' "$work/spoke-add.out" | head -n 11 >"$work/phone.conf"
 note "configuration: $(grep -c . "$work/phone.conf") lines, $(grep -c '^PrivateKey' "$work/phone.conf") private key"
 
+# What `wgmesh status` says right after: the roster the coordinator holds now, and the cache on disk.
+held=$(status_json | json '(d["coordinator"]["roster_serial"], d["cache"]["state"], d["cache"]["serial"])')
+if [ "$held" = "(2, 'written', 2)" ] && [ -s "$agent_state/cache.bin" ]; then
+    pass "status after spoke add: coordinator holds roster 2, cache written with roster 2 ($(cli status | grep '^cache:'))"
+else
+    fail "status after spoke add: (coordinator serial, cache state, cache serial) = $held"; cli status
+fi
+
 hub_v4=$(status_json | json 'd["roster"]["mesh4"].rsplit(".",1)[0] + ".1"')
 hub_v6=$(grep '^AllowedIPs' "$work/phone.conf" | sed 's/.*, //; s#::/64#::1#')
 

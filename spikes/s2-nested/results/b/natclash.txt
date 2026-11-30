@@ -1,0 +1,11 @@
+A first | R sees A at ('192.0.2.2', 51821) | A's relayed endpoint at B ('fd5e:1c2b:3a49:1001::3', 51821)
+   B's endpoint for A after direct traffic: ('192.0.2.2', 51821)
+   NA conntrack (udp):
+      src=10.0.0.2 dst=192.0.2.66 sport=51821 dport=51821 src=192.0.2.66 dst=192.0.2.2 sport=51821 dport=51821
+      src=10.0.0.2 dst=192.0.2.130 sport=51821 dport=51821 src=192.0.2.130 dst=192.0.2.2 sport=51821 dport=51821
+B first | R sees A at ('192.0.2.2', 51821) | A's relayed endpoint at B ('fd5e:1c2b:3a49:1001::3', 51821)
+   B's endpoint for A after direct traffic: ('192.0.2.2', 1044)
+   NA conntrack (udp):
+      src=192.0.2.130 dst=192.0.2.2 sport=51821 dport=51821 [UNREPLIED] src=192.0.2.2 dst=192.0.2.130 sport=51821 dport=51821
+      src=10.0.0.2 dst=192.0.2.130 sport=51821 dport=51821 src=192.0.2.130 dst=192.0.2.2 sport=51821 dport=1044
+      src=10.0.0.2 dst=192.0.2.66 sport=51821 dport=51821 src=192.0.2.66 dst=192.0.2.2 sport=51821 dport=51821
