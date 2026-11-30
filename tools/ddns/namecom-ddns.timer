@@ -1,0 +1,12 @@
+# Runs namecom-ddns.service two minutes after boot and every five minutes after that. The script
+# only calls name.com when the public address changed (or once a day), so most runs are silent.
+[Unit]
+Description=Check the public IPv4 for dynamic DNS every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

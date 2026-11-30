@@ -8,4 +8,8 @@
    Returns 0 on success; 1 key, 2 seal, 3 ciphertext, 4 tag, 5 open failed. */
 int32_t wgm_probe_aead(void);
 
+/* Starts a tokio multi-thread runtime with two workers and one idle task, kept for the life of
+   the process. Returns 0 when it runs (also on a second call), 1 when it could not be built. */
+int32_t wgm_probe_runtime_start(void);
+
 #endif

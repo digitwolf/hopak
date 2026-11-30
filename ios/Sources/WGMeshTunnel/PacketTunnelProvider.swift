@@ -49,6 +49,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let aead = wgm_probe_aead()
         record("rust", aead == 0 ? "wgm_probe_aead() = 0: RFC 8439 vector ok" : "wgm_probe_aead() = \(aead): FAILED")
 
+        // S4's second question: the idle footprint of the engine's runtime (tokio, two workers).
+        let beforeRuntime = Memory.physFootprint()
+        let runtime = wgm_probe_runtime_start()
+        if runtime == 0, let before = beforeRuntime, let after = Memory.physFootprint() {
+            let delta = (Double(after) - Double(before)) / 1_048_576
+            record("runtime", "tokio multi-thread runtime, 2 workers: started; phys_footprint "
+                + String(format: "%+.1f MiB", delta) + " (\(Memory.summary()))")
+        } else {
+            record("runtime", "wgm_probe_runtime_start() = \(runtime)" + (runtime == 0 ? "" : ": FAILED"))
+        }
+
         record("keychain", KeychainProbe.storeAndReadBack())
         record("groupWrite", GroupProbe.writeOwnMarker())
         record("groupRead", GroupProbe.readPeerMarker())

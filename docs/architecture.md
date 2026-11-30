@@ -293,9 +293,9 @@ A spoke cannot (§9.4): go direct to anything but its gateway, receive updates, 
 
 **Status:** M1 criteria 1 and 3 pass in namespaces against a kernel WireGuard device standing in for the phone. **The real stock app has not connected yet;** the cellular test (S1) and the cutover from the interim star (§15.1) are outstanding.
 
-## 10. iOS client (M4, nothing built)
+## 10. iOS client (M4; spikes S3 and S4 passed on the iPhone)
 
-A SwiftPM package with the UIKit app `WGMesh`, the `NEPacketTunnelProvider` extension `WGMeshTunnel` (a thin shim), and `CWgmesh` wrapping `libwgmesh_ffi.a` behind a hand-written C ABI (§11.2). `wgmesh-engine` is GotaTun `Device` with our transports, the same sans-IO core, `smoltcp` sockets for control and sync (no reliance on unverified iOS sockets), and filter, TCP clamp and DNS on decrypted packets; for a relay handle the engine wraps the datagram itself and feeds it back into GotaTun. Constraints: about 50 MiB of memory (undocumented; target 20, gate 30), while GotaTun's queues block and its pool retains up to 15.6 MiB, so all our hand-offs drop when full; xtool gives each bundle its own Keychain group, so keys and enrolment live in the extension; builds use a patched xtool on Linux, no Mac, and the Swift driver does not start on this host today. All of it is **assumed** until S3, S4, S5 and S6.
+A SwiftPM package with the SwiftUI app `WGMesh` (without the `State` macro, which the SDK cannot expand on Linux), the `NEPacketTunnelProvider` extension `WGMeshTunnel` (a thin shim), and `CWgmesh` wrapping `libwgmesh_ffi.a` behind a hand-written C ABI (§11.2). `wgmesh-engine` is GotaTun `Device` with our transports, the same sans-IO core, `smoltcp` sockets for control and sync (no reliance on unverified iOS sockets), and filter, TCP clamp and DNS on decrypted packets; for a relay handle the engine wraps the datagram itself and feeds it back into GotaTun. Constraints: about 50 MiB of memory (undocumented; target 20, gate 30), while GotaTun's queues block and its pool retains up to 15.6 MiB, so all our hand-offs drop when full; xtool gives each bundle its own Keychain group, so keys and enrolment live in the extension; builds use a patched xtool on Linux, no Mac. **Verified on the phone (S3, S4):** install with the Network Extension entitlement, `startTunnel`, settings, the App Group, the per-bundle Keychain group, app messages, logs over USB, ring's AEAD, and an idle tokio runtime at 2.5 MiB of a measured 50 MiB limit (`spikes/s3-s4-ios/RESULTS.md`). The engine and on-device behaviour remain **assumed** until S5 and S6.
 
 ## 11. Code structure
 
@@ -381,8 +381,8 @@ As of 2026-11-29, evening:
 ```mermaid
 flowchart LR
     S1["S1 cellular reach, CGNAT<br/>waiting on owner"]
-    S3["S3 xtool extension<br/>signed, install pending"]
-    S4["S4 ring in extension<br/>linked, device check pending"]
+    S3["S3 xtool extension<br/>passed on the iPhone"]
+    S4["S4 ring and tokio in extension<br/>passed, 2.5 of 50 MiB"]
     S2["S2 nesting and pin<br/>passed"]
     S5["S5 GotaTun contract<br/>not started"]
     S6["S6 device behaviour<br/>not started"]
@@ -390,7 +390,7 @@ flowchart LR
     M1["M1 wk 2-4: managed star<br/>running on the hub, phone test open"]
     M2["M2 wk 5-11: second node<br/>control client in progress"]
     M3["M3 wk 12-15: relay, direct paths<br/>not started"]
-    M4["M4 wk 16-21: iPhone member<br/>app skeleton signed"]
+    M4["M4 wk 16-21: iPhone member<br/>extension runs, app redesign"]
     M5["M5 wk 22-23: hardening<br/>not started"]
     S1 --> M0
     S3 --> M0
@@ -402,20 +402,20 @@ flowchart LR
     classDef done fill:#d4edda,stroke:#2e7d32
     classDef prog fill:#fff3cd,stroke:#b8860b
     classDef wait fill:#f8d7da,stroke:#a33
-    class S2 done
-    class M1,M2,M4,S3,S4 prog
+    class S2,S3,S4 done
+    class M1,M2,M4 prog
     class S1,M0 wait
 ```
 
-*Caption: S2 passed, so the relay design stands; M1 runs on the hub but lacks its real-phone exit test; S3 and S4 are signed and wait only for the iPhone on USB; S5 decides the iOS engine.*
+*Caption: S2 passed, so the relay design stands; S3 and S4 passed on the iPhone, so the iOS toolchain risk is retired; M1 runs on the hub but its phone test waits on the home routers (double NAT, no forward); S5 decides the iOS engine.*
 
 **Exists:** M1 scope in seven crates and two binaries, about 66,000 lines of Rust with tests: coordinator and store, `admin init`, sealed authority key, hub agent with kernel backend, cache and both devices, `spoke add | renew | rm | ls`, `revoke`, input filter, `status`, `doctor`, `setup --ufw --nm`. The interim star still carries the phone.
 
 **Verified:** unit, property and vector tests in every crate, under a gate covering lints, docs, `cargo deny`, rings and MSRV; `crates/wgmesh-core/tests/end_to_end.rs` (M1 hub with a spoke through the four inner crates, no I/O); real kernel WireGuard in unprivileged namespaces for C1 to C5, nftables with packets, and M1 criteria 1 to 4 end to end (`tests/m1-netns.sh`: `kill -9` of both daemons, restart from cache with the coordinator stopped, `spoke rm` within 2 s, forged database row). On the real hub, M1 is installed and running; log rows 98 to 100 came from that run. **The stock phone has not connected**, so criteria 1 (cellular and SSH), 2 (reboot with disk unlock) and 5 (cutover) are open.
 
-**Not verified:** no fuzz or Miri run (ten fuzz targets type-check; ISSUES #4); no external review; the iOS app is built and signed for arm64 (both bundles carry `packet-tunnel-provider` and the App Group, profiles valid to 2027-11-30) but has not run on a device.
+**Not verified:** no fuzz or Miri run (ten fuzz targets type-check; ISSUES #4); no external review; on the iPhone only the spike extension has run (no engine, no traffic), so S6 (first unlock, on-demand restart, sleep, path changes, jetsam) is open.
 
-**S2 passed** on Linux 7.2 (`spikes/s2-nested/RESULTS.md`, decision-log row 101): nesting works at sender, relay and receiver; the relay saw only ciphertext between transport addresses; the pinned upgrade and the fallback completed 20 of 20 in every load, also behind masquerade; without the pin, busy pairs fell back to the relay within 10 ms. It also found three defects in §6.4 (a loss bound that ignored traffic dropped during `PIN_SETTLE`, a one-way path costing two `T_PIN`, and `SetEndpoint` where `SetEndpointIf` is needed), recorded for the path manager. **Assumed:** S1 and S3 to S6.
+**S2 passed** on Linux 7.2 (`spikes/s2-nested/RESULTS.md`, decision-log row 101): nesting works at sender, relay and receiver; the relay saw only ciphertext between transport addresses; the pinned upgrade and the fallback completed 20 of 20 in every load, also behind masquerade; without the pin, busy pairs fell back to the relay within 10 ms. It also found three defects in §6.4 (a loss bound that ignored traffic dropped during `PIN_SETTLE`, a one-way path costing two `T_PIN`, and `SetEndpoint` where `SetEndpointIf` is needed), recorded for the path manager. **S3 and S4 passed** on the iPhone (`spikes/s3-s4-ios/RESULTS.md`). **Assumed:** S1, S5 and S6.
 
 **Documents and code disagree:**
 
@@ -430,7 +430,7 @@ flowchart LR
 3. **The equal-serial machinery is large for a one-owner mesh.** Rank, four-way intersection, bridges, contested hosts and held records serve only key theft or a restored backup, and ISSUES #15 shows gossip cannot yet carry a rival. *Evidence:* a comparison with "refuse, alarm, await the first-rank key", and property tests that drive rivals through gossip and the coordinator, not only `TrustState`.
 4. **Control inside WireGuard.** No public port, but a node with stale keys reaches nothing, hence the §3.2 exceptions; shape 3 needs a new transport and token (§15.6). *Evidence:* a sketch of shape-3 server authentication against the `PeerAuth` seam and reserved channel binding.
 5. **GotaTun on iOS (S5):** blocking queues, retained memory, frequent releases, an audit that predates the code, inside about 50 MiB. *Evidence:* S5's two load tests against the 32 MiB peak and 20 MiB retained limits; decide whether the `Tunn` fallback (+2 weeks) should be the plan.
-6. **The iOS toolchain without a Mac (S3, S4)** is risk 1 in §17.1. The app now signs, but only through a locally patched xtool 1.24 (Network Extension entitlement, per-bundle signing entitlements in a zsign fork) that links host libraries and depends on a third-party anisette server for Apple ID login. *Evidence:* the install and the extension's `startTunnel` on the phone; a plan for keeping the patch alive across xtool releases.
+6. **The iOS toolchain without a Mac (S3, S4)** was risk 1 in §17.1; both spikes passed on the iPhone. It works only through a locally patched xtool 1.24 (Network Extension entitlement, per-bundle signing entitlements in a zsign fork) that links host libraries and depends on a third-party anisette server for Apple ID login. *Evidence:* a plan for keeping the patch alive across xtool releases (upstreaming the entitlement and per-bundle signing), and a second Apple-ID login path if the anisette server goes away.
 7. **Policy compiled on every node** prevents coordinator widening but gives every member the full roster and records, with quadratic `relay_pairs` (#12). *Evidence:* decide whether per-node signed views (§16.4) fit the format that freezes at the end of M3.
 8. **Freshness defaults to `warn` and the only shape-1 witness is the hub** (§10.3). *Evidence:* the second Linux node as a default witness, and M2 criterion 7 (revocation by gossip within 60 s) tested across a relayed path, not only the LAN.
 9. **One home hub with a boot passphrase** does not return from a reboot unattended (§10.2, §17.1). *Evidence:* the owner's choice between TPM unlock and shape 2 as the default; S1, since CGNAT makes shape 2 mandatory anyway.

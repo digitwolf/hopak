@@ -4,6 +4,13 @@
 //! `wgm_probe_aead` seals the plaintext, compares ciphertext and tag with the RFC, opens it
 //! again and compares the plaintext. It returns 0 on success and a distinct positive code
 //! for the step that failed, so the extension's log says which step broke.
+//!
+//! `wgm_probe_runtime_start` starts the runtime the engine will use (DESIGN.md section 11.2: one
+//! tokio multi-thread runtime with two workers) with one idle timer task and keeps it for the
+//! life of the process, so the extension can log its idle `phys_footprint` (S4's second question).
+
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 
@@ -81,9 +88,44 @@ pub extern "C" fn wgm_probe_aead() -> i32 {
     run_aead_vector() as i32
 }
 
+/// The runtime started by [`wgm_probe_runtime_start`]; it lives until the process exits.
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// C entry point: starts a tokio multi-thread runtime with two worker threads and one idle task
+/// that wakes every 10 s. Returns 0 when the runtime runs (also on a second call), 1 when tokio
+/// could not build it.
+#[unsafe(no_mangle)]
+pub extern "C" fn wgm_probe_runtime_start() -> i32 {
+    if RUNTIME.get().is_some() {
+        return 0;
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("wgm-probe")
+        .enable_time()
+        .build()
+    else {
+        return 1;
+    };
+    runtime.spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+    // A concurrent first call may win the race; the losing runtime is dropped here, outside any runtime.
+    let _ = RUNTIME.set(runtime);
+    0
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ProbeResult, run_aead_vector, wgm_probe_aead};
+    use super::{ProbeResult, run_aead_vector, wgm_probe_aead, wgm_probe_runtime_start};
+
+    #[test]
+    fn runtime_starts_once_and_again() {
+        assert_eq!(wgm_probe_runtime_start(), 0);
+        assert_eq!(wgm_probe_runtime_start(), 0);
+    }
 
     #[test]
     fn rfc8439_vector_passes() {

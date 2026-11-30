@@ -1,0 +1,13 @@
+# Dynamic DNS for the hub (tools/ddns/README.md). A systemd user unit: no root, no capabilities.
+# Install: copy namecom-ddns.py to ~/.local/bin/namecom-ddns and this file and the timer to
+# ~/.config/systemd/user/, then: systemctl --user enable --now namecom-ddns.timer
+[Unit]
+Description=Point the hub's host name at this network's public IPv4 (name.com)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/bin/namecom-ddns
+NoNewPrivileges=yes
+UMask=0077

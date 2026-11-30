@@ -8,14 +8,14 @@ id = "M0"
 title = "Toolchain repair, spikes S1, S3, S4"
 weeks = "1"
 status = "waiting_owner"
-note = "S3 and S4 are signed and waiting for the iPhone on USB; S1 is superseded by the M1 phone test (router forward, cellular)."
+note = "S3 and S4 passed on the iPhone (spikes/s3-s4-ios/RESULTS.md). S1 is superseded by the M1 phone test, which now waits on the router forwards."
 
 [[milestone]]
 id = "M1"
 title = "Managed star with the stock iPhone app (R2)"
 weeks = "2-4"
 status = "waiting_owner"
-note = "Built, reviewed and running on the real hub under systemd since 2026-11-29. Exit criteria 1-4 pass in namespaces; the stock phone has not reached the hub yet (0 bytes on wgm-gw0)."
+note = "Running on the real hub under systemd since 2026-11-29; exit criteria 1-4 pass in namespaces. The stock phone has not reached the hub yet (0 bytes on wgm-gw0): the home network is double NAT (ISP gateway, then the mesh Wi-Fi router) with no UDP 51820 forward."
 
 [[milestone]]
 id = "M2"
@@ -36,7 +36,7 @@ id = "M4"
 title = "The iPhone as a mesh member (R1 complete)"
 weeks = "16-21"
 status = "in_progress"
-note = "App and extension sign with the Network Extension entitlement (patched xtool 1.24); install and engine (S5) next."
+note = "The extension installs and runs on the iPhone (S3 passed). The app is being redesigned in SwiftUI with an app icon; the engine (S5) is next."
 
 [[milestone]]
 id = "M5"
@@ -60,14 +60,14 @@ note = "Passed on Linux 7.2: nesting works, relay is blind, upgrades 20/20 with 
 [[spike]]
 id = "S3"
 question = "Patched xtool installs a packet-tunnel extension"
-status = "in_progress"
-note = "Signed build done: both bundles carry packet-tunnel-provider and the App Group; profiles valid to 2027-11-30. Waiting: install on the iPhone and the startTunnel log."
+status = "done"
+note = "Passed on the iPhone: startTunnel logged over USB, App Group shared, Keychain round trip in the extension's own group, settings applied, app messages answered; profile valid one year."
 
 [[spike]]
 id = "S4"
 question = "Rust static library with ring links into the extension"
-status = "in_progress"
-note = "A ring-based library cross-compiles for aarch64-apple-ios and links into the extension; the on-device AEAD check waits for the install."
+status = "done"
+note = "Passed on the iPhone: ring's ChaCha20-Poly1305 matches RFC 8439; with an idle tokio runtime (two workers) the extension uses 2.5 MiB of the 50 MiB limit (measured: footprint plus headroom = 50.0 MiB)."
 
 [[spike]]
 id = "S5"
@@ -94,7 +94,15 @@ what = "wgmesh-coord: coordinator store, admin and agent sockets (built and revi
 status = "done"
 
 [[work]]
-what = "iOS app and extension: patched xtool 1.24, signed build (S3, S4); install waits for the iPhone on USB"
+what = "iOS app and extension: patched xtool 1.24, installed and run on the iPhone (S3 and S4 passed)"
+status = "done"
+
+[[work]]
+what = "iOS app redesign in SwiftUI (Apple's guidelines, w230 style) and an app icon"
+status = "in_progress"
+
+[[work]]
+what = "Dynamic DNS for the hub's host name (tools/ddns, name.com API, user timer installed); waits for the name.com user name"
 status = "waiting_owner"
 
 [[work]]
@@ -122,7 +130,10 @@ question = "Install nightly and cargo-fuzz so the fuzz targets and Miri can run 
 question = "M1 phone test: forward UDP 51820 to the hub, try the LAN profile on home Wi-Fi, then cellular."
 
 [[decision]]
-question = "Install the iOS test app: plug in the iPhone, run ios/scripts/deploy.sh, then Save, Start, Ask extension."
+question = "Remote access: forward UDP 51820 on the mesh Wi-Fi router to the hub, and put the ISP gateway in bridge mode (or forward there too); add the name.com user name to ~/.config/namecom-ddns/config."
+
+[[decision]]
+question = "Plug the iPhone in again to install the redesigned app (Personal Hotspot off, or NetworkManager told to ignore the iPhone's USB network)."
 
 [[decision]]
 question = "Review the detail decisions agents made (DESIGN.md decision-log rows 32 onward)."
@@ -137,4 +148,4 @@ item = "No fuzz target and no Miri run (nightly and cargo-fuzz not installed)."
 item = "Cryptographic code has had no external review."
 
 [[not_verified]]
-item = "The iOS app is built and signed for arm64 but has not been installed or run on a device; the Rust engine is not built for iOS yet."
+item = "On the iPhone only the spike extension has run (no engine, no traffic); everything of S6 (first unlock, on-demand restart, sleep, path changes, jetsam) is unmeasured."

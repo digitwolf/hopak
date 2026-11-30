@@ -1,0 +1,27 @@
+# Run 1 (no runtime probe)
+Nov 29 21:02:06.869530 WGMeshTunnel[77365] <Notice>: wgmesh start: startTunnel called, bundle XTL-<id>.org.wgmesh.app.WGMeshTunnel
+Nov 29 21:02:06.870207 WGMeshTunnel[77365] <Notice>: wgmesh identifiers: app XTL-<id>.org.wgmesh.app, group group.XTL-<id>.org.wgmesh.app (derived group.XTL-<id>.org.wgmesh.app)
+Nov 29 21:02:06.873201 WGMeshTunnel[77365] <Notice>: wgmesh profile: XTL profile <id>, expires 2027-11-30T05:01:03Z, networkextension ["app-proxy-provider", "content-filter-provider", "packet-tunnel-provider", "dns-proxy", "dns-settings", "relay", "url-filter-provider", "hotspot-provider"]
+Nov 29 21:02:06.873360 WGMeshTunnel[77365] <Notice>: wgmesh rust: wgm_probe_aead() = 0: RFC 8439 vector ok
+Nov 29 21:02:06.881986 WGMeshTunnel[77365] <Notice>: wgmesh keychain: stored and read back ok, access group <id>.XTL-<id>.org.wgmesh.app.WGMeshTunnel
+Nov 29 21:02:06.885906 WGMeshTunnel[77365] <Notice>: wgmesh groupWrite: group write: ok (s3-tunnel.txt)
+Nov 29 21:02:06.886273 WGMeshTunnel[77365] <Notice>: wgmesh groupRead: group read s3-app.txt: XTL-<id>.org.wgmesh.app wrote at 2026-11-30T05:01:50Z
+Nov 29 21:02:06.886302 WGMeshTunnel[77365] <Notice>: wgmesh memory: phys_footprint 2.5 MiB, available 47.5 MiB
+Nov 29 21:02:07.065202 WGMeshTunnel[77365] <Notice>: wgmesh settings: applied: 100.80.7.3/32, fd5e:1c2b:3a49::3/128, MTU 1280, DNS mesh.internal
+Nov 29 21:02:07.065259 WGMeshTunnel[77365] <Notice>: wgmesh memory: phys_footprint 2.5 MiB, available 47.5 MiB
+Nov 29 21:02:50.641092 WGMeshTunnel[77365] <Notice>: wgmesh message: handleAppMessage 6 bytes
+Nov 29 21:06:16.197732 WGMeshTunnel[77365] <Notice>: wgmesh stop: stopTunnel reason 1
+
+# Run 2 (with wgm_probe_runtime_start)
+Nov 29 21:42:03.238333 WGMeshTunnel[77708] <Notice>: wgmesh start: startTunnel called, bundle XTL-<id>.org.wgmesh.app.WGMeshTunnel
+Nov 29 21:42:03.238468 WGMeshTunnel[77708] <Notice>: wgmesh identifiers: app XTL-<id>.org.wgmesh.app, group group.XTL-<id>.org.wgmesh.app (derived group.XTL-<id>.org.wgmesh.app)
+Nov 29 21:42:03.238510 WGMeshTunnel[77708] <Notice>: wgmesh profile: XTL profile <id>, expires 2027-11-30T05:33:20Z, networkextension ["app-proxy-provider", "content-filter-provider", "packet-tunnel-provider", "dns-proxy", "dns-settings", "relay", "url-filter-provider", "hotspot-provider"]
+Nov 29 21:42:03.239506 WGMeshTunnel[77708] <Notice>: wgmesh rust: wgm_probe_aead() = 0: RFC 8439 vector ok
+Nov 29 21:42:03.239586 WGMeshTunnel[77708] <Notice>: wgmesh runtime: tokio multi-thread runtime, 2 workers: started; phys_footprint +0.0 MiB (phys_footprint 2.4 MiB, available 47.6 MiB)
+Nov 29 21:42:03.246264 WGMeshTunnel[77708] <Notice>: wgmesh keychain: stored and read back ok, access group <id>.XTL-<id>.org.wgmesh.app.WGMeshTunnel
+Nov 29 21:42:03.252365 WGMeshTunnel[77708] <Notice>: wgmesh groupWrite: group write: ok (s3-tunnel.txt)
+Nov 29 21:42:03.252421 WGMeshTunnel[77708] <Notice>: wgmesh groupRead: group read s3-app.txt: XTL-<id>.org.wgmesh.app wrote at 2026-11-30T05:33:48Z
+Nov 29 21:42:03.252434 WGMeshTunnel[77708] <Notice>: wgmesh memory: phys_footprint 2.5 MiB, available 47.5 MiB
+Nov 29 21:42:03.420123 WGMeshTunnel[77708] <Notice>: wgmesh settings: applied: 100.80.7.3/32, fd5e:1c2b:3a49::3/128, MTU 1280, DNS mesh.internal
+Nov 29 21:42:03.420398 WGMeshTunnel[77708] <Notice>: wgmesh memory: phys_footprint 2.5 MiB, available 47.5 MiB
+Nov 29 21:42:11.270003 WGMeshTunnel[77708] <Notice>: wgmesh stop: stopTunnel reason 1

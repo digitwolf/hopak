@@ -1,6 +1,8 @@
 # Spike S4 (DESIGN.md section 16.1): does a static library that uses `ring` cross-compile for
 # aarch64-apple-ios on Linux and link into the packet-tunnel extension? Not part of the Cargo
 # workspace: the empty [workspace] table below keeps it out. Build with ./build-ios.sh.
+# tokio answers the row's second question: the idle footprint of the runtime the engine will use
+# (section 11.2: one multi-thread runtime with two workers).
 [package]
 name = "wgmesh-rust-probe"
 version = "0.1.0"
@@ -15,6 +17,7 @@ path = "src/lib.rs"
 
 [dependencies]
 ring = "0.17"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time"] }
 
 [profile.release]
 panic = "abort"

@@ -53,6 +53,7 @@ grep -qE "platform (ios|2)$" <<<"$headers" || grep -qE 'cmd LC_VERSION_MIN_IPHON
 # llvm-nm exits non-zero for archive members without symbols; read its output, not its status.
 syms="$(llvm-nm --defined-only "$lib" 2>/dev/null || true)"
 grep -E ' T _wgm_probe_aead$' <<<"$syms" || die "_wgm_probe_aead not exported"
+grep -E ' T _wgm_probe_runtime_start$' <<<"$syms" || die "_wgm_probe_runtime_start not exported"
 echo "ring ChaCha20 symbols: $(grep -cE 'ring_core_.*chacha20' <<<"$syms" || true)"
 
 step "Assemble $xcf by hand"
