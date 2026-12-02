@@ -5,10 +5,12 @@ use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 
+use wgmesh_core::control::{CloseReason, ServerClose};
 use wgmesh_core::{DeviceId, WgError};
 use wgmesh_host::HostError;
 use wgmesh_kernel::KernelError;
-use wgmesh_proto::{FrameError, MeshId, NodeId};
+use wgmesh_proto::{FrameError, MeshId, NodeId, TokenError, WallTime};
+use wgmesh_trust::KeyError;
 
 /// Why a file of the state directory could not be read or written: a key, the anchor, a spoke's key.
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +50,62 @@ pub enum StateError {
         path: PathBuf,
         /// The line at fault, from 1.
         line: usize,
+    },
+    /// The join file is not in the one form the agent writes.
+    #[error("join file {path}: line {line} is not as the agent writes it")]
+    JoinSyntax {
+        /// The file.
+        path: PathBuf,
+        /// The line at fault, from 1.
+        line: usize,
+    },
+    /// The state directory holds both the anchor of `wgmesh admin init` and the join file of `wgmesh join`:
+    /// one node belongs to one mesh, by one of the two.
+    #[error("the state directory {dir} holds both an anchor and a join file")]
+    TwoAnchors {
+        /// The state directory.
+        dir: PathBuf,
+    },
+}
+
+/// Why a `LocalJoin` was refused before anything was written (DESIGN.md sections 3.3, 3.4 and 13.6). No
+/// variant holds any part of the token: the token's own errors name a field and a rule, never a value.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinError {
+    /// The text is no join token, or the token breaks a rule of DESIGN.md section 13.2.
+    #[error("the join token cannot be used")]
+    Token {
+        /// What the token codec found.
+        #[source]
+        source: TokenError,
+    },
+    /// The token lapsed: the agent's wall clock is at or past its `not_after`.
+    #[error("the join token lapsed at {not_after}; ask the owner for a new one")]
+    Lapsed {
+        /// When it lapsed, in seconds since 1970.
+        not_after: WallTime,
+    },
+    /// The token's introducer is not the coordinator host: a newcomer that enrols through a relay is
+    /// milestone 3's (DESIGN.md section 3.3).
+    #[error(
+        "the token's introducer, node {introducer}, is not the coordinator host, node {coordinator}: \
+         joining through another introducer is not built yet"
+    )]
+    Introducer {
+        /// The introducer's node id.
+        introducer: NodeId,
+        /// The coordinator host's node id.
+        coordinator: NodeId,
+    },
+    /// A dial-out token (DESIGN.md section 3.3).
+    #[error("dial-out invites are not built yet")]
+    DialOut,
+    /// The invite's keys could not be derived from the seed.
+    #[error("the invite's keys cannot be derived from the token")]
+    Keys {
+        /// What the derivation reported.
+        #[source]
+        source: KeyError,
     },
 }
 
@@ -284,6 +342,92 @@ pub enum AgentError {
     },
 }
 
+/// Why a peer-sync session ended before it was done (DESIGN.md section 4.3, decision-log row 130): for the
+/// log and for `status`, which renders the chain.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SyncError {
+    /// The stream could not be opened.
+    #[error("connecting")]
+    Connect {
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// The stream did not open in time.
+    #[error("no connection in {secs} s")]
+    ConnectTimedOut {
+        /// The time-out in seconds.
+        secs: u64,
+    },
+    /// Reading the stream failed.
+    #[error("reading")]
+    Read {
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// Writing the stream failed.
+    #[error("writing")]
+    Write {
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
+    /// A write made no progress in time.
+    #[error("no progress writing in {secs} s")]
+    WriteTimedOut {
+        /// The time-out in seconds.
+        secs: u64,
+    },
+    /// The peer sent too many objects the rules refused (decision-log row 107).
+    #[error("closed after {count} refused objects")]
+    Refusals {
+        /// How many it sent.
+        count: usize,
+    },
+    /// The peer sent too many objects that changed nothing: copies of what this agent holds, each of which
+    /// costs a signature check, or freshness statements, which an honest peer does not send.
+    #[error("closed after {count} objects that changed nothing")]
+    Unchanged {
+        /// How many it sent.
+        count: usize,
+    },
+    /// The peer sent too many objects that changed the state although an object of the same signer had
+    /// changed it before in the session, such as records of its own with a rising `seq`: each costs a full
+    /// change of the agent's state, and an honest peer sends each node's record once.
+    #[error("closed after {count} objects whose signer had already changed the state in this session")]
+    Repeats {
+        /// How many it sent.
+        count: usize,
+    },
+    /// The session went on past its limit: the client's or the server's.
+    #[error("cut after {secs} s")]
+    Cut {
+        /// The limit in seconds.
+        secs: u64,
+    },
+    /// The agent stopped, or dropped the session.
+    #[error("the agent stopped")]
+    Stopped,
+    /// The client's session asked for a signature, which the unauthenticated form never does.
+    #[error("the session asked for a hello signature")]
+    Signature,
+    /// The client's end closed the session: the peer broke the protocol, timed out or closed the stream.
+    #[error("the sync session ended")]
+    Client {
+        /// Why.
+        #[source]
+        source: CloseReason,
+    },
+    /// The server's end closed the session.
+    #[error("the sync session ended")]
+    Server {
+        /// Why.
+        #[source]
+        source: ServerClose,
+    },
+}
+
 const _: () = {
     const fn is_error<T: Error + Send + Sync + 'static>() {}
     is_error::<StateError>();
@@ -291,5 +435,7 @@ const _: () = {
     is_error::<LocalError>();
     is_error::<PskError>();
     is_error::<DeviceError>();
+    is_error::<JoinError>();
     is_error::<AgentError>();
+    is_error::<SyncError>();
 };

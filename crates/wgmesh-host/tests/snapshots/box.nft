@@ -74,7 +74,7 @@ table inet wgmesh {
 
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname != "wgm0" oifname != "wgm0" return
+		iifname != { "wgm0", "wgm-gw0" } oifname != { "wgm0", "wgm-gw0" } return
 		iifname "wgm0" oifname "wgm0" drop
 		ct state related accept
 		ct state established ct direction reply accept

@@ -393,6 +393,7 @@ pub(crate) fn message() -> impl Strategy<Value = Msg> {
         Just(Msg::Ping(wire::Ping {})),
         Just(Msg::Pong(wire::Pong {})),
         notice,
+        Just(Msg::ControlListener(wire::ControlListener {})),
     ]
 }
 

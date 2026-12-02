@@ -5,10 +5,10 @@
 //! availability and for nothing else (section 2.2): what it serves is only what `wgmesh-trust` verified,
 //! and a row of its own database counts for nothing until it verifies again.
 //!
-//! This is the milestone 1 coordinator (section 16.2): the store of section 4.5, the admin socket and the
-//! agent socket of section 11.1, and the distribution of section 4.3 to the clients of those sockets. The
-//! TCP control stream to other nodes, with the listener the agent hands over, is milestone 2; `backup` and
-//! `restore --from-cache` are milestone 5.
+//! This is the coordinator of milestones 1 and 2 (section 16.2): the store of section 4.5, the admin socket
+//! and the agent socket of section 11.1, the distribution of section 4.3 to their clients, and the TCP
+//! control stream of section 4.2 to members and newcomers, on the listener the agent hands over, with the
+//! redemptions of section 3.4. `backup` and `restore --from-cache` are milestone 5.
 //!
 //! | Need | Use |
 //! |---|---|
@@ -20,8 +20,13 @@
 //! | Learn what became of it | [`RosterVerdict`], [`RecordVerdict`], [`FreshnessVerdict`] |
 //! | Run the store on its own task and reach it from others | [`StoreService`], [`StoreOwner`] |
 //! | Know what is served, and what a client lacks | [`Snapshot`], [`Held`], [`Difference`] |
-//! | Serve one client of a socket | [`session::serve`] |
+//! | Judge and keep a newcomer's redemption, and settle it later | [`Store::enrol`], [`Store::sweep`] |
+//! | Serve one client of a socket | [`session::serve_unix`], or [`session::serve`] over any stream |
 //! | Bind a socket with its mode and group, and accept on it | [`listen::bind`], [`listen::serve`] |
+//! | Take the control listener the agent hands over | [`handover::ListenerSlot`], [`handover::judge`] |
+//! | Judge a control stream's `Hello` | [`control::admit`] |
+//! | Serve one control stream over any byte stream, as a simulation does | [`control::serve`] |
+//! | Accept control streams on the listener | [`control::serve_handed_over`], [`control::accept`] |
 //! | Tell systemd the daemon is ready | [`Notifier`] |
 //! | Read the command line | [`config::parse`] |
 //! | Run the whole daemon | [`daemon::run`] |
@@ -36,12 +41,16 @@
 //! - **Compare-and-swap on the roster serial.** Of two rosters submitted for one serial, one is stored and
 //!   the other is answered with `Conflict` and the winner, also across processes ([`Store`]).
 //! - **Nothing received ends the daemon** (section 12.4). A client that misbehaves loses its session; a
-//!   rejected object is a log line, a counter and an audit row.
-//! - **No IP socket.** The coordinator opens Unix sockets only, so its unit can set
-//!   `RestrictAddressFamilies=AF_UNIX` (section 4.2).
+//!   rejected object is a log line and a counter, and an audit row when a local socket sent it. A control
+//!   stream writes no audit row for what it sends, and is closed after 16 refusals (ISSUES #28).
+//! - **No IP socket of its own.** The coordinator opens Unix sockets only, so its unit can set
+//!   `RestrictAddressFamilies=AF_UNIX` (section 4.2); it accepts control streams on the listener the agent
+//!   hands over, and opens no connection.
+//! - **No redemption leaves but on the admin socket.** Nodes are never sent one (section 3.4).
 //! - **Bounded.** Frames are read with the limits of `wgmesh-proto`, the request queue and the number of
-//!   sessions are bounded, every wait has a time-out, and distribution is one latest-wins slot, never a
-//!   queue (section 4.3).
+//!   sessions are bounded, control streams in their handshake have a budget of their own and two per
+//!   source address, every wait has a time-out, and distribution is one latest-wins slot, never a queue
+//!   (section 4.3).
 //! - **Panic-free and unsafe-free.**
 //!
 //! [`TrustState::restore`]: wgmesh_trust::TrustState::restore
@@ -63,14 +72,20 @@ mod snapshot;
 mod store;
 
 pub mod config;
+pub mod control;
 pub mod daemon;
+pub mod handover;
 pub mod listen;
 pub mod session;
 
 pub use error::{
-    ListenError, NotifyError, RunError, ServiceError, SessionError, StoreError, UsageError, chain,
+    ListenError, ListenerRefusal, NotifyError, Refusal, RunError, ServiceError, SessionError, StoreError,
+    UsageError, chain,
 };
 pub use notify::{Notifier, READY, STOPPING};
-pub use service::{Clock, REQUEST_QUEUE, StoreOwner, StoreService, system_clock};
+pub use service::{Clock, REQUEST_QUEUE, SWEEP_INTERVAL, StoreOwner, StoreService, system_clock};
 pub use snapshot::{Difference, Held, Snapshot};
-pub use store::{FreshnessVerdict, Origin, RecordVerdict, Rejected, RosterVerdict, SCHEMA_VERSION, Store};
+pub use store::{
+    EnrolVerdict, FreshnessVerdict, HeldRedemption, Origin, REDEMPTION_HOLD, RecordFate, RecordVerdict,
+    Rejected, RosterVerdict, SCHEMA_VERSION, Settlement, Store,
+};

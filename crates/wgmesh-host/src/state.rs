@@ -1,10 +1,14 @@
-//! The host part of a netmap: what the Linux host configures beside the WireGuard peers (DESIGN.md
-//! sections 7.1, 7.3, 8.3 and 12.2).
+//! The host part of a netmap, and of a newcomer's bootstrap tunnel: what the Linux host configures beside
+//! the WireGuard peers (DESIGN.md sections 3.4, 7.1, 7.3, 8.3 and 12.2).
+
+use std::net::{IpAddr, Ipv6Addr};
 
 use wgmesh_core::{DeviceId, IpNet, Netmap, Route};
-use wgmesh_proto::{Params, inband};
+use wgmesh_proto::{NodeId, Params, Ula, inband};
 
-use crate::filter::{FilterScript, render};
+use crate::filter::{FilterScript, render, render_bootstrap};
+use crate::forwarding::ForwardFlag;
+use crate::plan::RouteSpec;
 
 /// The UDP port of a node's mesh device by default, as a node record states it (DESIGN.md section 8.3).
 pub const DEFAULT_WG_PORT: u16 = 51_821;
@@ -14,6 +18,13 @@ pub const DEFAULT_CONTROL_PORT: u16 = 8765;
 pub const DEFAULT_SYNC_PORT: u16 = 8767;
 /// The DNS port, which a node answers on its loopback interface alone (DESIGN.md section 7.4).
 pub const DNS_PORT: u16 = 53;
+
+/// What nesting adds to a packet on `wgm0`: the WireGuard data header and tag, UDP and IPv6 (DESIGN.md
+/// section 5.6). `wgmesh-core` takes it off the mesh MTU for the TCP limit of the netmap's app routes; the
+/// bootstrap route does the same, and a test holds the two equal.
+const NESTING_OVERHEAD: u16 = 80;
+/// The IPv6 and TCP headers that the TCP limit of an IPv6 route leaves out (DESIGN.md section 5.6).
+const TCP6_HEADERS: u16 = 60;
 
 /// The ports of the implicit infrastructure rules (DESIGN.md sections 8.1 and 8.3) that the netmap does not
 /// carry: the roster's control and sync ports, and the UDP port of this node's own mesh device from its
@@ -104,21 +115,32 @@ impl LinkState {
 /// | Interfaces up, and their addresses | [`Self::links`] | a difference over rtnetlink |
 /// | Routes of the main table | [`Self::routes`] | a difference, under [`ROUTE_PROTOCOL`] |
 /// | Table `inet wgmesh` | [`Self::filter`] | one `nft -f -` transaction |
+/// | Forwarding flags of the interfaces | [`Self::forwarding`] | each read, and written where it differs |
 ///
 /// [`ROUTE_PROTOCOL`]: crate::ROUTE_PROTOCOL
 ///
-/// The forwarding sysctls are read, never written, in milestone M1 (DESIGN.md section 9.2); mesh DNS is
-/// M2. Neither is part of the value yet.
+/// A newcomer, which has no netmap, holds the state of its bootstrap tunnel instead
+/// ([`Self::bootstrap`]), and a member whose netmap has no peer for the coordinator host yet holds the
+/// netmap's state with what the tunnel needs beside it ([`Self::with_bootstrap`]). The tunnel's route is
+/// [`Self::bootstrap_route`], beside the netmap's routes.
+///
+/// Mesh DNS (DESIGN.md section 7.4) is not part of the value yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostState {
     links: Vec<LinkState>,
     routes: Vec<Route>,
+    /// The bootstrap tunnel's route to the coordinator host's app address, when no route of the netmap
+    /// covers it.
+    bootstrap_route: Option<RouteSpec>,
     filter: FilterScript,
+    /// The forwarding flags that must be on, sorted.
+    forwarding: Vec<ForwardFlag>,
 }
 
 impl HostState {
-    /// The host part of a netmap: the interfaces of its devices with their addresses, its routes,
-    /// and the filter that enforces its policy with the implicit rules of DESIGN.md section 8.1.
+    /// The host part of a netmap: the interfaces of its devices with their addresses, its routes, the
+    /// filter that enforces its policy with the implicit rules of DESIGN.md section 8.1, and on a gateway
+    /// the forwarding flags of both interfaces ([`ForwardFlag::wanted_by`]).
     pub fn from_netmap(netmap: &Netmap, params: FilterParams) -> Self {
         let links = [Some(netmap.mesh()), netmap.gateway()]
             .into_iter()
@@ -131,8 +153,48 @@ impl HostState {
         Self {
             links,
             routes: netmap.routes().to_vec(),
+            bootstrap_route: None,
             filter: render(netmap, params),
+            forwarding: ForwardFlag::wanted_by(netmap),
         }
+    }
+
+    /// The host part of a newcomer's bootstrap tunnel (DESIGN.md section 3.4), for a node that has no
+    /// netmap: `wgm0` with the node's app IPv6 address and no IPv4 address, since no roster lists the node
+    /// yet; a route to the coordinator host's app address through `wgm0`, with the MTU and TCP limit of the
+    /// netmap's app routes; and a filter that lets the agent's control stream out to that address and port
+    /// and its replies in, and nothing else on `wgm0` either way ([`BootstrapHost`] has the rules). It
+    /// forwards nothing, so it wants no forwarding flag on.
+    pub fn bootstrap(tunnel: &BootstrapHost) -> Self {
+        Self {
+            links: vec![LinkState {
+                device: DeviceId::Mesh,
+                addresses: vec![IpNet::from(tunnel.address())],
+            }],
+            routes: Vec::new(),
+            bootstrap_route: Some(tunnel.route()),
+            filter: render_bootstrap(tunnel),
+            forwarding: Vec::new(),
+        }
+    }
+
+    /// The state of a netmap, built by [`Self::from_netmap`], with what the bootstrap tunnel needs beside it
+    /// while the netmap has no peer for the coordinator host (DESIGN.md section 3.4, ISSUES #43): the
+    /// tunnel's route, unless a route of the netmap through `wgm0` covers the coordinator host's address,
+    /// as the netmap's app IPv6 route does.
+    ///
+    /// The rest is the netmap's. Its `wgm0` carries the node's app IPv6 address, the tunnel's own, and
+    /// its filter lets the agent's control stream out, since only unprivileged sockets are kept from the
+    /// control port, and the replies in, by the stateful rule (DESIGN.md section 8.3).
+    #[must_use]
+    pub fn with_bootstrap(mut self, tunnel: &BootstrapHost) -> Self {
+        let coordinator = IpAddr::V6(tunnel.coordinator());
+        let covered = self
+            .routes
+            .iter()
+            .any(|route| route.device() == DeviceId::Mesh && route.dst().contains(coordinator));
+        self.bootstrap_route = (!covered).then(|| tunnel.route());
+        self
     }
 
     /// The interfaces: the mesh device, and the spoke device on a gateway.
@@ -141,15 +203,194 @@ impl HostState {
         &self.links
     }
 
-    /// The routes of the main table (DESIGN.md section 7.3).
+    /// The routes of the netmap in the main table (DESIGN.md section 7.3). The bootstrap tunnel's route is
+    /// not among them: [`Self::bootstrap_route`].
     #[inline]
     pub fn routes(&self) -> &[Route] {
         &self.routes
+    }
+
+    /// The destination of the bootstrap tunnel's route, the coordinator host's app address as a /128
+    /// through `wgm0`, when the state holds one beside the netmap's routes ([`Self::bootstrap`],
+    /// [`Self::with_bootstrap`]). It has the MTU and TCP limit of the netmap's app routes.
+    #[inline]
+    pub fn bootstrap_route(&self) -> Option<IpNet> {
+        self.bootstrap_route.map(|route| route.dst)
+    }
+
+    /// Every route of the state as the host compares it: the netmap's, then the bootstrap tunnel's.
+    pub(crate) fn route_specs(&self) -> impl Iterator<Item = RouteSpec> + '_ {
+        self.routes
+            .iter()
+            .map(RouteSpec::from)
+            .chain(self.bootstrap_route)
     }
 
     /// The filter (DESIGN.md section 8.3).
     #[inline]
     pub fn filter(&self) -> &FilterScript {
         &self.filter
+    }
+
+    /// The forwarding flags that must be on (DESIGN.md sections 6.7 and 9.2), sorted: on a gateway both
+    /// flags of `wgm0` and `wgm-gw0`, otherwise none. Every other flag of the host is left alone, but one
+    /// that an earlier state of the same run wanted, which [`LinuxHost::apply`] clears.
+    ///
+    /// [`LinuxHost::apply`]: crate::LinuxHost::apply
+    #[inline]
+    pub fn forwarding(&self) -> &[ForwardFlag] {
+        &self.forwarding
+    }
+}
+
+/// What a newcomer's bootstrap tunnel needs of the host (DESIGN.md section 3.4): the node is an open invite,
+/// or holds no roster yet, and talks to the coordinator host the join token names through `wgm0` alone.
+///
+/// - **Address.** `wgm0` carries the node's app IPv6 address as a /128, and no IPv4 address, which only a
+///   roster gives.
+/// - **Route.** The coordinator host's app IPv6 address as a /128 through `wgm0`, under
+///   [`ROUTE_PROTOCOL`], with the mesh MTU and the TCP limit of the netmap's app IPv6 route.
+/// - **Filter, in.** On `wgm0`, replies to the node's own address pass (the stateful rule of DESIGN.md
+///   section 8.1); IPv4 and everything else is dropped.
+/// - **Filter, out.** On `wgm0`, TCP to the coordinator host's address and control port passes unless an
+///   unprivileged user's socket sent it; everything else is dropped.
+/// - **Filter, forward.** Nothing passes in or out through `wgm0`.
+///
+/// Everything not on `wgm0` is left to ufw, as the netmap's table leaves it. Packets without a socket, the
+/// resets and acknowledgements the kernel sends for a closed stream, pass to the control port as they do
+/// in the netmap's table: only the agent's sockets can have opened a stream there, and a reset the kernel
+/// keeps back leaves the coordinator's half of each closed attempt open until it times out.
+///
+/// [`ROUTE_PROTOCOL`]: crate::ROUTE_PROTOCOL
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootstrapHost {
+    ula: Ula,
+    me: NodeId,
+    coordinator: NodeId,
+    mtu: u16,
+    control_port: u16,
+}
+
+impl BootstrapHost {
+    /// The tunnel of node `me` to the coordinator host `coordinator`, in the mesh whose ULA prefix is
+    /// `ula`, under the roster parameters `params` if the node holds a roster, and the defaults otherwise:
+    /// the least mesh MTU, [`Params::MIN_MTU`], and [`DEFAULT_CONTROL_PORT`].
+    pub fn new(ula: Ula, me: NodeId, coordinator: NodeId, params: Option<&Params>) -> Self {
+        Self {
+            ula,
+            me,
+            coordinator,
+            mtu: params.map_or(Params::MIN_MTU, Params::mtu),
+            control_port: params.map_or(DEFAULT_CONTROL_PORT, Params::control_port),
+        }
+    }
+
+    /// The mesh's ULA prefix.
+    #[inline]
+    pub const fn ula(&self) -> Ula {
+        self.ula
+    }
+
+    /// This node, the invite's node id.
+    #[inline]
+    pub const fn me(&self) -> NodeId {
+        self.me
+    }
+
+    /// This node's app IPv6 address, which `wgm0` carries.
+    #[inline]
+    pub const fn address(&self) -> Ipv6Addr {
+        self.ula.app(self.me)
+    }
+
+    /// The coordinator host's app IPv6 address, which the route and the filter name.
+    #[inline]
+    pub const fn coordinator(&self) -> Ipv6Addr {
+        self.ula.app(self.coordinator)
+    }
+
+    /// The mesh MTU, which the route carries.
+    #[inline]
+    pub const fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    /// The TCP maximum segment size the route advertises: the mesh MTU less the nesting and the IPv6 and
+    /// TCP headers, as on the netmap's app IPv6 route (DESIGN.md section 5.6).
+    #[inline]
+    pub const fn advmss(&self) -> u16 {
+        self.mtu
+            .saturating_sub(NESTING_OVERHEAD)
+            .saturating_sub(TCP6_HEADERS)
+    }
+
+    /// The TCP port of the coordinator's control listener.
+    #[inline]
+    pub const fn control_port(&self) -> u16 {
+        self.control_port
+    }
+
+    /// The route to the coordinator host: its app address as a /128 through `wgm0`, with the mesh MTU and
+    /// the TCP limit of an app IPv6 route of the netmap.
+    fn route(&self) -> RouteSpec {
+        RouteSpec {
+            dst: IpNet::from(self.coordinator()),
+            device: Some(DeviceId::Mesh),
+            src: None,
+            mtu: Some(self.mtu),
+            advmss: Some(self.advmss()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wgmesh_proto::MeshId;
+
+    use super::*;
+
+    fn node(id: u32) -> NodeId {
+        NodeId::try_from(id).unwrap()
+    }
+
+    fn tunnel() -> BootstrapHost {
+        let ula = Ula::from_mesh_id(&MeshId::from_bytes([7; 32]));
+        BootstrapHost::new(ula, node(30), node(1), None)
+    }
+
+    #[test]
+    fn the_bootstrap_state_holds_the_own_address_and_the_route_to_the_coordinator_host_alone() {
+        let tunnel = tunnel();
+        let state = HostState::bootstrap(&tunnel);
+        let [link] = state.links() else {
+            panic!("{state:?}");
+        };
+        assert_eq!(link.device(), DeviceId::Mesh);
+        assert_eq!(link.addresses(), [IpNet::from(tunnel.address())]);
+        assert_eq!(state.routes(), []);
+        let routes: Vec<RouteSpec> = state.route_specs().collect();
+        assert_eq!(
+            routes,
+            [RouteSpec {
+                dst: IpNet::from(tunnel.coordinator()),
+                device: Some(DeviceId::Mesh),
+                src: None,
+                mtu: Some(1280),
+                advmss: Some(1140),
+            }]
+        );
+        assert_eq!(state.bootstrap_route(), Some(IpNet::from(tunnel.coordinator())));
+        assert_eq!(state.forwarding(), []);
+        assert!(tunnel.address().segments()[7] == 30 && tunnel.coordinator().segments()[7] == 1);
+    }
+
+    #[test]
+    fn before_a_roster_the_tunnel_takes_the_least_mesh_mtu_and_the_default_control_port() {
+        let tunnel = tunnel();
+        assert_eq!(
+            (tunnel.mtu(), tunnel.control_port()),
+            (Params::MIN_MTU, DEFAULT_CONTROL_PORT)
+        );
+        assert_eq!(tunnel.advmss(), Params::MIN_MTU - 140);
     }
 }

@@ -1,6 +1,7 @@
 //! The framing of the control and sync streams and the `Envelope` codec (DESIGN.md sections 4.2 and 13.3):
 //! round trips under arbitrary chunking, hostile streams, both sides of the frame limit and of the object
-//! limit, and messages this version does not know.
+//! limit, and messages this version does not know; and the messages of the agent's local socket, which share
+//! the framing (section 13.6), under arbitrary bytes.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -651,6 +652,47 @@ fn an_envelope_without_a_known_message_is_reported_as_such() {
     assert_eq!(out, [9]);
 }
 
+/// The envelope as a receiver that predates the control listener reads it, cut to the one message this test
+/// needs: it knows no field 14.
+#[derive(Clone, PartialEq, Message)]
+struct OldEnvelope {
+    /// The message.
+    #[prost(oneof = "OldMsg", tags = "10")]
+    msg: Option<OldMsg>,
+}
+
+/// The messages of [`OldEnvelope`].
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum OldMsg {
+    /// `Ping`.
+    #[prost(message, tag = "10")]
+    Ping(wire::Ping),
+}
+
+#[test]
+fn a_control_listener_is_a_frame_without_a_message_to_a_receiver_that_predates_it() -> TestResult {
+    // Field 14, an empty message: the frame the agent on the coordinator host sends (DESIGN.md section 4.2).
+    let body = [0x72, 0x00];
+    let listener = Msg::ControlListener(wire::ControlListener {});
+    assert_eq!(frame_of(listener.clone()), [&prefix(2)[..], &body].concat());
+    assert_eq!(decode_envelope(&body)?, listener);
+
+    // An older receiver finds no message it knows in the frame, counts it and reads on: the next frame of
+    // the stream is its own again.
+    let mut stream = frame_of(listener);
+    stream.extend(frame_of(Msg::Ping(wire::Ping {})));
+    let frames = feed(&mut FrameDecoder::new(), &[&stream])?;
+    let old: Vec<_> = frames
+        .iter()
+        .map(|frame| OldEnvelope::decode(frame.as_slice()).map(|envelope| envelope.msg))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(old, [None, Some(OldMsg::Ping(wire::Ping {}))]);
+
+    // This version reads the number after its last in the same way.
+    assert_eq!(decode_envelope(&[0x7A, 0x00]), Err(FrameError::NoMessage));
+    Ok(())
+}
+
 #[test]
 fn an_unknown_field_beside_a_known_message_is_skipped() -> TestResult {
     // A ping, then field 99.
@@ -867,6 +909,27 @@ proptest! {
             }
             Err(FrameError::Malformed | FrameError::NoMessage) => {}
             Err(other) => prop_assert!(false, "{other:?}"),
+        }
+    }
+
+    #[test]
+    fn any_bytes_are_a_local_request_or_reply_or_an_error(
+        body in common::bytes(400),
+        inner in common::bytes(80),
+    ) {
+        // Field 6 of either message, the join request and its answer, around arbitrary bytes, and bytes that
+        // are anything at all.
+        let mut join = vec![0x32, u8::try_from(inner.len()).expect("short")];
+        join.extend(&inner);
+        for bytes in [&body, &join] {
+            if let Ok(request) = wire::LocalRequest::decode(bytes.as_slice()) {
+                let again = wire::LocalRequest::decode(request.encode_to_vec().as_slice()).ok();
+                prop_assert_eq!(again, Some(request));
+            }
+            if let Ok(reply) = wire::LocalReply::decode(bytes.as_slice()) {
+                let again = wire::LocalReply::decode(reply.encode_to_vec().as_slice()).ok();
+                prop_assert_eq!(again, Some(reply));
+            }
         }
     }
 

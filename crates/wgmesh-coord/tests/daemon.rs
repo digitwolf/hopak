@@ -1,6 +1,6 @@
-//! The whole daemon on sockets in a temporary directory (DESIGN.md sections 4.5, 11.1 and 15.1): readiness,
-//! socket modes, the peer check of the agent socket, a roster submitted on the admin socket and pushed to
-//! the agent, and a clean stop.
+//! The whole daemon on sockets in a temporary directory (DESIGN.md sections 4.2, 4.5, 11.1 and 15.1):
+//! readiness, socket modes, the peer check of the agent socket, a roster submitted on the admin socket and
+//! pushed to the agent, the control listener the agent hands over, and a clean stop.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -10,19 +10,22 @@
 
 mod common;
 
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{TestResult, anchor, db, mesh, now, signed_roster};
+use common::{
+    TestResult, anchor, db, framed, listener, mesh, now, port_of, roster_on, send_with, signed_roster,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use wgmesh_coord::daemon::{self, Daemon};
 use wgmesh_coord::listen::{ADMIN_MODE, AGENT_MODE, Peer, SocketSpec};
 use wgmesh_coord::session::{SessionLimits, Socket};
-use wgmesh_coord::{Notifier, Store};
+use wgmesh_coord::{Notifier, Origin, Store};
 use wgmesh_proto::frame::{FrameDecoder, decode_envelope, encode};
 use wgmesh_proto::wire::envelope::Msg;
 use wgmesh_proto::wire::{self, Envelope};
@@ -56,7 +59,7 @@ fn settings(dir: &Path, agent_uid: u32) -> Daemon {
         limits: SessionLimits::default(),
         request_timeout: WAIT,
         notifier: Some(Notifier::Path(dir.join("notify"))),
-        clock,
+        clock: clock.into(),
     }
 }
 
@@ -240,6 +243,88 @@ async fn a_daemon_without_a_mesh_serves_and_answers_a_submission_with_a_notice()
     assert!(notice.text.contains("no mesh"), "{notice:?}");
     stop.send(()).unwrap();
     running.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_daemon_keeps_the_agents_control_listener_across_reconnects_and_serves_streams_on_it()
+-> TestResult {
+    let dir = tempfile::tempdir()?;
+    let first = listener(0);
+    let port = port_of(&first);
+    let mut store = Store::open(db(dir.path()), now())?;
+    store.init_mesh(mesh(), anchor(), now())?;
+    store.submit_roster(roster_on(port), Origin::AdminSocket, now())?;
+    drop(store);
+    let mut daemon = settings(dir.path(), my_uid(dir.path()));
+    daemon.notifier = None;
+    let agent_path = daemon.agent.path.clone();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running = tokio::spawn(daemon::run(daemon, async {
+        drop(stopped.await);
+    }));
+    let mut agent = loop {
+        if let Ok(stream) = UnixStream::connect(&agent_path).await {
+            break stream;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let mut frames = FrameDecoder::new();
+    send_with(
+        &agent,
+        Msg::ControlListener(wire::ControlListener {}),
+        &[first.as_fd()],
+    );
+    assert_eq!(
+        next(&mut agent, &mut frames).await,
+        Some(Msg::Ack(wire::Ack { stored: None }))
+    );
+    drop(first);
+
+    // The agent reconnects and hands over another: the coordinator holds the first still.
+    drop(agent);
+    let mut agent = UnixStream::connect(&agent_path).await?;
+    let mut frames = FrameDecoder::new();
+    let second = listener(port);
+    send_with(
+        &agent,
+        Msg::ControlListener(wire::ControlListener {}),
+        &[second.as_fd()],
+    );
+    let Some(Msg::Notice(notice)) = next(&mut agent, &mut frames).await else {
+        panic!("a second listener is refused");
+    };
+    assert!(
+        notice.text.contains("holds a control listener already"),
+        "{notice:?}"
+    );
+    drop(second);
+
+    // A stream on the control port reaches a control session, which refuses a hello from [::1].
+    let mut stream = tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).await?;
+    let hello = wire::Hello {
+        cap: 1,
+        mesh_id: mesh().into(),
+        node_id: 3,
+        heads: None,
+        nonce_c: vec![1; 32],
+    };
+    stream.write_all(&framed(Msg::Hello(hello))).await?;
+    let mut answer = Vec::new();
+    tokio::time::timeout(WAIT, stream.read_to_end(&mut answer)).await??;
+    let frame = FrameDecoder::new()
+        .next_frame(&mut answer.as_slice())?
+        .expect("one frame");
+    assert!(matches!(decode_envelope(&frame)?, Msg::Notice(notice) if notice.text.contains("app address")));
+
+    stop.send(()).unwrap();
+    running.await??;
+    // The listener went with the daemon.
+    assert!(
+        tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port))
+            .await
+            .is_err()
+    );
     Ok(())
 }
 

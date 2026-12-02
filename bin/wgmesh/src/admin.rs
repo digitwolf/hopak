@@ -13,23 +13,32 @@
 //!
 //! Signing happens in this process only. The daemons never load the authority key.
 
+use std::fmt;
 use std::io::Write;
+use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use wgmesh_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use wgmesh_proto::{
-    Endpoint, MeshId, NodeId, NodeRecord, NoticeCode, Roles, Roster, Serial, SigPublicKey, WgPublicKey,
+    Endpoint, Member, MeshId, NodeId, NodeRecord, NoticeCode, Roles, Roster, RosterHash, Serial,
+    SigPublicKey, WgPublicKey,
 };
 use wgmesh_trust::{AuthoritySecretKey, Psk, Signed, WgSecretKey, roster_hash};
-use wgmeshd::{LocalClient, random, wall_now};
+use wgmeshd::text::hex;
+use wgmeshd::{LocalClient, random};
 use zeroize::Zeroize;
 
-use crate::args::{InitArgs, Paths, RevokeArgs, SignArgs, SpokeAddArgs, SpokeRenewArgs, SpokeRmArgs};
+use crate::args::{
+    InitArgs, NodeSetArgs, Paths, RevokeArgs, SignArgs, SpokeAddArgs, SpokeRenewArgs, SpokeRmArgs,
+};
 use crate::authority::{AdminDir, PassphraseSource};
 use crate::coord::CoordClient;
-use crate::roster::{self, Base};
+use crate::roster::{self, Base, Removed};
+use crate::runner::{Clock, Random, Runner};
 use crate::stock::{self, StockConfig};
+use crate::untrusted::printable;
 
 /// The prompt for the passphrase of the authority key.
 const PROMPT: &str = "passphrase of the authority key: ";
@@ -49,9 +58,15 @@ async fn hand_to_agent(agent: &mut LocalClient, signed: &wire::Signed, serial: S
         })) if held == serial.get() => Ok(()),
         Some(Reply::Ack(ack)) => bail!("the local agent answered roster {serial} with {ack:?}"),
         Some(Reply::Notice(notice)) if notice.code == u32::from(NoticeCode::StoreUnwritable) => {
-            bail!("the local agent could not keep roster {serial}: {}", notice.text)
+            bail!(
+                "the local agent could not keep roster {serial}: {}",
+                printable(&notice.text)
+            )
         }
-        Some(Reply::Notice(notice)) => bail!("the local agent refused roster {serial}: {}", notice.text),
+        Some(Reply::Notice(notice)) => bail!(
+            "the local agent refused roster {serial}: {}",
+            printable(&notice.text)
+        ),
         other => bail!("the local agent answered roster {serial} with {other:?}"),
     }
 }
@@ -137,7 +152,8 @@ async fn submit_to_coordinator(
     }
 }
 
-/// Writes the coordinator's part of the report (step 4).
+/// Writes the coordinator's part of the report (step 4). Its text is escaped: a coordinator that lies could
+/// otherwise print lines of its own, such as a forged token line ahead of the real one.
 fn report_coordinator(out: &mut impl Write, verdict: &CoordVerdict, serial: Serial) -> anyhow::Result<()> {
     match verdict {
         CoordVerdict::Accepted => writeln!(out, "coordinator: holds roster {serial}")?,
@@ -151,66 +167,46 @@ fn report_coordinator(out: &mut impl Write, verdict: &CoordVerdict, serial: Seri
             "coordinator: lost the compare-and-swap; it holds roster {}",
             held.map_or_else(|| "that does not verify".to_owned(), |held| held.to_string())
         )?,
-        CoordVerdict::Refused(text) => writeln!(out, "coordinator: refused roster {serial}: {text}")?,
+        CoordVerdict::Refused(text) => {
+            writeln!(out, "coordinator: refused roster {serial}: {}", printable(text))?;
+        }
         CoordVerdict::Unreachable(text) => writeln!(
             out,
-            "coordinator: unreachable ({text}); the local agent holds roster {serial} and sends it to the \
-             coordinator when it is back"
+            "coordinator: unreachable ({}); the local agent holds roster {serial} and sends it to the \
+             coordinator when it is back",
+            printable(text)
         )?,
     }
     Ok(())
 }
 
 /// An open admin change: the agent's connection, the unsealed authority key and the verified base.
-struct Session {
+pub(crate) struct Session {
     agent: LocalClient,
     admin: AdminDir,
-    authority: AuthoritySecretKey,
-    mesh: MeshId,
+    pub(crate) authority: AuthoritySecretKey,
+    pub(crate) mesh: MeshId,
     me: NodeId,
-    base: Base,
+    pub(crate) base: Base,
+    /// The `Head`s the local agent exchanged with other agent nodes, read after the base.
+    heads: PeerHeads,
+    /// The wall clock every roster of this change is signed at.
+    pub(crate) clock: Clock,
 }
 
 impl Session {
-    /// Step 1: connects to the agent, unseals the authority key and verifies the agent's roster.
-    async fn open(paths: &Paths, sign: &SignArgs, out: &mut impl Write) -> anyhow::Result<Self> {
-        let mut agent = LocalClient::connect(&paths.agent_socket)
-            .await
-            .context("the local agent is not reachable")?;
-        let (mesh, update) = fetch(&mut agent).await?;
-        let Some((mesh, me)) = mesh else {
-            bail!("the local agent belongs to no mesh yet: run wgmesh admin init");
-        };
-        let admin = AdminDir::new(&paths.admin_dir);
-        let passphrase = PassphraseSource::from_option(sign.passphrase_file.clone()).read(PROMPT, false)?;
-        let authority = admin.open_key(&passphrase)?;
-        let mut base = Base::verify(mesh, authority.public_key(), update)?;
-        let held = base.roster().serial();
-        if let Some((serial, signed)) =
-            hand_again(&mut agent, &admin, mesh, authority.public_key(), held, out).await?
-        {
-            let (_, update) = fetch(&mut agent).await?;
-            base = Base::verify(mesh, authority.public_key(), update)?;
-            let verdict = submit_to_coordinator(paths, &signed, serial, mesh, authority.public_key()).await;
-            report_coordinator(out, &verdict, serial)?;
-        }
-        let others = base
-            .roster()
-            .members()
-            .iter()
-            .filter(|member| member.node_id() != me)
-            .count();
-        if others > 0 && !sign.force {
-            bail!(
-                "the roster lists {others} other agent node(s), and in milestone 1 this agent exchanges no \
-                 head with them, so the base may be stale (DESIGN.md section 4.6): run again with --force"
-            );
-        }
-        writeln!(
-            out,
-            "base: roster {} from the local agent",
-            base.roster().serial()
-        )?;
+    /// Step 1: connects to the agent, unseals the authority key and verifies the agent's roster, then reads
+    /// which `Head`s the agent exchanged with other agent nodes.
+    pub(crate) async fn open(
+        paths: &Paths,
+        sign: &SignArgs,
+        out: &mut impl Write,
+        clock: Clock,
+    ) -> anyhow::Result<Self> {
+        let (mut agent, admin, authority, mesh, me) =
+            connect_and_unseal(paths, sign.passphrase_file.clone()).await?;
+        let base = load_base(&mut agent, paths, &admin, &authority, mesh, out).await?;
+        let heads = PeerHeads::read_for(paths, base.roster(), me).await;
         Ok(Self {
             agent,
             admin,
@@ -218,7 +214,46 @@ impl Session {
             mesh,
             me,
             base,
+            heads,
+            clock,
         })
+    }
+
+    /// Step 1 again, with the key already unsealed: a new connection to the agent and its roster verified
+    /// once more, for a change signed long after [`Self::open`], such as the confirmation at the end of an
+    /// invite's wait.
+    pub(crate) async fn reload(
+        &mut self,
+        paths: &Paths,
+        sign: &SignArgs,
+        out: &mut impl Write,
+    ) -> anyhow::Result<()> {
+        let mut agent = LocalClient::connect(&paths.agent_socket)
+            .await
+            .context("the local agent is not reachable")?;
+        let base = load_base(&mut agent, paths, &self.admin, &self.authority, self.mesh, out).await?;
+        self.agent = agent;
+        self.base = base;
+        self.heads = PeerHeads::read_for(paths, self.base.roster(), self.me).await;
+        self.fresh_enough(sign)
+    }
+
+    /// The stale-base check of section 4.6, before anything is signed: a base that lists other agent nodes
+    /// wants `--force` while the local agent has received no `Head` from any of them since it started, or
+    /// while one of them announced a roster the base is not ([`PeerHeads::stale`]).
+    pub(crate) fn fresh_enough(&self, sign: &SignArgs) -> anyhow::Result<()> {
+        if sign.force {
+            return Ok(());
+        }
+        if let Some(stale) = self.heads.stale(self.base.roster(), self.me) {
+            bail!("{stale}: {}", stale.advice());
+        }
+        Ok(())
+    }
+
+    /// The roster that follows the base once `message` holds its edits, not yet signed.
+    pub(crate) fn successor(&self, message: wire::Roster) -> anyhow::Result<Roster> {
+        roster::successor(self.base.roster(), message, self.clock.now())
     }
 
     /// Step 2: signs base + 1 with the edits of `message` and hands it to the local agent.
@@ -227,9 +262,33 @@ impl Session {
         message: wire::Roster,
         out: &mut impl Write,
     ) -> anyhow::Result<(Roster, wire::Signed)> {
-        let roster = roster::successor(self.base.roster(), message, wall_now())?;
+        let roster = self.successor(message)?;
+        let signed = self.sign_roster(&roster, out).await?;
+        Ok((roster, signed))
+    }
+
+    /// Step 2 for a roster [`Self::successor`] made: [`Self::sign_and_record`], then
+    /// [`Self::hand_signed`].
+    pub(crate) async fn sign_roster(
+        &mut self,
+        roster: &Roster,
+        out: &mut impl Write,
+    ) -> anyhow::Result<wire::Signed> {
+        let signed = self.sign_and_record(roster, out)?;
+        self.hand_signed(&signed, roster.serial(), out).await?;
+        Ok(signed)
+    }
+
+    /// The first half of step 2: refuses a serial `last-signed` holds with other content, signs, and
+    /// records the roster in `last-signed`. From here on the roster exists: the next admin command hands it
+    /// to the agent again if the agent did not take it.
+    pub(crate) fn sign_and_record(
+        &mut self,
+        roster: &Roster,
+        out: &mut impl Write,
+    ) -> anyhow::Result<wire::Signed> {
         let serial = roster.serial();
-        let hash = roster_hash(&roster);
+        let hash = roster_hash(roster);
         if let Some((last, last_hash)) = self.admin.last_signed()?
             && serial <= last
             && hash != last_hash
@@ -240,38 +299,431 @@ impl Session {
                 self.base.roster().serial()
             );
         }
-        let signed = self.authority.sign(&roster).into_wire();
+        let signed = self.authority.sign(roster).into_wire();
         self.admin.record_signed(serial, hash, &signed)?;
         writeln!(out, "signed: roster {serial}")?;
-        hand_to_agent(&mut self.agent, &signed, serial).await?;
+        Ok(signed)
+    }
+
+    /// The second half of step 2: hands a roster signed here to the local agent.
+    pub(crate) async fn hand_signed(
+        &mut self,
+        signed: &wire::Signed,
+        serial: Serial,
+        out: &mut impl Write,
+    ) -> anyhow::Result<()> {
+        hand_to_agent(&mut self.agent, signed, serial).await?;
         writeln!(out, "agent: holds roster {serial}")?;
-        Ok((roster, signed))
+        Ok(())
     }
 
     /// Steps 3 and 4.
-    async fn finish(
+    pub(crate) async fn finish(
         &self,
         paths: &Paths,
         signed: &wire::Signed,
         serial: Serial,
         out: &mut impl Write,
     ) -> anyhow::Result<CoordVerdict> {
+        self.finish_saying(paths, signed, serial, devices_behind, out)
+            .await
+    }
+
+    /// Steps 3 and 4, with `behind` for the line about an agent whose devices did not take the roster: what
+    /// the owner of this change needs to know then, such as that a removed peer may still be installed
+    /// ([`devices_behind`]).
+    pub(crate) async fn finish_saying(
+        &self,
+        paths: &Paths,
+        signed: &wire::Signed,
+        serial: Serial,
+        behind: fn(&serde_json::Value, Serial) -> Option<String>,
+        out: &mut impl Write,
+    ) -> anyhow::Result<CoordVerdict> {
         // The agent answers once its devices took the roster or failed to; a failure is retried, and the
-        // owner of a `spoke rm` or a `revoke` needs to know that the peer may still be installed.
+        // owner of the change needs to know what it leaves in place until then.
         if let Ok(status) = crate::status::fetch(&paths.agent_socket).await
-            && let Some(line) = devices_behind(&status, serial)
+            && let Some(line) = behind(&status, serial)
         {
             writeln!(out, "{line}")?;
         }
         let verdict =
             submit_to_coordinator(paths, signed, serial, self.mesh, self.authority.public_key()).await;
         report_coordinator(out, &verdict, serial)?;
-        writeln!(
-            out,
-            "peers: no other agent node answers with roster {serial} (milestone 1 has none)"
-        )?;
+        let roster = Roster::from_payload(signed.payload.clone()).context("the roster signed here")?;
+        writeln!(out, "{}", self.peers_answer(paths, &roster).await)?;
         Ok(verdict)
     }
+
+    /// The peers' part of step 4: how many other agent nodes of `roster` announce it in their `Head`. The
+    /// agent sent its `Head` at once to every peer with a live session (section 4.6, step 2), and each of
+    /// them syncs and announces the roster it took, so the answer waits up to [`ANSWER_WAIT`] for the peers
+    /// that were live when the change began, and for no other. It looks first after [`ANSWER_LOOK`]: a
+    /// look at once would race the peers' answers.
+    async fn peers_answer(&self, paths: &Paths, roster: &Roster) -> String {
+        let others = other_nodes(roster, self.me);
+        if others.is_empty() {
+            return "peers: the roster lists no other agent node".to_owned();
+        }
+        let awaited: Vec<NodeId> = self.heads.live().filter(|node| others.contains(node)).collect();
+        let deadline = tokio::time::Instant::now() + ANSWER_WAIT;
+        let heads = loop {
+            if !awaited.is_empty() {
+                tokio::time::sleep(ANSWER_LOOK).await;
+            }
+            let heads = PeerHeads::read(paths).await;
+            let all = awaited.iter().all(|node| heads.announces(*node, roster));
+            if all || tokio::time::Instant::now() >= deadline {
+                break heads;
+            }
+        };
+        let answered = others
+            .iter()
+            .filter(|node| heads.announces(**node, roster))
+            .count();
+        format!(
+            "peers: {answered} of {} other agent node(s) announce roster {}",
+            others.len(),
+            roster.serial()
+        )
+    }
+}
+
+/// How long step 4 waits for the peers that were live to announce the new roster.
+const ANSWER_WAIT: Duration = Duration::from_secs(3);
+/// How often it looks.
+const ANSWER_LOOK: Duration = Duration::from_millis(250);
+
+/// The first part of step 1: a connection to the local agent, the mesh and node id it holds, and the
+/// authority key unsealed with the passphrase. Its public key is kept beside it, for the commands that sign
+/// nothing ([`read_base`]).
+async fn connect_and_unseal(
+    paths: &Paths,
+    passphrase_file: Option<PathBuf>,
+) -> anyhow::Result<(LocalClient, AdminDir, AuthoritySecretKey, MeshId, NodeId)> {
+    let mut agent = LocalClient::connect(&paths.agent_socket)
+        .await
+        .context("the local agent is not reachable")?;
+    let (mesh, _) = fetch(&mut agent).await?;
+    let Some((mesh, me)) = mesh else {
+        bail!("the local agent belongs to no mesh yet: run wgmesh admin init");
+    };
+    let admin = AdminDir::new(&paths.admin_dir);
+    let passphrase = PassphraseSource::from_option(passphrase_file).read(PROMPT, false)?;
+    let authority = admin.open_key(&passphrase)?;
+    admin.keep_public_key(authority.public_key())?;
+    Ok((agent, admin, authority, mesh, me))
+}
+
+/// The authority's public key for a command that signs nothing: the one kept beside the sealed key, or, in
+/// an admin directory from before it was kept there, the sealed key's, which is then kept, so that the
+/// passphrase is asked for once (decision-log row 121).
+fn kept_public_key(
+    admin: &AdminDir,
+    passphrase_file: Option<PathBuf>,
+    out: &mut impl Write,
+) -> anyhow::Result<SigPublicKey> {
+    if let Some(key) = admin.public_key()? {
+        return Ok(key);
+    }
+    let passphrase = PassphraseSource::from_option(passphrase_file).read(PROMPT, false)?;
+    let key = admin.open_key(&passphrase)?.public_key();
+    admin.keep_public_key(key)?;
+    writeln!(
+        out,
+        "admin: kept the authority's public key in {}; policy check and plan read it from now on, without \
+         the passphrase",
+        admin.public_key_path().display()
+    )?;
+    Ok(key)
+}
+
+/// The members of `roster` besides `me`: the other agent nodes of section 4.6.
+fn other_nodes(roster: &Roster, me: NodeId) -> Vec<NodeId> {
+    roster
+        .members()
+        .iter()
+        .map(Member::node_id)
+        .filter(|node| *node != me)
+        .collect()
+}
+
+/// One other agent node as the local agent's gossip shows it (decision-log row 131).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeerHead {
+    node: NodeId,
+    /// Its name in the agent's roster, as the agent wrote it.
+    name: Option<String>,
+    /// Whether its WireGuard session is live, so that the agent sends it its `Head`.
+    live: bool,
+    /// The serial and the hash, in hex, of the last `Head` the agent received from it since it started.
+    head: Option<(Serial, String)>,
+}
+
+/// The `Head`s the local agent exchanged with other agent nodes since it started, as its status shows them
+/// (`gossip.peers`, decision-log row 131): the evidence of the stale-base check of DESIGN.md section 4.6. A
+/// status that cannot be read, or shows no gossip, shows no `Head`, so the check then wants `--force`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerHeads(Vec<PeerHead>);
+
+impl PeerHeads {
+    /// What the status document `status` shows. An entry it cannot read is left out.
+    pub fn from_status(status: &serde_json::Value) -> Self {
+        let peers = status
+            .get("gossip")
+            .and_then(|gossip| gossip.get("peers"))
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        Self(peers.iter().filter_map(PeerHead::from_status).collect())
+    }
+
+    /// The local agent's, for a change built on `base`: none when `base` lists no other agent node, which
+    /// needs no `Head`, so that a hub alone reads no status.
+    async fn read_for(paths: &Paths, base: &Roster, me: NodeId) -> Self {
+        if other_nodes(base, me).is_empty() {
+            return Self::default();
+        }
+        Self::read(paths).await
+    }
+
+    /// The local agent's, or none when its status cannot be read.
+    async fn read(paths: &Paths) -> Self {
+        crate::status::fetch(&paths.agent_socket)
+            .await
+            .map(|status| Self::from_status(&status))
+            .unwrap_or_default()
+    }
+
+    /// Why a change built on `base` may be stale (DESIGN.md section 4.6), or `None`: the base lists other
+    /// agent nodes and the agent received a `Head` from none of them since it started, or one of them
+    /// announced a higher serial than the base's, or another roster of its serial. A `Head` of a node the
+    /// base does not list counts for nothing.
+    pub fn stale(&self, base: &Roster, me: NodeId) -> Option<StaleBase> {
+        let others = other_nodes(base, me);
+        if others.is_empty() {
+            return None;
+        }
+        let hash = hex(roster_hash(base).as_bytes());
+        let heard: Vec<(&PeerHead, Serial, &str)> = self
+            .0
+            .iter()
+            .filter(|peer| others.contains(&peer.node))
+            .filter_map(|peer| {
+                peer.head
+                    .as_ref()
+                    .map(|(serial, hash)| (peer, *serial, hash.as_str()))
+            })
+            .collect();
+        let newer = heard.iter().find(|(_, serial, theirs)| {
+            *serial > base.serial() || (*serial == base.serial() && !theirs.eq_ignore_ascii_case(&hash))
+        });
+        if let Some((peer, serial, _)) = newer {
+            return Some(StaleBase::Announced {
+                name: peer.name.clone(),
+                node: peer.node,
+                serial: *serial,
+                base: base.serial(),
+            });
+        }
+        heard
+            .is_empty()
+            .then_some(StaleBase::NoHead { others: others.len() })
+    }
+
+    /// The nodes whose sessions are live.
+    fn live(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.0.iter().filter(|peer| peer.live).map(|peer| peer.node)
+    }
+
+    /// Whether `node`'s last `Head` names `roster`.
+    fn announces(&self, node: NodeId, roster: &Roster) -> bool {
+        let hash = hex(roster_hash(roster).as_bytes());
+        self.0.iter().any(|peer| {
+            peer.node == node
+                && peer.head.as_ref().is_some_and(|(serial, theirs)| {
+                    *serial == roster.serial() && theirs.eq_ignore_ascii_case(&hash)
+                })
+        })
+    }
+}
+
+impl PeerHead {
+    /// One entry of `gossip.peers`.
+    fn from_status(peer: &serde_json::Value) -> Option<Self> {
+        let node = peer.get("node_id")?.as_u64()?;
+        let node = NodeId::try_from(u16::try_from(node).ok()?).ok()?;
+        let received = peer.get("head_received_at").is_some_and(|at| !at.is_null());
+        let head = received
+            .then(|| {
+                let serial = peer.get("serial")?.as_u64()?;
+                let hash = peer.get("hash")?.as_str()?;
+                Some((Serial::from(serial), hash.to_owned()))
+            })
+            .flatten();
+        Some(Self {
+            node,
+            name: peer
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            live: peer.get("live").and_then(serde_json::Value::as_bool) == Some(true),
+            head,
+        })
+    }
+}
+
+/// Why a base may be stale (DESIGN.md section 4.6): a signing command then wants `--force`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleBase {
+    /// The base lists `others` other agent nodes, and the local agent received a `Head` from none of them
+    /// since it started.
+    NoHead {
+        /// How many.
+        others: usize,
+    },
+    /// An agent node the base lists announced roster `serial`, above the base's, or another roster of its
+    /// serial.
+    Announced {
+        /// Its name, as the local agent's status gives it.
+        name: Option<String>,
+        /// Its node id.
+        node: NodeId,
+        /// The serial it announced.
+        serial: Serial,
+        /// The base's serial.
+        base: Serial,
+    },
+}
+
+impl StaleBase {
+    /// What to do about it.
+    pub const fn advice(&self) -> &'static str {
+        match self {
+            Self::NoHead { .. } => {
+                "run again once the local agent has received a Head from one of them, which a peer with a \
+                 live session sends at least every 60 s, also after this agent restarted (wgmesh status \
+                 shows its gossip), or with --force"
+            }
+            Self::Announced { .. } => "the local agent syncs with it: run again in a moment, or with --force",
+        }
+    }
+}
+
+impl fmt::Display for StaleBase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoHead { others } => write!(
+                f,
+                "the roster lists {others} other agent node(s), and the local agent has received no Head \
+                 from any of them since it started, so the base may be stale (DESIGN.md section 4.6)"
+            ),
+            Self::Announced {
+                name,
+                node,
+                serial,
+                base,
+            } => {
+                let name = name
+                    .as_deref()
+                    .map_or_else(|| "a node".to_owned(), |name| format!("\"{}\"", printable(name)));
+                let which = if serial == base {
+                    format!("another roster of serial {serial} than the base's")
+                } else {
+                    format!("roster {serial}, newer than the base, roster {base}")
+                };
+                write!(
+                    f,
+                    "{name} (node {node}) announced {which}, so the base is stale (DESIGN.md section 4.6)"
+                )
+            }
+        }
+    }
+}
+
+/// Step 1 for a command that signs nothing (`policy check` and `policy plan`): the base that the next
+/// signing command builds on, with the node id of this host. The agent's rosters are verified under the
+/// authority's public key kept beside the sealed key ([`kept_public_key`]), which stays sealed. When the
+/// agent holds less than `last-signed` names, the base is the roster kept beside it after the agent's, the
+/// copy checked as [`hand_again`] checks it: the next signing command hands that roster again and builds on
+/// it. Nothing is handed to the agent or the coordinator (decision-log row 121).
+pub(crate) async fn read_base(
+    paths: &Paths,
+    passphrase_file: Option<PathBuf>,
+    out: &mut impl Write,
+) -> anyhow::Result<(Base, NodeId)> {
+    let mut agent = LocalClient::connect(&paths.agent_socket)
+        .await
+        .context("the local agent is not reachable")?;
+    let (held_mesh, mut update) = fetch(&mut agent).await?;
+    drop(agent);
+    let Some((mesh, me)) = held_mesh else {
+        bail!("the local agent belongs to no mesh yet: run wgmesh admin init");
+    };
+    let admin = AdminDir::new(&paths.admin_dir);
+    let authority = kept_public_key(&admin, passphrase_file, out)?;
+    let base = Base::verify(mesh, authority, update.clone()).with_context(|| {
+        format!(
+            "verifying the local agent's roster under the authority key kept in {}",
+            admin.public_key_path().display()
+        )
+    })?;
+    let held = base.roster().serial();
+    let Some((last, last_hash)) = admin.last_signed()?.filter(|(last, _)| held < *last) else {
+        writeln!(out, "base: roster {held} from the local agent")?;
+        return Ok((base, me));
+    };
+    update
+        .roster_path
+        .push(kept_copy(&admin, mesh, authority, held, last, last_hash)?);
+    let follows = || {
+        format!(
+            "roster {last} as kept in {} does not follow the local agent's roster {held}",
+            admin.signed_roster_path().display()
+        )
+    };
+    let base = Base::verify(mesh, authority, update).with_context(follows)?;
+    if base.roster().serial() != last {
+        bail!("{}", follows());
+    }
+    writeln!(
+        out,
+        "agent: holds roster {held}; roster {last} was signed here and did not reach it: the next signing \
+         command hands it again and builds on it"
+    )?;
+    writeln!(out, "base: roster {} as signed here", base.roster().serial())?;
+    Ok((base, me))
+}
+
+/// The verified base from the local agent (step 1): its roster checked against the authority key, and the
+/// roster `last-signed` names handed to it again if it lost it. The stale-base check of section 4.6 is
+/// [`Session::fresh_enough`], which every command makes before it signs.
+async fn load_base(
+    agent: &mut LocalClient,
+    paths: &Paths,
+    admin: &AdminDir,
+    authority: &AuthoritySecretKey,
+    mesh: MeshId,
+    out: &mut impl Write,
+) -> anyhow::Result<Base> {
+    let (held_mesh, update) = fetch(agent).await?;
+    if held_mesh.map(|(held, _)| held) != Some(mesh) {
+        bail!("the local agent no longer belongs to mesh {mesh}");
+    }
+    let mut base = Base::verify(mesh, authority.public_key(), update)?;
+    let held = base.roster().serial();
+    if let Some((serial, signed)) = hand_again(agent, admin, mesh, authority.public_key(), held, out).await? {
+        let (_, update) = fetch(agent).await?;
+        base = Base::verify(mesh, authority.public_key(), update)?;
+        let verdict = submit_to_coordinator(paths, &signed, serial, mesh, authority.public_key()).await;
+        report_coordinator(out, &verdict, serial)?;
+    }
+    writeln!(
+        out,
+        "base: roster {} from the local agent",
+        base.roster().serial()
+    )?;
+    Ok(base)
 }
 
 /// Hands the local agent the roster that `last-signed` names, from the copy kept beside it, when the agent
@@ -293,6 +745,27 @@ async fn hand_again(
     if held >= last {
         return Ok(None);
     }
+    let signed = kept_copy(admin, mesh, authority, held, last, last_hash)?;
+    writeln!(
+        out,
+        "agent: holds roster {held}; roster {last} was signed here and did not reach it: handing it again"
+    )?;
+    hand_to_agent(agent, &signed, last).await?;
+    writeln!(out, "agent: holds roster {last}")?;
+    Ok(Some((last, signed)))
+}
+
+/// The copy of roster `last` kept beside `last-signed`, for an agent that holds only `held`: refused unless
+/// it verifies under the authority key and has the serial and the hash `last-signed` names (`last_hash`),
+/// and returned exactly as it was signed.
+fn kept_copy(
+    admin: &AdminDir,
+    mesh: MeshId,
+    authority: SigPublicKey,
+    held: Serial,
+    last: Serial,
+    last_hash: RosterHash,
+) -> anyhow::Result<wire::Signed> {
     let path = admin.signed_roster_path();
     let Some(signed) = admin.signed_roster()? else {
         bail!(
@@ -312,18 +785,12 @@ async fn hand_again(
             copy.object().serial()
         );
     }
-    writeln!(
-        out,
-        "agent: holds roster {held}; roster {last} was signed here and did not reach it: handing it again"
-    )?;
-    hand_to_agent(agent, &signed, last).await?;
-    writeln!(out, "agent: holds roster {last}")?;
-    Ok(Some((last, signed)))
+    Ok(signed)
 }
 
 /// The report line for an agent whose devices did not take the roster it holds, from its status document.
 pub fn devices_behind(status: &serde_json::Value, serial: Serial) -> Option<String> {
-    let error = status["apply_error"].as_str()?;
+    let error = printable(status.get("apply_error")?.as_str()?);
     Some(format!(
         "agent: its devices are not at roster {serial} yet, and it keeps trying: {error}; until they are, a \
          removed peer may still be installed (wgmesh status shows when they are)"
@@ -343,8 +810,15 @@ pub fn endpoint_with_default(text: &str, default_port: u16) -> anyhow::Result<En
     Endpoint::from_str(&with_port).with_context(|| format!("{text:?} is no host[:port]"))
 }
 
-/// `wgmesh admin init` (DESIGN.md section 15.1, step 3).
-pub async fn init(paths: &Paths, args: &InitArgs, out: &mut impl Write) -> anyhow::Result<()> {
+/// `wgmesh admin init` (DESIGN.md section 15.1, step 3). Roster 1 is signed at `runner`'s clock, and the
+/// authority key, the mesh id and the mesh prefix are drawn from its random source; the salt and the nonce
+/// that seal the key in its file come from the operating system ([`AdminDir::create_key`]).
+pub async fn init(
+    paths: &Paths,
+    args: &InitArgs,
+    runner: &mut Runner<'_>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     let admin = AdminDir::new(&paths.admin_dir);
     if admin.has_key() {
         bail!(
@@ -360,20 +834,12 @@ pub async fn init(paths: &Paths, args: &InitArgs, out: &mut impl Write) -> anyho
     }
     let passphrase = PassphraseSource::from_option(args.passphrase_file.clone()).read(PROMPT, true)?;
 
-    let mut secret = [0_u8; 32];
-    random(&mut secret, "the authority key")?;
-    let authority = AuthoritySecretKey::from_bytes(&secret);
-    secret.zeroize();
-    let mut mesh_id = [0_u8; 32];
-    random(&mut mesh_id, "the mesh id")?;
-    let mesh = MeshId::from_bytes(mesh_id);
-    let mut prefix = [0_u8; 2];
-    random(&mut prefix, "the mesh prefix")?;
-    let mesh4 = roster::mesh4_from(prefix)?;
+    let (authority, mesh, mesh4) = new_mesh(&runner.random)?;
+    let now = runner.clock.now();
     // The agent takes its anchor once and for good, and the authority key exists only in this process
     // until it is sealed below: whatever can refuse the arguments or the admin directory runs before the
     // agent is told the mesh, or a typo would leave an agent bound to a mesh whose key is gone.
-    preflight(mesh, &authority, mesh4, args)?;
+    preflight(mesh, &authority, mesh4, args, now)?;
     admin.prepare()?;
 
     let request = wire::LocalRequest::from(Req::Init(wire::LocalInit {
@@ -387,7 +853,7 @@ pub async fn init(paths: &Paths, args: &InitArgs, out: &mut impl Write) -> anyho
         .context("giving the local agent its mesh")?;
     let done = match reply.reply {
         Some(Reply::InitDone(done)) => done,
-        Some(Reply::Notice(notice)) => bail!("the local agent refused init: {}", notice.text),
+        Some(Reply::Notice(notice)) => bail!("the local agent refused init: {}", printable(&notice.text)),
         other => bail!("the local agent answered init with {other:?}"),
     };
     let identity =
@@ -415,11 +881,12 @@ pub async fn init(paths: &Paths, args: &InitArgs, out: &mut impl Write) -> anyho
         &args.name,
         identity,
         &endpoint,
-        wall_now(),
+        now,
     );
     let payload = wgmesh_proto::signed::encode_payload(&message).context("encoding roster 1")?;
     let roster = Roster::from_payload(payload).context("roster 1 breaks a rule")?;
     admin.create_key(&authority, &passphrase)?;
+    admin.keep_public_key(authority.public_key())?;
     writeln!(out, "authority key: sealed in {}", admin.key_path().display())?;
     let signed = authority.sign(&roster).into_wire();
     let serial = roster.serial();
@@ -442,13 +909,29 @@ pub async fn init(paths: &Paths, args: &InitArgs, out: &mut impl Write) -> anyho
     Ok(())
 }
 
-/// Checks the arguments of `init` as roster 1 will use them, with a stand-in for the agent's identity key
-/// and the default gateway port: the name, the endpoint and the roster's rules.
+/// The authority key, the mesh id and the mesh prefix of a new mesh, drawn from `random` in that order.
+fn new_mesh(random: &Random) -> anyhow::Result<(AuthoritySecretKey, MeshId, wgmesh_proto::Mesh4)> {
+    let mut secret = [0_u8; 32];
+    random.fill(&mut secret, "the authority key")?;
+    let authority = AuthoritySecretKey::from_bytes(&secret);
+    secret.zeroize();
+    let mut mesh_id = [0_u8; 32];
+    random.fill(&mut mesh_id, "the mesh id")?;
+    let mesh = MeshId::from_bytes(mesh_id);
+    let mut prefix = [0_u8; 2];
+    random.fill(&mut prefix, "the mesh prefix")?;
+    let mesh4 = roster::mesh4_from(prefix)?;
+    Ok((authority, mesh, mesh4))
+}
+
+/// Checks the arguments of `init` as roster 1 will use them at `now`, with a stand-in for the agent's
+/// identity key and the default gateway port: the name, the endpoint and the roster's rules.
 fn preflight(
     mesh: MeshId,
     authority: &AuthoritySecretKey,
     mesh4: wgmesh_proto::Mesh4,
     args: &InitArgs,
+    now: wgmesh_proto::WallTime,
 ) -> anyhow::Result<()> {
     let endpoint = endpoint_with_default(&args.endpoint, wgmeshd::record::Ports::default().gw)?;
     let stand_in = wgmesh_trust::IdentitySecretKey::from_bytes(&[0x01; 32]).public_key();
@@ -459,7 +942,7 @@ fn preflight(
         &args.name,
         stand_in,
         &endpoint,
-        wall_now(),
+        now,
     );
     let payload = wgmesh_proto::signed::encode_payload(&message).context("encoding roster 1")?;
     Roster::from_payload(payload).context("roster 1 breaks a rule")?;
@@ -489,7 +972,7 @@ async fn give_coordinator_the_mesh(
             .await?;
         match answer {
             Msg::Ack(_) => anyhow::Ok(()),
-            Msg::Notice(notice) => bail!("it refused the mesh: {}", notice.text),
+            Msg::Notice(notice) => bail!("it refused the mesh: {}", printable(&notice.text)),
             other => bail!("it answered the mesh with {other:?}"),
         }
     };
@@ -528,7 +1011,8 @@ async fn give_coordinator_the_mesh(
 
 /// `wgmesh admin spoke add` (DESIGN.md section 9.1, shape 1).
 pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write) -> anyhow::Result<()> {
-    let mut session = Session::open(paths, &args.sign, out).await?;
+    let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
+    session.fresh_enough(&args.sign)?;
     let base = session.base.roster();
     let me = session.me;
     if roster::name_taken(base, &args.name) {
@@ -567,7 +1051,7 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
         (None, None) => bail!("no key for the spoke"),
     };
     let psk = new_psk()?;
-    let not_after = roster::not_after(args.expires, wall_now())?;
+    let not_after = roster::not_after(args.expires, session.clock.now())?;
     let lan = args
         .lan_endpoint
         .as_deref()
@@ -624,13 +1108,16 @@ async fn hand_psk(agent: &mut LocalClient, node: NodeId, psk: &Psk) -> anyhow::R
         .reply
     {
         Some(Reply::Ack(_)) => Ok(()),
-        Some(Reply::Notice(notice)) => bail!("the local agent refused the preshared key: {}", notice.text),
+        Some(Reply::Notice(notice)) => bail!(
+            "the local agent refused the preshared key: {}",
+            printable(&notice.text)
+        ),
         other => bail!("the local agent answered the preshared key with {other:?}"),
     }
 }
 
-/// What the new spoke reaches under the roster's policy (DESIGN.md section 8.1).
-fn print_reach(roster: &Roster, node: NodeId, out: &mut impl Write) -> anyhow::Result<()> {
+/// What the new spoke or member reaches under the roster's policy (DESIGN.md section 8.1).
+pub(crate) fn print_reach(roster: &Roster, node: NodeId, out: &mut impl Write) -> anyhow::Result<()> {
     match wgmesh_policy::Reachability::of(roster) {
         Ok(reach) => {
             let flows: Vec<_> = reach.flows().filter(|flow| flow.src() == node).collect();
@@ -689,9 +1176,10 @@ fn expiry_text(not_after: u64) -> String {
 
 /// `wgmesh admin spoke renew` (DESIGN.md section 9.3).
 pub async fn spoke_renew(paths: &Paths, args: &SpokeRenewArgs, out: &mut impl Write) -> anyhow::Result<()> {
-    let mut session = Session::open(paths, &args.sign, out).await?;
+    let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
+    session.fresh_enough(&args.sign)?;
     let mut message = session.base.message()?;
-    let not_after = roster::not_after(args.expires, wall_now())?;
+    let not_after = roster::not_after(args.expires, session.clock.now())?;
     let node = roster::renew_spoke(&mut message, &args.name, not_after)?;
     let (roster, signed) = session.sign_and_hand(message, out).await?;
     writeln!(
@@ -706,28 +1194,149 @@ pub async fn spoke_renew(paths: &Paths, args: &SpokeRenewArgs, out: &mut impl Wr
 
 /// `wgmesh admin spoke rm`.
 pub async fn spoke_rm(paths: &Paths, args: &SpokeRmArgs, out: &mut impl Write) -> anyhow::Result<()> {
-    let mut session = Session::open(paths, &args.sign, out).await?;
+    let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
+    session.fresh_enough(&args.sign)?;
     if session.base.roster().spoke_by_name(&args.name).is_none() {
         bail!("the roster lists no spoke {:?}", args.name);
     }
     let mut message = session.base.message()?;
     let removed = roster::remove(&mut message, std::slice::from_ref(&args.name), session.me)?;
     let (roster, signed) = session.sign_and_hand(message, out).await?;
-    for (name, node) in removed {
+    for (name, node, _) in removed {
         writeln!(out, "removed: spoke {name:?}, node {node}, never issued again")?;
     }
     session.finish(paths, &signed, roster.serial(), out).await?;
     Ok(())
 }
 
-/// `wgmesh admin revoke` (DESIGN.md section 3.6).
-pub async fn revoke(paths: &Paths, args: &RevokeArgs, out: &mut impl Write) -> anyhow::Result<()> {
-    let mut session = Session::open(paths, &args.sign, out).await?;
+/// `wgmesh admin node set` (DESIGN.md sections 4.6, 9.1 and 13.2): changes one member's entry and nothing
+/// else in the roster. For now that is the `spoke_endpoint` of a member with the gateway role, which every
+/// later `spoke add` prints into the configuration as its `Endpoint`. A port left out is the one the
+/// member's node record gives its `wgm-gw0`, as for `init --endpoint`; a gateway whose record the local
+/// agent does not hold needs the port given. The value is read by the parser the roster's rules use, so
+/// nothing is signed that an agent would refuse, and a value the entry holds already signs nothing. The
+/// roster is signed at `runner`'s clock.
+pub async fn node_set(
+    paths: &Paths,
+    args: &NodeSetArgs,
+    runner: &mut Runner<'_>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let name = &args.name;
+    let Some(text) = args.spoke_endpoint.as_deref() else {
+        bail!("nothing to change for {name:?}: give --spoke-endpoint");
+    };
+    // A typo is refused before the passphrase is asked for. The stand-in port only completes the text: the
+    // host is judged alike whatever the port.
+    endpoint_with_default(text, wgmeshd::record::Ports::default().gw)?;
+    let mut session = Session::open(paths, &args.sign, out, runner.clock.clone()).await?;
+    session.fresh_enough(&args.sign)?;
+    let base = session.base.roster();
+    let serial = base.serial();
+    let gateway = gateway_member(base, name)?;
+    let node = gateway.node_id();
+    let old = gateway.spoke_endpoint().cloned();
+    // The text has its port, or takes the port the member's record gives wgm-gw0: `init`'s default.
+    let new = if let Ok(endpoint) = Endpoint::from_str(text) {
+        endpoint
+    } else {
+        let port = session
+            .base
+            .state()
+            .record(node)
+            .and_then(|record| record.object().gateway())
+            .map(|gw| gw.port())
+            .with_context(|| {
+                format!(
+                    "the local agent holds no node record of {name:?} (node {node}) that gives the port of \
+                     its wgm-gw0: give the endpoint as host:port"
+                )
+            })?;
+        endpoint_with_default(text, port)?
+    };
+    if old.as_ref() == Some(&new) {
+        writeln!(
+            out,
+            "spoke endpoint of {name:?}: {new} in roster {serial} already: nothing to sign"
+        )?;
+        return Ok(());
+    }
+    let spokes = base
+        .spokes()
+        .iter()
+        .filter(|spoke| spoke.gateway() == node)
+        .count();
+
+    let mut message = session.base.message()?;
+    roster::set_spoke_endpoint(&mut message, node, &new)?;
+    let (roster, signed) = session.sign_and_hand(message, out).await?;
+    let old = old.map_or_else(|| "none".to_owned(), |old| old.to_string());
+    writeln!(out, "spoke endpoint of {name:?}: {old} -> {new}")?;
+    session.finish(paths, &signed, roster.serial(), out).await?;
+    writeln!(
+        out,
+        "\nPhones already configured keep their own Endpoint line ({spokes} spoke(s) of {name:?} were added \
+         before this change): only configurations made from now on, by wgmesh admin spoke add or a QR code \
+         issued again, carry {new}. To move a phone now, edit the Endpoint of its tunnel in the app."
+    )?;
+    Ok(())
+}
+
+/// The member named `name` for a change of its spoke endpoint: one with the gateway role, since only a
+/// gateway has a spoke endpoint (DESIGN.md section 13.2).
+fn gateway_member<'a>(roster: &'a Roster, name: &str) -> anyhow::Result<&'a Member> {
+    if let Some(member) = roster.member_by_name(name) {
+        if member.roles().contains(Roles::GATEWAY) {
+            return Ok(member);
+        }
+        bail!(
+            "{name:?} (node {}) has no gateway role, and only a gateway has a spoke endpoint (DESIGN.md \
+             section 13.2): nothing was signed",
+            member.node_id()
+        );
+    }
+    if let Some(spoke) = roster.spoke_by_name(name) {
+        bail!(
+            "{name:?} is a spoke (node {}), not a member: only a gateway member has a spoke endpoint; \
+             nothing was signed",
+            spoke.node_id()
+        );
+    }
+    if let Some(invite) = roster.invite_by_name(name) {
+        bail!(
+            "{name:?} is an invite (node {}), not a member yet: only a gateway member has a spoke endpoint; \
+             nothing was signed",
+            invite.node_id()
+        );
+    }
+    bail!("the roster lists no member {name:?}: nothing was signed");
+}
+
+/// `wgmesh admin revoke` (DESIGN.md section 3.6): members, spokes and invites. Withdrawing an invite, open
+/// or lapsed, voids its token and any redemption of it and frees its name; its node id is never issued again.
+/// The roster is signed at `runner`'s clock.
+pub async fn revoke(
+    paths: &Paths,
+    args: &RevokeArgs,
+    runner: &mut Runner<'_>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let mut session = Session::open(paths, &args.sign, out, runner.clock.clone()).await?;
+    session.fresh_enough(&args.sign)?;
     let mut message = session.base.message()?;
     let removed = roster::remove(&mut message, &args.names, session.me)?;
     let (roster, signed) = session.sign_and_hand(message, out).await?;
-    for (name, node) in removed {
-        writeln!(out, "revoked: {name:?}, node {node}, never issued again")?;
+    for (name, node, kind) in removed {
+        match kind {
+            Removed::Member | Removed::Spoke => {
+                writeln!(out, "revoked: {name:?}, node {node}, never issued again")?;
+            }
+            Removed::Invite => writeln!(
+                out,
+                "withdrawn: invite {name:?}, node {node}, never issued again; its token and any redemption \
+                 of it are void, and the name is free"
+            )?,
+        }
     }
     session.finish(paths, &signed, roster.serial(), out).await?;
     Ok(())
@@ -736,6 +1345,28 @@ pub async fn revoke(paths: &Paths, args: &RevokeArgs, out: &mut impl Write) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_mesh_is_drawn_from_the_runners_source() {
+        let next = std::sync::atomic::AtomicU8::new(0x10);
+        let counting = Random::from_fn(move |bytes| {
+            bytes.fill(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        });
+        let (authority, mesh, mesh4) = new_mesh(&counting).unwrap();
+        assert_eq!(
+            authority.public_key(),
+            AuthoritySecretKey::from_bytes(&[0x10; 32]).public_key()
+        );
+        assert_eq!(mesh, MeshId::from_bytes([0x11; 32]));
+        assert_eq!(mesh4, roster::mesh4_from([0x12, 0x12]).unwrap());
+        // The system's source, which the binary gives, never makes one mesh twice.
+        let (one, two) = (
+            new_mesh(&Random::system()).unwrap(),
+            new_mesh(&Random::system()).unwrap(),
+        );
+        assert_ne!(one.1, two.1);
+        assert_ne!(one.0.public_key(), two.0.public_key());
+    }
 
     #[test]
     fn a_device_the_roster_did_not_reach_is_reported_and_a_clean_apply_is_not() {
@@ -748,5 +1379,145 @@ mod tests {
         );
         let clean = serde_json::json!({ "apply_error": null });
         assert_eq!(devices_behind(&clean, Serial::from(3)), None);
+    }
+
+    /// Roster `serial` of a mesh with the hub (node 1) and, with `box2`, a second agent node (node 2).
+    fn roster_of(serial: u64, box2: bool, issued_at: u64) -> Roster {
+        let identity = wgmesh_trust::IdentitySecretKey::from_bytes(&[0xB1; 32]);
+        let endpoint: Endpoint = "home.example.net:51820".parse().unwrap();
+        let mut message = roster::init_roster(
+            MeshId::from_bytes([0x4D; 32]),
+            AuthoritySecretKey::from_bytes(&[0xA0; 32]).public_key(),
+            "100.80.7.0/24".parse().unwrap(),
+            "hub",
+            identity.public_key(),
+            &endpoint,
+            wgmesh_proto::WallTime::from(issued_at),
+        );
+        message.serial = serial;
+        if box2 {
+            message.members.push(wire::Member {
+                node_id: 2,
+                name: "box2".into(),
+                identity_pub: wgmesh_trust::IdentitySecretKey::from_bytes(&[0xB2; 32])
+                    .public_key()
+                    .to_wire(),
+                ..wire::Member::default()
+            });
+        }
+        Roster::from_payload(wgmesh_proto::signed::encode_payload(&message).unwrap()).unwrap()
+    }
+
+    /// One peer of a status's gossip: its node id, whether it is live, and the last `Head` received from it,
+    /// serial and hash.
+    type Gossiped = (u16, bool, Option<(u64, String)>);
+
+    /// A status whose gossip shows `peers`.
+    fn gossip(peers: &[Gossiped]) -> serde_json::Value {
+        let peers: Vec<serde_json::Value> = peers
+            .iter()
+            .map(|(node, live, head)| {
+                serde_json::json!({
+                    "node_id": node,
+                    "name": "box2",
+                    "live": live,
+                    "head_received_at": head.as_ref().map(|_| 1_900_000_000_u64),
+                    "serial": head.as_ref().map(|(serial, _)| serial),
+                    "hash": head.as_ref().map(|(_, hash)| hash),
+                })
+            })
+            .collect();
+        serde_json::json!({ "gossip": { "since": 1_900_000_000_u64, "peers": peers } })
+    }
+
+    fn hash_of(roster: &Roster) -> String {
+        hex(roster_hash(roster).as_bytes())
+    }
+
+    /// The stale-base check of section 4.6 (ISSUES #53): a base with a second agent node is fresh enough once
+    /// a `Head` of that node arrived since the agent started and names no roster the base is not.
+    #[test]
+    fn a_base_with_another_agent_node_is_fresh_once_its_head_arrived_and_names_nothing_newer() {
+        let hub = NodeId::new(1).unwrap();
+        let base = roster_of(4, true, 1_900_000_000);
+        let same = hash_of(&base);
+        let no_head = Some(StaleBase::NoHead { others: 1 });
+
+        // A hub alone wants nothing, whatever the status shows.
+        let alone = roster_of(4, false, 1_900_000_000);
+        assert_eq!(PeerHeads::default().stale(&alone, hub), None);
+        // No status, no gossip, a peer with no Head received, a Head from a node the base does not list,
+        // or an entry that cannot be read: no exchange.
+        assert_eq!(PeerHeads::default().stale(&base, hub), no_head);
+        for status in [
+            serde_json::json!({}),
+            serde_json::json!({ "gossip": null }),
+            gossip(&[(2, true, None)]),
+            gossip(&[(9, true, Some((4, same.clone())))]),
+            serde_json::json!({ "gossip": { "peers": [{ "node_id": "two", "head_received_at": 1 }] } }),
+            serde_json::json!({ "gossip": { "peers": [{ "node_id": 2, "head_received_at": 1 }] } }),
+        ] {
+            assert_eq!(
+                PeerHeads::from_status(&status).stale(&base, hub),
+                no_head,
+                "{status}"
+            );
+        }
+        // Its Head of the base, in either case, or of an older roster: fresh enough.
+        for head in [(4, same.clone()), (4, same.to_lowercase()), (3, "00".repeat(32))] {
+            let heads = PeerHeads::from_status(&gossip(&[(2, false, Some(head.clone()))]));
+            assert_eq!(heads.stale(&base, hub), None, "{head:?}");
+        }
+        // A newer serial, or another roster of the base's serial: stale, with the node and the serial.
+        let newer = PeerHeads::from_status(&gossip(&[(2, true, Some((5, same.clone())))]));
+        let stale = newer.stale(&base, hub).unwrap();
+        assert_eq!(
+            stale,
+            StaleBase::Announced {
+                name: Some("box2".into()),
+                node: NodeId::new(2).unwrap(),
+                serial: Serial::from(5),
+                base: Serial::from(4),
+            }
+        );
+        let text = format!("{stale}: {}", stale.advice());
+        assert!(
+            text.contains("\"box2\" (node 2) announced roster 5, newer than the base, roster 4"),
+            "{text}"
+        );
+        assert!(text.ends_with("or with --force"), "{text}");
+        let rival = roster_of(4, true, 1_900_000_001);
+        let heads = PeerHeads::from_status(&gossip(&[(2, true, Some((4, hash_of(&rival))))]));
+        let text = heads.stale(&base, hub).unwrap().to_string();
+        assert!(text.contains("announced another roster of serial 4"), "{text}");
+        let text = StaleBase::NoHead { others: 1 }.to_string();
+        assert!(
+            text.contains("received no Head from any of them since it started"),
+            "{text}"
+        );
+        // The advice gives the gossip's period, and says that it holds after a restart of this agent too,
+        // which waits for the next periodic Head (ISSUES #75).
+        let advice = StaleBase::NoHead { others: 1 }.advice();
+        let period = wgmesh_core::gossip::HEAD_INTERVAL.as_secs();
+        assert!(advice.contains(&format!("at least every {period} s")), "{advice}");
+        assert!(advice.contains("also after this agent restarted"), "{advice}");
+        assert!(advice.ends_with("or with --force"), "{advice}");
+    }
+
+    /// Step 4 counts a peer as answering only with a `Head` of the roster signed, and waits only for the
+    /// peers whose sessions are live.
+    #[test]
+    fn a_peer_announces_a_roster_only_with_its_serial_and_hash() {
+        let base = roster_of(4, true, 1_900_000_000);
+        let node = NodeId::new(2).unwrap();
+        let heads = PeerHeads::from_status(&gossip(&[(2, true, Some((4, hash_of(&base))))]));
+        assert!(heads.announces(node, &base));
+        assert_eq!(heads.live().collect::<Vec<_>>(), [node]);
+        let rival = roster_of(4, true, 1_900_000_001);
+        assert!(!heads.announces(node, &rival));
+        assert!(!heads.announces(NodeId::new(1).unwrap(), &base));
+        let quiet = PeerHeads::from_status(&gossip(&[(2, false, None)]));
+        assert!(!quiet.announces(node, &base));
+        assert_eq!(quiet.live().count(), 0);
     }
 }

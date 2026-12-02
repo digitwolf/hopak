@@ -27,8 +27,10 @@
 //! connections or two processes, exactly one is stored, and the other gets [`RosterVerdict::Conflict`] with
 //! the roster that won.
 
+mod enrol;
 mod schema;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,7 +43,10 @@ use wgmesh_trust::{
     Signed, TrustState, Verified, roster_hash,
 };
 
+pub use enrol::{EnrolVerdict, HeldRedemption, REDEMPTION_HOLD, RecordFate, Settlement};
 pub use schema::SCHEMA_VERSION;
+
+pub(crate) use enrol::Listed;
 
 use crate::error::{StoreError, chain};
 
@@ -55,30 +60,52 @@ const ANCHOR_AUTHORITY_KEY: i64 = 1;
 const ANCHOR_PINNED_ROSTER: i64 = 2;
 
 /// Where a signed object came from, for the log and the audit table.
+///
+/// The local sockets and the database are trusted writers: an object they send that the rules refuse is
+/// audited with its envelope. A control stream is not: what it sends is logged and counted, and is not
+/// audited, so that no member can fill the disk with audit rows (ISSUES #28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// The admin socket, `/run/wgmesh-coord/admin.sock`.
     AdminSocket,
     /// The agent socket, `/run/wgmesh-coord/agent.sock`.
     AgentSocket,
+    /// The TCP control stream of a member or of a newcomer (DESIGN.md section 4.2).
+    ControlStream {
+        /// The node it authenticated as: the member, or the invite.
+        node: NodeId,
+    },
     /// A row of the database, read back when the state was rebuilt.
     StoredRow,
 }
 
 impl Origin {
-    /// The name written to the log and the audit table.
+    /// The kind of origin, without the node of a control stream.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AdminSocket => "admin socket",
             Self::AgentSocket => "agent socket",
+            Self::ControlStream { .. } => "control stream",
             Self::StoredRow => "database row",
+        }
+    }
+
+    /// Whether an object from here that the rules refuse is written to the audit table.
+    const fn is_audited(self) -> bool {
+        match self {
+            Self::AdminSocket | Self::AgentSocket | Self::StoredRow => true,
+            Self::ControlStream { .. } => false,
         }
     }
 }
 
+/// The name written to the log and the audit table: the kind, and the node of a control stream.
 impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        match self {
+            Self::ControlStream { node } => write!(f, "control stream of node {node}"),
+            Self::AdminSocket | Self::AgentSocket | Self::StoredRow => f.write_str(self.as_str()),
+        }
     }
 }
 
@@ -101,7 +128,8 @@ pub enum RosterVerdict {
         /// The roster in force, as it was stored.
         held: Box<wire::Signed>,
     },
-    /// The roster was refused by the rules of `wgmesh-trust`. It was logged, counted and audited.
+    /// The roster was refused by the rules of `wgmesh-trust`. It was logged and counted, and audited unless
+    /// it came over a control stream ([`Origin`]).
     Refused(RosterRejection),
 }
 
@@ -125,7 +153,7 @@ pub enum RecordVerdict {
     /// The store already held exactly this record, out of force: kept as the floor of its node's sequence
     /// number and served to nobody (DESIGN.md section 3.2). The answer is a `Notice`, not an `Ack`.
     OutOfForce,
-    /// The record was refused. It was logged, counted and audited.
+    /// The record was refused. It was logged and counted, and audited unless it came over a control stream.
     Refused(RecordRejection),
 }
 
@@ -136,7 +164,8 @@ pub enum FreshnessVerdict {
     Stored,
     /// The store already held this statement, or a newer one of the same witness.
     Held,
-    /// The statement was refused. It was logged, counted and audited.
+    /// The statement was refused. It was logged and counted, and audited unless it came over a control
+    /// stream.
     Refused(FreshnessRejection),
 }
 
@@ -150,6 +179,8 @@ pub struct Rejected {
     pub records: u64,
     /// Freshness statements.
     pub freshness: u64,
+    /// Redemptions, with the first records sent with them.
+    pub enrolments: u64,
 }
 
 /// The mesh the store serves, and the state verified from its rows.
@@ -158,6 +189,12 @@ struct Mesh {
     state: TrustState,
     /// The `generation` of the `mesh` row the state was built at.
     generation: i64,
+    /// The rosters taken, from the earliest that lists an open invite (DESIGN.md section 4.2).
+    history: Vec<Listed>,
+    /// The redemptions held, one per invite (DESIGN.md section 3.4).
+    redemptions: BTreeMap<NodeId, HeldRedemption>,
+    /// Whether redemptions read back are still to be settled against the state.
+    unsettled: bool,
 }
 
 /// The coordinator's store. See the module documentation.
@@ -274,6 +311,37 @@ impl Store {
         self.rejected
     }
 
+    /// The redemption held for this invite, verified: one per invite, until a roster confirms it or it is
+    /// dropped (DESIGN.md section 3.4).
+    pub fn redemption(&self, node: NodeId) -> Option<&HeldRedemption> {
+        self.mesh.as_ref()?.redemptions.get(&node)
+    }
+
+    /// Every redemption held, in the order of the invites' node ids.
+    pub fn redemptions(&self) -> impl Iterator<Item = &HeldRedemption> {
+        self.mesh.iter().flat_map(|mesh| mesh.redemptions.values())
+    }
+
+    /// The rosters an enrolment stream may be sent, in the order they were taken.
+    pub(crate) fn history(&self) -> &[Listed] {
+        self.mesh.as_ref().map_or(&[], |mesh| mesh.history.as_slice())
+    }
+
+    /// Whether [`Self::sweep`] has work at `now`: a redemption read back and not yet settled, one whose
+    /// 24 hours are over, or a confirmed one whose first record waits and a record that changed since.
+    pub fn sweep_due(&self, now: WallTime) -> bool {
+        self.mesh.as_ref().is_some_and(|mesh| {
+            mesh.unsettled || enrol::next_drop(&mesh.redemptions).is_some_and(|at| at <= now)
+        })
+    }
+
+    /// When the next held redemption is dropped unless a roster confirms it first.
+    pub fn next_drop(&self) -> Option<WallTime> {
+        self.mesh
+            .as_ref()
+            .and_then(|mesh| enrol::next_drop(&mesh.redemptions))
+    }
+
     /// A number that changes whenever the state changes. The owner publishes a new snapshot then.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -326,7 +394,19 @@ impl Store {
                         return Ok(verdict);
                     };
                     insert_roster(&tx, path, current, applied, now)?;
+                    let listed = Listed::of(applied.object(), applied.to_wire());
+                    // The roster may decide a redemption: settled in this transaction, so that a crash
+                    // cannot leave a confirmed one whose record was never stored (DESIGN.md section 3.4).
+                    let mut redemptions = current.redemptions.clone();
+                    let settled = enrol::settle(&mut next, &mut redemptions, now);
+                    let mesh_id = next.mesh_id();
+                    enrol::write_settled(&tx, path, mesh_id, &current.redemptions, &settled, now)?;
+                    let mut history = current.history.clone();
+                    history.push(listed);
+                    enrol::trim(&mut history, &next, now);
                     commit_state(tx, path, current, next, now)?;
+                    current.redemptions = redemptions;
+                    current.history = history;
                     *revision = revision.wrapping_add(1);
                     tracing::info!(%origin, serial = %change.serial, hash = %change.hash, "roster stored");
                     return Ok(RosterVerdict::Stored {
@@ -399,6 +479,11 @@ impl Store {
         match outcome {
             Ok((Applied::Changed(change), next)) => {
                 commit_state(tx, path, current, next, now)?;
+                // The record may free a key that the first record of a confirmed redemption claims: the
+                // owner's next sweep tries it again (DESIGN.md section 3.4).
+                if current.redemptions.values().any(HeldRedemption::is_confirmed) {
+                    current.unsettled = true;
+                }
                 *revision = revision.wrapping_add(1);
                 tracing::info!(%origin, node = %change.node, seq = %change.seq, "node record stored");
                 Ok(RecordVerdict::Stored {
@@ -471,6 +556,110 @@ impl Store {
         }
     }
 
+    /// Judges the `Enrol` of a session that authenticated as invite `invite`, at `now`, and stores its
+    /// redemption if it is the first valid one of that invite (DESIGN.md sections 3.4 and 4.2).
+    ///
+    /// The judgement runs inside the write transaction, so that of two newcomers with one token exactly one
+    /// is kept, also across processes. A refusal is counted and logged at DEBUG; it writes no audit row,
+    /// because an enrolment stream comes from a holder of a token and not from a trusted writer (ISSUES
+    /// #28). The control session logs the first refusal of a stream at WARN.
+    pub fn enrol(
+        &mut self,
+        invite: NodeId,
+        redemption: wire::Signed,
+        record: wire::Signed,
+        now: WallTime,
+    ) -> Result<EnrolVerdict, StoreError> {
+        let Self {
+            conn,
+            path,
+            mesh,
+            rejected,
+            revision,
+        } = self;
+        let tx = begin(conn, path)?;
+        let current = current(&tx, path, mesh, rejected, revision, now)?;
+        let verdict = match enrol::judge(
+            &current.state,
+            &current.redemptions,
+            invite,
+            redemption,
+            record,
+            now,
+        ) {
+            enrol::Judged::New(held) => {
+                let mesh_id = current.state.mesh_id();
+                let origin = Origin::ControlStream { node: invite }.to_string();
+                enrol::insert(&tx, path, mesh_id, &held, &origin, now)?;
+                let generation = raise_generation(&tx, path, current)?;
+                tx.commit().map_err(|source| write_failed(path, source))?;
+                current.generation = generation;
+                current.redemptions.insert(invite, *held);
+                *revision = revision.wrapping_add(1);
+                tracing::info!(node = %invite, "redemption stored; it waits for the owner's confirmation");
+                return Ok(EnrolVerdict::Stored { node: invite });
+            }
+            enrol::Judged::Verdict(verdict) => verdict,
+        };
+        finish(tx, path)?;
+        match &verdict {
+            EnrolVerdict::Refused(rejection) => {
+                rejected.enrolments = rejected.enrolments.saturating_add(1);
+                tracing::debug!(node = %invite, error = %chain(rejection), "redemption refused");
+            }
+            EnrolVerdict::Taken { node } => {
+                tracing::debug!(%node, "redemption refused: the invite is redeemed with another key");
+            }
+            EnrolVerdict::OtherInvite { invite, named } => {
+                rejected.enrolments = rejected.enrolments.saturating_add(1);
+                tracing::debug!(%invite, %named, "redemption refused: it names another invite");
+            }
+            EnrolVerdict::Stored { .. } | EnrolVerdict::Held { .. } => {}
+        }
+        Ok(verdict)
+    }
+
+    /// Settles the redemptions that the roster in force or the clock decides at `now`: a confirmed one's
+    /// record is stored by the record rules and the redemption removed, unless the rules refuse the record
+    /// and the node holds none, and a void one and one unconfirmed after [`REDEMPTION_HOLD`] are removed
+    /// (DESIGN.md section 3.4). Returns what was settled.
+    ///
+    /// The store settles in the transaction of every roster it stores; this is for the clock, for
+    /// redemptions read back from the database, and for confirmed ones whose record waits once a record
+    /// changed.
+    pub fn sweep(&mut self, now: WallTime) -> Result<Vec<Settlement>, StoreError> {
+        if self.mesh.is_none() {
+            return Ok(Vec::new());
+        }
+        let Self {
+            conn,
+            path,
+            mesh,
+            rejected,
+            revision,
+        } = self;
+        let tx = begin(conn, path)?;
+        let current = current(&tx, path, mesh, rejected, revision, now)?;
+        enrol::trim(&mut current.history, &current.state, now);
+        let mut next = current.state.clone();
+        let mut redemptions = current.redemptions.clone();
+        let settled = enrol::settle(&mut next, &mut redemptions, now);
+        if settled.is_empty() {
+            finish(tx, path)?;
+            // Nothing to write: a mark the settlement changed lives in memory alone.
+            current.redemptions = redemptions;
+            current.unsettled = false;
+            return Ok(settled);
+        }
+        let mesh_id = next.mesh_id();
+        enrol::write_settled(&tx, path, mesh_id, &current.redemptions, &settled, now)?;
+        commit_state(tx, path, current, next, now)?;
+        current.redemptions = redemptions;
+        current.unsettled = false;
+        *revision = revision.wrapping_add(1);
+        Ok(settled)
+    }
+
     /// Loads the mesh, if the database holds one, and rebuilds its state from the rows.
     fn load(&mut self, now: WallTime) -> Result<(), StoreError> {
         let Self {
@@ -500,6 +689,24 @@ fn begin<'c>(conn: &'c mut Connection, path: &Path) -> Result<Transaction<'c>, S
 /// audited is kept.
 fn finish(tx: Transaction<'_>, path: &Path) -> Result<(), StoreError> {
     tx.commit().map_err(|source| write_failed(path, source))
+}
+
+/// Raises the generation of the `mesh` row inside the caller's transaction, so that another writer rebuilds
+/// before it writes, and returns the new one. The caller commits, then records it in `current`.
+fn raise_generation(tx: &Transaction<'_>, path: &Path, current: &Mesh) -> Result<i64, StoreError> {
+    let generation = current.generation.wrapping_add(1);
+    let swapped = tx
+        .execute(
+            "UPDATE mesh SET generation = ?1 WHERE mesh_id = ?2 AND generation = ?3",
+            params![generation, current.state.mesh_id().as_bytes(), current.generation],
+        )
+        .map_err(|source| write_failed(path, source))?;
+    if swapped != 1 {
+        // The write lock was held since `begin`, so the generation cannot have moved; if it did, the
+        // transaction is rolled back when it is dropped.
+        return Err(write_failed(path, rusqlite::Error::StatementChangedRows(swapped)));
+    }
+    Ok(generation)
 }
 
 /// The state as the database holds it now, inside the caller's write transaction: the state in memory if
@@ -667,10 +874,41 @@ fn rebuild(
         rejected,
         now,
     )?;
+    let (mut history, credentials) = history_of(&report, &objects.rosters);
+    enrol::trim(&mut history, &state, now);
+    let redemptions = enrol::load(tx, path, &state, &credentials, now)?;
     Ok(Mesh {
         state,
         generation: row.generation,
+        history,
+        redemptions,
+        unsettled: true,
     })
+}
+
+/// The rosters that the rebuild took, in the order it took them, as entries of the history, and the
+/// credential keys of every invite they list, which the redemptions read back are verified under.
+///
+/// Only a row that [`TrustState::restore`] took is read, and its signature was checked when it was taken,
+/// so this reads the payload of a verified roster back; nothing is re-encoded, and the entry keeps the
+/// envelope as it was stored.
+fn history_of(report: &BatchReport, rosters: &[wire::Signed]) -> (Vec<Listed>, enrol::Credentials) {
+    let mut credentials = enrol::Credentials::new();
+    let history = report
+        .rosters
+        .iter()
+        .zip(rosters)
+        .filter(|(outcome, _)| matches!(outcome, Ok(Applied::Changed(_))))
+        .filter_map(|(_, signed)| {
+            let roster = Roster::from_payload(signed.payload.clone()).ok()?;
+            for invite in roster.invites() {
+                let key = invite.cred_key();
+                credentials.insert((invite.node_id(), key.key_id()), key);
+            }
+            Some(Listed::of(&roster, signed.clone()))
+        })
+        .collect();
+    (history, credentials)
 }
 
 /// Reads one table of signed objects as envelopes of `kind`, with the row each came from.
@@ -774,7 +1012,11 @@ fn audit_rebuild(
     Ok(())
 }
 
-/// Logs and audits a refused object inside the caller's transaction, which the caller commits.
+/// Logs a refused object, and audits it inside the caller's transaction, which the caller commits, if it
+/// came from a trusted writer ([`Origin`]).
+///
+/// What a control stream sends is logged at DEBUG and not audited: the session logs the first refusal of a
+/// stream at WARN with the node, and closes a stream that sends too many (DESIGN.md section 4.2).
 fn refuse(
     tx: &Transaction<'_>,
     path: &Path,
@@ -785,6 +1027,17 @@ fn refuse(
     now: WallTime,
 ) -> Result<(), StoreError> {
     let reason = chain(rejection).to_string();
+    // The fields are rendered only at a level that is logged.
+    if !origin.is_audited() {
+        tracing::debug!(
+            %origin,
+            kind = envelope.kind,
+            key_id = %hex_text(&envelope.key_id),
+            error = %reason,
+            "signed object rejected"
+        );
+        return Ok(());
+    }
     tracing::warn!(
         %origin,
         kind = envelope.kind,

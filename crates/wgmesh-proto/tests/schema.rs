@@ -584,7 +584,7 @@ fn init() -> (Msg, Vec<u8>) {
 /// The number of a message in `Envelope { oneof msg { Hello hello = 1; Challenge challenge = 2;
 /// Auth auth = 3; Update update = 4; Enrol enrol = 5; PublishRecord publish_record = 6;
 /// SubmitRoster submit_roster = 7; Ack ack = 8; Conflict conflict = 9; Ping ping = 10; Pong pong = 11;
-/// Notice notice = 12; Init init = 13; } }`
+/// Notice notice = 12; Init init = 13; ControlListener control_listener = 14; } }`
 fn envelope_number(msg: &Msg) -> u32 {
     match msg {
         Msg::Hello(_) => 1,
@@ -600,6 +600,7 @@ fn envelope_number(msg: &Msg) -> u32 {
         Msg::Pong(_) => 11,
         Msg::Notice(_) => 12,
         Msg::Init(_) => 13,
+        Msg::ControlListener(_) => 14,
     }
 }
 
@@ -626,6 +627,7 @@ fn every_stream_message_has_the_layout_and_the_envelope_number_of_section_13_3()
     messages.push((Msg::Pong(wire::Pong {}), Vec::new()));
     messages.push(notice());
     messages.push(init());
+    messages.push((Msg::ControlListener(wire::ControlListener {}), Vec::new()));
 
     let mut numbers = Vec::new();
     for (msg, body) in messages {
@@ -634,7 +636,30 @@ fn every_stream_message_has_the_layout_and_the_envelope_number_of_section_13_3()
         check(&wire::Envelope::from(msg), &delimited(number, &body));
     }
     // `Ack` is there in both of its forms; every other message once.
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 9, 8, 8, 10, 11, 12, 13]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 9, 8, 8, 10, 11, 12, 13, 14]);
+}
+
+/// `LocalRequest { oneof req { ...; LocalJoin join = 6; } }` with `LocalJoin { string token = 1; }`, and
+/// `LocalReply { oneof reply { ...; LocalJoinStarted join_started = 6; } }` with
+/// `LocalJoinStarted { bytes identity_pub = 1; }` (section 13.6)
+#[test]
+fn the_join_messages_of_the_local_socket_have_the_layout_of_section_13_6() {
+    use wgmesh_proto::wire::local_reply::Reply;
+    use wgmesh_proto::wire::local_request::Req;
+
+    let join = wire::LocalJoin {
+        token: String::from("f1"),
+    };
+    check(&join, &delimited(1, b"f1"));
+    let request = wire::LocalRequest::from(Req::Join(join));
+    check(&request, &delimited(6, &delimited(1, b"f1")));
+
+    let started = wire::LocalJoinStarted {
+        identity_pub: vec![1; 33],
+    };
+    check(&started, &delimited(1, &[1; 33]));
+    let reply = wire::LocalReply::from(Reply::JoinStarted(started));
+    check(&reply, &delimited(6, &delimited(1, &[1; 33])));
 }
 
 /// `Probe { fixed64 txid = 1; fixed64 round = 2; uint32 step = 3 }`,

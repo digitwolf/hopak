@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 65080e056d0eae4ee4e0162af45e131f9ae18dd5c77e669e160abd3076542f81 # shrinks to events = [Peers([(5, false)]), Head { from: 5, serial: 1, other_hash: true }, Head { from: 5, serial: 0, other_hash: false }, SyncEnded(5)]
+cc 4551a266ed805542881d8187a7d69f470871b5354b6248abea91a9ae04fd8bdf # shrinks to events = [Peers([(3, false)]), Head { from: 3, serial: 1, other_hash: true }, SyncEnded(3, false)]

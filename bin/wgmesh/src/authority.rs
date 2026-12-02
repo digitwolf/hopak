@@ -3,13 +3,17 @@
 //! ```text
 //! /var/lib/wgmesh-admin/      0700
 //!   authority.key             0600  the Ed25519 authority key, sealed under a passphrase
+//!   authority.pub             0600  its public key in its wire form, 33 bytes, not sealed
 //!   last-signed               0600  the serial and the hash of the last roster this CLI signed
 //!   last-signed.roster        0600  that roster, a `wgmesh.v1.Signed` exactly as signed
 //! ```
 //!
 //! The copy of the roster is public data under the authority's signature; it is kept so that a roster the
 //! local agent did not take can be handed to it again, byte for byte, instead of a second roster being
-//! signed for its serial (DESIGN.md section 3.2, decision-log row 99).
+//! signed for its serial (DESIGN.md section 3.2, decision-log row 99). The public key is public data too:
+//! `policy check` and `policy plan`, which sign nothing, verify the agent's roster under it and leave the key
+//! sealed. `init` writes it, and every command that unseals the key writes it again when it is missing or
+//! names another key (decision-log row 121).
 //!
 //! The key is loaded by `wgmesh admin` alone, never by a daemon (section 4.6). Its passphrase is read from
 //! the terminal without echo, or from a file for tests; never from the argument list (section 3.4).
@@ -21,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use prost::Message;
-use wgmesh_proto::{RosterHash, Serial, wire};
+use wgmesh_proto::{RosterHash, Serial, SigPublicKey, wire};
 use wgmesh_trust::seal::{self, NONCE_LEN, SALT_LEN};
 use wgmesh_trust::{AuthoritySecretKey, Passphrase, SealParams};
 use wgmeshd::random;
@@ -32,6 +36,9 @@ use zeroize::Zeroizing;
 const MAX_PASSPHRASE: usize = 1024;
 /// The largest copy of a signed roster read: a control frame (DESIGN.md section 4.2).
 const MAX_SIGNED_ROSTER: u64 = 256 * 1024;
+/// The longest public key file read: longer than the 33 bytes of an Ed25519 key, so that a longer file is
+/// refused rather than cut.
+const MAX_PUBLIC_KEY: u64 = 64;
 
 /// Where the passphrase comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,9 +67,9 @@ impl PassphraseSource {
                 Zeroizing::new(line.to_vec())
             }
             Self::Terminal => {
-                let first = read_terminal(prompt)?;
+                let first = read_terminal(prompt, MAX_PASSPHRASE)?;
                 if confirm {
-                    let again = read_terminal("again: ")?;
+                    let again = read_terminal("again: ", MAX_PASSPHRASE)?;
                     if first != again {
                         bail!("the two passphrases differ");
                     }
@@ -80,13 +87,14 @@ impl PassphraseSource {
     }
 }
 
-/// Reads one line from `/dev/tty` with echo off, and puts the terminal back as it was.
-fn read_terminal(prompt: &str) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+/// Reads one line of at most `max` bytes from `/dev/tty` with echo off, and puts the terminal back as it
+/// was. A longer line is cut one byte past `max`, which the caller refuses.
+pub(crate) fn read_terminal(prompt: &str, max: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .context("no terminal to read the passphrase from; it is never taken from the command line")?;
+        .context("no terminal to read a secret from; secrets are never taken from the command line")?;
     let before = rustix::termios::tcgetattr(&tty).context("reading the terminal's settings")?;
     let mut silent = before.clone();
     silent.local_modes.remove(rustix::termios::LocalModes::ECHO);
@@ -96,7 +104,7 @@ fn read_terminal(prompt: &str) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let read = (|| -> anyhow::Result<Zeroizing<Vec<u8>>> {
         writer.write_all(prompt.as_bytes())?;
         writer.flush()?;
-        Ok(read_line(&mut &tty)?)
+        Ok(read_line(&mut &tty, max)?)
     })();
     let restored = rustix::termios::tcsetattr(&tty, rustix::termios::OptionalActions::Now, &before);
     let _ = writer.write_all(b"\n");
@@ -105,13 +113,13 @@ fn read_terminal(prompt: &str) -> anyhow::Result<Zeroizing<Vec<u8>>> {
 }
 
 /// Reads one line, without its line end, into a buffer that wipes itself. It reads one byte at a time, so
-/// that no buffer outside this one, such as a `BufReader`'s, keeps a copy of the passphrase; a terminal in
-/// canonical mode hands the line over at once anyway. A line longer than [`MAX_PASSPHRASE`] stops being
-/// read at one byte past it, which the caller refuses.
-fn read_line(reader: &mut impl Read) -> std::io::Result<Zeroizing<Vec<u8>>> {
-    let mut line = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE.saturating_add(1)));
+/// that no buffer outside this one, such as a `BufReader`'s, keeps a copy of the secret; a terminal in
+/// canonical mode hands the line over at once anyway. A line longer than `max` bytes stops being read at
+/// one byte past it, which the caller refuses.
+pub(crate) fn read_line(reader: &mut impl Read, max: usize) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(max.saturating_add(1)));
     let mut byte = Zeroizing::new([0_u8; 1]);
-    while line.len() <= MAX_PASSPHRASE {
+    while line.len() <= max {
         if reader.read(byte.as_mut_slice())? == 0 {
             break;
         }
@@ -139,6 +147,11 @@ impl AdminDir {
     /// The sealed authority key.
     pub fn key_path(&self) -> PathBuf {
         self.root.join("authority.key")
+    }
+
+    /// The authority's public key, kept beside the sealed key.
+    pub fn public_key_path(&self) -> PathBuf {
+        self.root.join("authority.pub")
     }
 
     /// The serial and hash of the last roster signed here.
@@ -224,6 +237,38 @@ impl AdminDir {
             seal::open(passphrase, &sealed).with_context(|| format!("opening {}", path.display()))?;
         AuthoritySecretKey::try_from(opened.expose_bytes())
             .with_context(|| format!("{} holds no authority key", path.display()))
+    }
+
+    /// The authority's public key kept here, if one is. It is read as written, the wire form of the key, and
+    /// trusted as the sealed key is: both are files of this directory.
+    pub fn public_key(&self) -> anyhow::Result<Option<SigPublicKey>> {
+        let path = self.public_key_path();
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_PUBLIC_KEY)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let key = SigPublicKey::try_from(bytes.as_slice()).with_context(|| {
+            format!(
+                "{} holds no public key; the next command that unseals the authority key writes it again",
+                path.display()
+            )
+        })?;
+        Ok(Some(key))
+    }
+
+    /// Keeps `key` as the authority's public key, unless this directory keeps it already: a missing file,
+    /// one that cannot be read and one with another key are written again. Whether it was written.
+    pub fn keep_public_key(&self, key: SigPublicKey) -> anyhow::Result<bool> {
+        if matches!(self.public_key(), Ok(Some(kept)) if kept == key) {
+            return Ok(false);
+        }
+        write_synced(&self.public_key_path(), &key.to_wire())?;
+        Ok(true)
     }
 
     /// The last roster signed here, if any.
@@ -342,16 +387,55 @@ mod tests {
     }
 
     #[test]
+    fn the_public_key_is_kept_once_and_written_again_when_it_names_another_key_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = AdminDir::new(dir.path());
+        let key = AuthoritySecretKey::from_bytes(&[0xA0; 32]).public_key();
+        assert_eq!(admin.public_key().unwrap(), None);
+        assert!(admin.keep_public_key(key).unwrap());
+        assert_eq!(admin.public_key().unwrap(), Some(key));
+        let path = admin.public_key_path();
+        assert_eq!(fs::read(&path).unwrap(), key.to_wire());
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!admin.keep_public_key(key).unwrap(), "kept already");
+
+        let other = AuthoritySecretKey::from_bytes(&[0xA1; 32]).public_key();
+        fs::write(&path, other.to_wire()).unwrap();
+        assert!(admin.keep_public_key(key).unwrap());
+        assert_eq!(admin.public_key().unwrap(), Some(key));
+        // A file that holds no key, a cut one and a longer one: refused when read, and written again.
+        let mut longer = key.to_wire();
+        longer.push(0);
+        let cut = key.to_wire()[..32].to_vec();
+        for bad in [Vec::new(), cut, longer, vec![0x7F; 200]] {
+            fs::write(&path, &bad).unwrap();
+            let err = admin.public_key().unwrap_err();
+            assert!(format!("{err:#}").contains("holds no public key"), "{err:#}");
+            assert!(admin.keep_public_key(key).unwrap());
+            assert_eq!(admin.public_key().unwrap(), Some(key));
+        }
+    }
+
+    #[test]
     fn a_line_is_read_without_reading_past_it_and_ends_at_the_bound() {
         // Nothing past the line end is taken from the reader: no other buffer holds what follows it.
         let mut input: &[u8] = b"secret words\nwhat follows";
-        assert_eq!(read_line(&mut input).unwrap().as_slice(), b"secret words");
+        assert_eq!(
+            read_line(&mut input, MAX_PASSPHRASE).unwrap().as_slice(),
+            b"secret words"
+        );
         assert_eq!(input, b"what follows");
         let mut input: &[u8] = b"no line end";
-        assert_eq!(read_line(&mut input).unwrap().as_slice(), b"no line end");
+        assert_eq!(
+            read_line(&mut input, MAX_PASSPHRASE).unwrap().as_slice(),
+            b"no line end"
+        );
         let long = vec![b'x'; MAX_PASSPHRASE + 10];
         let mut input = long.as_slice();
-        assert_eq!(read_line(&mut input).unwrap().len(), MAX_PASSPHRASE + 1);
+        assert_eq!(
+            read_line(&mut input, MAX_PASSPHRASE).unwrap().len(),
+            MAX_PASSPHRASE + 1
+        );
     }
 
     #[test]

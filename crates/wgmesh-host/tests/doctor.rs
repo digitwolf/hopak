@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use wgmesh_core::DeviceId;
-use wgmesh_host::doctor::{self, InterfaceForwarding, Status};
+use wgmesh_host::doctor::{self, AgentForwarding, InterfaceForwarding, Status};
 use wgmesh_host::{Flag, ForwardingFlags, NftTable, Proc, UfwNeeds, UfwRule, UfwStatus, setup};
 use wgmesh_proto::Roles;
 
@@ -36,6 +36,7 @@ fn hub_needs() -> UfwNeeds {
         inbound_wg_port: Some(51_821),
         gateway_port: 51_820,
         forwarding: false,
+        relay_forwarding: false,
     }
 }
 
@@ -51,6 +52,7 @@ fn the_rules_follow_the_table_of_section_11_1() {
             inbound_wg_port: None,
             gateway_port: 51_820,
             forwarding: false,
+            relay_forwarding: false,
         }),
         [UfwRule::AllowInOn(DeviceId::Mesh)]
     );
@@ -63,6 +65,7 @@ fn the_rules_follow_the_table_of_section_11_1() {
             UfwRule::AllowInOn(DeviceId::Gateway),
         ]
     );
+    // From M2 a gateway forwards between its devices; the relay forwards on wgm0 from M3.
     let from_m2 = doctor::ufw_rules(UfwNeeds {
         forwarding: true,
         ..hub_needs()
@@ -73,9 +76,15 @@ fn the_rules_follow_the_table_of_section_11_1() {
         [
             "ufw route allow in on wgm-gw0 out on wgm0",
             "ufw route allow in on wgm0 out on wgm-gw0",
-            "ufw route allow in on wgm0 out on wgm0",
         ]
     );
+    let from_m3 = doctor::ufw_rules(UfwNeeds {
+        forwarding: true,
+        relay_forwarding: true,
+        ..hub_needs()
+    });
+    let route: Vec<String> = from_m3.iter().skip(6).map(ToString::to_string).collect();
+    assert_eq!(route, ["ufw route allow in on wgm0 out on wgm0"]);
 }
 
 #[test]
@@ -204,29 +213,83 @@ fn flags(ipv4: Flag, interfaces: Flag) -> ForwardingFlags {
 }
 
 #[test]
-fn forwarding_is_off_in_milestone_one_and_on_once_the_agent_forwards() {
+fn forwarding_is_off_where_the_agent_does_not_forward_and_on_where_it_does() {
+    let quiet = AgentForwarding::default();
+    let gateway = AgentForwarding {
+        forwards: true,
+        ..AgentForwarding::default()
+    };
     assert_eq!(
-        doctor::forwarding(&flags(Flag::Off, Flag::Off), false).status,
+        doctor::forwarding(&flags(Flag::Off, Flag::Off), quiet).status,
         Status::Ok
     );
-    let star = doctor::forwarding(&flags(Flag::On, Flag::On), false);
+    let star = doctor::forwarding(&flags(Flag::On, Flag::On), quiet);
     assert_eq!(star.status, Status::Warn, "{star}");
     assert!(star.summary.contains("net.ipv4.ip_forward"), "{star}");
     assert!(star.summary.contains("net.ipv4.conf.wgm0.forwarding"), "{star}");
-    let reset = doctor::forwarding(&flags(Flag::Off, Flag::Off), true);
+    let reset = doctor::forwarding(&flags(Flag::Off, Flag::Off), gateway);
     assert_eq!(reset.status, Status::Fail, "{reset}");
     assert!(
         reset.summary.contains("net.ipv6.conf.wgm-gw0.force_forwarding"),
         "{reset}"
     );
-    assert_eq!(
-        doctor::forwarding(&flags(Flag::Off, Flag::On), true).status,
-        Status::Ok
+    assert!(
+        reset.remedy.as_deref().unwrap_or("").contains("next apply"),
+        "{reset}"
     );
+    let on = doctor::forwarding(&flags(Flag::Off, Flag::On), gateway);
+    assert_eq!(on.status, Status::Ok, "{on}");
     assert_eq!(
-        doctor::forwarding(&flags(Flag::Missing, Flag::Off), false).status,
+        doctor::forwarding(&flags(Flag::Missing, Flag::Off), quiet).status,
         Status::Unknown
     );
+    // Flags that are on now but that the agent had to set again: something resets them (section 6.7).
+    let was_reset = doctor::forwarding(
+        &flags(Flag::Off, Flag::On),
+        AgentForwarding { resets: 3, ..gateway },
+    );
+    assert_eq!(was_reset.status, Status::Warn, "{was_reset}");
+    assert!(was_reset.summary.contains("reset 3 time(s)"), "{was_reset}");
+    // Off and reset before: the failure wins, since spokes reach nothing beyond the gateway now.
+    let still_off = doctor::forwarding(
+        &flags(Flag::Off, Flag::Off),
+        AgentForwarding { resets: 3, ..gateway },
+    );
+    assert_eq!(still_off.status, Status::Fail, "{still_off}");
+}
+
+/// A gateway's agent needs the flags of its interfaces alone: the host's own switches, which the interim
+/// star's sysctl file turns on and M1's exit criterion 5 wants off, are reported on a gateway too.
+#[test]
+fn a_gateway_is_warned_of_the_hosts_own_switches_and_of_flags_the_agent_cannot_write() {
+    let gateway = AgentForwarding {
+        forwards: true,
+        ..AgentForwarding::default()
+    };
+    let star = doctor::forwarding(&flags(Flag::On, Flag::On), gateway);
+    assert_eq!(star.status, Status::Warn, "{star}");
+    assert!(star.summary.contains("net.ipv4.ip_forward"), "{star}");
+    assert!(!star.summary.contains("net.ipv4.conf.wgm0"), "{star}");
+    let mut both = flags(Flag::Off, Flag::On);
+    both.ipv6 = Flag::On;
+    let reset_too = doctor::forwarding(&both, AgentForwarding { resets: 2, ..gateway });
+    assert_eq!(reset_too.status, Status::Warn, "{reset_too}");
+    for part in ["net.ipv6.conf.all.forwarding", "reset 2 time(s)"] {
+        assert!(reset_too.summary.contains(part), "{reset_too}");
+    }
+    assert!(!reset_too.summary.contains("net.ipv4.ip_forward"), "{reset_too}");
+    // Off because the agent cannot write them, as under a read-only /proc/sys: no reset to look for.
+    let read_only = doctor::forwarding(
+        &flags(Flag::Off, Flag::Off),
+        AgentForwarding {
+            faults: true,
+            ..gateway
+        },
+    );
+    assert_eq!(read_only.status, Status::Fail, "{read_only}");
+    let remedy = read_only.remedy.unwrap_or_default();
+    assert!(remedy.contains("cannot write"), "{remedy}");
+    assert!(!remedy.contains("resets them"), "{remedy}");
 }
 
 #[test]

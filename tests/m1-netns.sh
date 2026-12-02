@@ -192,7 +192,8 @@ fi
 
 # ----- criterion 3 -----
 start_coord
-phone ping -D -i 0.05 -W 1 "$hub_v4" >"$work/ping3.out" 2>&1 &
+# ping's own deadline, not timeout(1): a cleanup that kills timeout would orphan the ping in the namespace.
+phone ping -D -i 0.05 -W 1 -w 6 "$hub_v4" >"$work/ping3.out" 2>&1 &
 ping_pid=$!; pids+=("$ping_pid")
 sleep 1
 before=$(date +%s.%N)

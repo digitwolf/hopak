@@ -249,7 +249,8 @@ fn signed_within_limit(msg: &Msg) -> Result<(), FrameError> {
         | Msg::Ping(_)
         | Msg::Pong(_)
         | Msg::Notice(_)
-        | Msg::Init(_) => None,
+        | Msg::Init(_)
+        | Msg::ControlListener(_) => None,
     };
     match longest {
         Some(len) if len > MAX_SIGNED_LEN => Err(FrameError::SignedTooLong { len }),
@@ -303,7 +304,8 @@ impl Census {
             | Msg::Ping(_)
             | Msg::Pong(_)
             | Msg::Notice(_)
-            | Msg::Init(_) => Self::default(),
+            | Msg::Init(_)
+            | Msg::ControlListener(_) => Self::default(),
         }
     }
 
@@ -545,7 +547,7 @@ mod tests {
             out.extend_from_slice(&delimited(&update));
             out
         });
-        vec(prop_oneof![3 => update, 1 => field(1..=14)], 0..5).prop_map(|fields| fields.concat())
+        vec(prop_oneof![3 => update, 1 => field(1..=15)], 0..5).prop_map(|fields| fields.concat())
     }
 
     #[test]
@@ -668,7 +670,7 @@ mod tests {
             nested(1, opening_like(4)),
             nested(2, opening_like(3)),
             nested(4, update_with_presence_like()),
-            field(1..=14),
+            field(1..=15),
         ];
         vec(fields, 0..4).prop_map(|fields| fields.concat())
     }

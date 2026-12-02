@@ -1,9 +1,14 @@
 //! The errors of this crate, one enum for each failure domain: the backend port, the netmap builder, IP
-//! prefixes and candidate addresses.
+//! prefixes, candidate addresses, the control client (a request it refuses, and why a session ended), and
+//! the sync server (why a session ended).
 
 use std::net::IpAddr;
+use std::time::Duration;
 
-use wgmesh_proto::{AddressError, CandidateClass, NodeId, Serial};
+use wgmesh_proto::{AddressError, CandidateClass, FrameError, NodeId, Serial};
+use wgmesh_trust::SignedError;
+
+use crate::control::{MessageKind, Phase};
 
 /// Why a WireGuard backend could not do what it was asked (DESIGN.md section 5.2).
 ///
@@ -130,12 +135,179 @@ pub enum CandidateError {
     },
 }
 
+/// Why the control client refused a request of its driver (DESIGN.md section 4.2). Each is a fault of the
+/// driver, not of the server, and leaves the session as it was.
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    /// A hello signature was handed in while the client asked for none: before the `Challenge`, or a
+    /// second time.
+    #[error("no hello signature was asked for, the session is {phase}")]
+    NoSignatureAsked {
+        /// Where the session was.
+        phase: Phase,
+    },
+    /// The hello signature does not verify under the key the form names: the driver signed with another
+    /// key (an identity key on an enrolment stream, say) or another hello.
+    #[error("the hello signature does not verify under the key of this stream's form")]
+    Signature {
+        /// What the check found.
+        #[source]
+        source: SignedError,
+    },
+    /// `Enrol` was asked of a stream that is not an enrolment stream. A member's stream never sends one.
+    #[error("only an enrolment stream sends Enrol")]
+    NotEnrolment,
+    /// `Enrol` was asked before the server answered the `Auth`, or after the session ended.
+    #[error("the enrolment stream cannot send Enrol while it is {phase}")]
+    NotEstablished {
+        /// Where the session was.
+        phase: Phase,
+    },
+    /// `Enrol` was sent on this stream already. An enrolment stream sends one.
+    #[error("this enrolment stream has sent its Enrol already")]
+    EnrolSent,
+}
+
+/// How the server broke the protocol of the control stream, so that the client ended the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Violation {
+    /// A message that has no place where the session was, such as an `Update` before the `Challenge`.
+    #[error("the server sent {got} while the session was {phase}")]
+    Unexpected {
+        /// Where the session was.
+        phase: Phase,
+        /// What arrived.
+        got: MessageKind,
+    },
+    /// The `Challenge` holds no nonce of 32 bytes.
+    #[error("the challenge holds a nonce of {got} bytes, not 32")]
+    Nonce {
+        /// The length of the nonce that arrived.
+        got: usize,
+    },
+    /// The server's `Hello` names another mesh.
+    #[error("the server's hello names another mesh")]
+    OtherMesh,
+}
+
+/// Why a control session ended (DESIGN.md section 4.2). The driver closes the stream and reconnects after a
+/// [`Backoff`](crate::control::Backoff) pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CloseReason {
+    /// A length prefix announced more than a frame may hold: nothing was buffered for it, and the next
+    /// frame cannot be found.
+    #[error("the server's framing broke")]
+    Framing {
+        /// What the frame decoder found.
+        #[source]
+        source: FrameError,
+    },
+    /// A frame of the client's own could not be encoded. It shows a defect, not a hostile server.
+    #[error("a frame to the server could not be encoded")]
+    Encode {
+        /// What the frame encoder refused.
+        #[source]
+        source: FrameError,
+    },
+    /// The server broke the protocol.
+    #[error("the server broke the control protocol")]
+    Protocol {
+        /// How.
+        #[source]
+        source: Violation,
+    },
+    /// The server answered with a `Notice` before the session was established.
+    #[error("the server refused the session")]
+    Refused {
+        /// How long the server asked the client to wait, if it said.
+        retry_after: Option<Duration>,
+    },
+    /// The handshake did not complete within its time-out.
+    #[error("the server did not complete the handshake within {secs} s")]
+    HandshakeTimedOut {
+        /// The time-out in seconds.
+        secs: u64,
+    },
+    /// Nothing arrived from the server for too long: it answered none of the last pings.
+    #[error("nothing arrived from the server for {secs} s")]
+    Silent {
+        /// The limit in seconds.
+        secs: u64,
+    },
+    /// The server closed the stream.
+    #[error("the server closed the stream{}", if *.mid_frame { " inside a frame" } else { "" })]
+    Ended {
+        /// Whether it closed it inside a frame.
+        mid_frame: bool,
+    },
+}
+
+/// Why a sync server ended a session (DESIGN.md sections 4.3 and 13.3). The driver closes the stream; the
+/// client may come back with its next `Head`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ServerClose {
+    /// A length prefix announced more than a frame may hold: nothing was buffered for it, and the next
+    /// frame cannot be found.
+    #[error("the client's framing broke")]
+    Framing {
+        /// What the frame decoder found.
+        #[source]
+        source: FrameError,
+    },
+    /// A frame of the server's own could not be encoded. It shows a defect, not a hostile client.
+    #[error("a frame to the client could not be encoded")]
+    Encode {
+        /// What the frame encoder refused.
+        #[source]
+        source: FrameError,
+    },
+    /// A message other than `Hello`, `Ping` or `Pong` came before the client's `Hello`.
+    #[error("the client sent {got} before its hello")]
+    BeforeHello {
+        /// What arrived.
+        got: MessageKind,
+    },
+    /// The client's `Hello` names another mesh, or none.
+    #[error("the client's hello names another mesh")]
+    OtherMesh,
+    /// The client's `Hello` names another node than the one whose app address the stream comes from.
+    #[error("the client's hello names node {got}, not the node its stream comes from")]
+    OtherNode {
+        /// The node id the `Hello` named.
+        got: u32,
+    },
+    /// No `Hello` arrived within the handshake's time-out.
+    #[error("the client sent no hello within {secs} s")]
+    HandshakeTimedOut {
+        /// The time-out in seconds.
+        secs: u64,
+    },
+    /// Nothing arrived from the client for too long.
+    #[error("nothing arrived from the client for {secs} s")]
+    Silent {
+        /// The limit in seconds.
+        secs: u64,
+    },
+    /// The client closed the stream.
+    #[error("the client closed the stream{}", if *.mid_frame { " inside a frame" } else { "" })]
+    Ended {
+        /// Whether it closed it inside a frame.
+        mid_frame: bool,
+    },
+}
+
 const _: () = {
     const fn is_error<T: std::error::Error + Send + Sync + 'static>() {}
     is_error::<WgError>();
     is_error::<NetmapError>();
     is_error::<IpNetError>();
     is_error::<CandidateError>();
+    is_error::<ControlError>();
+    is_error::<Violation>();
+    is_error::<CloseReason>();
+    is_error::<ServerClose>();
+    assert!(size_of::<CloseReason>() <= 24, "a close reason is plain data");
+    assert!(size_of::<ServerClose>() <= 24, "a close reason is plain data");
     // The sanitiser runs for every candidate of every offer, and the prefix check for every allowed
     // address a backend reads back.
     assert!(

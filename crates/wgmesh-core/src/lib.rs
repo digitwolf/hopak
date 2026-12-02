@@ -6,8 +6,9 @@
 //! executes what comes back. It depends on `wgmesh-proto`, `wgmesh-trust` and `wgmesh-policy`, and on
 //! nothing that does I/O.
 //!
-//! What exists today is the first part: the backend contract, the netmap and its differ. The path manager,
-//! the control client and the DNS codec of DESIGN.md section 12.1 are still to come.
+//! What exists today: the backend contract, the netmap and its differ, the control client of the control and
+//! sync streams and the sync server ([`control`]), and roster gossip ([`gossip`]). The path manager and the
+//! DNS codec of DESIGN.md section 12.1 are still to come.
 //!
 //! | Need | Use |
 //! |---|---|
@@ -22,6 +23,10 @@
 //! | Judge a candidate address before it is used | [`sanitise`] |
 //! | Carry a prefix | [`IpNet`] |
 //! | Pass time and randomness in | [`Mono`], [`Seed`]; wall-clock time is `WallTime` of `wgmesh-proto` |
+//! | Speak a control, enrolment or sync stream | [`control::ControlClient`], with [`control::ClientConfig`] |
+//! | Answer a peer's sync stream | [`control::SyncServer`], with [`control::ServerConfig`] |
+//! | Send `Head`s, and know when one makes the node sync | [`gossip::Gossip`], with [`gossip::head`] |
+//! | Pause before a stream is opened again | [`control::Backoff`], [`control::backoff_delay`] |
 //!
 //! # From the state to the device
 //!
@@ -182,6 +187,9 @@
         clippy::indexing_slicing
     )
 )]
+
+pub mod control;
+pub mod gossip;
 
 mod backend;
 mod candidate;

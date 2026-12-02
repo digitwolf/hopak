@@ -308,6 +308,9 @@ in this item, and `references/project.md` points here for them.
 - 2026-11-27: the hello half is settled. `DESIGN.md` section 13.1 gives the 100 signed bytes and section
   4.2 the order of the two keys in the binding (decision-log row 44); `wgmesh-trust` builds them as
   `HelloAuth` and pins a vector in `tests/vectors.rs`. The head for freshness statements is still open.
+- 2026-11-29, `wgmesh-core`: the control client (`wgmesh_core::control`, decision-log row 102) sends no
+  freshness statement, because nothing in the heads says which ones the server lacks; it hands on those the
+  server sends. The rule for sending them is still to be written before milestone 5.
 
 ## #7 The join token's `authority_pub` has no stated meaning
 
@@ -613,6 +616,12 @@ and a credential key cannot sign a record. The test fixtures of `wgmesh-core` fo
   key that signed the roster it pins (section 3.3), and a newcomer refuses that roster under any other
   signature with `RosterRejection::UnknownSigner`. Whoever serves newcomers has to keep the envelope the
   token was made for, as the closing note of #7 asks of the coordinator.
+- 2026-11-29, `wgmesh-core`: the control client's heads name the lowest hash (`TrustState::hash`), and it
+  sends a server every roster at or above the server's serial whose hash the server's heads do not name,
+  so a rival of the serial the server holds goes out
+  (`a_second_roster_of_the_servers_serial_goes_out_although_the_serials_are_equal` in
+  `crates/wgmesh-core/tests/control.rs`). What the coordinator does with it, and the in-band `Head`, stay
+  open.
 
 ## #16 A node record with a `cap` below the roster's `min_cap` has no stated effect
 
@@ -709,6 +718,10 @@ bridges re-joins or syncs from a peer that holds the path (`DESIGN.md` sections 
   session stops answering; or have the coordinator host hold back the member's peer entry, not the invite's
   removal, for up to 60 s after a roster that confirms an invite it held, which needs an input to
   `build_netmap` that the state does not have (the invites of the roster before).
+- 2026-11-29: decided in `DESIGN.md` section 3.4, decision-log row 103: the 60 s is dropped, the enrolment
+  stream pings every 2 s and ends after 8 s of silence, and the newcomer then tries its mesh key. The
+  coordinator stores the redemption's record as the node's record once a member roster lists it. The code
+  follows in M2 (`wgmesh-core` control client, `wgmesh-coord`, `bin/wgmeshd`).
 
 ## #20 Who is a peer under a policy that cannot be used is written down in two crates
 
@@ -868,6 +881,9 @@ hash: a member that only another roster of the serial lists is not in it, and is
   WireGuard port as a `FilterParams` value beside the netmap (`FilterParams::new(&Params, wg_port)`;
   decision-log row 88), so the driver reads them from the `TrustState` the netmap was built from. That is
   the second door this item warns of; it stays until the choice above is made.
+- 2026-11-29, `wgmesh-core`: the control client reads the `TrustState` beside the netmap, by reference at
+  each step, for its heads and for what the server lacks (decision-log row 102). It takes no port from the
+  roster: the driver connects to the coordinator's `control_port` and hands the client a stream.
 
 ## #24 The helper that renders an error's cause chain has no shared home
 
@@ -895,6 +911,8 @@ Closed 2026-11-29: `sources` and `chain` live in `wgmesh-proto` (`crates/wgmesh-
   code reads such a notice as an unknown code.
 - A fix needs a code in section 13.3 and in `NoticeCode` (4, "refused"), which is a schema change of
   `wgmesh-proto`, and the coordinator then sends it instead of 0.
+- 2026-11-29, `wgmesh-core`: the control client reads code 0 as `NoticeKind::Refused` and keeps a code it
+  does not know as `NoticeKind::Unknown`, so it works today and keeps working when code 4 arrives.
 
 ## #26 The coordinator cannot take the control listener the agent hands over yet
 
@@ -908,6 +926,13 @@ Closed 2026-11-29: `sources` and `chain` live in `wgmesh-proto` (`crates/wgmesh-
 - A fix needs a dependency decision (a safe wrapper or a few audited lines of `unsafe`), a message on
   `agent.sock` that carries the descriptor, and a `TcpListener::from_std` for the coordinator's control
   sessions, with the peer check of section 4.2.
+- 2026-11-29: decided in `DESIGN.md` section 4.2, decision-log row 104: `rustix` with its `net` feature on
+  both sides, the frame `ControlListener{}` (field 14 of `Envelope`) with the descriptor in one `sendmsg`,
+  `Ack` or `Notice` in answer, and `EADDRINUSE` on the agent's bind as the sign that the coordinator still
+  holds a listener. The code follows in M2.
+- 2026-11-30: done. The coordinator receives the descriptor through `recvmsg` (`crates/wgmesh-coord/src/handover.rs`), judges it (family, type, protocol, listening, port, and the coordinator host's app address once the roster names one), keeps the first and serves the TCP control stream from it (`control.rs`); the agent binds and sends it in one `sendmsg` (`bin/wgmeshd/src/handover.rs`, `CoordLink::send_listener`). `EADDRINUSE` is now judged by the holder's uid (decision-log row 112, #44).
+
+Closed 2026-11-30.
 
 ## #27 `wgmesh admin init` has no way yet to give the coordinator its mesh
 
@@ -932,6 +957,7 @@ Closed 2026-11-29: the owner chose the message. `Init{mesh_id, authority_pub}` i
   forged row becomes one audit row per start.
 - A fix needs a retention rule for `audit` (an age or a row count, written in section 4.5), and a mark on a
   stored row once it has been audited, which is a schema migration.
+- 2026-11-30: control streams write no audit row for what they send. Refusals are logged with the node, the first of a session at WARN, and counted, and a stream is closed after 16 (decision-log row 107). Audit rows now come from the local sockets, from rows read back, and from the coordinator's own redemption events: at most three per invite, one more for a confirmed redemption whose first record waits, and one when that record is stored. A redemption row that fails verification is audited once and deleted. The retention rule is still open.
 
 ## #29 The error-chain helper has no shared home, and two crates carry a copy
 
@@ -1037,7 +1063,11 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
   gains the role later needs it there already.
 - A fix needs a sentence in section 13.2 on whether a record carries the gateway key always or only with the
   role, and, for the second, the agent signing a new record when its roles change.
+- 2026-11-29: decided in `DESIGN.md` section 13.2, decision-log row 105: every record of version one carries
+  the gateway key and port. The agent already does so; this item closes when the M2 agent work lands.
+- 2026-11-30: the M2 agent signs `gw_pub` and `gw_port` for every role (`bin/wgmeshd/src/record.rs`).
 
+Closed 2026-11-30.
 
 ## #38 A roster the CLI recorded in `last-signed` and the agent did not take blocks every later change
 
@@ -1087,3 +1117,509 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 - A fix needs section 6.4 rewritten to row 101 (responder keeps its first `pin_until`; its fallback `Probe` carries
   round and step so the prober skips the pair too; `SetEndpointIf` in `attempt`; the corrected bound) before the
   path manager is built, and the S2 harness kept as its acceptance test.
+
+## #41 The agent's coordinator stream duplicates the control client, and its back-off exceeds 60 s
+
+- Found 2026-11-29, while the control client was built. Touches `bin/wgmeshd` (`coord.rs`, `agent.rs`) and
+  `wgmesh-core` (`control`).
+- `bin/wgmeshd/src/coord.rs` has its own `heads` and `missing`, which `wgmesh_core::control` now holds
+  (`control::heads` and the client's reconciliation, decision-log row 102), so the two can drift apart.
+  `grep -n 'fn heads\|fn missing' bin/wgmeshd/src/coord.rs crates/wgmesh-core/src/control/reconcile.rs`
+  shows both. The agent's pause before a reconnect is `backoff + jitter(backoff / 4)` with `backoff` up to
+  60 s (`link_failed` in `bin/wgmeshd/src/agent.rs`), so it reaches 75 s, where section 4.2 says 1 to 60 s.
+  Its local-socket status also re-sends `Hello` (rows 93 and 98), which the client does not do on any form.
+- A fix needs the agent to drive `ControlClient` with `Form::Unauthenticated` on the local socket and
+  `Form::Member` on the TCP stream, with `control::Backoff` between sessions, and to drop its copies. It
+  also needs `status` to read the server's heads in a way that does not depend on a second `Hello`, such as
+  the heads the client keeps, which the client would then expose.
+- 2026-11-30: the TCP half is done. The member's TCP control stream drives `ControlClient` in `Form::Member` with `control::Backoff` (`bin/wgmeshd/src/control.rs`, `agent/remote.rs`). The local half stays: `agent.sock` still uses `coord.rs`'s `heads` and `missing` and its own back-off of up to 75 s, and `status` sends a second `Hello` (row 98). Moving it to `Form::Unauthenticated` means `status` reads the client's belief (`server_serial`) instead of a fresh answer, which changes row 98, and the M1 rigs check that status.
+
+## #42 The first endpoint of a member without a static candidate is an interim rule
+
+- Found 2026-11-29. Touches `bin/wgmeshd` (`endpoints.rs`, `devices.rs`), `wgmesh-host` (`lan_addresses`) and
+  the path manager (M3).
+- Until the path manager exists, the agent fills `initial_endpoint` with the first local endpoint of the
+  member's record, and writes it with one `SetEndpoint` when a fresh snapshot shows the peer with no endpoint
+  (decision-log row 110). "First" is sort order (IPv4 before IPv6, lowest first), not reachability: a container
+  bridge such as `docker0`, or an address of a down interface, can come first, and nothing falls back to the
+  next one.
+- The list comes from `LinuxHost::lan_addresses`, which has no link-up filter, includes rotating IPv6 temporary
+  addresses (at most one record a minute) and has a boot-time gap: a scan before the LAN is up publishes nothing
+  until the next 60 s scan.
+- A peer that exists without any endpoint gets its `SetEndpoint` after a fresh snapshot. An authenticated packet
+  between the snapshot and the write is overwritten, and the peer's next packet moves it back (C1). The
+  coordinator host publishes too, as part of the interim rule (row 111).
+- With no static endpoint on either side, both directions have keepalive 0 (section 5.7). The hub learns a second
+  host's endpoint only from that host's own traffic, so behind NAT the mapping may lapse between the client's
+  55 s pings. A host off the hub's LAN needs a static endpoint on the hub's roster entry.
+- A fix needs the path manager (relay handle, probing every candidate) and, in `wgmesh-host`, link state and
+  address flags in `lan_addresses`.
+
+## #43 A newcomer holds no record of the coordinator host
+
+- Found 2026-11-30. Touches `bin/wgmeshd` (`upstream.rs`, `agent/remote.rs`) and the join flow (M2).
+- An enrolment stream delivers rosters only (section 4.2), so a newcomer holds no record of the coordinator host.
+  `upstream::choose` then gives `NoRecord`, and the netmap has no hub peer. The join flow must take the
+  coordinator's key and endpoints from the token (`Token.coordinator.wg_pub`, the introducer's endpoints), and
+  handle the `Form::Enrolment` arm of the driver's signing, which today ends the session.
+- 2026-11-30: built in `bin/wgmeshd` (`join.rs`, `agent/enrol.rs`, `upstream.rs`). The token's coordinator key and
+  endpoints serve the bootstrap peer and the member binding only until the join is over (`progress joined` in the
+  `join` file), then never again.
+
+## #44 Control port squatting
+
+- Found 2026-11-30. Touches `bin/wgmeshd/src/handover.rs`, the coordinator and the roster defaults.
+- `control_port` 8765 is unprivileged. While no listener exists (at boot before the agent's first bind, and 1 to
+  60 s after a coordinator restart), any local user can listen on `[::]:8765`, or on the app address with
+  `IPV6_FREEBIND`.
+- The agent detects and reports it (decision-log row 112) but cannot evict it. Members' streams then reach the
+  squatter. It can read their `Hello` and `Auth`, fetch their roster path and records with a `Challenge` without
+  heads, and withhold rosters, revocations included. It can forge nothing.
+- Options: a default `control_port` below 1024 (the agent holds `CAP_NET_BIND_SERVICE`); or the agent keeps its
+  copy and sends a duplicate at each stream, which changes row 104.
+
+## #45 Tokio's short-read rule on Unix streams that carry `SCM_RIGHTS`
+
+- Found 2026-11-30. Touches `wgmesh-coord` (`session.rs`, `handover.rs`).
+- Tokio's `AsyncRead` treats a short read on a Linux Unix socket as "drained", but a read that ends at an
+  `SCM_RIGHTS` message is short with data still queued, so frames after a descriptor stalled. Both daemon sockets
+  now read through `readable()` and `try_io` (`recv_unix`). `session::serve` over `AsyncRead` still has the rule
+  and says so in its docs; the daemon uses `serve_unix`.
+- A fix is not needed while nothing else passes descriptors; a test that pushes frames after a descriptor through
+  `session::serve` would show it.
+
+## #46 The control stream's bounds hold per session, not per time
+
+- Found 2026-11-30. Touches `wgmesh-coord` (`control.rs`).
+- A node that reconnects in a loop writes an INFO "authenticated" line and up to two WARN lines per session, and
+  costs up to 16 store requests per session. A `Conflict` is not counted. A local process on a member node owns
+  that node's source address, so it can hold the node's two handshake slots and keep its own agent out.
+- A limit per node over time is not built.
+
+## #47 A newcomer's bootstrap tunnel has no host half
+
+- Found 2026-11-30. Touches `wgmesh-host` (`state.rs`, `filter.rs`) and `bin/wgmeshd` (`devices.rs`).
+- `HostState` exists only through `from_netmap`, and a newcomer has no netmap. `Devices::bootstrap` applies the
+  WireGuard half and then returns `DeviceError::BootstrapHost`, so `control_ready` stays false and an agent with
+  kernel devices never opens its enrolment stream. `tests/m2-netns.sh` case 1 cannot pass.
+- Until this is fixed, no attempt of an agent with devices ever ends, so `ended()` never runs: such a join never
+  fails, and `wgm0` keeps the invite key and the bootstrap keepalive past `not_after`.
+- Fix: a `HostState` for the bootstrap tunnel (the app address on `wgm0`, a route to the coordinator host's app
+  /128, a filter that lets the agent's control stream out and its replies in), merged with the netmap's while the
+  bootstrap peer is kept beside a netmap, and taken away when a failed join retires `wgm0`.
+- Closed 2026-11-30: `wgmesh-host` gains `BootstrapHost`, `HostState::bootstrap` and `with_bootstrap`, and
+  `LinuxHost::withdraw`; while no table of the agent's is in force, `apply` writes the table before any link comes
+  up. `Devices::bootstrap` applies the host half after the WireGuard half, `retire_bootstrap` withdraws it, and a
+  failed join is recorded in the join file (decision-log row 117). `tests/m2-netns.sh` case 1a and 1b pass;
+  `crates/wgmesh-host/netns-test.sh` and `bin/wgmeshd/netns-test.sh` cover bootstrap, netmap beside the tunnel,
+  netmap, withdrawn, a refusing `nft`, and packets.
+
+## #48 Corners of the newcomer's join
+
+- Found 2026-11-30. Touches `bin/wgmeshd` (`join.rs`, `agent/enrol.rs`).
+1. An agent restarted before the pinned roster was cached holds no roster. It judges the invite by the token's
+   `not_after`, and a member stream may not send the pinned roster first.
+2. A join whose redemption may be held never reaches `failed`: every join restored without a recorded `Ack`,
+   and every join with an `Enrol` answered by neither an `Ack` nor a `Notice`. A real refusal whose answer was
+   lost, or a lapse with nothing stored, leaves it `enrolling` on the mesh key. A possible bound is `not_after`
+   plus the coordinator's 24 h hold of unconfirmed redemptions (see #57). Reproduced by `bin/wgmesh/tests/sim.rs`
+   (an agent restarted before any `Enrol`, without the token: `enrolling` on the mesh key 120 s after the CLI
+   gave up, with no redemption anywhere). Bounded 2026-11-30 (row 120): such a join fails at the end of the last
+   call after `not_after` + 25 h (sim scenario agent-before-enrol). Until then it runs on the mesh key with
+   nothing stored, and `wgmesh join` exits 1 at the lapse while its agent could still become a member.
+3. A failed join is recorded (`progress failed`) and stays failed after a restart. A failed or abandoned join
+   leaves an initialised node that refuses another token, so joining again means wiping the state directory.
+   They fail at the end of the last call after the deadline (row 120).
+4. A lapsed same token after a restart answers `LocalJoinStarted` and resumes nothing.
+5. If a join-file write fails and a restart follows before the retry, the join resumes from the previous step. A
+   missed `joined` brings the token's coordinator key back for that run if the host's record is gone by then.
+
+## #49 The agent keeps an enrolment in `waiting_for_confirmation` after the coordinator dropped its redemption
+
+- Found 2026-11-30. Touches `bin/wgmeshd` (`join.rs`).
+- `wgmesh join` gives up 24 hours after the invite lapsed, when the coordinator drops a redemption no roster
+  confirmed. The agent's own enrolment does not turn `failed` then, so `wgmesh status` shows it waiting for good.
+- Reproduced by `bin/wgmesh/tests/sim.rs` (a confirmation after the coordinator's 24 hours). The bound of #57
+  would end it.
+- Closed 2026-11-30 by row 120: a waiting enrolment fails at the end of the last call after its deadline, an hour
+  and five minutes after the coordinator's drop, and `wgmesh join` reports the agent's failure (sim scenario
+  too-late).
+
+## #50 `wgmeshd` may dump core with its keys
+
+- Found 2026-11-30. Touches `bin/wgmeshd` (systemd unit, `main`).
+- The agent holds the identity, mesh and gateway keys and the spoke PSKs, and release builds abort on a panic.
+  With `fs.suid_dumpable` at 2 and systemd-coredump, a core is stored. The CLI sets `RLIMIT_CORE` to 0 and makes
+  itself non-dumpable (`wgmesh::runner::no_core_dumps`); the agent's unit file has no `LimitCORE=0` and the agent
+  does neither.
+
+## #51 Removing the last IPv4 address from `wgm0` drops every IPv4 route through it
+
+- Found 2026-11-30 in `wgmesh-host`'s namespace tests. Touches `wgmesh-host` (`netlink.rs`).
+- When the last IPv4 address of an interface is deleted, the kernel flushes every IPv4 route through that
+  interface, other protocols' included (`fib_disable_ip`). A host-state change that takes `wgm0`'s IPv4 address
+  away therefore removes a static IPv4 route through `wgm0` that is not ours, against section 7.3's "keeps what
+  is not ours".
+- No transition in normal operation reaches it: a netmap always has an IPv4 address, and the tunnel follows a
+  netmap only after a restart whose cache was lost, of a node that is confirmed but holds no record of the
+  coordinator host yet. A withdrawal after a netmap, or a future netmap without IPv4, would.
+
+## #52 The agent's status names no invites
+
+- Found 2026-11-30. Touches `bin/wgmeshd` (`status.rs`) and `bin/wgmesh` (`status.rs`).
+- Section 3.4 says "status lists open invites". `wgmesh status` reads `invites: [{"name", "node_id",
+  "not_after"}]` (every invite of the roster in force; the CLI filters them by its clock), but the agent does not
+  send it. Until it does, the text shows only the node ids of the netmap's invite peers, on the hosts that hold
+  them.
+
+## #53 Every admin command wants `--force` once the roster lists a second agent node
+
+- Found 2026-11-30. Touches `bin/wgmesh` (`admin.rs`) and peer sync.
+- The milestone-1 stale-base check (section 4.6) counts every other member as a node with no exchanged head.
+  After the first `confirm`, every signing command, a second `invite` included, needs `--force` until the agent
+  reports the heads it exchanged, which needs peer sync. `confirm` of an existing member makes the check only when
+  it signs.
+- 2026-11-30: `policy apply` and `node set` join the commands that want `--force`; `node set` wants it also for an
+  unchanged value, since the check comes first, as in `spoke add`.
+- 2026-11-30: peer sync is built. Signing commands want `--force` only by decision-log row 132: when the agent
+  has received no `Head` since it started from any other agent node of the base, or one of them announced a
+  higher serial or another roster of the base's serial. The rigs' `policy apply` and `revoke` (cases Pb and 5)
+  and the simulation's `spoke add` and `revoke` run without it. After an agent restart that kept the WireGuard
+  sessions up, the check wants `--force` for up to 60 s (#75). The "coordinator just restored" clause moves to
+  #71.
+
+Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`PeerHeads`, `StaleBase`).
+
+## #54 The in-process simulation lacks seams for randomness and one clock
+
+- Found 2026-11-30 by `bin/wgmesh/tests/sim.rs`. Touches `bin/wgmeshd`, `bin/wgmesh` and `wgmesh-coord`.
+1. The agent draws keys, hello nonces and back-off jitter from getrandom (`state::random`, `control::jitter`,
+   `jitter` in `agent.rs`); the CLI draws the authority key, the mesh id and the invite seed from it. Only the
+   coordinator's nonces take a seed (`Nonces::from_fn`), so a path through a back-off does not repeat. DESIGN.md
+   section 12.2 says seeds are parameters.
+2. `admin init` reads `wall_now()` directly (`bin/wgmesh/src/admin.rs`), not the `Runner` clock.
+3. Three clock types for one seam: `wgmesh_coord::Clock` is a plain `fn() -> WallTime`, which forced a
+   thread-local in the simulation; `wgmeshd::WallClock` and `wgmesh::runner::Clock` are
+   `Arc<dyn Fn() -> WallTime + Send + Sync>`.
+4. The hub's netmap is visible only through `status`, one coordinator round trip per request.
+5. `bin/wgmesh/src/runner.rs` says paused time's auto-advance can fire the 10 s and 20 s socket timeouts while a
+   daemon works on a blocking thread; in Tokio 1.54 it cannot (the simulation's ticker experiment).
+- 2026-11-30: items 1, 2, 3 and 5 done (DESIGN.md row 119); `tests/sim.rs` runs 16 seeded scenarios with
+  byte-identical traces. Still from the operating system: the authority key's sealing salt and nonce, and spoke
+  keys and PSKs. Item 4 stays open.
+6. The simulation stands in for the control listener's hand-over (row 104) with the hub agent's reconnect, so a
+   hand-over regression is caught only by `bin/wgmeshd/tests/handover.rs`. Playing it in the simulation needs a
+   seam for the agent's bind of the listener and the coordinator's check of it, or a namespace.
+7. An agent without devices shows its plan, not what it applied, so the simulation cannot see a key switch that
+   `wgm0` never applied before a connect.
+
+## #55 A node that loses the gateway role keeps `wgm-gw0` and its spokes
+
+- Found 2026-11-30. Touches `bin/wgmeshd` (`devices.rs`, `Slot::try_apply`), and perhaps `wgmesh-kernel` (a link
+  delete).
+- When the netmap has no spoke device, `Slot::try_apply` returns `Ok(0)`: `wgm-gw0` keeps its key, its spoke
+  peers with live sessions, and its addresses. Its routes go, and the input chain no longer counts it as the
+  node's own, so a former spoke's packets to the node meet the mesh-source drop.
+- Its forwarding flags are cleared when the role goes within a run (DESIGN.md row 118). They stay on when the
+  role went across a restart, including the window where `after_change` writes the cache before the host apply,
+  a device step that fails before the host apply, and a global switch that turns them on again.
+- Since row 118 the forward chain names `wgm-gw0` on every node, so what a former spoke sends meets the final
+  drop; this is checked with packets in `crates/wgmesh-host/tests/netns.rs` (without it, both address families
+  reached the LAN). `doctor` on such a node warns of the flags.
+- Not covered: after a failed join, `withdraw` removes table `inet wgmesh` entirely, so a `wgm-gw0` left by an
+  earlier membership has no forward chain.
+- A fix: empty `wgm-gw0` when the netmap has no spoke device, and on withdraw; or delete the link through a new
+  backend operation (row 117 has none).
+
+## #56 The table check sees only that table `inet wgmesh` exists
+
+- Found 2026-11-30 in review. Touches `wgmesh-host` (`Nft::list_table`, `LinuxHost::apply`).
+- A table whose chains were flushed or edited, for example `nft flush chain inet wgmesh forward`, counts as in
+  force until the text changes. On a gateway the flags then forward through an empty chain whose policy is
+  accept. Between a flush and the next apply (up to the 60 s rebuild) nothing notices; the link monitor of
+  section 6.8 or an `nft monitor` could.
+- A fix: compare the listed rules with the generated text per chain, or at least their count, and rewrite on a
+  difference. `nft` prints sets reordered, prefix runs joined and ICMP types by name, as `same_rules` in the
+  namespace tests shows.
+
+## #57 A revoked or abandoned newcomer never stops joining
+
+- Found 2026-11-30 by `bin/wgmesh/tests/sim.rs` (a revoked invite). Touches `bin/wgmeshd` (`join.rs`,
+  `Enrolment::ended`, the rebuild).
+- The hub drops the invite peer before the coordinator ends the enrolment stream, so a newcomer whose invite is
+  revoked never receives that roster or the ending `Notice`. It keeps roster 2 and its bootstrap tunnel and
+  alternates invite-key and mesh-key attempts until the lapse (in the simulation from 8 s to 298 s after a
+  revoke at 1 s), then tries the mesh key alone, every 60 s or less, for good. `wgmesh join` waits its 24 hours.
+  Section 3.4 says a node "the roster lists as neither … holds none", but this node can never see that roster.
+- Proposed fix: fail an active join at `not_after` plus the coordinator's 24 h hold (`REDEMPTION_HOLD`) and retire
+  the tunnel. That also bounds #48 item 2 and #49.
+- Closed 2026-11-30 by DESIGN.md row 120: a join that no roster confirmed fails at the end of a five-minute last
+  call after its deadline, `not_after` + 24 h + 1 h, and retires the tunnel through the failed join's withdraw.
+  Shown by `bin/wgmesh/tests/sim.rs` scenario revoke and by `bin/wgmeshd/tests/join.rs`. In the scenario the
+  clocks step to 150 s before the deadline, no whole number of the agent's ticks, so only the agent's wakes put the
+  failure within a second of its due second, by the agent's stamp and the test's clock. Afterwards bootstrap is
+  null and no attempt follows, also after a restart.
+
+## #58 Loose ends of the join deadline
+
+- Found 2026-11-30. Touches `wgmesh-proto`, `bin/wgmesh` (`enrol.rs`, `join.rs`), `bin/wgmeshd` (`join.rs`,
+  `status.rs`, `systemd/wgmeshd.service`).
+1. `REDEMPTION_HOLD` lives in `wgmeshd`, which the CLI re-exports, and in `wgmesh-coord`, held equal by
+   `bin/wgmesh/tests/invite.rs` and `sim.rs`. It is a protocol fact; its single home would be `wgmesh-proto`.
+2. `confirm` of a lapsed invite ends with "connects as a member about 10 s from now" even when the newcomer is
+   offline. It could say that the newcomer must come back by `not_after` + 25 h by its clock (plus its last
+   call), and that `revoke` removes a member that never comes.
+3. A node that holds a confirming roster but has no member session yet has no deadline. If it is revoked then, it
+   retries like any revoked member that never received its revocation.
+4. After a restart a failed join shows the generic reason; the join file does not record why it failed.
+5. A clock wrong at boot for longer than the last call still fails a join for good. The unit is ordered after
+   `network.target` only; ordering it after `time-sync.target` (where systemd-time-wait-sync runs), or checking
+   the kernel's synchronisation state (adjtimex `STA_UNSYNC`) before persisting a deadline failure, would close
+   it. The margin also assumes skew under an hour, and `doctor`'s clock-skew check (section 15.5) is not built.
+6. Accepted: a confirmed newcomer cut off through its whole last call, or one that boots past its deadline and
+   whose network needs more than five minutes, fails for good. So does a host suspended inside its last call: it
+   fails at its first wake with no fresh attempt. A restart inside a last call starts a new one, so a boot loop
+   extends it.
+7. Row 107: when the record rules refuse the first record of a confirmed redemption, the hub holds no member peer
+   for the node. Its last call finds nothing and it fails, while the coordinator keeps the redemption and the
+   owner sees a member that waits.
+8. `status` shows neither the deadline, nor the last call, nor whether the agent counts the join confirmed.
+   `wgmesh join` counts its own bound from its own first reading past the deadline, so an agent restarted later
+   than that may still be in its last call when the command gives up; the command then says what the agent last
+   showed. Its "lists this node as member" message reads `node.name`, which is looked up by node id alone, so a
+   rival's member entry shows the same way.
+
+## #59 The agent's status does not say which policy and filter are in force
+
+- Found 2026-11-30. Touches `bin/wgmeshd` (the status document), `bin/wgmesh` (`status`, `policy apply`).
+- Section 8.2 says `status` shows the compiler's fault (`Netmap::policy`: `compiled` and `fault`). The status
+  document carries neither the fault nor anything that names the policy or the table in force (a hash of the
+  text, when the table was written). It does carry `apply_error`, the chain of a device or host-state failure that
+  the agent keeps retrying, and `policy apply` reports it as "this host may still enforce the filter of an older
+  roster, without the change above". But `apply_error` says neither which part failed nor whether the table was
+  written before the failure, and a clean status does not say which text the table holds. A policy in force that
+  cannot be used shows only through `policy check`.
+- The CLI's tests derive the hub's table from the agent's verified state (`build_netmap`,
+  `HostState::from_netmap`) rather than reading it from the agent, and the test agent has no devices, so the line
+  `policy apply` prints for devices that did not take the roster is tested only as a function of a status
+  document, and its call from `apply` is not tested. `apply` exits 0 in that case, as `spoke rm` and `revoke` do.
+- A fix: the fault (its chain), and a hash of the filter text with its write time, in the status document; shown
+  by `status` and compared by `policy apply` with the roster it signed, which can then exit with status 1 when the
+  change is not in force on this host.
+
+## #60 The spoke engine is outside the gate and the licence check
+
+- Found 2026-11-30 while recording spike S5 (DESIGN.md rows 125 and 126). Touches `ios/spoke-engine`.
+- `ios/spoke-engine` is a Cargo project outside the workspace, like `ios/rust-probe`, so `gate.sh` and
+  `cargo deny` do not see it: its lint wall and its dependency licences are unchecked.
+- It uses crates section 12.3 does not list: `base64` (12.3 says "No base64 crate"), `libc` and `ipnetwork`,
+  and builds its own Linux test TUN with `TUNSETIFF` rather than `tun-rs`.
+- A fix: a gate step (or a `cargo deny` run) for the iOS Rust projects, and either an amended 12.3 or the
+  workspace's own base64 code.
+
+## #61 After a gateway restart an idle phone stays unreachable for about 165 to 200 s
+
+- Found 2026-11-30 by spike S5 (`spikes/s5-gotatun/RESULTS.md` sections 3 and 5; DESIGN.md section 5.2, row 125).
+- GotaTun applies REKEY_AFTER_TIME on send only after data, so an idle spoke whose gateway restarted shook hands
+  again only at a session age of about 165 s, and up to about 200 s if it had received nothing. The stock app
+  behaves alike in kind.
+- Section 6.6's static reselection (step 4) reads a handshake age of 180 s or more as "no valid session"; beside a GotaTun
+  initiator that age is normal for up to 20 s, so reselection may dwell `HUB_ROTATE` on a healthy peer.
+- A mitigation, not built: force a handshake when keepalives go unanswered.
+
+## #62 The engine's outer IPv4 packets carry DF
+
+- Found 2026-11-30 by spike S5 (`spikes/s5-gotatun/RESULTS.md`; DESIGN.md section 5.6).
+- On Linux the engine's UDP socket defaults to `IP_PMTUDISC_WANT`, so its outer IPv4 packets carry DF (12 of 12),
+  while the kernel's do not (0 of 12). Section 5.6 counts on fragmentation of relayed non-TCP packets of 1201 to
+  1280 bytes on a smaller path. Darwin's default is not checked.
+- A decision: set `IP_PMTUDISC_DONT` (or the Darwin equivalent) on the engine's sockets, or change 5.6.
+
+## #63 The extension resolves the hub's name differently from section 6.2
+
+- Found 2026-11-30. Touches `ios/Sources/WGMeshTunnel` (`EndpointResolver.swift`) and DESIGN.md section 6.2.
+- Section 6.2 says names resolve with flags 0, at start and on every network change. The spoke-mode extension
+  calls `getaddrinfo` with `AI_ADDRCONFIG` and a family preference, at start, on every path change and, for a
+  name, every 5 minutes (row 128). Either is defensible (`AI_ADDRCONFIG` drops families the device has no address
+  for, which NAT64 needs); the two should agree before the mesh engine reuses the code.
+
+## #64 Which memory metric the S5 gates mean
+
+- Found 2026-11-30 by spike S5 (`spikes/s5-gotatun/RESULTS.md` section 7; DESIGN.md section 11.2).
+- The 32 MiB peak and 20 MiB retained gates of S5 name no metric. On the live heap of a counting allocator every
+  run passes; by RSS on Linux, which keeps the pages glibc freed, four of four two-way floods and two of three
+  uploads keep more than 20 MiB. On the device the measure is `phys_footprint`, and the test gate of section 11.2
+  is 30 MiB, not 32.
+- A decision: name the metric of each gate, and align the 30 and 32 MiB figures.
+
+## #65 A local user who binds the in-band port or the sync port first takes the node out of gossip or peer sync
+
+- Found 2026-11-30. Touches `bin/wgmeshd` (`agent/peers.rs`, `peers.rs`), the roster defaults and `inband::PORT`
+  (section 13.4).
+- UDP 8766 and the roster's `sync_port` (8767) are unprivileged. While the agent holds neither (at boot before
+  its first apply, during a restart, after `wgm0` is made again), any local user can bind `[::]:8766` or
+  `[::]:8767`, or the app address with `IPV6_FREEBIND`, and the agent's bind fails with `EADDRINUSE`.
+  - 8766: the node sends no `Head` and takes none, so it never learns of a newer roster by gossip (a withheld
+    revocation does not reach it, M2 criterion 7) and never announces its own. The input filter admits by
+    source and not by socket owner, so the squatter receives the peers' `Head`s; the output rule keeps it from
+    sending.
+  - 8767: peers cannot sync from this node. A socket that only binds the port makes their connections fail:
+    they are tried again at most every 60 s, and the head is fetched within a minute of the port serving
+    again. One that listens accepts them and says nothing: their syncs fall short, back off to one per 10
+    minutes, and fetch the head at most ten minutes after the port serves again (row 129, #77).
+  - Neither can forge anything.
+- The agent reports both: `gossip.in_band.holder` and `gossip.sync.holder` in `status` (from `/proc/net/udp6`
+  and `/proc/net/tcp6`), an ERROR line, and a new bind at each rebuild (60 s). Shown by
+  `peers::tests::netns::a_socket_that_holds_the_in_band_port_is_found_in_the_kernels_table`.
+  `/proc/net/tcp6` lists only listening and connected sockets, and the agent looks only for a listening one,
+  so a sync port with no listener in the table is named by every case that may hold it: a socket bound
+  without listening, a connected one bound to the port, one closed since, or a table that could not be read.
+  The holder and the error stay in `status` only while the agent tries to bind.
+- A fix, with #44: ports below 1024 (the agent holds `CAP_NET_BIND_SERVICE`), which changes section 13.4 and
+  the roster defaults; or the agent keeps its sockets across restarts.
+
+## #66 Peer sync runs only when a `Head` differs
+
+- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`) and `bin/wgmeshd` (`agent/peers.rs`).
+- Section 4.3 also has a node sync with one active peer every 10 minutes, and when handshakes to a static peer
+  keep failing. Neither is built, so a re-signed record spreads by peer sync only when a roster `Head` differs;
+  the coordinator still distributes it. `Probe`, `ProbeAck` and the other in-band types are counted as
+  unhandled (`gossip.counters.unhandled`).
+- A fix: a periodic sync per active peer in `Gossip`, and the static-peer trigger with the path manager (M3).
+
+## #67 A `Head` every 60 s keeps WireGuard sessions alive
+
+- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`) and the iOS engine (M4).
+- Every live peer gets a `Head` every 60 s, so no session between agents goes idle. On Linux in M2 that costs
+  nothing that matters; on the phone it keeps the radio awake (section 6.9).
+- Revisit before M4: a longer period, or no periodic `Head` toward the phone.
+
+## #68 The coordinator and the core each reckon what a peer holds
+
+- Found 2026-11-30. Touches `wgmesh-coord` (`snapshot.rs`) and `wgmesh-core` (`control/reconcile.rs`).
+- The coordinator's `Held` and `Difference` duplicate the core's `PeerHeld` and `Lacking`, which the control
+  client and the sync server share. No refactor yet: `wgmesh-coord` does not depend on `wgmesh-core`.
+- A fix moves one reckoning where both may use it.
+
+## #69 `Head` names only the lowest hash of a serial
+
+- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`) and section 13.4. A note on #15.
+- A node that holds both rival rosters of a serial announces the lowest hash. Its peer that holds only that
+  lower one announces the same head, so the higher rival never spreads by gossip; only a sync started for
+  another reason, or the coordinator, carries it.
+- A fix needs #15 decided.
+
+## #70 A peer's sync pacing starts afresh when it leaves the gossip list and comes back
+
+- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`).
+- `Gossip` forgets a peer that leaves the driver's list (the netmap's members with full access), with its
+  back-off. Only signed state changes the list, but a roster that takes a member's full access away and gives
+  it back resets its pacing.
+- A fix keeps the back-off of a forgotten peer for `MAX_SYNC_PAUSE`.
+
+## #71 The stale-base check does not judge a restored coordinator
+
+- Found 2026-11-30. Touches `bin/wgmesh` (`admin.rs`) and `wgmesh-coord`.
+- Section 4.6 also wants `--force` when "the coordinator was just restored". Nothing tells the CLI that the
+  coordinator's store was restored, so after a restore the base is judged by the peers' heads alone (row 132).
+- A fix: the coordinator states a restore in its answer or status until the owner acknowledges it.
+
+## #72 Two agents whose sessions start together send one `Head` too many
+
+- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`).
+- `Gossip::in_band` answers the first `Head` of a peer's session even when this node already sent its own
+  `Head` at its session start, so two agents that turn live together send three datagrams where two would do;
+  every simulated join shows box2 sending `Head 3` twice.
+- Harmless: one datagram per session start. A fix must still answer a peer whose session-start `Head` from
+  this node found no socket, and changes every simulation trace.
+
+## #73 A sync that reached its head delays the next sync with that peer by 10 s
+
+- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`).
+- After a sync that reached the head it was started for, the next sync with that peer waits `SYNC_PAUSE`
+  (10 s), even for a new, genuine head. A second roster signed 2 to 10 s after the first reaches the peer
+  only when that pause ends (within 2 s it rides the session still open), and step 4's 3 s wait then reports
+  0 peers. It stays within M2 criterion 7; the simulation's `withheld` scenario waits 30 s before revoking
+  because of it.
+- A fix: exempt from the pause a claim above the head the last sync reached, and keep the doubling for syncs
+  that fall short.
+
+## #74 `spoke add`, `renew` and `rm` read the system clock
+
+- Found 2026-11-30. Touches `bin/wgmesh` and the simulation.
+- They sign on `Clock::system()`, so in the simulation `spoke add`'s roster differs on every run and stays
+  out of the trace. Giving them the `Runner`'s clock, as `revoke` and `node set` have, makes it repeatable;
+  the keys stay on the operating system's source (row 119).
+
+## #75 An agent that restarts inside live WireGuard sessions waits up to 60 s for its peers' `Head`s
+
+- Found 2026-11-30 by review. Touches `wgmesh-core` (`gossip.rs`), `bin/wgmesh` (`admin.rs`) and section
+  13.4.
+- A kernel session outlives an agent restart (section 4.4), so the peers' gossip sees no new session. It does
+  not answer the restarted agent's session-start `Head` when that equals its own: it answers only the first
+  `Head` of a session, and a lower or rival one. The restarted agent therefore has a peer's `Head` only with
+  that peer's next periodic one, up to 60 s later. Until then every signing command wants `--force` (row
+  132), and the advice says to wait. Pinned by
+  `a_peer_whose_agent_restarts_inside_its_session_is_not_answered_and_has_the_next_periodic_head`
+  (`crates/wgmesh-core/tests/gossip.rs`).
+- Answering an equal `Head` that comes outside the peer's 60 s period does not work: the answers are outside
+  the period too, and two nodes then answer each other every period. A fix needs the `Head` to tell a new run
+  of its sender (a boot counter, nonce or flag in the in-band format), which changes section 13.4.
+
+## #76 Peer sync's bounds hold per session, not per time
+
+- Found 2026-11-30 by review. Touches `bin/wgmeshd` (`agent/peers.rs`, `peer_sync.rs`).
+- A session ends after 16 refused objects, after more than 1024 objects that changed nothing, after 16
+  objects whose signer had already changed the state in that session, or 60 s (server) or 30 s (client)
+  after the connection, whatever it is doing then. An unchanged object costs a signature check, about 45 ms
+  per 1024 in a release build; a batch that changes the state costs a full change (cache written and synced,
+  netmap rebuilt and applied, `Hello` to the coordinator), about 2 ms in a release build on disk, more in a
+  large mesh. An honest end brings each node's record once. The limits are judged after each batch the driver
+  applied, so a session can verify one `Update` (up to 1024 objects) past them: about 2 x 1024 signature
+  checks (pinned by "closed after 2048 objects that changed nothing" in `bin/wgmeshd/tests/peers.rs`). The
+  repeats of a session count together, so a member that re-signs its own record with a rising `seq` brings
+  its first change and 16 repeats, 17 full changes per stream, 18 for a witness (its record and its statement). Repeats are
+  counted per stream: a member that opens one sync stream after another starts each afresh: a newer stream replaces the older at once (row 130), and every accepted stream clones the
+  `TrustState` before a byte is read, as every sync this agent starts does, also one whose connection is then
+  refused (at most every 60 s per peer, row 129). A member that reconnects in a loop can still keep the
+  driver busy, as #46 describes for the coordinator.
+- A fix: a pace of accepted streams per peer (at most one per `SYNC_PAUSE`, below which no honest client of
+  this code goes, since its own syncs are paced so) or a budget of objects and of changes per peer over time,
+  taken only once a stream opened; and one snapshot shared by the sessions while the state is unchanged.
+  The review of 2026-11-30 proposes the budget as the signer set and repeat count kept per peer for a window
+  (60 s or 600 s) instead of per stream: a newer stream still replaces the older, and a member's first record
+  in each window stays free, so one member causes at most about members + 16 full changes per window. The
+  owner's choice: a window that long cuts an honest session when more than 16 records it brings were
+  re-signed within the window, and a session that is cut falls short and doubles its pause (row 129).
+
+## #78 The control listener stays on a deleted `wgm0`
+
+- Found 2026-11-30 by review. Touches `bin/wgmeshd` (`handover.rs`, `agent.rs`) and `wgmesh-coord`
+  (`handover.rs`).
+- The agent on the coordinator's host binds the control listener to `wgm0` (`SO_BINDTODEVICE`, which the
+  kernel keeps as an interface index) and hands it to the coordinator (row 104). When `wgm0` is deleted and
+  made again, the agent configures the new device and binds its peer sockets again (rows 130 and 135), but
+  the listener stays on the old index: a member's connection to `[app]:control_port` arriving on the new
+  `wgm0` is reset, so members have no control stream to the coordinator (record pushes, `Presence`) until the
+  coordinator restarts. Gossip and peer sync still carry rosters, so M2 criterion 7 holds. The agent does not
+  hand over again (the hand-over is due only after a new stream to the coordinator), and the coordinator
+  refuses a second listener (`ListenerRefusal::Held`). Shown by a kernel probe in `unshare -Urn`; no rig case
+  replaces `wgm0` on the hub.
+- A fix needs both ends: the agent makes the hand-over due again when `wgm0`'s index changes from the one the
+  listener was bound under, and the coordinator takes a replacement listener from the agent socket instead
+  of keeping the first for its lifetime, which changes row 104. A rig case that replaces the hub's `wgm0`
+  and checks that box2's control stream comes back.
+
+## #77 A peer's sync pause outlasts the claim it was for
+
+- Found 2026-11-30 by review. Touches `wgmesh-core` (`gossip.rs`).
+- After syncs with a peer that opened a stream and fell short, the pause doubles up to 10 minutes, and only a
+  sync that reached its head resets it. A claim the node reaches by another path (the coordinator) is
+  dropped, but the pause stays. A later genuine head of that peer, a withheld revocation included, waits for
+  it: up to ten minutes, beyond M2 criterion 7's 60 s.
+- Refused or timed-out connections pause at most 60 s (row 129), so this needs streams that opened: another
+  program listening on the sync port (#65), or a peer whose sessions fell short. Five refusals followed by one
+  such session give 320 s.
+- A fix: in `Gossip::changed`, when the node's own state reaches a peer's claim and no sync with that peer
+  runs, reset its failures and bring its next sync to at most `SYNC_PAUSE` later. Only signed state triggers
+  it. The review ran it against the core tests only.

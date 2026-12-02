@@ -1,0 +1,36 @@
+# Fuzz targets for wgmesh-core (DESIGN.md section 14): the control client, which takes the bytes of a
+# control, enrolment or sync stream from a server it does not trust. Run with cargo-fuzz on a nightly
+# toolchain:
+#
+#   cd crates/wgmesh-core && cargo +nightly fuzz run <target> -- -max_total_time=60
+#
+# The package is not a member of the workspace above it, so the gate and cargo-deny do not see it. Neither
+# nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
+[package]
+name = "wgmesh-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "LicenseRef-Proprietary"
+publish = false
+description = "wgmesh: fuzz targets for the control client of wgmesh-core"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# (MIT OR Apache-2.0) AND NCSA. The libFuzzer runtime and the fuzz_target macro.
+libfuzzer-sys = "0.4"
+wgmesh-core = { path = ".." }
+wgmesh-proto = { path = "../../wgmesh-proto" }
+wgmesh-trust = { path = "../../wgmesh-trust" }
+
+[[bin]]
+name = "control"
+path = "fuzz_targets/control.rs"
+test = false
+doc = false
+bench = false
+
+# An empty table: without it Cargo takes this package for a member of the workspace above and refuses it.
+[workspace]

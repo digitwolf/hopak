@@ -1,5 +1,5 @@
-//! The text of table `inet wgmesh` for the fixture netmaps: snapshots of the whole text, and the order
-//! rules of DESIGN.md section 8.3 asserted line by line.
+//! The text of table `inet wgmesh` for the fixture netmaps and for a newcomer's bootstrap tunnel:
+//! snapshots of the whole text, and the order rules of DESIGN.md sections 3.4 and 8.3 asserted line by line.
 //!
 //! A snapshot is a file under `tests/snapshots`. When the text changes on purpose, run the tests with
 //! `WGMESH_BLESS=1` to rewrite the files, and review the difference like code.
@@ -14,8 +14,10 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{BOX, GW2, HUB, KIOSK, STOCK, Scene, T0, TABLET, VPS};
-use wgmesh_host::{FilterParams, HostState};
+use common::{BOX, GW2, HUB, KIOSK, NEWBOX, STOCK, Scene, T0, TABLET, VPS, node, tunnel};
+use wgmesh_core::{DeviceId, IpNet};
+use wgmesh_host::{BootstrapHost, FilterParams, HostState};
+use wgmesh_proto::{MeshId, Ula};
 
 /// A policy with port rules: what nodes and spokes may reach, narrowed.
 const PORTS: &str = r#"version = 1
@@ -206,7 +208,20 @@ fn mesh_sources_are_dropped_on_every_interface_but_ours() {
         node.contains("iifname != \"wgm0\" ip6 saddr fd63:dcd:2966::/48 drop"),
         "{node}"
     );
-    assert!(!node.contains("wgm-gw0"), "{node}");
+    let named: Vec<&str> = ["input", "output"]
+        .into_iter()
+        .flat_map(|name| chain(&node, name))
+        .filter(|rule| rule.contains("wgm-gw0"))
+        .collect();
+    assert_eq!(named, Vec::<&str>::new(), "{node}");
+    // Its forward chain still takes what enters or leaves a `wgm-gw0`, as a former gateway's may with its
+    // spokes (ISSUES #55): to the final drop, not to ufw.
+    assert_eq!(
+        chain(&node, "forward").first(),
+        Some(&"iifname != { \"wgm0\", \"wgm-gw0\" } oifname != { \"wgm0\", \"wgm-gw0\" } return"),
+        "{node}"
+    );
+    assert_eq!(chain(&node, "forward").last(), Some(&"drop"), "{node}");
 }
 
 #[test]
@@ -451,4 +466,202 @@ fn a_relay_restricted_to_the_control_and_sync_ports_carries_no_nested_wireguard(
         "{:#?}",
         nested(&restricted)
     );
+}
+
+fn bootstrap_text(me: u8) -> String {
+    HostState::bootstrap(&tunnel(me)).filter().as_str().to_owned()
+}
+
+/// The lines that declare the chains, `chain` dropping them.
+fn chain_types(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.contains("type filter hook"))
+        .collect()
+}
+
+#[test]
+fn the_bootstrap_tunnel_of_a_newcomer() {
+    snapshot("bootstrap.nft", &bootstrap_text(NEWBOX));
+}
+
+#[test]
+fn the_bootstrap_tunnel_lets_the_agents_control_stream_out_and_its_replies_in_and_nothing_else() {
+    // Node 30 of the fixture mesh, `fd63:dcd:2966::1e`, talks to the hub, node 1, on the default control
+    // port: no roster gives it the parameters yet.
+    let text = bootstrap_text(NEWBOX);
+    assert_eq!(
+        chain(&text, "input"),
+        [
+            "iif \"lo\" accept",
+            "iifname != \"wgm0\" ip6 saddr fd63:dcd:2966::/48 drop",
+            "iifname != \"wgm0\" return",
+            "meta nfproto ipv4 drop",
+            "ip6 daddr != fd63:dcd:2966::1e drop",
+            "ct state related accept",
+            "ct state established ct direction reply accept",
+            "drop",
+        ]
+    );
+    assert_eq!(
+        chain(&text, "forward"),
+        [
+            "iifname != { \"wgm0\", \"wgm-gw0\" } oifname != { \"wgm0\", \"wgm-gw0\" } return",
+            "drop"
+        ]
+    );
+    assert_eq!(
+        chain(&text, "output"),
+        [
+            "oifname \"wgm0\" ip6 daddr fd63:dcd:2966::1 tcp dport 8765 meta skuid != 0 drop",
+            "oifname \"wgm0\" ip6 daddr fd63:dcd:2966::1 tcp dport 8765 accept",
+            "oifname \"wgm0\" drop",
+        ]
+    );
+    // Nothing nests through a tunnel with one peer, and no roster gives the node an IPv4 address.
+    assert!(!text.contains("pinned"), "{text}");
+    assert!(!text.contains("100.80.7."), "{text}");
+}
+
+#[test]
+fn the_bootstrap_table_is_replaced_and_hooked_as_the_netmaps_and_drops_mesh_sources_alike() {
+    let netmap = filter_of(&Scene::home(), BOX, &[], T0 + 60);
+    let bootstrap = bootstrap_text(BOX);
+    let replacement = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| !line.starts_with('#'))
+            .take(3)
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(replacement(&bootstrap), replacement(&netmap));
+    assert_eq!(chain_types(&bootstrap), chain_types(&netmap));
+    // The input chain opens alike, but for the IPv4 mesh prefix, which a newcomer does not know.
+    let opening = |text: &str| -> Vec<String> {
+        chain(text, "input")
+            .into_iter()
+            .take_while(|rule| !rule.starts_with("iifname \"wgm0\"") && !rule.starts_with("meta nfproto"))
+            .filter(|rule| !rule.contains("ip saddr 100.80.7.0/24"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(opening(&bootstrap), opening(&netmap));
+    assert_eq!(opening(&bootstrap).len(), 3, "{bootstrap}");
+    // The reply-direction rule and the forward chain's opening are the netmap's.
+    for rule in [
+        "ct state related accept",
+        "ct state established ct direction reply accept",
+    ] {
+        assert!(chain(&netmap, "input").contains(&rule));
+        assert!(chain(&bootstrap, "input").contains(&rule));
+    }
+    assert_eq!(chain(&bootstrap, "forward")[0], chain(&netmap, "forward")[0]);
+}
+
+#[test]
+fn the_bootstrap_route_has_the_mtu_and_tcp_limit_of_the_netmaps_app_route() {
+    let ula = Ula::from_mesh_id(&common::mesh());
+    for mtu in [1280_u16, 1400] {
+        let mut scene = Scene::home();
+        scene.roster.params.as_mut().unwrap().mtu = u32::from(mtu);
+        let netmap = scene.netmap(BOX, &[], T0 + 60);
+        let app = netmap
+            .routes()
+            .iter()
+            .find(|route| route.dst() == IpNet::from(ula.app_prefix()))
+            .expect("the app IPv6 route");
+        let state = scene.state();
+        let params = state.roster().map(|roster| roster.object().params());
+        let tunnel = BootstrapHost::new(ula, node(BOX), node(HUB), params);
+        assert_eq!((tunnel.mtu(), tunnel.control_port()), (mtu, 8765));
+        assert_eq!(
+            (Some(tunnel.mtu()), Some(tunnel.advmss())),
+            (app.mtu(), app.advmss()),
+            "mtu {mtu}"
+        );
+    }
+}
+
+#[test]
+fn the_control_port_of_the_roster_reaches_the_bootstrap_filter() {
+    let mut scene = Scene::home();
+    scene.roster.params.as_mut().unwrap().control_port = 9765;
+    let state = scene.state();
+    let params = state.roster().map(|roster| roster.object().params());
+    let tunnel = BootstrapHost::new(
+        Ula::from_mesh_id(&common::mesh()),
+        node(NEWBOX),
+        node(HUB),
+        params,
+    );
+    let text = HostState::bootstrap(&tunnel).filter().as_str().to_owned();
+    assert!(
+        text.contains("ip6 daddr fd63:dcd:2966::1 tcp dport 9765 accept"),
+        "{text}"
+    );
+    assert!(!text.contains("8765"), "{text}");
+}
+
+#[test]
+fn beside_a_netmap_the_bootstrap_adds_nothing_that_the_netmap_has_and_keeps_its_filter() {
+    // The box is a member that holds no record of the hub: its netmap has no peer for the coordinator host,
+    // and the bootstrap peer stays beside it (ISSUES #43).
+    let netmap = Scene::home().without_record(HUB).netmap(BOX, &[], T0 + 60);
+    assert!(netmap.mesh().peers().iter().all(|peer| peer.node() != node(HUB)));
+    let plain = HostState::from_netmap(&netmap, FilterParams::default());
+    let merged = plain.clone().with_bootstrap(&tunnel(BOX));
+    // The app IPv6 route covers the coordinator host's address, and the box's own app address is the
+    // tunnel's.
+    assert_eq!(merged, plain);
+    assert_eq!(merged.bootstrap_route(), None);
+    let mesh = merged
+        .links()
+        .iter()
+        .find(|link| link.device() == DeviceId::Mesh)
+        .unwrap();
+    assert!(mesh.addresses().contains(&IpNet::from(tunnel(BOX).address())));
+
+    // The netmap's filter lets the agent's control stream through: only unprivileged sockets are kept from
+    // the control port on the way out, and the replies come in by the stateful rule, to the own address.
+    let text = merged.filter().as_str();
+    let output = chain(text, "output");
+    let control: Vec<&&str> = output.iter().filter(|rule| rule.contains("8765")).collect();
+    assert_eq!(
+        control,
+        [&"oifname \"wgm0\" tcp dport { 8765, 8767 } meta skuid != 0 drop"]
+    );
+    assert!(
+        !output.iter().any(|rule| rule.ends_with("\"wgm0\" drop")),
+        "{output:#?}"
+    );
+    let input = chain(text, "input");
+    let destination = position(&input, "ip6 daddr != { fd63:dcd:2966::3,");
+    let replies = position(&input, "ct state established ct direction reply accept");
+    let last = input.len() - 1;
+    assert!(destination < replies && replies < last, "{}", input.join("\n"));
+}
+
+#[test]
+fn the_bootstrap_route_stands_beside_a_netmap_whose_routes_do_not_cover_the_host() {
+    // A tunnel to a host in the prefix of another mesh: no route of the box's netmap covers it.
+    let elsewhere = BootstrapHost::new(
+        Ula::from_mesh_id(&MeshId::from_bytes([7; 32])),
+        node(BOX),
+        node(HUB),
+        None,
+    );
+    let netmap = Scene::home().netmap(BOX, &[], T0 + 60);
+    let plain = HostState::from_netmap(&netmap, FilterParams::default());
+    let merged = plain.clone().with_bootstrap(&elsewhere);
+    assert_eq!(
+        merged.bootstrap_route(),
+        Some(IpNet::from(elsewhere.coordinator()))
+    );
+    assert_eq!(merged.routes(), plain.routes());
+    assert_eq!(merged.filter(), plain.filter());
+}
+
+#[test]
+fn the_bootstrap_text_is_the_same_for_the_same_tunnel() {
+    assert_eq!(bootstrap_text(NEWBOX), bootstrap_text(NEWBOX));
+    assert_ne!(bootstrap_text(NEWBOX), bootstrap_text(BOX));
 }

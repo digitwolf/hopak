@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use wgmesh_core::{Netmap, build_netmap};
+use wgmesh_host::BootstrapHost;
 use wgmesh_policy::Policy;
 use wgmesh_proto::signed::encode_payload;
-use wgmesh_proto::{MeshId, NodeId, NodeRecord, Roles, Roster, WallTime, WgPublicKey, wire};
+use wgmesh_proto::{MeshId, NodeId, NodeRecord, Roles, Roster, Ula, WallTime, WgPublicKey, wire};
 use wgmesh_trust::{
     Anchor, AuthoritySecretKey, CredentialSecretKey, IdentitySecretKey, Psk, TrustState, WgSecretKey,
 };
@@ -56,6 +57,12 @@ pub(crate) fn mesh() -> MeshId {
 /// The node id with this number.
 pub(crate) fn node(id: u8) -> NodeId {
     NodeId::try_from(u32::from(id)).expect("the fixtures use node ids from 1")
+}
+
+/// The bootstrap tunnel of the node with this id to the hub, the coordinator host, before a roster gives
+/// the parameters (DESIGN.md section 3.4).
+pub(crate) fn tunnel(me: u8) -> BootstrapHost {
+    BootstrapHost::new(Ula::from_mesh_id(&mesh()), node(me), node(HUB), None)
 }
 
 /// The WireGuard public key whose 32 private bytes are all `fill`, computed once for each test binary.

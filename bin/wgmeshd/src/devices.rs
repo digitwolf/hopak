@@ -1,32 +1,129 @@
 //! The host side of the agent: the two kernel WireGuard devices, each with its `DeviceSync`, and the host
-//! adapter for addresses, routes and table `inet wgmesh` (DESIGN.md sections 5.2, 7.3, 8.3 and 12.2).
+//! adapter for addresses, routes, table `inet wgmesh` and a gateway's forwarding flags (DESIGN.md sections
+//! 5.2, 6.7, 7.3, 8.3, 9.2 and 12.2).
+//!
+//! The forwarding flags never fail an apply: a flag that cannot be read or written is a fault the host
+//! adapter keeps ([`Devices::forwarding`]) and tries again at the next apply, so that a read-only
+//! `/proc/sys` or a kernel without `force_forwarding` leaves `wgm0` holding its netmap, which the control
+//! stream waits for (decision-log row 113). Emptying the devices of a node that is no member leaves the
+//! flags as they are, with the addresses, routes and filter.
 //!
 //! The order of one apply is the one section 5.2 asks for: each device is configured (created down, with its
 //! key, port and MTU) and given its peers, and only then does the host adapter bring the links up and set
-//! their addresses, routes and filter. Every list a device is given comes from its `DeviceSync`, and the
-//! outcome goes back to it, so a list that failed is followed by one that brings the device back from a
-//! snapshot, as at a restart.
+//! their addresses, routes and filter. A device is configured when what it should hold changed, after a
+//! failure, and when its interface index is not the one it had when the agent configured it: a device
+//! deleted and made again behind the agent holds nothing the agent set, so the agent forgets it and reads
+//! its peers again (decision-log row 135; row 118 has the same rule for the forwarding flags). The index is
+//! read before and after the backend's requests, and a configure is recorded only when both reads agree;
+//! one that is not, as when the backend created the link, is done again, with a read, by the next apply.
+//! Every list a device is given comes from its `DeviceSync`, and the outcome goes back to it, so a list that
+//! failed is followed by one that brings the device back from a snapshot, as at a restart. Between the two, a
+//! member of `wgm0` that has no static candidate is given the first local endpoint of its record as the
+//! endpoint it is created with, and after the list one that exists without any endpoint is given it with a
+//! `SetEndpoint`: the interim rule until the path manager ([`crate::endpoints`]).
+//!
+//! A newcomer has no netmap until a roster lists it as a member (DESIGN.md section 3.4): `wgm0` then holds
+//! the bootstrap tunnel of [`crate::join::Bootstrap`], the key in use and one peer for the coordinator host,
+//! through the same backend, and the host holds the tunnel's address, route and filter
+//! ([`Devices::bootstrap`]). Once a netmap exists and lacks a peer with that key, the bootstrap peer is kept
+//! beside it: the netmap's `DeviceSync` is not let remove it, it is created again if the device lacks it,
+//! and the host holds the netmap's state with the tunnel's route beside it unless the netmap's routes cover
+//! it. Once the netmap has the coordinator host's peer, the netmap governs, and once the join is over the
+//! bootstrap peer is never kept again. A join that fails brings `wgm0` back to the mesh key, without peers,
+//! and takes the tunnel's address, route and filter away ([`Devices::retire_bootstrap`]).
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use wgmesh_core::{DeviceId, DeviceSpec, DeviceSync, Netmap, PeerOp, PeerStats, WgBackend, WgError};
-use wgmesh_host::{FilterParams, HostState, LinuxHost, Nft};
+use wgmesh_host::{FilterParams, Forwarding, HostError, HostState, LinuxHost, Nft};
 use wgmesh_kernel::KernelBackend;
+use wgmesh_proto::{AddressPlan, WgPublicKey};
 use wgmesh_trust::WgSecretKey;
 
+use crate::endpoints;
 use crate::error::{AgentError, DeviceError};
+use crate::join::{Bootstrap, BootstrapPeer};
+use crate::peers::interface_index;
 use crate::record::Ports;
 use crate::state::NodeKeys;
+
+/// What the agent set on a device, and the device it set it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Configured {
+    /// The device's interface index in the agent's network namespace, the same before and after the
+    /// backend's requests that configured it. A device of that name with another index was deleted, and
+    /// maybe made again, behind the agent: it holds nothing the agent set (decision-log row 135).
+    index: u32,
+    /// The listen port.
+    port: u16,
+    /// The device MTU.
+    mtu: u16,
+    /// The public half of the private key.
+    key: WgPublicKey,
+}
+
+/// What a device needs before its list, by what the agent recorded of it and its interface index now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Needs {
+    /// Nothing: the agent configured it with these values, and it has the index it had then.
+    Nothing,
+    /// To be configured with other values. The agent knows the peers it holds.
+    Values,
+    /// To be configured, and its peers read: the agent recorded no configure of it, before the first, after
+    /// a failure, after one whose device may have changed while it ran, or while its index cannot be read.
+    Unknown,
+    /// To be configured, and its peers read, with a warning: it is gone or has another index than the one
+    /// the agent configured, so it was deleted, and maybe made again, behind the agent.
+    Replaced,
+}
+
+impl Configured {
+    /// What the device needs, given `recorded`, what the agent recorded of it, its interface `index` now,
+    /// and the values it should hold.
+    fn needs(recorded: Option<Self>, index: Option<u32>, port: u16, mtu: u16, key: WgPublicKey) -> Needs {
+        match recorded {
+            None => Needs::Unknown,
+            Some(held) if index != Some(held.index) => Needs::Replaced,
+            Some(held) if (held.port, held.mtu, held.key) == (port, mtu, key) => Needs::Nothing,
+            Some(_) => Needs::Values,
+        }
+    }
+
+    /// What the agent records of a device it configured with `port`, `mtu` and `key`, whose interface index
+    /// was `before` the backend's requests and is `after` them: nothing unless both are the same index. The
+    /// requests (link, key and port, MTU) go by name, so a device deleted and made again while they ran may
+    /// hold only some of them; and one that was missing before, which the backend creates, is recorded by
+    /// the next configure, one more that changes nothing.
+    fn settled(
+        before: Option<u32>,
+        after: Option<u32>,
+        port: u16,
+        mtu: u16,
+        key: WgPublicKey,
+    ) -> Option<Self> {
+        let index = before.filter(|index| after == Some(*index))?;
+        Some(Self {
+            index,
+            port,
+            mtu,
+            key,
+        })
+    }
+}
 
 /// One WireGuard device, its backend and what the driver knows of it.
 #[derive(Debug)]
 struct Slot {
     backend: KernelBackend,
     sync: DeviceSync,
-    /// The port and MTU it was configured with, once it was.
-    configured: Option<(u16, u16)>,
+    /// What the device was configured with, once it was.
+    configured: Option<Configured>,
     /// The last snapshot, for `status`.
     live: Vec<PeerStats>,
+    /// The bootstrap peer the device was last given beside a netmap, until it fails or a snapshot shows it
+    /// gone.
+    kept: Option<WgPublicKey>,
 }
 
 impl Slot {
@@ -36,26 +133,84 @@ impl Slot {
             sync: DeviceSync::new(device),
             configured: None,
             live: Vec::new(),
+            kept: None,
         })
     }
 
-    /// Brings the device to `netmap`: configured, then given the list of its `DeviceSync`.
+    /// Brings the device to `netmap`: configured, then given the list of its `DeviceSync`, and on `wgm0`
+    /// the bootstrap peer `keep` while the netmap has no peer with its key.
     ///
-    /// After any failure the device is configured again by the next call. Configuring is idempotent and
-    /// creates a link that is missing, so a device deleted behind the agent's back (`NoDevice` from every
-    /// snapshot) comes back at the next retry instead of failing until the agent restarts.
+    /// After any failure the device is configured and read again by the next call. Configuring is
+    /// idempotent and creates a link that is missing, so a device deleted behind the agent's back
+    /// (`NoDevice` from every snapshot) comes back at the next retry instead of failing until the agent
+    /// restarts. One deleted and made again between two calls has another interface index, and is
+    /// configured and read again.
     async fn apply(
         &mut self,
         netmap: &Arc<Netmap>,
         key: &WgSecretKey,
         port: u16,
         snapshot: bool,
+        keep: Option<&BootstrapPeer>,
     ) -> Result<usize, WgError> {
-        let applied = self.try_apply(netmap, key, port, snapshot).await;
+        let applied = self.try_apply(netmap, key, port, snapshot, keep).await;
         if applied.is_err() {
             self.configured = None;
+            self.kept = None;
         }
         applied
+    }
+
+    /// Configures the device with `key`, `port` and `mtu` unless it holds them already: unless the agent
+    /// configured it with them and it still has the interface index it had then. A new key ends every
+    /// session on the device and keeps its peers.
+    ///
+    /// A device whose index changed, or that is gone, was deleted behind the agent's back, and one made
+    /// again in its place holds no key, port, MTU or peer of the agent's: the agent forgets what it set,
+    /// configures the device again (which creates a missing link) and reads it before the next list. The
+    /// index is read before and after the backend's requests, and the configure is recorded only when both
+    /// reads show the same index ([`Configured::settled`]); a device whose configure was not recorded, or
+    /// whose index cannot be read, is configured again and read by the next call.
+    async fn configure(&mut self, key: &WgSecretKey, port: u16, mtu: u16) -> Result<(), WgError> {
+        let device = self.sync.device();
+        let key_pub = key.public_key();
+        let before = interface_index(device.interface());
+        match Configured::needs(self.configured, before, port, mtu, key_pub) {
+            Needs::Nothing => return Ok(()),
+            Needs::Values => {}
+            Needs::Unknown => self.forget(),
+            Needs::Replaced => {
+                tracing::warn!(
+                    device = device.interface(),
+                    "the device was deleted behind the agent: configured again, and its peers read"
+                );
+                self.forget();
+            }
+        }
+        let spec = DeviceSpec {
+            device,
+            private_key: WgSecretKey::from_bytes(key.expose_bytes()),
+            listen_port: port,
+            mtu,
+        };
+        self.backend.configure(&spec).await?;
+        let after = interface_index(device.interface());
+        if after != before {
+            // Not the device read before: made by the requests, made again behind the agent while they
+            // ran, or gone. It holds no peer of the agent's.
+            self.forget();
+        }
+        self.configured = Configured::settled(before, after, port, mtu, key_pub);
+        Ok(())
+    }
+
+    /// Forgets what the agent set on the device and what it knows of the device's peers: the next list
+    /// starts from a snapshot.
+    fn forget(&mut self) {
+        self.configured = None;
+        self.kept = None;
+        self.live = Vec::new();
+        self.sync = DeviceSync::new(self.sync.device());
     }
 
     async fn try_apply(
@@ -64,40 +219,102 @@ impl Slot {
         key: &WgSecretKey,
         port: u16,
         snapshot: bool,
+        keep: Option<&BootstrapPeer>,
     ) -> Result<usize, WgError> {
         let device = self.sync.device();
         let Some(spec) = netmap.device(device) else {
             return Ok(0);
         };
-        let wanted = (port, spec.mtu());
-        if self.configured != Some(wanted) {
-            let spec = DeviceSpec {
-                device,
-                private_key: WgSecretKey::from_bytes(key.expose_bytes()),
-                listen_port: port,
-                mtu: spec.mtu(),
-            };
-            self.backend.configure(&spec).await?;
-            self.configured = Some(wanted);
-        }
-        let ops = if snapshot || !self.sync.is_known() {
+        self.configure(key, port, spec.mtu()).await?;
+        // Whether this call read the device, so that `live` is what it holds now.
+        let mut read = snapshot || !self.sync.is_known();
+        let ops = if read {
             self.live = self.backend.snapshot().await?;
             self.sync.ops(netmap, Some(&self.live))
         } else {
             self.sync.ops(netmap, None)
         };
-        let ops = if let Some(ops) = ops {
+        let mut ops = if let Some(ops) = ops {
             ops
         } else {
+            read = true;
             self.live = self.backend.snapshot().await?;
             self.sync.ops(netmap, Some(&self.live)).unwrap_or_default()
         };
-        if ops.is_empty() {
+        if device == DeviceId::Mesh {
+            endpoints::fill_first_endpoints(netmap, &mut ops);
+        }
+        let kept = if device == DeviceId::Mesh {
+            let live = read.then_some(self.live.as_slice());
+            keep_bootstrap(&mut ops, netmap, keep, self.kept, live)
+        } else {
+            None
+        };
+        let applied = ops.len();
+        if !ops.is_empty() {
+            let outcome = self.backend.apply(&ops).await;
+            self.sync.applied(&outcome);
+            outcome?;
+        }
+        self.kept = kept;
+        let written = if device == DeviceId::Mesh {
+            self.write_first_endpoints(netmap).await?
+        } else {
+            0
+        };
+        Ok(applied.saturating_add(written))
+    }
+
+    /// Gives each member that exists on `wgm0` without any endpoint the first local endpoint of its record
+    /// (the interim rule of [`crate::endpoints`]), after the list of the `DeviceSync`, which never writes
+    /// the endpoint of a peer that exists. The device is read again first, so that the decision is not
+    /// taken on an old snapshot, but only when the last one leaves a member in doubt; an endpoint the
+    /// device shows is never replaced. The `DeviceSync` is not told: it leaves endpoints to others.
+    async fn write_first_endpoints(&mut self, netmap: &Netmap) -> Result<usize, WgError> {
+        if !endpoints::may_lack_endpoint(netmap, &self.live) {
             return Ok(0);
         }
-        let outcome = self.backend.apply(&ops).await;
-        self.sync.applied(&outcome);
-        outcome.map(|()| ops.len())
+        self.live = self.backend.snapshot().await?;
+        let writes = endpoints::first_endpoint_writes(netmap, &self.live);
+        if writes.is_empty() {
+            return Ok(0);
+        }
+        self.backend.apply(&writes).await?;
+        for op in &writes {
+            if let PeerOp::SetEndpoint { key, endpoint } = op
+                && let Some(stats) = self.live.iter_mut().find(|stats| stats.key == *key)
+            {
+                stats.endpoint = Some(*endpoint);
+            }
+        }
+        Ok(writes.len())
+    }
+
+    /// Brings `wgm0` to the bootstrap tunnel `plan` with `key` on `port` (DESIGN.md section 3.4): the key in
+    /// use, the MTU, the coordinator host's peer and no other. The device is read first every time: a
+    /// newcomer's device holds one peer, and whatever it held before is removed. The `DeviceSync` forgets
+    /// the device, so that a netmap that follows starts from a snapshot.
+    async fn bootstrap(&mut self, plan: &Bootstrap, key: &WgSecretKey, port: u16) -> Result<usize, WgError> {
+        let applied = self.try_bootstrap(plan, key, port).await;
+        if applied.is_err() {
+            self.configured = None;
+        }
+        self.kept = None;
+        self.sync = DeviceSync::new(self.sync.device());
+        applied
+    }
+
+    async fn try_bootstrap(
+        &mut self,
+        plan: &Bootstrap,
+        key: &WgSecretKey,
+        port: u16,
+    ) -> Result<usize, WgError> {
+        self.configure(key, port, plan.mtu).await?;
+        self.live = self.backend.snapshot().await?;
+        let ops = bootstrap_ops(plan, &self.live);
+        self.backend.apply(&ops).await?;
+        Ok(ops.len())
     }
 
     /// Removes every peer of the device: for a node that is no member (DESIGN.md section 12.2).
@@ -108,15 +325,83 @@ impl Slot {
             Err(WgError::NoDevice) => return Ok(0),
             Err(error) => return Err(error),
         };
+        self.remove_all(&live).await
+    }
+
+    /// Brings a device that a failed join left at its bootstrap tunnel back to `key` on `port` with `mtu`,
+    /// and removes every peer: it then holds nothing of the invite and calls nobody (DESIGN.md section 3.4).
+    /// A device that does not exist is left so.
+    async fn retire(&mut self, key: &WgSecretKey, port: u16, mtu: u16) -> Result<usize, WgError> {
+        let live = match self.backend.snapshot().await {
+            Ok(live) => live,
+            Err(WgError::NoDevice) => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = self.configure(key, port, mtu).await {
+            self.configured = None;
+            return Err(error);
+        }
+        self.remove_all(&live).await
+    }
+
+    /// Removes the peers `live` lists; the next netmap starts from a snapshot.
+    async fn remove_all(&mut self, live: &[PeerStats]) -> Result<usize, WgError> {
         let ops: Vec<PeerOp> = live.iter().map(|peer| PeerOp::Remove { key: peer.key }).collect();
         // Whatever the device holds afterwards, the next netmap starts from a snapshot.
         self.sync = DeviceSync::new(self.sync.device());
         self.live = Vec::new();
+        self.kept = None;
         if ops.is_empty() {
             return Ok(0);
         }
         self.backend.apply(&ops).await.map(|()| ops.len())
     }
+}
+
+/// Keeps the bootstrap peer `keep` in `ops`, a list for `wgm0` from its `DeviceSync`, while `netmap` has no
+/// peer with its key (DESIGN.md section 3.4, ISSUES #43). The `DeviceSync` does not know the peer, so the
+/// prune of a snapshot removes it: that `Remove` is dropped. An `Upsert` of it is added when the device may
+/// lack it: when `kept`, the bootstrap key the last list that succeeded held, is another, or when `live`, a
+/// snapshot read for this list, does not show it. The key kept afterwards comes back; `None` once the
+/// netmap has a peer with that key and governs, or without a bootstrap peer.
+pub(crate) fn keep_bootstrap(
+    ops: &mut Vec<PeerOp>,
+    netmap: &Netmap,
+    keep: Option<&BootstrapPeer>,
+    kept: Option<WgPublicKey>,
+    live: Option<&[PeerStats]>,
+) -> Option<WgPublicKey> {
+    let peer = keep.filter(|peer| netmap.mesh().peer(&peer.key).is_none())?;
+    ops.retain(|op| !matches!(op, PeerOp::Remove { key } if *key == peer.key));
+    let gone = live.is_some_and(|live| !live.iter().any(|stats| stats.key == peer.key));
+    if kept != Some(peer.key) || gone {
+        ops.push(peer.upsert());
+    }
+    Some(peer.key)
+}
+
+/// What the host holds for `netmap`, with the ports `params`: the netmap's state, and the bootstrap tunnel
+/// `kept` beside it while its peer is kept on `wgm0` (DESIGN.md section 3.4, ISSUES #43). The netmap's own
+/// filter already lets the agent's control stream out and its replies in.
+pub(crate) fn host_state(netmap: &Netmap, params: FilterParams, kept: Option<&Bootstrap>) -> HostState {
+    let state = HostState::from_netmap(netmap, params);
+    match kept {
+        Some(plan) => state.with_bootstrap(&plan.host),
+        None => state,
+    }
+}
+
+/// The list that brings `wgm0`, which holds `live`, to the bootstrap tunnel `plan`: every other peer
+/// removed, then the coordinator host's peer created or, if it exists, brought to the plan. An `Upsert` is
+/// declarative, so a peer that exists keeps its session and its endpoint and gets the plan's allowed address
+/// and keepalive (DESIGN.md section 5.2).
+pub(crate) fn bootstrap_ops(plan: &Bootstrap, live: &[PeerStats]) -> Vec<PeerOp> {
+    let peer = plan.peer.key;
+    live.iter()
+        .filter(|stats| stats.key != peer)
+        .map(|stats| PeerOp::Remove { key: stats.key })
+        .chain([plan.peer.upsert()])
+        .collect()
 }
 
 /// What one apply did.
@@ -171,18 +456,43 @@ impl Devices {
         params: FilterParams,
         snapshot: bool,
     ) -> Result<Applied, DeviceError> {
+        self.apply_keeping(netmap, keys, ports, params, snapshot, None)
+            .await
+    }
+
+    /// [`Self::apply`], with the bootstrap tunnel `keep` kept on `wgm0` while the netmap has no peer with its
+    /// peer's key (DESIGN.md section 3.4, ISSUES #43): its peer on the device, and on the host its route
+    /// beside the netmap's, unless they cover it ([`HostState::with_bootstrap`]).
+    pub(crate) async fn apply_keeping(
+        &mut self,
+        netmap: &Arc<Netmap>,
+        keys: &NodeKeys,
+        ports: Ports,
+        params: FilterParams,
+        snapshot: bool,
+        keep: Option<&Bootstrap>,
+    ) -> Result<Applied, DeviceError> {
         let mut applied = Applied::default();
-        let mesh = self.mesh.apply(netmap, &keys.mesh, ports.wg, snapshot).await;
+        let mesh = self
+            .mesh
+            .apply(
+                netmap,
+                &keys.mesh,
+                ports.wg,
+                snapshot,
+                keep.map(|plan| &plan.peer),
+            )
+            .await;
         let gateway = self
             .gateway
-            .apply(netmap, &keys.gateway, ports.gw, snapshot)
+            .apply(netmap, &keys.gateway, ports.gw, snapshot, None)
             .await;
         let failed = |device| move |source| DeviceError::Device { device, source };
         applied.ops = [
             mesh.map_err(failed(DeviceId::Mesh))?,
             gateway.map_err(failed(DeviceId::Gateway))?,
         ];
-        let state = HostState::from_netmap(netmap, params);
+        let state = host_state(netmap, params, keep.filter(|_| self.mesh.kept.is_some()));
         let report = self
             .host
             .apply(&state)
@@ -190,6 +500,78 @@ impl Devices {
             .map_err(|source| DeviceError::Host { source })?;
         applied.host_changed = !report.is_empty();
         Ok(applied)
+    }
+
+    /// Brings `wgm0` to a newcomer's bootstrap tunnel `plan`, with `key` in use on `port` (DESIGN.md section
+    /// 3.4): the WireGuard half through the backend, which leaves a new link down, then the host half through
+    /// the host adapter ([`HostState::bootstrap`]): the filter that lets the control stream out and its
+    /// replies in, first while no table of the agent's is in force, so that a failure to write it leaves the
+    /// link down; then the link up with the app address and the route of the coordinator host's app address.
+    /// `wgm-gw0` is left alone.
+    ///
+    /// # Errors
+    ///
+    /// The step that failed: the device's, after which it is brought back from a snapshot by the next call,
+    /// or the host's, which the next call continues.
+    pub(crate) async fn bootstrap(
+        &mut self,
+        plan: &Bootstrap,
+        key: &WgSecretKey,
+        port: u16,
+    ) -> Result<Applied, DeviceError> {
+        let ops = self
+            .mesh
+            .bootstrap(plan, key, port)
+            .await
+            .map_err(|source| DeviceError::Device {
+                device: DeviceId::Mesh,
+                source,
+            })?;
+        let report = self
+            .host
+            .apply(&HostState::bootstrap(&plan.host))
+            .await
+            .map_err(|source| DeviceError::Host { source })?;
+        Ok(Applied {
+            ops: [ops, 0],
+            host_changed: !report.is_empty(),
+        })
+    }
+
+    /// Brings `wgm0` back from the bootstrap tunnel of a join that failed: `key`, the mesh key, on `port`
+    /// with `mtu`, and no peer, so that the device holds nothing of the invite and stops calling the
+    /// coordinator host (DESIGN.md section 3.4, decision-log row 103); then takes away the tunnel's address,
+    /// route and filter, every address, route and table of the agent's ([`LinuxHost::withdraw`]), so that
+    /// the host is as an agent that holds no roster leaves it. The link stays. What came back counts the
+    /// peers removed from `wgm0`. `wgm-gw0` keeps its peers.
+    ///
+    /// # Errors
+    ///
+    /// The step that failed: the device's, which is configured again by the next call, or the host's, which
+    /// the next call continues.
+    pub(crate) async fn retire_bootstrap(
+        &mut self,
+        key: &WgSecretKey,
+        port: u16,
+        mtu: u16,
+    ) -> Result<Applied, DeviceError> {
+        let removed = self
+            .mesh
+            .retire(key, port, mtu)
+            .await
+            .map_err(|source| DeviceError::Device {
+                device: DeviceId::Mesh,
+                source,
+            })?;
+        let report = self
+            .host
+            .withdraw()
+            .await
+            .map_err(|source| DeviceError::Host { source })?;
+        Ok(Applied {
+            ops: [removed, 0],
+            host_changed: !report.is_empty(),
+        })
     }
 
     /// Removes every peer of both devices; addresses, routes and the filter stay. The filter is written
@@ -200,6 +582,36 @@ impl Devices {
         let gateway = self.gateway.empty().await.map_err(failed(DeviceId::Gateway))?;
         self.host.forget_filter();
         Ok(mesh.saturating_add(gateway))
+    }
+
+    /// The addresses of the host's interfaces but loopback and the `wgm` devices that lie outside the mesh,
+    /// from which a relay, a gateway or the coordinator host publishes its local endpoints (DESIGN.md
+    /// section 13.2).
+    ///
+    /// # Errors
+    ///
+    /// The netlink failures of reading the links and addresses.
+    pub async fn interface_addresses(&self, plan: AddressPlan) -> Result<Vec<IpAddr>, HostError> {
+        self.host.lan_addresses(Some(plan)).await
+    }
+
+    /// The forwarding flags as the host adapter keeps them: the flags kept for the node's roles, the faults,
+    /// a refusal and the resets found (DESIGN.md section 6.7), for `status` and the driver's log of resets.
+    #[inline]
+    pub fn forwarding(&self) -> &Forwarding {
+        self.host.forwarding()
+    }
+
+    /// A fresh snapshot of `wgm0` alone, for the gossip's reading of which sessions are live (DESIGN.md
+    /// section 10.3).
+    ///
+    /// # Errors
+    ///
+    /// The backend's, when the device cannot be read.
+    pub(crate) async fn mesh_stats(&mut self) -> Result<Vec<PeerStats>, WgError> {
+        let live = self.mesh.backend.snapshot().await?;
+        self.mesh.live.clone_from(&live);
+        Ok(live)
     }
 
     /// Fresh snapshots of both devices, for `status`: `wgm0`'s, then `wgm-gw0`'s.
@@ -214,5 +626,556 @@ impl Devices {
         let mesh = read(&mut self.mesh).await;
         let gateway = read(&mut self.gateway).await;
         [(DeviceId::Mesh, mesh), (DeviceId::Gateway, gateway)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wgmesh_core::IpNet;
+    use wgmesh_host::BootstrapHost;
+    use wgmesh_proto::{Roles, Ula};
+
+    use super::*;
+    use crate::upstream::tests::{apply_record, apply_roster, empty, mesh, mesh_key, netmap, node};
+
+    /// The hub's peer as a newcomer's token gives it.
+    fn hub_peer() -> BootstrapPeer {
+        BootstrapPeer {
+            key: mesh_key(1),
+            allowed: IpNet::from(Ula::from_mesh_id(&mesh()).app(node(1))),
+            endpoint: Some("192.0.2.1:51821".parse().unwrap()),
+            keepalive_s: 25,
+        }
+    }
+
+    fn stats(key: WgPublicKey) -> PeerStats {
+        PeerStats {
+            key,
+            endpoint: None,
+            handshake_age: None,
+            rx_bytes: 0,
+            tx_bytes: 0,
+        }
+    }
+
+    fn keys(ops: &[PeerOp]) -> Vec<(bool, WgPublicKey)> {
+        ops.iter()
+            .map(|op| (matches!(op, PeerOp::Remove { .. }), op.key()))
+            .collect()
+    }
+
+    /// The interface index read before and after the backend's requests (decision-log row 135): a configure
+    /// is recorded only when both reads show the same index, and a device whose configure was not recorded
+    /// is configured, and read, again by the next call.
+    #[test]
+    fn a_configure_is_recorded_only_when_the_index_held_across_it_and_is_done_again_otherwise() {
+        let key = mesh_key(1);
+        let (port, mtu) = (51_821, 1420);
+        let settled = |before, after| Configured::settled(before, after, port, mtu, key);
+        let needs = |recorded, index| Configured::needs(recorded, index, port, mtu, key);
+
+        // The same device throughout: recorded, and held by the next call while its index stays.
+        let held = settled(Some(4), Some(4));
+        assert_eq!(
+            held,
+            Some(Configured {
+                index: 4,
+                port,
+                mtu,
+                key
+            })
+        );
+        assert_eq!(needs(held, Some(4)), Needs::Nothing);
+        for (port, mtu, key) in [(port, 1280, key), (51_822, mtu, key), (port, mtu, mesh_key(2))] {
+            assert_eq!(Configured::needs(held, Some(4), port, mtu, key), Needs::Values);
+        }
+        // Gone, or made again, between two calls: a warning, then configured and read.
+        assert_eq!(needs(held, Some(5)), Needs::Replaced);
+        assert_eq!(needs(held, None), Needs::Replaced);
+
+        // Made again between the requests and the read after them, created by them, gone after them, or
+        // never readable: nothing is recorded, so the next call configures the device again and reads it,
+        // whatever its index is then.
+        for (before, after) in [(Some(4), Some(5)), (None, Some(5)), (Some(4), None), (None, None)] {
+            let recorded = settled(before, after);
+            assert_eq!(recorded, None, "{before:?} then {after:?}");
+            for now in [after, Some(4), Some(6), None] {
+                assert_eq!(
+                    needs(recorded, now),
+                    Needs::Unknown,
+                    "{before:?} then {after:?}, now {now:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_bootstrap_peer_stays_beside_a_netmap_without_the_hub_until_the_netmap_has_it() {
+        // Box 3 is a member; it holds no record of the hub, so its netmap has no peer for it.
+        let mut state = empty();
+        apply_roster(&mut state, 1, &[(1, Roles::ALL, &[]), (3, Roles::NONE, &[])]);
+        apply_record(&mut state, 3, &[]);
+        let without = Arc::new(netmap(&state, 3));
+        assert!(without.mesh().peer(&mesh_key(1)).is_none());
+        let peer = hub_peer();
+        let stray = mesh_key(9);
+
+        // A snapshot's prune removes it: the removal is dropped and nothing else is touched.
+        let mut ops = vec![PeerOp::Remove { key: peer.key }, PeerOp::Remove { key: stray }];
+        let live = [stats(peer.key), stats(stray)];
+        let kept = keep_bootstrap(&mut ops, &without, Some(&peer), Some(peer.key), Some(&live));
+        assert_eq!(kept, Some(peer.key));
+        assert_eq!(keys(&ops), [(true, stray)]);
+        // Not yet on the device, or not known to be: it is created.
+        let mut ops = Vec::new();
+        keep_bootstrap(&mut ops, &without, Some(&peer), None, None);
+        assert_eq!(keys(&ops), [(false, peer.key)]);
+        let mut ops = Vec::new();
+        keep_bootstrap(
+            &mut ops,
+            &without,
+            Some(&peer),
+            Some(peer.key),
+            Some(&[stats(stray)]),
+        );
+        assert_eq!(keys(&ops), [(false, peer.key)], "a snapshot shows it gone");
+        // Kept and not read again: nothing to do.
+        let mut ops = Vec::new();
+        keep_bootstrap(&mut ops, &without, Some(&peer), Some(peer.key), None);
+        assert!(ops.is_empty(), "{ops:?}");
+
+        // Once the hub's record is held the netmap has the peer and governs: a removal stands.
+        apply_record(&mut state, 1, &["192.0.2.1:51821"]);
+        let with = Arc::new(netmap(&state, 3));
+        assert!(with.mesh().peer(&mesh_key(1)).is_some());
+        let mut ops = vec![PeerOp::Remove { key: peer.key }];
+        assert_eq!(
+            keep_bootstrap(&mut ops, &with, Some(&peer), Some(peer.key), None),
+            None
+        );
+        assert_eq!(keys(&ops), [(true, peer.key)]);
+        // Without a bootstrap peer the list is the netmap's.
+        let mut ops = vec![PeerOp::Remove { key: peer.key }];
+        assert_eq!(keep_bootstrap(&mut ops, &without, None, None, None), None);
+        assert_eq!(keys(&ops), [(true, peer.key)]);
+    }
+
+    /// The tunnel of node 3 to the hub, before a roster.
+    fn plan() -> Bootstrap {
+        let ula = Ula::from_mesh_id(&mesh());
+        Bootstrap {
+            address: ula.app(node(3)),
+            mtu: 1360,
+            peer: hub_peer(),
+            host: BootstrapHost::new(ula, node(3), node(1), None),
+        }
+    }
+
+    #[test]
+    fn beside_a_netmap_the_host_holds_the_netmaps_state_with_the_tunnels_needs() {
+        // Box 3 is a member; it holds no record of the hub, so its netmap has no peer for it.
+        let mut state = empty();
+        apply_roster(&mut state, 1, &[(1, Roles::ALL, &[]), (3, Roles::NONE, &[])]);
+        apply_record(&mut state, 3, &[]);
+        let netmap = netmap(&state, 3);
+        let plain = HostState::from_netmap(&netmap, FilterParams::default());
+        assert_eq!(host_state(&netmap, FilterParams::default(), None), plain);
+        // The netmap's app IPv6 route covers the hub's app address, and its filter lets the control stream
+        // through: nothing is added.
+        let kept = host_state(&netmap, FilterParams::default(), Some(&plan()));
+        assert_eq!(kept, plain);
+        assert_eq!(kept.bootstrap_route(), None);
+        // A tunnel whose host no route of the netmap covers keeps its route.
+        let mut elsewhere = plan();
+        elsewhere.host = BootstrapHost::new(
+            Ula::from_mesh_id(&wgmesh_proto::MeshId::from_bytes([7; 32])),
+            node(3),
+            node(1),
+            None,
+        );
+        let beside = host_state(&netmap, FilterParams::default(), Some(&elsewhere));
+        assert_eq!(
+            beside.bootstrap_route(),
+            Some(IpNet::from(elsewhere.host.coordinator()))
+        );
+        assert_eq!(beside.filter(), plain.filter());
+    }
+
+    #[test]
+    fn the_bootstrap_tunnel_removes_every_other_peer_and_brings_the_hubs_to_the_plan() {
+        let plan = plan();
+        let stray = mesh_key(9);
+        let ops = bootstrap_ops(&plan, &[stats(stray), stats(plan.peer.key)]);
+        assert_eq!(keys(&ops), [(true, stray), (false, plan.peer.key)]);
+        let Some(PeerOp::Upsert {
+            allowed_ips,
+            keepalive_s,
+            initial_endpoint,
+            ..
+        }) = ops.last()
+        else {
+            panic!("the hub's peer last: {ops:?}");
+        };
+        assert_eq!(allowed_ips, &[plan.peer.allowed]);
+        assert_eq!((*keepalive_s, *initial_endpoint), (25, plan.peer.endpoint));
+        assert_eq!(keys(&bootstrap_ops(&plan, &[])), [(false, plan.peer.key)]);
+    }
+
+    mod netns {
+        //! [`Devices`] against kernel WireGuard, rtnetlink and nftables, inside a scratch user and network
+        //! namespace (DESIGN.md sections 3.4 and 6.7, ISSUES #47): what a newcomer's bootstrap tunnel puts on
+        //! the host, what a failed join takes away, and a gateway under a read-only `/proc/sys`.
+        //!
+        //! Each test is ignored by default and refuses to run anywhere but in a fresh network namespace that
+        //! holds nothing but `lo`: outside one, `wgm0` would be the host's. `bin/wgmeshd/netns-test.sh` runs
+        //! each in its own `unshare -Urnmpf --mount-proc`, which needs no root and gives the test a mount
+        //! namespace and a `/proc` of its own. Every key is test data that configures a device inside that
+        //! namespace alone.
+
+        use std::process::Command;
+
+        use wgmesh_host::{ForwardFlag, SysctlError};
+        use wgmesh_trust::IdentitySecretKey;
+
+        use super::*;
+
+        /// The mesh device's UDP port inside the namespace.
+        const PORT: u16 = 51_821;
+
+        /// Stops unless this process is in a network namespace of its own, made for the test.
+        fn scratch_namespace() {
+            assert_eq!(
+                std::env::var("WGMESH_NETNS_TEST").as_deref(),
+                Ok("1"),
+                "run these tests through bin/wgmeshd/netns-test.sh, which gives each a namespace of its own"
+            );
+            let dev = std::fs::read_to_string("/proc/self/net/dev").unwrap();
+            let links: Vec<&str> = dev
+                .lines()
+                .skip(2)
+                .filter_map(|line| line.split(':').next())
+                .map(str::trim)
+                .collect();
+            assert_eq!(
+                links,
+                ["lo"],
+                "this is not a fresh network namespace: refusing to change it"
+            );
+        }
+
+        /// Runs a command inside the namespace and returns its standard output.
+        fn sh(args: &[&str]) -> String {
+            let output = Command::new(args[0]).args(&args[1..]).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        /// Whether `wgm0` is up.
+        fn wgm0_up() -> bool {
+            sh(&["ip", "-o", "link", "show", "wgm0"]).contains(",UP")
+        }
+
+        /// The addresses on `wgm0` but the IPv6 link-local ones, which the kernel owns.
+        fn addresses() -> Vec<String> {
+            sh(&["ip", "-o", "address", "show", "dev", "wgm0"])
+                .lines()
+                .filter(|line| !line.contains("scope link"))
+                .filter_map(|line| line.split_whitespace().nth(3).map(str::to_owned))
+                .collect()
+        }
+
+        /// The routes of the agent's protocol, IPv4 and IPv6.
+        fn routes() -> String {
+            let mut routes = sh(&["ip", "-o", "route", "show", "proto", "87"]);
+            routes.push_str(&sh(&["ip", "-o", "-6", "route", "show", "proto", "87"]));
+            routes
+        }
+
+        /// The keys of the peers `wgm0` holds.
+        async fn peers(devices: &mut Devices) -> Vec<WgPublicKey> {
+            let [(DeviceId::Mesh, Ok(live)), _] = devices.snapshots().await else {
+                panic!("wgm0 is read");
+            };
+            live.iter().map(|stats| stats.key).collect()
+        }
+
+        /// The flag's value in this namespace.
+        fn flag(flag: ForwardFlag) -> String {
+            let path = flag
+                .key()
+                .split('.')
+                .fold(std::path::PathBuf::from("/proc/sys"), |path, part| {
+                    path.join(part)
+                });
+            std::fs::read_to_string(path).unwrap().trim().to_owned()
+        }
+
+        /// A gateway's netmap under a read-only `/proc/sys`, as in a container that was not given the flags
+        /// (`tests/docker`): a fault of a flag is no error of the apply, so `wgm0` holds the netmap, which
+        /// the control stream waits for (decision-log row 113), and the faults are there for `status`.
+        /// Once the flags can be written, the next apply sets them.
+        #[test]
+        #[ignore = "changes a network namespace: run by bin/wgmeshd/netns-test.sh"]
+        fn a_gateway_applies_under_a_read_only_proc_sys_and_keeps_the_flags_it_cannot_set_as_faults() {
+            scratch_namespace();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut state = empty();
+                apply_roster(&mut state, 1, &[(1, Roles::ALL, &[]), (3, Roles::NONE, &[])]);
+                apply_record(&mut state, 1, &[]);
+                apply_record(&mut state, 3, &[]);
+                let netmap = Arc::new(netmap(&state, 1));
+                assert!(netmap.gateway().is_some(), "the hub is a gateway");
+                let keys = NodeKeys {
+                    identity: IdentitySecretKey::from_bytes(&[0x11; 32]),
+                    mesh: WgSecretKey::from_bytes(&[0x12; 32]),
+                    gateway: WgSecretKey::from_bytes(&[0x13; 32]),
+                };
+                let (ports, params) = (Ports::default(), FilterParams::default());
+                // New interfaces take the `default` flags: IPv6 forwarding is off there.
+                sh(&["mount", "--bind", "/proc/sys", "/proc/sys"]);
+                sh(&["mount", "-o", "remount,bind,ro", "/proc/sys"]);
+                let mut devices = Devices::open(Nft::default()).unwrap();
+                for _ in 0..2 {
+                    let applied = devices.apply(&netmap, &keys, ports, params, true).await;
+                    assert!(applied.is_ok(), "{applied:?}");
+                    assert!(wgm0_up());
+                    let faulty: Vec<ForwardFlag> = devices
+                        .forwarding()
+                        .faults()
+                        .map(wgmesh_host::FlagFault::flag)
+                        .collect();
+                    for wanted in [
+                        ForwardFlag::Ipv6(DeviceId::Mesh),
+                        ForwardFlag::Ipv6(DeviceId::Gateway),
+                    ] {
+                        assert!(faulty.contains(&wanted), "{faulty:?}");
+                    }
+                    for fault in devices.forwarding().faults() {
+                        let SysctlError::Write { source, .. } = fault.error() else {
+                            panic!("{fault:?}");
+                        };
+                        assert_eq!(source.raw_os_error(), Some(30), "EROFS: {source}");
+                    }
+                }
+                let held = addresses();
+                assert_eq!(held.len(), 2, "the app addresses: {held:?}");
+                sh(&["umount", "/proc/sys"]);
+                devices.apply(&netmap, &keys, ports, params, true).await.unwrap();
+                assert_eq!(devices.forwarding().faults().count(), 0);
+                let wanted = ForwardFlag::wanted_by(&netmap);
+                assert_eq!(wanted.len(), 4);
+                for one in wanted {
+                    assert_eq!(flag(one), "1", "{one}");
+                }
+            });
+        }
+
+        /// A newcomer's tunnel, first under an `nft` that refuses every text, then under the real one, then
+        /// retired after a failed join.
+        #[test]
+        #[ignore = "changes a network namespace: run by bin/wgmeshd/netns-test.sh"]
+        fn a_newcomers_tunnel_comes_up_under_its_table_alone_and_a_failed_join_takes_it_away() {
+            scratch_namespace();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let plan = plan();
+                let invite = WgSecretKey::from_bytes(&[0x1E; 32]);
+                let mesh = WgSecretKey::from_bytes(&[0x3E; 32]);
+
+                // `false` fails and writes nothing: wgm0 holds the hub's peer, and stays down, without the
+                // tunnel's address and route, as long as no table of the agent's is in force.
+                let mut refusing = Devices::open(Nft::new("false")).unwrap();
+                for _ in 0..2 {
+                    let error = refusing.bootstrap(&plan, &invite, PORT).await.unwrap_err();
+                    assert!(matches!(error, DeviceError::Host { .. }), "{error:?}");
+                    assert!(!wgm0_up(), "{}", sh(&["ip", "-o", "link", "show", "wgm0"]));
+                    assert_eq!(addresses(), Vec::<String>::new());
+                    assert_eq!(routes(), "");
+                }
+                assert_eq!(peers(&mut refusing).await, [plan.peer.key]);
+                drop(refusing);
+
+                // The real `nft`: the table, then the link up with the app address and the hub's route.
+                let mut devices = Devices::open(Nft::default()).unwrap();
+                let applied = devices.bootstrap(&plan, &invite, PORT).await.unwrap();
+                assert!(applied.host_changed, "{applied:?}");
+                assert!(wgm0_up());
+                assert_eq!(addresses(), [format!("{}/128", plan.address)]);
+                let routes_held = routes();
+                assert_eq!(routes_held.lines().count(), 1, "{routes_held}");
+                assert!(
+                    routes_held.starts_with(&format!("{} dev wgm0 ", plan.host.coordinator())),
+                    "{routes_held}"
+                );
+                assert_eq!(sh(&["nft", "list", "tables"]).trim(), "table inet wgmesh");
+                assert_eq!(peers(&mut devices).await, [plan.peer.key]);
+                // Again: the one declarative upsert, and nothing on the host.
+                let again = devices.bootstrap(&plan, &invite, PORT).await.unwrap();
+                assert_eq!(
+                    again,
+                    Applied {
+                        ops: [1, 0],
+                        host_changed: false
+                    }
+                );
+
+                // The join fails: the mesh key without peers, and nothing of the agent's on the host.
+                let retired = devices.retire_bootstrap(&mesh, PORT, plan.mtu).await.unwrap();
+                assert_eq!(
+                    retired,
+                    Applied {
+                        ops: [1, 0],
+                        host_changed: true
+                    }
+                );
+                assert_eq!(peers(&mut devices).await, []);
+                assert_eq!(addresses(), Vec::<String>::new());
+                assert_eq!(routes(), "");
+                assert_eq!(sh(&["nft", "list", "tables"]), "");
+                assert!(wgm0_up(), "the link stays, as the kernel backend owns it");
+                let again = devices.retire_bootstrap(&mesh, PORT, plan.mtu).await.unwrap();
+                assert_eq!(again, Applied::default());
+            });
+        }
+
+        /// The interface index of `name`, from `ip`, which asks this namespace's kernel.
+        fn link_index(name: &str) -> u32 {
+            let line = sh(&["ip", "-o", "link", "show", name]);
+            line.split(':').next().unwrap().trim().parse().unwrap()
+        }
+
+        /// The MTU of `wgm0`.
+        fn wgm0_mtu() -> u32 {
+            let line = sh(&["ip", "-o", "link", "show", "wgm0"]);
+            let mut words = line.split_whitespace();
+            words.find(|word| *word == "mtu").unwrap();
+            words.next().unwrap().parse().unwrap()
+        }
+
+        /// Whether the kernel's table of IPv4 UDP sockets lists one on `port`: a WireGuard device's, while
+        /// it is up.
+        fn udp_port_bound(port: u16) -> bool {
+            std::fs::read_to_string("/proc/net/udp")
+                .unwrap()
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_whitespace().nth(1)?.rsplit_once(':'))
+                .any(|(_, hex)| u16::from_str_radix(hex, 16) == Ok(port))
+        }
+
+        /// What `wgm0` holds of what the agent sets on it, as the kernel shows it: its MTU, whether a UDP
+        /// socket is bound to `port`, and whether `hub`, which plays the hub on `wgm-gw0`, completes a
+        /// handshake with `wgm0`'s key `box_key` at `127.0.0.1:port` within 10 s. The hub's peer for the box
+        /// is made anew each time, so a session with an earlier `wgm0` does not count.
+        async fn held(hub: &mut KernelBackend, box_key: WgPublicKey, port: u16) -> (u32, bool, bool) {
+            hub.apply(&[PeerOp::Remove { key: box_key }]).await.unwrap();
+            let upsert = PeerOp::Upsert {
+                key: box_key,
+                psk: None,
+                allowed_ips: Vec::new(),
+                keepalive_s: 1,
+                initial_endpoint: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+            };
+            hub.apply(&[upsert]).await.unwrap();
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let shaken = loop {
+                let live = hub.snapshot().await.unwrap();
+                if live
+                    .iter()
+                    .any(|stats| stats.key == box_key && stats.handshake_age.is_some())
+                {
+                    break true;
+                }
+                if tokio::time::Instant::now() >= until {
+                    break false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            (wgm0_mtu(), udp_port_bound(port), shaken)
+        }
+
+        /// `wgm0` deleted and made again between two applies, as `ip link del` and `ip link add` do it, with
+        /// no failed apply between them: the device of that name that the second apply finds has another
+        /// index and holds no key, port, MTU or peer of the agent's, and the apply sets them all again,
+        /// without a snapshot asked for. That holds before the agent recorded a configure of the device (the
+        /// first apply created the link, so its index was not read before the requests) and after (the
+        /// index check of decision-log row 135). The test plays the hub on `wgm-gw0` with the key the netmap
+        /// gives the hub, so WireGuard itself checks `wgm0`'s key and port by a handshake over loopback.
+        #[test]
+        #[ignore = "changes a network namespace: run by bin/wgmeshd/netns-test.sh"]
+        fn a_wgm0_made_again_between_two_applies_is_given_its_key_port_mtu_and_peers_again() {
+            scratch_namespace();
+            sh(&["ip", "link", "set", "lo", "up"]);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                // Box 3 holds the hub's record, so its netmap has the hub's peer.
+                let mut state = empty();
+                apply_roster(&mut state, 1, &[(1, Roles::ALL, &[]), (3, Roles::NONE, &[])]);
+                apply_record(&mut state, 1, &[]);
+                apply_record(&mut state, 3, &[]);
+                let netmap = Arc::new(netmap(&state, 3));
+                assert!(
+                    netmap.gateway().is_none(),
+                    "the box is no gateway: wgm-gw0 is the test's"
+                );
+                assert!(
+                    netmap.mesh().peer(&mesh_key(1)).is_some(),
+                    "the hub is the box's peer"
+                );
+                let mtu = u32::from(netmap.mesh().mtu());
+                let keys = NodeKeys {
+                    identity: IdentitySecretKey::from_bytes(&[0xB3; 32]),
+                    mesh: WgSecretKey::from_bytes(&[0xC3; 32]),
+                    gateway: WgSecretKey::from_bytes(&[0xC4; 32]),
+                };
+                let box_key = keys.mesh.public_key();
+                let (ports, params) = (Ports::default(), FilterParams::default());
+                let mut hub = KernelBackend::open(DeviceId::Gateway).unwrap();
+                let spec = DeviceSpec {
+                    device: DeviceId::Gateway,
+                    private_key: WgSecretKey::from_bytes(&[0xC1; 32]),
+                    listen_port: PORT + 10,
+                    mtu: 1280,
+                };
+                hub.configure(&spec).await.unwrap();
+                sh(&["ip", "link", "set", "wgm-gw0", "up"]);
+
+                let mut devices = Devices::open(Nft::default()).unwrap();
+                devices.apply(&netmap, &keys, ports, params, true).await.unwrap();
+                assert_eq!(held(&mut hub, box_key, ports.wg).await, (mtu, true, true));
+
+                for recorded in [false, true] {
+                    assert_eq!(devices.mesh.configured.is_some(), recorded);
+                    let index = link_index("wgm0");
+                    sh(&["ip", "link", "del", "wgm0"]);
+                    sh(&["ip", "link", "add", "wgm0", "type", "wireguard"]);
+                    assert_ne!(link_index("wgm0"), index);
+                    let applied = devices.apply(&netmap, &keys, ports, params, false).await.unwrap();
+                    assert_eq!(
+                        held(&mut hub, box_key, ports.wg).await,
+                        (mtu, true, true),
+                        "after {applied:?}, with a configure recorded before: {recorded}"
+                    );
+                    assert_eq!(peers(&mut devices).await, [mesh_key(1)]);
+                    assert!(wgm0_up());
+                    let now = devices.mesh.configured.map(|held| held.index);
+                    assert_eq!(now, Some(link_index("wgm0")));
+                }
+            });
+        }
     }
 }

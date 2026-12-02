@@ -74,7 +74,7 @@ table inet wgmesh {
 
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname != "wgm0" oifname != "wgm0" return
+		iifname != { "wgm0", "wgm-gw0" } oifname != { "wgm0", "wgm-gw0" } return
 		iifname "wgm0" oifname "wgm0" ip6 saddr . ip6 daddr { fd63:dcd:2966:1002::1 . fd63:dcd:2966:1002::3, fd63:dcd:2966:1002::1 . fd63:dcd:2966:1002::4, fd63:dcd:2966:1002::1 . fd63:dcd:2966:1002::6, fd63:dcd:2966:1002::3 . fd63:dcd:2966:1002::1, fd63:dcd:2966:1002::3 . fd63:dcd:2966:1002::4, fd63:dcd:2966:1002::3 . fd63:dcd:2966:1002::6, fd63:dcd:2966:1002::4 . fd63:dcd:2966:1002::1, fd63:dcd:2966:1002::4 . fd63:dcd:2966:1002::3, fd63:dcd:2966:1002::4 . fd63:dcd:2966:1002::6, fd63:dcd:2966:1002::6 . fd63:dcd:2966:1002::1, fd63:dcd:2966:1002::6 . fd63:dcd:2966:1002::3, fd63:dcd:2966:1002::6 . fd63:dcd:2966:1002::4 } meta l4proto udp accept
 		iifname "wgm0" oifname "wgm0" drop
 		ct state related accept

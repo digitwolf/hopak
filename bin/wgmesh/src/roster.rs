@@ -229,6 +229,68 @@ pub fn add_spoke(
     });
 }
 
+/// What an `Invite` entry holds (DESIGN.md sections 3.3 and 13.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInvite<'a> {
+    /// The node id the newcomer will have.
+    pub node: NodeId,
+    /// Its name.
+    pub name: &'a str,
+    /// The public half of the invite credential key, which signs the redemption.
+    pub credential: SigPublicKey,
+    /// The public half of the invite WireGuard key.
+    pub wg_key: WgPublicKey,
+    /// The tags the member entry will carry.
+    pub tags: &'a [String],
+    /// The roles the member entry will carry.
+    pub roles: Roles,
+    /// When the invite lapses.
+    pub not_after: WallTime,
+}
+
+/// Adds an invite to the message (section 3.4, step 1).
+pub fn add_invite(message: &mut wire::Roster, invite: &NewInvite<'_>) {
+    message.invites.push(wire::Invite {
+        node_id: invite.node.into(),
+        name: invite.name.to_owned(),
+        cred_pub: invite.credential.to_wire(),
+        invite_wg_pub: invite.wg_key.into(),
+        tags: invite.tags.to_vec(),
+        roles: invite.roles.bits(),
+        not_after: invite.not_after.as_secs(),
+        dial_endpoint: String::new(),
+    });
+}
+
+/// Replaces the invite of node `node` with a member entry of the same node, name, tags and roles and the
+/// identity key `identity` that its redemption presents (section 3.4, step 4). The entry has no static
+/// endpoint, no spoke endpoint and a `min_record_seq` of 0: the node has published no record but its first,
+/// and `wgmesh admin node set` gives it endpoints later. The member goes last, behind the members there
+/// were, which keeps their order as relays (section 13.2). The invite's name comes back.
+pub fn confirm_invite(
+    message: &mut wire::Roster,
+    node: NodeId,
+    identity: SigPublicKey,
+) -> anyhow::Result<String> {
+    let position = message
+        .invites
+        .iter()
+        .position(|invite| invite.node_id == u32::from(node))
+        .with_context(|| format!("the roster lists no invite of node {node}"))?;
+    let invite = message.invites.remove(position);
+    message.members.push(wire::Member {
+        node_id: invite.node_id,
+        name: invite.name.clone(),
+        identity_pub: identity.to_wire(),
+        tags: invite.tags,
+        roles: invite.roles,
+        static_endpoints: Vec::new(),
+        min_record_seq: 0,
+        spoke_endpoint: String::new(),
+    });
+    Ok(invite.name)
+}
+
 /// Moves the expiry of the spoke named `name` and counts the renewal (section 9.3).
 pub fn renew_spoke(message: &mut wire::Roster, name: &str, not_after: u64) -> anyhow::Result<NodeId> {
     let spoke = message
@@ -241,35 +303,65 @@ pub fn renew_spoke(message: &mut wire::Roster, name: &str, not_after: u64) -> an
     NodeId::try_from(spoke.node_id).context("the spoke's node id")
 }
 
-/// Removes the members and spokes named `names` and tombstones their ids (section 3.6). `me` is the local
-/// node, which cannot revoke itself here.
+/// Sets the `spoke_endpoint` of member `node` and leaves every other field of the roster as it is
+/// (DESIGN.md sections 4.6 and 9.1). Whether the member may have one is the roster's rule, which
+/// [`successor`] checks.
+pub fn set_spoke_endpoint(
+    message: &mut wire::Roster,
+    node: NodeId,
+    endpoint: &Endpoint,
+) -> anyhow::Result<()> {
+    let member = message
+        .members
+        .iter_mut()
+        .find(|member| member.node_id == u32::from(node))
+        .with_context(|| format!("the roster lists no member of node {node}"))?;
+    member.spoke_endpoint = endpoint.to_string();
+    Ok(())
+}
+
+/// What kind of entry [`remove`] took out of a roster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removed {
+    /// A member.
+    Member,
+    /// A stock spoke.
+    Spoke,
+    /// An invite, open or lapsed: its token and any redemption of it are void with the roster that drops
+    /// it (DESIGN.md section 3.4).
+    Invite,
+}
+
+/// Removes the members, spokes and invites named `names` and tombstones their ids, so that none is issued
+/// again (section 3.6): an invite's node id was handed out in its token. `me` is the local node, which
+/// cannot revoke itself here.
 pub fn remove(
     message: &mut wire::Roster,
     names: &[String],
     me: NodeId,
-) -> anyhow::Result<Vec<(String, NodeId)>> {
+) -> anyhow::Result<Vec<(String, NodeId, Removed)>> {
     let mut removed = Vec::new();
     for name in names {
         if let Some(position) = message.spokes.iter().position(|spoke| &spoke.name == name) {
             let spoke = message.spokes.remove(position);
-            removed.push((
-                spoke.name,
-                NodeId::try_from(spoke.node_id).context("the spoke's node id")?,
-            ));
+            let node = NodeId::try_from(spoke.node_id).context("the spoke's node id")?;
+            removed.push((spoke.name, node, Removed::Spoke));
         } else if let Some(position) = message.members.iter().position(|member| &member.name == name) {
             if message.members.get(position).map(|member| member.node_id) == Some(u32::from(me)) {
                 bail!("{name:?} is this host: it cannot revoke itself");
             }
             let member = message.members.remove(position);
-            removed.push((
-                member.name,
-                NodeId::try_from(member.node_id).context("the member's node id")?,
-            ));
+            let node = NodeId::try_from(member.node_id).context("the member's node id")?;
+            removed.push((member.name, node, Removed::Member));
+        } else if let Some(position) = message.invites.iter().position(|invite| &invite.name == name) {
+            let invite = message.invites.remove(position);
+            let node = NodeId::try_from(invite.node_id).context("the invite's node id")?;
+            removed.push((invite.name, node, Removed::Invite));
         } else {
-            bail!("the roster lists no member or spoke {name:?}");
+            bail!("the roster lists no member, spoke or invite {name:?}");
         }
     }
-    for (_, node) in &removed {
+    for (_, node, _) in &removed {
         message.tombstones.push(u32::from(*node));
     }
     Ok(removed)
@@ -383,7 +475,7 @@ mod tests {
         assert_eq!(next.writer(), WRITER);
 
         let removed = remove(&mut message, &["phone-stock".to_owned()], HUB).unwrap();
-        assert_eq!(removed, [("phone-stock".to_owned(), node)]);
+        assert_eq!(removed, [("phone-stock".to_owned(), node, Removed::Spoke)]);
         let after = successor(plain.roster(), message, WallTime::from(T0 + 6)).unwrap();
         assert_eq!(
             next_node_id(&after).unwrap(),
@@ -391,6 +483,34 @@ mod tests {
             "the tombstone keeps id 2"
         );
         assert!(name_taken(&next, "phone-stock") && !name_taken(&after, "phone-stock"));
+    }
+
+    #[test]
+    fn an_invite_is_removed_by_name_and_its_node_id_tombstoned() {
+        let plain = base(first(&[])).unwrap();
+        let mut message = plain.message().unwrap();
+        let node = next_node_id(plain.roster()).unwrap();
+        let seed = wgmesh_trust::InviteSeed::from_bytes(&[0x5E; 32]);
+        let invite = NewInvite {
+            node,
+            name: "box2",
+            credential: seed.credential_key(mesh(), node).unwrap().public_key(),
+            wg_key: seed.wg_key(mesh(), node).unwrap().public_key(),
+            tags: &[],
+            roles: Roles::NONE,
+            not_after: WallTime::from(T0 + 900),
+        };
+        add_invite(&mut message, &invite);
+        let invited = successor(plain.roster(), message.clone(), WallTime::from(T0 + 1)).unwrap();
+        assert!(name_taken(&invited, "box2"));
+
+        let removed = remove(&mut message, &["box2".to_owned()], HUB).unwrap();
+        assert_eq!(removed, [("box2".to_owned(), node, Removed::Invite)]);
+        let withdrawn = successor(plain.roster(), message, WallTime::from(T0 + 2)).unwrap();
+        assert_eq!(withdrawn.invites(), []);
+        assert_eq!(withdrawn.tombstones(), [node]);
+        assert!(!name_taken(&withdrawn, "box2"));
+        assert_eq!(next_node_id(&withdrawn).unwrap(), NodeId::new(3).unwrap());
     }
 
     #[test]

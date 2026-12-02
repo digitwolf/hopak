@@ -4,14 +4,20 @@
 //! The agent opens it with `Hello{heads}`, which fetches what it lacks and subscribes it; the coordinator
 //! then pushes an `Update` whenever its state changes. The agent sends what the coordinator lacks, its own
 //! record with `PublishRecord` and rosters with an `Update`, and a `Ping` within the session's idle limit.
-//! Reconnects back off from 1 to 60 s with jitter (section 4.2). The TCP control stream to a coordinator on
-//! another host is milestone 2.
+//! Reconnects back off from 1 to 60 s with jitter (section 4.2). On this stream the agent also hands the
+//! coordinator the TCP control listener ([`CoordLink::send_listener`], decision-log row 104). The TCP
+//! control stream to a coordinator on another host is in [`crate::control`].
 
 use std::collections::VecDeque;
+use std::io::{self, IoSlice};
+use std::mem::MaybeUninit;
+use std::net::TcpListener;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use wgmesh_proto::frame::{self, FrameDecoder};
 use wgmesh_proto::wire::{self, Envelope, envelope::Msg};
@@ -57,6 +63,81 @@ pub enum LinkError {
         #[source]
         source: FrameError,
     },
+    /// The coordinator's socket took part of the frame that carries the control listener. The descriptor
+    /// went with the first byte, so the frame is not sent again and the stream is given up.
+    #[error("the coordinator's socket took {written} of the {len} bytes of the listener's frame")]
+    ShortWrite {
+        /// The bytes written.
+        written: usize,
+        /// The length of the frame.
+        len: usize,
+    },
+    /// The coordinator left 1024 requests unanswered; the stream is given up.
+    #[error("the coordinator left {MAX_UNANSWERED} requests unanswered")]
+    Unanswered,
+}
+
+/// The most requests the agent keeps waiting for an answer on one stream; one more gives the stream up.
+/// The coordinator answers each at once, so a stream that reaches it is broken.
+pub(crate) const MAX_UNANSWERED: usize = 1024;
+
+/// A request on the stream that the coordinator answers (DESIGN.md section 4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// `Hello`, answered with the coordinator's `Hello`, or a `Notice`.
+    Hello,
+    /// `PublishRecord`, answered with `Ack` that names the record, or a `Notice`.
+    Record,
+    /// `ControlListener`, answered with `Ack` without an object, or a `Notice`.
+    Listener,
+}
+
+/// The requests of one stream that the coordinator has not answered yet, in the order they were sent.
+///
+/// The coordinator answers the requests of a session one by one, in order, each with one message, so the
+/// oldest request is the one an answer is for. A `Hello` or an `Ack` says which kind it answers; a `Notice`
+/// does not, and goes to the oldest request ([`Self::notice`]).
+#[derive(Debug, Default)]
+pub(crate) struct Unanswered {
+    asked: VecDeque<Asked>,
+}
+
+impl Unanswered {
+    /// Records a request just sent; `false` when [`MAX_UNANSWERED`] are waiting already, which gives the
+    /// stream up.
+    pub(crate) fn push(&mut self, asked: Asked) -> bool {
+        if self.asked.len() >= MAX_UNANSWERED {
+            return false;
+        }
+        self.asked.push_back(asked);
+        true
+    }
+
+    /// An answer that says which kind of request it answers: the oldest of that kind is answered. `false`
+    /// when none of that kind was waiting, as for an answer to a request of an earlier stream.
+    pub(crate) fn answered(&mut self, kind: Asked) -> bool {
+        let Some(at) = self.asked.iter().position(|asked| *asked == kind) else {
+            return false;
+        };
+        self.asked.remove(at);
+        true
+    }
+
+    /// A `Notice`: the request it answers, the oldest waiting, or `None` when none waits, as for the one a
+    /// coordinator with too many sessions sends before it closes the stream.
+    pub(crate) fn notice(&mut self) -> Option<Asked> {
+        self.asked.pop_front()
+    }
+
+    /// How many `Hello`s wait for an answer.
+    pub(crate) fn hellos(&self) -> usize {
+        self.asked.iter().filter(|asked| **asked == Asked::Hello).count()
+    }
+
+    /// Forgets every request: the stream they were sent on has ended.
+    pub(crate) fn clear(&mut self) {
+        self.asked.clear();
+    }
 }
 
 /// One open stream to the coordinator.
@@ -78,13 +159,44 @@ impl CoordLink {
             .await
             .map_err(|_| LinkError::TimedOut)?
             .map_err(|source| LinkError::Connect { source })?;
-        Ok(Self {
+        Ok(Self::from_stream(stream))
+    }
+
+    /// The link over a stream that is connected already.
+    fn from_stream(stream: UnixStream) -> Self {
+        Self {
             stream,
             buffer: vec![0; 16 * 1024],
             decoder: FrameDecoder::new(),
             pending: VecDeque::new(),
             skipped: 0,
-        })
+        }
+    }
+
+    /// Hands the coordinator the control listener (DESIGN.md section 4.2, decision-log row 104): the frame
+    /// `ControlListener{}` and the descriptor as `SCM_RIGHTS` in one `sendmsg`, under [`IO_TIMEOUT`]. The
+    /// agent's copy is closed whatever happened, so the coordinator holds the only one.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError::ShortWrite`] when the socket took part of the frame, and the errors of [`Self::send`].
+    /// Each leaves the stream broken; the driver drops it.
+    pub(crate) async fn send_listener(&mut self, listener: TcpListener) -> Result<(), LinkError> {
+        let mut bytes = Vec::new();
+        let msg = Msg::ControlListener(wire::ControlListener {});
+        frame::encode(&Envelope::from(msg), &mut bytes).map_err(|source| LinkError::Framing { source })?;
+        let sent =
+            tokio::time::timeout(IO_TIMEOUT, send_with_fd(&self.stream, &bytes, listener.as_fd())).await;
+        drop(listener);
+        match sent {
+            Err(_) => Err(LinkError::TimedOut),
+            Ok(Err(source)) => Err(LinkError::Stream { source }),
+            Ok(Ok(written)) if written == bytes.len() => Ok(()),
+            Ok(Ok(written)) => Err(LinkError::ShortWrite {
+                written,
+                len: bytes.len(),
+            }),
+        }
     }
 
     /// Sends one message under [`IO_TIMEOUT`].
@@ -131,6 +243,31 @@ impl CoordLink {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Writes `bytes` and the descriptor `fd` as `SCM_RIGHTS` in one `sendmsg` on the non-blocking `stream`,
+/// waiting for it to be writable; the number of bytes the socket took comes back. Nothing is sent again:
+/// the descriptor goes with the first byte that is written.
+async fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<usize> {
+    loop {
+        stream.writable().await?;
+        let sent = stream.try_io(Interest::WRITABLE, || {
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            let fds = [fd];
+            if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
+                return Err(io::Error::other(
+                    "no room for the descriptor in the control message",
+                ));
+            }
+            let iov = [IoSlice::new(bytes)];
+            rustix::net::sendmsg(stream, &iov, &mut control, SendFlags::NOSIGNAL).map_err(io::Error::from)
+        });
+        match sent {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            other => return other,
         }
     }
 }
@@ -186,5 +323,127 @@ pub(crate) fn missing(state: &TrustState, theirs: &wire::Heads, me: NodeId) -> w
         freshness: Vec::new(),
         presence: None,
         server_time: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::IoSliceMut;
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+    use wgmesh_proto::frame::decode_envelope;
+
+    use super::*;
+    use crate::handover::{self, Bound};
+
+    fn listener() -> TcpListener {
+        let loopback = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
+        let Bound::Listener(listener) = handover::bind(loopback, None) else {
+            panic!("a bind on loopback succeeds");
+        };
+        listener
+    }
+
+    fn v6(addr: SocketAddr) -> SocketAddrV6 {
+        let SocketAddr::V6(addr) = addr else {
+            panic!("an IPv6 listener: {addr}");
+        };
+        addr
+    }
+
+    /// What the coordinator would read: the bytes of one `recvmsg` and the descriptors that came with them.
+    fn receive(stream: &std::os::unix::net::UnixStream) -> (Vec<u8>, Vec<std::os::fd::OwnedFd>) {
+        let mut bytes = [0_u8; 64];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let mut iov = [IoSliceMut::new(&mut bytes)];
+        let got = rustix::net::recvmsg(stream, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC).unwrap();
+        let mut fds = Vec::new();
+        for message in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(rights) = message {
+                fds.extend(rights);
+            }
+        }
+        (bytes[..got.bytes].to_vec(), fds)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_listener_goes_in_one_message_with_its_frame_and_the_agent_keeps_no_copy() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut link = CoordLink::from_stream(ours);
+        let listener = listener();
+        let addr = listener.local_addr().unwrap();
+        link.send_listener(listener).await.unwrap();
+
+        let theirs = theirs.into_std().unwrap();
+        theirs.set_nonblocking(false).unwrap();
+        let (bytes, mut fds) = receive(&theirs);
+        // One whole frame, and nothing but it, came in the message that carried the descriptor.
+        let mut input = bytes.as_slice();
+        let body = FrameDecoder::new().next_frame(&mut input).unwrap().unwrap();
+        assert_eq!(input, [0_u8; 0], "one frame and nothing after it");
+        let msg = decode_envelope(&body).unwrap();
+        assert!(matches!(msg, Msg::ControlListener(_)), "{msg:?}");
+        assert_eq!(fds.len(), 1, "one descriptor");
+
+        // The descriptor is the listening socket: it takes a connection.
+        let received = TcpListener::from(fds.pop().unwrap());
+        assert_eq!(received.local_addr().unwrap(), addr);
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        // Once the receiver closes it, nothing holds the port: the agent closed its copy.
+        drop(received);
+        let again = handover::bind(v6(addr), None);
+        assert!(matches!(again, Bound::Listener(_)), "{again:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coordinator_that_has_gone_breaks_the_hand_over_and_the_copy_is_closed_all_the_same() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut link = CoordLink::from_stream(ours);
+        let listener = listener();
+        let addr = listener.local_addr().unwrap();
+        let error = link.send_listener(listener).await.unwrap_err();
+        assert!(matches!(error, LinkError::Stream { .. }), "{error:?}");
+        let again = handover::bind(v6(addr), None);
+        assert!(matches!(again, Bound::Listener(_)), "{again:?}");
+    }
+
+    #[test]
+    fn a_notice_answers_the_oldest_request_and_an_ack_its_own_kind() {
+        // The listener was retried after the record went out: the record's Notice comes first.
+        let mut waiting = Unanswered::default();
+        assert!(waiting.push(Asked::Hello));
+        assert!(waiting.push(Asked::Record));
+        assert!(waiting.push(Asked::Listener));
+        assert_eq!(waiting.hellos(), 1);
+        assert!(waiting.answered(Asked::Hello));
+        assert_eq!(waiting.hellos(), 0);
+        assert_eq!(waiting.notice(), Some(Asked::Record), "not the listener's");
+        assert!(
+            waiting.answered(Asked::Listener),
+            "the Ack without an object is the listener's"
+        );
+        assert_eq!(waiting.notice(), None, "nothing waits");
+        assert!(!waiting.answered(Asked::Listener), "an answer to nothing asked");
+
+        // A Hello the coordinator refuses is answered all the same.
+        assert!(waiting.push(Asked::Hello));
+        assert!(waiting.push(Asked::Listener));
+        assert_eq!(waiting.notice(), Some(Asked::Hello));
+        assert_eq!(waiting.hellos(), 0);
+        waiting.clear();
+        assert_eq!(waiting.notice(), None);
+    }
+
+    #[test]
+    fn a_coordinator_that_answers_nothing_is_given_up_after_1024_requests() {
+        let mut waiting = Unanswered::default();
+        for _ in 0..MAX_UNANSWERED {
+            assert!(waiting.push(Asked::Hello));
+        }
+        assert!(!waiting.push(Asked::Hello));
+        assert_eq!(waiting.hellos(), MAX_UNANSWERED);
     }
 }

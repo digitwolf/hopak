@@ -1,24 +1,28 @@
 # CLAUDE.md
 
-Guidance for Claude Code when working in this repository.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## What this is
 
-wgmesh: a managed WireGuard mesh VPN in Rust that connects Linux and iOS devices.
-The repository root is a Cargo workspace. Status on 2026-11-29: milestone 1 (DESIGN.md section 16.2) is written.
-The four sans-IO crates (`wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy`, the first part of `wgmesh-core`) hold the
-wire formats, the trust rules, the policy compiler and the netmap with its differ. Around them: the Linux adapters
-`wgmesh-kernel` (kernel WireGuard over netlink) and `wgmesh-host` (addresses, routes, nftables, doctor and setup
-values), the coordinator `wgmesh-coord`, the agent `bin/wgmeshd` and the command line `bin/wgmesh`. Exit criteria
-1 to 4 pass end to end in unprivileged network namespaces (`tests/m1-netns.sh`); nothing has run on the real hub,
-as root or under systemd. Not built: the path manager, control client and DNS codec, peer sync and joining (M2 and
-later), the userspace engine, the C ABI, the simulator and the iOS code. `README.md` has the status per crate and
-the install steps, `ISSUES.md` the open problems. `DESIGN.md` is the source of truth.
+wgmesh: a managed WireGuard mesh VPN in Rust that connects Linux and iOS devices. `DESIGN.md` is the source of
+truth; `docs/architecture.md` is a short overview of it, with diagrams and pointers into its sections.
+
+Milestone 1 (DESIGN.md section 16.2) is written: a coordinator, a Linux agent that drives kernel WireGuard and the
+host's addresses, routes and nftables table, and a command line that signs rosters, so that a home hub serves stock
+WireGuard app spokes from signed state. Its exit criteria 1 to 4 pass end to end in unprivileged network namespaces
+(`tests/m1-netns.sh`). Spike S2 passed (decision-log row 101). `ios/` holds the app and packet-tunnel extension
+skeleton for spikes S3 and S4. Not built yet: peer sync and joining (M2), the path manager and DNS codec, the
+userspace engine, the C ABI and the simulator.
+
+Status lives in `README.md` (per crate), `tools/status.toml` (per milestone and spike) and `docs/architecture.md`
+section 13, which also lists where the documents and the code disagree. They go stale quickly: check the code and
+`git log` before relying on them. `ISSUES.md` holds the open problems.
 
 ## Layout
 
 - `DESIGN.md`: the design to build from. Start with sections 0 (summary), 16 (spikes and milestones), 17 (risks) and 19 (review log).
-- `README.md`: one-page index of this folder.
+- `docs/architecture.md`: the overview: system context, components and trust, crate rings, status. Where it and `DESIGN.md` differ, `DESIGN.md` wins.
+- `README.md`: one-page index of this folder, with the install steps for the hub.
 - `research/`: five fact-checked research reports the design cites as [R1] to [R5].
 - `designs/`: the four proposals and three judge critiques the design was merged from. Historical; do not edit.
 - `interim-star/`: shell scripts for a plain kernel-WireGuard star (hub plus stock-app spokes) that carries the phone until milestone 1.
@@ -26,10 +30,55 @@ the install steps, `ISSUES.md` the open problems. `DESIGN.md` is the source of t
 - `crates/`: the library crates: the four sans-IO crates, `wgmesh-kernel`, `wgmesh-host` and `wgmesh-coord`. `wgmesh-proto`, `wgmesh-trust` and `wgmesh-policy` each have a `fuzz/` package outside the workspace.
 - `bin/`: the agent `wgmeshd` (with a `fuzz/` package and its unit file) and the command line `wgmesh`.
 - `tests/m1-netns.sh`: milestone 1's exit criteria 1 to 4 inside `unshare -Urn`; not part of the gate.
+- `ios/`: the iOS app and packet-tunnel extension (see iOS below).
+- `spikes/s2-nested/`: spike S2's harness (Python standard library, in unprivileged namespaces). Findings in `RESULTS.md`, raw output in `results/`.
+- `tools/dashboard.py`, `tools/status.toml`: a status page built from the repository and the hand-kept milestone and spike status.
 - `ISSUES.md`: open cross-crate problems, numbered. It takes the place of TODO comments.
 - `.claude/`: the `rust-dev` agent and skill, with the gate scripts.
 
-The rest of the planned workspace (the other crates, `ios/`, `tests/netns`) is described in DESIGN.md section 12.1. Create its parts when a milestone needs them, not before.
+The rest of the planned workspace (the other crates, `tests/netns`) is described in DESIGN.md section 12.1. Create its parts when a milestone needs them, not before.
+
+## Architecture
+
+The crates form four rings (DESIGN.md section 12.1, `docs/architecture.md` section 11). A dependency on another
+wgmesh crate points to the same ring or an inner one; `check-layers.py` enforces this as a gate step.
+
+| Ring | Crates | Holds |
+|---|---|---|
+| 0, pure kernel | `wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy` | wire schemas and bounded codecs; keys, signatures, sealed files and `TrustState`; the policy compiler. `trust` and `policy` depend on `proto` only. |
+| 1, sans-IO core | `wgmesh-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync` |
+| 2, adapters | `wgmesh-kernel`, `wgmesh-host` | kernel WireGuard over its own generic netlink socket; links, addresses, routes, nftables, doctor |
+| 3, composition | `wgmesh-coord`, `wgmeshd`, `wgmesh` | the coordinator, the agent, the command line |
+
+- Rings 0 and 1 are sans-IO: no runtime, clock, socket, file, thread or OS randomness. Time and seeds are parameters
+  (`step(now, Event) -> Vec<Action>`) and output order is deterministic, so one core serves Linux, iOS and the
+  planned simulator. Each of the four crates has its own `clippy.toml` that forbids std's clocks, sockets, files and
+  threads. It replaces the root `clippy.toml`, so a change to `doc-valid-idents` there is repeated in all four (the
+  gate fails when the copies differ).
+- Ports live in `wgmesh-core` and their implementations in the adapters, used as generics (`B: WgBackend`).
+- A new workspace crate needs a ring in `RING` of `.claude/skills/rust-dev/scripts/check-layers.py`, an entry in
+  `[workspace.dependencies]`, and its source files in the same change.
+- `wgmesh-coord` uses `proto` and `trust`, not `core`: it stores and distributes signed objects and holds no private
+  key. Its daemon is a bin target of that crate, with its unit in `crates/wgmesh-coord/systemd/`. `wgmesh` links
+  the agent crate `wgmeshd` as a library.
+- At run time `wgmesh admin` is the only process that loads the sealed authority key. It reaches the agent over
+  `agent.sock` and the coordinator over `admin.sock`. The agent (root, two capabilities) owns `wgm0` (the mesh),
+  `wgm-gw0` (stock-app spokes) and the `inet wgmesh` nftables table. The coordinator runs unprivileged, on Unix
+  sockets only. Signed objects are verified before they are decoded, and stored and forwarded as received.
+- `crates/wgmesh-proto/build.rs` generates the protobuf types from `crates/wgmesh-proto/proto/` with prost-build, so
+  building needs `protoc`.
+- The gate does not build the `fuzz/` packages. Nightly, cargo-fuzz and Miri are not installed here (ISSUES #4), so
+  no fuzz or Miri run has happened; say so rather than claim one.
+
+## iOS
+
+`ios/` is a SwiftPM package: the UIKit app `WGMesh` (no SwiftUI: its macros need a macOS-only plugin), the
+packet-tunnel extension `WGMeshTunnel` and the shared `WGMeshShared`. `ios/rust-probe` is spike S4's Rust static
+library, a Cargo project of its own outside the workspace and the gate; the engine's library replaces it in M4.
+
+- Build the probe with `ios/rust-probe/build-ios.sh` (aarch64-apple-ios, packed into the gitignored `ios/CWgmeshProbe.xcframework`), then the app with `ios/scripts/deploy.sh build --sign --ipa`. Without arguments `deploy.sh` also installs and launches it on the USB-connected iPhone.
+- Always go through `deploy.sh`: it uses the patched xtool (the Network Extension entitlement) and a shim that forces SwiftPM's native build system. Stock xtool cannot sign this app.
+- xtool rewrites the bundle IDs and App Groups when it signs (`XTL-<team id>.…`). Code reads them at run time; never write the rewritten forms into this repository.
 
 ## How to work here
 
@@ -63,6 +112,18 @@ The rest of the planned workspace (the other crates, `ios/`, `tests/netns`) is d
 ```
 .claude/skills/rust-dev/scripts/gate.sh --workspace --msrv   # the Rust gate: targets, rings, fmt, clippy, tests, docs, cargo-deny, MSRV
 .claude/skills/rust-dev/scripts/gate.sh <crate>...           # the same for the crates you touched
+.claude/skills/rust-dev/scripts/gate.sh --miri <crate>       # adds Miri for a crate with unsafe code (SKIPs: no nightly here)
+cargo check -p <crate>                                       # fast loop while editing
+cargo test -p <crate> --test <file> <name>                   # one integration test file (tests/<file>.rs), filtered by name
+cargo test -p <crate> --lib <name>                           # unit tests, filtered by name
+python3 .claude/skills/rust-dev/scripts/lint-edit.py <files> # the lint wall's quick check on edited files (the rust-dev agent's hook)
+crates/wgmesh-kernel/tests/run-netns.sh [<test>]             # backend contract C1 to C5 on real kernel WireGuard, in unshare -Urn
+crates/wgmesh-host/netns-test.sh                             # the host adapter's tests, each in its own unshare -Urn
+tests/m1-netns.sh                                            # M1 exit criteria 1 to 4 end to end; KEEP=1 keeps the work directory
 bash -n interim-star/setup-wg.sh interim-star/add-peer.sh    # syntax check after editing the scripts
-tests/m1-netns.sh                                            # M1 exit criteria 1 to 4 in unprivileged namespaces
+python3 tools/dashboard.py [--gate | --serve]                # writes the status page to target/dashboard/index.html
 ```
+
+The three namespace scripts need unprivileged user namespaces and the wireguard module, not sudo, and none of them
+is part of the gate. The kernel and host `tests/netns.rs` tests are `#[ignore]`d in a plain `cargo test` and refuse
+to run outside a namespace; run them through their scripts.

@@ -10,24 +10,29 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use serde_json::Value;
 use wgmesh_core::DeviceId;
-use wgmesh_host::doctor::{self, Finding, Status, UfwNeeds, UfwRule, UfwStatus};
+use wgmesh_host::doctor::{self, AgentForwarding, Finding, Status, UfwNeeds, UfwRule, UfwStatus};
 use wgmesh_host::setup::{self, SetupCommand};
 use wgmesh_host::{LinuxHost, Nft, Proc, read_nft_table, read_ufw_status};
 use wgmesh_proto::Roles;
 
 use crate::args::SetupArgs;
 
-/// What the agent's status says about the node's roles and ports.
+/// What the agent's status says about the node's roles, ports and forwarding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeFacts {
     /// The node's roles in the roster.
     pub roles: Roles,
     /// The port of `wgm-gw0`.
     pub gw_port: u16,
+    /// What the agent does with the forwarding flags: whether it sets them, which a gateway's agent does
+    /// on a kernel with `force_forwarding`, and how often it found them reset since it started (DESIGN.md
+    /// sections 6.7 and 9.2).
+    pub forwarding: AgentForwarding,
 }
 
 impl NodeFacts {
-    /// Reads the roles and the gateway port from the status document.
+    /// Reads the roles, the gateway port and the forwarding from the status document: the agent forwards
+    /// when its status wants flags on and does not refuse them.
     pub fn from_status(status: &Value) -> Self {
         let node = &status["node"];
         let roles = node["roles_bits"]
@@ -39,17 +44,33 @@ impl NodeFacts {
             .as_u64()
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or(51_820);
-        Self { roles, gw_port }
+        let forwarding = &status["forwarding"];
+        let wants = forwarding["wanted"]
+            .as_array()
+            .is_some_and(|wanted| !wanted.is_empty());
+        Self {
+            roles,
+            gw_port,
+            forwarding: AgentForwarding {
+                forwards: wants && forwarding["refused"].is_null(),
+                resets: forwarding["resets"].as_u64().unwrap_or(0),
+                faults: forwarding["faults"]
+                    .as_array()
+                    .is_some_and(|faults| !faults.is_empty()),
+            },
+        }
     }
 
-    /// The ufw rules these roles need in milestone 1: no forwarding, no inbound direct paths (the hub has
-    /// no static endpoint yet).
+    /// The ufw rules these roles need: a gateway's agent forwards between its devices from milestone 2, and
+    /// ufw must let it (DESIGN.md section 11.1); the relay forwards from milestone 3; no inbound direct paths
+    /// yet (the hub has no static endpoint).
     pub fn ufw_rules(self) -> Vec<UfwRule> {
         doctor::ufw_rules(UfwNeeds {
             roles: self.roles,
             inbound_wg_port: None,
             gateway_port: self.gw_port,
-            forwarding: false,
+            forwarding: self.forwarding.forwards,
+            relay_forwarding: false,
         })
     }
 }
@@ -64,7 +85,7 @@ pub async fn host_findings(facts: NodeFacts) -> Vec<Finding> {
     }
     findings.push(doctor::forwarding(
         &proc.forwarding(&[DeviceId::Mesh, DeviceId::Gateway]),
-        false,
+        facts.forwarding,
     ));
     match read_ufw_status(Path::new("ufw")).await {
         Ok(status) => findings.push(doctor::ufw(&status, &facts.ufw_rules())),
@@ -127,6 +148,23 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
     lines.push((cache_status, format!("cache: {cache}")));
     if let Some(error) = status["apply_error"].as_str() {
         lines.push((Status::Fail, format!("devices: {error}")));
+    }
+    let forwarding = &status["forwarding"];
+    if let Some(flag) = forwarding["refused"].as_str() {
+        lines.push((
+            Status::Fail,
+            format!(
+                "forwarding: refused: the kernel has no {flag} (Linux 6.17 or later), so the agent sets no \
+                 forwarding flag; spokes reach past the gateway only as the host's own switches allow \
+                 (DESIGN.md section 6.7)"
+            ),
+        ));
+    }
+    for fault in forwarding["faults"].as_array().into_iter().flatten() {
+        lines.push((
+            Status::Fail,
+            format!("forwarding: {}", fault.as_str().unwrap_or("-")),
+        ));
     }
     if let Some(error) = status.pointer("/netmap/error").and_then(Value::as_str) {
         lines.push((Status::Fail, format!("netmap: {error}")));
@@ -244,6 +282,7 @@ mod tests {
         NodeFacts {
             roles: Roles::ALL,
             gw_port: 51_820,
+            forwarding: AgentForwarding::default(),
         }
     }
 
@@ -275,6 +314,30 @@ mod tests {
         assert_eq!(only_nm.commands.len(), 1);
         let inactive = setup_plan(args(true, false, false), &UfwStatus::Inactive, &hub().ufw_rules());
         assert_eq!(inactive.commands, []);
+        // A gateway whose agent forwards needs ufw to route between its devices; the relay's route is M3's.
+        let forwarding = NodeFacts {
+            forwarding: AgentForwarding {
+                forwards: true,
+                ..AgentForwarding::default()
+            },
+            ..hub()
+        };
+        let plan = setup_plan(
+            args(true, false, false),
+            &UfwStatus::Unreadable,
+            &forwarding.ufw_rules(),
+        );
+        let commands: Vec<String> = plan.commands.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            commands,
+            [
+                "ufw allow in on wgm0",
+                "ufw allow 51820/udp",
+                "ufw allow in on wgm-gw0",
+                "ufw route allow in on wgm-gw0 out on wgm0",
+                "ufw route allow in on wgm0 out on wgm-gw0",
+            ]
+        );
     }
 
     #[test]
@@ -315,8 +378,49 @@ mod tests {
             NodeFacts::from_status(&status),
             NodeFacts {
                 roles: Roles::ALL,
-                gw_port: 40_000
+                gw_port: 40_000,
+                forwarding: AgentForwarding::default(),
             }
+        );
+        // A gateway's agent forwards and found its flags reset twice; one that refuses does not forward.
+        let wanted = [
+            "net.ipv4.conf.wgm0.forwarding",
+            "net.ipv6.conf.wgm0.force_forwarding",
+        ];
+        let gateway = serde_json::json!({
+            "node": { "roles_bits": 15 },
+            "forwarding": { "wanted": wanted, "refused": null, "resets": 2 },
+        });
+        assert_eq!(
+            NodeFacts::from_status(&gateway).forwarding,
+            AgentForwarding {
+                forwards: true,
+                resets: 2,
+                faults: false,
+            }
+        );
+        let refused = serde_json::json!({
+            "forwarding": {
+                "wanted": wanted,
+                "refused": "net.ipv6.conf.wgm0.force_forwarding",
+                "faults": ["forwarding flag net.ipv4.conf.wgm-gw0.forwarding: writing /proc/sys/x"],
+            },
+        });
+        assert!(!NodeFacts::from_status(&refused).forwarding.forwards);
+        assert!(NodeFacts::from_status(&refused).forwarding.faults);
+        let lines = agent_findings(&refused);
+        let forwarding: Vec<&(Status, String)> = lines
+            .iter()
+            .filter(|(_, line)| line.starts_with("forwarding: "))
+            .collect();
+        assert_eq!(forwarding.len(), 2, "{lines:?}");
+        assert!(
+            forwarding.iter().all(|(status, _)| *status == Status::Fail),
+            "{lines:?}"
+        );
+        assert!(
+            forwarding[0].1.contains("net.ipv6.conf.wgm0.force_forwarding"),
+            "{lines:?}"
         );
         let lines = agent_findings(&serde_json::json!({
             "coordinator": { "connected": false, "last_error": "refused" },

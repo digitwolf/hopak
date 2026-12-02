@@ -3,17 +3,21 @@
 //! halves and never holds a secret.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddrV6;
 use std::path::Path;
 
 use serde_json::{Value, json};
 use wgmesh_core::{DeviceId, Netmap, NetmapError, Peer, PeerKind, PeerStats, WgError};
-use wgmesh_proto::{NodeId, Serial, WallTime, chain, wire};
+use wgmesh_host::{ForwardFlag, Forwarding};
+use wgmesh_proto::{MeshId, NodeId, RosterHash, Serial, WallTime, chain};
 use wgmesh_trust::{Psk, SpokeStanding, TrustState, Verified};
 
-use crate::agent::{CacheFile, CacheStatus};
+use crate::agent::{CacheFile, CacheStatus, Refusals, RosterFrom};
 use crate::cache::Generation;
+use crate::endpoints::first_endpoint;
+use crate::join::{Bootstrap, EnrolmentView, KeyInUse};
 use crate::record::Ports;
-use crate::state::{LocalAnchor, NodeKeys};
+use crate::state::NodeKeys;
 use crate::text::hex;
 
 /// A day in seconds.
@@ -31,8 +35,13 @@ pub(crate) struct View<'a> {
     pub(crate) keys: &'a NodeKeys,
     /// The ports of the two devices.
     pub(crate) ports: Ports,
-    /// The anchor, once `init` ran.
-    pub(crate) anchor: Option<LocalAnchor>,
+    /// The mesh and the node id, once `init` or `join` wrote the anchor or the join file.
+    pub(crate) me: Option<(MeshId, NodeId)>,
+    /// The join that runs, or how it ended since the agent started.
+    pub(crate) enrolment: Option<EnrolmentView<'a>>,
+    /// The bootstrap tunnel of a newcomer, with the key in use, while the netmap has no peer for the
+    /// coordinator host.
+    pub(crate) bootstrap: Option<(Bootstrap, KeyInUse)>,
     /// The verified state.
     pub(crate) state: Option<&'a TrustState>,
     /// The netmap applied last.
@@ -49,40 +58,184 @@ pub(crate) struct View<'a> {
     pub(crate) cache_error: Option<&'a str>,
     /// The spoke keys held.
     pub(crate) psks: &'a BTreeMap<NodeId, Psk>,
-    /// The coordinator's socket.
-    pub(crate) coord_path: &'a Path,
-    /// When the stream to the coordinator was opened, while it is open.
-    pub(crate) coord_connected_at: Option<WallTime>,
-    /// What the coordinator said it holds.
-    pub(crate) coord_heads: Option<&'a wire::Heads>,
-    /// When it said so.
-    pub(crate) coord_heads_at: Option<WallTime>,
-    /// Why the last attempt to reach the coordinator failed.
-    pub(crate) coord_error: Option<&'a str>,
-    /// The last notice the coordinator sent.
-    pub(crate) coord_notice: Option<&'a str>,
+    /// The stream to the coordinator.
+    pub(crate) coordinator: CoordView<'a>,
     /// Fresh snapshots of the devices, when the agent drives them.
     pub(crate) snapshots: Option<&'a Snapshots>,
-    /// Signed objects refused since start.
+    /// The forwarding flags.
+    pub(crate) forwarding: ForwardingView<'a>,
+    /// Signed objects refused since start, from the network and the admin socket.
     pub(crate) refused: u64,
+    /// The same, by where they came from.
+    pub(crate) refused_from: Refusals,
+    /// Stored objects that did not verify again when the cache was read at start.
+    pub(crate) cache_refused: u64,
+    /// Where the roster in force came from.
+    pub(crate) roster_from: Option<RosterFrom>,
+    /// The gossip and the sync sessions.
+    pub(crate) gossip: GossipView<'a>,
     /// The next time the netmap changes by the clock alone.
     pub(crate) next_expiry: Option<WallTime>,
     /// The wall clock.
     pub(crate) now: WallTime,
 }
 
+/// What the status shows of the forwarding flags (DESIGN.md sections 6.7 and 9.2).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ForwardingView<'a> {
+    /// What the host adapter keeps of them, when the agent drives devices.
+    pub(crate) host: Option<&'a Forwarding>,
+    /// When the agent last found one reset behind it.
+    pub(crate) last_reset_at: Option<WallTime>,
+}
+
+/// When the agent last found a forwarding flag reset behind it (DESIGN.md section 6.7). The host adapter
+/// counts the resets since start, and the count only rises, so a count above the one noted last is a reset
+/// found since: [`Self::note`] stamps it with the time of the look that read it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ResetLog {
+    seen: u64,
+    last_at: Option<WallTime>,
+}
+
+impl ResetLog {
+    /// Notes the host adapter's count of resets, read at `now`.
+    pub(crate) fn note(&mut self, resets: u64, now: WallTime) {
+        if resets > self.seen {
+            self.seen = resets;
+            self.last_at = Some(now);
+        }
+    }
+
+    /// When a reset was last found, if one was.
+    pub(crate) const fn last_at(self) -> Option<WallTime> {
+        self.last_at
+    }
+}
+
+/// Counts of the in-band socket and the sync listener since start (DESIGN.md section 13.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GossipCounters {
+    /// Datagrams that arrived.
+    pub(crate) datagrams_in: u64,
+    /// Datagrams from anything but a member with full access and port 8766, not looked at.
+    pub(crate) ignored: u64,
+    /// Datagrams that did not decode, rejected whole.
+    pub(crate) rejected: u64,
+    /// Datagrams of a type the agent does not handle yet: all but `Head`.
+    pub(crate) unhandled: u64,
+    /// Datagrams sent.
+    pub(crate) heads_sent: u64,
+    /// Datagrams the socket did not take.
+    pub(crate) send_errors: u64,
+    /// Sync streams closed at once: from no member peer, or over the limit of sessions.
+    pub(crate) streams_refused: u64,
+}
+
+/// What the agent noted of one peer since start, with its wall-clock times.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PeerLog {
+    /// The last `Head` sent to the peer: when, and its serial.
+    pub(crate) head_sent: Option<(WallTime, Serial)>,
+    /// The last `Head` from the peer: when, its serial and its hash.
+    pub(crate) head_received: Option<(WallTime, Serial, RosterHash)>,
+    /// Sync sessions this agent opened to the peer.
+    pub(crate) syncs_out: u64,
+    /// Sync sessions the peer opened to this agent.
+    pub(crate) syncs_in: u64,
+    /// How the last session with the peer ended, either way.
+    pub(crate) last_sync: Option<LastSync>,
+}
+
+/// How a sync session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LastSync {
+    /// When.
+    pub(crate) at: WallTime,
+    /// `out` or `in`.
+    pub(crate) dir: &'static str,
+    /// Rosters it brought that changed the state.
+    pub(crate) rosters: usize,
+    /// Records it brought that changed the state.
+    pub(crate) records: usize,
+    /// Objects it brought that the rules refused.
+    pub(crate) refused: usize,
+    /// Why it ended early, if it did.
+    pub(crate) error: Option<String>,
+}
+
+/// One peer of the gossip.
+#[derive(Debug)]
+pub(crate) struct GossipPeerView<'a> {
+    pub(crate) node: NodeId,
+    pub(crate) live: bool,
+    pub(crate) syncing: bool,
+    pub(crate) failures: u32,
+    /// The serial the peer claims and the node has not reached, while a sync for it is due or runs.
+    pub(crate) claim: Option<Serial>,
+    pub(crate) log: Option<&'a PeerLog>,
+}
+
+/// What the status shows of the gossip and peer sync (DESIGN.md sections 4.3 and 10.3, decision-log row
+/// 131).
+#[derive(Debug)]
+pub(crate) struct GossipView<'a> {
+    pub(crate) in_band: Option<SocketAddrV6>,
+    pub(crate) in_band_error: Option<&'a str>,
+    pub(crate) in_band_holder: Option<&'a str>,
+    pub(crate) sync: Option<SocketAddrV6>,
+    pub(crate) sync_error: Option<&'a str>,
+    pub(crate) sync_holder: Option<&'a str>,
+    /// When the agent started: every time below is of this run.
+    pub(crate) since: Option<WallTime>,
+    pub(crate) peers: Vec<GossipPeerView<'a>>,
+    pub(crate) counters: GossipCounters,
+    pub(crate) sessions_in: usize,
+    pub(crate) sessions_out: usize,
+}
+
+/// What the status shows of the stream to the coordinator (DESIGN.md sections 4.2 and 4.6).
+#[derive(Debug)]
+pub(crate) struct CoordView<'a> {
+    /// The coordinator's agent socket on this host, as configured.
+    pub(crate) socket: &'a Path,
+    /// `unix` on the coordinator host, `tcp` on any other, none without a stream to open.
+    pub(crate) transport: Option<&'static str>,
+    /// Where the stream goes: the socket, or the coordinator host's app address and control port.
+    pub(crate) address: Option<String>,
+    /// The coordinator host, when it is another node.
+    pub(crate) host: Option<NodeId>,
+    /// Since when the stream is up: open on the socket, established on TCP.
+    pub(crate) connected_at: Option<WallTime>,
+    /// The roster serial the coordinator holds: from its last `Hello` on the socket, the control client's
+    /// belief on TCP.
+    pub(crate) roster_serial: Option<u64>,
+    /// When the coordinator's `Hello` gave that serial, on the socket.
+    pub(crate) heads_at: Option<WallTime>,
+    /// The coordinator's wall clock, on TCP.
+    pub(crate) server_time: Option<WallTime>,
+    /// Why there is no stream to a coordinator at all.
+    pub(crate) reason: Option<String>,
+    /// Why the last attempt failed or the last session ended.
+    pub(crate) error: Option<&'a str>,
+    /// The last notice the coordinator sent.
+    pub(crate) notice: Option<&'a str>,
+    /// Where the hand-over of the control listener stands, on the coordinator host.
+    pub(crate) listener: Option<String>,
+}
+
 /// The status document.
 pub(crate) fn render(view: &View<'_>) -> Value {
     let state = view.state;
     let roster = state.and_then(TrustState::roster).map(Verified::object);
-    let me = view.anchor.map(|anchor| anchor.node);
+    let me = view.me.map(|(_, node)| node);
     let member = me.and_then(|me| state.and_then(|state| state.member(me)));
     let record = me.and_then(|me| state.and_then(|state| state.record(me)));
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "node": {
-            "initialised": view.anchor.is_some(),
-            "mesh_id": view.anchor.map(|anchor| hex(anchor.mesh.as_bytes())),
+            "initialised": view.me.is_some(),
+            "mesh_id": view.me.map(|(mesh, _)| hex(mesh.as_bytes())),
             "node_id": me.map(u16::from),
             "name": member.map(|member| member.name().to_string()),
             "roles": member.map(|member| member.roles().to_string()),
@@ -104,6 +257,12 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "members": roster.members().len(),
             "spokes": roster.spokes().len(),
             "equivocation": state.and_then(TrustState::equivocation).map(|alarm| format!("{alarm:?}")),
+            "from": view.roster_from.map(|from| json!({
+                "source": from.origin.source(),
+                "node_id": from.origin.node().map(u16::from),
+                "via": from.origin.via(),
+                "at": from.at.map(WallTime::as_secs),
+            })),
         })),
         "record": record.map(|record| json!({
             "seq": record.object().seq().get(),
@@ -111,26 +270,203 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "not_after": record.object().not_after().as_secs(),
         })),
         "cache": cache(view.cache, view.cache_file, view.cache_error),
-        "coordinator": {
-            "socket": view.coord_path.display().to_string(),
-            "connected": view.coord_connected_at.is_some(),
-            "connected_at": view.coord_connected_at.map(WallTime::as_secs),
-            "roster_serial": view.coord_heads.map(|heads| heads.roster_serial),
-            "heads_at": view.coord_heads_at.map(WallTime::as_secs),
-            "last_error": view.coord_error,
-            "last_notice": view.coord_notice,
-        },
+        "enrolment": view.enrolment.map(|enrolment| enrolment_json(&enrolment)),
+        "bootstrap": view.bootstrap.map(|(plan, key)| bootstrap_json(&plan, key)),
+        "coordinator": coordinator(&view.coordinator),
         "netmap": {
             "built": view.netmap.is_some(),
             "error": view.netmap_error.map(|error| chain(error).to_string()),
             "next_expiry": view.next_expiry.map(WallTime::as_secs),
+            "peers": netmap_peers(view),
         },
         "apply_error": view.apply_error,
+        "forwarding": forwarding(view),
         "devices": devices(view),
         "spokes": spokes(view),
         "refused": view.refused,
+        "refused_from": {
+            "admin": view.refused_from.admin,
+            "coordinator": view.refused_from.coordinator,
+            "peers": view.refused_from.peers,
+            "cache": view.cache_refused,
+        },
+        "gossip": gossip(view),
         "upgrade_required": state.map(|state| state.upgrade_required().map(|alarm| format!("{alarm:?}")).collect::<Vec<_>>()),
         "now": view.now.as_secs(),
+    })
+}
+
+/// The gossip and peer sync (decision-log row 131), a contract with the command line's check of ISSUES #53
+/// and with the rigs: the in-band socket and the sync listener with where they are bound or why not, and for
+/// each member peer with full access its session, the last `Head` either way and the sync sessions, with
+/// the times of this run.
+fn gossip(view: &View<'_>) -> Value {
+    let gossip = &view.gossip;
+    let name = |node| member_name(view, node);
+    let peers: Vec<Value> = gossip
+        .peers
+        .iter()
+        .map(|peer| {
+            let log = peer.log;
+            let sent = log.and_then(|log| log.head_sent);
+            let received = log.and_then(|log| log.head_received);
+            let last = log.and_then(|log| log.last_sync.as_ref());
+            json!({
+                "node_id": u16::from(peer.node),
+                "name": name(peer.node),
+                "live": peer.live,
+                "head_sent_at": sent.map(|(at, _)| at.as_secs()),
+                "head_sent_serial": sent.map(|(_, serial)| serial.get()),
+                "head_received_at": received.map(|(at, _, _)| at.as_secs()),
+                "serial": received.map(|(_, serial, _)| serial.get()),
+                "hash": received.map(|(_, _, hash)| hex(hash.as_bytes())),
+                "claim": peer.claim.map(Serial::get),
+                "syncing": peer.syncing,
+                "sync_failures": peer.failures,
+                "syncs_out": log.map_or(0, |log| log.syncs_out),
+                "syncs_in": log.map_or(0, |log| log.syncs_in),
+                "last_sync_at": last.map(|last| last.at.as_secs()),
+                "last_sync_dir": last.map(|last| last.dir),
+                "last_sync_rosters": last.map(|last| last.rosters),
+                "last_sync_records": last.map(|last| last.records),
+                "last_sync_refused": last.map(|last| last.refused),
+                "last_sync_error": last.and_then(|last| last.error.as_deref()),
+            })
+        })
+        .collect();
+    let counters = gossip.counters;
+    json!({
+        "in_band": {
+            "address": gossip.in_band.map(|at| at.to_string()),
+            "error": gossip.in_band_error,
+            "holder": gossip.in_band_holder,
+        },
+        "sync": {
+            "address": gossip.sync.map(|at| at.to_string()),
+            "error": gossip.sync_error,
+            "holder": gossip.sync_holder,
+            "sessions_in": gossip.sessions_in,
+            "sessions_out": gossip.sessions_out,
+        },
+        "since": gossip.since.map(WallTime::as_secs),
+        "peers": peers,
+        "counters": {
+            "datagrams_in": counters.datagrams_in,
+            "ignored": counters.ignored,
+            "rejected": counters.rejected,
+            "unhandled": counters.unhandled,
+            "heads_sent": counters.heads_sent,
+            "send_errors": counters.send_errors,
+            "streams_refused": counters.streams_refused,
+        },
+    })
+}
+
+/// A newcomer's join (DESIGN.md section 3.4, decision-log row 106): what `wgmesh join` waits on. The
+/// fields are a contract with the command line. The fingerprint is the enrolment fingerprint, 26 base32
+/// characters in groups of four; nothing secret is shown, and `seed_held` says only whether the agent holds
+/// the invite's keys.
+fn enrolment_json(enrolment: &EnrolmentView<'_>) -> Value {
+    json!({
+        "state": enrolment.state,
+        "node_id": u16::from(enrolment.node),
+        "coordinator": u16::from(enrolment.coordinator),
+        "not_after": enrolment.not_after.as_secs(),
+        "fingerprint": enrolment.fingerprint.to_string(),
+        "key_in_use": enrolment.key_in_use,
+        "seed_held": enrolment.seed_held,
+        "last_error": enrolment.last_error,
+        "since": enrolment.since.as_secs(),
+    })
+}
+
+/// The bootstrap tunnel a newcomer's `wgm0` is brought to, as the signed state and the token make it: the
+/// key in use, the node's address, and the coordinator host's peer with its key, allowed address, first
+/// endpoint and keepalive. An agent without devices shows what it would configure.
+fn bootstrap_json(plan: &Bootstrap, key: KeyInUse) -> Value {
+    json!({
+        "device": DeviceId::Mesh.interface(),
+        "key_in_use": key.as_str(),
+        "address": plan.address.to_string(),
+        "mtu": plan.mtu,
+        "peer": {
+            "key": plan.peer.key.to_string(),
+            "allowed_ips": [plan.peer.allowed.to_string()],
+            "endpoint": plan.peer.endpoint.map(|endpoint| endpoint.to_string()),
+            "keepalive_s": plan.peer.keepalive_s,
+        },
+        "route": plan.route().to_string(),
+    })
+}
+
+/// The coordinator part of the status.
+fn coordinator(coord: &CoordView<'_>) -> Value {
+    json!({
+        "transport": coord.transport,
+        "address": coord.address,
+        "node_id": coord.host.map(u16::from),
+        "socket": coord.socket.display().to_string(),
+        "connected": coord.connected_at.is_some(),
+        "connected_at": coord.connected_at.map(WallTime::as_secs),
+        "roster_serial": coord.roster_serial,
+        "heads_at": coord.heads_at.map(WallTime::as_secs),
+        "server_time": coord.server_time.map(WallTime::as_secs),
+        "reason": coord.reason,
+        "last_error": coord.error,
+        "last_notice": coord.notice,
+        "listener": coord.listener,
+    })
+}
+
+/// The peers of the netmap applied last, by device, as the signed state makes them: key, node, allowed
+/// addresses and the endpoint a peer is created with. It needs no device, so an agent without devices (a
+/// test's, the simulator's) shows what it would configure.
+fn netmap_peers(view: &View<'_>) -> Value {
+    let Some(netmap) = view.netmap else {
+        return Value::Array(Vec::new());
+    };
+    let devices = [netmap.mesh()].into_iter().chain(netmap.gateway());
+    let peers = devices.flat_map(|device| {
+        device.peers().iter().map(move |peer| {
+            let (kind, name) = match peer.kind() {
+                PeerKind::Member(_) => ("member", member_name(view, peer.node())),
+                PeerKind::Spoke(_) => ("spoke", spoke_name(view, peer.node())),
+                PeerKind::Invite => ("invite", None),
+            };
+            let allowed: Vec<String> = peer.allowed_ips().iter().map(ToString::to_string).collect();
+            json!({
+                "device": device.id().interface(),
+                "key": peer.key().to_string(),
+                "node_id": u16::from(peer.node()),
+                "name": name,
+                "kind": kind,
+                "allowed_ips": allowed,
+                "first_endpoint": first_endpoint(peer).map(|endpoint| endpoint.to_string()),
+            })
+        })
+    });
+    Value::Array(peers.collect())
+}
+
+/// The forwarding flags (DESIGN.md sections 6.7 and 9.2), a contract with `wgmesh doctor`: `wanted`, the
+/// flags the roles of the netmap need on, by sysctl key, which an agent without devices shows too; `kept`,
+/// the flags the host adapter keeps for the roles of this run, on while a table of the agent's is in force
+/// and off while none is; `refused`, the IPv6 flag the kernel lacks, while the agent writes none; `faults`,
+/// each flag it could not bring to its value at its last try, with the cause; `resets`, how often it found
+/// one reset behind it since start, and `last_reset_at` when it last did.
+fn forwarding(view: &View<'_>) -> Value {
+    let keys = |flags: &[ForwardFlag]| -> Vec<String> { flags.iter().map(ToString::to_string).collect() };
+    let wanted = view.netmap.map(ForwardFlag::wanted_by).unwrap_or_default();
+    let host = view.forwarding.host;
+    json!({
+        "wanted": keys(&wanted),
+        "kept": host.map(|host| keys(&host.kept().collect::<Vec<_>>())),
+        "refused": host.and_then(Forwarding::refused).map(|flag| flag.to_string()),
+        "faults": host.map_or_else(Vec::new, |host| {
+            host.faults().map(|fault| chain(fault).to_string()).collect()
+        }),
+        "resets": host.map_or(0, Forwarding::resets),
+        "last_reset_at": view.forwarding.last_reset_at.map(WallTime::as_secs),
     })
 }
 
@@ -229,7 +565,7 @@ fn spokes(view: &View<'_>) -> Value {
     let Some(state) = view.state else {
         return Value::Array(Vec::new());
     };
-    let me = view.anchor.map(|anchor| anchor.node);
+    let me = view.me.map(|(_, node)| node);
     let gateway_peers = view.netmap.and_then(Netmap::gateway);
     let spokes: Vec<Value> = state
         .spokes()
@@ -262,4 +598,25 @@ fn spokes(view: &View<'_>) -> Value {
         })
         .collect();
     Value::Array(spokes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stamp of `last_reset_at`: the time of the look whose count rose, kept until the count rises
+    /// again.
+    #[test]
+    fn a_reset_is_stamped_with_the_time_of_the_look_that_found_it() {
+        const T: u64 = 1_800_000_000;
+        let mut log = ResetLog::default();
+        log.note(0, WallTime::from(T));
+        assert_eq!(log.last_at(), None);
+        log.note(2, WallTime::from(T + 60));
+        assert_eq!(log.last_at(), Some(WallTime::from(T + 60)));
+        log.note(2, WallTime::from(T + 120));
+        assert_eq!(log.last_at(), Some(WallTime::from(T + 60)), "no new reset");
+        log.note(3, WallTime::from(T + 180));
+        assert_eq!(log.last_at(), Some(WallTime::from(T + 180)));
+    }
 }

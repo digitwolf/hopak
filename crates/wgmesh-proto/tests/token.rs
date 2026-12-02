@@ -286,6 +286,36 @@ fn the_text_does_not_print_itself() -> TestResult {
 }
 
 #[test]
+fn the_join_request_of_the_local_socket_does_not_print_the_token() -> TestResult {
+    use wgmesh_proto::wire::local_request::Req;
+
+    let text = token::encode(&sample())?;
+    let request = |token: &str| {
+        wire::LocalRequest::from(Req::Join(wire::LocalJoin {
+            token: token.to_owned(),
+        }))
+    };
+    let join = request(text.expose_str());
+    let shown = format!("{join:?}");
+    assert!(shown.contains("token: <secret>"), "{shown}");
+    // Not even the text's length: a shorter token shows the same, alone and inside the request.
+    let short = request(&text.expose_str()[..PREFIX.len() + 4]);
+    assert_eq!(format!("{short:?}"), shown);
+    let Some(Req::Join(alone)) = &join.req else {
+        panic!("a join request");
+    };
+    assert_eq!(format!("{alone:?}"), "LocalJoin { token: <secret> }");
+    for shown in [shown, format!("{join:#?}")] {
+        assert!(!shown.contains(PREFIX), "{shown}");
+        for window in text.expose_str().as_bytes().windows(6) {
+            let window = std::str::from_utf8(window)?;
+            assert!(!shown.contains(window), "{shown} shows {window}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn no_error_shows_any_part_of_the_token() -> TestResult {
     let text = text_of(&sample());
     let body = &text[PREFIX.len()..];

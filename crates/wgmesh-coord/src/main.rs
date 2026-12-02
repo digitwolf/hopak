@@ -16,12 +16,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::Level;
 use wgmesh_coord::config::{self, Command, Environment, InitConfig, LogLevel, RunConfig};
 use wgmesh_coord::daemon::{self, Daemon, REQUEST_TIMEOUT};
-use wgmesh_coord::listen::{ADMIN_MODE, AGENT_MODE, Peer, SocketSpec};
+use wgmesh_coord::listen::{ADMIN_MODE, AGENT_MODE, MAX_LOCAL_SESSIONS, Peer, SocketSpec};
 use wgmesh_coord::session::{SessionLimits, Socket};
-use wgmesh_coord::{Notifier, RunError, Store, chain, system_clock};
+use wgmesh_coord::{Clock, Notifier, RunError, Store, chain, system_clock};
 
-/// How many sessions each socket serves at once.
-const MAX_SESSIONS: usize = 32;
 /// The blocking threads the runtime may start: SQLite runs one request at a time, so few are needed.
 const BLOCKING_THREADS: usize = 4;
 
@@ -127,7 +125,7 @@ fn run_daemon(run: RunConfig) -> ExitCode {
             group: admin_group,
             peer: Peer::ByMode,
             socket: Socket::Admin,
-            max_sessions: MAX_SESSIONS,
+            max_sessions: MAX_LOCAL_SESSIONS,
         },
         agent: SocketSpec {
             path: run.agent_socket,
@@ -135,12 +133,12 @@ fn run_daemon(run: RunConfig) -> ExitCode {
             group: None,
             peer: Peer::Uid(run.agent_uid),
             socket: Socket::Agent,
-            max_sessions: MAX_SESSIONS,
+            max_sessions: MAX_LOCAL_SESSIONS,
         },
         limits: SessionLimits::default(),
         request_timeout: REQUEST_TIMEOUT,
         notifier,
-        clock: system_clock,
+        clock: Clock::system(),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

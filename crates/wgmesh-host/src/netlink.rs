@@ -1,5 +1,6 @@
 //! The Linux host over rtnetlink: the interfaces' MTU, up flag and addresses, and the routes of the main
-//! table (DESIGN.md sections 7.1, 7.3 and 11.1).
+//! table (DESIGN.md sections 7.1, 7.3 and 11.1); and, through [`LinuxHost`], the filter and the forwarding
+//! flags beside them.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -17,13 +18,15 @@ use rtnetlink::packet_route::route::{
 };
 use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 use wgmesh_core::{DeviceId, IpNet};
-use wgmesh_proto::AddressPlan;
+use wgmesh_proto::{AddressPlan, chain};
 
 use crate::error::{EACCES, EEXIST, ENODEV, EPERM, HostError, NetlinkError, Step};
 use crate::filter::FilterScript;
+use crate::forwarding::{FlagChange, Forwarding};
 use crate::nft::Nft;
 use crate::plan::{self, InterfaceAddress, RouteSpec};
-use crate::state::{HostState, LinkState};
+use crate::probe::Proc;
+use crate::state::HostState;
 
 /// The route protocol number under which this agent adds its routes to the main table (DESIGN.md section
 /// 7.3), so that it removes its own routes and no others. 87 is in no list of `/usr/share/iproute2/rt_protos`
@@ -44,6 +47,12 @@ pub struct ApplyReport {
     pub routes: Vec<RouteChange>,
     /// Whether table `inet wgmesh` was replaced.
     pub filter_replaced: bool,
+    /// Whether table `inet wgmesh` was removed, by [`LinuxHost::withdraw`].
+    pub filter_removed: bool,
+    /// Forwarding flags set, set again after a reset, cleared, and turned off while no table of the agent's
+    /// is in force, in the order of the writes. A flag that could not be read or written is not here but in
+    /// [`LinuxHost::forwarding`].
+    pub forwarding: Vec<FlagChange>,
 }
 
 impl ApplyReport {
@@ -53,6 +62,8 @@ impl ApplyReport {
             && self.addresses.is_empty()
             && self.routes.is_empty()
             && !self.filter_replaced
+            && !self.filter_removed
+            && self.forwarding.is_empty()
     }
 }
 
@@ -86,7 +97,14 @@ pub enum RouteChange {
 pub struct LinuxHost {
     handle: Handle,
     nft: Nft,
+    /// The text of the table known to be in force, if one of the agent's is.
     filter: Option<FilterScript>,
+    /// Where the forwarding flags are read and written: `/proc`, or a test's directory.
+    proc: Proc,
+    forwarding: Forwarding,
+    /// The interface index of each device at the last apply that found it: one that changed was deleted and
+    /// created again in between.
+    indexes: BTreeMap<DeviceId, u32>,
 }
 
 impl LinuxHost {
@@ -114,12 +132,31 @@ impl LinuxHost {
             handle,
             nft,
             filter: None,
+            proc: Proc::default(),
+            forwarding: Forwarding::default(),
+            indexes: BTreeMap::new(),
         };
         Ok((host, connection))
     }
 
+    /// Reads and writes the forwarding flags under `proc` in place of `/proc`: for a test that gives the
+    /// host a directory of its own.
+    #[must_use]
+    pub fn with_proc(mut self, proc: Proc) -> Self {
+        self.proc = proc;
+        self
+    }
+
+    /// The forwarding flags as this host keeps them: which it keeps on, which it could not bring to their
+    /// value, whether the kernel lacks `force_forwarding`, and how often one was reset behind it
+    /// (DESIGN.md section 6.7).
+    #[inline]
+    pub fn forwarding(&self) -> &Forwarding {
+        &self.forwarding
+    }
+
     /// Brings the host to `state`: the interfaces up, their addresses, the routes of this agent in the main
-    /// table, and table `inet wgmesh`.
+    /// table, table `inet wgmesh`, and the forwarding flags.
     ///
     /// The kernel backend creates the links down, with their MTU, and configures their peers first
     /// (DESIGN.md section 5.2, "Creation"); the driver calls this afterwards, which brings them up. The
@@ -129,43 +166,248 @@ impl LinuxHost {
     /// call, whenever its text changes, and whenever table `inet wgmesh` is missing from the ruleset, as
     /// after `nft flush ruleset`; otherwise it is left alone, so the pinned set keeps its elements.
     ///
+    /// Whether a table of this agent's is still in force is checked first, with `nft list`, before the
+    /// interfaces are read. While none is known to be (at the first call, after [`Self::withdraw`] and
+    /// [`Self::forget_filter`], and when the table is missing or `nft list` fails), the filter goes first
+    /// instead, after the interfaces are read and before any is brought up or given an address or route:
+    /// ufw's `allow in on wgm0` would pass everything the table drops in between, and a failure to write it
+    /// leaves the interfaces as they were. The script names interfaces and addresses as text, so it needs
+    /// none of them in place.
+    ///
+    /// The forwarding flags are steps of their own, around the rest (DESIGN.md sections 6.7 and 9.2;
+    /// [`crate::Forwarding`] has the rules). A flag that an earlier state of this run wanted and `state`
+    /// does not is cleared first, before anything else changes and whatever fails below, so that no flag
+    /// outlives the role that wanted it. A flag that `state` wants is set last, and only while its own table
+    /// is in force, as this call listed or wrote it, whose forward chain decides what passes; that holds
+    /// after a failure further on too, once the table was written first. While no table of the agent's is
+    /// known to be in force when the call ends, the flags it keeps are turned off instead, and set again by
+    /// the first call that has the table in force. Each flag is read first and written only if it differs.
+    /// A flag that cannot be read or written stops nothing: it is a fault in [`Self::forwarding`], logged
+    /// when it starts, and tried again by the next call.
+    ///
     /// # Errors
     ///
-    /// [`HostError::LinkMissing`] for an interface that does not exist, [`HostError::Ipv6Disabled`],
-    /// [`HostError::RouteTaken`], [`HostError::Permission`], and the netlink and `nft` failures. A failure
-    /// stops the call where it happened; calling again with the same state continues from there.
+    /// [`HostError::LinkMissing`] for an interface that does not exist, before any address, route or table
+    /// changes; [`HostError::Ipv6Disabled`], [`HostError::RouteTaken`], [`HostError::Permission`], and the
+    /// netlink and `nft` failures. A failure stops the call where it happened; calling again with the same
+    /// state continues from there. The forwarding flags give no error.
     pub async fn apply(&mut self, state: &HostState) -> Result<ApplyReport, HostError> {
         let mut report = ApplyReport::default();
-        let mut indexes = BTreeMap::new();
+        if !(state.forwarding().is_empty() && self.forwarding.is_idle()) {
+            let wanted = state.forwarding().to_vec();
+            self.forwarding_step(
+                move |forwarding, proc| forwarding.clear(proc, &wanted),
+                &mut report,
+            )
+            .await;
+        }
+        let configured = self.configure(state, &mut report).await;
+        // `configure` lists the table before anything else, so a filter it leaves behind is one this call
+        // found in the ruleset or wrote.
+        match &self.filter {
+            Some(filter) if filter == state.filter() => {
+                let wanted = state.forwarding().to_vec();
+                self.forwarding_step(move |forwarding, proc| forwarding.set(proc, &wanted), &mut report)
+                    .await;
+            }
+            None if self.forwarding.kept().next().is_some() => {
+                self.forwarding_step(Forwarding::suspend, &mut report).await;
+            }
+            // The table of an earlier state is in force: the flags stay as that state left them.
+            Some(_) | None => {}
+        }
+        configured.map(|()| report)
+    }
+
+    /// Everything [`Self::apply`] does but the forwarding flags, in its order.
+    async fn configure(&mut self, state: &HostState, report: &mut ApplyReport) -> Result<(), HostError> {
+        // Whether a table of the agent's is still in force, before anything else: a failure further on must
+        // not leave the call trusting a table that `nft flush ruleset` removed (row 97).
+        let filter_first = match &self.filter {
+            None => true,
+            Some(_) => match self.nft.list_table().await {
+                Ok(listed) => listed.is_none(),
+                Err(error) => {
+                    // Whether the table is still in force is unknown: the next call writes it first.
+                    self.filter = None;
+                    return Err(error.into());
+                }
+            },
+        };
+        if filter_first {
+            // Until it is written again, no table of the agent's is known to be in force.
+            self.filter = None;
+        }
+        let mut found = Vec::with_capacity(state.links().len());
         for link in state.links() {
-            let (index, brought_up) = self.link(link).await?;
-            indexes.insert(link.device(), index);
-            if brought_up {
-                report.brought_up.push(link.device());
+            let device = link.device();
+            let Some(message) = self.find_link(device).await? else {
+                return Err(HostError::LinkMissing { device });
+            };
+            found.push((device, message));
+        }
+        for (device, message) in &found {
+            let index = message.header.index;
+            if self
+                .indexes
+                .insert(*device, index)
+                .is_some_and(|seen| seen != index)
+            {
+                // Deleted and created again since the last call: its flags start from `default`.
+                self.forwarding.forget_on(*device);
             }
         }
-        self.addresses(state, &indexes, &mut report).await?;
-        self.routes(state, &indexes, &mut report).await?;
-        // The same text is not written again, which would empty the pinned set, but a table that is gone
-        // is: `nft flush ruleset`, which a restart of `nftables.service` runs, removes it, and ufw's
-        // `allow in on wgm0` would then pass everything the table drops.
-        let in_force = match &self.filter {
-            Some(applied) if applied == state.filter() => self.nft.list_table().await?.is_some(),
-            Some(_) | None => false,
-        };
-        if !in_force {
-            self.nft.apply(state.filter()).await?;
-            self.filter = Some(state.filter().clone());
-            report.filter_replaced = true;
-            tracing::info!(table = crate::filter::TABLE, "filter replaced");
+        if filter_first {
+            self.replace_filter(state, report).await?;
         }
-        Ok(report)
+        let mut indexes = BTreeMap::new();
+        for (device, message) in &found {
+            indexes.insert(*device, message.header.index);
+            if self.bring_up(*device, message).await? {
+                report.brought_up.push(*device);
+            }
+        }
+        let addresses: Vec<(DeviceId, InterfaceAddress)> = state
+            .links()
+            .iter()
+            .flat_map(|link| {
+                link.addresses()
+                    .iter()
+                    .map(|net| (link.device(), InterfaceAddress::from(*net)))
+            })
+            .collect();
+        self.addresses(&indexes, &addresses, report).await?;
+        let routes: Vec<RouteSpec> = state.route_specs().collect();
+        self.routes(&indexes, &routes, report).await?;
+        // A table of ours with another text is in force: it is replaced last, as the order above wants.
+        if !filter_first && self.filter.as_ref() != Some(state.filter()) {
+            self.replace_filter(state, report).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs one step on the forwarding flags, such as [`Forwarding::clear`], [`Forwarding::set`] or
+    /// [`Forwarding::suspend`], on a blocking thread: the flags are files under `/proc/sys`, and a write may
+    /// wait for the kernel's routing lock. Logs what changed, the faults that are new, and a refusal that is
+    /// new.
+    async fn forwarding_step(
+        &mut self,
+        step: impl FnOnce(&mut Forwarding, &Proc) -> Vec<FlagChange> + Send + 'static,
+        report: &mut ApplyReport,
+    ) {
+        let proc = self.proc.clone();
+        let mut forwarding = std::mem::take(&mut self.forwarding);
+        let faulty = forwarding.fault_flags();
+        let refused = forwarding.refused();
+        let ran = tokio::task::spawn_blocking(move || {
+            let changes = step(&mut forwarding, &proc);
+            (forwarding, changes)
+        })
+        .await;
+        let (forwarding, changes) = match ran {
+            Ok(ran) => ran,
+            Err(error) => {
+                // Only a panic, which aborts a release build, or a runtime that shuts down gets here.
+                tracing::error!(
+                    error = %chain(&error),
+                    "the forwarding flags were not read; what the agent kept of them is forgotten"
+                );
+                return;
+            }
+        };
+        for change in &changes {
+            match change {
+                FlagChange::Set(flag) => tracing::info!(%flag, "forwarding flag set"),
+                FlagChange::Reset(flag) => {
+                    tracing::warn!(%flag, "forwarding flag was reset behind the agent; set again");
+                }
+                FlagChange::Cleared(flag) => {
+                    tracing::info!(%flag, "forwarding flag cleared: no role of this node needs it");
+                }
+                FlagChange::Suspended(flag) => {
+                    tracing::warn!(
+                        %flag,
+                        "forwarding flag turned off while no table of the agent's is in force; it goes on \
+                         again with the table"
+                    );
+                }
+            }
+        }
+        for fault in forwarding
+            .faults()
+            .filter(|fault| !faulty.contains(&fault.flag()))
+        {
+            tracing::warn!(error = %chain(fault), "forwarding flag not brought to its value; trying again");
+        }
+        if forwarding.refused() != refused
+            && let Some(flag) = forwarding.refused()
+        {
+            tracing::error!(
+                %flag,
+                "the kernel has no force_forwarding, which Linux 6.17 added: the agent sets no forwarding \
+                 flag for the gateway role, and what is forwarded follows the host's own switches"
+            );
+        }
+        self.forwarding = forwarding;
+        report.forwarding.extend(changes);
+    }
+
+    /// Writes the filter of `state` as table `inet wgmesh`, in one transaction, and remembers its text.
+    ///
+    /// [`Self::apply`] calls it when no table of ours is in force or one with another text is. The same text
+    /// is not written again, which would empty the pinned set, but a table that is gone is: `nft flush
+    /// ruleset`, which a restart of `nftables.service` runs, removes it, and ufw's `allow in on wgm0` would
+    /// then pass everything the table drops.
+    async fn replace_filter(&mut self, state: &HostState, report: &mut ApplyReport) -> Result<(), HostError> {
+        self.nft.apply(state.filter()).await?;
+        self.filter = Some(state.filter().clone());
+        report.filter_replaced = true;
+        tracing::info!(table = crate::filter::TABLE, "filter replaced");
+        Ok(())
     }
 
     /// Forgets which filter was applied, so the next [`Self::apply`] replaces the table even if its text has
     /// not changed: for a driver that learnt the table was changed or removed behind it.
     pub fn forget_filter(&mut self) {
         self.filter = None;
+    }
+
+    /// Takes away what this agent holds on the host beside the WireGuard peers: the forwarding flags a state
+    /// of this run wanted, the routes under [`ROUTE_PROTOCOL`] in the main table, the addresses of `wgm0`
+    /// and `wgm-gw0` but the IPv6 link-local ones, which the kernel owns, and table `inet wgmesh`. The host
+    /// is then as an agent that holds no roster leaves it, which applies nothing (DESIGN.md section 3.4):
+    /// for a node whose join failed, after its devices let go of their peers.
+    ///
+    /// The interfaces stay, up or down as they are, since the kernel backend owns them; one that does not
+    /// exist is skipped. The flags are cleared first, as by [`Self::apply`]; a newcomer's states want none,
+    /// so after a failed join there is none to clear. Routes go before addresses, the reverse of
+    /// [`Self::apply`], since a route may name an address as its source. Calling it again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`HostError::Permission`] and the netlink and `nft` failures. A failure stops the call where it
+    /// happened; calling again continues from there. The forwarding flags give no error.
+    pub async fn withdraw(&mut self) -> Result<ApplyReport, HostError> {
+        let mut report = ApplyReport::default();
+        // Whatever happens below, the next apply writes its table.
+        self.filter = None;
+        if !self.forwarding.is_idle() {
+            self.forwarding_step(|forwarding, proc| forwarding.clear(proc, &[]), &mut report)
+                .await;
+        }
+        let mut indexes = BTreeMap::new();
+        for device in [DeviceId::Mesh, DeviceId::Gateway] {
+            if let Some(message) = self.find_link(device).await? {
+                indexes.insert(device, message.header.index);
+            }
+        }
+        self.routes(&indexes, &[], &mut report).await?;
+        self.addresses(&indexes, &[], &mut report).await?;
+        if self.nft.remove_table().await? {
+            report.filter_removed = true;
+            tracing::info!(table = crate::filter::TABLE, "filter removed");
+        }
+        Ok(report)
     }
 
     /// The addresses of the host's other interfaces that a router could forward to: global unicast
@@ -204,13 +446,23 @@ impl LinuxHost {
         Ok(found)
     }
 
-    /// Reads one interface and brings it up if it is down. Its MTU is the kernel backend's, which creates
-    /// the link with it (DESIGN.md section 5.6); this adapter never sets it.
-    async fn link(&self, link: &LinkState) -> Result<(u32, bool), HostError> {
-        let device = link.device();
-        let step = Step::ReadLink(device);
+    /// Brings up the interface of `device`, which `message` read, if it is down: `true` if it was. Its MTU
+    /// is the kernel backend's, which creates the link with it (DESIGN.md section 5.6); this adapter never
+    /// sets it.
+    async fn bring_up(&self, device: DeviceId, message: &LinkMessage) -> Result<bool, HostError> {
+        if message.header.flags.contains(LinkFlags::Up) {
+            return Ok(false);
+        }
+        let request = LinkUnspec::new_with_index(message.header.index).up().build();
+        bounded(Step::SetLink(device), self.handle.link().set(request).execute()).await?;
+        tracing::info!(%device, "interface brought up");
+        Ok(true)
+    }
+
+    /// The interface of a device, or `None` if it does not exist.
+    async fn find_link(&self, device: DeviceId) -> Result<Option<LinkMessage>, HostError> {
         let found = bounded(
-            step,
+            Step::ReadLink(device),
             self.handle
                 .link()
                 .get()
@@ -218,24 +470,19 @@ impl LinuxHost {
                 .execute()
                 .try_next(),
         )
-        .await?;
-        let Some(message) = found else {
-            return Err(HostError::LinkMissing { device });
-        };
-        let index = message.header.index;
-        if message.header.flags.contains(LinkFlags::Up) {
-            return Ok((index, false));
+        .await;
+        match found {
+            Ok(found) => Ok(found),
+            Err(HostError::LinkMissing { .. }) => Ok(None),
+            Err(error) => Err(error),
         }
-        let request = LinkUnspec::new_with_index(index).up().build();
-        bounded(Step::SetLink(device), self.handle.link().set(request).execute()).await?;
-        tracing::info!(%device, "interface brought up");
-        Ok((index, true))
     }
 
+    /// Brings the addresses of the interfaces in `indexes` to `wanted`.
     async fn addresses(
         &self,
-        state: &HostState,
         indexes: &BTreeMap<DeviceId, u32>,
+        wanted: &[(DeviceId, InterfaceAddress)],
         report: &mut ApplyReport,
     ) -> Result<(), HostError> {
         let messages: Vec<AddressMessage> = bounded(
@@ -260,16 +507,7 @@ impl LinuxHost {
             live.push((device, net));
             held.push(((device, net), message));
         }
-        let wanted: Vec<(DeviceId, InterfaceAddress)> = state
-            .links()
-            .iter()
-            .flat_map(|link| {
-                link.addresses()
-                    .iter()
-                    .map(|net| (link.device(), InterfaceAddress::from(*net)))
-            })
-            .collect();
-        let plan = plan::addresses(&live, &wanted);
+        let plan = plan::addresses(&live, wanted);
         for (device, net) in &plan.delete_first {
             self.delete_address(&held, *device, *net, report).await?;
         }
@@ -314,10 +552,11 @@ impl LinuxHost {
         Ok(())
     }
 
+    /// Brings the routes of this agent in the main table to `wanted`, on the interfaces in `indexes`.
     async fn routes(
         &self,
-        state: &HostState,
         indexes: &BTreeMap<DeviceId, u32>,
+        wanted: &[RouteSpec],
         report: &mut ApplyReport,
     ) -> Result<(), HostError> {
         let mut messages: Vec<RouteMessage> = bounded(
@@ -345,8 +584,7 @@ impl LinuxHost {
             .filter_map(|message| Some((spec_of(&message, indexes)?, message)))
             .collect();
         let live: Vec<RouteSpec> = ours.iter().map(|(spec, _)| *spec).collect();
-        let wanted: Vec<RouteSpec> = state.routes().iter().map(RouteSpec::from).collect();
-        let plan = plan::routes(&live, &wanted);
+        let plan = plan::routes(&live, wanted);
         for spec in &plan.add {
             let Some(message) = message_of(spec, indexes) else {
                 continue;

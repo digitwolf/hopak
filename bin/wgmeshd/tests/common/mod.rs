@@ -2,6 +2,8 @@
 //! test data made from a constant seed; none ever configured a device.
 #![allow(dead_code, reason = "each test file uses its own subset of the fixtures")]
 
+pub(crate) mod peernet;
+
 use wgmesh_proto::signed::encode_payload;
 use wgmesh_proto::{MeshId, NodeId, NodeRecord, Roles, Roster, wire};
 use wgmesh_trust::{AuthoritySecretKey, IdentitySecretKey, Psk, WgSecretKey};

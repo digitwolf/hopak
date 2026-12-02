@@ -26,6 +26,8 @@ path = "examples/stock-phone.rs"
 clap.workspace = true
 getrandom.workspace = true
 prost.workspace = true
+# `process` for the agent's own uid, which tells the coordinator's control listener from a stranger's.
+rustix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -42,6 +44,8 @@ zeroize.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+# Paused time, for the tests of the TCP control stream's driver.
+tokio = { workspace = true, features = ["test-util"] }
 wgmesh-policy.workspace = true
 
 [lints]

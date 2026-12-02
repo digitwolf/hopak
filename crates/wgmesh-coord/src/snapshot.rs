@@ -6,12 +6,19 @@
 //! slot changes. A slow client therefore sees the newest state and skips the ones in between; nothing piles
 //! up behind it. Version one recomputes the difference against the whole snapshot on every change, which
 //! stays the test oracle for a later incremental engine.
+//!
+//! A snapshot also carries what the control stream needs beside the objects (DESIGN.md section 4.2): the
+//! verified state itself, which the handshake reads members, invites and keys from; the rosters an
+//! enrolment stream is sent, from the roster history; and the redemptions held, which only `admin.sock` is
+//! sent (decision-log row 106).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use wgmesh_proto::frame::{MAX_FRAME_LEN, MAX_UPDATE_OBJECTS};
 use wgmesh_proto::{KeyId, MeshId, NodeId, RecordSeq, RosterHash, Serial, WallTime, wire};
 use wgmesh_trust::{TrustState, roster_hash};
+
+use crate::store::{HeldRedemption, Listed};
 
 /// The verified state of the store, as signed objects with the numbers a difference is computed from.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -22,6 +29,16 @@ pub struct Snapshot {
     rosters: Vec<RosterItem>,
     records: Vec<RecordItem>,
     statements: Vec<StatementItem>,
+    state: Option<TrustState>,
+    history: Vec<Listed>,
+    redemptions: Vec<RedemptionItem>,
+}
+
+/// A redemption held, as the admin socket is sent it: an `Enrol{redemption, record}` (row 106).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RedemptionItem {
+    pub(crate) redemption: wire::Signed,
+    pub(crate) record: wire::Signed,
 }
 
 /// A roster of the snapshot.
@@ -90,7 +107,45 @@ impl Snapshot {
             rosters,
             records,
             statements,
+            state: Some(state.clone()),
+            history: Vec::new(),
+            redemptions: Vec::new(),
         }
+    }
+
+    /// The snapshot with the roster history enrolment streams are served from and the redemptions held.
+    pub(crate) fn with_enrolment<'a>(
+        mut self,
+        history: &[Listed],
+        redemptions: impl Iterator<Item = &'a HeldRedemption>,
+    ) -> Self {
+        self.history = history.to_vec();
+        self.redemptions = redemptions
+            .map(|held| RedemptionItem {
+                redemption: held.redemption().to_wire(),
+                record: held.record().to_wire(),
+            })
+            .collect();
+        self
+    }
+
+    /// The verified state the snapshot was taken of, once the store holds a mesh.
+    pub fn state(&self) -> Option<&TrustState> {
+        self.state.as_ref()
+    }
+
+    /// The redemptions held, in the order of their invites' node ids.
+    pub(crate) fn redemptions(&self) -> &[RedemptionItem] {
+        &self.redemptions
+    }
+
+    /// The serial of the earliest roster of the history that lists this invite with this credential key:
+    /// the roster the newcomer's token pins (DESIGN.md section 3.3).
+    pub fn first_listing(&self, invite: NodeId, credential: KeyId) -> Option<Serial> {
+        self.history
+            .iter()
+            .find(|entry| entry.invites.contains(&(invite, credential)))
+            .map(|entry| entry.serial)
     }
 
     /// The mesh served, once the store holds one.
@@ -126,6 +181,15 @@ impl Snapshot {
                     seq: record.seq.get(),
                 })
                 .collect(),
+        }
+    }
+
+    /// The heads of the roster alone, for the `Challenge` of an enrolment stream, which is never told about
+    /// records (DESIGN.md section 4.2).
+    pub fn roster_heads(&self) -> wire::Heads {
+        wire::Heads {
+            record_seqs: Vec::new(),
+            ..self.heads()
         }
     }
 }
@@ -175,6 +239,50 @@ impl Held {
             records,
             statements: BTreeMap::new(),
         }
+    }
+
+    /// What a newcomer holds by the heads of its enrolment stream: the roster alone.
+    pub fn of_roster(heads: Option<&wire::Heads>) -> Self {
+        let mut held = Self::from_heads(heads);
+        held.records.clear();
+        held
+    }
+
+    /// The rosters an enrolment stream of invite `invite` with credential key `credential` lacks, which
+    /// are then counted as held (DESIGN.md section 4.2, decision-log row 106): those of the history from the
+    /// earliest roster that lists the invite with that key, or from the client's serial if that is later,
+    /// that the client does not hold. Never a record or a statement.
+    ///
+    /// If the history lists no such roster, which the store's rules leave for an invite that is not open,
+    /// the rosters of the snapshot are sent as to a member.
+    pub fn enrolment_difference(
+        &mut self,
+        snapshot: &Snapshot,
+        invite: NodeId,
+        credential: KeyId,
+    ) -> Difference {
+        let mut difference = Difference::default();
+        let (first, rosters): (Serial, Vec<(Serial, RosterHash, &wire::Signed)>) =
+            if let Some(first) = snapshot.first_listing(invite, credential) {
+                let history = snapshot.history.iter();
+                (
+                    first,
+                    history
+                        .map(|entry| (entry.serial, entry.hash, &entry.signed))
+                        .collect(),
+                )
+            } else {
+                let rosters = snapshot.rosters.iter();
+                let all = rosters.map(|roster| (roster.serial, roster.hash, &roster.signed));
+                (Serial::from(0), all.collect())
+            };
+        let floor = self.floor.max(first);
+        for (serial, hash, signed) in rosters {
+            if serial >= floor && self.rosters.insert(hash) {
+                difference.rosters.push(signed.clone());
+            }
+        }
+        difference
     }
 
     /// The objects of `snapshot` the client lacks, which are then counted as held.

@@ -24,6 +24,8 @@ message LocalRequest {
     SpokePsk spoke_psk = 4;
     // Asks for what `wgmesh status` and `wgmesh doctor` show.
     LocalStatus status = 5;
+    // A join token for the agent to join with: `wgmesh join` (section 3.4).
+    LocalJoin join = 6;
   }
 }
 
@@ -52,6 +54,14 @@ message SpokePsk {
 // Asks for the status.
 message LocalStatus {}
 
+// A join token, which the agent checks before it makes its keys and starts the enrolment (DESIGN.md sections
+// 3.3 and 3.4, decision-log row 106). It is a secret: the message wipes the text when dropped and is never
+// printed.
+message LocalJoin {
+  // The text form of the token: `wgm1.` and the unpadded base64url of the `Token` message.
+  string token = 1;
+}
+
 // The answer to one `LocalRequest`.
 message LocalReply {
   // The answer.
@@ -66,6 +76,8 @@ message LocalReply {
     Notice notice = 4;
     // The answer to `LocalStatus`.
     LocalStatusReply status = 5;
+    // The answer to `LocalJoin`: the token holds, the keys are made, and the enrolment has begun.
+    LocalJoinStarted join_started = 6;
   }
 }
 
@@ -85,6 +97,13 @@ message LocalState {
   uint32 node_id = 2;
   // The rosters of the path and of the current serial, in rising order, and every node record held.
   Update update = 3;
+}
+
+// The enrolment has begun (DESIGN.md section 3.4, decision-log row 106).
+message LocalJoinStarted {
+  // The newcomer's new identity key as it travels: the type byte, then the key. The command line shows the
+  // enrolment fingerprint over it.
+  bytes identity_pub = 1;
 }
 
 // The status, as one JSON document.

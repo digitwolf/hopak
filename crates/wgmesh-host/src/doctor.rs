@@ -1,5 +1,5 @@
-//! The checks of `wgmesh doctor` that milestone M1 needs (DESIGN.md section 15.5), as pure functions from
-//! what was read on the host to a [`Finding`].
+//! The checks of `wgmesh doctor` (DESIGN.md section 15.5), as pure functions from what was read on the host
+//! and what the agent's status says to a [`Finding`].
 //!
 //! Reading is the work of [`Proc`](crate::Proc), [`read_ufw_status`](crate::read_ufw_status),
 //! [`read_nft_table`](crate::read_nft_table) and
@@ -193,14 +193,33 @@ pub struct InterfaceForwarding {
     pub ipv6_force: Flag,
 }
 
+/// What the agent's status says about the forwarding flags it keeps (DESIGN.md sections 6.7 and 9.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentForwarding {
+    /// Whether the agent sets the forwarding flags of its interfaces: the node is a gateway, and the kernel
+    /// has `force_forwarding`.
+    pub forwards: bool,
+    /// How often since it started the agent found one of its flags reset behind it and set it again.
+    pub resets: u64,
+    /// Whether the agent could not read or write one of its flags at its last try, as under a read-only
+    /// `/proc/sys`: its status lists each fault.
+    pub faults: bool,
+}
+
 /// The forwarding flags against what the agent does with them.
 ///
-/// In milestone M1 wgmesh forwards nothing and writes no sysctl (`agent_forwards` false): every flag
-/// should be off, and M1's exit criterion 5 wants `ip_forward` at 0. A flag that is on was set by
-/// something else, such as the interim star or Docker; the forward chain's final drop still keeps mesh
-/// and spoke traffic off the LAN (DESIGN.md section 8.3), so that is a warning. From M2 a gateway or relay
-/// sets the flags of its interfaces (`agent_forwards` true), and one that is off was reset behind it.
-pub fn forwarding(flags: &ForwardingFlags, agent_forwards: bool) -> Finding {
+/// A node that does not forward (`agent.forwards` false) should have every flag off; M1's exit criterion 5
+/// wants `ip_forward` at 0 on the hub. A flag that is on was set by something else, such as the interim
+/// star, Docker or an earlier run of the agent while the node was a gateway; the forward chain's final drop
+/// still keeps mesh and spoke traffic off the LAN (DESIGN.md section 8.3), so that is a warning.
+///
+/// A gateway's agent sets the flags of its interfaces (`agent.forwards` true). One that is off is a
+/// failure: the agent could not write it (`agent.faults`), keeps it off while table `inet wgmesh` is not in
+/// force, or it was reset behind the agent since its last look. With all of them on, the host's own
+/// switches, `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding`, are still a warning: the agent needs
+/// neither, and with one on the host routes between all its interfaces. Flags that the agent had to set
+/// again since it started (`agent.resets`) are a warning too, since something resets them (section 6.7).
+pub fn forwarding(flags: &ForwardingFlags, agent: AgentForwarding) -> Finding {
     if flags.ipv4 == Flag::Missing || flags.ipv6 == Flag::Missing {
         return Finding::new(
             Check::Forwarding,
@@ -208,13 +227,14 @@ pub fn forwarding(flags: &ForwardingFlags, agent_forwards: bool) -> Finding {
             "cannot read the forwarding sysctls",
         );
     }
-    let mut on = Vec::new();
+    let mut switches = Vec::new();
     if flags.ipv4 == Flag::On {
-        on.push("net.ipv4.ip_forward".to_owned());
+        switches.push("net.ipv4.ip_forward".to_owned());
     }
     if flags.ipv6 == Flag::On {
-        on.push("net.ipv6.conf.all.forwarding".to_owned());
+        switches.push("net.ipv6.conf.all.forwarding".to_owned());
     }
+    let mut on = Vec::new();
     let mut off = Vec::new();
     for interface in &flags.interfaces {
         let name = interface.device.interface();
@@ -226,37 +246,105 @@ pub fn forwarding(flags: &ForwardingFlags, agent_forwards: bool) -> Finding {
             ),
         ] {
             match flag {
-                Flag::On if !agent_forwards => on.push(key),
-                Flag::Off | Flag::Missing if agent_forwards => off.push(key),
-                Flag::On | Flag::Off | Flag::Missing => {}
+                Flag::On => on.push(key),
+                Flag::Off | Flag::Missing => off.push(key),
             }
         }
     }
-    if agent_forwards && !off.is_empty() {
+    if agent.forwards {
+        forwarding_on_a_gateway(&switches, &off, agent)
+    } else {
+        let on: Vec<String> = switches.into_iter().chain(on).collect();
+        forwarding_off(&on)
+    }
+}
+
+/// [`forwarding`] on a node whose agent sets no flag: `on` lists the switches and flags that are on.
+fn forwarding_off(on: &[String]) -> Finding {
+    if on.is_empty() {
+        return Finding::new(
+            Check::Forwarding,
+            Status::Ok,
+            "forwarding is off; the agent sets no forwarding flag here",
+        );
+    }
+    Finding::new(
+        Check::Forwarding,
+        Status::Warn,
+        format!(
+            "on although the agent sets no forwarding flag here: {}",
+            on.join(", ")
+        ),
+    )
+    .remedy(concat!(
+        "find what sets them (the interim star, Docker, or a run of the agent while this node was a ",
+        "gateway); table inet wgmesh still drops mesh and spoke traffic to the LAN"
+    ))
+}
+
+/// [`forwarding`] on a gateway whose agent sets the flags of its interfaces: `switches` lists the host's
+/// own switches that are on, `off` the agent's flags that are off.
+fn forwarding_on_a_gateway(switches: &[String], off: &[String], agent: AgentForwarding) -> Finding {
+    if !off.is_empty() {
+        let remedy = if agent.faults {
+            concat!(
+                "the agent cannot write them: its faults are listed under agent; a read-only /proc/sys, ",
+                "as in a container, needs them set when it starts"
+            )
+        } else {
+            concat!(
+                "the agent sets them again at its next apply, within a minute, and keeps them off while ",
+                "table inet wgmesh is not in force; if they keep going off, something resets them, such as ",
+                "a write to net.ipv6.conf.all.forwarding or net.ipv4.ip_forward"
+            )
+        };
         return Finding::new(
             Check::Forwarding,
             Status::Fail,
             format!("off although this node forwards: {}", off.join(", ")),
         )
-        .remedy("the agent sets them again on its idle tick; something resets them");
+        .remedy(remedy);
     }
-    if !agent_forwards && !on.is_empty() {
-        return Finding::new(
-            Check::Forwarding,
-            Status::Warn,
-            format!("on although wgmesh forwards nothing yet: {}", on.join(", ")),
-        )
-        .remedy(concat!(
-            "find what sets them (the interim star, Docker); ",
-            "table inet wgmesh still drops mesh traffic to the LAN"
+    let mut problems = Vec::new();
+    let mut remedies = Vec::new();
+    if !switches.is_empty() {
+        problems.push(format!(
+            "the host's own switches are on too: {}",
+            switches.join(", ")
+        ));
+        remedies.push(concat!(
+            "unless something else needs them (Docker), turn them off and remove what sets them, such as ",
+            "the interim star's file in /etc/sysctl.d: the agent needs only the flags of its interfaces, ",
+            "and with a switch on the host routes between all its interfaces; turning net.ipv4.ip_forward ",
+            "off clears the agent's IPv4 flags as well, which it sets again at its next rebuild"
         ));
     }
-    let summary = if agent_forwards {
-        "the flags this node forwards with are on"
-    } else {
-        "forwarding is off; wgmesh forwards nothing in this milestone"
-    };
-    Finding::new(Check::Forwarding, Status::Ok, summary)
+    if agent.resets > 0 {
+        problems.push(format!(
+            "the agent found them reset {} time(s) since it started and set them again",
+            agent.resets
+        ));
+        remedies.push(concat!(
+            "find what writes net.ipv6.conf.all.forwarding or net.ipv4.ip_forward ",
+            "(a firewall or container tool); spokes lose the mesh until the agent's next rebuild"
+        ));
+    }
+    if problems.is_empty() {
+        return Finding::new(
+            Check::Forwarding,
+            Status::Ok,
+            "the flags this node forwards with are on",
+        );
+    }
+    Finding::new(
+        Check::Forwarding,
+        Status::Warn,
+        format!(
+            "the flags this node forwards with are on, but {}",
+            problems.join("; ")
+        ),
+    )
+    .remedy(remedies.join("; "))
 }
 
 /// What `ufw status` said.
@@ -425,8 +513,11 @@ pub struct UfwNeeds {
     pub inbound_wg_port: Option<u16>,
     /// The UDP port of the spoke device, which a gateway's spokes connect to.
     pub gateway_port: u16,
-    /// Whether the agent forwards between its devices, which it does from milestone M2.
+    /// Whether the agent forwards for the gateway role, between `wgm-gw0` and `wgm0`: from milestone M2,
+    /// on a kernel with `force_forwarding`.
     pub forwarding: bool,
+    /// Whether the agent forwards for the relay role, on `wgm0`: from milestone M3.
+    pub relay_forwarding: bool,
 }
 
 /// The ufw rules a node's roles need, the table of DESIGN.md section 11.1, in its order.
@@ -449,7 +540,7 @@ pub fn ufw_rules(needs: UfwNeeds) -> Vec<UfwRule> {
             to: DeviceId::Gateway,
         });
     }
-    if relay && needs.forwarding {
+    if relay && needs.relay_forwarding {
         rules.push(UfwRule::RouteAllow {
             from: DeviceId::Mesh,
             to: DeviceId::Mesh,

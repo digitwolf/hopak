@@ -70,8 +70,10 @@ prost-build = { version = "0.14", default-features = false }
 # MIT. Links over route netlink: creates the WireGuard devices and sets their MTU (sections 5.1, 5.6).
 rtnetlink = { version = "0.24", default-features = false, features = ["tokio_socket"] }
 # Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. Safe termios calls, so that `wgmesh admin` reads the
-# passphrase from the terminal without echo; already under tempfile, so it adds no crate.
-rustix = { version = "1", default-features = false, features = ["std", "termios"] }
+# passphrase from the terminal without echo, and safe `sendmsg` and `recvmsg` with `SCM_RIGHTS`, which hand
+# the control listener from the agent to the coordinator (decision-log row 104); already under tempfile, so
+# it adds no crate.
+rustix = { version = "1", default-features = false, features = ["net", "std", "termios"] }
 # MIT. SQLite, built from the bundled source, for the coordinator's store (DESIGN.md section 4.5); ring 3.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 # MIT OR Apache-2.0. `wgmesh status --json` and the status the agent hands the command line (section 12.3).

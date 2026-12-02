@@ -188,6 +188,25 @@ impl fmt::Debug for SpokePsk {
     }
 }
 
+/// A join token is a secret: `Debug` shows nothing of its text, not even its length.
+impl fmt::Debug for LocalJoin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { token: _ } = self;
+        f.debug_struct("LocalJoin")
+            .field("token", &format_args!("<secret>"))
+            .finish()
+    }
+}
+
+/// The text of the token is wiped when the message is dropped, as that of a
+/// [`TokenText`](crate::token::TokenText) is. It cannot be moved out of the message: a holder borrows it to
+/// decode the token.
+impl Drop for LocalJoin {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 impl From<local_request::Req> for LocalRequest {
     fn from(req: local_request::Req) -> Self {
         Self { req: Some(req) }

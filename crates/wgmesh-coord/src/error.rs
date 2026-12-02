@@ -3,10 +3,11 @@
 
 use std::error::Error;
 use std::io;
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
 pub use wgmesh_proto::chain;
-use wgmesh_proto::{FrameError, MeshId, ValueError};
+use wgmesh_proto::{FrameError, MeshId, NodeId, ObjectError, ValueError, WallTime};
 
 /// Why the store could not be opened, read or written (DESIGN.md section 4.5).
 ///
@@ -122,6 +123,15 @@ pub enum StoreError {
         #[source]
         source: rusqlite::Error,
     },
+    /// A verified object could not be encoded for its row. Nothing was written.
+    #[error("encoding a {what} for the database")]
+    Encode {
+        /// What was to be stored.
+        what: &'static str,
+        /// What the encoder reported.
+        #[source]
+        source: ObjectError,
+    },
 }
 
 /// Why a request to the task that owns the store got no verdict.
@@ -187,6 +197,159 @@ pub enum SessionError {
         #[source]
         source: FrameError,
     },
+    /// The client of a control stream did not complete the handshake in time (DESIGN.md section 4.2).
+    #[error("the client did not complete the handshake within {secs} s")]
+    HandshakeTimedOut {
+        /// The time-out, in seconds.
+        secs: u64,
+    },
+    /// The operating system gave no random bytes for the server's nonce.
+    #[error("drawing the server's nonce")]
+    Nonce {
+        /// What the source of nonces reported.
+        #[source]
+        source: getrandom::Error,
+    },
+}
+
+/// Why a control stream was refused in its handshake (DESIGN.md section 4.2). The text goes to the client
+/// in a `Notice` with code 0; it names what was wrong and carries nothing the client sent but numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    /// The coordinator holds no mesh yet.
+    #[error("the coordinator holds no mesh yet")]
+    NoMesh,
+    /// The coordinator holds no roster yet, so it knows no member and no invite.
+    #[error("the coordinator holds no roster yet")]
+    NoRoster,
+    /// The `Hello` names another mesh.
+    #[error("the hello names another mesh")]
+    OtherMesh,
+    /// The `Hello` names a number that is no node id.
+    #[error("the hello names {got}, which is no node id")]
+    NodeId {
+        /// The number.
+        got: u32,
+    },
+    /// The client's nonce does not have 32 bytes.
+    #[error("the client's nonce has {got} bytes, not 32")]
+    Nonce {
+        /// Its length.
+        got: usize,
+    },
+    /// The TCP source is not the app IPv6 address of the node the `Hello` names.
+    #[error("the stream does not come from the app address of node {node}")]
+    Source {
+        /// The node the `Hello` names.
+        node: NodeId,
+    },
+    /// The node is neither a member in force nor an invite of the roster in force.
+    #[error("node {node} is neither a member nor an open invite")]
+    Unknown {
+        /// The node.
+        node: NodeId,
+    },
+    /// The node is an invite of the roster in force, and it has lapsed.
+    #[error("invite {node} lapsed at {not_after}")]
+    Lapsed {
+        /// The invite.
+        node: NodeId,
+        /// When it lapsed.
+        not_after: WallTime,
+    },
+    /// The roster in force names no member with the coordinator role.
+    #[error("the roster names no coordinator host")]
+    NoCoordinator,
+    /// No record of the coordinator host is held, so its mesh key, and with it the channel binding, is
+    /// unknown.
+    #[error("no record of the coordinator host {node} is held")]
+    NoCoordinatorRecord {
+        /// The coordinator host.
+        node: NodeId,
+    },
+    /// No record of the member is held, so its mesh key, and with it the channel binding, is unknown.
+    #[error("no record of member {node} is held")]
+    NoRecord {
+        /// The member.
+        node: NodeId,
+    },
+    /// A message arrived that has no place at this step of the handshake.
+    #[error("the handshake expected {expected} and got {got}")]
+    Unexpected {
+        /// The message the step takes.
+        expected: &'static str,
+        /// The message that arrived.
+        got: &'static str,
+    },
+    /// The signature of the `Auth` does not verify under the key of the form.
+    #[error("the Auth does not verify")]
+    Auth,
+    /// The roster in force no longer lists the node as it was when the stream was opened.
+    #[error("node {node} is no longer listed as it was when the stream opened")]
+    NoLongerListed {
+        /// The node.
+        node: NodeId,
+    },
+}
+
+/// Why the coordinator refused a listener the agent handed over on its socket (DESIGN.md section 4.2,
+/// decision-log row 104). The text goes to the agent in a `Notice` with code 0, and the descriptor is
+/// closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ListenerRefusal {
+    /// A `ControlListener` frame came without a descriptor.
+    #[error("no descriptor came with the ControlListener frame")]
+    NoDescriptor,
+    /// More than one descriptor came with it.
+    #[error("{count} descriptors came with the ControlListener frame, not one")]
+    Descriptors {
+        /// How many.
+        count: usize,
+    },
+    /// The kernel truncated the control data, so descriptors were lost; the others were closed.
+    #[error("the control data of the ControlListener frame was truncated")]
+    Truncated,
+    /// The descriptor cannot be inspected as a socket.
+    #[error("the descriptor cannot be inspected as a socket")]
+    Unreadable {
+        /// What the system reported.
+        #[source]
+        errno: rustix::io::Errno,
+    },
+    /// The socket does not listen.
+    #[error("the socket does not listen")]
+    NotListening,
+    /// The socket is not of family `AF_INET6`.
+    #[error("the socket is not of family AF_INET6")]
+    Family,
+    /// The socket is not a stream socket.
+    #[error("the socket is not a stream socket")]
+    Type,
+    /// The socket is not a TCP socket.
+    #[error("the socket is not a TCP socket")]
+    Protocol,
+    /// The socket is bound to a port other than the roster's control port.
+    #[error("the socket is bound to port {found}, not to the control port {expected}")]
+    Port {
+        /// The control port.
+        expected: u16,
+        /// The port it is bound to.
+        found: u16,
+    },
+    /// The socket is bound to an address other than the coordinator host's app IPv6 address.
+    #[error("the socket is bound to {found}, not to the coordinator host's app address {expected}")]
+    Address {
+        /// The coordinator host's app address.
+        expected: Ipv6Addr,
+        /// The address it is bound to.
+        found: Ipv6Addr,
+    },
+    /// The coordinator holds a listener already; it keeps the first for its lifetime.
+    #[error("the coordinator holds a control listener already")]
+    Held,
+    /// The coordinator no longer serves the control stream: it is stopping.
+    #[error("the coordinator is not serving the control stream")]
+    NotServing,
 }
 
 /// Why a socket could not be set up or served.
@@ -315,6 +478,8 @@ const _: () = {
     is_error::<StoreError>();
     is_error::<ServiceError>();
     is_error::<SessionError>();
+    is_error::<Refusal>();
+    is_error::<ListenerRefusal>();
     is_error::<ListenError>();
     is_error::<NotifyError>();
     is_error::<UsageError>();

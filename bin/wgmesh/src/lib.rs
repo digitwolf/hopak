@@ -10,20 +10,35 @@
 //! |---|---|
 //! | Read the command line | [`args::Cli`] |
 //! | Create the mesh | [`admin::init`] |
+//! | Invite a node, confirm its redemption | [`enrol::invite`], [`enrol::confirm`] |
+//! | Join a mesh with a token | [`join::join`] |
+//! | Run a command on a clock, a standard input and a random source of the caller's | [`runner::Runner`] |
 //! | Add, renew or remove a stock spoke | [`admin::spoke_add`], [`admin::spoke_renew`], [`admin::spoke_rm`] |
-//! | Revoke members and spokes | [`admin::revoke`] |
+//! | Revoke members, spokes and invites | [`admin::revoke`] |
+//! | Test a policy, plan a new text, sign it | [`policy::check`], [`policy::plan`], [`policy::apply`] |
+//! | Change a member's entry: a gateway's spoke endpoint | [`admin::node_set`] |
 //! | Print a stock spoke's configuration | [`stock::render`], [`stock::qr`] |
 //! | Keep the authority key and `last-signed` | [`authority::AdminDir`] |
 //! | Read the agent's status | [`status::fetch`], [`status::render`] |
 //! | Check the host and apply what it lacks | [`doctor`] |
+//! | Print text another process wrote | [`untrusted::printable`] |
 //!
 //! # Guarantees
 //!
 //! - **Secrets never come from the argument list** (section 3.4). The passphrase is read from the terminal
-//!   without echo, or from a file for tests; keys and preshared keys are made here from the operating
-//!   system's random source, held in types that wipe themselves, and printed once.
+//!   without echo, or from a file for tests; a join token from a file, standard input or a prompt without
+//!   echo. Keys, preshared keys and invite seeds are made here from the operating system's random source,
+//!   held in types that wipe themselves, and printed once; a join token only on a line of its own. The
+//!   commands that take a [`runner::Runner`] (`init`'s authority key, mesh id and prefix, and invite seeds)
+//!   draw from the source it carries, which the binary sets to the operating system's and only code can set
+//!   to another; the authority key's sealing salt and nonce, and spoke keys and preshared keys, come from
+//!   the operating system always. The binary keeps a command that holds one out of core dumps
+//!   ([`runner::no_core_dumps`]).
 //! - **Nothing signed on a base that did not verify** under this CLI's own authority key, or that would lose
 //!   fields this version does not know (section 3.2).
+//! - **Text another process wrote is printed escaped** ([`untrusted::printable`]): a coordinator's notice,
+//!   the agent's status and the errors they carry add no line and move no cursor, so that no line of them
+//!   passes for a join token or a fingerprint.
 //! - **The host is changed only after a yes**: `setup` prints the exact commands first.
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -41,6 +56,11 @@ pub mod args;
 pub mod authority;
 pub mod coord;
 pub mod doctor;
+pub mod enrol;
+pub mod join;
+pub mod policy;
 pub mod roster;
+pub mod runner;
 pub mod status;
 pub mod stock;
+pub mod untrusted;

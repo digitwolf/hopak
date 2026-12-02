@@ -7,8 +7,10 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use clap::{Args, Parser, Subcommand};
-use wgmesh_proto::WgPublicKey;
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use wgmesh_proto::{Roles, WgPublicKey};
+
+use crate::policy::PlanHash;
 
 /// A day in seconds.
 pub const DAY: u64 = 86_400;
@@ -68,6 +70,8 @@ pub enum Command {
     Doctor,
     /// Apply what `doctor` finds missing, after confirmation: ufw rules and a `NetworkManager` drop-in.
     Setup(SetupArgs),
+    /// Join a mesh with a join token from `wgmesh admin invite` (as root, on the new node).
+    Join(JoinArgs),
     /// Change the mesh: everything that is signed with the authority key.
     #[command(subcommand)]
     Admin(AdminCommand),
@@ -93,11 +97,23 @@ pub struct SetupArgs {
 pub enum AdminCommand {
     /// Create the mesh: the authority key, roster 1 with this host as hub, the coordinator's anchor.
     Init(InitArgs),
+    /// Invite a new node: sign an invite into the roster, print its join token, wait for the redemption.
+    Invite(InviteArgs),
+    /// Confirm a redeemed invite whose fingerprint matches the one `wgmesh join` printed: the new node
+    /// becomes a member.
+    Confirm(ConfirmArgs),
+    /// Change members' entries in the roster.
+    #[command(subcommand)]
+    Node(NodeCommand),
     /// Stock WireGuard app spokes of this gateway.
     #[command(subcommand)]
     Spoke(SpokeCommand),
-    /// Remove members and spokes, for good: their node ids are never issued again.
+    /// Remove members, spokes and invites, for good: their node ids are never issued again. Withdrawing an
+    /// invite voids its token and frees its name.
     Revoke(RevokeArgs),
+    /// The access policy in the roster: run its tests, show what a new text changes, sign it.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
 }
 
 /// `admin init`.
@@ -117,13 +133,153 @@ pub struct InitArgs {
 /// The options every signing command shares.
 #[derive(Debug, Clone, Args)]
 pub struct SignArgs {
-    /// Sign even though the base may be stale: the roster lists agent nodes this agent has exchanged no
-    /// head with (DESIGN.md section 4.6).
+    /// Sign even though the base may be stale: the roster lists other agent nodes, and the local agent has
+    /// received no Head from any of them since it started, or one of them announced a roster the base is
+    /// not (DESIGN.md section 4.6).
     #[arg(long)]
     pub force: bool,
     /// Read the passphrase from this file instead of the terminal. For tests only.
     #[arg(long, value_name = "PATH", hide = true)]
     pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin invite` (DESIGN.md sections 3.3 and 3.4).
+#[derive(Debug, Clone, Args)]
+pub struct InviteArgs {
+    /// The new node's name in the mesh.
+    pub name: String,
+    /// A tag the new node's member entry carries; repeat for several.
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// A role the new node's member entry carries (coordinator, relay, gateway or witness); repeat for
+    /// several.
+    #[arg(long = "role", value_name = "ROLE")]
+    pub roles: Vec<RoleName>,
+    /// How long the token can be redeemed: minutes (`15m`) or hours (`2h`), at most a day.
+    #[arg(long, value_name = "DURATION", default_value = "15m")]
+    pub expires: InviteExpiry,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin confirm` (DESIGN.md section 3.4).
+#[derive(Debug, Clone, Args)]
+pub struct ConfirmArgs {
+    /// The name of the invite.
+    pub name: String,
+    /// The enrolment fingerprint `wgmesh join` printed, with or without its spaces, in any case: confirm
+    /// without asking if the redemption shows it, refuse if not.
+    #[arg(long, value_name = "FINGERPRINT")]
+    pub fingerprint: Option<String>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `join` (DESIGN.md section 3.4). The token is read from `--token-file`, from standard input when that is
+/// no terminal, or from a prompt without echo; never from the argument list, where the sudo log and `/proc`
+/// would show it.
+#[derive(Debug, Clone, Args)]
+pub struct JoinArgs {
+    /// Read the token from this file; one line end at its end is ignored.
+    #[arg(long, value_name = "FILE")]
+    pub token_file: Option<PathBuf>,
+    /// Return once the agent has started the enrolment, without waiting for the confirmation.
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+/// One role by its name, for `--role`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleName(pub Roles);
+
+impl FromStr for RoleName {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let role = match text {
+            "coordinator" => Roles::COORDINATOR,
+            "relay" => Roles::RELAY,
+            "gateway" => Roles::GATEWAY,
+            "witness" => Roles::WITNESS,
+            _ => {
+                return Err(format!(
+                    "{text:?} is no role: coordinator, relay, gateway or witness"
+                ));
+            }
+        };
+        Ok(Self(role))
+    }
+}
+
+/// How long an invite can be redeemed, counted from the moment its roster is signed (DESIGN.md section
+/// 3.3): 15 minutes unless the owner says otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InviteExpiry(u64);
+
+impl InviteExpiry {
+    /// The shortest: a minute.
+    pub const MIN_S: u64 = 60;
+    /// The longest: a day, as long as the coordinator keeps an unconfirmed redemption (section 3.4).
+    pub const MAX_S: u64 = DAY;
+
+    /// The duration in seconds.
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+}
+
+impl FromStr for InviteExpiry {
+    type Err = String;
+
+    /// A whole number of minutes (`15m`) or hours (`2h`), from a minute to a day.
+    fn from_str(text: &str) -> Result<Self, String> {
+        let refused = || format!("{text:?} is no duration: write minutes as 15m or hours as 2h");
+        let (number, unit) = text
+            .split_at_checked(text.len().saturating_sub(1))
+            .ok_or_else(refused)?;
+        let unit_s = match unit {
+            "m" => 60,
+            "h" => 3600,
+            _ => return Err(refused()),
+        };
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) || number.starts_with('0') {
+            return Err(refused());
+        }
+        let secs = number
+            .parse::<u64>()
+            .ok()
+            .and_then(|number| number.checked_mul(unit_s))
+            .filter(|secs| (Self::MIN_S..=Self::MAX_S).contains(secs))
+            .ok_or_else(|| format!("{text:?} is outside a minute to a day"))?;
+        Ok(Self(secs))
+    }
+}
+
+/// `admin node` (DESIGN.md section 4.6).
+#[derive(Debug, Subcommand)]
+pub enum NodeCommand {
+    /// Change a member's entry: for now the endpoint a gateway's spokes reach it at. Only what is given
+    /// changes; nothing is signed when it holds that value already.
+    Set(NodeSetArgs),
+}
+
+/// `admin node set`: each option is one field of the member's entry, and at least one is given. Roles, tags
+/// and static endpoints are not here yet (DESIGN.md section 4.6).
+#[derive(Debug, Clone, Args)]
+#[command(group(ArgGroup::new("change").required(true).multiple(true)))]
+pub struct NodeSetArgs {
+    /// The member's name.
+    pub name: String,
+    /// Where the gateway's spokes reach it from outside: `host[:port]`, by default on the port of its
+    /// wgm-gw0. The host is a DNS name, an IPv4 address or an IPv6 address, in brackets when a port follows.
+    /// Configurations made from now on carry it; phones configured before keep the endpoint they were given.
+    #[arg(long, value_name = "HOST[:PORT]", group = "change")]
+    pub spoke_endpoint: Option<String>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
 }
 
 /// `admin spoke`.
@@ -186,9 +342,65 @@ pub struct SpokeRmArgs {
 /// `admin revoke`.
 #[derive(Debug, Clone, Args)]
 pub struct RevokeArgs {
-    /// The names of the members and spokes to remove.
+    /// The names of the members, spokes and invites to remove.
     #[arg(required = true)]
     pub names: Vec<String>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin policy` (DESIGN.md sections 4.6 and 8.2). Each command verifies the roster in force under the
+/// authority key. `check` and `plan` sign nothing and hand nothing on: they use the public key kept beside
+/// the sealed key and ask for no passphrase, but once in an admin directory that keeps none yet; `apply`
+/// unseals the key to sign.
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Run the `[[test]]` cases of a policy text, or of the roster in force, against the current roster.
+    /// Exit status 1 when an entry fails or the text cannot be used.
+    Check(PolicyCheckArgs),
+    /// Show what a policy text changes: the reachability difference against the roster in force, the result
+    /// of its tests, and the plan hash that `apply` must be given.
+    Plan(PolicyPlanArgs),
+    /// Sign the roster in force with a new policy text and nothing else changed, if the plan hash still
+    /// matches and every test of the text holds.
+    Apply(PolicyApplyArgs),
+}
+
+/// `admin policy check`.
+#[derive(Debug, Clone, Args)]
+pub struct PolicyCheckArgs {
+    /// The policy text to check, against the roster in force; without it, the roster's own policy.
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    /// Read the passphrase from this file instead of the terminal, when it is asked for: once, in an admin
+    /// directory that keeps no public key yet. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin policy plan`.
+#[derive(Debug, Clone, Args)]
+pub struct PolicyPlanArgs {
+    /// The new policy text.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+    /// Read the passphrase from this file instead of the terminal, when it is asked for: once, in an admin
+    /// directory that keeps no public key yet. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin policy apply`.
+#[derive(Debug, Clone, Args)]
+pub struct PolicyApplyArgs {
+    /// The new policy text, as `plan` read it.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+    /// The plan hash that `wgmesh admin policy plan FILE` printed: nothing is signed unless the roster in
+    /// force and the text still give it.
+    #[arg(long, value_name = "HASH")]
+    pub plan: PlanHash,
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
@@ -262,6 +474,76 @@ mod tests {
     }
 
     #[test]
+    fn invite_durations_are_minutes_or_hours_up_to_a_day() {
+        assert_eq!("15m".parse::<InviteExpiry>().map(InviteExpiry::secs), Ok(900));
+        assert_eq!("2h".parse::<InviteExpiry>().map(InviteExpiry::secs), Ok(7200));
+        assert_eq!("1m".parse::<InviteExpiry>().map(InviteExpiry::secs), Ok(60));
+        assert_eq!("24h".parse::<InviteExpiry>().map(InviteExpiry::secs), Ok(DAY));
+        for bad in [
+            "", "m", "0m", "015m", "25h", "1441m", "1d", "never", "15", "-1m", "1.5h",
+        ] {
+            assert!(bad.parse::<InviteExpiry>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn invite_confirm_and_join_take_their_options() {
+        let cli = parse(&[
+            "admin",
+            "invite",
+            "box2",
+            "--tag",
+            "server",
+            "--tag",
+            "lab",
+            "--role",
+            "relay",
+            "--expires",
+            "30m",
+        ])
+        .unwrap();
+        let Command::Admin(AdminCommand::Invite(invite)) = cli.command else {
+            panic!("invite");
+        };
+        assert_eq!(invite.name, "box2");
+        assert_eq!(invite.tags, ["server", "lab"]);
+        assert_eq!(invite.roles, [RoleName(Roles::RELAY)]);
+        assert_eq!(invite.expires.secs(), 1800);
+        let cli = parse(&["admin", "invite", "box2"]).unwrap();
+        let Command::Admin(AdminCommand::Invite(invite)) = cli.command else {
+            panic!("invite");
+        };
+        assert_eq!(invite.expires.secs(), 900, "15 minutes by default");
+        assert!(invite.tags.is_empty() && invite.roles.is_empty());
+        assert!(parse(&["admin", "invite", "box2", "--role", "king"]).is_err());
+
+        let cli = parse(&[
+            "admin",
+            "confirm",
+            "box2",
+            "--fingerprint",
+            "ABCD EFGH",
+            "--force",
+        ])
+        .unwrap();
+        let Command::Admin(AdminCommand::Confirm(confirm)) = cli.command else {
+            panic!("confirm");
+        };
+        assert_eq!(confirm.fingerprint.as_deref(), Some("ABCD EFGH"));
+        assert!(confirm.sign.force);
+
+        let cli = parse(&["join", "--token-file", "/tmp/t", "--no-wait"]).unwrap();
+        let Command::Join(join) = cli.command else {
+            panic!("join");
+        };
+        assert_eq!(join.token_file, Some(PathBuf::from("/tmp/t")));
+        assert!(join.no_wait);
+        // The token never comes from the argument list.
+        assert!(parse(&["join", "wgm1.AAAA"]).is_err());
+        assert!(parse(&["join", "--token", "wgm1.AAAA"]).is_err());
+    }
+
+    #[test]
     fn spoke_add_takes_its_options_and_defaults() {
         let cli = parse(&["admin", "spoke", "add", "phone-stock"]).unwrap();
         let Command::Admin(AdminCommand::Spoke(SpokeCommand::Add(add))) = cli.command else {
@@ -302,6 +584,66 @@ mod tests {
     }
 
     #[test]
+    fn policy_commands_take_a_file_and_apply_a_plan_hash() {
+        let cli = parse(&["admin", "policy", "check"]).unwrap();
+        let Command::Admin(AdminCommand::Policy(PolicyCommand::Check(check))) = cli.command else {
+            panic!("policy check");
+        };
+        assert_eq!(check.file, None);
+        let cli = parse(&["admin", "policy", "plan", "policy.toml"]).unwrap();
+        let Command::Admin(AdminCommand::Policy(PolicyCommand::Plan(plan))) = cli.command else {
+            panic!("policy plan");
+        };
+        assert_eq!(plan.file, PathBuf::from("policy.toml"));
+        assert!(parse(&["admin", "policy", "plan"]).is_err(), "plan wants a file");
+
+        let hash = "AB".repeat(32);
+        let cli = parse(&[
+            "admin",
+            "policy",
+            "apply",
+            "policy.toml",
+            "--plan",
+            &hash,
+            "--force",
+        ])
+        .unwrap();
+        let Command::Admin(AdminCommand::Policy(PolicyCommand::Apply(apply))) = cli.command else {
+            panic!("policy apply");
+        };
+        assert_eq!(apply.plan.to_string(), hash);
+        assert!(apply.sign.force);
+        // A plan hash is required, and is 64 hexadecimal digits.
+        assert!(parse(&["admin", "policy", "apply", "policy.toml"]).is_err());
+        let short = "AB".repeat(31);
+        assert!(parse(&["admin", "policy", "apply", "policy.toml", "--plan", &short]).is_err());
+    }
+
+    #[test]
+    fn node_set_takes_a_name_and_at_least_one_change() {
+        let cli = parse(&[
+            "admin",
+            "node",
+            "set",
+            "hub",
+            "--spoke-endpoint",
+            "hub.example.org:51820",
+            "--force",
+        ])
+        .unwrap();
+        let Command::Admin(AdminCommand::Node(NodeCommand::Set(set))) = cli.command else {
+            panic!("node set");
+        };
+        assert_eq!(set.name, "hub");
+        assert_eq!(set.spoke_endpoint.as_deref(), Some("hub.example.org:51820"));
+        assert!(set.sign.force);
+        // A change that changes nothing is a usage error, and so is a missing name or value.
+        assert!(parse(&["admin", "node", "set", "hub"]).is_err());
+        assert!(parse(&["admin", "node", "set", "--spoke-endpoint", "192.0.2.1"]).is_err());
+        assert!(parse(&["admin", "node", "set", "hub", "--spoke-endpoint"]).is_err());
+    }
+
+    #[test]
     fn a_malformed_key_or_a_missing_name_is_refused() {
         assert!(parse(&["admin", "spoke", "add", "x", "--pubkey", "not-a-key"]).is_err());
         assert!(parse(&["admin", "spoke", "add"]).is_err());
@@ -334,6 +676,8 @@ mod tests {
             let passphrase = arg.contains("passphrase") && !arg.ends_with("_file");
             assert!(!passphrase, "{name}: {arg}");
             assert!(!arg.contains("private") && !arg.contains("psk"), "{name}: {arg}");
+            let token = arg.contains("token") && arg != "token_file";
+            assert!(!token, "{name}: {arg}");
         }
         let help = Cli::command().render_long_help().to_string();
         assert!(

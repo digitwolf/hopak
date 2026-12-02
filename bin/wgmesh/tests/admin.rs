@@ -1,6 +1,7 @@
 //! The admin sequence of DESIGN.md section 4.6, end to end without root: `wgmesh admin` against a real agent
 //! (its driver without kernel devices) and a real coordinator, on sockets in a temporary directory. `init`,
-//! `spoke add`, `renew`, `rm` and `revoke`; the agent first, then the coordinator; what each refusal stops.
+//! `spoke add`, `renew`, `rm`, `revoke` and `node set`; the agent first, then the coordinator; what each
+//! refusal stops.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -17,9 +18,11 @@ use std::time::Duration;
 
 use serde_json::Value;
 use wgmesh::admin;
-use wgmesh::args::{Expiry, InitArgs, RevokeArgs, SignArgs, SpokeRenewArgs, SpokeRmArgs};
-use wgmesh_proto::WgPublicKey;
+use wgmesh::args::{Expiry, InitArgs, NodeSetArgs, RevokeArgs, SignArgs, SpokeRenewArgs, SpokeRmArgs};
+use wgmesh::runner::Scripted;
 use wgmesh_proto::wire;
+use wgmesh_proto::{NodeId, Roles, SigPublicKey, WgPublicKey};
+use wgmeshd::record::Ports;
 
 use common::{AgentTask, CoordTask, Rig, line, position};
 
@@ -128,13 +131,13 @@ async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
         names: vec!["hub".into()],
         sign: rig.sign(),
     };
-    let err = admin::revoke(&rig.paths, &args, &mut out).await.unwrap_err();
+    let err = common::revoke(&rig.paths, &args, &mut out).await.unwrap_err();
     assert!(format!("{err:#}").contains("cannot revoke itself"), "{err:#}");
     let args = RevokeArgs {
         names: vec!["tablet".into()],
         sign: rig.sign(),
     };
-    admin::revoke(&rig.paths, &args, &mut out).await.unwrap();
+    common::revoke(&rig.paths, &args, &mut out).await.unwrap();
     assert_eq!(rig.status().await["roster"]["serial"], 6);
 
     agent.stop().await;
@@ -212,7 +215,7 @@ async fn status_shows_what_the_coordinator_holds_now_and_the_cache_generation_wr
     wgmesh::status::render(&status, &mut text).unwrap();
     let text = String::from_utf8(text).unwrap();
     assert!(
-        text.contains("coordinator: connected, holds roster 2\n"),
+        text.contains("coordinator: connected over unix, holds roster 2\n"),
         "{text}"
     );
     assert!(
@@ -369,7 +372,9 @@ async fn a_wrong_passphrase_or_a_conflicting_last_signed_signs_nothing() {
         endpoint: "home.example.net".into(),
         passphrase_file: Some(rig.passphrase.clone()),
     };
-    let err = admin::init(&rig.paths, &args, &mut Vec::new()).await.unwrap_err();
+    let err = common::init(&rig.paths, &args, &mut Vec::new())
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("authority key exists"), "{err:#}");
     agent.stop().await;
     coord.stop().await;
@@ -400,6 +405,32 @@ async fn the_agent_keeps_no_preshared_key_that_a_verified_entry_does_not_commit_
     assert_eq!(rig.status().await["spokes"][0]["installed"], true);
     agent.stop().await;
     coord.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_agent_refuses_a_join_request_without_showing_the_token() {
+    use wgmesh_proto::wire::{local_reply::Reply, local_request::Req};
+
+    let rig = Rig::new();
+    let agent = AgentTask::start(rig.path()).await;
+    let mut client = wgmeshd::LocalClient::connect(&rig.paths.agent_socket)
+        .await
+        .unwrap();
+    // Not a token anyone made: the agent refuses it, and its answer quotes nothing of the text.
+    let request = wire::LocalRequest::from(Req::Join(wire::LocalJoin {
+        token: "wgm1.c2VjcmV0".into(),
+    }));
+    let reply = client.request(&request).await.unwrap();
+    let Some(Reply::Notice(notice)) = reply.reply else {
+        panic!("{reply:?}");
+    };
+    assert_ne!(notice.text, "");
+    assert!(
+        !notice.text.contains("c2VjcmV0") && !notice.text.contains("wgm1."),
+        "{}",
+        notice.text
+    );
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -439,7 +470,9 @@ async fn an_init_whose_arguments_break_roster_1_leaves_the_agent_without_a_mesh(
             endpoint: endpoint.into(),
             passphrase_file: Some(rig.passphrase.clone()),
         };
-        let err = admin::init(&rig.paths, &args, &mut Vec::new()).await.unwrap_err();
+        let err = common::init(&rig.paths, &args, &mut Vec::new())
+            .await
+            .unwrap_err();
         assert!(!format!("{err:#}").contains("local agent refused"), "{err:#}");
         assert_eq!(rig.status().await["node"]["mesh_id"], Value::Null, "{err:#}");
         assert!(!rig.paths.admin_dir.join("authority.key").exists());
@@ -643,6 +676,8 @@ async fn the_agent_takes_its_anchor_once_and_refuses_another_mesh() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_base_that_lists_other_agent_nodes_needs_force() {
+    // The rig's agent has no devices and binds no in-band socket, so it receives no Head from box2 and the
+    // base may be stale (DESIGN.md section 4.6); the predicate itself is tested in `admin.rs`.
     let rig = Rig::new();
     let agent = AgentTask::start(rig.path()).await;
     rig.init().await;
@@ -657,8 +692,12 @@ async fn a_base_that_lists_other_agent_nodes_needs_force() {
         message.members.push(member);
     })
     .await;
-    let err = rig.spoke_add("phone-stock", None).await.unwrap_err();
-    assert!(format!("{err:#}").contains("--force"), "{err:#}");
+    let err = format!("{:#}", rig.spoke_add("phone-stock", None).await.unwrap_err());
+    assert!(
+        err.contains("the local agent has received no Head from any of them since it started")
+            && err.ends_with("or with --force"),
+        "{err}"
+    );
     assert_eq!(rig.status().await["roster"]["serial"], 2, "nothing was signed");
     let mut out = Vec::new();
     let mut sign = rig.sign();
@@ -703,4 +742,353 @@ async fn the_agent_keeps_no_preshared_key_for_a_spoke_entry_that_has_lapsed() {
     assert!(matches!(reply.reply, Some(Reply::Notice(_))), "{reply:?}");
     assert!(!rig.path().join("agent-state/spokes/2.psk").exists());
     agent.stop().await;
+}
+
+/// `admin node set <name> --spoke-endpoint <endpoint>` as the binary runs it: on the system's clock, nothing
+/// on standard input. Its report, or its error.
+async fn node_set(rig: &Rig, name: &str, endpoint: &str, force: bool) -> anyhow::Result<String> {
+    let mut sign = rig.sign();
+    sign.force = force;
+    let args = NodeSetArgs {
+        name: name.into(),
+        spoke_endpoint: Some(endpoint.into()),
+        sign,
+    };
+    let mut stdin = Scripted::piped(Vec::new());
+    let mut runner = common::system_runner(&mut stdin);
+    let mut out = Vec::new();
+    Box::pin(admin::node_set(&rig.paths, &args, &mut runner, &mut out)).await?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+/// The public half of the rig's authority key, unsealed as the CLI unseals it.
+fn authority(rig: &Rig) -> SigPublicKey {
+    let passphrase = wgmesh_trust::Passphrase::from_bytes(b"a passphrase for the test".to_vec());
+    wgmesh::authority::AdminDir::new(&rig.paths.admin_dir)
+        .open_key(&passphrase)
+        .unwrap()
+        .public_key()
+}
+
+/// The roster the local agent holds, verified under `authority` and decoded into its wire message.
+async fn held_roster(rig: &Rig, authority: SigPublicKey) -> wire::Roster {
+    use wgmesh_proto::wire::{local_reply::Reply, local_request::Req};
+
+    let mut client = wgmeshd::LocalClient::connect(&rig.paths.agent_socket)
+        .await
+        .unwrap();
+    let reply = client
+        .request(&wire::LocalRequest::from(Req::Fetch(wire::LocalFetch {})))
+        .await
+        .unwrap();
+    let Some(Reply::State(state)) = reply.reply else {
+        panic!("a state, not {reply:?}");
+    };
+    let mesh = wgmesh_proto::MeshId::try_from(state.mesh_id.as_slice()).unwrap();
+    let base = wgmesh::roster::Base::verify(mesh, authority, state.update.unwrap()).unwrap();
+    base.message().unwrap()
+}
+
+/// Asserts that `after` is `before` with the next serial, a later issue time and `endpoint` as the spoke
+/// endpoint of member `node`, and nothing else changed: no other member, spoke, invite, tombstone,
+/// parameter, authority or policy, and no other field of that member.
+fn only_the_spoke_endpoint_changed(before: wire::Roster, after: &wire::Roster, node: u32, endpoint: &str) {
+    assert!(after.issued_at >= before.issued_at, "{after:?}");
+    let mut expected = before;
+    expected.serial += 1;
+    expected.issued_at = after.issued_at;
+    let member = expected
+        .members
+        .iter_mut()
+        .find(|member| member.node_id == node)
+        .unwrap();
+    assert_ne!(member.spoke_endpoint, endpoint, "the test changes the endpoint");
+    endpoint.clone_into(&mut member.spoke_endpoint);
+    assert_eq!(after, &expected);
+}
+
+/// `node set --spoke-endpoint` (DESIGN.md sections 4.6 and 9.1): a DNS name and addresses with and without
+/// a port, each signed as base + 1 with nothing else changed, held by the agent first and then by the
+/// coordinator, and printed by the next `spoke add`.
+#[tokio::test(flavor = "current_thread")]
+async fn node_set_moves_the_spoke_endpoint_that_spoke_add_prints_and_nothing_else() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    rig.spoke_add("phone-stock", None).await.unwrap();
+    let authority = authority(&rig);
+    let mut old = "home.example.net:51820".to_owned();
+    for (serial, (given, set)) in (3_u64..).zip([
+        ("hub.example.org", "hub.example.org:51820"),
+        ("203.0.113.7:4500", "203.0.113.7:4500"),
+        ("203.0.113.7", "203.0.113.7:51820"),
+        ("2001:db8::7", "[2001:db8::7]:51820"),
+        ("[2001:db8::7]:4500", "[2001:db8::7]:4500"),
+    ]) {
+        let before = held_roster(&rig, authority).await;
+        let out = node_set(&rig, "hub", given, false).await.unwrap();
+        assert!(
+            out.contains(&format!("spoke endpoint of \"hub\": {old} -> {set}\n")),
+            "{given}: {out}"
+        );
+        let signed = position(&out, &format!("signed: roster {serial}\n"));
+        let held = position(&out, &format!("agent: holds roster {serial}\n"));
+        let coordinator = position(&out, &format!("coordinator: holds roster {serial}\n"));
+        let reminder = position(
+            &out,
+            "Phones already configured keep their own Endpoint line (1 spoke(s) of \"hub\"",
+        );
+        assert!(
+            signed < held && held < coordinator && coordinator < reminder,
+            "{out}"
+        );
+        assert!(out.contains(&format!("carry {set}.")), "{out}");
+        let status = rig.status().await;
+        assert_eq!(status["roster"]["serial"], serial, "{status}");
+        assert_eq!(status["node"]["spoke_endpoint"], set, "{status}");
+        assert_eq!(rig.coordinator_serial().await, serial);
+        let after = held_roster(&rig, authority).await;
+        only_the_spoke_endpoint_changed(before, &after, 1, set);
+        set.clone_into(&mut old);
+    }
+    // A spoke added from now on is given the new endpoint.
+    let out = rig.spoke_add("tablet", None).await.unwrap();
+    assert_eq!(line(&out, "Endpoint"), "[2001:db8::7]:4500");
+    agent.stop().await;
+    coord.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn node_set_of_the_value_the_roster_holds_signs_nothing() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    let last = fs::read(rig.paths.admin_dir.join("last-signed")).unwrap();
+    let copy = fs::read(rig.paths.admin_dir.join("last-signed.roster")).unwrap();
+    for given in ["home.example.net", "home.example.net:51820"] {
+        let out = node_set(&rig, "hub", given, false).await.unwrap();
+        assert!(
+            out.contains(
+                "spoke endpoint of \"hub\": home.example.net:51820 in roster 1 already: nothing to sign\n"
+            ),
+            "{given}: {out}"
+        );
+        assert!(!out.contains("signed:") && !out.contains(" -> "), "{out}");
+    }
+    assert_eq!(rig.status().await["roster"]["serial"], 1);
+    assert_eq!(rig.coordinator_serial().await, 1);
+    assert_eq!(fs::read(rig.paths.admin_dir.join("last-signed")).unwrap(), last);
+    assert_eq!(
+        fs::read(rig.paths.admin_dir.join("last-signed.roster")).unwrap(),
+        copy
+    );
+    agent.stop().await;
+    coord.stop().await;
+}
+
+/// `node set` reads the endpoint with the roster's own parser (DESIGN.md section 13.2), before it asks for
+/// the passphrase, so it never signs an endpoint an agent would refuse.
+#[tokio::test(flavor = "current_thread")]
+async fn node_set_refuses_an_endpoint_the_roster_refuses() {
+    let rig = Rig::new();
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    let last = fs::read(rig.paths.admin_dir.join("last-signed")).unwrap();
+
+    // Not one spelling of host:port: a space, upper case, an empty label, a hyphen in front, port 0, a
+    // leading zero, a port above 65535, a sign, an IPv4 address with a leading zero or three octets or an
+    // octet above 255, an open bracket, an IPv6 address not in RFC 5952, an IPv4-mapped one, two ports.
+    for bad in [
+        "",
+        "home example net",
+        "Home.example.net",
+        "hub..example.org",
+        "-hub.example.org",
+        "hub.example.org:0",
+        "hub.example.org:051820",
+        "hub.example.org:65536",
+        "hub.example.org:+1",
+        "203.0.113.07",
+        "203.0.113",
+        "999.0.113.7",
+        "[2001:db8::7",
+        "2001:DB8::7",
+        "[2001:0db8::7]:4500",
+        "::ffff:192.0.2.1",
+        "[::ffff:192.0.2.1]:51820",
+        "hub.example.org:51820:1",
+    ] {
+        let err = node_set(&rig, "hub", bad, false).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("{bad:?} is no host[:port]")),
+            "{bad:?}: {err:#}"
+        );
+    }
+    // The endpoint is judged before the passphrase is asked for.
+    let mut sign = rig.sign();
+    sign.passphrase_file = Some(rig.path().join("no-such-file"));
+    let args = NodeSetArgs {
+        name: "hub".into(),
+        spoke_endpoint: Some("home example net".into()),
+        sign,
+    };
+    let mut stdin = Scripted::piped(Vec::new());
+    let mut runner = common::system_runner(&mut stdin);
+    let err = Box::pin(admin::node_set(&rig.paths, &args, &mut runner, &mut Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("is no host[:port]"), "{err:#}");
+    assert_eq!(rig.status().await["roster"]["serial"], 1);
+    assert_eq!(
+        fs::read(rig.paths.admin_dir.join("last-signed")).unwrap(),
+        last,
+        "nothing was signed"
+    );
+    agent.stop().await;
+}
+
+/// `node set` changes the spoke endpoint of a member with the gateway role and nothing else (DESIGN.md
+/// section 13.2): not of a spoke, an invite, a name the roster does not list or a member without the role.
+#[tokio::test(flavor = "current_thread")]
+async fn node_set_changes_the_spoke_endpoint_of_a_gateway_member_alone() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    rig.spoke_add("phone-stock", None).await.unwrap();
+    let last = fs::read(rig.paths.admin_dir.join("last-signed")).unwrap();
+
+    // A spoke and a name the roster does not list.
+    let err = node_set(&rig, "phone-stock", "203.0.113.7", false)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("\"phone-stock\" is a spoke (node 2), not a member"),
+        "{err:#}"
+    );
+    let err = node_set(&rig, "nobody", "203.0.113.7", false).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("the roster lists no member \"nobody\""),
+        "{err:#}"
+    );
+
+    // A tag on the hub; a member without the gateway role; a second gateway, elsewhere, with a tag, a static
+    // endpoint and a record sequence floor, which a change of its spoke endpoint keeps, and no spoke
+    // endpoint yet, as `confirm` makes a member; an invite; a tombstone. The roster now lists other agent
+    // nodes, with which the rig's agent, which binds no in-band socket, exchanges no Head, so a change
+    // wants --force (DESIGN.md section 4.6).
+    let box2 = wgmesh_trust::IdentitySecretKey::from_bytes(&[0x0B; 32]).public_key();
+    let vps = wgmesh_trust::IdentitySecretKey::from_bytes(&[0x0C; 32]).public_key();
+    sign_edited(&rig, |message, mesh| {
+        message.members[0].tags.push("home".into());
+        message.members.push(wire::Member {
+            node_id: 5,
+            name: "box2".into(),
+            identity_pub: box2.to_wire(),
+            tags: vec!["server".into()],
+            roles: 0,
+            static_endpoints: vec!["198.51.100.20:51821".into()],
+            min_record_seq: 0,
+            spoke_endpoint: String::new(),
+        });
+        message.members.push(wire::Member {
+            node_id: 6,
+            name: "vps".into(),
+            identity_pub: vps.to_wire(),
+            tags: vec!["cloud".into()],
+            roles: Roles::GATEWAY.bits(),
+            static_endpoints: vec!["198.51.100.9:51821".into()],
+            min_record_seq: 3,
+            spoke_endpoint: String::new(),
+        });
+        let node = NodeId::new(7).unwrap();
+        let seed = wgmesh_trust::InviteSeed::from_bytes(&[0x5E; 32]);
+        let invite = wgmesh::roster::NewInvite {
+            node,
+            name: "box3",
+            credential: seed.credential_key(mesh, node).unwrap().public_key(),
+            wg_key: seed.wg_key(mesh, node).unwrap().public_key(),
+            tags: &[],
+            roles: Roles::NONE,
+            not_after: wgmeshd::wall_now().checked_add_secs(900).unwrap(),
+        };
+        wgmesh::roster::add_invite(message, &invite);
+        message.tombstones.push(9);
+    })
+    .await;
+    for (name, refusal) in [
+        ("box2", "\"box2\" (node 5) has no gateway role"),
+        ("box3", "\"box3\" is an invite (node 7), not a member yet"),
+    ] {
+        let err = node_set(&rig, name, "203.0.113.7:51820", true).await.unwrap_err();
+        assert!(format!("{err:#}").contains(refusal), "{err:#}");
+    }
+    let err = node_set(&rig, "hub", "hub.example.org", false).await.unwrap_err();
+    assert!(format!("{err:#}").contains("--force"), "{err:#}");
+    // The port of a gateway whose record the local agent does not hold is not guessed.
+    let err = node_set(&rig, "vps", "198.51.100.9", true).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("holds no node record of \"vps\" (node 6)"),
+        "{err:#}"
+    );
+    assert_eq!(rig.status().await["roster"]["serial"], 3);
+    assert_eq!(
+        fs::read(rig.paths.admin_dir.join("last-signed")).unwrap(),
+        last,
+        "nothing was signed"
+    );
+
+    // With --force: the second gateway's endpoint, then the hub's, and nothing else in the roster.
+    let authority = authority(&rig);
+    let before = held_roster(&rig, authority).await;
+    let out = node_set(&rig, "vps", "198.51.100.9:51820", true).await.unwrap();
+    assert!(
+        out.contains("spoke endpoint of \"vps\": none -> 198.51.100.9:51820\n"),
+        "{out}"
+    );
+    assert!(out.contains("(0 spoke(s) of \"vps\""), "{out}");
+    let after = held_roster(&rig, authority).await;
+    only_the_spoke_endpoint_changed(before, &after, 6, "198.51.100.9:51820");
+    let out = node_set(&rig, "hub", "hub.example.org", true).await.unwrap();
+    assert!(
+        out.contains("spoke endpoint of \"hub\": home.example.net:51820 -> hub.example.org:51820\n"),
+        "{out}"
+    );
+    let latest = held_roster(&rig, authority).await;
+    only_the_spoke_endpoint_changed(after, &latest, 1, "hub.example.org:51820");
+    assert_eq!(rig.status().await["roster"]["serial"], 5);
+    agent.stop().await;
+    coord.stop().await;
+}
+
+/// A port left out is the one the gateway's node record gives `wgm-gw0`, for `init --endpoint` as for
+/// `node set --spoke-endpoint` (DESIGN.md section 9.1); a port given is kept, since a router may forward
+/// another outside port to it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_spoke_endpoint_without_a_port_takes_the_port_of_wgm_gw0_from_the_record() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let ports = Ports {
+        wg: 51_821,
+        gw: 51_999,
+    };
+    let agent = AgentTask::start_on(rig.path(), None, ports).await;
+    rig.init().await;
+    let status = rig.status().await;
+    assert_eq!(
+        status["node"]["spoke_endpoint"], "home.example.net:51999",
+        "{status}"
+    );
+    let out = node_set(&rig, "hub", "203.0.113.7", false).await.unwrap();
+    assert!(
+        out.contains("spoke endpoint of \"hub\": home.example.net:51999 -> 203.0.113.7:51999\n"),
+        "{out}"
+    );
+    node_set(&rig, "hub", "203.0.113.7:51820", false).await.unwrap();
+    let out = rig.spoke_add("phone-stock", None).await.unwrap();
+    assert_eq!(line(&out, "Endpoint"), "203.0.113.7:51820");
+    agent.stop().await;
+    coord.stop().await;
 }

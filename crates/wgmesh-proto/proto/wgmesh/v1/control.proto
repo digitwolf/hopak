@@ -36,6 +36,9 @@ message Envelope {
     Notice notice = 12;
     // The mesh and its authority key, from `wgmesh admin init`, on the coordinator's admin socket only.
     Init init = 13;
+    // The listening socket of the control stream, from the agent on the coordinator host, on the
+    // coordinator's agent socket only.
+    ControlListener control_listener = 14;
   }
 }
 
@@ -146,7 +149,7 @@ message Conflict {
   Signed roster = 1;
 }
 
-// A keep-alive question, sent every 55 s.
+// A keep-alive question: every 55 s, or every 2 s on an enrolment stream (DESIGN.md section 4.2).
 message Ping {}
 
 // The answer to `Ping`.
@@ -161,6 +164,13 @@ message Init {
   // The authority key as it travels: the type byte, then the key.
   bytes authority_pub = 2;
 }
+
+// The hand-over of the control stream's TCP listener (DESIGN.md section 4.2, decision-log row 104). The agent
+// on the coordinator host sends it on `/run/wgmesh-coord/agent.sock` in one `sendmsg` with the listening
+// socket as `SCM_RIGHTS`, then closes its copy. The coordinator keeps the first listener it is handed, a
+// listening TCP socket of family `AF_INET6` on `control_port`, and answers `Ack` with no object; a later one
+// it closes and answers with a `Notice`. Every other receiver counts the frame and skips it.
+message ControlListener {}
 
 // The server cannot serve the request now.
 message Notice {

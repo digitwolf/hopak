@@ -1,15 +1,19 @@
 //! `wgmesh`: the command line of wgmesh (DESIGN.md sections 4.6, 9, 11.1 and 15.5).
 //!
 //! The binary parses the arguments, builds a current-thread runtime and runs one command of the library.
-//! Its output is the command's report on standard output; an error goes to standard error with its causes.
+//! Its output is the command's report on standard output; an error goes to standard error with its causes,
+//! escaped (`wgmesh::untrusted`). A command that holds a secret runs out of reach of core dumps
+//! (`wgmesh::runner::no_core_dumps`).
 #![forbid(unsafe_code)]
 
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
-use wgmesh::args::{AdminCommand, Cli, Command, SpokeCommand};
-use wgmesh::{admin, doctor, status};
+use wgmesh::args::{AdminCommand, Cli, Command, NodeCommand, PolicyCommand, SpokeCommand};
+use wgmesh::runner::{self, Clock, Random, Runner, SystemConsole};
+use wgmesh::untrusted::printable;
+use wgmesh::{admin, doctor, enrol, join, policy, status};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -26,7 +30,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("wgmesh: {error:#}");
+            eprintln!("wgmesh: {}", printable(&format!("{error:#}")));
             ExitCode::FAILURE
         }
     }
@@ -34,6 +38,18 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
     let paths = &cli.paths;
+    // Every admin command unseals the authority key, and join holds a token.
+    if matches!(cli.command, Command::Join(_) | Command::Admin(_)) {
+        runner::no_core_dumps()?;
+    }
+    // The system's clock, standard input and random source: the seam a test or a simulation replaces
+    // (`wgmesh::runner`). Nothing the binary reads chooses another.
+    let mut console = SystemConsole::new();
+    let mut runner = Runner {
+        clock: Clock::system(),
+        console: &mut console,
+        random: Random::system(),
+    };
     match cli.command {
         Command::Status { json } => {
             let document = status::fetch(&paths.agent_socket).await?;
@@ -59,7 +75,7 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
             let mut worst = wgmesh_host::doctor::worst(&findings);
             if let Ok(document) = &document {
                 for (status, line) in doctor::agent_findings(document) {
-                    writeln!(out, "agent [{status}]: {line}")?;
+                    writeln!(out, "agent [{status}]: {}", printable(&line))?;
                     worst = worst.max(status);
                 }
             }
@@ -78,8 +94,16 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
                 doctor::apply(&plan, out).await?;
             }
         }
-        Command::Admin(AdminCommand::Init(args)) => admin::init(paths, &args, out).await?,
-        Command::Admin(AdminCommand::Revoke(args)) => admin::revoke(paths, &args, out).await?,
+        Command::Join(args) => join::join(paths, &args, &mut runner, out).await?,
+        Command::Admin(AdminCommand::Init(args)) => admin::init(paths, &args, &mut runner, out).await?,
+        Command::Admin(AdminCommand::Invite(args)) => enrol::invite(paths, &args, &mut runner, out).await?,
+        Command::Admin(AdminCommand::Confirm(args)) => {
+            enrol::confirm(paths, &args, &mut runner, out).await?;
+        }
+        Command::Admin(AdminCommand::Revoke(args)) => admin::revoke(paths, &args, &mut runner, out).await?,
+        Command::Admin(AdminCommand::Node(NodeCommand::Set(args))) => {
+            admin::node_set(paths, &args, &mut runner, out).await?;
+        }
         Command::Admin(AdminCommand::Spoke(SpokeCommand::Add(args))) => {
             admin::spoke_add(paths, &args, out).await?;
         }
@@ -92,6 +116,15 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
         Command::Admin(AdminCommand::Spoke(SpokeCommand::Ls)) => {
             let document = status::fetch(&paths.agent_socket).await?;
             status::spokes(&document, out)?;
+        }
+        Command::Admin(AdminCommand::Policy(PolicyCommand::Check(args))) => {
+            policy::check(paths, &args, out).await?;
+        }
+        Command::Admin(AdminCommand::Policy(PolicyCommand::Plan(args))) => {
+            policy::plan(paths, &args, out).await?;
+        }
+        Command::Admin(AdminCommand::Policy(PolicyCommand::Apply(args))) => {
+            policy::apply(paths, &args, out).await?;
         }
     }
     Ok(ExitCode::SUCCESS)

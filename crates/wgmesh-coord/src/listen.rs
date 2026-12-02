@@ -8,7 +8,8 @@
 //! A socket is bound under a temporary name in its directory, given its mode and group, and then renamed
 //! to its final name, so that it is never reachable with the mode it was created with. The coordinator
 //! opens no IP socket at all; its unit sets `RestrictAddressFamilies=AF_UNIX`. The TCP control listener
-//! that the agent hands over in M2 is not taken yet (ISSUES #26).
+//! arrives from the agent on `agent.sock` ([`crate::handover`]) and goes to the [`ListenerSlot`] that
+//! [`serve`] is given for that socket.
 
 use std::fs;
 use std::io;
@@ -23,6 +24,7 @@ use wgmesh_proto::NoticeCode;
 use wgmesh_proto::wire::{self, Envelope, envelope::Msg};
 
 use crate::error::{ListenError, SessionError, chain};
+use crate::handover::ListenerSlot;
 use crate::service::StoreService;
 use crate::session::{self, SessionEnd, SessionLimits, SessionStats, Socket};
 
@@ -30,6 +32,9 @@ use crate::session::{self, SessionEnd, SessionLimits, SessionStats, Socket};
 pub const ADMIN_MODE: u32 = 0o660;
 /// The mode of `agent.sock`.
 pub const AGENT_MODE: u32 = 0o666;
+
+/// How many sessions the daemon serves on each local socket at once.
+pub const MAX_LOCAL_SESSIONS: usize = 32;
 
 /// How long sessions get to end on their own when the daemon stops, before they are aborted.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -124,6 +129,10 @@ fn temporary_name(path: &Path) -> PathBuf {
 /// Accepts clients of one socket until `stop` is set, serving each in a session of its own. Then gives the
 /// sessions [`SHUTDOWN_GRACE`] to end, aborts the rest, and returns.
 ///
+/// On the agent socket, `slot` is where the control listener the agent hands over goes: its sessions read
+/// with `recvmsg` ([`session::serve_unix`]). Without a slot, and on the admin socket, reads take no
+/// descriptor.
+///
 /// Nothing a client does ends the loop: a refused peer, a failed session or a failed `accept` is logged.
 pub async fn serve(
     listener: UnixListener,
@@ -131,6 +140,7 @@ pub async fn serve(
     store: StoreService,
     mut stop: watch::Receiver<bool>,
     limits: SessionLimits,
+    slot: Option<ListenerSlot>,
 ) {
     let mut sessions: JoinSet<Result<(SessionEnd, SessionStats), SessionError>> = JoinSet::new();
     let socket = spec.socket;
@@ -156,7 +166,8 @@ pub async fn serve(
                         refuse_overload(&stream, socket);
                         continue;
                     }
-                    sessions.spawn(session::serve(stream, socket, store.clone(), stop.clone(), limits));
+                    let (store, stop, slot) = (store.clone(), stop.clone(), slot.clone());
+                    sessions.spawn(session::serve_unix(stream, socket, store, stop, limits, slot));
                 }
             }
         }

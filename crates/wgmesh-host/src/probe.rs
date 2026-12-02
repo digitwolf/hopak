@@ -1,5 +1,6 @@
 //! Reading what `wgmesh doctor` judges (DESIGN.md section 15.5): sysctls and the kernel release under
-//! `/proc`, and the output of `ufw status` and `nft list table`. Nothing here writes anything.
+//! `/proc`, and the output of `ufw status` and `nft list table`. Nothing here writes anything; the agent's
+//! own forwarding flags are written by [`crate::Forwarding`], which reads them through a [`Proc`].
 //!
 //! The `/proc` reads are plain blocking file reads of a few bytes; a driver on the agent's runtime calls
 //! them from `spawn_blocking`. The programs are run as children under a time-out.
@@ -88,7 +89,7 @@ impl Proc {
 
     /// The file of a sysctl key. Each dot-separated part must be a plain name, so the path stays inside
     /// `sys`.
-    fn sysctl_path(&self, key: &str) -> Result<PathBuf, ProbeError> {
+    pub(crate) fn sysctl_path(&self, key: &str) -> Result<PathBuf, ProbeError> {
         let parts: Vec<&str> = key.split('.').collect();
         let plain = |part: &&str| {
             !part.is_empty()

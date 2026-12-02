@@ -60,6 +60,21 @@ impl Nft {
         self.run(&["-c", "-f", "-"], script.as_str()).await.map(drop)
     }
 
+    /// Removes table `inet wgmesh`, `nft delete table inet wgmesh`: `true` if it was there, `false` if
+    /// there was none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply`].
+    pub async fn remove_table(&self) -> Result<bool, NftError> {
+        let (family, name) = TABLE.split_once(' ').unwrap_or(("inet", TABLE));
+        match self.run(&["delete", "table", family, name], "").await {
+            Ok(_) => Ok(true),
+            Err(NftError::Failed { stderr, .. }) if stderr.contains("No such file or directory") => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The table as the kernel holds it, `nft list table inet wgmesh`, or `None` if there is none.
     ///
     /// # Errors

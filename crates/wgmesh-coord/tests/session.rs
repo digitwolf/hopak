@@ -317,6 +317,38 @@ async fn frames_the_server_cannot_read_are_skipped_and_the_session_goes_on() -> 
 }
 
 #[tokio::test]
+async fn a_control_listener_without_a_descriptor_is_refused_by_the_agent_socket_and_skipped_by_admin()
+-> TestResult {
+    let rig = Rig::new();
+    // A plain read receives no descriptor: on the agent socket the frame is answered with a notice.
+    let (mut agent, session) = rig.connect(Socket::Agent);
+    agent.send(Msg::ControlListener(wire::ControlListener {})).await;
+    assert!(notice_text(&agent.expect().await).contains("no descriptor"));
+    drop(agent);
+    assert_eq!(
+        session.await??,
+        (
+            SessionEnd::Closed,
+            SessionStats {
+                frames: 1,
+                ..SessionStats::default()
+            }
+        )
+    );
+    // The admin socket counts and skips it.
+    let (mut admin, session) = rig.connect(Socket::Admin);
+    admin.send(Msg::ControlListener(wire::ControlListener {})).await;
+    admin.send(Msg::Ping(wire::Ping {})).await;
+    assert_eq!(admin.expect().await, Msg::Pong(wire::Pong {}));
+    drop(admin);
+    let (end, stats) = session.await??;
+    assert_eq!(end, SessionEnd::Closed);
+    assert_eq!((stats.frames, stats.skipped), (2, 1));
+    rig.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_length_over_the_limit_ends_the_session_and_nothing_else() -> TestResult {
     let rig = Rig::new();
     let (mut client, session) = rig.connect(Socket::Agent);
@@ -485,5 +517,103 @@ async fn init_is_refused_on_the_agent_socket_and_a_malformed_one_with_a_notice()
     let _refused = notice_text(&admin.expect().await);
     assert_eq!(rig.service.snapshot().mesh_id(), None);
     rig.close().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_the_store_does_not_answer_ends_a_local_session_with_a_notice() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(db(dir.path()), now())?;
+    store.init_mesh(mesh(), anchor(), now())?;
+    // The owner never runs: every request waits for the service's second and is then told it timed out.
+    let (service, _owner) = StoreService::new(store, clock, Duration::from_secs(1));
+    let (stop, _) = watch::channel(false);
+    let limits = SessionLimits {
+        idle: Duration::from_secs(30),
+        write: WAIT,
+    };
+    // A submission, a publication and an update: the session ends after the first object it could not
+    // have judged, so the client reconciles again on its next session.
+    for request in [
+        submit(signed_roster(1)),
+        Msg::PublishRecord(wire::PublishRecord {
+            record: Some(signed_record(common::T0)),
+        }),
+        Msg::Update(wire::Update {
+            records: vec![signed_record(common::T0)],
+            ..wire::Update::default()
+        }),
+    ] {
+        let (client, server) = UnixStream::pair()?;
+        let session = tokio::spawn(session::serve(
+            server,
+            Socket::Agent,
+            service.clone(),
+            stop.subscribe(),
+            limits,
+        ));
+        let mut client = Client::new(client);
+        client.send(request).await;
+        let Msg::Notice(notice) = client.expect().await else {
+            panic!("the client is told the coordinator is busy");
+        };
+        assert_eq!((notice.code, notice.retry_after_s), (1, 1));
+        assert_eq!(client.next().await, None, "and the session ends");
+        assert_eq!(session.await??.0, SessionEnd::StoreUnavailable);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_be_written_is_told_and_the_local_session_goes_on() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(db(dir.path()), now())?;
+    store.init_mesh(mesh(), anchor(), now())?;
+    let verdict = store.submit_roster(signed_roster(1), wgmesh_coord::Origin::AdminSocket, now())?;
+    assert!(
+        matches!(verdict, wgmesh_coord::RosterVerdict::Stored { .. }),
+        "{verdict:?}"
+    );
+    // The record table goes from under the coordinator, so no record can be written.
+    rusqlite::Connection::open(db(dir.path()))?.execute_batch("DROP TABLE record")?;
+    let (service, owner) = StoreService::new(store, clock, WAIT);
+    let owner = tokio::spawn(owner.run());
+    let (stop, _) = watch::channel(false);
+    let (client, server) = UnixStream::pair()?;
+    let limits = SessionLimits {
+        idle: Duration::from_secs(30),
+        write: WAIT,
+    };
+    let session = tokio::spawn(session::serve(
+        server,
+        Socket::Agent,
+        service.clone(),
+        stop.subscribe(),
+        limits,
+    ));
+    let mut client = Client::new(client);
+    for request in [
+        Msg::PublishRecord(wire::PublishRecord {
+            record: Some(signed_record(common::T0)),
+        }),
+        Msg::Update(wire::Update {
+            records: vec![signed_record(common::T0)],
+            ..wire::Update::default()
+        }),
+    ] {
+        client.send(request).await;
+        let Msg::Notice(notice) = client.expect().await else {
+            panic!("the client is told the store cannot be written");
+        };
+        assert_eq!(notice.code, 2);
+    }
+    // A client sent away would be back at once: the session goes on.
+    client.send(Msg::Ping(wire::Ping {})).await;
+    assert_eq!(client.expect().await, Msg::Pong(wire::Pong {}));
+    drop(client);
+    assert_eq!(session.await??.0, SessionEnd::Closed);
+    stop.send_replace(true);
+    drop(service);
+    owner.await??;
     Ok(())
 }
