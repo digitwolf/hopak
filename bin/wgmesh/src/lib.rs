@@ -20,7 +20,9 @@
 //! | Print a stock spoke's configuration | [`stock::render`], [`stock::qr`] |
 //! | Keep the authority key and `last-signed` | [`authority::AdminDir`] |
 //! | Read the agent's status | [`status::fetch`], [`status::render`] |
+//! | Print the agent's timings and counts for Prometheus | [`metrics::prometheus`] |
 //! | Check the host and apply what it lacks | [`doctor`] |
+//! | A dashboard on the terminal, with the admin commands one key away | [`dash`] |
 //! | Print text another process wrote | [`untrusted::printable`] |
 //!
 //! # Guarantees
@@ -55,9 +57,11 @@ pub mod admin;
 pub mod args;
 pub mod authority;
 pub mod coord;
+pub mod dash;
 pub mod doctor;
 pub mod enrol;
 pub mod join;
+pub mod metrics;
 pub mod policy;
 pub mod roster;
 pub mod runner;

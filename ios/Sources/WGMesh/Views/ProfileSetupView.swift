@@ -210,7 +210,7 @@ struct ProfileMethodsPage: View {
             } header: {
                 Text("Bring in the profile")
             } footer: {
-                Text("On the hub, run sudo wgmesh admin spoke add with a name for this device. It prints the profile as a QR code and as text. Nothing is saved until you confirm.\n\nScanning is safest. Don’t send the profile by e-mail or chat: it holds this device’s private key.")
+                Text("On the hub, run sudo wgmesh admin device add with a name for this device. It prints the profile as a QR code and as text. Nothing is saved until you confirm.\n\nScanning is safest. Don’t send the profile by e-mail or chat: it holds this device’s private key.")
             }
 
             if let problem = flow.problem {

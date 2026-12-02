@@ -16,6 +16,7 @@ use crate::agent::{CacheFile, CacheStatus, Refusals, RosterFrom};
 use crate::cache::Generation;
 use crate::endpoints::first_endpoint;
 use crate::join::{Bootstrap, EnrolmentView, KeyInUse};
+use crate::metrics::Metrics;
 use crate::record::Ports;
 use crate::state::NodeKeys;
 use crate::text::hex;
@@ -78,6 +79,8 @@ pub(crate) struct View<'a> {
     pub(crate) next_expiry: Option<WallTime>,
     /// The wall clock.
     pub(crate) now: WallTime,
+    /// The agent's timings and counts (decision-log row 137).
+    pub(crate) metrics: &'a Metrics,
 }
 
 /// What the status shows of the forwarding flags (DESIGN.md sections 6.7 and 9.2).
@@ -292,6 +295,7 @@ pub(crate) fn render(view: &View<'_>) -> Value {
         },
         "gossip": gossip(view),
         "upgrade_required": state.map(|state| state.upgrade_required().map(|alarm| format!("{alarm:?}")).collect::<Vec<_>>()),
+        "metrics": view.metrics.to_json(),
         "now": view.now.as_secs(),
     })
 }

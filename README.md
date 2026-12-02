@@ -35,7 +35,7 @@ There is no iOS code yet, and no second node can join (M2).
 | `wgmesh-host` | Links up, addresses, routes under protocol 87, table `inet wgmesh` through `nft -f -`; a newcomer's bootstrap tunnel and its withdrawal; a gateway's forwarding flags on `wgm0` and `wgm-gw0`; the doctor's checks; the commands of `setup --ufw --nm`. | DNS (M2), pins (M3), the link monitor. |
 | `wgmesh-coord` | The coordinator: SQLite store, admin and agent sockets, distribution, the `Init` of `wgmesh admin init`, the control stream with enrolment and the listener hand-over (M2), its daemon and unit. | Backup and restore (M5). |
 | `wgmeshd` | The agent: keys, anchor, cache with its previous generation, spoke keys, its local socket, the stream to the coordinator on its own host or over the mesh, a newcomer's join and bootstrap tunnel (M2), the driver of both devices and the host, `sd_notify` and the watchdog, its unit; gossip of `Head`s on the in-band socket and peer sync on the sync port, with where each roster came from in `status` (M2). | `Probe` and `ProbeAck` with static and local candidates and static reselection (M2), DNS (M2), the path manager (M3). |
-| `wgmesh` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin spoke add \| renew \| rm \| ls`, `admin revoke`, `admin node set --spoke-endpoint`, `admin policy check \| plan \| apply`, `status [--json]`, `doctor`, `setup --ufw --nm`; the stock-app configuration as text and QR code; the stale-base check by the peers' `Head`s. | `node set` for roles, tags and static endpoints, `rekey`, `backup` and the rest of section 4.6. |
+| `wgmesh` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (DESIGN.md's spokes; `spoke` still works), `admin revoke`, `admin node set --device-endpoint`, `admin policy check \| plan \| apply`, `status [--json]`, `metrics`, `doctor`, `setup --ufw --nm`, `dash`; the stock-app configuration as text and QR code; the stale-base check by the peers' `Head`s. | `node set` for roles, tags and static endpoints, `rekey`, `backup` and the rest of section 4.6. |
 
 Not created yet: `wgmesh-engine`, the C ABI and the simulator of section 14 (`wgmesh-sim`). The join has an in-process simulation (`bin/wgmesh/tests/sim.rs`), and the milestones' exit criteria run in unprivileged namespaces (`tests/m1-netns.sh`, `tests/m2-netns.sh`) and in rootless Docker (`tests/docker/`).
 The interim star scripts still carry the phone until the cutover of section 15.1.
@@ -74,9 +74,38 @@ sudo systemctl enable --now wgmeshd.service wgmesh-coord.service
 sudo wgmesh admin init --name hub --endpoint home.example.net     # the port defaults to wgm-gw0's
 sudo wgmesh doctor
 sudo wgmesh setup --ufw --nm                                      # prints the commands, asks before running them
-sudo wgmesh admin spoke add phone-stock --lan-endpoint 192.0.2.10 # scan the QR code in the stock app
+sudo wgmesh admin device add my-phone --lan-endpoint 192.0.2.10  # scan the QR code in the WireGuard app
 sudo wgmesh status
+sudo wgmesh dash                                                  # the same on one screen, with the admin commands
 ```
+
+`wgmesh dash` is a terminal dashboard in Omarchy's Tokyo Night colours: the node, roster and coordinator, the
+members and devices with their handshakes and traffic, and the doctor's checks, asked again every two seconds.
+`space` opens a menu of every action; `a`, `r` and `x` add, renew and remove devices, `i`, `c` and `x` invite,
+confirm and remove members, `?` lists the keys and the words below. A tip line says what to do next, such as
+renewing a device that expires soon. Each change runs `wgmesh admin …` on the terminal, which asks for the
+passphrase as it does when typed, and the dashboard comes back when it is done.
+
+### Words, and tips for the first day
+
+- A **member** is a computer that runs wgmesh, such as the hub at home. A **device** is a phone, tablet or laptop
+  that connects through the hub with the WireGuard app, from a QR code; DESIGN.md calls it a spoke. The
+  **roster** is the signed list of both, and every change makes a new version of it.
+- Add your phone with `sudo wgmesh admin device add my-phone`, then in the WireGuard app tap **+**, choose
+  *Create from QR code* (iOS) or *Scan from QR code* (Android), and scan. The command prints these steps too.
+- Away from home the phone reaches the hub through your router: forward UDP port 51820 (or the `--gw-port` you
+  chose) to the hub. If the phone connects away but not at home, the router cannot loop back to its own public
+  address: add the device with `--lan-endpoint` and use the second QR code at home.
+- A device expires after 180 days unless you say otherwise. `sudo wgmesh admin device renew my-phone` lets it
+  connect for longer, and nothing changes on the phone. Lost a phone? `sudo wgmesh admin device rm my-phone`.
+- Every change asks for the passphrase you chose at `admin init`. Keep it, and a copy of
+  `/var/lib/wgmesh-admin/authority.key`, somewhere safe: without both, nothing can be changed again.
+- Not sure what is wrong? `sudo wgmesh doctor` checks the firewall, forwarding and IPv6, and says how to fix
+  what fails.
+- How fast is it? The dashboard's Performance tab (`5`) shows how long the agent's work takes: an apply and
+  its parts, saving the roster, the round trip to the coordinator. `sudo wgmesh metrics` prints the same in
+  Prometheus' text format, for example every minute into a node exporter's textfile collector. Nothing listens
+  for it and nothing leaves the computer.
 
 If `admin init` reports that the coordinator did not record the mesh (it was not running), it prints the
 `runuser -u wgmesh-coord -- wgmesh-coord init …` command that records it. Run that once the coordinator is
@@ -84,10 +113,10 @@ up, then `sudo systemctl restart wgmeshd` (the tunnels stay up): the agent gives
 it connects or its state changes, not when another process records the mesh. Run `wgmesh-coord init` as that user, never as root, or the database is
 root's and the service cannot write it.
 
-The configuration and its QR code are shown once; nothing keeps the spoke's private key. `wgmesh admin spoke
-rm phone-stock` cuts the spoke. Logs: `journalctl -u wgmeshd -u wgmesh-coord`. For the cutover from the interim
+The configuration and its QR code are shown once; nothing keeps the device's private key. `wgmesh admin device
+rm my-phone` cuts the device off. Logs: `journalctl -u wgmeshd -u wgmesh-coord`. For the cutover from the interim
 star and the cellular test, follow DESIGN.md section 15.1: drop the development port by removing the drop-in,
-restart `wgmeshd`, and issue a new spoke, since the QR code pins the port.
+restart `wgmeshd`, and add the device again, since the QR code pins the port.
 
 To run the namespace test of exit criteria 1 to 4 on any Linux machine with unprivileged user namespaces, as
 an ordinary user: `tests/m1-netns.sh`.

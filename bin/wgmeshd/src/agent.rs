@@ -68,6 +68,7 @@ use crate::error::{AgentError, CacheError, StateError};
 use crate::handover::{self, Bound, HandOver, Holder};
 use crate::join::{self, Bootstrap, Enrolment, InviteKeys, JoinPhase, KeyInUse};
 use crate::listen::{LocalCall, notice};
+use crate::metrics::{Count, Metrics, Step};
 use crate::notify::{self, Notifier};
 use crate::peer_sync::{Signer, Taken};
 use crate::peers::{KernelPeers, PeerNet};
@@ -334,6 +335,8 @@ struct CoordState {
     asked: Unanswered,
     /// `status` requests waiting for the answer to the last `Hello`.
     status_wait: Option<StatusWait>,
+    /// When the oldest `Hello` that has no answer yet was sent, for [`Step::CoordinatorHello`].
+    hello_sent: Option<Instant>,
     connected_at: Option<WallTime>,
     last_error: Option<String>,
     last_notice: Option<String>,
@@ -425,6 +428,8 @@ pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers> {
     resets: status::ResetLog,
     /// The in-band socket, the sync listener, the gossip and the sync sessions.
     peers: PeerState<P>,
+    /// How long the agent's steps take, and its counts (decision-log row 137).
+    metrics: Metrics,
 }
 
 /// Where a signed object came from, for the log, the refusal counters and `status` (decision-log row 131).
@@ -640,6 +645,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 heads_at: None,
                 asked: Unanswered::default(),
                 status_wait: None,
+                hello_sent: None,
                 connected_at: None,
                 last_error: None,
                 last_notice: None,
@@ -661,6 +667,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             roster_from,
             resets: status::ResetLog::default(),
             peers: PeerState::new(peers, mode, now),
+            metrics: Metrics::new(Instant::now()),
         };
         agent.publishing = agent.publishes();
         agent.follow_upstream();
@@ -847,6 +854,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             Ok(link) => {
                 self.coord.link = Some(link);
                 self.coord.asked.clear();
+                self.coord.hello_sent = None;
                 self.coord.connected_at = Some(self.wall());
                 self.coord.backoff = coord::MIN_BACKOFF;
                 self.handover.on_new_stream();
@@ -964,6 +972,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let sent = self.send(Msg::Hello(hello)).await;
         if sent {
             self.ask(Asked::Hello);
+            self.coord.hello_sent.get_or_insert_with(Instant::now);
         }
         sent
     }
@@ -994,6 +1003,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self.coord.heads = None;
         self.coord.heads_at = None;
         self.coord.asked.clear();
+        self.coord.hello_sent = None;
         let backoff = self.coord.backoff;
         self.coord.retry_at = Instant::now() + backoff + jitter(&self.random, backoff / 4);
         self.coord.backoff = backoff.saturating_mul(2).min(coord::MAX_BACKOFF);
@@ -1024,6 +1034,10 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                     }
                     Some(Asked::Record) => "the coordinator refused the node record",
                     Some(Asked::Hello) => {
+                        // A refusal is an answer too: the round trip ends here.
+                        if let Some(sent) = self.coord.hello_sent.take() {
+                            self.metrics.since(Step::CoordinatorHello, sent);
+                        }
                         self.hellos_answered();
                         "the coordinator refused the hello"
                     }
@@ -1066,6 +1080,9 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     /// send what they lack. Once every `Hello` sent is answered, the waiting `status` requests are due.
     async fn on_hello_answer(&mut self, hello: wire::Hello) {
         self.coord.asked.answered(Asked::Hello);
+        if let Some(sent) = self.coord.hello_sent.take() {
+            self.metrics.since(Step::CoordinatorHello, sent);
+        }
         if let Some(anchor) = self.anchor
             && !hello.mesh_id.is_empty()
             && hello.mesh_id.as_slice() != anchor.mesh.as_bytes()
@@ -1138,7 +1155,9 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             return (taken, Vec::new());
         }
         let before = (state.serial(), state.hash());
+        let started = Instant::now();
         let report = state.apply_batch(batch);
+        self.metrics.since(Step::Take, started);
         let after = (state.serial(), state.hash());
         let mut refusals = logged;
         for rejection in report.rosters.iter().filter_map(|outcome| outcome.as_ref().err()) {
@@ -1172,6 +1191,9 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             .count();
         taken.refused = report.refused();
         taken.changed = report.is_changed();
+        let changed = taken.rosters.saturating_add(taken.records);
+        self.metrics
+            .add(Count::ObjectsTaken, u64::try_from(changed).unwrap_or(u64::MAX));
         let records = report.records.iter().filter_map(|outcome| match outcome {
             Ok(Applied::Changed(change)) => Some(Signer::Record(change.node)),
             Ok(Applied::Unchanged) | Err(_) => None,
@@ -1400,6 +1422,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         if !self.cache.is_accepting() {
             return;
         }
+        let started = Instant::now();
         let bytes = match cache::encode(&state.save()) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1411,6 +1434,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let serial = state.serial();
         let dir = self.dir.clone();
         let written = tokio::task::spawn_blocking(move || cache::write(&dir, &bytes)).await;
+        self.metrics.since(Step::CacheWrite, started);
         let now = self.wall();
         let failed = match written {
             Ok(Ok(previous_kept)) => {
@@ -1427,6 +1451,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         };
         if let Some(text) = &failed {
             tracing::error!(error = text, "cache not written");
+            self.metrics.add(Count::CacheWriteFailed, 1);
         }
         self.cache_error = failed;
     }
@@ -1469,7 +1494,10 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let (Some(state), Some(builder)) = (self.state.as_ref(), self.builder.as_mut()) else {
             return;
         };
-        match builder.build(state, &self.psks, now) {
+        let started = Instant::now();
+        let built = builder.build(state, &self.psks, now);
+        self.metrics.since(Step::NetmapBuild, started);
+        match built {
             Ok((netmap, next)) => {
                 self.netmap_error = None;
                 self.next_expiry = next;
@@ -1483,10 +1511,11 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                     .map(|roster| FilterParams::new(roster.object().params(), self.ports.wg));
                 let keep = bootstrap.as_ref();
                 if let (Some(devices), Some(params)) = (self.devices.as_mut(), params) {
-                    match devices
+                    let outcome = devices
                         .apply_keeping(&netmap, &self.keys, self.ports, params, snapshot, keep)
-                        .await
-                    {
+                        .await;
+                    self.metrics.apply(started, devices.took(), outcome.as_ref().ok());
+                    match outcome {
                         Ok(applied) => {
                             self.wgm0 = Wgm0::Netmap {
                                 key: self.keys.mesh.public_key(),
@@ -1739,6 +1768,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
 
     async fn on_call(&mut self, call: LocalCall) {
         let LocalCall { request, reply } = call;
+        let started = Instant::now();
         let answer = match request.req {
             Some(Req::Init(init)) => self.init(&init).await,
             Some(Req::Fetch(_)) => self.fetch(),
@@ -1754,6 +1784,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             Some(Req::Join(join)) => self.join(join).await,
             None => notice("the agent knows no such request"),
         };
+        self.metrics.since(Step::LocalRequest, started);
         drop(reply.send(answer));
     }
 
@@ -1908,15 +1939,19 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let Some(state) = self.state.as_mut() else {
             return notice("this agent has no mesh yet: run wgmesh admin init");
         };
+        let started = Instant::now();
         let signed: Signed<Roster> = match Signed::from_wire(signed) {
             Ok(signed) => signed,
             Err(error) => return notice(&chain(&error).to_string()),
         };
         let before = (state.serial(), state.hash());
-        match state.apply_roster(signed) {
+        let applied = state.apply_roster(signed);
+        self.metrics.since(Step::Take, started);
+        match applied {
             Ok(applied) => {
                 let serial = state.serial().map_or(0, Serial::get);
                 if applied.is_changed() {
+                    self.metrics.add(Count::ObjectsTaken, 1);
                     if (state.serial(), state.hash()) != before {
                         let now = self.wall();
                         self.roster_from = Some(RosterFrom {
@@ -1991,6 +2026,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     }
 
     async fn status(&mut self) -> wire::LocalReply {
+        // The time this status took shows in the next one.
+        let started = Instant::now();
         let snapshots = match self.devices.as_mut() {
             Some(devices) => Some(devices.snapshots().await),
             None => None,
@@ -2025,10 +2062,11 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             gossip: self.gossip_view(),
             next_expiry: self.next_expiry,
             now: self.wall(),
+            metrics: &self.metrics,
         };
-        wire::LocalReply::from(Reply::Status(wire::LocalStatusReply {
-            json: status::render(&view).to_string(),
-        }))
+        let json = status::render(&view).to_string();
+        self.metrics.since(Step::Status, started);
+        wire::LocalReply::from(Reply::Status(wire::LocalStatusReply { json }))
     }
 }
 

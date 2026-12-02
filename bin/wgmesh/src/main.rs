@@ -13,7 +13,7 @@ use clap::Parser;
 use wgmesh::args::{AdminCommand, Cli, Command, NodeCommand, PolicyCommand, SpokeCommand};
 use wgmesh::runner::{self, Clock, Random, Runner, SystemConsole};
 use wgmesh::untrusted::printable;
-use wgmesh::{admin, doctor, enrol, join, policy, status};
+use wgmesh::{admin, dash, doctor, enrol, join, metrics, policy, status};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -24,6 +24,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The dashboard owns the terminal and the runtime, which it drives from a thread of its own.
+    if let Command::Dash(args) = cli.command {
+        return match dash::run(runtime, &cli.paths, args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("wgmesh: {}", printable(&format!("{error:#}")));
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut out = std::io::stdout().lock();
     let result = runtime.block_on(run(cli, &mut out));
     let _ = out.flush();
@@ -58,6 +68,10 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
             } else {
                 status::render(&document, out)?;
             }
+        }
+        Command::Metrics => {
+            let document = status::fetch(&paths.agent_socket).await?;
+            metrics::prometheus(&document, out)?;
         }
         Command::Doctor => {
             let document = status::fetch(&paths.agent_socket).await;
@@ -94,6 +108,8 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
                 doctor::apply(&plan, out).await?;
             }
         }
+        // `main` hands the dashboard the runtime before it gets here.
+        Command::Dash(_) => anyhow::bail!("wgmesh dash cannot run inside the runtime"),
         Command::Join(args) => join::join(paths, &args, &mut runner, out).await?,
         Command::Admin(AdminCommand::Init(args)) => admin::init(paths, &args, &mut runner, out).await?,
         Command::Admin(AdminCommand::Invite(args)) => enrol::invite(paths, &args, &mut runner, out).await?,

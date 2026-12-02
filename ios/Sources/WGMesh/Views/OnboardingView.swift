@@ -39,7 +39,7 @@ struct OnboardingView: View {
                     FeatureRow(
                         symbol: "terminal",
                         title: "Get a profile from your hub",
-                        text: "On the hub, run sudo wgmesh admin spoke add with a name for this \(device). "
+                        text: "On the hub, run sudo wgmesh admin device add with a name for this \(device). "
                             + "It prints a QR code and the same text."
                     )
                     FeatureRow(

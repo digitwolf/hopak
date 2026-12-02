@@ -1623,3 +1623,27 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 - A fix: in `Gossip::changed`, when the node's own state reaches a peer's claim and no sync with that peer
   runs, reset its failures and bring its next sync to at most `SYNC_PAUSE` later. Only signed state triggers
   it. The review ran it against the core tests only.
+
+## #79 The policy language says `kind:spoke` where the user's text says device
+
+- Found 2026-12-01 with the word device (DESIGN.md row 136). Touches `wgmesh-policy` and `bin/wgmesh`.
+- Every text a user reads says device for a spoke, but a policy file still selects them with `kind:spoke`
+  (`wgmesh admin policy check | plan | apply`, and `init`'s policy that `plan` prints). An owner who writes
+  `kind:device` gets an unknown-kind error.
+- A fix: accept `kind:device` as a second spelling of `kind:spoke` in the compiler, print `kind:device` where
+  the CLI shows a policy, and add a test that both spellings compile to the same rules. The roster and the
+  wire keep the word spoke.
+
+## #80 The coordinator measures nothing of its own
+
+- Found 2026-12-01 with the agent's metrics (DESIGN.md row 137). Touches `wgmesh-coord`, `wgmesh-proto`
+  (`control.proto` or `local.proto`) and `bin/wgmesh`.
+- The agent times its steps and `wgmesh metrics` prints them, but the coordinator's own work (the store owner's
+  queue wait and SQLite time per request kind, snapshot publishes, sessions open) has no number. The agent's
+  `coordinator_hello` round trip covers it from outside only, and only on the coordinator host: a member on
+  another node reaches the coordinator over the TCP control stream (`control.rs`), whose round trips are not
+  timed.
+- A fix: time the requests in `service.rs`'s owner task on Tokio's clock with the same buckets, answer a new
+  `CoordStatus` request on the admin socket with them, and have `wgmesh metrics` print them as
+  `wgmesh_coordinator_*` when the admin socket answers. The fuzz lockfiles move with any change of
+  `wgmesh-proto`.

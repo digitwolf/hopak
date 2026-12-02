@@ -147,7 +147,7 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
     };
     lines.push((cache_status, format!("cache: {cache}")));
     if let Some(error) = status["apply_error"].as_str() {
-        lines.push((Status::Fail, format!("devices: {error}")));
+        lines.push((Status::Fail, format!("interfaces: {error}")));
     }
     let forwarding = &status["forwarding"];
     if let Some(flag) = forwarding["refused"].as_str() {
@@ -155,7 +155,7 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
             Status::Fail,
             format!(
                 "forwarding: refused: the kernel has no {flag} (Linux 6.17 or later), so the agent sets no \
-                 forwarding flag; spokes reach past the gateway only as the host's own switches allow \
+                 forwarding flag; devices reach past the gateway only as the host's own switches allow \
                  (DESIGN.md section 6.7)"
             ),
         ));
@@ -175,11 +175,11 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
             let days = spoke["days_left"].as_u64().unwrap_or(0);
             lines.push((
                 Status::Warn,
-                format!("spoke {name}: {days} day(s) left: wgmesh admin spoke renew {name}"),
+                format!("device {name}: {days} day(s) left: renew it with wgmesh admin device renew {name}"),
             ));
         }
         if spoke["never_expires"] == Value::Bool(true) {
-            lines.push((Status::Info, format!("spoke {name}: never expires")));
+            lines.push((Status::Info, format!("device {name}: never expires")));
         }
     }
     lines
@@ -435,7 +435,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|(status, line)| *status == Status::Warn && line.contains("spoke renew phone-stock"))
+                .any(|(status, line)| *status == Status::Warn && line.contains("device renew phone-stock"))
         );
     }
 }

@@ -53,7 +53,7 @@ async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
     // spoke add: the roster to the agent, then its key, then the coordinator; the configuration last.
     let out = rig.spoke_add("phone-stock", Some("192.0.2.10")).await.unwrap();
     let agent_roster = position(&out, "agent: holds roster 2");
-    let agent_psk = position(&out, "agent: holds the preshared key of spoke 2");
+    let agent_psk = position(&out, "agent: holds the preshared key of device 2");
     let coord_roster = position(&out, "coordinator: holds roster 2");
     let config = position(&out, "[Interface]");
     assert!(
@@ -114,7 +114,7 @@ async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
     };
     admin::spoke_rm(&rig.paths, &args, &mut out).await.unwrap();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.contains("removed: spoke \"phone-stock\", node 2"), "{out}");
+    assert!(out.contains("removed: device \"phone-stock\", node 2"), "{out}");
     assert_eq!(rig.status().await["spokes"], Value::Array(Vec::new()));
     assert!(!psk_file.exists(), "the key of a removed spoke is deleted");
     assert_eq!(rig.coordinator_serial().await, 4);
@@ -123,7 +123,7 @@ async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
 
     // A new spoke never gets the removed id again.
     let out = rig.spoke_add("tablet", None).await.unwrap();
-    assert!(out.contains("agent: holds the preshared key of spoke 3"), "{out}");
+    assert!(out.contains("holds the preshared key of device 3"), "{out}");
 
     // revoke takes spokes too, and refuses the host itself.
     let mut out = Vec::new();
@@ -452,7 +452,7 @@ async fn init_with_the_coordinator_down_leaves_the_agent_with_its_roster_and_its
     );
     // A spoke needs the gateway's record; the agent has it without the coordinator.
     let out = rig.spoke_add("phone-stock", None).await.unwrap();
-    assert!(out.contains("agent: holds the preshared key of spoke 2"), "{out}");
+    assert!(out.contains("holds the preshared key of device 2"), "{out}");
     agent.stop().await;
 }
 
@@ -536,7 +536,7 @@ async fn a_roster_signed_here_that_the_agent_lost_is_handed_to_it_again_before_a
         sign: rig.sign(),
     };
     let err = admin::spoke_rm(&rig.paths, &args, &mut out).await.unwrap_err();
-    assert!(format!("{err:#}").contains("no spoke \"nobody\""), "{err:#}");
+    assert!(format!("{err:#}").contains("no device \"nobody\""), "{err:#}");
     let out = String::from_utf8(out).unwrap();
     assert!(
         out.contains("roster 2 was signed here and did not reach it"),
@@ -829,7 +829,7 @@ async fn node_set_moves_the_spoke_endpoint_that_spoke_add_prints_and_nothing_els
         let before = held_roster(&rig, authority).await;
         let out = node_set(&rig, "hub", given, false).await.unwrap();
         assert!(
-            out.contains(&format!("spoke endpoint of \"hub\": {old} -> {set}\n")),
+            out.contains(&format!("device address of \"hub\": {old} -> {set}\n")),
             "{given}: {out}"
         );
         let signed = position(&out, &format!("signed: roster {serial}\n"));
@@ -837,13 +837,13 @@ async fn node_set_moves_the_spoke_endpoint_that_spoke_add_prints_and_nothing_els
         let coordinator = position(&out, &format!("coordinator: holds roster {serial}\n"));
         let reminder = position(
             &out,
-            "Phones already configured keep their own Endpoint line (1 spoke(s) of \"hub\"",
+            "Devices added before keep their own Endpoint line (1 device(s) of \"hub\"",
         );
         assert!(
             signed < held && held < coordinator && coordinator < reminder,
             "{out}"
         );
-        assert!(out.contains(&format!("carry {set}.")), "{out}");
+        assert!(out.contains(&format!("get {set}.")), "{out}");
         let status = rig.status().await;
         assert_eq!(status["roster"]["serial"], serial, "{status}");
         assert_eq!(status["node"]["spoke_endpoint"], set, "{status}");
@@ -871,7 +871,7 @@ async fn node_set_of_the_value_the_roster_holds_signs_nothing() {
         let out = node_set(&rig, "hub", given, false).await.unwrap();
         assert!(
             out.contains(
-                "spoke endpoint of \"hub\": home.example.net:51820 in roster 1 already: nothing to sign\n"
+                "device address of \"hub\": home.example.net:51820 in roster 1 already: nothing to sign\n"
             ),
             "{given}: {out}"
         );
@@ -965,7 +965,7 @@ async fn node_set_changes_the_spoke_endpoint_of_a_gateway_member_alone() {
         .await
         .unwrap_err();
     assert!(
-        format!("{err:#}").contains("\"phone-stock\" is a spoke (node 2), not a member"),
+        format!("{err:#}").contains("\"phone-stock\" is a device (node 2), not a member"),
         "{err:#}"
     );
     let err = node_set(&rig, "nobody", "203.0.113.7", false).await.unwrap_err();
@@ -1045,15 +1045,15 @@ async fn node_set_changes_the_spoke_endpoint_of_a_gateway_member_alone() {
     let before = held_roster(&rig, authority).await;
     let out = node_set(&rig, "vps", "198.51.100.9:51820", true).await.unwrap();
     assert!(
-        out.contains("spoke endpoint of \"vps\": none -> 198.51.100.9:51820\n"),
+        out.contains("device address of \"vps\": none -> 198.51.100.9:51820\n"),
         "{out}"
     );
-    assert!(out.contains("(0 spoke(s) of \"vps\""), "{out}");
+    assert!(out.contains("(0 device(s) of \"vps\""), "{out}");
     let after = held_roster(&rig, authority).await;
     only_the_spoke_endpoint_changed(before, &after, 6, "198.51.100.9:51820");
     let out = node_set(&rig, "hub", "hub.example.org", true).await.unwrap();
     assert!(
-        out.contains("spoke endpoint of \"hub\": home.example.net:51820 -> hub.example.org:51820\n"),
+        out.contains("device address of \"hub\": home.example.net:51820 -> hub.example.org:51820\n"),
         "{out}"
     );
     let latest = held_roster(&rig, authority).await;
@@ -1083,7 +1083,7 @@ async fn a_spoke_endpoint_without_a_port_takes_the_port_of_wgm_gw0_from_the_reco
     );
     let out = node_set(&rig, "hub", "203.0.113.7", false).await.unwrap();
     assert!(
-        out.contains("spoke endpoint of \"hub\": home.example.net:51999 -> 203.0.113.7:51999\n"),
+        out.contains("device address of \"hub\": home.example.net:51999 -> 203.0.113.7:51999\n"),
         "{out}"
     );
     node_set(&rig, "hub", "203.0.113.7:51820", false).await.unwrap();

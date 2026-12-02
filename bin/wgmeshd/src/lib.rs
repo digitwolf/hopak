@@ -39,6 +39,7 @@
 //! | Keep the spokes' preshared keys | [`PskStore`] |
 //! | Sign the node's own record | [`record::sign`] |
 //! | Tell systemd the agent is ready, and ping its watchdog | [`Notifier`], [`notify::watchdog_interval`] |
+//! | Name and read the agent's timings and counts in its status | [`metrics::Step`], [`metrics::Count`] |
 //!
 //! # Guarantees
 //!
@@ -89,6 +90,7 @@ pub mod cache;
 pub mod control;
 pub mod listen;
 pub mod local;
+pub mod metrics;
 pub mod notify;
 pub mod peers;
 pub mod record;
@@ -97,7 +99,7 @@ pub mod text;
 pub use agent::{Agent, AgentConfig, AgentFiles, CacheStatus, WallClock, wall_now};
 pub use control::{Connector, ControlTarget, TcpConnector};
 pub use coord::LinkError;
-pub use devices::{Applied, Devices};
+pub use devices::{Applied, Devices, Took};
 pub use error::{AgentError, CacheError, JoinError, LocalError, PskError, StateError};
 pub use files::{DIR_MODE, FILE_MODE};
 pub use join::{JOIN_CLOCK_MARGIN, LAST_CALL, REDEMPTION_HOLD, join_deadline};

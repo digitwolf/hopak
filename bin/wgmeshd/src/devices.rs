@@ -413,12 +413,25 @@ pub struct Applied {
     pub host_changed: bool,
 }
 
+/// How long the steps of the last [`Devices::apply`] took; `None` for a step it did not reach.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Took {
+    /// `wgm0` brought to the netmap.
+    pub mesh: Option<std::time::Duration>,
+    /// `wgm-gw0` brought to the netmap.
+    pub gateway: Option<std::time::Duration>,
+    /// The host adapter's apply.
+    pub host: Option<std::time::Duration>,
+}
+
 /// The kernel devices and the host adapter.
 #[derive(Debug)]
 pub struct Devices {
     mesh: Slot,
     gateway: Slot,
     host: LinuxHost,
+    /// How long the steps of the last apply took (decision-log row 137).
+    took: Took,
     /// The host adapter's netlink connection, which runs until the host is dropped.
     connection: tokio::task::JoinHandle<()>,
 }
@@ -437,8 +450,14 @@ impl Devices {
             mesh: Slot::open(DeviceId::Mesh)?,
             gateway: Slot::open(DeviceId::Gateway)?,
             host,
+            took: Took::default(),
             connection: tokio::spawn(connection),
         })
+    }
+
+    /// How long the steps of the last [`Self::apply`] took, for the agent's metrics.
+    pub fn took(&self) -> Took {
+        self.took
     }
 
     /// Brings both devices and the host to `netmap`. With `snapshot`, each device is read first, so that
@@ -473,6 +492,8 @@ impl Devices {
         keep: Option<&Bootstrap>,
     ) -> Result<Applied, DeviceError> {
         let mut applied = Applied::default();
+        self.took = Took::default();
+        let started = tokio::time::Instant::now();
         let mesh = self
             .mesh
             .apply(
@@ -483,21 +504,23 @@ impl Devices {
                 keep.map(|plan| &plan.peer),
             )
             .await;
+        let between = tokio::time::Instant::now();
+        self.took.mesh = Some(between.saturating_duration_since(started));
         let gateway = self
             .gateway
             .apply(netmap, &keys.gateway, ports.gw, snapshot, None)
             .await;
+        let host_started = tokio::time::Instant::now();
+        self.took.gateway = Some(host_started.saturating_duration_since(between));
         let failed = |device| move |source| DeviceError::Device { device, source };
         applied.ops = [
             mesh.map_err(failed(DeviceId::Mesh))?,
             gateway.map_err(failed(DeviceId::Gateway))?,
         ];
         let state = host_state(netmap, params, keep.filter(|_| self.mesh.kept.is_some()));
-        let report = self
-            .host
-            .apply(&state)
-            .await
-            .map_err(|source| DeviceError::Host { source })?;
+        let report = self.host.apply(&state).await;
+        self.took.host = Some(tokio::time::Instant::now().saturating_duration_since(host_started));
+        let report = report.map_err(|source| DeviceError::Host { source })?;
         applied.host_changed = !report.is_empty();
         Ok(applied)
     }

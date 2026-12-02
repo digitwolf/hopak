@@ -73,7 +73,7 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     } else {
         writeln!(
             out,
-            "roster: serial {}, {} member(s), {} spoke(s), mesh4 {}, MTU {}",
+            "roster: version {}, {} member(s), {} device(s), mesh4 {}, MTU {}",
             text(&roster["serial"]),
             text(&roster["members"]),
             text(&roster["spokes"]),
@@ -100,7 +100,7 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         writeln!(out, "netmap: {}", text(error))?;
     }
     if !status["apply_error"].is_null() {
-        writeln!(out, "devices: {}", text(&status["apply_error"]))?;
+        writeln!(out, "interfaces: {}", text(&status["apply_error"]))?;
     }
     forwarding(&status["forwarding"], now, out)?;
     for device in status["devices"].as_array().into_iter().flatten() {
@@ -123,7 +123,11 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
             writeln!(
                 out,
                 "  {} {} (node {}): endpoint {}, handshake {} s ago, rx {} tx {}{visible}",
-                text(&peer["kind"]),
+                // A spoke is a device where a user reads it (decision-log row 136).
+                match peer["kind"].as_str() {
+                    Some("spoke") => "device".to_owned(),
+                    _ => text(&peer["kind"]),
+                },
                 text(&peer["name"]),
                 text(&peer["node_id"]),
                 text(&peer["endpoint"]),
@@ -427,31 +431,45 @@ fn cache_line(cache: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<(
     Ok(())
 }
 
-/// The spokes: name, node, standing, expiry and renewals; those near expiry or never expiring are flagged.
+/// The spokes, called devices (decision-log row 136): name, node, standing, expiry and renewals; those near
+/// expiry or never expiring are flagged, with the command that renews them.
 pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     let spokes = status["spokes"].as_array().map_or(&[][..], Vec::as_slice);
     if spokes.is_empty() {
-        writeln!(out, "spokes: none")?;
+        writeln!(
+            out,
+            "devices: none (add a phone, tablet or laptop: sudo wgmesh admin device add NAME)"
+        )?;
         return Ok(());
     }
-    writeln!(out, "spokes:")?;
+    writeln!(out, "devices:")?;
+    let yes_no = |value: &Value| if *value == Value::Bool(true) { "yes" } else { "no" };
     for spoke in spokes {
+        let name = text(&spoke["name"]);
         let expiry = if spoke["never_expires"] == Value::Bool(true) {
-            "never expires (flagged)".to_owned()
+            format!("never expires: give it one with wgmesh admin device renew {name} --expires 180d")
         } else if spoke["expiry_soon"] == Value::Bool(true) {
-            format!("{} day(s) left: renew it", text(&spoke["days_left"]))
+            format!(
+                "{} day(s) left: renew it with wgmesh admin device renew {name}",
+                text(&spoke["days_left"])
+            )
+        } else if spoke["days_left"].is_null() {
+            format!("expired: renew it with wgmesh admin device renew {name}")
         } else {
             format!("{} day(s) left", text(&spoke["days_left"]))
         };
+        let standing = match spoke["standing"].as_str() {
+            Some("lapsed") => "expired".to_owned(),
+            _ => text(&spoke["standing"]),
+        };
         writeln!(
             out,
-            "  {} (node {}): {}, {expiry}, renewed {} time(s), key held: {}, installed: {}",
-            text(&spoke["name"]),
+            "  {name} (node {}): {standing}, {expiry}, renewed {} time(s), preshared key held: {}, on this \
+             hub: {}",
             text(&spoke["node_id"]),
-            text(&spoke["standing"]),
             text(&spoke["renewals"]),
-            text(&spoke["psk_held"]),
-            text(&spoke["installed"])
+            yes_no(&spoke["psk_held"]),
+            yes_no(&spoke["installed"])
         )?;
     }
     Ok(())

@@ -297,10 +297,12 @@ pub fn renew_spoke(message: &mut wire::Roster, name: &str, not_after: u64) -> an
         .spokes
         .iter_mut()
         .find(|spoke| spoke.name == name)
-        .with_context(|| format!("the roster lists no spoke {name:?}"))?;
+        .with_context(|| {
+            format!("the roster lists no device {name:?}: `wgmesh admin device ls` lists them")
+        })?;
     spoke.not_after = not_after;
     spoke.renewals = spoke.renewals.saturating_add(1);
-    NodeId::try_from(spoke.node_id).context("the spoke's node id")
+    NodeId::try_from(spoke.node_id).context("the device's node id")
 }
 
 /// Sets the `spoke_endpoint` of member `node` and leaves every other field of the roster as it is
@@ -344,7 +346,7 @@ pub fn remove(
     for name in names {
         if let Some(position) = message.spokes.iter().position(|spoke| &spoke.name == name) {
             let spoke = message.spokes.remove(position);
-            let node = NodeId::try_from(spoke.node_id).context("the spoke's node id")?;
+            let node = NodeId::try_from(spoke.node_id).context("the device's node id")?;
             removed.push((spoke.name, node, Removed::Spoke));
         } else if let Some(position) = message.members.iter().position(|member| &member.name == name) {
             if message.members.get(position).map(|member| member.node_id) == Some(u32::from(me)) {
@@ -358,7 +360,7 @@ pub fn remove(
             let node = NodeId::try_from(invite.node_id).context("the invite's node id")?;
             removed.push((invite.name, node, Removed::Invite));
         } else {
-            bail!("the roster lists no member, spoke or invite {name:?}");
+            bail!("the roster lists no member, device or invite {name:?}: `wgmesh status` lists them");
         }
     }
     for (_, node, _) in &removed {

@@ -893,7 +893,7 @@ pub async fn init(
     admin.record_signed(serial, roster_hash(&roster), &signed)?;
     writeln!(
         out,
-        "signed: roster {serial}: mesh4 {mesh4}, hub {:?} with every role, spokes reach it at {endpoint}",
+        "signed: roster {serial}: mesh4 {mesh4}, hub {:?} with every role, devices reach it at {endpoint}",
         args.name
     )?;
     hand_to_agent(&mut agent, &signed, serial).await?;
@@ -1022,10 +1022,9 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
         .member(me)
         .filter(|member| member.roles().contains(Roles::GATEWAY))
         .context("this host is no gateway; the split flow for a gateway elsewhere is not in milestone 1")?;
-    let spoke_endpoint = gateway
-        .spoke_endpoint()
-        .cloned()
-        .context("this gateway has no spoke endpoint in the roster")?;
+    let spoke_endpoint = gateway.spoke_endpoint().cloned().context(
+        "this gateway has no address for devices in the roster: set one with wgmesh admin node set",
+    )?;
     let record = session
         .base
         .state()
@@ -1037,7 +1036,7 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
         .context("this gateway's record has no gateway key")?;
     let node = roster::next_node_id(base)?;
     let plan = base.address_plan();
-    let (v4, v6) = plan.app(node).context("the spoke's addresses")?;
+    let (v4, v6) = plan.app(node).context("the device's addresses")?;
     let mtu = base.params().mtu();
 
     let private_key = if args.pubkey.is_some() {
@@ -1048,7 +1047,7 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
     let key: WgPublicKey = match (&private_key, args.pubkey) {
         (Some(private_key), _) => private_key.public_key(),
         (None, Some(key)) => key,
-        (None, None) => bail!("no key for the spoke"),
+        (None, None) => bail!("no key for the device"),
     };
     let psk = new_psk()?;
     let not_after = roster::not_after(args.expires, session.clock.now())?;
@@ -1063,17 +1062,20 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
     roster::add_spoke(&mut message, node, &args.name, key, me, commit, not_after);
     let (roster, signed) = session.sign_and_hand(message, out).await?;
     hand_psk(&mut session.agent, node, &psk).await?;
-    writeln!(out, "agent: holds the preshared key of spoke {node}")?;
+    writeln!(out, "agent: holds the preshared key of device {node}")?;
     session.finish(paths, &signed, roster.serial(), out).await?;
 
     writeln!(
         out,
-        "\nspoke {:?}: node {node}, {v4} and {v6}, {}",
+        "\ndevice {:?}: node {node}, {v4} and {v6}, {}",
         args.name,
         expiry_text(not_after)
     )?;
     print_reach(&roster, node, out)?;
+    // The port the router forwards is the one in the configuration, which may differ from wgm-gw0's.
+    let outside = spoke_endpoint.port();
     let mut endpoints = vec![("", spoke_endpoint)];
+    let home = lan.is_some();
     endpoints.extend(lan.map(|lan| (" for the home network", lan)));
     for (which, endpoint) in &endpoints {
         let config = StockConfig {
@@ -1088,7 +1090,47 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
         };
         print_config(&config, which, out)?;
     }
+    print_next_steps(&args.name, (outside, gw.port()), home, out)?;
     // The private key and the preshared key are wiped when they go out of scope here.
+    Ok(())
+}
+
+/// What to do on the device after `admin device add`, for a person who has not done it before. `ports` are
+/// the port of the configuration's endpoint, which the router forwards, and the one `wgm-gw0` listens on.
+fn print_next_steps(name: &str, ports: (u16, u16), lan: bool, out: &mut impl Write) -> anyhow::Result<()> {
+    writeln!(out, "Next, on the device:")?;
+    writeln!(
+        out,
+        "  1. In the WireGuard app tap +, then \"Create from QR code\" (iOS) or \"Scan from QR code\" \
+         (Android), and scan the code above."
+    )?;
+    writeln!(out, "  2. Give the tunnel a name and switch it on.")?;
+    if lan {
+        writeln!(
+            out,
+            "  3. Add the second code too, as another tunnel: use it at home, and the first one away."
+        )?;
+    }
+    writeln!(out, "Tips:")?;
+    let (outside, listen) = ports;
+    let to = if outside == listen {
+        String::new()
+    } else {
+        format!(", to its UDP port {listen}")
+    };
+    writeln!(
+        out,
+        "  - Away from home, your router must forward UDP port {outside} to this computer{to}."
+    )?;
+    writeln!(
+        out,
+        "  - `sudo wgmesh status` or `sudo wgmesh dash` shows when {:?} last connected.",
+        printable(name)
+    )?;
+    writeln!(
+        out,
+        "  - The codes hold the device's private key: don't photograph them or send them by mail or chat."
+    )?;
     Ok(())
 }
 
@@ -1150,7 +1192,7 @@ fn print_config(config: &StockConfig<'_>, which: &str, out: &mut impl Write) -> 
 /// A new WireGuard key from the operating system's random source.
 fn new_wg_key() -> anyhow::Result<WgSecretKey> {
     let mut bytes = [0_u8; 32];
-    random(&mut bytes, "the spoke's key")?;
+    random(&mut bytes, "the device's key")?;
     let key = WgSecretKey::from_bytes(&bytes);
     bytes.zeroize();
     Ok(key)
@@ -1159,7 +1201,7 @@ fn new_wg_key() -> anyhow::Result<WgSecretKey> {
 /// A new preshared key from the operating system's random source.
 fn new_psk() -> anyhow::Result<Psk> {
     let mut bytes = [0_u8; 32];
-    random(&mut bytes, "the spoke's preshared key")?;
+    random(&mut bytes, "the device's preshared key")?;
     let psk = Psk::from_bytes(&bytes);
     bytes.zeroize();
     Ok(psk)
@@ -1184,7 +1226,7 @@ pub async fn spoke_renew(paths: &Paths, args: &SpokeRenewArgs, out: &mut impl Wr
     let (roster, signed) = session.sign_and_hand(message, out).await?;
     writeln!(
         out,
-        "spoke {:?} (node {node}) {}",
+        "device {:?} (node {node}) {}; nothing changes on the device",
         args.name,
         expiry_text(not_after)
     )?;
@@ -1197,13 +1239,19 @@ pub async fn spoke_rm(paths: &Paths, args: &SpokeRmArgs, out: &mut impl Write) -
     let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
     session.fresh_enough(&args.sign)?;
     if session.base.roster().spoke_by_name(&args.name).is_none() {
-        bail!("the roster lists no spoke {:?}", args.name);
+        bail!(
+            "the roster lists no device {:?}: `wgmesh admin device ls` lists them",
+            args.name
+        );
     }
     let mut message = session.base.message()?;
     let removed = roster::remove(&mut message, std::slice::from_ref(&args.name), session.me)?;
     let (roster, signed) = session.sign_and_hand(message, out).await?;
     for (name, node, _) in removed {
-        writeln!(out, "removed: spoke {name:?}, node {node}, never issued again")?;
+        writeln!(
+            out,
+            "removed: device {name:?}, node {node}: it can't connect any more"
+        )?;
     }
     session.finish(paths, &signed, roster.serial(), out).await?;
     Ok(())
@@ -1224,7 +1272,7 @@ pub async fn node_set(
 ) -> anyhow::Result<()> {
     let name = &args.name;
     let Some(text) = args.spoke_endpoint.as_deref() else {
-        bail!("nothing to change for {name:?}: give --spoke-endpoint");
+        bail!("nothing to change for {name:?}: give --device-endpoint");
     };
     // A typo is refused before the passphrase is asked for. The stand-in port only completes the text: the
     // host is judged alike whatever the port.
@@ -1257,7 +1305,7 @@ pub async fn node_set(
     if old.as_ref() == Some(&new) {
         writeln!(
             out,
-            "spoke endpoint of {name:?}: {new} in roster {serial} already: nothing to sign"
+            "device address of {name:?}: {new} in roster {serial} already: nothing to sign"
         )?;
         return Ok(());
     }
@@ -1271,13 +1319,13 @@ pub async fn node_set(
     roster::set_spoke_endpoint(&mut message, node, &new)?;
     let (roster, signed) = session.sign_and_hand(message, out).await?;
     let old = old.map_or_else(|| "none".to_owned(), |old| old.to_string());
-    writeln!(out, "spoke endpoint of {name:?}: {old} -> {new}")?;
+    writeln!(out, "device address of {name:?}: {old} -> {new}")?;
     session.finish(paths, &signed, roster.serial(), out).await?;
     writeln!(
         out,
-        "\nPhones already configured keep their own Endpoint line ({spokes} spoke(s) of {name:?} were added \
-         before this change): only configurations made from now on, by wgmesh admin spoke add or a QR code \
-         issued again, carry {new}. To move a phone now, edit the Endpoint of its tunnel in the app."
+        "\nDevices added before keep their own Endpoint line ({spokes} device(s) of {name:?} were added \
+         before this change): only devices added from now on, by wgmesh admin device add, get {new}. \
+         To move a device now, edit the Endpoint of its tunnel in the WireGuard app."
     )?;
     Ok(())
 }
@@ -1290,22 +1338,22 @@ fn gateway_member<'a>(roster: &'a Roster, name: &str) -> anyhow::Result<&'a Memb
             return Ok(member);
         }
         bail!(
-            "{name:?} (node {}) has no gateway role, and only a gateway has a spoke endpoint (DESIGN.md \
-             section 13.2): nothing was signed",
+            "{name:?} (node {}) has no gateway role, and only a gateway has an address for devices \
+             (DESIGN.md section 13.2): nothing was signed",
             member.node_id()
         );
     }
     if let Some(spoke) = roster.spoke_by_name(name) {
         bail!(
-            "{name:?} is a spoke (node {}), not a member: only a gateway member has a spoke endpoint; \
-             nothing was signed",
+            "{name:?} is a device (node {}), not a member: only a gateway member has an address for \
+             devices; nothing was signed",
             spoke.node_id()
         );
     }
     if let Some(invite) = roster.invite_by_name(name) {
         bail!(
-            "{name:?} is an invite (node {}), not a member yet: only a gateway member has a spoke endpoint; \
-             nothing was signed",
+            "{name:?} is an invite (node {}), not a member yet: only a gateway member has an address for \
+             devices; nothing was signed",
             invite.node_id()
         );
     }

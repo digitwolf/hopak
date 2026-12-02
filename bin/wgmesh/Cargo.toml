@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "wgmesh: the command line (admin init, invite, confirm, spoke, revoke and policy; join, status, doctor, setup)"
+description = "wgmesh: the command line (admin init, invite, confirm, device, revoke and policy; join, status, metrics, doctor, setup, dash)"
 
 # The library holds the commands, so that the tests can run them against an agent and a coordinator of their
 # own; `main` parses the arguments and calls it.
@@ -22,12 +22,14 @@ clap.workspace = true
 getrandom.workspace = true
 prost.workspace = true
 qrcode.workspace = true
+ratatui.workspace = true
 # `process`: keeping the commands that hold a secret out of core dumps (`runner::no_core_dumps`).
 rustix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 # The plan hash of `admin policy` (DESIGN.md section 8.2).
 sha2.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"] }
+# `signal`: `dash` keeps the interrupt that ends a command it runs from ending the dashboard too.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
 wgmesh-core.workspace = true
 wgmesh-host.workspace = true
 wgmesh-policy.workspace = true

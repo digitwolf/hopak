@@ -129,11 +129,11 @@ struct SettingsView: View {
     @ViewBuilder
     private var profileFooter: some View {
         if model.profile != nil {
-            Text("Use your hub’s name as the endpoint if its address changes, for example a dynamic DNS name. The private key is kept only in the tunnel extension’s Keychain on this device; wgmesh never shows it. To move to a new profile, run sudo wgmesh admin spoke add on the hub again and replace this one.")
+            Text("Use your hub’s name as the endpoint if its address changes, for example a dynamic DNS name. The private key is kept only in the tunnel extension’s Keychain on this device; wgmesh never shows it. To move to a new profile, run sudo wgmesh admin device add on the hub again and replace this one.")
         } else if let removal = model.removal {
             Text(Self.removalText(removal))
         } else {
-            Text("Run sudo wgmesh admin spoke add on your hub, then scan, paste or import the profile it prints.")
+            Text("Run sudo wgmesh admin device add on your hub, then scan, paste or import the profile it prints.")
         }
     }
 
@@ -299,7 +299,7 @@ struct SettingsView: View {
 
     private var buildSection: some View {
         Section("This build") {
-            Text("wgmesh runs WireGuard in its tunnel extension and connects this \(UIDevice.current.localizedModel) to your hub’s gateway as a spoke, from the profile the hub prints, like the WireGuard app does.")
+            Text("wgmesh runs WireGuard in its tunnel extension and connects this \(UIDevice.current.localizedModel) to your hub as one of its devices, from the profile the hub prints, like the WireGuard app does.")
             Text("It reaches the hub, and other devices in your mesh only where the hub forwards to them.")
             KeyValueRow("Version", model.launch.versionText)
             KeyValueRow("iOS", UIDevice.current.systemVersion)

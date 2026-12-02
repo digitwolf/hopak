@@ -244,7 +244,7 @@ enum ProfileParser {
 
     /// For a text that doesn't start like a profile at all, such as another QR code.
     static let notAProfile = "This isn’t a WireGuard profile. Use the code or text the hub printed with "
-        + "wgmesh admin spoke add."
+        + "wgmesh admin device add."
 
     static func parse(_ text: String) -> Result<SpokeProfile, ProfileProblem> {
         var draft = Draft()

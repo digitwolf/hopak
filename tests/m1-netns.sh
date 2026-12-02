@@ -18,9 +18,12 @@
 #   4. a spoke entry forged into coord.db, a roster row without a valid authority signature, is rejected and
 #      logged by the coordinator and reaches no agent (criterion 4).
 #
-# Needs: util-linux `unshare` and `nsenter`, iproute2 `ip`, nftables `nft`, iputils `ping`, python3 with its
-# sqlite3 module, unprivileged user namespaces, and the wireguard module (loaded when a WireGuard link is
-# first created anywhere). Builds the release binaries first, outside the namespace, which has no network.
+# Between criteria 1 and 2 it also runs `wgmesh dash` on a terminal of its own (util-linux `script`), and after
+# criterion 3 `wgmesh metrics`, whose timings of the kernel agent's steps it prints as a baseline.
+#
+# Needs: util-linux `unshare`, `nsenter` and `script`, iproute2 `ip`, nftables `nft`, iputils `ping`, python3
+# with its sqlite3 module, unprivileged user namespaces, and the wireguard module (loaded when a WireGuard link
+# is first created anywhere). Builds the release binaries first, outside the namespace, which has no network.
 #
 # Usage: tests/m1-netns.sh            prints one PASS or FAIL line per check; exit status 1 on any FAIL.
 #        KEEP=1 tests/m1-netns.sh     keeps the work directory with the logs.
@@ -115,7 +118,7 @@ start_agent
 cli admin init --name hub --endpoint 192.0.2.1 --passphrase-file "$work/passphrase" >"$work/init.out"
 sed 's/^/      init: /' "$work/init.out"
 cli admin spoke add phone-stock --passphrase-file "$work/passphrase" >"$work/spoke-add.out"
-grep -E '^(base|signed|agent|coordinator|peers|spoke|it reaches)' "$work/spoke-add.out" | sed 's/^/      spoke add: /'
+grep -E '^(base|signed|agent|coordinator|peers|device|it reaches)' "$work/spoke-add.out" | sed 's/^/      spoke add: /'
 # The configuration, from its first line to its last, exactly as printed for the app.
 sed -n '/^\[Interface\]$/,/^PersistentKeepalive = 25$/p' "$work/spoke-add.out" | head -n 11 >"$work/phone.conf"
 note "configuration: $(grep -c . "$work/phone.conf") lines, $(grep -c '^PrivateKey' "$work/phone.conf") private key"
@@ -147,6 +150,20 @@ if phone ping -c 3 -W 2 "$hub_v4" >"$work/ping1.out" 2>&1 && phone ping -c 3 -W 
     pass "criterion 1: the stock spoke handshakes (wgm-gw0 handshake ages $age s) and pings $hub_v4 and $hub_v6"
 else
     fail "criterion 1: no ping from the spoke to $hub_v4 / $hub_v6"; cat "$work/ping1.out"
+fi
+
+# ----- the dashboard -----
+# `wgmesh dash` on a terminal of its own (script(1)) against this agent: its spokes tab shows the stock spoke
+# that just handshook, and q gives the terminal back (DESIGN.md row 134). Not one of the exit criteria.
+dash=$(printf '%q ' "$bin/wgmesh" --agent-socket "$agent_run/agent.sock" --coord-socket "$coord_run/admin.sock" \
+    --admin-dir "$work/admin" dash)
+if { sleep 3; printf 3; sleep 2; printf q; sleep 1; } |
+    script -qfec "stty cols 140 rows 40; exec $dash" "$work/dash.typescript" >/dev/null 2>&1 &&
+    grep -aq 'phone-stock' "$work/dash.typescript" && grep -aq 'active' "$work/dash.typescript" &&
+    grep -aqF $'\e[?1049l' "$work/dash.typescript"; then
+    pass "dashboard: wgmesh dash draws the spoke from the kernel agent's status and gives the terminal back on q"
+else
+    fail "dashboard: wgmesh dash on a terminal"; tail -c 3000 "$work/dash.typescript" | cat -v
 fi
 
 # ----- criterion 2 -----
@@ -212,6 +229,40 @@ if python3 -c "import sys; sys.exit(0 if $last - $before <= 2.0 else 1)" && [ "$
     pass "criterion 3: spoke rm took $took s; the last reply came $cut s after it started; wgm-gw0 holds $peers peers"
 else
     fail "criterion 3: last reply $cut s after spoke rm started (took $took s), wgm-gw0 peers $peers"
+fi
+
+# ----- the agent's timings -----
+# `wgmesh metrics` against the kernel agent (DESIGN.md row 137). Since its restart in criterion 2 it has brought
+# real devices, addresses, routes and the nft table to the roster, so each step of an apply has a count and a
+# duration; the line prints them as a baseline. Not one of the exit criteria.
+cli metrics >"$work/metrics.prom"
+step_count() { sed -n "s/^wgmesh_agent_step_seconds_count{step=\"$1\"} //p" "$work/metrics.prom"; }
+baseline=$(python3 - "$work/metrics.prom" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+def series(name):
+    return {m.group(1): float(m.group(2))
+            for m in re.finditer(r'^%s\{step="([a-z_]+)"\} (\S+)$' % name, text, re.M)}
+count, total, longest = (series("wgmesh_agent_step_seconds_count"), series("wgmesh_agent_step_seconds_sum"),
+                         series("wgmesh_agent_step_max_seconds"))
+parts = []
+for step in ["apply", "netmap_build", "mesh_device", "gateway_device", "host", "take", "cache_write", "status",
+             "coordinator_hello"]:
+    n = int(count.get(step, 0))
+    if n:
+        parts.append("%s %dx mean %.1f ms max %.1f ms" % (step, n, total[step] / n * 1000, longest[step] * 1000))
+print("; ".join(parts))
+PY
+)
+ok=1
+for step in apply netmap_build mesh_device gateway_device host take cache_write; do
+    [ "$(step_count "$step")" -gt 0 ] 2>/dev/null || ok=0
+done
+if [ "$ok" = 1 ] && grep -q '^wgmesh_interface_peers{interface="wgm-gw0"} 0$' "$work/metrics.prom" \
+    && ! grep -v '^#' "$work/metrics.prom" | grep -q 'phone-stock'; then
+    pass "metrics: wgmesh metrics times the kernel agent's steps, with no device name in a series: $baseline"
+else
+    fail "metrics: a step of the kernel agent has no timing, or a name leaked"; cat "$work/metrics.prom"
 fi
 
 # ----- criterion 4 -----

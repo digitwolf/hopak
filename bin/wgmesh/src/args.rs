@@ -15,9 +15,29 @@ use crate::policy::PlanHash;
 /// A day in seconds.
 pub const DAY: u64 = 86_400;
 
+/// The words a user meets, and where to start: shown under `wgmesh --help`.
+const GLOSSARY: &str = "\
+Words:
+  member   a computer that runs wgmesh, such as the hub at home
+  device   a phone, tablet or laptop that connects through the hub with the WireGuard app
+  roster   the signed list of members and devices; each change makes a new version
+
+Tips:
+  Start with `sudo wgmesh dash`: it shows everything and runs the changes for you.
+  Add your phone with `sudo wgmesh admin device add my-phone` and scan the QR code in the WireGuard app.
+  `sudo wgmesh doctor` checks what this computer needs: firewall, forwarding, IPv6.";
+
+/// What `admin device add` prints under its help.
+const DEVICE_ADD_TIPS: &str = "\
+Tips:
+  In the WireGuard app: tap +, then \"Create from QR code\", and scan the code this prints.
+  Away from home, your router must forward this hub's UDP port (51820 unless changed) to it.
+  The QR code is shown once and holds the device's private key: don't photograph or send it.
+  Before it expires: `wgmesh admin device renew NAME`; nothing changes on the device.";
+
 /// The command line of wgmesh, the managed WireGuard mesh.
 #[derive(Debug, Parser)]
-#[command(name = "wgmesh", version, about)]
+#[command(name = "wgmesh", version, about, after_help = GLOSSARY)]
 pub struct Cli {
     /// Where the commands find the agent, the coordinator and the authority key.
     #[command(flatten)]
@@ -60,21 +80,40 @@ pub struct Paths {
 /// The commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// The node, its peers, its roster and its spokes.
+    /// Show this computer's view of the mesh: its members, its devices and the roster.
     Status {
         /// Print the agent's status document as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Check the host for what the node's roles need: kernel, forwarding, ufw, nft, IPv6, LAN address.
+    /// Check this computer for what its roles need: kernel, forwarding, ufw, nft, IPv6, LAN address.
     Doctor,
+    /// Print how long the agent's steps take, and its counts, in Prometheus' text format: for a node
+    /// exporter's textfile collector, or a look by hand (as root, like `status`). Nothing listens.
+    Metrics,
     /// Apply what `doctor` finds missing, after confirmation: ufw rules and a `NetworkManager` drop-in.
     Setup(SetupArgs),
     /// Join a mesh with a join token from `wgmesh admin invite` (as root, on the new node).
     Join(JoinArgs),
+    /// A dashboard on the terminal: this computer, the members and devices, the doctor's checks, and the
+    /// admin commands one key away, with tips (as root, like `status`).
+    Dash(DashArgs),
     /// Change the mesh: everything that is signed with the authority key.
     #[command(subcommand)]
     Admin(AdminCommand),
+}
+
+/// `dash`.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct DashArgs {
+    /// Seconds between two questions to the agent.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u64).range(1..=60)
+    )]
+    pub interval: u64,
 }
 
 /// What `setup` applies.
@@ -95,21 +134,24 @@ pub struct SetupArgs {
 /// agent first and then to the coordinator, and reports each step.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
-    /// Create the mesh: the authority key, roster 1 with this host as hub, the coordinator's anchor.
+    /// Create a mesh with this computer as its hub: the authority key, protected by a passphrase you choose,
+    /// and roster 1.
     Init(InitArgs),
-    /// Invite a new node: sign an invite into the roster, print its join token, wait for the redemption.
+    /// Invite a computer that runs wgmesh to join as a member: print its join token for `wgmesh join`, and
+    /// wait for it to be used.
     Invite(InviteArgs),
-    /// Confirm a redeemed invite whose fingerprint matches the one `wgmesh join` printed: the new node
-    /// becomes a member.
+    /// Confirm a computer that used its join token, once its fingerprint matches the one `wgmesh join`
+    /// printed: it becomes a member.
     Confirm(ConfirmArgs),
     /// Change members' entries in the roster.
     #[command(subcommand)]
     Node(NodeCommand),
-    /// Stock WireGuard app spokes of this gateway.
-    #[command(subcommand)]
+    /// Phones, tablets and laptops that connect through this hub with the WireGuard app, each from a QR
+    /// code (`spoke` in DESIGN.md, and still accepted here).
+    #[command(subcommand, name = "device", alias = "spoke")]
     Spoke(SpokeCommand),
-    /// Remove members, spokes and invites, for good: their node ids are never issued again. Withdrawing an
-    /// invite voids its token and frees its name.
+    /// Remove members, devices and invites, for good: they can't connect any more, and their node ids are
+    /// never issued again. Withdrawing an invite voids its token and frees its name.
     Revoke(RevokeArgs),
     /// The access policy in the roster: run its tests, show what a new text changes, sign it.
     #[command(subcommand)]
@@ -122,7 +164,8 @@ pub struct InitArgs {
     /// The hub's name in the mesh.
     #[arg(long, value_name = "NAME")]
     pub name: String,
-    /// Where spokes reach the hub from outside: `host[:port]`, by default on the port of wgm-gw0.
+    /// Where devices reach the hub from outside: a DNS name or public IP address, `host[:port]`; the port
+    /// is that of wgm-gw0 (51820) unless given.
     #[arg(long, value_name = "HOST[:PORT]")]
     pub endpoint: String,
     /// Read the passphrase from this file instead of the terminal. For tests only.
@@ -260,7 +303,7 @@ impl FromStr for InviteExpiry {
 /// `admin node` (DESIGN.md section 4.6).
 #[derive(Debug, Subcommand)]
 pub enum NodeCommand {
-    /// Change a member's entry: for now the endpoint a gateway's spokes reach it at. Only what is given
+    /// Change a member's entry: for now the address a gateway's devices reach it at. Only what is given
     /// changes; nothing is signed when it holds that value already.
     Set(NodeSetArgs),
 }
@@ -272,43 +315,51 @@ pub enum NodeCommand {
 pub struct NodeSetArgs {
     /// The member's name.
     pub name: String,
-    /// Where the gateway's spokes reach it from outside: `host[:port]`, by default on the port of its
+    /// Where the gateway's devices reach it from outside: `host[:port]`, by default on the port of its
     /// wgm-gw0. The host is a DNS name, an IPv4 address or an IPv6 address, in brackets when a port follows.
-    /// Configurations made from now on carry it; phones configured before keep the endpoint they were given.
-    #[arg(long, value_name = "HOST[:PORT]", group = "change")]
+    /// Devices added from now on get it; devices added before keep the address they were given.
+    #[arg(
+        long = "device-endpoint",
+        alias = "spoke-endpoint",
+        value_name = "HOST[:PORT]",
+        group = "change"
+    )]
     pub spoke_endpoint: Option<String>,
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
 }
 
-/// `admin spoke`.
+/// `admin device` (`admin spoke`): the stock app spokes of DESIGN.md section 9, called devices where a
+/// user reads them (decision-log row 136).
 #[derive(Debug, Subcommand)]
 pub enum SpokeCommand {
-    /// Add a stock app spoke: keys and preshared key made here, the configuration printed once.
+    /// Add a phone, tablet or laptop: its keys are made here, and its configuration is shown once, as a QR
+    /// code to scan in the WireGuard app.
+    #[command(after_help = DEVICE_ADD_TIPS)]
     Add(SpokeAddArgs),
-    /// Move a spoke's expiry; its keys stay, so the phone needs no new configuration.
+    /// Let a device connect for longer. It keeps its keys, so nothing changes on the device.
     Renew(SpokeRenewArgs),
-    /// Remove a spoke; its node id is never issued again.
+    /// Remove a device for good: it can't connect any more, and its node id is never issued again.
     Rm(SpokeRmArgs),
-    /// List the spokes and their expiry.
+    /// List the devices and when they expire.
     Ls,
 }
 
-/// `admin spoke add`.
+/// `admin device add`.
 #[derive(Debug, Clone, Args)]
 pub struct SpokeAddArgs {
-    /// The spoke's name.
+    /// A name for the device, such as `my-phone`.
     pub name: String,
-    /// The spoke's public key, for a key made in the app; without it a key pair is made here and its
-    /// private half printed once.
+    /// The device's public key, if the app made the key pair; without it the pair is made here, and its
+    /// private half is shown once, in the configuration.
     #[arg(long, value_name = "KEY")]
     pub pubkey: Option<WgPublicKey>,
-    /// How long the spoke holds: a number of days (`180d`) or hours (`12h`), or `never`.
+    /// How long the device may connect: a number of days (`180d`) or hours (`12h`), or `never`.
     #[arg(long, value_name = "DURATION", default_value = "180d")]
     pub expires: Expiry,
-    /// The gateway's LAN address, for a second configuration to use at home when the router has no
-    /// hairpin: `address[:port]`.
+    /// This hub's LAN address, for a second configuration to use at home when the router cannot reach its
+    /// own public address from inside (no hairpin): `address[:port]`.
     #[arg(long, value_name = "ADDR")]
     pub lan_endpoint: Option<String>,
     /// The signing options.
@@ -316,10 +367,10 @@ pub struct SpokeAddArgs {
     pub sign: SignArgs,
 }
 
-/// `admin spoke renew`.
+/// `admin device renew`.
 #[derive(Debug, Clone, Args)]
 pub struct SpokeRenewArgs {
-    /// The spoke's name.
+    /// The device's name.
     pub name: String,
     /// The new expiry, from now.
     #[arg(long, value_name = "DURATION", default_value = "180d")]
@@ -329,10 +380,10 @@ pub struct SpokeRenewArgs {
     pub sign: SignArgs,
 }
 
-/// `admin spoke rm`.
+/// `admin device rm`.
 #[derive(Debug, Clone, Args)]
 pub struct SpokeRmArgs {
-    /// The spoke's name.
+    /// The device's name.
     pub name: String,
     /// The signing options.
     #[command(flatten)]
@@ -342,7 +393,7 @@ pub struct SpokeRmArgs {
 /// `admin revoke`.
 #[derive(Debug, Clone, Args)]
 pub struct RevokeArgs {
-    /// The names of the members, spokes and invites to remove.
+    /// The names of the members, devices and invites to remove.
     #[arg(required = true)]
     pub names: Vec<String>,
     /// The signing options.
@@ -459,6 +510,50 @@ mod tests {
     #[test]
     fn the_command_line_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    /// Decision-log row 136: the help says "device", and the word of DESIGN.md still works.
+    #[test]
+    fn devices_are_called_devices_and_the_old_words_still_parse() {
+        for word in ["device", "spoke"] {
+            let cli = parse(&["admin", word, "renew", "phone"]).unwrap();
+            assert!(
+                matches!(
+                    cli.command,
+                    Command::Admin(AdminCommand::Spoke(SpokeCommand::Renew(_)))
+                ),
+                "{word}"
+            );
+        }
+        for option in ["--device-endpoint", "--spoke-endpoint"] {
+            let cli = parse(&["admin", "node", "set", "hub", option, "192.0.2.1:51820"]).unwrap();
+            let Command::Admin(AdminCommand::Node(NodeCommand::Set(set))) = cli.command else {
+                panic!("node set");
+            };
+            assert_eq!(set.spoke_endpoint.as_deref(), Some("192.0.2.1:51820"), "{option}");
+        }
+        let mut cli = Cli::command();
+        let admin = cli.find_subcommand_mut("admin").unwrap();
+        let help = admin.render_help().to_string();
+        assert!(help.contains("  device "), "{help}");
+        assert!(!help.contains("spoke "), "{help}");
+        let set = admin
+            .find_subcommand_mut("node")
+            .and_then(|node| node.find_subcommand_mut("set"))
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(
+            set.contains("--device-endpoint") && !set.contains("--spoke-endpoint"),
+            "{set}"
+        );
+        let add = admin
+            .find_subcommand_mut("device")
+            .and_then(|device| device.find_subcommand_mut("add"))
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(add.contains("Create from QR code"), "{add}");
     }
 
     #[test]

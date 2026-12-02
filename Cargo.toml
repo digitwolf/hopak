@@ -67,6 +67,9 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 # Apache-2.0. Generates the message types from the .proto files at build time; needs protoc (section 11.1).
 prost-build = { version = "0.14", default-features = false }
+# MIT. The terminal dashboard `wgmesh dash` (decision-log row 134), with the crossterm backend alone: widgets,
+# layout, raw mode, the alternate screen and key events.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 # MIT. Links over route netlink: creates the WireGuard devices and sets their MTU (sections 5.1, 5.6).
 rtnetlink = { version = "0.24", default-features = false, features = ["tokio_socket"] }
 # Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. Safe termios calls, so that `wgmesh admin` reads the
