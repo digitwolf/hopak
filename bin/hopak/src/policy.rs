@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use crate::admin::{self, Session};
 use crate::args::{Paths, PolicyApplyArgs, PolicyCheckArgs, PolicyPlanArgs};
 use crate::roster::{self, Base};
-use crate::runner::Clock;
+use crate::runner::{Clock, SystemConsole};
 use crate::untrusted::printable;
 
 /// The text a policy that cannot be used is enforced as: no rule (DESIGN.md section 8.2).
@@ -336,7 +336,13 @@ pub async fn plan(paths: &Paths, args: &PolicyPlanArgs, out: &mut impl Write) ->
         Err(_) => admin::PeerHeads::default(),
     };
     if let Some(stale) = heads.stale(base.roster(), me) {
-        writeln!(out, "note: apply wants --force now: {stale}")?;
+        let then = match stale {
+            admin::StaleBase::NoHead { .. } => {
+                "apply asks before it signs now, or wants --force without a terminal"
+            }
+            admin::StaleBase::Announced { .. } => "apply wants --force now",
+        };
+        writeln!(out, "note: {then}: {stale}")?;
     }
     let hash = proposal.hash();
     writeln!(out, "plan: {hash}")?;
@@ -361,7 +367,7 @@ pub async fn plan(paths: &Paths, args: &PolicyPlanArgs, out: &mut impl Write) ->
 pub async fn apply(paths: &Paths, args: &PolicyApplyArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let text = read_text(&args.file)?;
     let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut SystemConsole::new(), out)?;
     refuse_unchanged(&session.base, &text, &args.file)?;
     let proposal = Proposal::new(&session.base, &text)?;
     let refused = "nothing is signed";

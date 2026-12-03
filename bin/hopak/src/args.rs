@@ -203,7 +203,8 @@ pub struct InitArgs {
 pub struct SignArgs {
     /// Sign even though the base may be stale: the roster lists other agent nodes, and the local agent has
     /// received no Head from any of them since it started, or one of them announced a roster the base is
-    /// not (DESIGN.md section 4.6).
+    /// not (DESIGN.md section 4.6). On a terminal (input and output), the first case names them and asks
+    /// instead.
     #[arg(long)]
     pub force: bool,
     /// Read the passphrase from this file instead of the terminal. For tests only.

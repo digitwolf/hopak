@@ -113,6 +113,10 @@ pub trait Console {
     /// `join` prompt for the token.
     fn is_terminal(&self) -> bool;
 
+    /// Whether standard output is a terminal as well. A question that only `yes` answers is put only
+    /// then: with the output in a file or a pipe, the command would wait for an answer no one is asked for.
+    fn can_ask(&self) -> bool;
+
     /// Reads standard input to its end into a buffer that wipes itself. More than `max` bytes is an error,
     /// and the buffer never grows past `max`, so no copy of a secret is left in freed memory.
     fn read_to_end(&mut self, max: usize) -> io::Result<Zeroizing<Vec<u8>>>;
@@ -204,6 +208,7 @@ impl Read for Raw<'_> {
 #[derive(Debug)]
 pub struct SystemConsole {
     terminal: bool,
+    output_terminal: bool,
 }
 
 impl SystemConsole {
@@ -211,6 +216,7 @@ impl SystemConsole {
     pub fn new() -> Self {
         Self {
             terminal: io::stdin().is_terminal(),
+            output_terminal: io::stdout().is_terminal(),
         }
     }
 }
@@ -224,6 +230,10 @@ impl Default for SystemConsole {
 impl Console for SystemConsole {
     fn is_terminal(&self) -> bool {
         self.terminal
+    }
+
+    fn can_ask(&self) -> bool {
+        self.terminal && self.output_terminal
     }
 
     fn read_to_end(&mut self, max: usize) -> io::Result<Zeroizing<Vec<u8>>> {
@@ -245,6 +255,7 @@ impl Console for SystemConsole {
 #[derive(Debug)]
 pub struct Scripted {
     terminal: bool,
+    output_terminal: bool,
     input: io::Cursor<Zeroizing<Vec<u8>>>,
 }
 
@@ -253,6 +264,16 @@ impl Scripted {
     pub fn terminal(input: Vec<u8>) -> Self {
         Self {
             terminal: true,
+            output_terminal: true,
+            input: io::Cursor::new(Zeroizing::new(input)),
+        }
+    }
+
+    /// A terminal on which `input` is typed, with standard output sent to a file or a pipe.
+    pub fn terminal_output_redirected(input: Vec<u8>) -> Self {
+        Self {
+            terminal: true,
+            output_terminal: false,
             input: io::Cursor::new(Zeroizing::new(input)),
         }
     }
@@ -261,6 +282,7 @@ impl Scripted {
     pub fn piped(input: Vec<u8>) -> Self {
         Self {
             terminal: false,
+            output_terminal: false,
             input: io::Cursor::new(Zeroizing::new(input)),
         }
     }
@@ -269,6 +291,10 @@ impl Scripted {
 impl Console for Scripted {
     fn is_terminal(&self) -> bool {
         self.terminal
+    }
+
+    fn can_ask(&self) -> bool {
+        self.terminal && self.output_terminal
     }
 
     fn read_to_end(&mut self, max: usize) -> io::Result<Zeroizing<Vec<u8>>> {

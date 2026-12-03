@@ -83,7 +83,7 @@ pub async fn invite(
     // Each step is boxed: the future of the command holds no more than the step it is at. The session holds
     // the verified base, and the signing holds the roster, its message and the token as well.
     let mut session = Box::pin(Session::open(paths, &args.sign, out, runner.clock.clone())).await?;
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut *runner.console, out)?;
     let mesh = session.mesh;
     let name = args.name.as_str();
     let (state, invite) = Box::pin(sign_invite(paths, args, &mut session, &runner.random, out)).await?;
@@ -119,7 +119,7 @@ pub async fn invite(
              confirm {name} confirms it later"
         );
     }
-    Box::pin(session.reload(paths, &args.sign, out)).await?;
+    Box::pin(session.reload(paths, &args.sign, &mut *runner.console, out)).await?;
     Box::pin(sign_member(&mut session, paths, &invite, &enrolment, out)).await
 }
 
@@ -255,7 +255,7 @@ pub async fn confirm(
         return member_already(paths, &session, &args.name, given.as_deref(), out).await;
     };
     // Checked once the command knows that it may sign: a member needs no confirmation, whoever else is.
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut *runner.console, out)?;
     let name = invite.name().as_str();
     let found = collect(paths, session.base.state(), &invite, &session.clock).await?;
     let Some(pushed) = found else {

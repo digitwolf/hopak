@@ -606,8 +606,8 @@ async fn apply_wants_force_once_the_roster_lists_another_agent_node() {
     // The agent of the rig gossips with nobody, so it has exchanged no Head with box2.
     assert!(
         out.contains(
-            "note: apply wants --force now: the roster lists 1 other agent node(s), and the local agent has \
-             received no Head from any of them since it started"
+            "note: apply asks before it signs now, or wants --force without a terminal: \"box2\" (node 4) \
+             has not been heard from: the local agent has received no Head from it since it started"
         ),
         "{out}"
     );

@@ -396,3 +396,125 @@ pub(crate) fn position(text: &str, needle: &str) -> usize {
     text.find(needle)
         .unwrap_or_else(|| panic!("{needle:?} not in:\n{text}"))
 }
+
+/// The options that point the `hopak` binary at the rig's sockets and admin directory.
+pub(crate) fn path_args(paths: &hopak::args::Paths) -> Vec<String> {
+    vec![
+        "--agent-socket".into(),
+        paths.agent_socket.display().to_string(),
+        "--coord-socket".into(),
+        paths.coord_socket.display().to_string(),
+        "--admin-dir".into(),
+        paths.admin_dir.display().to_string(),
+    ]
+}
+
+/// What the binary has written on the pseudo-terminal so far.
+#[derive(Clone, Default)]
+pub(crate) struct Screen(pub(crate) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Screen {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    /// A mark: how much has been written so far.
+    pub(crate) fn mark(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// What was written since `mark`.
+    pub(crate) fn since(&self, mark: usize) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()[mark..]).into_owned()
+    }
+
+    /// Waits until `needle` is written after `mark`.
+    pub(crate) async fn wait_for(&self, mark: usize, needle: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !self.since(mark).contains(needle) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{needle:?} never came:\n{}",
+                self.since(mark)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// A pseudo-terminal of 140 by 40: its master side, and its terminal side.
+pub(crate) fn pty() -> (std::os::fd::OwnedFd, std::fs::File) {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{Winsize, tcsetwinsize};
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let terminal = std::fs::File::from(
+        rustix::fs::open(name.as_c_str(), OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap(),
+    );
+    let size = Winsize {
+        ws_row: 40,
+        ws_col: 140,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    tcsetwinsize(&terminal, size).unwrap();
+    (master, terminal)
+}
+
+/// Signs the agent's roster + 1 with `edit` applied, as the CLI would, and hands it to the agent. Returns
+/// the mesh and the authority key.
+pub(crate) async fn sign_edited(
+    rig: &Rig,
+    edit: impl FnOnce(&mut wire::Roster, hopak_proto::MeshId),
+) -> (hopak_proto::MeshId, hopak_trust::AuthoritySecretKey) {
+    use hopak_proto::wire::{local_reply::Reply, local_request::Req};
+
+    let passphrase = hopak_trust::Passphrase::from_bytes(b"a passphrase for the test".to_vec());
+    let authority = hopak::authority::AdminDir::new(&rig.paths.admin_dir)
+        .open_key(&passphrase)
+        .unwrap();
+    let mut client = hopakd::LocalClient::connect(&rig.paths.agent_socket)
+        .await
+        .unwrap();
+    let reply = client
+        .request(&wire::LocalRequest::from(Req::Fetch(wire::LocalFetch {})))
+        .await
+        .unwrap();
+    let Some(Reply::State(state)) = reply.reply else {
+        panic!("a state, not {reply:?}");
+    };
+    let mesh = hopak_proto::MeshId::try_from(state.mesh_id.as_slice()).unwrap();
+    let base = hopak::roster::Base::verify(mesh, authority.public_key(), state.update.unwrap()).unwrap();
+    let mut message = base.message().unwrap();
+    edit(&mut message, mesh);
+    let roster = hopak::roster::successor(base.roster(), message, hopakd::wall_now()).unwrap();
+    let submit = wire::SubmitRoster {
+        roster: Some(authority.sign(&roster).into_wire()),
+    };
+    let reply = client
+        .request(&wire::LocalRequest::from(Req::SubmitRoster(submit)))
+        .await
+        .unwrap();
+    assert!(matches!(reply.reply, Some(Reply::Ack(_))), "{reply:?}");
+    (mesh, authority)
+}
+
+/// Adds the member box2 (node 5, no roles) to the rig's roster: another agent node, from which the rig's
+/// agent, gossiping with nobody, never receives a Head.
+pub(crate) async fn a_second_member(rig: &Rig) {
+    let other = hopak_trust::IdentitySecretKey::from_bytes(&[0x0B; 32]).public_key();
+    sign_edited(rig, |message, _| {
+        let mut member = message.members[0].clone();
+        member.node_id = 5;
+        member.name = "box2".into();
+        member.identity_pub = other.to_wire();
+        member.roles = 0;
+        member.spoke_endpoint = String::new();
+        message.members.push(member);
+    })
+    .await;
+}

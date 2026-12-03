@@ -11,21 +11,18 @@
 
 mod common;
 
-use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hopak::args::Paths;
 use hopak::dash::{self, App, Effect};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rustix::termios::LocalModes;
 
-use common::{AgentTask, ControlCoord, CoordTask, Rig};
+use common::{AgentTask, ControlCoord, CoordTask, Rig, Screen, path_args, pty};
 
 /// The binary the dashboard runs its commands with.
 const HOPAK: &str = env!("CARGO_BIN_EXE_hopak");
@@ -58,17 +55,6 @@ fn press(app: &mut App, code: KeyCode) -> Option<Effect> {
 
 fn ctrl(app: &mut App, c: char) -> Option<Effect> {
     app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
-}
-
-fn path_args(paths: &Paths) -> Vec<String> {
-    vec![
-        "--agent-socket".into(),
-        paths.agent_socket.display().to_string(),
-        "--coord-socket".into(),
-        paths.coord_socket.display().to_string(),
-        "--admin-dir".into(),
-        paths.admin_dir.display().to_string(),
-    ]
 }
 
 /// Runs the command an effect asks for with the `hopak` binary, as the dashboard does, with the rig's
@@ -172,61 +158,6 @@ async fn the_dashboard_shows_the_agent_and_its_keys_change_the_roster_through_th
 
     agent.stop().await;
     coord.stop().await;
-}
-
-/// What the binary has written on the pseudo-terminal so far.
-#[derive(Clone, Default)]
-struct Screen(Arc<Mutex<Vec<u8>>>);
-
-impl Screen {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-
-    /// A mark: how much has been written so far.
-    fn mark(&self) -> usize {
-        self.0.lock().unwrap().len()
-    }
-
-    /// What was written since `mark`.
-    fn since(&self, mark: usize) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()[mark..]).into_owned()
-    }
-
-    /// Waits until `needle` is written after `mark`.
-    async fn wait_for(&self, mark: usize, needle: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while !self.since(mark).contains(needle) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{needle:?} never came:\n{}",
-                self.since(mark)
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
-
-/// A pseudo-terminal of 140 by 40: its master side, and its terminal side.
-fn pty() -> (OwnedFd, File) {
-    use rustix::fs::{Mode, OFlags};
-    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    use rustix::termios::{Winsize, tcsetwinsize};
-
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-    grantpt(&master).unwrap();
-    unlockpt(&master).unwrap();
-    let name = ptsname(&master, Vec::new()).unwrap();
-    let terminal =
-        File::from(rustix::fs::open(name.as_c_str(), OFlags::RDWR | OFlags::NOCTTY, Mode::empty()).unwrap());
-    let size = Winsize {
-        ws_row: 40,
-        ws_col: 140,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    tcsetwinsize(&terminal, size).unwrap();
-    (master, terminal)
 }
 
 /// Opens the invite form on the members tab, runs `admin invite name` from it and interrupts it: at its
@@ -348,6 +279,77 @@ async fn the_binary_draws_on_a_terminal_answers_keys_and_gives_the_terminal_back
 
     agent.stop().await;
     coord.stop().await;
+}
+
+/// Row 142, as it was found on a hub: with the only other agent node silent, the remove key's command
+/// names it and asks, on the terminal the dashboard hands it, and yes removes the device.
+#[tokio::test(flavor = "current_thread")]
+async fn the_remove_key_asks_about_a_silent_agent_node_and_yes_removes_the_device() {
+    let rig = Rig::new();
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    rig.spoke_add("phone", None).await.unwrap();
+    common::a_second_member(&rig).await;
+    assert_eq!(rig.status().await["roster"]["serial"], 3);
+    let (master, terminal) = pty();
+    let mut child = tokio::process::Command::new("setsid")
+        .args(["--ctty", "--wait", HOPAK])
+        .args(path_args(&rig.paths))
+        .arg("dash")
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::from(terminal))
+        .spawn()
+        .unwrap();
+    let shown = Screen::default();
+    let reader = {
+        let shown = shown.clone();
+        let master = master.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0_u8; 4096];
+            while let Ok(read) = rustix::io::read(&master, &mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                shown.0.lock().unwrap().extend_from_slice(&buffer[..read]);
+            }
+        })
+    };
+
+    let type_in = |keys: &[u8]| rustix::io::write(&master, keys).unwrap();
+    shown.wait_for(0, "roster").await;
+    type_in(b"3");
+    shown.wait_for(0, "phone").await;
+    let mark = shown.mark();
+    type_in(b"x");
+    shown.wait_for(mark, "Remove device phone for good?").await;
+    type_in(b"y");
+    shown.wait_for(mark, "passphrase of the authority key: ").await;
+    type_in(b"a passphrase for the test\n");
+    shown
+        .wait_for(mark, "\"box2\" (node 5) has not been heard from")
+        .await;
+    shown.wait_for(mark, "Go on anyway? type yes: ").await;
+    type_in(b"yes\n");
+    shown.wait_for(mark, "press enter to go back").await;
+    assert!(
+        shown.since(mark).contains("signed: roster 4"),
+        "{}",
+        shown.since(mark)
+    );
+    type_in(b"\n");
+    shown.wait_for(mark, "✓ hopak admin device rm phone").await;
+    type_in(b"q");
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("the dashboard ends on q")
+        .unwrap();
+    assert!(status.success(), "{status}:\n{}", shown.text());
+    reader.join().unwrap();
+    let status = rig.status().await;
+    assert_eq!(status["roster"]["serial"], 4);
+    assert_eq!(status["spokes"].as_array().map(Vec::len), Some(0), "{status}");
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]

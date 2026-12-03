@@ -600,44 +600,6 @@ async fn a_copy_that_is_not_the_roster_last_signed_names_is_not_handed_out() {
     agent.stop().await;
 }
 
-/// Signs the agent's roster + 1 with `edit` applied, as the CLI would, and hands it to the agent. Returns
-/// the mesh and the authority key.
-async fn sign_edited(
-    rig: &Rig,
-    edit: impl FnOnce(&mut wire::Roster, hopak_proto::MeshId),
-) -> (hopak_proto::MeshId, hopak_trust::AuthoritySecretKey) {
-    use hopak_proto::wire::{local_reply::Reply, local_request::Req};
-
-    let passphrase = hopak_trust::Passphrase::from_bytes(b"a passphrase for the test".to_vec());
-    let authority = hopak::authority::AdminDir::new(&rig.paths.admin_dir)
-        .open_key(&passphrase)
-        .unwrap();
-    let mut client = hopakd::LocalClient::connect(&rig.paths.agent_socket)
-        .await
-        .unwrap();
-    let reply = client
-        .request(&wire::LocalRequest::from(Req::Fetch(wire::LocalFetch {})))
-        .await
-        .unwrap();
-    let Some(Reply::State(state)) = reply.reply else {
-        panic!("a state, not {reply:?}");
-    };
-    let mesh = hopak_proto::MeshId::try_from(state.mesh_id.as_slice()).unwrap();
-    let base = hopak::roster::Base::verify(mesh, authority.public_key(), state.update.unwrap()).unwrap();
-    let mut message = base.message().unwrap();
-    edit(&mut message, mesh);
-    let roster = hopak::roster::successor(base.roster(), message, hopakd::wall_now()).unwrap();
-    let submit = wire::SubmitRoster {
-        roster: Some(authority.sign(&roster).into_wire()),
-    };
-    let reply = client
-        .request(&wire::LocalRequest::from(Req::SubmitRoster(submit)))
-        .await
-        .unwrap();
-    assert!(matches!(reply.reply, Some(Reply::Ack(_))), "{reply:?}");
-    (mesh, authority)
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn the_agent_takes_its_anchor_once_and_refuses_another_mesh() {
     use hopak_proto::wire::{local_reply::Reply, local_request::Req};
@@ -678,6 +640,62 @@ async fn the_agent_takes_its_anchor_once_and_refuses_another_mesh() {
     agent.stop().await;
 }
 
+/// Row 142: run on a terminal, as the dashboard runs it, a signing command names the agent node that was
+/// only silent and asks; anything but yes signs nothing, yes signs.
+#[tokio::test(flavor = "current_thread")]
+async fn on_a_terminal_a_silent_agent_node_is_named_and_the_owner_asked() {
+    let rig = Rig::new();
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    common::a_second_member(&rig).await;
+    for (answer, serial) in [("no", 2), ("yes", 3)] {
+        let (master, terminal) = common::pty();
+        let mut child = tokio::process::Command::new("setsid")
+            .args(["--ctty", "--wait", env!("CARGO_BIN_EXE_hopak")])
+            .args(common::path_args(&rig.paths))
+            .args(["admin", "device", "add", "phone-stock", "--passphrase-file"])
+            .arg(&rig.passphrase)
+            .stdin(std::process::Stdio::from(terminal.try_clone().unwrap()))
+            .stdout(std::process::Stdio::from(terminal.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(terminal))
+            .spawn()
+            .unwrap();
+        let shown = common::Screen::default();
+        let reader = {
+            let shown = shown.clone();
+            let master = master.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let mut buffer = [0_u8; 4096];
+                while let Ok(read) = rustix::io::read(&master, &mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    shown.0.lock().unwrap().extend_from_slice(&buffer[..read]);
+                }
+            })
+        };
+        shown
+            .wait_for(0, "\"box2\" (node 5) has not been heard from")
+            .await;
+        shown.wait_for(0, "Go on anyway? type yes: ").await;
+        rustix::io::write(&master, format!("{answer}\n").as_bytes()).unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .expect("the command ends")
+            .unwrap();
+        assert_eq!(status.success(), answer == "yes", "{status}:\n{}", shown.text());
+        drop(master);
+        reader.join().unwrap();
+        assert_eq!(
+            rig.status().await["roster"]["serial"],
+            serial,
+            "{answer}:\n{}",
+            shown.text()
+        );
+    }
+    agent.stop().await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_base_that_lists_other_agent_nodes_needs_force() {
     // The rig's agent has no devices and binds no in-band socket, so it receives no Head from box2 and the
@@ -685,21 +703,13 @@ async fn a_base_that_lists_other_agent_nodes_needs_force() {
     let rig = Rig::new();
     let agent = AgentTask::start(rig.path()).await;
     rig.init().await;
-    let other = hopak_trust::IdentitySecretKey::from_bytes(&[0x0B; 32]).public_key();
-    sign_edited(&rig, |message, _| {
-        let mut member = message.members[0].clone();
-        member.node_id = 5;
-        member.name = "box2".into();
-        member.identity_pub = other.to_wire();
-        member.roles = 0;
-        member.spoke_endpoint = String::new();
-        message.members.push(member);
-    })
-    .await;
+    common::a_second_member(&rig).await;
     let err = format!("{:#}", rig.spoke_add("phone-stock", None).await.unwrap_err());
     assert!(
-        err.contains("the local agent has received no Head from any of them since it started")
-            && err.ends_with("or with --force"),
+        err.contains(
+            "\"box2\" (node 5) has not been heard from: the local agent has received no Head from it since \
+             it started"
+        ) && err.ends_with("or with --force"),
         "{err}"
     );
     assert_eq!(rig.status().await["roster"]["serial"], 2, "nothing was signed");
@@ -732,7 +742,7 @@ async fn the_agent_keeps_no_preshared_key_for_a_spoke_entry_that_has_lapsed() {
     let key = hopak_trust::WgSecretKey::from_bytes(&[0x3D; 32]).public_key();
     let lapsed = hopakd::wall_now().as_secs() - 60;
     let gateway = hopak_proto::NodeId::new(1).unwrap();
-    sign_edited(&rig, |message, mesh| {
+    common::sign_edited(&rig, |message, mesh| {
         let commit = psk.commit(mesh, node);
         hopak::roster::add_spoke(message, node, "old-phone", key, gateway, commit, lapsed);
     })
@@ -987,7 +997,7 @@ async fn node_set_changes_the_spoke_endpoint_of_a_gateway_member_alone() {
     // wants --force (DESIGN.md section 4.6).
     let box2 = hopak_trust::IdentitySecretKey::from_bytes(&[0x0B; 32]).public_key();
     let vps = hopak_trust::IdentitySecretKey::from_bytes(&[0x0C; 32]).public_key();
-    sign_edited(&rig, |message, mesh| {
+    common::sign_edited(&rig, |message, mesh| {
         message.members[0].tags.push("home".into());
         message.members.push(wire::Member {
             node_id: 5,
@@ -1521,7 +1531,7 @@ async fn exit_on_wants_the_devices_gateway_to_know_the_exit() {
     let vps = hopak_trust::IdentitySecretKey::from_bytes(&[0x0C; 32]);
     let psk = hopak_trust::Psk::from_bytes(&[0x3C; 32]);
     let key = hopak_trust::WgSecretKey::from_bytes(&[0x3D; 32]).public_key();
-    let (mesh, _) = sign_edited(&rig, |message, mesh| {
+    let (mesh, _) = common::sign_edited(&rig, |message, mesh| {
         message.members.push(wire::Member {
             node_id: 6,
             name: "vps".into(),

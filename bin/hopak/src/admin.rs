@@ -38,7 +38,7 @@ use crate::args::{
 use crate::authority::{AdminDir, PassphraseSource};
 use crate::coord::CoordClient;
 use crate::roster::{self, Base, Removed};
-use crate::runner::{Clock, Random, Runner};
+use crate::runner::{Clock, Console, Random, Runner, SystemConsole};
 use crate::stock::{self, Resolvers, StockConfig};
 use crate::untrusted::printable;
 
@@ -194,6 +194,9 @@ pub(crate) struct Session {
     heads: PeerHeads,
     /// The wall clock every roster of this change is signed at.
     pub(crate) clock: Clock,
+    /// Whether the owner said yes on the terminal to signing though the other agent nodes were silent
+    /// (decision-log row 142): asked once per command.
+    go_on: bool,
 }
 
 impl Session {
@@ -218,6 +221,7 @@ impl Session {
             base,
             heads,
             clock,
+            go_on: false,
         })
     }
 
@@ -228,6 +232,7 @@ impl Session {
         &mut self,
         paths: &Paths,
         sign: &SignArgs,
+        console: &mut dyn Console,
         out: &mut impl Write,
     ) -> anyhow::Result<()> {
         let mut agent = LocalClient::connect(&paths.agent_socket)
@@ -237,20 +242,31 @@ impl Session {
         self.agent = agent;
         self.base = base;
         self.heads = PeerHeads::read_for(paths, self.base.roster(), self.me).await;
-        self.fresh_enough(sign)
+        self.fresh_enough(sign, console, out)
     }
 
     /// The stale-base check of section 4.6, before anything is signed: a base that lists other agent nodes
     /// wants `--force` while the local agent has received no `Head` from any of them since it started, or
-    /// while one of them announced a roster the base is not ([`PeerHeads::stale`]).
-    pub(crate) fn fresh_enough(&self, sign: &SignArgs) -> anyhow::Result<()> {
+    /// while one of them announced a roster the base is not ([`PeerHeads::stale`]). On a terminal, nodes
+    /// that were only silent are named and the owner is asked instead; a yes holds for the rest of the
+    /// command (decision-log row 142). A node that announced another roster is never asked about.
+    pub(crate) fn fresh_enough(
+        &mut self,
+        sign: &SignArgs,
+        console: &mut dyn Console,
+        out: &mut impl Write,
+    ) -> anyhow::Result<()> {
         if sign.force {
             return Ok(());
         }
-        if let Some(stale) = self.heads.stale(self.base.roster(), self.me) {
-            bail!("{stale}: {}", stale.advice());
+        let Some(stale) = self.heads.stale(self.base.roster(), self.me) else {
+            return Ok(());
+        };
+        if matches!(stale, StaleBase::NoHead { .. }) && (self.go_on || go_on_anyway(&stale, console, out)?) {
+            self.go_on = true;
+            return Ok(());
         }
-        Ok(())
+        bail!("{stale}: {}", stale.advice());
     }
 
     /// The roster that follows the base once `message` holds its edits, not yet signed.
@@ -440,6 +456,33 @@ fn kept_public_key(
     Ok(key)
 }
 
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// On a terminal, for a base whose other agent nodes were only silent: says so, says when going on is safe,
+/// and asks (decision-log row 142). `false` unless standard input and output are both terminals, which then
+/// wants `--force`.
+fn go_on_anyway(stale: &StaleBase, console: &mut dyn Console, out: &mut impl Write) -> anyhow::Result<bool> {
+    if !console.can_ask() {
+        return Ok(false);
+    }
+    writeln!(out, "{stale}.")?;
+    write!(
+        out,
+        "It may be off or asleep. Going on is safe unless another computer also signs changes to this mesh, \
+         with a copy of the authority key. Go on anyway? type yes: "
+    )?;
+    out.flush()?;
+    let answer = console.read_answer().context("reading the answer")?;
+    Ok(answer == "yes")
+}
+
 /// The members of `roster` besides `me`: the other agent nodes of section 4.6.
 fn other_nodes(roster: &Roster, me: NodeId) -> Vec<NodeId> {
     roster
@@ -528,9 +571,15 @@ impl PeerHeads {
                 base: base.serial(),
             });
         }
-        heard
-            .is_empty()
-            .then_some(StaleBase::NoHead { others: others.len() })
+        heard.is_empty().then(|| StaleBase::NoHead {
+            silent: others
+                .iter()
+                .map(|node| {
+                    let name = base.members().iter().find(|member| member.node_id() == *node);
+                    (name.map(|member| member.name().to_string()), *node)
+                })
+                .collect(),
+        })
     }
 
     /// The nodes whose sessions are live.
@@ -578,11 +627,11 @@ impl PeerHead {
 /// Why a base may be stale (DESIGN.md section 4.6): a signing command then wants `--force`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleBase {
-    /// The base lists `others` other agent nodes, and the local agent received a `Head` from none of them
-    /// since it started.
+    /// The base lists other agent nodes, and the local agent received a `Head` from none of them since it
+    /// started.
     NoHead {
-        /// How many.
-        others: usize,
+        /// Each of them: its name in the base, and its node id.
+        silent: Vec<(Option<String>, NodeId)>,
     },
     /// An agent node the base lists announced roster `serial`, above the base's, or another roster of its
     /// serial.
@@ -603,9 +652,9 @@ impl StaleBase {
     pub const fn advice(&self) -> &'static str {
         match self {
             Self::NoHead { .. } => {
-                "run again once the local agent has received a Head from one of them, which a peer with a \
-                 live session sends at least every 60 s, also after this agent restarted (hopak status \
-                 shows its gossip), or with --force"
+                "it may be off or asleep; run again once the local agent has received a Head from one of \
+                 them, which a peer with a live session sends at least every 60 s, also after this agent \
+                 restarted (hopak status shows its gossip), or with --force"
             }
             Self::Announced { .. } => "the local agent syncs with it: run again in a moment, or with --force",
         }
@@ -615,11 +664,26 @@ impl StaleBase {
 impl fmt::Display for StaleBase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoHead { others } => write!(
-                f,
-                "the roster lists {others} other agent node(s), and the local agent has received no Head \
-                 from any of them since it started, so the base may be stale (DESIGN.md section 4.6)"
-            ),
+            Self::NoHead { silent } => {
+                let names: Vec<String> = silent
+                    .iter()
+                    .map(|(name, node)| match name {
+                        Some(name) => format!("\"{}\" (node {node})", printable(name)),
+                        None => format!("node {node}"),
+                    })
+                    .collect();
+                let (verb, them) = if names.len() == 1 {
+                    ("has", "it")
+                } else {
+                    ("have", "any of them")
+                };
+                write!(
+                    f,
+                    "{} {verb} not been heard from: the local agent has received no Head from {them} since \
+                     it started, so the base may be stale (DESIGN.md section 4.6)",
+                    and_list(&names)
+                )
+            }
             Self::Announced {
                 name,
                 node,
@@ -1021,7 +1085,7 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
         exit_preflight(paths, None).await?;
     }
     let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut SystemConsole::new(), out)?;
     let base = session.base.roster();
     let me = session.me;
     if roster::name_taken(base, &args.name) {
@@ -1359,7 +1423,7 @@ fn expiry_text(not_after: u64) -> String {
 /// `hopak admin spoke renew` (DESIGN.md section 9.3).
 pub async fn spoke_renew(paths: &Paths, args: &SpokeRenewArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut SystemConsole::new(), out)?;
     let mut message = session.base.message()?;
     let not_after = roster::not_after(args.expires, session.clock.now())?;
     let node = roster::renew_spoke(&mut message, &args.name, not_after)?;
@@ -1377,7 +1441,7 @@ pub async fn spoke_renew(paths: &Paths, args: &SpokeRenewArgs, out: &mut impl Wr
 /// `hopak admin spoke rm`.
 pub async fn spoke_rm(paths: &Paths, args: &SpokeRmArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut SystemConsole::new(), out)?;
     if session.base.roster().spoke_by_name(&args.name).is_none() {
         bail!(
             "the roster lists no device {:?}: `hopak admin device ls` lists them",
@@ -1422,7 +1486,7 @@ pub async fn spoke_exit(
         exit_preflight(paths, Some(name)).await?;
     }
     let mut session = Session::open(paths, &args.sign, out, runner.clock.clone()).await?;
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut *runner.console, out)?;
     let base = session.base.roster();
     let Some(spoke) = base.spoke_by_name(name) else {
         bail!("the roster lists no device {name:?}: `hopak admin device ls` lists them");
@@ -1547,7 +1611,7 @@ pub async fn node_set(
     // host is judged alike whatever the port.
     endpoint_with_default(text, hopakd::record::Ports::default().gw)?;
     let mut session = Session::open(paths, &args.sign, out, runner.clock.clone()).await?;
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut *runner.console, out)?;
     let base = session.base.roster();
     let serial = base.serial();
     let gateway = gateway_member(base, name)?;
@@ -1639,7 +1703,7 @@ pub async fn revoke(
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let mut session = Session::open(paths, &args.sign, out, runner.clock.clone()).await?;
-    session.fresh_enough(&args.sign)?;
+    session.fresh_enough(&args.sign, &mut *runner.console, out)?;
     let mut message = session.base.message()?;
     let removed = roster::remove(&mut message, &args.names, session.me)?;
     let (roster, signed) = session.sign_and_hand(message, out).await?;
@@ -1758,7 +1822,10 @@ mod tests {
         let hub = NodeId::new(1).unwrap();
         let base = roster_of(4, true, 1_900_000_000);
         let same = hash_of(&base);
-        let no_head = Some(StaleBase::NoHead { others: 1 });
+        let box2 = (Some("box2".to_owned()), NodeId::new(2).unwrap());
+        let no_head = Some(StaleBase::NoHead {
+            silent: vec![box2.clone()],
+        });
 
         // A hub alone wants nothing, whatever the status shows.
         let alone = roster_of(4, false, 1_900_000_000);
@@ -1807,18 +1874,70 @@ mod tests {
         let heads = PeerHeads::from_status(&gossip(&[(2, true, Some((4, hash_of(&rival))))]));
         let text = heads.stale(&base, hub).unwrap().to_string();
         assert!(text.contains("announced another roster of serial 4"), "{text}");
-        let text = StaleBase::NoHead { others: 1 }.to_string();
+        let text = StaleBase::NoHead {
+            silent: vec![box2.clone()],
+        }
+        .to_string();
         assert!(
-            text.contains("received no Head from any of them since it started"),
+            text.starts_with(
+                "\"box2\" (node 2) has not been heard from: the local agent has received no Head from it \
+                 since it started"
+            ),
             "{text}"
+        );
+        let two = StaleBase::NoHead {
+            silent: vec![box2.clone(), (None, NodeId::new(3).unwrap())],
+        };
+        assert!(
+            two.to_string()
+                .starts_with("\"box2\" (node 2) and node 3 have not been heard from"),
+            "{two}"
         );
         // The advice gives the gossip's period, and says that it holds after a restart of this agent too,
         // which waits for the next periodic Head (ISSUES #75).
-        let advice = StaleBase::NoHead { others: 1 }.advice();
+        let advice = StaleBase::NoHead { silent: vec![box2] }.advice();
+        assert!(advice.starts_with("it may be off or asleep"), "{advice}");
         let period = hopak_core::gossip::HEAD_INTERVAL.as_secs();
         assert!(advice.contains(&format!("at least every {period} s")), "{advice}");
         assert!(advice.contains("also after this agent restarted"), "{advice}");
         assert!(advice.ends_with("or with --force"), "{advice}");
+    }
+
+    /// Row 142: on a terminal, silent nodes are named and the owner is asked; a yes goes on, anything else
+    /// and standard input that is no terminal do not, and the latter is asked nothing.
+    #[test]
+    fn silent_nodes_are_asked_about_on_a_terminal_only() {
+        let stale = StaleBase::NoHead {
+            silent: vec![(Some("box2".to_owned()), NodeId::new(2).unwrap())],
+        };
+        let mut out = Vec::new();
+        let mut yes = crate::runner::Scripted::terminal(b"yes\n".to_vec());
+        assert!(go_on_anyway(&stale, &mut yes, &mut out).unwrap());
+        let asked = String::from_utf8(out).unwrap();
+        assert!(
+            asked.starts_with("\"box2\" (node 2) has not been heard from"),
+            "{asked}"
+        );
+        assert!(asked.ends_with("Go on anyway? type yes: "), "{asked}");
+        let mut out = Vec::new();
+        let mut no = crate::runner::Scripted::terminal(b"y\n".to_vec());
+        assert!(!go_on_anyway(&stale, &mut no, &mut out).unwrap());
+        let mut out = Vec::new();
+        let mut piped = crate::runner::Scripted::piped(b"yes\n".to_vec());
+        assert!(!go_on_anyway(&stale, &mut piped, &mut out).unwrap());
+        assert!(out.is_empty(), "nothing is asked without a terminal");
+        let mut out = Vec::new();
+        let mut to_file = crate::runner::Scripted::terminal_output_redirected(b"yes\n".to_vec());
+        assert!(!go_on_anyway(&stale, &mut to_file, &mut out).unwrap());
+        assert!(
+            out.is_empty(),
+            "nothing is asked when no one would see the question"
+        );
+        assert_eq!(and_list(&[]), "");
+        assert_eq!(
+            and_list(&["a".to_owned(), "b".to_owned(), "c".to_owned()]),
+            "a, b and c"
+        );
     }
 
     /// A node record of `node` of the test mesh with capability `cap`, signed by `identity` at `issued_at`.
