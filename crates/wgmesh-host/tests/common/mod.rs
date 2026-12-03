@@ -119,6 +119,7 @@ fn spoke(id: u8, name: &str, gateway: u8, not_after: u64) -> wire::Spoke {
         psk_commit: psk(id).commit(mesh(), node(id)).into(),
         not_after,
         renewals: 0,
+        exit: false,
     }
 }
 
@@ -215,6 +216,17 @@ impl Scene {
     /// The scene with this policy text.
     pub(crate) fn with_policy(mut self, text: &str) -> Self {
         self.roster.policy_toml = text.into();
+        self
+    }
+
+    /// The scene with the internet exit of the spoke with this id granted or not (DESIGN.md row 138).
+    pub(crate) fn with_exit(mut self, id: u8, exit: bool) -> Self {
+        let spoke = self
+            .roster
+            .spokes
+            .iter_mut()
+            .find(|spoke| spoke.node_id == u32::from(id));
+        spoke.expect("the scene lists this spoke").exit = exit;
         self
     }
 

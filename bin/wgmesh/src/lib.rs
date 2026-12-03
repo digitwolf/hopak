@@ -14,6 +14,8 @@
 //! | Join a mesh with a token | [`join::join`] |
 //! | Run a command on a clock, a standard input and a random source of the caller's | [`runner::Runner`] |
 //! | Add, renew or remove a stock spoke | [`admin::spoke_add`], [`admin::spoke_renew`], [`admin::spoke_rm`] |
+//! | Add a device with the internet exit, `--exit` | [`admin::spoke_add`], [`args::SpokeAddArgs::exit`] |
+//! | Grant or end a device's internet exit, `device exit NAME on \| off` | [`admin::spoke_exit`] |
 //! | Revoke members, spokes and invites | [`admin::revoke`] |
 //! | Test a policy, plan a new text, sign it | [`policy::check`], [`policy::plan`], [`policy::apply`] |
 //! | Change a member's entry: a gateway's spoke endpoint | [`admin::node_set`] |

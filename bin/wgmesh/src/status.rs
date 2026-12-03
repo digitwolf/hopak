@@ -9,6 +9,7 @@
 //! ([`printable`]): the coordinator's notices reach it, and the coordinator is trusted for availability
 //! alone.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -103,6 +104,7 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         writeln!(out, "interfaces: {}", text(&status["apply_error"]))?;
     }
     forwarding(&status["forwarding"], now, out)?;
+    exit(&status["exit"], out)?;
     for device in status["devices"].as_array().into_iter().flatten() {
         let peers = device["peers"].as_array();
         writeln!(
@@ -278,6 +280,110 @@ fn forwarding(forwarding: &Value, now: u64, out: &mut impl Write) -> anyhow::Res
     Ok(())
 }
 
+/// The internet exit of a gateway (DESIGN.md section 9.2, decision-log row 138): how many devices go out
+/// through which uplinks, then, from an agent that drives devices, each uplink's forwarding flag, whether the
+/// agent set it or found it on, table `inet wgmesh-exit`, the resets and the faults. Nothing while no device
+/// has the exit here and the agent owns no flag, keeps no exit table and reports no fault, which is every
+/// node without an exit and every agent from before it.
+fn exit(exit: &Value, out: &mut impl Write) -> anyhow::Result<()> {
+    let devices = exit["spokes"].as_array().map_or(0, Vec::len);
+    let flags = &exit["flags"];
+    let owned = names(&flags["owned"]);
+    let faults = names(&flags["faults"]);
+    let table = flags["exit_table"] == Value::Bool(true);
+    if devices == 0 && owned.is_empty() && faults.is_empty() && !table {
+        return Ok(());
+    }
+    let uplinks = exit["uplinks"].is_array().then(|| names(&exit["uplinks"]));
+    let given = if exit["uplinks_from"] == "given" {
+        " (as given, not read)"
+    } else {
+        ""
+    };
+    match uplinks.as_deref() {
+        _ if devices == 0 => writeln!(out, "internet exit: no device here")?,
+        None => writeln!(
+            out,
+            "internet exit: {devices} device(s), through uplinks not known yet"
+        )?,
+        Some([]) => writeln!(
+            out,
+            "internet exit: {devices} device(s), but no IPv4 default route: they reach only the mesh{given}"
+        )?,
+        Some(uplinks) => writeln!(
+            out,
+            "internet exit: {devices} device(s) through {}{given}",
+            uplinks.join(", ")
+        )?,
+    }
+    if !exit["uplinks_error"].is_null() {
+        writeln!(
+            out,
+            "  reading the default route failed: {}",
+            text(&exit["uplinks_error"])
+        )?;
+    }
+    if flags.is_object() {
+        exit_flags(flags, uplinks.as_deref(), &owned, out)?;
+        for fault in faults {
+            writeln!(out, "  fault: {fault}")?;
+        }
+    }
+    Ok(())
+}
+
+/// [`exit`]'s lines on the uplink flags and table `inet wgmesh-exit`: one line for each uplink and each flag
+/// the agent keeps, in the order of their names; a flag kept on an interface that the known `uplinks` no
+/// longer hold is the agent's to clear at its next apply.
+fn exit_flags(
+    flags: &Value,
+    uplinks: Option<&[String]>,
+    owned: &[String],
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let found_on = names(&flags["found_on"]);
+    let every: BTreeSet<&String> = uplinks
+        .into_iter()
+        .flatten()
+        .chain(owned)
+        .chain(&found_on)
+        .collect();
+    for name in every {
+        let flag = if owned.contains(name) {
+            "forwarding flag set by the agent, which clears it when the exit ends"
+        } else if found_on.contains(name) {
+            "forwarding flag found on, which the agent leaves on"
+        } else {
+            "forwarding flag neither set by the agent nor found on; sudo wgmesh doctor reads it"
+        };
+        let gone = match uplinks {
+            Some(uplinks) if !uplinks.contains(name) => "; no longer an uplink",
+            Some(_) | None => "",
+        };
+        writeln!(out, "  uplink {name}: {flag}{gone}")?;
+    }
+    let table = match (flags["exit_table"] == Value::Bool(true), owned.is_empty()) {
+        (true, false) => "loaded",
+        (true, true) => "loaded, although the agent owns no uplink flag",
+        (false, false) => "not loaded",
+        (false, true) => "not needed: the agent owns no uplink flag",
+    };
+    writeln!(out, "  table inet wgmesh-exit: {table}")?;
+    let resets = flags["resets"].as_u64().unwrap_or(0);
+    if resets > 0 {
+        writeln!(
+            out,
+            "  the agent found a flag it owns reset {resets} time(s) since it started, and set it again"
+        )?;
+    }
+    Ok(())
+}
+
+/// The strings of a list, escaped; none for anything else.
+fn names(list: &Value) -> Vec<String> {
+    list.as_array().into_iter().flatten().map(text).collect()
+}
+
 /// Seconds from `at` to `now`, if `at` is a time.
 fn age(at: &Value, now: u64) -> Option<u64> {
     at.as_u64().map(|at| now.saturating_sub(at))
@@ -432,7 +538,8 @@ fn cache_line(cache: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<(
 }
 
 /// The spokes, called devices (decision-log row 136): name, node, standing, expiry and renewals; those near
-/// expiry or never expiring are flagged, with the command that renews them.
+/// expiry or never expiring are flagged, with the command that renews them; one with the internet exit says
+/// "internet through" its gateway's name, or "here" on that gateway (DESIGN.md section 9.1, row 138).
 pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     let spokes = status["spokes"].as_array().map_or(&[][..], Vec::as_slice);
     if spokes.is_empty() {
@@ -444,6 +551,7 @@ pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     }
     writeln!(out, "devices:")?;
     let yes_no = |value: &Value| if *value == Value::Bool(true) { "yes" } else { "no" };
+    let me = status.pointer("/node/node_id").and_then(Value::as_u64);
     for spoke in spokes {
         let name = text(&spoke["name"]);
         let expiry = if spoke["never_expires"] == Value::Bool(true) {
@@ -465,14 +573,32 @@ pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         writeln!(
             out,
             "  {name} (node {}): {standing}, {expiry}, renewed {} time(s), preshared key held: {}, on this \
-             hub: {}",
+             hub: {}{}",
             text(&spoke["node_id"]),
             text(&spoke["renewals"]),
             yes_no(&spoke["psk_held"]),
-            yes_no(&spoke["installed"])
+            yes_no(&spoke["installed"]),
+            internet(spoke, me)
         )?;
     }
     Ok(())
+}
+
+/// The mark of a device with the internet exit (DESIGN.md section 9.1, decision-log row 138): ", internet
+/// through" its gateway, by name, or "here" on that gateway alone; `me` is this node's id. The roster
+/// lists every device on every node, and only its own gateway forwards for it. Nothing for a device without
+/// the grant, or from an agent that does not say.
+fn internet(spoke: &Value, me: Option<u64>) -> String {
+    if spoke["exit"] != Value::Bool(true) {
+        return String::new();
+    }
+    let gateway = spoke["gateway"].as_u64();
+    let through = match (gateway, spoke["gateway_name"].as_str()) {
+        (Some(gateway), _) if Some(gateway) == me => "here".to_owned(),
+        (_, Some(name)) => printable(name).into_owned(),
+        (_, None) => format!("node {}", text(&spoke["gateway"])),
+    };
+    format!(", internet through {through}")
 }
 
 #[cfg(test)]
@@ -733,5 +859,363 @@ mod tests {
         );
         let quiet = serde_json::json!({ "node": { "initialised": true }, "now": 1 });
         assert!(!rendered(&quiet).contains("invites"), "{}", rendered(&quiet));
+    }
+
+    /// The hub (node 1) of a mesh with two devices, as an agent that drives devices sends it, with `exit`
+    /// and the devices' `exit` grants as given. `phone` is a device of the hub, `tablet` of `vps` (node 6).
+    fn hub(exit: &Value, phone_exit: &Value, tablet_exit: &Value) -> Value {
+        serde_json::json!({
+            "now": 1_000,
+            "node": {
+                "initialised": true, "name": "hub", "node_id": 1, "roles": "member,gateway",
+                "mesh_id": "00AA", "roles_bits": 15,
+            },
+            "roster": {
+                "serial": 4, "members": 2, "spokes": 2, "mesh4": "100.80.7.0/24", "mtu": 1280,
+                "equivocation": null, "from": { "source": "command line", "node_id": null, "at": 990 },
+            },
+            "invites": [],
+            "coordinator": { "connected": true, "transport": "unix", "roster_serial": 4, "heads_at": 1_000 },
+            "cache": {
+                "state": "written", "generation": "cache.bin", "serial": 4, "written_at": 990,
+                "previous_kept": true, "at_start": "restored",
+            },
+            "netmap": { "built": true, "error": null },
+            "apply_error": null,
+            "forwarding": {
+                "wanted": ["net.ipv4.conf.wgm0.forwarding"], "kept": ["net.ipv4.conf.wgm0.forwarding"],
+                "refused": null, "faults": [], "resets": 0, "last_reset_at": null,
+            },
+            "exit": exit,
+            "devices": [{ "device": "wgm-gw0", "peers": [{
+                "kind": "spoke", "name": "phone", "node_id": 20, "endpoint": "203.0.113.7:4500",
+                "handshake_age_s": 12, "rx_bytes": 100, "tx_bytes": 200, "gateway_visible": true,
+            }] }],
+            "spokes": [
+                {
+                    "node_id": 20, "name": "phone", "gateway": 1, "gateway_name": "hub", "days_left": 170,
+                    "expiry_soon": false, "never_expires": false, "renewals": 0, "standing": "active",
+                    "psk_held": true, "installed": true, "exit": phone_exit,
+                },
+                {
+                    "node_id": 22, "name": "tablet", "gateway": 6, "gateway_name": "vps", "days_left": 5,
+                    "expiry_soon": true, "never_expires": false, "renewals": 2, "standing": "active",
+                    "psk_held": false, "installed": false, "exit": tablet_exit,
+                },
+            ],
+            "refused": 0,
+        })
+    }
+
+    /// What `device ls` prints of [`hub`] without an exit, as it was before the internet exit (row 138).
+    const DEVICES_WITHOUT_AN_EXIT: &str = concat!(
+        "devices:\n",
+        "  phone (node 20): active, 170 day(s) left, renewed 0 time(s), preshared key held: yes, on this \
+         hub: yes\n",
+        "  tablet (node 22): active, 5 day(s) left: renew it with wgmesh admin device renew tablet, renewed \
+         2 time(s), preshared key held: no, on this hub: no\n",
+    );
+
+    /// The text of [`hub`] above its devices, which the exit leaves alone.
+    const HUB_ABOVE_THE_DEVICES: &str = concat!(
+        "node: hub (node 1), roles member,gateway, mesh 00AA\n",
+        "roster: version 4, 2 member(s), 2 device(s), mesh4 100.80.7.0/24, MTU 1280\n",
+        "  from command line, 10 s ago\n",
+        "open invites: none\n",
+        "coordinator: connected over unix, holds roster 4\n",
+        "cache: written 10 s ago: roster 4 in cache.bin, previous generation kept (at start: restored)\n",
+        "forwarding: 1 flag(s) wanted, 1 kept by the agent\n",
+    );
+
+    /// The interfaces of [`hub`], printed after the exit's lines and before the devices.
+    const HUB_INTERFACES: &str = concat!(
+        "wgm-gw0: 1 peer(s)\n",
+        "  device phone (node 20): endpoint 203.0.113.7:4500, handshake 12 s ago, rx 100 tx 200, \
+         gateway-visible\n",
+    );
+
+    /// `device ls` of a status document.
+    fn listed(status: &Value) -> String {
+        let mut out = Vec::new();
+        spokes(status, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// [`hub`] as an agent from before the internet exit sends it: no `exit` object and no grants.
+    fn older_hub() -> Value {
+        let mut status = hub(&Value::Null, &Value::Null, &Value::Null);
+        let object = status.as_object_mut().unwrap();
+        object.remove("exit").unwrap();
+        for spoke in object["spokes"].as_array_mut().unwrap() {
+            spoke.as_object_mut().unwrap().remove("exit").unwrap();
+        }
+        status
+    }
+
+    /// Without an exit device the text of `status` and `device ls` is the one from before the internet exit,
+    /// byte for byte: from an agent that predates it, one without devices and one that drives them.
+    #[test]
+    fn without_an_exit_device_the_text_is_unchanged_byte_for_byte() {
+        let without_flags = serde_json::json!({
+            "spokes": [], "uplinks": null, "uplinks_from": null, "uplinks_error": null, "flags": null,
+        });
+        let idle = serde_json::json!({
+            "spokes": [], "uplinks": null, "uplinks_from": null, "uplinks_error": null,
+            "flags": { "owned": [], "found_on": [], "faults": [], "resets": 0, "exit_table": false },
+        });
+        // An agent that found a flag reset while an exit stood, which has ended since.
+        let ended = serde_json::json!({
+            "spokes": [], "uplinks": null, "uplinks_from": null, "uplinks_error": null,
+            "flags": { "owned": [], "found_on": [], "faults": [], "resets": 3, "exit_table": false },
+        });
+        let no = Value::Bool(false);
+        let whole = format!("{HUB_ABOVE_THE_DEVICES}{HUB_INTERFACES}{DEVICES_WITHOUT_AN_EXIT}");
+        for status in [
+            older_hub(),
+            hub(&without_flags, &no, &no),
+            hub(&idle, &no, &no),
+            hub(&ended, &no, &no),
+        ] {
+            assert_eq!(rendered(&status), whole, "{status}");
+            assert_eq!(listed(&status), DEVICES_WITHOUT_AN_EXIT, "{status}");
+        }
+    }
+
+    /// The `exit` object of [`hub`] with the phone as its exit device, going out through `uplinks`, with the
+    /// agent's flags as given.
+    fn phone_exit(uplinks: &Value, flags: &Value) -> Value {
+        serde_json::json!({
+            "spokes": [{ "node_id": 20, "name": "phone", "v4": "100.80.7.20", "v6": "fd63:dcd:2966::14" }],
+            "uplinks": uplinks, "uplinks_from": "read", "uplinks_error": null, "flags": flags,
+        })
+    }
+
+    /// The flags of an agent that drives devices.
+    fn flags(owned: &[&str], found_on: &[&str], exit_table: bool) -> Value {
+        serde_json::json!({
+            "owned": owned, "found_on": found_on, "faults": [], "resets": 0, "exit_table": exit_table,
+        })
+    }
+
+    /// The hub's text with the phone's exit through an uplink whose flag the agent set: the exit's lines
+    /// between the forwarding and the interfaces, and each device with the grant marked with its gateway,
+    /// "here" for the hub's own. Nothing else changes.
+    #[test]
+    fn the_hub_shows_its_exit_devices_their_uplink_its_flag_and_the_exit_table() {
+        let yes = Value::Bool(true);
+        let status = hub(
+            &phone_exit(&serde_json::json!(["eth0"]), &flags(&["eth0"], &[], true)),
+            &yes,
+            &yes,
+        );
+        let devices = concat!(
+            "devices:\n",
+            "  phone (node 20): active, 170 day(s) left, renewed 0 time(s), preshared key held: yes, on this \
+             hub: yes, internet through here\n",
+            "  tablet (node 22): active, 5 day(s) left: renew it with wgmesh admin device renew tablet, \
+             renewed 2 time(s), preshared key held: no, on this hub: no, internet through vps\n",
+        );
+        let exit = concat!(
+            "internet exit: 1 device(s) through eth0\n",
+            "  uplink eth0: forwarding flag set by the agent, which clears it when the exit ends\n",
+            "  table inet wgmesh-exit: loaded\n",
+        );
+        assert_eq!(
+            rendered(&status),
+            format!("{HUB_ABOVE_THE_DEVICES}{exit}{HUB_INTERFACES}{devices}")
+        );
+        assert_eq!(listed(&status), devices);
+    }
+
+    /// The roster lists every device on every node, and only its gateway forwards for it: elsewhere a device
+    /// with the grant names its gateway, never "here", and a node without exit devices prints no exit lines.
+    #[test]
+    fn a_device_with_the_exit_names_its_gateway_on_every_other_node() {
+        let yes = Value::Bool(true);
+        let no = Value::Bool(false);
+        let mut status = hub(
+            &serde_json::json!({
+                "spokes": [], "uplinks": null, "uplinks_from": null, "uplinks_error": null, "flags": null,
+            }),
+            &yes,
+            &no,
+        );
+        status["node"]["node_id"] = serde_json::json!(3);
+        status["node"]["name"] = serde_json::json!("box");
+        let text = rendered(&status);
+        assert!(
+            text.contains("on this hub: yes, internet through hub\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("on this hub: no\n"),
+            "the tablet has no grant: {text}"
+        );
+        assert!(!text.contains("here"), "{text}");
+        assert!(!text.contains("internet exit"), "{text}");
+        assert_eq!(listed(&status).matches("internet through").count(), 1);
+
+        // Without the gateway's name, its node; without this node's id or the gateway's, never "here".
+        status["spokes"][0]["gateway_name"] = Value::Null;
+        assert!(
+            listed(&status).contains(", internet through node 1\n"),
+            "{}",
+            listed(&status)
+        );
+        status["node"]["node_id"] = Value::Null;
+        status["spokes"][0]["gateway"] = Value::Null;
+        assert!(
+            listed(&status).contains(", internet through node -\n"),
+            "{}",
+            listed(&status)
+        );
+        // A name from the roster is printed escaped.
+        status["spokes"][0]["gateway_name"] = serde_json::json!("vps\n  forged (node 9): x");
+        assert!(
+            listed(&status).contains(", internet through vps\\n  forged"),
+            "{}",
+            listed(&status)
+        );
+        assert_eq!(listed(&status).lines().count(), 3, "{}", listed(&status));
+    }
+
+    /// An uplink flag found on, the uplinks before any read, a host without an IPv4 default route, a failed
+    /// read with the names of the one before, an agent without devices and given uplinks.
+    #[test]
+    fn the_exit_says_where_its_uplinks_and_flags_stand() {
+        let yes = Value::Bool(true);
+        let exit_lines = |exit: &Value| {
+            let text = rendered(&hub(exit, &yes, &yes));
+            let lines: Vec<String> = text
+                .lines()
+                .skip_while(|line| !line.starts_with("internet exit"))
+                .take_while(|line| !line.starts_with("wgm-gw0:"))
+                .map(str::to_owned)
+                .collect();
+            lines
+        };
+        let eth0 = serde_json::json!(["eth0"]);
+        assert_eq!(
+            exit_lines(&phone_exit(&eth0, &flags(&[], &["eth0"], false))),
+            [
+                "internet exit: 1 device(s) through eth0",
+                "  uplink eth0: forwarding flag found on, which the agent leaves on",
+                "  table inet wgmesh-exit: not needed: the agent owns no uplink flag",
+            ]
+        );
+        assert_eq!(
+            exit_lines(&phone_exit(&serde_json::json!([]), &flags(&[], &[], false))),
+            [
+                "internet exit: 1 device(s), but no IPv4 default route: they reach only the mesh",
+                "  table inet wgmesh-exit: not needed: the agent owns no uplink flag",
+            ]
+        );
+        // Neither: a kernel that refuses the gateway's flags, a suspension while no table of the agent's
+        // stands, or a fault; the status does not say how the flag reads, `doctor` does.
+        assert_eq!(
+            exit_lines(&phone_exit(&eth0, &flags(&[], &[], false))),
+            [
+                "internet exit: 1 device(s) through eth0",
+                "  uplink eth0: forwarding flag neither set by the agent nor found on; sudo wgmesh doctor \
+                 reads it",
+                "  table inet wgmesh-exit: not needed: the agent owns no uplink flag",
+            ]
+        );
+        let mut failed = phone_exit(&Value::Null, &flags(&[], &[], false));
+        failed["uplinks_error"] = serde_json::json!("reading the routes: \u{1b}[31mrefused");
+        assert_eq!(
+            exit_lines(&failed),
+            [
+                "internet exit: 1 device(s), through uplinks not known yet",
+                "  reading the default route failed: reading the routes: \\u{1b}[31mrefused",
+                "  table inet wgmesh-exit: not needed: the agent owns no uplink flag",
+            ]
+        );
+        failed["uplinks"] = eth0.clone();
+        assert_eq!(
+            exit_lines(&failed)[..2],
+            [
+                "internet exit: 1 device(s) through eth0",
+                "  reading the default route failed: reading the routes: \\u{1b}[31mrefused",
+            ]
+        );
+        // An agent without devices keeps no flag and was given its uplinks, if any.
+        let mut given = phone_exit(&serde_json::json!(["eth0", "wlan0"]), &Value::Null);
+        given["uplinks_from"] = serde_json::json!("given");
+        assert_eq!(
+            exit_lines(&given),
+            ["internet exit: 1 device(s) through eth0, wlan0 (as given, not read)"]
+        );
+        assert_eq!(
+            exit_lines(&phone_exit(&Value::Null, &Value::Null)),
+            ["internet exit: 1 device(s), through uplinks not known yet"]
+        );
+    }
+
+    /// After the route moved, or once the last exit device is gone, the agent clears what it owns at its next
+    /// apply; until then, and while that fails, the status shows what it still holds, with the faults and
+    /// resets.
+    #[test]
+    fn what_the_agent_still_holds_for_an_exit_and_its_faults_are_shown() {
+        let yes = Value::Bool(true);
+        let mut moved = phone_exit(
+            &serde_json::json!(["wlan0"]),
+            &flags(&["eth0", "wlan0"], &[], true),
+        );
+        moved["flags"]["resets"] = serde_json::json!(2);
+        let text = rendered(&hub(&moved, &yes, &yes));
+        for line in [
+            "internet exit: 1 device(s) through wlan0\n",
+            "  uplink eth0: forwarding flag set by the agent, which clears it when the exit ends; no longer \
+             an uplink\n",
+            "  uplink wlan0: forwarding flag set by the agent, which clears it when the exit ends\n",
+            "  table inet wgmesh-exit: loaded\n",
+            "  the agent found a flag it owns reset 2 time(s) since it started, and set it again\n",
+        ] {
+            assert!(text.contains(line), "{line:?} in:\n{text}");
+        }
+
+        let no = Value::Bool(false);
+        let ended = serde_json::json!({
+            "spokes": [], "uplinks": null, "uplinks_from": null, "uplinks_error": null,
+            "flags": {
+                "owned": ["eth0"], "found_on": [], "resets": 0, "exit_table": true,
+                "faults": ["uplink eth0: writing /proc/sys/net/ipv4/conf/eth0/forwarding:\n\u{1b}[8m"],
+            },
+        });
+        let text = rendered(&hub(&ended, &no, &no));
+        assert!(
+            text.contains(concat!(
+                "internet exit: no device here\n",
+                "  uplink eth0: forwarding flag set by the agent, which clears it when the exit ends\n",
+                "  table inet wgmesh-exit: loaded\n",
+                "  fault: uplink eth0: writing /proc/sys/net/ipv4/conf/eth0/forwarding:\\n\\u{1b}[8m\n",
+            )),
+            "{text}"
+        );
+        // A table that outlived the flags, and a fault alone, are shown as well.
+        let table = serde_json::json!({
+            "spokes": [],
+            "flags": { "owned": [], "found_on": [], "faults": [], "resets": 0, "exit_table": true },
+        });
+        assert!(
+            rendered(&hub(&table, &no, &no)).contains(
+                "internet exit: no device here\n  table inet wgmesh-exit: loaded, although the agent owns \
+                 no uplink flag\n"
+            ),
+            "{}",
+            rendered(&hub(&table, &no, &no))
+        );
+        let fault = serde_json::json!({
+            "spokes": [], "flags": { "owned": [], "found_on": [], "faults": ["no record"], "resets": 0 },
+        });
+        assert!(
+            rendered(&hub(&fault, &no, &no)).contains(
+                "internet exit: no device here\n  table inet wgmesh-exit: not needed: the agent owns no \
+                 uplink flag\n  fault: no record\n"
+            ),
+            "{}",
+            rendered(&hub(&fault, &no, &no))
+        );
     }
 }

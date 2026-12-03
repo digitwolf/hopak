@@ -20,7 +20,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::task::JoinHandle;
-use wgmesh::args::{ConfirmArgs, Expiry, InitArgs, InviteArgs, JoinArgs, Paths, RevokeArgs, SpokeAddArgs};
+use wgmesh::args::{
+    ConfirmArgs, ExitState, Expiry, InitArgs, InviteArgs, JoinArgs, Paths, RevokeArgs, SpokeAddArgs,
+    SpokeExitArgs,
+};
 use wgmesh::runner::{Random, Runner, Scripted};
 use wgmesh::{admin, enrol, join};
 use wgmesh_proto::{JoinToken, NodeId, Ula, WgPublicKey};
@@ -293,8 +296,21 @@ impl World {
     /// output holds the spoke's keys, which the operating system drew, and its roster the system's time, so
     /// only the lines of its steps (`signed:`, `agent:`, `coordinator:`, `peers:`) go to the trace, which a
     /// seed must repeat, as the command writes them, and its exit. Never lapsing, the entry does not depend
-    /// on that time. The whole output, for the test's assertions.
+    /// on that time. While it runs, the peer network holds every datagram to box2 ([`SimPeers::hold`]):
+    /// the hub's agent writes the preshared key on a blocking thread, and beside that write a sync that its
+    /// `Head` started would race the coordinator to box2. The whole output, for the test's assertions.
     pub(crate) async fn spoke_add(&self, name: &str) -> (String, anyhow::Result<()>) {
+        self.spoke_add_with(name, false, &[]).await
+    }
+
+    /// [`Self::spoke_add`] with `--exit` when `exit` holds and each of `dns` as a `--dns` (DESIGN.md section
+    /// 9.1, decision-log row 138): the device's configuration routes everything into the tunnel.
+    pub(crate) async fn spoke_add_with(
+        &self,
+        name: &str,
+        exit: bool,
+        dns: &[Ipv4Addr],
+    ) -> (String, anyhow::Result<()>) {
         let output = Output::new("spoke add", &self.trace);
         let mut out = Steps {
             output: output.clone(),
@@ -306,15 +322,52 @@ impl World {
             pubkey: None,
             expires: Expiry::Never,
             lan_endpoint: None,
+            exit,
+            dns: dns.to_vec(),
             sign: self.rig.sign(),
         };
+        let held = self.box2.as_ref().map(|box2| box2.invited.app);
+        if let Some(app) = held {
+            self.peers.hold(app);
+        }
         let done = within(
             "the spoke add",
             Box::pin(wgmesh::admin::spoke_add(&self.rig.paths, &args, &mut out)),
         )
         .await;
         output.exited(&done);
+        if held.is_some() {
+            self.peers.release().await;
+        }
         (String::from_utf8(out.text).unwrap(), done)
+    }
+
+    /// Runs `admin device exit <name> on --dns <dns>…`, or `off` without `on`, on the run's clock and without
+    /// `--force` (DESIGN.md section 9.1, decision-log row 138). Its output holds no key, so all of it goes to
+    /// the trace.
+    pub(crate) async fn device_exit(
+        &self,
+        name: &str,
+        on: bool,
+        dns: &[Ipv4Addr],
+    ) -> (Output, anyhow::Result<()>) {
+        let output = Output::new("device exit", &self.trace);
+        let mut out = output.clone();
+        let mut stdin = Scripted::piped(Vec::new());
+        let mut runner = self.runner(&mut stdin);
+        let args = SpokeExitArgs {
+            name: name.to_owned(),
+            state: if on { ExitState::On } else { ExitState::Off },
+            dns: dns.to_vec(),
+            sign: self.rig.sign(),
+        };
+        let done = within(
+            "the internet exit",
+            Box::pin(admin::spoke_exit(&self.rig.paths, &args, &mut runner, &mut out)),
+        )
+        .await;
+        output.exited(&done);
+        (output, done)
     }
 
     /// Starts box2's agent on the simulated network to the hub, with the trace's watch on it.

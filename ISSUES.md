@@ -1140,20 +1140,24 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
   the path manager (M3).
 - Until the path manager exists, the agent fills `initial_endpoint` with the first local endpoint of the
   member's record, and writes it with one `SetEndpoint` when a fresh snapshot shows the peer with no endpoint
-  (decision-log row 110). "First" is sort order (IPv4 before IPv6, lowest first), not reachability: a container
-  bridge such as `docker0`, or an address of a down interface, can come first, and nothing falls back to the
-  next one.
-- The list comes from `LinuxHost::lan_addresses`, which has no link-up filter, includes rotating IPv6 temporary
-  addresses (at most one record a minute) and has a boot-time gap: a scan before the LAN is up publishes nothing
-  until the next 60 s scan.
+  (decision-log row 110). "First" is the order of the member's host adapter, not reachability, and nothing
+  falls back to the next one.
+- The list comes from `LinuxHost::lan_addresses`, which includes rotating IPv6 temporary addresses (at most one
+  record a minute) and has a boot-time gap: a scan before the LAN is up publishes nothing until the next 60 s
+  scan.
+- Updated 2026-12-02 (decision-log row 139): "first" was sort order (IPv4 before IPv6, lowest first), and
+  `lan_addresses` had no link-up filter, so on the owner's hub a down `docker0` came first and no join reached
+  the coordinator. It now keeps links that are up and running, leaves out the bridges and links of containers
+  and virtual machines, and puts the addresses of the default route's interfaces first, each group in rising
+  order.
 - A peer that exists without any endpoint gets its `SetEndpoint` after a fresh snapshot. An authenticated packet
   between the snapshot and the write is overwritten, and the peer's next packet moves it back (C1). The
   coordinator host publishes too, as part of the interim rule (row 111).
 - With no static endpoint on either side, both directions have keepalive 0 (section 5.7). The hub learns a second
   host's endpoint only from that host's own traffic, so behind NAT the mapping may lapse between the client's
   55 s pings. A host off the hub's LAN needs a static endpoint on the hub's roster entry.
-- A fix needs the path manager (relay handle, probing every candidate) and, in `wgmesh-host`, link state and
-  address flags in `lan_addresses`.
+- A fix needs the path manager (relay handle, probing every candidate) and, in `wgmesh-host`, address flags in
+  `lan_addresses`, to leave out temporary addresses; link state is there since row 139.
 
 ## #43 A newcomer holds no record of the coordinator host
 
@@ -1647,3 +1651,140 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
   `CoordStatus` request on the admin socket with them, and have `wgmesh metrics` print them as
   `wgmesh_coordinator_*` when the admin socket answers. The fuzz lockfiles move with any change of
   `wgmesh-proto`.
+
+## #81 The internet exit follows its uplink only at the next build, and only in the main table
+
+- Found 2026-12-01 with the internet exit (DESIGN.md row 138). Touches `wgmesh-host` (`netlink.rs`) and
+  `bin/wgmeshd` (`agent.rs`).
+- The uplink is the interface of the main table's IPv4 default route with the lowest metric. The agent reads
+  it when it builds a netmap with an exit spoke, at least every 60 s (`REBUILD_INTERVAL`); there is no route
+  monitor. After the default route moves (Wi-Fi to Ethernet, a redial on a new interface), masquerade
+  follows at once, since `inet wgmesh` names no uplink, but replies that arrive on the new uplink are dropped
+  until the next build sets its flag, unless the flag was on already; for as long, the old uplink keeps the
+  flag the agent owns. Default routes outside the main table (wg-quick's table, another VPN client, policy
+  routing) are not read, so their interfaces get no flag and the device's replies through them are dropped.
+  Nor is a default route that names a nexthop object alone (`ip route add default nhid <id>` with
+  `net.ipv4.nexthop_compat_mode = 0`): its dump carries no interface, so the exit has no uplink.
+  `bin/wgmeshd/tests/exit.rs`
+  (`the_uplinks_are_taken_again_at_each_build_so_a_moved_route_is_followed_within_a_minute`) shows the agent
+  take the uplink names it is given again at the next build, on a paused clock: not yet at 30 s, taken at
+  61 s. No rig moves a real default route or measures the replies dropped on the new uplink until then:
+  `tests/exit-netns.sh` and `tests/docker/exit.sh` add the hub's default routes once. A case of
+  `tests/exit-netns.sh` that moves the route to a second uplink and allows 70 s is still to be written.
+- While the default route cannot be read, before any reading has succeeded since the agent started, the
+  uplinks are not known: the agent keeps the flags it owns as they are, under the exit table, and writes or
+  clears none until a reading succeeds, tried again after 2 s (2026-12-02, row 138).
+- A fix: the link monitor of section 6.8. Keep the rtnetlink multicast receiver that `LinuxHost::connect`
+  drops, subscribe to `RTNLGRP_IPV4_ROUTE` and `RTNLGRP_LINK`, and schedule a build within 1 s of a change
+  to a default route or to a link that is not ours. Find the uplink with `RTM_GETROUTE` for a far
+  destination from an exit spoke's address with `iif wgm-gw0`, as the kernel routes the device's packets,
+  rather than by reading the main table, so that policy routing is followed too.
+
+## #82 An exit device reaches the home router's public address and public prefixes connected to the hub
+
+- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `wgmesh-core` (the blocked
+  list), `wgmesh-host` (the exit table), `bin/wgmeshd` and `bin/wgmesh` (`--dns`).
+- The exit's blocked list holds private and special ranges only. A packet from an exit device to the home
+  router's public address leaves the hub on the uplink, masqueraded, and reaches the router from its LAN
+  side, where a typical home router serves its admin pages, SSH and DNS. Through NAT loopback the router's
+  port forwards carry it on to LAN hosts, the hub included, where it arrives on the uplink and the input
+  chain leaves it to ufw. The same holds for a public prefix connected to the hub, such as a LAN of public
+  addresses, and `--dns` takes the router's public address. The spike of 2026-12-01 (case 3) showed it: the
+  device's request to a listener on the router's public address was answered, while one to the router's
+  private address was refused at once. DESIGN.md sections 8.3, 9.1, 9.4 and 9.5 and row 138 state it as a known
+  limit, and the owner kept it for this version.
+- A fix: while exits exist, drop for exit sources the addresses that the gateway's own `spoke_endpoint`
+  resolves to, normally the router's public address, resolved again at each build, and the IPv4 prefixes
+  connected to interfaces that are not ours. Both are values of the host, so they belong in
+  `inet wgmesh-exit`, which then exists while exits do and not only while the agent owns an uplink flag.
+  `--dns` refuses the same addresses. Rig cases: a listener on the router's public address and a router DNAT
+  to a LAN host, both out of the device's reach.
+
+## #83 A gateway whose uplink forwards anyway passes mesh sources from the LAN into its interfaces
+
+- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `wgmesh-host` (`filter.rs`).
+- The input chain drops a mesh source address that arrives on an interface not ours. The forward chain drops
+  it only while exits exist (row 138); otherwise a packet from the LAN bound for `wgm0` or `wgm-gw0` is not
+  returned, since it leaves through one of them, and meets the stateful accepts, which match on any interface.
+  On a gateway whose uplink forwards without the exit (`net.ipv4.ip_forward = 1`, set by Docker or the interim
+  star) and whose reverse-path filter is loose (systemd's default of 2), a LAN host can send a packet with a
+  mesh source that matches the reply direction of a live flow through the gateway, which is easy for UDP, and
+  the hub forwards it into `wgm-gw0` or `wgm0`. Reasoned, not run; a strict reverse-path filter stops it.
+- A fix: write the mesh-source drop of both families first in the forward chain of every gateway, or of
+  every node, not only while exits exist. That changes the table of every gateway and its snapshots, which
+  row 138 keeps unchanged without an exit, so it needs a decision-log row of its own.
+
+## #84 The uplink's large receive offload stays off after the exit ends
+
+- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `wgmesh-host` (the uplink
+  flags) and `bin/wgmesh` (`doctor.rs`).
+- Writing 1 to `net.ipv4.conf.<if>.forwarding` makes the kernel turn off large receive offload (LRO) on the
+  device, and on the lower devices of a bridge or a bond (`devinet_sysctl_forward` calls `dev_disable_lro`);
+  writing 0 does not turn it on again. On a network card that had LRO on, the first grant on a hub whose flag
+  the agent owns changes the uplink's offloads until a reboot or `ethtool -K <if> lro on`, and nothing
+  reports it. Read from the kernel's code (Linux 7.2.15), not measured: the spike's veth has no LRO.
+- A fix: read the device's LRO feature over ethtool netlink before the agent's first write of the flag, keep
+  it in the ownership record, and have `status` and `doctor` say that the agent turned it off, with the
+  `ethtool` command that turns it on again.
+
+## #85 An uplink flag the agent owns stays owned when the host turns `ip_forward` on during the grant
+
+- Found 2026-12-01 by review of the internet exit's uplink flags (DESIGN.md section 9.2, row 138). Touches
+  `wgmesh-host` (`uplink.rs`).
+- The agent gives an owned uplink flag up as found on only when it would clear or suspend it while
+  `net.ipv4.ip_forward` reads 1. If the host turns `ip_forward` on while a grant is on and the agent owns
+  the flag, as Docker does when it starts, the flag stays owned, and with it table `inet wgmesh-exit`, whose
+  forward chain drops IPv4 that enters the uplink unless it leaves through `wgm-gw0`. Forwarding the host
+  set up for itself on that uplink, such as Docker's published ports reached from the LAN, is then dropped
+  until the grant ends or the agent restarts. Reasoned, not run.
+- A fix: at every set step, give up an owned flag that reads 1 while `ip_forward` reads 1, as the clear step
+  does, so that the exit table goes with the last owned flag; the flag is then found on. That reads
+  `ip_forward` at each apply with an exit spoke.
+
+Closed 2026-12-02: `Uplinks::plan` gives up an owned flag that reads 1 while `net.ipv4.ip_forward` reads 1,
+as the clear step does, and `Uplinks::commit` reports it as `UplinkChange::GivenUp`; the exit table and the
+record follow in the same apply. `ip_forward` is read only for an owned flag that reads 1, and while it
+cannot be read the flag stays owned, with a fault. A flag the host turned off by hand under `ip_forward` at 1
+is now written at one apply and given up at the next, rather than at the end of the grant; `DESIGN.md`
+section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
+(`an_owned_flag_is_given_up_at_the_set_step_once_the_host_turns_ip_forward_on` and two more) and, in
+`unshare -Urnmpf`, `tests/netns.rs` (`an_owned_uplink_flag_is_given_up_when_the_host_turns_ip_forward_on`).
+
+## #86 `doctor` judges other forward chains by their policy and never reads their rules
+
+- Found 2026-12-01 while writing the internet exit's doctor checks (DESIGN.md section 9.2, row 138). Touches
+  `wgmesh-host` (`doctor.rs`, `probe.rs`) and `bin/wgmesh` (`doctor.rs`).
+- `doctor` lists the base chains on the forward hook of tables `ip` and `inet` other than wgmesh's whose
+  policy is drop, from `nft -j list chains`, which carries no rules. On a Docker host it therefore warns
+  about `ip filter FORWARD` and prints the two `DOCKER-USER` rules even after the owner added them, and it
+  cannot tell a firewall of the owner's that accepts the exit from one that drops it. Chains that
+  `iptables-legacy` keeps outside nftables are not seen at all.
+- A fix: list the rules of `DOCKER-USER` and of each listed chain (`nft -j list chain <family> <table>
+  <name>`) and drop the warning for a chain whose rules accept what enters on `wgm-gw0` and leaves on the
+  uplink, and its replies; for `iptables-legacy`, read `iptables -S FORWARD` beside it.
+
+## #87 The rigs have no ufw, and no container bridge but in one namespace test
+
+- Found 2026-12-01 on the owner's hub, after a join timed out there (DESIGN.md sections 11.1 and 13.2, row
+  139). Touches the rigs (`tests/m2-netns.sh`, `tests/docker/`) and `bin/wgmesh` (`doctor.rs`, `setup --ufw`).
+- What broke on the hub could not break in the rigs. No rig runs ufw with its default deny, so a missing
+  `ufw allow 51821/udp` (`wgm0`'s port) never stopped a join or a peer there. No rig host had a container
+  bridge, so the order of local endpoints never mattered.
+- The host adapter's namespace test now has a `docker0`-like dummy and a down link
+  (`the_lan_addresses_lead_with_the_default_route_and_leave_out_containers`). An M2 rig variant with ufw
+  active (default deny incoming and routed), set up by `wgmesh setup --ufw` alone, would catch the next
+  missing rule, and would show that the doctor's ufw check and `setup` agree. A rig node with a down
+  `docker0` that sorts before its LAN would show the order end to end, from the record to the newcomer's
+  bootstrap tunnel.
+
+## #88 Case 3b of the M2 rigs fails by design: the coordinator never forwards a forged member row
+
+- Found 2026-11-30, logged 2026-12-02. Touches `tests/m2-netns.sh`, `tests/docker/m2.sh` and DESIGN.md section
+  16.2 (criterion 3).
+- Case 3b forges a member row in the coordinator's database and expects both agents to log their refusal. The
+  coordinator verifies every row before it stores or forwards it (row 80), so no agent ever sees the forged row,
+  and both rigs print `FAIL  case 3b: agent refusals logged: hub 0, box2 0 (the coordinator may filter the row
+  before any agent sees it)` in every run since 2026-11-30. The agents' own refusal of a forged roster is shown in
+  the simulation (the forged-roster scenarios).
+- An owner decision: reword criterion 3 and turn case 3b into a check that the coordinator refused the row (and a
+  pointer to the simulation), or keep the case failing as a reminder. Until then the M2 rigs end with exit 1.

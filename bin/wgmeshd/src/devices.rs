@@ -1,12 +1,15 @@
 //! The host side of the agent: the two kernel WireGuard devices, each with its `DeviceSync`, and the host
 //! adapter for addresses, routes, table `inet wgmesh` and a gateway's forwarding flags (DESIGN.md sections
-//! 5.2, 6.7, 7.3, 8.3, 9.2 and 12.2).
+//! 5.2, 6.7, 7.3, 8.3, 9.2 and 12.2), with the uplink flags and table `inet wgmesh-exit` of an internet exit
+//! (decision-log row 138).
 //!
 //! The forwarding flags never fail an apply: a flag that cannot be read or written is a fault the host
-//! adapter keeps ([`Devices::forwarding`]) and tries again at the next apply, so that a read-only
-//! `/proc/sys` or a kernel without `force_forwarding` leaves `wgm0` holding its netmap, which the control
-//! stream waits for (decision-log row 113). Emptying the devices of a node that is no member leaves the
-//! flags as they are, with the addresses, routes and filter.
+//! adapter keeps ([`Devices::forwarding`], [`Devices::uplinks`]) and tries again at the next apply, so that a
+//! read-only `/proc/sys` or a kernel without `force_forwarding` leaves `wgm0` holding its netmap, which the
+//! control stream waits for (decision-log row 113). Emptying the devices of a node that is no member leaves
+//! the flags of `wgm0` and `wgm-gw0` as they are, with the addresses, routes and filter; the uplink flags the
+//! agent owns are cleared beside it ([`Devices::clear_uplinks`]). The ownership of uplink flags outlives a
+//! restart in the state directory's record, which [`Devices::open`] reads.
 //!
 //! The order of one apply is the one section 5.2 asks for: each device is configured (created down, with its
 //! key, port and MTU) and given its peers, and only then does the host adapter bring the links up and set
@@ -36,17 +39,18 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use wgmesh_core::{DeviceId, DeviceSpec, DeviceSync, Netmap, PeerOp, PeerStats, WgBackend, WgError};
-use wgmesh_host::{FilterParams, Forwarding, HostError, HostState, LinuxHost, Nft};
+use wgmesh_host::{FilterParams, Forwarding, HostError, HostState, IfName, LinuxHost, Nft, Uplinks};
 use wgmesh_kernel::KernelBackend;
 use wgmesh_proto::{AddressPlan, WgPublicKey};
 use wgmesh_trust::WgSecretKey;
 
 use crate::endpoints;
 use crate::error::{AgentError, DeviceError};
+use crate::files::UPLINK_RECORD;
 use crate::join::{Bootstrap, BootstrapPeer};
 use crate::peers::interface_index;
 use crate::record::Ports;
-use crate::state::NodeKeys;
+use crate::state::{NodeKeys, StateDir};
 
 /// What the agent set on a device, and the device it set it on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,11 +384,23 @@ pub(crate) fn keep_bootstrap(
     Some(peer.key)
 }
 
-/// What the host holds for `netmap`, with the ports `params`: the netmap's state, and the bootstrap tunnel
-/// `kept` beside it while its peer is kept on `wgm0` (DESIGN.md section 3.4, ISSUES #43). The netmap's own
-/// filter already lets the agent's control stream out and its replies in.
-pub(crate) fn host_state(netmap: &Netmap, params: FilterParams, kept: Option<&Bootstrap>) -> HostState {
+/// What the host holds for `netmap`, with the ports `params`: the netmap's state, with the `uplinks` of
+/// the internet exit while the netmap lists an exit spoke (DESIGN.md section 9.2, decision-log row 138), and
+/// the bootstrap tunnel `kept` beside it while its peer is kept on `wgm0` (section 3.4, ISSUES #43). The
+/// netmap's own filter already lets the agent's control stream out and its replies in. Without an exit
+/// spoke the uplinks are dropped, and the state is the one of a node without the exit. Uplinks that are not
+/// known (`None`) keep the uplink flags the host owns as they are ([`HostState::with_uplinks_unknown`]).
+pub(crate) fn host_state(
+    netmap: &Netmap,
+    params: FilterParams,
+    kept: Option<&Bootstrap>,
+    uplinks: Option<&[IfName]>,
+) -> HostState {
     let state = HostState::from_netmap(netmap, params);
+    let state = match uplinks {
+        Some(uplinks) => state.with_uplinks(uplinks),
+        None => state.with_uplinks_unknown(),
+    };
     match kept {
         Some(plan) => state.with_bootstrap(&plan.host),
         None => state,
@@ -411,6 +427,28 @@ pub struct Applied {
     pub ops: [usize; 2],
     /// Whether the host adapter changed anything.
     pub host_changed: bool,
+}
+
+/// What an apply holds beside the netmap: the bootstrap tunnel of a join that is not over, and the uplinks
+/// of the internet exit. The default holds no bootstrap tunnel and no uplink.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Beside<'a> {
+    /// The bootstrap tunnel whose peer is kept on `wgm0` while the netmap has no peer with its key, and
+    /// whose route the host keeps beside the netmap's (DESIGN.md section 3.4, ISSUES #43).
+    pub(crate) bootstrap: Option<&'a Bootstrap>,
+    /// The uplinks whose IPv4 forwarding flag the internet exit wants, while the netmap lists an exit spoke
+    /// (DESIGN.md section 9.2, decision-log row 138); `None` while they are not known, as before the first
+    /// reading of the default route succeeded, and the host then keeps the flags it owns as they are.
+    pub(crate) uplinks: Option<&'a [IfName]>,
+}
+
+impl Default for Beside<'_> {
+    fn default() -> Self {
+        Self {
+            bootstrap: None,
+            uplinks: Some(&[]),
+        }
+    }
 }
 
 /// How long the steps of the last [`Devices::apply`] took; `None` for a step it did not reach.
@@ -444,8 +482,15 @@ impl Drop for Devices {
 
 impl Devices {
     /// Opens both backends and the host adapter, on the agent's runtime. Nothing on the host changes yet.
-    pub fn open(nft: Nft) -> Result<Self, AgentError> {
+    ///
+    /// The host adapter keeps the ownership of the internet exit's uplink flags in the record
+    /// `uplink-forwarding` of the state directory `dir`, and reads it now, so that the first apply clears a
+    /// flag whose grant ended while the agent was stopped (DESIGN.md section 9.2, decision-log row 138). That
+    /// read blocks, for a file of at most 4 KiB, before the agent serves anything, as the agent's other
+    /// files are read; a record that cannot be read owns nothing and is a fault in `status`.
+    pub fn open(nft: Nft, dir: &StateDir) -> Result<Self, AgentError> {
         let (host, connection) = LinuxHost::connect(nft)?;
+        let host = host.with_uplink_record(dir.root().join(UPLINK_RECORD));
         Ok(Self {
             mesh: Slot::open(DeviceId::Mesh)?,
             gateway: Slot::open(DeviceId::Gateway)?,
@@ -475,13 +520,15 @@ impl Devices {
         params: FilterParams,
         snapshot: bool,
     ) -> Result<Applied, DeviceError> {
-        self.apply_keeping(netmap, keys, ports, params, snapshot, None)
+        self.apply_keeping(netmap, keys, ports, params, snapshot, Beside::default())
             .await
     }
 
-    /// [`Self::apply`], with the bootstrap tunnel `keep` kept on `wgm0` while the netmap has no peer with its
-    /// peer's key (DESIGN.md section 3.4, ISSUES #43): its peer on the device, and on the host its route
-    /// beside the netmap's, unless they cover it ([`HostState::with_bootstrap`]).
+    /// [`Self::apply`], with what `beside` holds: the bootstrap tunnel kept on `wgm0` while the netmap has
+    /// no peer with its peer's key (DESIGN.md section 3.4, ISSUES #43), its peer on the device and on the
+    /// host its route beside the netmap's, unless they cover it ([`HostState::with_bootstrap`]); and the
+    /// uplinks of the internet exit, whose flags the host wants while the netmap lists an exit spoke
+    /// ([`HostState::with_uplinks`], section 9.2, decision-log row 138).
     pub(crate) async fn apply_keeping(
         &mut self,
         netmap: &Arc<Netmap>,
@@ -489,8 +536,9 @@ impl Devices {
         ports: Ports,
         params: FilterParams,
         snapshot: bool,
-        keep: Option<&Bootstrap>,
+        beside: Beside<'_>,
     ) -> Result<Applied, DeviceError> {
+        let keep = beside.bootstrap;
         let mut applied = Applied::default();
         self.took = Took::default();
         let started = tokio::time::Instant::now();
@@ -517,7 +565,8 @@ impl Devices {
             mesh.map_err(failed(DeviceId::Mesh))?,
             gateway.map_err(failed(DeviceId::Gateway))?,
         ];
-        let state = host_state(netmap, params, keep.filter(|_| self.mesh.kept.is_some()));
+        let kept = keep.filter(|_| self.mesh.kept.is_some());
+        let state = host_state(netmap, params, kept, beside.uplinks);
         let report = self.host.apply(&state).await;
         self.took.host = Some(tokio::time::Instant::now().saturating_duration_since(host_started));
         let report = report.map_err(|source| DeviceError::Host { source })?;
@@ -607,9 +656,10 @@ impl Devices {
         Ok(mesh.saturating_add(gateway))
     }
 
-    /// The addresses of the host's interfaces but loopback and the `wgm` devices that lie outside the mesh,
-    /// from which a relay, a gateway or the coordinator host publishes its local endpoints (DESIGN.md
-    /// section 13.2).
+    /// The addresses of the host's interfaces that lie outside the mesh, from which a relay, a gateway or the
+    /// coordinator host publishes its local endpoints (DESIGN.md section 13.2): not loopback, the `wgm`
+    /// devices, a link that is down, or one of containers and virtual machines, and those of the default
+    /// route's interface first (decision-log row 139, [`LinuxHost::lan_addresses`]).
     ///
     /// # Errors
     ///
@@ -623,6 +673,34 @@ impl Devices {
     #[inline]
     pub fn forwarding(&self) -> &Forwarding {
         self.host.forwarding()
+    }
+
+    /// The uplinks of the internet exit (DESIGN.md section 9.2, decision-log row 138): the interfaces of the
+    /// main table's IPv4 default route with the lowest metric, never `lo` or a `wgm` device, in rising
+    /// order ([`LinuxHost::default_route_interfaces`]). The agent reads them only while its netmap lists an
+    /// exit spoke.
+    ///
+    /// # Errors
+    ///
+    /// The netlink failures of reading the routes and the interfaces.
+    pub async fn default_route_interfaces(&self) -> Result<Vec<IfName>, HostError> {
+        self.host.default_route_interfaces().await
+    }
+
+    /// The uplink flags of the internet exit as the host adapter keeps them: owned, found on, the faults,
+    /// the resets found and whether table `inet wgmesh-exit` is loaded (DESIGN.md section 9.2,
+    /// decision-log row 138), for `status`.
+    #[inline]
+    pub fn uplinks(&self) -> &Uplinks {
+        self.host.uplinks()
+    }
+
+    /// Clears the uplink flags the agent owns, and with the last of them removes table `inet wgmesh-exit`,
+    /// for a node that is no member (DESIGN.md sections 9.2 and 12.2): nothing it forwards needs them. The
+    /// flags of `wgm0` and `wgm-gw0` stay (row 118). Nothing fails: what cannot be brought to its value is a
+    /// fault of [`Self::uplinks`], and the next call tries again.
+    pub async fn clear_uplinks(&mut self) {
+        self.host.clear_uplinks().await;
     }
 
     /// A fresh snapshot of `wgm0` alone, for the gossip's reading of which sessions are live (DESIGN.md
@@ -653,13 +731,20 @@ impl Devices {
 }
 
 #[cfg(test)]
-mod tests {
-    use wgmesh_core::IpNet;
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
+
+    use prost::Message as _;
+    use wgmesh_core::{IpNet, build_netmap};
     use wgmesh_host::BootstrapHost;
-    use wgmesh_proto::{Roles, Ula};
+    use wgmesh_proto::signed::encode_payload;
+    use wgmesh_proto::{Roles, Roster, Ula, WallTime, wire};
+    use wgmesh_trust::{Psk, TrustState};
 
     use super::*;
-    use crate::upstream::tests::{apply_record, apply_roster, empty, mesh, mesh_key, netmap, node};
+    use crate::upstream::tests::{
+        T0, apply_record, apply_roster, authority, empty, mesh, mesh_key, netmap, node, roster,
+    };
 
     /// The hub's peer as a newcomer's token gives it.
     fn hub_peer() -> BootstrapPeer {
@@ -802,10 +887,13 @@ mod tests {
         apply_record(&mut state, 3, &[]);
         let netmap = netmap(&state, 3);
         let plain = HostState::from_netmap(&netmap, FilterParams::default());
-        assert_eq!(host_state(&netmap, FilterParams::default(), None), plain);
+        assert_eq!(
+            host_state(&netmap, FilterParams::default(), None, Some(&[])),
+            plain
+        );
         // The netmap's app IPv6 route covers the hub's app address, and its filter lets the control stream
         // through: nothing is added.
-        let kept = host_state(&netmap, FilterParams::default(), Some(&plan()));
+        let kept = host_state(&netmap, FilterParams::default(), Some(&plan()), Some(&[]));
         assert_eq!(kept, plain);
         assert_eq!(kept.bootstrap_route(), None);
         // A tunnel whose host no route of the netmap covers keeps its route.
@@ -816,12 +904,102 @@ mod tests {
             node(1),
             None,
         );
-        let beside = host_state(&netmap, FilterParams::default(), Some(&elsewhere));
+        let beside = host_state(&netmap, FilterParams::default(), Some(&elsewhere), Some(&[]));
         assert_eq!(
             beside.bootstrap_route(),
             Some(IpNet::from(elsewhere.host.coordinator()))
         );
         assert_eq!(beside.filter(), plain.filter());
+    }
+
+    /// The preshared key of the hub's spoke, node 20, in [`hub_state_with_a_spoke`].
+    pub(crate) fn phone_psk() -> Psk {
+        Psk::from_bytes(&[0xE0; 32])
+    }
+
+    /// The verified state of the hub, node 1 with every role and its record, whose roster 2 lists the spoke
+    /// node 20 of the hub with the internet exit granted or not (DESIGN.md section 9.2).
+    pub(crate) fn hub_state_with_a_spoke(exit: bool) -> TrustState {
+        let base = roster(2, &[(1, Roles::ALL, &[])]);
+        let mut message = wire::Roster::decode(base.payload()).unwrap();
+        message.spokes.push(wire::Spoke {
+            node_id: 20,
+            name: "phone".into(),
+            wg_pub: mesh_key(20).into(),
+            gateway: 1,
+            tags: vec!["spoke".into()],
+            psk_commit: phone_psk().commit(mesh(), node(20)).into(),
+            not_after: 0,
+            renewals: 0,
+            exit,
+        });
+        let granted = Roster::from_payload(encode_payload(&message).unwrap()).unwrap();
+        let mut state = empty();
+        state.apply_roster(authority().sign(&granted)).unwrap();
+        apply_record(&mut state, 1, &[]);
+        state
+    }
+
+    /// The netmap of the hub of [`hub_state_with_a_spoke`] with the spoke's preshared key held: an exit
+    /// spoke with the grant.
+    fn hub_with_a_spoke(exit: bool) -> Netmap {
+        let psks = BTreeMap::from([(node(20), phone_psk())]);
+        let state = hub_state_with_a_spoke(exit);
+        let (netmap, _) = build_netmap(&state, node(1), &psks, WallTime::from(T0 + 100)).unwrap();
+        netmap
+    }
+
+    /// The uplinks reach the host state only beside an exit spoke (DESIGN.md section 9.2, decision-log row
+    /// 138): a hub whose netmap lists one wants the flag of each uplink, with or without the bootstrap tunnel
+    /// beside it, and keeps the four flags of its own interfaces as they were; one without the grant holds
+    /// the state of a node without the exit, byte for byte, whatever uplinks it is handed.
+    #[test]
+    fn the_uplinks_reach_the_host_state_only_beside_an_exit_spoke() {
+        let params = FilterParams::default();
+        let eth0 = [IfName::new("eth0").unwrap()];
+        let granted = hub_with_a_spoke(true);
+        assert_eq!(granted.exits().len(), 1, "{:?}", granted.exits());
+        let plain_state = HostState::from_netmap(&granted, params);
+        let state = host_state(&granted, params, None, Some(&eth0));
+        assert_eq!(state.uplinks(), eth0);
+        assert_eq!(state.forwarding(), plain_state.forwarding());
+        assert_eq!(state.forwarding().len(), 4, "{:?}", state.forwarding());
+        assert_eq!(state.filter(), plain_state.filter(), "no line names the uplink");
+        assert_eq!(
+            host_state(&granted, params, Some(&plan()), Some(&eth0)).uplinks(),
+            eth0
+        );
+        let none = host_state(&granted, params, None, Some(&[]));
+        assert_eq!(none.uplinks(), []);
+        assert!(
+            !none.uplinks_unknown(),
+            "no default route: the owned flags are cleared"
+        );
+        // Uplinks not known, as when no reading of the default route has succeeded yet: the host keeps the
+        // flags it owns rather than clear them.
+        let unknown = host_state(&granted, params, None, None);
+        assert_eq!(unknown.uplinks(), []);
+        assert!(unknown.uplinks_unknown());
+        assert_eq!(unknown.filter(), state.filter());
+        assert!(host_state(&granted, params, Some(&plan()), None).uplinks_unknown());
+        assert!(Beside::default().uplinks.is_some_and(<[IfName]>::is_empty));
+
+        let ungranted = hub_with_a_spoke(false);
+        assert_eq!(ungranted.exits(), []);
+        assert!(
+            ungranted
+                .gateway()
+                .is_some_and(|device| device.peer_of(node(20)).is_some())
+        );
+        let plain = HostState::from_netmap(&ungranted, params);
+        assert_eq!(host_state(&ungranted, params, None, Some(&eth0)), plain);
+        assert_eq!(host_state(&ungranted, params, None, Some(&eth0)).uplinks(), []);
+        assert_eq!(host_state(&ungranted, params, None, None), plain);
+        assert_ne!(
+            plain.filter(),
+            plain_state.filter(),
+            "the grant writes the exit's lines"
+        );
     }
 
     #[test]
@@ -844,10 +1022,11 @@ mod tests {
         assert_eq!(keys(&bootstrap_ops(&plan, &[])), [(false, plan.peer.key)]);
     }
 
-    mod netns {
+    pub(crate) mod netns {
         //! [`Devices`] against kernel WireGuard, rtnetlink and nftables, inside a scratch user and network
         //! namespace (DESIGN.md sections 3.4 and 6.7, ISSUES #47): what a newcomer's bootstrap tunnel puts on
-        //! the host, what a failed join takes away, and a gateway under a read-only `/proc/sys`.
+        //! the host, what a failed join takes away, a gateway under a read-only `/proc/sys`, and the uplink
+        //! flag of an internet exit in the state directory's record (section 9.2, decision-log row 138).
         //!
         //! Each test is ignored by default and refuses to run anywhere but in a fresh network namespace that
         //! holds nothing but `lo`: outside one, `wgm0` would be the host's. `bin/wgmeshd/netns-test.sh` runs
@@ -866,7 +1045,7 @@ mod tests {
         const PORT: u16 = 51_821;
 
         /// Stops unless this process is in a network namespace of its own, made for the test.
-        fn scratch_namespace() {
+        pub(crate) fn scratch_namespace() {
             assert_eq!(
                 std::env::var("WGMESH_NETNS_TEST").as_deref(),
                 Ok("1"),
@@ -887,7 +1066,7 @@ mod tests {
         }
 
         /// Runs a command inside the namespace and returns its standard output.
-        fn sh(args: &[&str]) -> String {
+        pub(crate) fn sh(args: &[&str]) -> String {
             let output = Command::new(args[0]).args(&args[1..]).output().unwrap();
             assert!(
                 output.status.success(),
@@ -895,6 +1074,14 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             String::from_utf8(output.stdout).unwrap()
+        }
+
+        /// A state directory of the test's own, which holds the uplinks' ownership record
+        /// ([`Devices::open`]), and the directory that is removed when it is dropped.
+        fn state_dir() -> (tempfile::TempDir, StateDir) {
+            let scratch = tempfile::tempdir().unwrap();
+            let dir = StateDir::new(scratch.path());
+            (scratch, dir)
         }
 
         /// Whether `wgm0` is up.
@@ -965,7 +1152,8 @@ mod tests {
                 // New interfaces take the `default` flags: IPv6 forwarding is off there.
                 sh(&["mount", "--bind", "/proc/sys", "/proc/sys"]);
                 sh(&["mount", "-o", "remount,bind,ro", "/proc/sys"]);
-                let mut devices = Devices::open(Nft::default()).unwrap();
+                let (_scratch, dir) = state_dir();
+                let mut devices = Devices::open(Nft::default(), &dir).unwrap();
                 for _ in 0..2 {
                     let applied = devices.apply(&netmap, &keys, ports, params, true).await;
                     assert!(applied.is_ok(), "{applied:?}");
@@ -1018,7 +1206,8 @@ mod tests {
 
                 // `false` fails and writes nothing: wgm0 holds the hub's peer, and stays down, without the
                 // tunnel's address and route, as long as no table of the agent's is in force.
-                let mut refusing = Devices::open(Nft::new("false")).unwrap();
+                let (_scratch, dir) = state_dir();
+                let mut refusing = Devices::open(Nft::new("false"), &dir).unwrap();
                 for _ in 0..2 {
                     let error = refusing.bootstrap(&plan, &invite, PORT).await.unwrap_err();
                     assert!(matches!(error, DeviceError::Host { .. }), "{error:?}");
@@ -1030,7 +1219,8 @@ mod tests {
                 drop(refusing);
 
                 // The real `nft`: the table, then the link up with the app address and the hub's route.
-                let mut devices = Devices::open(Nft::default()).unwrap();
+                let (_scratch, dir) = state_dir();
+                let mut devices = Devices::open(Nft::default(), &dir).unwrap();
                 let applied = devices.bootstrap(&plan, &invite, PORT).await.unwrap();
                 assert!(applied.host_changed, "{applied:?}");
                 assert!(wgm0_up());
@@ -1177,7 +1367,8 @@ mod tests {
                 hub.configure(&spec).await.unwrap();
                 sh(&["ip", "link", "set", "wgm-gw0", "up"]);
 
-                let mut devices = Devices::open(Nft::default()).unwrap();
+                let (_scratch, dir) = state_dir();
+                let mut devices = Devices::open(Nft::default(), &dir).unwrap();
                 devices.apply(&netmap, &keys, ports, params, true).await.unwrap();
                 assert_eq!(held(&mut hub, box_key, ports.wg).await, (mtu, true, true));
 
@@ -1197,6 +1388,75 @@ mod tests {
                     assert!(wgm0_up());
                     let now = devices.mesh.configured.map(|held| held.index);
                     assert_eq!(now, Some(link_index("wgm0")));
+                }
+            });
+        }
+
+        /// The uplink flag of an exit hub (DESIGN.md sections 9.2 and 12.2, decision-log row 138): found off,
+        /// it is set and owned beside table `inet wgmesh-exit`, with the ownership in the record of the state
+        /// directory [`Devices::open`] was given; a node that is no member clears it, removes the table and
+        /// drops it from the record, while the flags of `wgm0` and `wgm-gw0` stay on.
+        #[test]
+        #[ignore = "changes a network namespace: run by bin/wgmeshd/netns-test.sh"]
+        fn an_exit_hub_records_the_uplink_flag_it_owns_and_clears_it_once_no_member() {
+            scratch_namespace();
+            // A user namespace inherits the host's IPv4 flags, which may be on: start from a host that does
+            // not forward, then make the uplink, which takes the `default` flags.
+            std::fs::write("/proc/sys/net/ipv4/conf/all/forwarding", "0").unwrap();
+            sh(&["ip", "link", "add", "up0", "type", "veth", "peer", "name", "up1"]);
+            let uplink = "/proc/sys/net/ipv4/conf/up0/forwarding";
+            let read = |path: &str| std::fs::read_to_string(path).unwrap().trim().to_owned();
+            assert_eq!(read(uplink), "0");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let netmap = Arc::new(hub_with_a_spoke(true));
+                let keys = NodeKeys {
+                    identity: IdentitySecretKey::from_bytes(&[0x11; 32]),
+                    mesh: WgSecretKey::from_bytes(&[0x12; 32]),
+                    gateway: WgSecretKey::from_bytes(&[0x13; 32]),
+                };
+                let (_scratch, dir) = state_dir();
+                let record = dir.root().join(UPLINK_RECORD);
+                let mut devices = Devices::open(Nft::default(), &dir).unwrap();
+                assert_eq!(devices.uplinks().record_path(), Some(record.as_path()));
+                let up0 = [IfName::new("up0").unwrap()];
+                let beside = Beside {
+                    bootstrap: None,
+                    uplinks: Some(&up0),
+                };
+                let (ports, params) = (Ports::default(), FilterParams::default());
+                let applied = devices
+                    .apply_keeping(&netmap, &keys, ports, params, true, beside)
+                    .await
+                    .unwrap();
+                assert!(applied.host_changed, "{applied:?}");
+                assert_eq!(read(uplink), "1");
+                let uplinks = devices.uplinks();
+                assert_eq!(uplinks.owned().collect::<Vec<_>>(), up0, "{uplinks:?}");
+                assert!(uplinks.exit_table_loaded(), "{uplinks:?}");
+                assert_eq!(uplinks.faults().count(), 0, "{uplinks:?}");
+                let held = std::fs::read_to_string(&record).unwrap();
+                assert_eq!(
+                    held.lines().filter(|line| line.starts_with("up0 ")).count(),
+                    1,
+                    "{held}"
+                );
+                assert!(sh(&["nft", "list", "tables"]).contains("table inet wgmesh-exit"));
+
+                devices.empty().await.unwrap();
+                devices.clear_uplinks().await;
+                assert_eq!(read(uplink), "0");
+                let uplinks = devices.uplinks();
+                assert_eq!(uplinks.owned().count(), 0, "{uplinks:?}");
+                assert_eq!(uplinks.faults().count(), 0, "{uplinks:?}");
+                let left = std::fs::read_to_string(&record).unwrap_or_default();
+                assert!(!left.lines().any(|line| line.starts_with("up0 ")), "{left}");
+                assert!(!sh(&["nft", "list", "tables"]).contains("wgmesh-exit"));
+                for one in ForwardFlag::wanted_by(&netmap) {
+                    assert_eq!(flag(one), "1", "{one}");
                 }
             });
         }

@@ -161,6 +161,7 @@ impl Mesh {
                     psk_commit: key(0xD0, spoke.id),
                     not_after: spoke.not_after,
                     renewals: 0,
+                    exit: false,
                 })
                 .collect(),
             invites: self

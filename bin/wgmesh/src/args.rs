@@ -4,10 +4,11 @@
 //! the passphrase of the authority key is read from the terminal without echo, or, for tests only, from a
 //! file that `--passphrase-file` names.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use wgmesh_proto::{Roles, WgPublicKey};
 
 use crate::policy::PlanHash;
@@ -33,7 +34,9 @@ Tips:
   In the WireGuard app: tap +, then \"Create from QR code\", and scan the code this prints.
   Away from home, your router must forward this hub's UDP port (51820 unless changed) to it.
   The QR code is shown once and holds the device's private key: don't photograph or send it.
-  Before it expires: `wgmesh admin device renew NAME`; nothing changes on the device.";
+  Before it expires: `wgmesh admin device renew NAME`; nothing changes on the device.
+  With --exit --dns ADDRESS it also reaches the internet through this hub (IPv4 only), and the hub sees
+  that traffic; `sudo wgmesh doctor` checks what this computer needs for it.";
 
 /// The command line of wgmesh, the managed WireGuard mesh.
 #[derive(Debug, Parser)]
@@ -344,6 +347,9 @@ pub enum SpokeCommand {
     Rm(SpokeRmArgs),
     /// List the devices and when they expire.
     Ls,
+    /// Let a device reach the internet through its hub, IPv4 only (`on --dns ADDRESS`), or stop it (`off`).
+    /// No new QR code: this prints the two lines to change in the device's WireGuard app.
+    Exit(SpokeExitArgs),
 }
 
 /// `admin device add`.
@@ -362,9 +368,64 @@ pub struct SpokeAddArgs {
     /// own public address from inside (no hairpin): `address[:port]`.
     #[arg(long, value_name = "ADDR")]
     pub lan_endpoint: Option<String>,
+    /// Let the device reach the internet through this hub too, IPv4 only: its configuration then sends
+    /// all its traffic into the tunnel. Needs --dns.
+    #[arg(long, requires = "dns")]
+    pub exit: bool,
+    /// With --exit: a resolver the device asks for names, an IPv4 address the hub forwards to, such as a
+    /// public DNS service's; not one on the home network, which the exit does not reach. Repeat for up to 4.
+    #[arg(long = "dns", value_name = "ADDRESS", value_parser = resolver, requires = "exit")]
+    pub dns: Vec<Ipv4Addr>,
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
+}
+
+/// `admin device exit` (DESIGN.md section 9.1, decision-log row 138): the grant of one device, and nothing
+/// else in the roster.
+#[derive(Debug, Clone, Args)]
+pub struct SpokeExitArgs {
+    /// The device's name.
+    pub name: String,
+    /// `on` lets the device reach the internet through its hub; `off` ends that.
+    #[arg(value_enum)]
+    pub state: ExitState,
+    /// With `on`: a resolver the device asks for names, an IPv4 address the hub forwards to, such as a
+    /// public DNS service's. Repeat for up to 4. `off` takes none.
+    #[arg(
+        long = "dns",
+        value_name = "ADDRESS",
+        value_parser = resolver,
+        required_if_eq("state", "on")
+    )]
+    pub dns: Vec<Ipv4Addr>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// Whether a device may reach the internet through its hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExitState {
+    /// It may: everything it sends goes through the hub.
+    On,
+    /// It reaches the mesh alone.
+    Off,
+}
+
+/// One `--dns` address: an IPv4 address, since the internet exit carries IPv4 alone (DESIGN.md section
+/// 9.1). Whether the exit forwards to it is checked with the others, before the passphrase is asked for.
+fn resolver(text: &str) -> Result<Ipv4Addr, String> {
+    if let Ok(address) = text.parse::<Ipv4Addr>() {
+        return Ok(address);
+    }
+    if text.parse::<Ipv6Addr>().is_ok() {
+        return Err(format!(
+            "{text} is an IPv6 address: the internet exit carries IPv4 alone, so the resolver needs an IPv4 \
+             address"
+        ));
+    }
+    Err(format!("{text:?} is no IPv4 address"))
 }
 
 /// `admin device renew`.
@@ -507,6 +568,14 @@ mod tests {
         Cli::try_parse_from(std::iter::once("wgmesh").chain(args.iter().copied()))
     }
 
+    /// The admin command of a command line that has one.
+    fn admin(command: Command) -> AdminCommand {
+        match command {
+            Command::Admin(admin) => admin,
+            other => panic!("no admin command: {other:?}"),
+        }
+    }
+
     #[test]
     fn the_command_line_is_consistent() {
         Cli::command().debug_assert();
@@ -518,16 +587,13 @@ mod tests {
         for word in ["device", "spoke"] {
             let cli = parse(&["admin", word, "renew", "phone"]).unwrap();
             assert!(
-                matches!(
-                    cli.command,
-                    Command::Admin(AdminCommand::Spoke(SpokeCommand::Renew(_)))
-                ),
+                matches!(admin(cli.command), AdminCommand::Spoke(SpokeCommand::Renew(_))),
                 "{word}"
             );
         }
         for option in ["--device-endpoint", "--spoke-endpoint"] {
             let cli = parse(&["admin", "node", "set", "hub", option, "192.0.2.1:51820"]).unwrap();
-            let Command::Admin(AdminCommand::Node(NodeCommand::Set(set))) = cli.command else {
+            let AdminCommand::Node(NodeCommand::Set(set)) = admin(cli.command) else {
                 panic!("node set");
             };
             assert_eq!(set.spoke_endpoint.as_deref(), Some("192.0.2.1:51820"), "{option}");
@@ -597,7 +663,7 @@ mod tests {
             "30m",
         ])
         .unwrap();
-        let Command::Admin(AdminCommand::Invite(invite)) = cli.command else {
+        let AdminCommand::Invite(invite) = admin(cli.command) else {
             panic!("invite");
         };
         assert_eq!(invite.name, "box2");
@@ -605,7 +671,7 @@ mod tests {
         assert_eq!(invite.roles, [RoleName(Roles::RELAY)]);
         assert_eq!(invite.expires.secs(), 1800);
         let cli = parse(&["admin", "invite", "box2"]).unwrap();
-        let Command::Admin(AdminCommand::Invite(invite)) = cli.command else {
+        let AdminCommand::Invite(invite) = admin(cli.command) else {
             panic!("invite");
         };
         assert_eq!(invite.expires.secs(), 900, "15 minutes by default");
@@ -621,7 +687,7 @@ mod tests {
             "--force",
         ])
         .unwrap();
-        let Command::Admin(AdminCommand::Confirm(confirm)) = cli.command else {
+        let AdminCommand::Confirm(confirm) = admin(cli.command) else {
             panic!("confirm");
         };
         assert_eq!(confirm.fingerprint.as_deref(), Some("ABCD EFGH"));
@@ -641,13 +707,14 @@ mod tests {
     #[test]
     fn spoke_add_takes_its_options_and_defaults() {
         let cli = parse(&["admin", "spoke", "add", "phone-stock"]).unwrap();
-        let Command::Admin(AdminCommand::Spoke(SpokeCommand::Add(add))) = cli.command else {
+        let AdminCommand::Spoke(SpokeCommand::Add(add)) = admin(cli.command) else {
             panic!("spoke add");
         };
         assert_eq!(add.name, "phone-stock");
         assert_eq!(add.expires, Expiry::After(180 * DAY));
         assert_eq!(add.pubkey, None);
         assert_eq!(add.lan_endpoint, None);
+        assert!(!add.exit && add.dns.is_empty());
         assert!(!add.sign.force);
         assert_eq!(cli.paths.agent_socket, PathBuf::from("/run/wgmesh/agent.sock"));
 
@@ -668,7 +735,7 @@ mod tests {
             "--force",
         ])
         .unwrap();
-        let Command::Admin(AdminCommand::Spoke(SpokeCommand::Add(add))) = cli.command else {
+        let AdminCommand::Spoke(SpokeCommand::Add(add)) = admin(cli.command) else {
             panic!("spoke add");
         };
         assert_eq!(add.pubkey.map(|key| key.to_string()).as_deref(), Some(key));
@@ -678,15 +745,115 @@ mod tests {
         assert_eq!(cli.paths.agent_socket, PathBuf::from("/tmp/a.sock"));
     }
 
+    /// The internet exit (DESIGN.md section 9.1, decision-log row 138): `--exit` and `--dns` come together,
+    /// each `--dns` is an IPv4 address, and `device exit NAME on` wants one.
+    #[test]
+    fn the_exit_takes_its_resolvers_and_neither_option_comes_alone() {
+        let add = |extra: &[&str]| {
+            let args = [&["admin", "device", "add", "phone"], extra].concat();
+            parse(&args).map(|cli| match admin(cli.command) {
+                AdminCommand::Spoke(SpokeCommand::Add(add)) => add,
+                other => panic!("device add: {other:?}"),
+            })
+        };
+        let plain = add(&[]).unwrap();
+        assert!(!plain.exit && plain.dns.is_empty(), "{plain:?}");
+        let exit = add(&["--exit", "--dns", "198.51.100.53", "--dns", "192.0.2.53"]).unwrap();
+        assert!(exit.exit, "{exit:?}");
+        assert_eq!(
+            exit.dns,
+            [Ipv4Addr::new(198, 51, 100, 53), Ipv4Addr::new(192, 0, 2, 53)]
+        );
+        for alone in [&["--exit"][..], &["--dns", "198.51.100.53"]] {
+            let err = add(alone).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{alone:?}: {err}"
+            );
+        }
+        let err = add(&["--exit", "--dns", "2001:db8::53"]).unwrap_err().to_string();
+        assert!(err.contains("2001:db8::53 is an IPv6 address"), "{err}");
+        let err = add(&["--exit", "--dns", "resolver.example.net"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("\"resolver.example.net\" is no IPv4 address"),
+            "{err}"
+        );
+
+        for word in ["device", "spoke"] {
+            let cli = parse(&[
+                "admin",
+                word,
+                "exit",
+                "phone",
+                "on",
+                "--dns",
+                "192.0.2.53",
+                "--force",
+            ])
+            .unwrap();
+            let AdminCommand::Spoke(SpokeCommand::Exit(on)) = admin(cli.command) else {
+                panic!("{word} exit");
+            };
+            assert_eq!(on.name, "phone");
+            assert_eq!(on.state, ExitState::On);
+            assert_eq!(on.dns, [Ipv4Addr::new(192, 0, 2, 53)]);
+            assert!(on.sign.force);
+        }
+        let cli = parse(&["admin", "device", "exit", "phone", "off"]).unwrap();
+        let AdminCommand::Spoke(SpokeCommand::Exit(off)) = admin(cli.command) else {
+            panic!("device exit off");
+        };
+        assert_eq!(off.state, ExitState::Off);
+        assert!(off.dns.is_empty() && !off.sign.force, "{off:?}");
+        let err = parse(&["admin", "device", "exit", "phone", "on"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{err}"
+        );
+        for bad in [
+            &["admin", "device", "exit", "phone"][..],
+            &["admin", "device", "exit", "phone", "yes"],
+            &["admin", "device", "exit", "on", "--dns", "192.0.2.53"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        // clap cannot refuse an option for one value of another argument: `off --dns` parses, and the command
+        // refuses it before the passphrase is asked for (`admin::spoke_exit`).
+        let cli = parse(&["admin", "device", "exit", "phone", "off", "--dns", "192.0.2.53"]).unwrap();
+        assert!(matches!(
+            admin(cli.command),
+            AdminCommand::Spoke(SpokeCommand::Exit(_))
+        ));
+
+        let mut cli = Cli::command();
+        let device = cli
+            .find_subcommand_mut("admin")
+            .and_then(|admin| admin.find_subcommand_mut("device"))
+            .unwrap();
+        let help = device.render_help().to_string();
+        assert!(help.contains("  exit "), "{help}");
+        let add = device
+            .find_subcommand_mut("add")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(add.contains("--exit") && add.contains("--dns <ADDRESS>"), "{add}");
+        assert!(add.contains("With --exit --dns ADDRESS"), "{add}");
+    }
+
     #[test]
     fn policy_commands_take_a_file_and_apply_a_plan_hash() {
         let cli = parse(&["admin", "policy", "check"]).unwrap();
-        let Command::Admin(AdminCommand::Policy(PolicyCommand::Check(check))) = cli.command else {
+        let AdminCommand::Policy(PolicyCommand::Check(check)) = admin(cli.command) else {
             panic!("policy check");
         };
         assert_eq!(check.file, None);
         let cli = parse(&["admin", "policy", "plan", "policy.toml"]).unwrap();
-        let Command::Admin(AdminCommand::Policy(PolicyCommand::Plan(plan))) = cli.command else {
+        let AdminCommand::Policy(PolicyCommand::Plan(plan)) = admin(cli.command) else {
             panic!("policy plan");
         };
         assert_eq!(plan.file, PathBuf::from("policy.toml"));
@@ -703,7 +870,7 @@ mod tests {
             "--force",
         ])
         .unwrap();
-        let Command::Admin(AdminCommand::Policy(PolicyCommand::Apply(apply))) = cli.command else {
+        let AdminCommand::Policy(PolicyCommand::Apply(apply)) = admin(cli.command) else {
             panic!("policy apply");
         };
         assert_eq!(apply.plan.to_string(), hash);
@@ -726,7 +893,7 @@ mod tests {
             "--force",
         ])
         .unwrap();
-        let Command::Admin(AdminCommand::Node(NodeCommand::Set(set))) = cli.command else {
+        let AdminCommand::Node(NodeCommand::Set(set)) = admin(cli.command) else {
             panic!("node set");
         };
         assert_eq!(set.name, "hub");
@@ -745,7 +912,7 @@ mod tests {
         assert!(parse(&["admin", "revoke"]).is_err());
         assert!(parse(&["admin", "init", "--name", "hub"]).is_err());
         let cli = parse(&["admin", "revoke", "phone", "phone-stock"]).unwrap();
-        let Command::Admin(AdminCommand::Revoke(revoke)) = cli.command else {
+        let AdminCommand::Revoke(revoke) = admin(cli.command) else {
             panic!("revoke");
         };
         assert_eq!(revoke.names, ["phone", "phone-stock"]);

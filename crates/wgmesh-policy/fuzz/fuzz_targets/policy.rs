@@ -34,6 +34,7 @@ static BASE: LazyLock<wire::Roster> = LazyLock::new(|| {
         psk_commit: key(0xD0, id),
         not_after: 0,
         renewals: 0,
+        exit: false,
     };
     wire::Roster {
         format: 1,

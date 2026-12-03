@@ -9,6 +9,7 @@ use wgmesh_proto::{NodeId, Params, Ula, inband};
 use crate::filter::{FilterScript, render, render_bootstrap};
 use crate::forwarding::ForwardFlag;
 use crate::plan::RouteSpec;
+use crate::uplink::{IfName, MAX_UPLINKS};
 
 /// The UDP port of a node's mesh device by default, as a node record states it (DESIGN.md section 8.3).
 pub const DEFAULT_WG_PORT: u16 = 51_821;
@@ -116,6 +117,7 @@ impl LinkState {
 /// | Routes of the main table | [`Self::routes`] | a difference, under [`ROUTE_PROTOCOL`] |
 /// | Table `inet wgmesh` | [`Self::filter`] | one `nft -f -` transaction |
 /// | Forwarding flags of the interfaces | [`Self::forwarding`] | each read, and written where it differs |
+/// | The uplinks of an internet exit | [`Self::uplinks`] | their IPv4 flags, under rules of their own |
 ///
 /// [`ROUTE_PROTOCOL`]: crate::ROUTE_PROTOCOL
 ///
@@ -135,6 +137,13 @@ pub struct HostState {
     filter: FilterScript,
     /// The forwarding flags that must be on, sorted.
     forwarding: Vec<ForwardFlag>,
+    /// Whether the netmap lists exit spokes, which want the uplinks' flags (DESIGN.md section 9.2).
+    exits: bool,
+    /// The uplinks whose IPv4 forwarding flag the exit wants on, sorted; empty without exit spokes.
+    uplinks: Vec<IfName>,
+    /// Whether the exit spokes' uplinks are not known, so the host keeps the uplink flags it owns as they
+    /// are; never without exit spokes.
+    uplinks_unknown: bool,
 }
 
 impl HostState {
@@ -156,6 +165,9 @@ impl HostState {
             bootstrap_route: None,
             filter: render(netmap, params),
             forwarding: ForwardFlag::wanted_by(netmap),
+            exits: !netmap.exits().is_empty(),
+            uplinks: Vec::new(),
+            uplinks_unknown: false,
         }
     }
 
@@ -175,6 +187,9 @@ impl HostState {
             bootstrap_route: Some(tunnel.route()),
             filter: render_bootstrap(tunnel),
             forwarding: Vec::new(),
+            exits: false,
+            uplinks: Vec::new(),
+            uplinks_unknown: false,
         }
     }
 
@@ -194,6 +209,43 @@ impl HostState {
             .iter()
             .any(|route| route.device() == DeviceId::Mesh && route.dst().contains(coordinator));
         self.bootstrap_route = (!covered).then(|| tunnel.route());
+        self
+    }
+
+    /// The state with the uplinks of the internet exit (DESIGN.md section 9.2, row 138): the interfaces of
+    /// the main table's IPv4 default route with the lowest metric, which the agent reads
+    /// ([`LinuxHost::default_route_interfaces`]) or a test gives. They are kept only while the netmap lists
+    /// exit spokes ([`Netmap::exits`]); otherwise the state is the one [`Self::from_netmap`] built, and
+    /// wants no uplink. Sorted, without duplicates, and at most [`MAX_UPLINKS`] of them.
+    ///
+    /// [`LinuxHost::default_route_interfaces`]: crate::LinuxHost::default_route_interfaces
+    #[must_use]
+    pub fn with_uplinks(mut self, uplinks: &[IfName]) -> Self {
+        self.uplinks = if self.exits {
+            let mut uplinks = uplinks.to_vec();
+            uplinks.sort_unstable();
+            uplinks.dedup();
+            uplinks.truncate(MAX_UPLINKS);
+            uplinks
+        } else {
+            Vec::new()
+        };
+        self.uplinks_unknown = false;
+        self
+    }
+
+    /// The state for exit spokes whose uplinks are not known (DESIGN.md section 9.2, row 138), as when no
+    /// reading of the default route has succeeded since the agent started: the host writes and clears no
+    /// uplink flag, keeps those it owns as they are, and still checks that table `inet wgmesh-exit` names
+    /// them ([`LinuxHost::apply`]). An empty list of uplinks ([`Self::with_uplinks`]) means there is no
+    /// default route, and clears the flags owned. Without exit spokes the state is the one
+    /// [`Self::from_netmap`] built.
+    ///
+    /// [`LinuxHost::apply`]: crate::LinuxHost::apply
+    #[must_use]
+    pub fn with_uplinks_unknown(mut self) -> Self {
+        self.uplinks = Vec::new();
+        self.uplinks_unknown = self.exits;
         self
     }
 
@@ -240,6 +292,22 @@ impl HostState {
     #[inline]
     pub fn forwarding(&self) -> &[ForwardFlag] {
         &self.forwarding
+    }
+
+    /// The uplinks whose IPv4 forwarding flag the internet exit wants on ([`Self::with_uplinks`]): the
+    /// masqueraded replies to the exit spokes arrive there, and IPv4 asks the flag of the interface a packet
+    /// arrives on (DESIGN.md section 9.2, row 138). Empty unless the netmap lists exit spokes. The host
+    /// writes such a flag only where it reads 0, and then owns it ([`crate::Uplinks`] has the rules).
+    #[inline]
+    pub fn uplinks(&self) -> &[IfName] {
+        &self.uplinks
+    }
+
+    /// Whether the exit spokes' uplinks are not known ([`Self::with_uplinks_unknown`]): the host keeps the
+    /// uplink flags it owns as they are. Never without exit spokes.
+    #[inline]
+    pub fn uplinks_unknown(&self) -> bool {
+        self.uplinks_unknown
     }
 }
 

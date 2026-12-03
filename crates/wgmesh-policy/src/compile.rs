@@ -503,6 +503,7 @@ mod tests {
                     psk_commit: key(0xD0, id),
                     not_after: 0,
                     renewals: 0,
+                    exit: false,
                 })
                 .collect(),
             policy_toml: text,

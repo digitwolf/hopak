@@ -63,6 +63,12 @@ struct SettingsView: View {
                 KeyValueRow(facts.addresses.count == 1 ? "Address" : "Addresses",
                             facts.addresses.joined(separator: "\n"), mono: true)
                 KeyValueRow("Mesh", facts.meshPrefixes.joined(separator: "\n"), mono: true)
+                if facts.fullTunnel {
+                    KeyValueRow("Routes", "All traffic", secondary: "To the internet through your hub")
+                    if !facts.dns.isEmpty {
+                        KeyValueRow("DNS", facts.dns.joined(separator: "\n"), mono: true)
+                    }
+                }
                 if let hub = facts.hubAddress {
                     KeyValueRow("Hub", hub, mono: true)
                 }
@@ -301,6 +307,9 @@ struct SettingsView: View {
         Section("This build") {
             Text("wgmesh runs WireGuard in its tunnel extension and connects this \(UIDevice.current.localizedModel) to your hub as one of its devices, from the profile the hub prints, like the WireGuard app does.")
             Text("It reaches the hub, and other devices in your mesh only where the hub forwards to them.")
+            if model.profile?.isFullTunnel == true {
+                Text("This profile has the internet exit: the rest of this device’s traffic goes through the hub to the internet too.")
+            }
             KeyValueRow("Version", model.launch.versionText)
             KeyValueRow("iOS", UIDevice.current.systemVersion)
         }

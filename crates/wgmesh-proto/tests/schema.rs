@@ -161,7 +161,8 @@ fn member() -> (wire::Member, Vec<u8>) {
 }
 
 /// `Spoke { uint32 node_id = 1; string name = 2; bytes wg_pub = 3; uint32 gateway = 4;
-/// repeated string tags = 5; bytes psk_commit = 6; uint64 not_after = 7; uint32 renewals = 8; }`
+/// repeated string tags = 5; bytes psk_commit = 6; uint64 not_after = 7; uint32 renewals = 8;
+/// bool exit = 9; }`
 fn spoke() -> (wire::Spoke, Vec<u8>) {
     let value = wire::Spoke {
         node_id: 101_u32,
@@ -172,6 +173,7 @@ fn spoke() -> (wire::Spoke, Vec<u8>) {
         psk_commit: vec![6; 32],
         not_after: WIDE + 7,
         renewals: 108_u32,
+        exit: true,
     };
     let bytes = [
         varint(1, 101),
@@ -183,6 +185,7 @@ fn spoke() -> (wire::Spoke, Vec<u8>) {
         delimited(6, &[6; 32]),
         varint(7, WIDE + 7),
         varint(8, 108),
+        varint(9, 1),
     ]
     .concat();
     (value, bytes)

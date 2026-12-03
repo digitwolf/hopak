@@ -85,6 +85,8 @@ pub enum HostError {
 pub enum Step {
     /// Reading the interface of a device.
     ReadLink(DeviceId),
+    /// Reading the host's interfaces, for the names and indexes of the uplinks (DESIGN.md section 9.2).
+    ReadLinks,
     /// Bringing the interface of a device up.
     SetLink(DeviceId),
     /// Reading the addresses of the host's interfaces.
@@ -107,6 +109,7 @@ impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReadLink(device) => write!(f, "reading interface {device}"),
+            Self::ReadLinks => f.write_str("reading the interfaces"),
             Self::SetLink(device) => write!(f, "bringing {device} up"),
             Self::ReadAddresses => f.write_str("reading the interface addresses"),
             Self::AddAddress(device, net) => write!(f, "adding address {net} to {device}"),

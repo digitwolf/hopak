@@ -40,6 +40,7 @@ fn spoke(id: u8, name: &str, gateway: u8, psk: &Psk, not_after: u64) -> wire::Sp
         psk_commit: psk.commit(mesh(), node(id)).into(),
         not_after,
         renewals: 0,
+        exit: false,
     }
 }
 

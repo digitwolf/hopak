@@ -7,11 +7,20 @@
 //! The bootstrap tunnel's table is written by the same functions where the two have a rule in common: the
 //! table's replacement, the chains' hooks and priority, loopback, the mesh-source drop, the destination
 //! rule and the stateful rule.
+//!
+//! A gateway whose netmap lists exit spokes ([`Netmap::exits`]) gets the lines of the internet exit
+//! (DESIGN.md section 8.3, row 138): in `forward` the mesh-source drops, the TCP MSS clamp, the exit accept
+//! with its blocked list and the rejects; in `output` the ICMP errors to the exit spokes; and a fourth chain,
+//! `postrouting`, of type `nat`, that masquerades them. Every one of those lines is written only while the
+//! list is not empty, so every other table is the same text byte for byte. None names the uplink: the exit
+//! matches what leaves through an interface other than `wgm0` and `wgm-gw0`, so a moved default route never
+//! changes this text or empties `@pinned`. The table that names the uplinks, `inet wgmesh-exit`, is written
+//! elsewhere.
 
 use std::fmt::{self, Display, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use wgmesh_core::{Access, DeviceId, Netmap, PeerKind};
+use wgmesh_core::{Access, DeviceId, EXIT_BLOCKED_V4, Netmap, PeerKind};
 use wgmesh_policy::{ForwardDirection, ForwardRule, IngressRule, Party, PortRange, Ports};
 use wgmesh_proto::{Ipv6Prefix, NodeId, Roles};
 
@@ -23,6 +32,10 @@ pub const TABLE: &str = "inet wgmesh";
 /// The priority of the base chains: before the `filter` priority at which ufw's chains run, so that a drop
 /// here is final before ufw sees the packet (DESIGN.md section 8.3).
 const PRIORITY: &str = "filter - 10";
+
+/// The priority of the exit's `nat` chain: the source NAT priority, where `nft` expects a masquerade
+/// (DESIGN.md section 8.3, row 138).
+const NAT_PRIORITY: &str = "srcnat";
 
 /// The text that `nft -f -` reads to replace table `inet wgmesh` in one transaction.
 ///
@@ -49,7 +62,7 @@ impl Display for FilterScript {
 }
 
 /// The filter of a netmap: table `inet wgmesh` with the pinned set and the chains `input`, `forward` and
-/// `output` of DESIGN.md section 8.3.
+/// `output` of DESIGN.md section 8.3, and `postrouting` on a gateway with exit spokes.
 pub(crate) fn render(netmap: &Netmap, params: FilterParams) -> FilterScript {
     let facts = Facts::of(netmap);
     let mut out = Out::default();
@@ -67,6 +80,10 @@ pub(crate) fn render(netmap: &Netmap, params: FilterParams) -> FilterScript {
     forward(&mut out, &facts, netmap);
     out.blank();
     output(&mut out, &facts, netmap, params);
+    if facts.has_exits() {
+        out.blank();
+        postrouting(&mut out, &facts);
+    }
     out.line(0, "}");
     FilterScript { text: out.text }
 }
@@ -99,7 +116,11 @@ pub(crate) fn render_bootstrap(tunnel: &BootstrapHost) -> FilterScript {
     out.blank();
     // Nothing is forwarded into or out of the tunnel, nor through a `wgm-gw0` that an earlier membership left
     // (ISSUES #55): the forward chain names both devices, as the netmap's does.
-    forward_start(&mut out, &quoted_set(&[mesh, DeviceId::Gateway.interface()]));
+    forward_start(
+        &mut out,
+        &quoted_set(&[mesh, DeviceId::Gateway.interface()]),
+        None,
+    );
     out.line(2, "drop");
     out.line(1, "}");
     out.blank();
@@ -156,8 +177,17 @@ fn input_start(out: &mut Out, ours: &str, mesh4: Option<&str>, ula: Ipv6Prefix) 
 }
 
 /// The first lines of the forward chain: what neither enters nor leaves one of `ours` is left to ufw.
-fn forward_start(out: &mut Out, ours: &str) {
+///
+/// With `mesh_sources`, the IPv4 and IPv6 mesh prefixes, mesh sources that arrive on any other interface are
+/// dropped first, as in the input chain. A gateway with exit spokes writes them (DESIGN.md section 8.3, row
+/// 138): once its uplink forwards, a LAN host could otherwise send a member's address in a packet that
+/// matches the reply of a live flow, which the stateful rule, on any interface, would carry into `wgm-gw0`.
+fn forward_start(out: &mut Out, ours: &str, mesh_sources: Option<(&str, Ipv6Prefix)>) {
     chain_start(out, "forward");
+    if let Some((mesh4, ula)) = mesh_sources {
+        out.line(2, format_args!("iifname != {ours} ip saddr {mesh4} drop"));
+        out.line(2, format_args!("iifname != {ours} ip6 saddr {ula} drop"));
+    }
     out.line(2, format_args!("iifname != {ours} oifname != {ours} return"));
 }
 
@@ -188,6 +218,9 @@ struct Facts {
     /// The app addresses of the visible nodes, which may send echo requests.
     visible_v4: Vec<Ipv4Addr>,
     visible_v6: Vec<Ipv6Addr>,
+    /// The app addresses of this gateway's exit spokes, in rising order; empty on every other node.
+    exit_v4: Vec<Ipv4Addr>,
+    exit_v6: Vec<Ipv6Addr>,
 }
 
 impl Facts {
@@ -245,6 +278,9 @@ impl Facts {
             .iter()
             .filter_map(|node| plan.app(*node).ok())
             .collect();
+        // The netmap lists exit spokes on a gateway alone. Reading them only there keeps the forward chain in
+        // step with the output chain, which writes the lines of the spoke device on a gateway alone.
+        let exits = if gateway { netmap.exits() } else { &[] };
         Self {
             me: netmap.me(),
             ifaces,
@@ -261,7 +297,15 @@ impl Facts {
             invites: sorted(invites),
             visible_v4: visible.iter().map(|(v4, _)| *v4).collect(),
             visible_v6: visible.iter().map(|(_, v6)| *v6).collect(),
+            exit_v4: sorted(exits.iter().map(wgmesh_core::ExitSpoke::v4).collect()),
+            exit_v6: sorted(exits.iter().map(wgmesh_core::ExitSpoke::v6).collect()),
         }
+    }
+
+    /// Whether this node is a gateway with exit spokes: the one condition of every line of the internet exit
+    /// (DESIGN.md section 8.3, row 138).
+    fn has_exits(&self) -> bool {
+        !self.exit_v4.is_empty()
     }
 
     /// The interface a source arrives on at this node: a spoke of this gateway on the spoke device, every
@@ -491,7 +535,8 @@ fn forward(out: &mut Out, facts: &Facts, netmap: &Netmap) {
     // with its spokes and may keep its forwarding flags, as after a restart (ISSUES #55), and what it would
     // forward from them must meet the final drop, not ufw (DESIGN.md section 8.3, decision-log row 118).
     let ours = quoted_set(&[mesh, spokes]);
-    forward_start(out, &ours);
+    let mesh_sources = facts.has_exits().then_some((facts.mesh4.as_str(), facts.ula));
+    forward_start(out, &ours, mesh_sources);
     // The relay forward rule (DESIGN.md section 8.3, point 4). Nested WireGuard between the transport
     // addresses of a pair, in both directions; the port is the receiver's own business, and its input chain
     // admits its WireGuard port alone on a transport address.
@@ -520,6 +565,9 @@ fn forward(out: &mut Out, facts: &Facts, netmap: &Netmap) {
         );
     }
     out.line(2, format_args!("iifname \"{mesh}\" oifname \"{mesh}\" drop"));
+    if facts.has_exits() {
+        exit_clamp(out, facts, &ours);
+    }
     stateful(out, 2, "");
     if facts.gateway {
         for rule in netmap.policy().compiled().forward() {
@@ -533,8 +581,61 @@ fn forward(out: &mut Out, facts: &Facts, netmap: &Netmap) {
             forwarded(out, inbound, outbound, rule);
         }
     }
+    if facts.has_exits() {
+        exit_forward(out, facts, &ours);
+    }
     out.line(2, "drop");
     out.line(1, "}");
+}
+
+/// What every exit line of `forward` and `postrouting` starts with: from the spoke device to an interface
+/// that is not ours, which is where the uplink is, without naming it.
+fn exit_head(ours: &str) -> String {
+    format!("iifname \"{}\" oifname != {ours}", DeviceId::Gateway.interface())
+}
+
+/// The TCP MSS clamp for the exit spokes, in both directions (DESIGN.md section 8.3, row 138).
+///
+/// It stands before the stateful rule, which takes a SYN-ACK as an established reply. `rt mtu` takes the
+/// smaller MTU of the route out and of the route back to the source, less 40, so a far side behind an MTU of
+/// 1500 learns the segment size of the mesh: 1240 with `wgm-gw0` at 1280, as the spike of 2026-12-01 showed.
+fn exit_clamp(out: &mut Out, facts: &Facts, ours: &str) {
+    let clamp = "tcp flags syn tcp option maxseg size set rt mtu";
+    let exits = set(&facts.exit_v4);
+    out.line(2, format_args!("{} ip saddr {exits} {clamp}", exit_head(ours)));
+    out.line(
+        2,
+        format_args!(
+            "iifname != {ours} oifname \"{}\" ip daddr {exits} {clamp}",
+            DeviceId::Gateway.interface()
+        ),
+    );
+}
+
+/// The exit itself, after the compiled spoke rules (DESIGN.md section 8.3, row 138): IPv4 of an exit spoke
+/// that leaves through an interface not ours is accepted unless its destination is in the blocked list,
+/// and refused at once otherwise; its IPv6 is refused, so that a dual-stack app falls back to IPv4 without
+/// waiting for a time-out.
+///
+/// A packet without a conntrack entry, or with an invalid one, is dropped first: NAT leaves such a packet as
+/// it is, so it would leave the uplink with its mesh source.
+fn exit_forward(out: &mut Out, facts: &Facts, ours: &str) {
+    let head = exit_head(ours);
+    let v4 = format!("{head} ip saddr {}", set(&facts.exit_v4));
+    let blocked: Vec<String> = EXIT_BLOCKED_V4
+        .iter()
+        .map(|(network, prefix_len)| format!("{network}/{prefix_len}"))
+        .collect();
+    out.line(2, format_args!("{v4} ct state {{ invalid, untracked }} drop"));
+    out.line(2, format_args!("{v4} ip daddr != {} accept", braced(&blocked)));
+    out.line(2, format_args!("{v4} reject with icmp admin-prohibited"));
+    out.line(
+        2,
+        format_args!(
+            "{head} ip6 saddr {} reject with icmpv6 admin-prohibited",
+            set(&facts.exit_v6)
+        ),
+    );
 }
 
 fn forwarded(out: &mut Out, inbound: &str, outbound: &str, rule: &ForwardRule) {
@@ -573,6 +674,25 @@ fn output(out: &mut Out, facts: &Facts, netmap: &Netmap, params: FilterParams) {
         let spokes = DeviceId::Gateway.interface();
         let prefix = format!("oifname \"{spokes}\" ");
         stateful(out, 2, &prefix);
+        if facts.has_exits() {
+            // The gateway's own errors about an exit flow (DESIGN.md section 8.3, row 138): the IPv6
+            // reject reached the device only with its line in the spike of 2026-12-01. The IPv4 errors
+            // arrived without theirs, which stays for an error that conntrack does not count as related.
+            out.line(
+                2,
+                format_args!(
+                    "{prefix}ip daddr {} icmp type {{ destination-unreachable, time-exceeded }} accept",
+                    set(&facts.exit_v4)
+                ),
+            );
+            out.line(
+                2,
+                format_args!(
+                    "{prefix}ip6 daddr {} icmpv6 type destination-unreachable accept",
+                    set(&facts.exit_v6)
+                ),
+            );
+        }
         for rule in netmap.policy().compiled().forward() {
             if rule.direction() == ForwardDirection::GatewayToSpoke {
                 let dst = rule.dst();
@@ -583,6 +703,26 @@ fn output(out: &mut Out, facts: &Facts, netmap: &Netmap, params: FilterParams) {
         }
         out.line(2, format_args!("oifname \"{spokes}\" drop"));
     }
+    out.line(1, "}");
+}
+
+/// The exit's source NAT (DESIGN.md section 8.3, row 138): IPv4 of the exit spokes that enters on
+/// `wgm-gw0` and leaves through an interface not ours takes the address of that interface.
+///
+/// The kernel gives the postrouting hook the input interface of a forwarded packet, so the rule names
+/// `wgm-gw0`: a LAN host that sends an exit spoke's address through the hub is not masqueraded. The chain
+/// has its own first lines, since a `nat` chain hooks at the source NAT priority, not at [`PRIORITY`].
+fn postrouting(out: &mut Out, facts: &Facts) {
+    let ours = quoted_set(&[DeviceId::Mesh.interface(), DeviceId::Gateway.interface()]);
+    out.line(1, "chain postrouting {");
+    out.line(
+        2,
+        format_args!("type nat hook postrouting priority {NAT_PRIORITY}; policy accept;"),
+    );
+    out.line(
+        2,
+        format_args!("{} ip saddr {} masquerade", exit_head(&ours), set(&facts.exit_v4)),
+    );
     out.line(1, "}");
 }
 

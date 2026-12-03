@@ -24,20 +24,27 @@ pub(crate) fn publishes(roles: Roles) -> bool {
 
 /// The local endpoints of a node with interface addresses `addresses` and `wgm0` on `port`: each address
 /// that passes [`sanitise`] as a local candidate (no loopback, link-local, multicast, unspecified or
-/// broadcast address, and none inside the mesh), with the port, sorted, without duplicates, and at most
-/// [`MAX_ENDPOINTS`] of them.
+/// broadcast address, and none inside the mesh), with the port, in the order given, without duplicates, and
+/// at most [`MAX_ENDPOINTS`] of them.
 ///
-/// Sorting makes the list a function of the set, so that a record is signed again only when the set
-/// changes, and puts IPv4 before IPv6. Which interfaces the addresses come from is the caller's choice: the
-/// agent asks the host adapter for those of every interface but loopback and the `wgm` devices.
+/// The order is the caller's, since the first endpoint is the one a join token and the interim rule use
+/// ([`interim_endpoint`]): the agent asks the host adapter, which leaves out down links and those of
+/// containers and puts the addresses of the default route's interface first, each group in rising order
+/// (decision-log row 139). So the list is a function of the set and of that interface, and a record is
+/// signed again only when one of them changes.
 pub(crate) fn local_endpoints(plan: AddressPlan, addresses: &[IpAddr], port: u16) -> Vec<SocketAddr> {
-    let mut endpoints: Vec<SocketAddr> = addresses
+    let mut endpoints: Vec<SocketAddr> = Vec::with_capacity(addresses.len().min(MAX_ENDPOINTS));
+    for endpoint in addresses
         .iter()
         .filter_map(|addr| sanitise(plan, CandidateClass::Local, SocketAddr::new(*addr, port)).ok())
-        .collect();
-    endpoints.sort_unstable();
-    endpoints.dedup();
-    endpoints.truncate(MAX_ENDPOINTS);
+    {
+        if endpoints.len() == MAX_ENDPOINTS {
+            break;
+        }
+        if !endpoints.contains(&endpoint) {
+            endpoints.push(endpoint);
+        }
+    }
     endpoints
 }
 
@@ -45,7 +52,8 @@ pub(crate) fn local_endpoints(plan: AddressPlan, addresses: &[IpAddr], port: u16
 /// endpoint of its record.
 ///
 /// It is the interim rule until the path manager (ISSUES, "the first endpoint of a member without a static
-/// candidate"): "first" is the record's sort order, not a judgement of reachability. A member with a static
+/// candidate"): "first" is the order of the member's host adapter, the addresses of its default route's
+/// interface first (decision-log row 139), not a judgement of reachability. A member with a static
 /// candidate is left to the differ, which creates it at its first static address, and a name to the path
 /// manager, which resolves it.
 pub(crate) fn interim_endpoint(peer: &Peer) -> Option<SocketAddr> {
@@ -152,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn local_endpoints_are_the_usable_addresses_with_the_port_sorted_and_unique() {
+    fn local_endpoints_are_the_usable_addresses_with_the_port_in_the_given_order_and_unique() {
         let ula = Ula::from_mesh_id(&mesh());
         let foreign_ula: Ipv6Addr = "fd00:1::5".parse().unwrap();
         assert!(
@@ -179,20 +187,30 @@ mod tests {
         ]);
         found.push(IpAddr::V6(ula.app(node(3))));
         let endpoints = local_endpoints(plan(), &found, 51_821);
+        let expected = addrs(&[
+            "198.51.100.7:51821",
+            "192.0.2.1:51821",
+            "10.0.0.5:51821",
+            "[fd00:1::5]:51821",
+            "[2001:db8::7]:51821",
+            "192.0.2.9:51821",
+        ]);
+        assert_eq!(endpoints, expected);
+        // The order is the host adapter's (the default route's interface first), so another order of the
+        // same addresses gives another list: the first endpoint is the one a token names.
+        found.reverse();
         assert_eq!(
-            endpoints,
+            local_endpoints(plan(), &found, 51_821),
             addrs(&[
-                "10.0.0.5:51821",
-                "192.0.2.1:51821",
                 "192.0.2.9:51821",
-                "198.51.100.7:51821",
+                "192.0.2.1:51821",
                 "[2001:db8::7]:51821",
                 "[fd00:1::5]:51821",
-            ])
+                "10.0.0.5:51821",
+                "198.51.100.7:51821",
+            ]),
+            "a duplicate keeps its first place"
         );
-        // The order is that of the set, not of the interfaces.
-        found.reverse();
-        assert_eq!(local_endpoints(plan(), &found, 51_821), endpoints);
     }
 
     #[test]

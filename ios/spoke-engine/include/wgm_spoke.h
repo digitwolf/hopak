@@ -95,9 +95,13 @@ void wgm_spoke_wake(void);
 char *wgm_spoke_status(void);
 
 /* The public part of a configuration text as JSON, without a running engine; free with wgm_free.
-   {"addresses": [{"address", "prefix"}], "mtu", "allowed_ips": [{"address", "prefix"}],
+   {"addresses": [{"address", "prefix"}], "dns": ["a.b.c.d"], "mtu",
+    "allowed_ips": [{"address", "prefix"}], "full_tunnel",
     "endpoint": {"host", "port", "is_ip"} or null, "peer_public_key", "persistent_keepalive" or null,
     "has_private_key", "has_preshared_key", "public_key" (the spoke's own, or null)}
+   Every key is present. "full_tunnel" is true exactly when allowed_ips holds 0.0.0.0/0 and ::/0 (an
+   internet exit); "dns" then lists 1 to 4 IPv4 resolvers and "addresses" holds an IPv4 and an IPv6
+   address. "dns" is [] for a mesh-only text.
    An IPv6 host comes without brackets. On a rejected text: {"error": "line N: ...", "code": WGM_ERR_...};
    the message never holds a value from the text. NULL if config is NULL or allocation failed. */
 char *wgm_spoke_summary(const char *config);

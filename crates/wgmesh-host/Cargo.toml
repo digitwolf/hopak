@@ -12,6 +12,8 @@ description = "wgmesh: Linux host adapter (addresses, routes, the nftables filte
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util.workspace = true
 rtnetlink.workspace = true
+# The doctor reads the ruleset's chains as `nft -j list chains` prints them (DESIGN.md section 9.2, row 138).
+serde_json.workspace = true
 thiserror.workspace = true
 # `rt` for `spawn_blocking`: the forwarding flags are files under /proc/sys.
 tokio = { workspace = true, features = ["io-util", "process", "rt", "time"] }

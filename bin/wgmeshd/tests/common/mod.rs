@@ -37,6 +37,12 @@ pub(crate) fn psk() -> Psk {
 
 /// Roster `serial`: the hub alone, and from serial 2 a spoke of the hub.
 pub(crate) fn roster(serial: u64) -> Roster {
+    roster_with_exit(serial, false)
+}
+
+/// Roster `serial` as [`roster`] gives it, with the phone's internet exit granted or not (DESIGN.md row 138).
+/// The grant is the spoke's: roster 1 lists no spoke, so it is the same either way.
+pub(crate) fn roster_with_exit(serial: u64, exit: bool) -> Roster {
     let spoke = wire::Spoke {
         node_id: PHONE.into(),
         name: "phone-stock".into(),
@@ -46,6 +52,7 @@ pub(crate) fn roster(serial: u64) -> Roster {
         psk_commit: psk().commit(mesh(), node(PHONE)).into(),
         not_after: 0,
         renewals: 0,
+        exit,
     };
     let message = wire::Roster {
         format: 1,

@@ -158,9 +158,11 @@ fn the_base_roster_is_valid_and_reads_back_field_by_field() -> TestResult {
     assert_eq!(phone.psk_commit().as_bytes(), &[0xD1; 32]);
     assert_eq!(phone.not_after(), Some(WallTime::from(1_815_552_000)));
     assert_eq!(phone.renewals(), 2);
+    assert!(!phone.exit());
     assert!(phone.has_tag("spoke"));
     let tablet = &roster.spokes()[1];
     assert_eq!((tablet.gateway(), tablet.not_after()), (node(2), None));
+    assert!(!tablet.exit());
 
     let laptop = &roster.invites()[0];
     assert_eq!((laptop.node_id(), laptop.name().as_str()), (node(4), "laptop"));
@@ -1504,6 +1506,102 @@ fn a_spoke_s_gateway_is_a_member_with_the_gateway_role() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// The internet exit (DESIGN.md row 138).
+
+/// The payload of the base roster with its spokes replaced by these encoded `Spoke` messages, in order:
+/// field 8 of `Roster`, written after every other field as a newer writer might.
+fn with_spoke_bodies(bodies: &[Vec<u8>]) -> Vec<u8> {
+    let mut roster = base_roster();
+    roster.spokes.clear();
+    let mut payload = roster.encode_to_vec();
+    for body in bodies {
+        // Field 8, wire type 2 (length-delimited).
+        payload.push(0x42);
+        prost::encoding::encode_varint(u64::try_from(body.len()).expect("a short body"), &mut payload);
+        payload.extend_from_slice(body);
+    }
+    payload
+}
+
+#[test]
+fn the_exit_grant_is_two_bytes_of_its_spoke_and_a_roster_without_one_keeps_its_bytes() -> TestResult {
+    let plain = base_roster();
+    let mut granted = base_roster();
+    granted.spokes[0].exit = true;
+    // `bool exit = 9` set: key 0x48 (field 9, varint), value 1, after the fields before it.
+    assert_eq!(
+        granted.spokes[0].encode_to_vec(),
+        [plain.spokes[0].encode_to_vec(), vec![0x48, 0x01]].concat()
+    );
+    let roster = validate(&granted)?;
+    assert!(roster.spokes()[0].exit());
+    assert!(!roster.spokes()[1].exit());
+    assert_eq!(roster.spoke(node(20)).map(wgmesh_proto::Spoke::exit), Some(true));
+
+    // False is the default and is not written: taking the grant back gives the bytes of a roster that never
+    // had one, which are the protoc-written fuzz seed.
+    granted.spokes[0].exit = false;
+    let seed = include_bytes!("../fuzz/corpus/model/roster");
+    assert_eq!(granted.encode_to_vec(), seed);
+    assert!(!validate(&granted)?.spokes()[0].exit());
+    Ok(())
+}
+
+#[test]
+fn the_grant_is_part_of_the_entry_so_two_entries_that_differ_in_it_are_not_equal() -> TestResult {
+    let plain = validate(&base_roster())?;
+    let granted = accepted(|roster| roster.spokes[0].exit = true);
+    assert_ne!(granted.spokes()[0], plain.spokes()[0]);
+    assert_eq!(granted.spokes()[1], plain.spokes()[1]);
+    Ok(())
+}
+
+#[test]
+fn any_value_but_zero_at_the_exit_tag_is_a_grant_as_protobuf_reads_a_bool() -> TestResult {
+    let tablet = base_roster().spokes[1].encode_to_vec();
+    for value in [
+        vec![0x01],
+        vec![0x02],
+        vec![0x80, 0x01],
+        vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F],
+    ] {
+        let phone = [base_roster().spokes[0].encode_to_vec(), vec![0x48], value.clone()].concat();
+        let payload = with_spoke_bodies(&[phone, tablet.clone()]);
+        let roster = Roster::from_payload(payload.clone())?;
+        assert!(roster.spokes()[0].exit(), "{value:?}");
+        assert!(!roster.spokes()[1].exit(), "{value:?}");
+        // The payload is what the signer wrote, whatever spelling of `true` it chose.
+        assert_eq!(roster.payload(), payload);
+    }
+    let phone = [base_roster().spokes[0].encode_to_vec(), vec![0x48, 0x00]].concat();
+    let roster = Roster::from_payload(with_spoke_bodies(&[phone, tablet]))?;
+    assert!(!roster.spokes()[0].exit());
+    Ok(())
+}
+
+#[test]
+fn an_unknown_field_inside_a_spoke_is_skipped_by_decoding_and_kept_in_the_payload() -> TestResult {
+    // Field 15, a varint, inside `spokes[0]`, as a later version might add one. This version reads such a
+    // spoke as an older agent reads one with the grant: it skips the field and keeps the bytes it was
+    // given, which the signature covers (DESIGN.md sections 3.2 and 13.2).
+    let base = base_roster();
+    let phone = [base.spokes[0].encode_to_vec(), vec![0x78, 0x01]].concat();
+    let payload = with_spoke_bodies(&[phone, base.spokes[1].encode_to_vec()]);
+    let roster = Roster::from_payload(payload.clone())?;
+    let plain = validate(&base)?;
+    assert_eq!(roster.spokes(), plain.spokes());
+    assert_eq!(roster.payload(), payload);
+    assert_eq!(roster.hash_input(), payload);
+    // A re-encoding of the decoded message would have lost the field, and with it the signature.
+    let decoded: wire::Roster = signed::decode_payload(&payload)?;
+    assert_eq!(decoded.spokes, base.spokes);
+    assert_eq!(decoded.encode_to_vec().len() + 2, payload.len());
+    // Two payloads are two rosters, even when every field this version knows is equal.
+    assert_ne!(roster, plain);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // `not_after`.
 
 #[test]
@@ -1902,6 +2000,7 @@ fn check_spokes_and_invites(roster: &Roster, wire: &wire::Roster) -> Result<(), 
         prop_assert_eq!(&Vec::from(spoke.psk_commit()), &message.psk_commit);
         prop_assert_eq!(spoke.not_after().map_or(0, WallTime::as_secs), message.not_after);
         prop_assert_eq!(spoke.renewals(), message.renewals);
+        prop_assert_eq!(spoke.exit(), message.exit);
         let gateway = roster
             .member(spoke.gateway())
             .expect("a spoke's gateway is a member");
@@ -2057,6 +2156,7 @@ fn roster_from(prefix_len: u8, authorities: u8, choices: &[Choice]) -> wire::Ros
                 psk_commit: vec![0xD0; 32],
                 not_after: if switch { 0 } else { 1_900_000_000 },
                 renewals: roles,
+                exit: roles & 1 == 1,
             }),
             (2, _) => roster.invites.push(wire::Invite {
                 node_id: id,
@@ -2094,7 +2194,7 @@ fn valid_roster() -> impl Strategy<Value = wire::Roster> {
 fn overwrite(roster: &mut wire::Roster, field: u8, number: u32, text: &str, bytes: &[u8]) {
     let (text, bytes) = (text.to_owned(), bytes.to_vec());
     let params = roster.params.get_or_insert_default();
-    match field % 40 {
+    match field % 41 {
         0 => roster.format = number,
         1 => roster.mesh_id = bytes,
         2 => roster.serial = u64::from(number),
@@ -2134,6 +2234,7 @@ fn overwrite(roster: &mut wire::Roster, field: u8, number: u32, text: &str, byte
         36 => roster.invites[0].dial_endpoint = text,
         37 => roster.tombstones.push(number),
         38 => roster.policy_toml = text,
+        39 => roster.spokes[1].exit = number % 2 == 1,
         _ => roster.members.push(wire::Member {
             node_id: number,
             name: text,

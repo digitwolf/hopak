@@ -13,6 +13,10 @@ use zeroize::Zeroizing;
 pub const FILE_MODE: u32 = 0o600;
 /// The mode of the directories the agent creates.
 pub const DIR_MODE: u32 = 0o700;
+/// The record of the uplink flags the agent owns for an internet exit, in the state directory (DESIGN.md
+/// section 9.2, decision-log row 138): `/var/lib/wgmesh/uplink-forwarding`. The host adapter reads and writes
+/// it ([`wgmesh_host::UplinkRecord`]), crash-consistent as the files here are.
+pub(crate) const UPLINK_RECORD: &str = "uplink-forwarding";
 
 /// `<name>.tmp` beside `path`.
 pub(crate) fn temporary(path: &Path) -> PathBuf {

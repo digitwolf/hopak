@@ -1,8 +1,9 @@
 //! The TCP control stream of a member (DESIGN.md sections 4.2 and 4.3): an agent without devices on a
 //! second host, against a coordinator played by hand over `tokio::io::duplex`, on paused time. The
 //! handshake and its signature, a batch applied and cached, a local change sent, the ping, the back-off
-//! after a close, what `status` shows of it all, when a relay signs its local endpoints again, a server
-//! that never stops sending, and the forwarding flags the status names for a gateway.
+//! after a close, what `status` shows of it all, when a relay signs its local endpoints again, an upgraded
+//! agent's record, a server that never stops sending, and the forwarding flags the status names for a
+//! gateway.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -136,8 +137,15 @@ fn box_record(local: &[&str]) -> Signed<NodeRecord> {
     box_record_aged(local, 3_600)
 }
 
-/// The box's own record, which publishes `local`, issued `age_s` before the wall clock.
+/// The box's own record, which publishes `local`, issued `age_s` before the wall clock, with this
+/// version's capability.
 fn box_record_aged(local: &[&str], age_s: u64) -> Signed<NodeRecord> {
+    box_record_of(local, age_s, wgmeshd::record::CAP)
+}
+
+/// The box's own record, which publishes `local`, issued `age_s` before the wall clock, with capability
+/// `cap`.
+fn box_record_of(local: &[&str], age_s: u64, cap: u32) -> Signed<NodeRecord> {
     let issued = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - age_s;
     let message = wire::NodeRecord {
         mesh_id: mesh().into(),
@@ -147,7 +155,7 @@ fn box_record_aged(local: &[&str], age_s: u64) -> Signed<NodeRecord> {
         gw_pub: WgSecretKey::from_bytes(&[0xC4; 32]).public_key().into(),
         wg_port: 51_821,
         gw_port: 51_820,
-        cap: 1,
+        cap,
         local_endpoints: local.iter().map(ToString::to_string).collect(),
         issued_at: issued,
         not_after: issued + 90 * 86_400,
@@ -435,14 +443,14 @@ async fn handshake(server: &mut Server, update: wire::Update) {
     handshake_publishing(server, update, &[]).await;
 }
 
-/// The handshake of a box whose own record publishes `local`.
-async fn handshake_publishing(server: &mut Server, update: wire::Update, local: &[&str]) {
+/// The handshake of a box whose own record publishes `local`. The record it published comes back.
+async fn handshake_publishing(server: &mut Server, update: wire::Update, local: &[&str]) -> NodeRecord {
     let Msg::Hello(hello) = server.next().await else {
         panic!("the session opens with a hello");
     };
     assert_eq!(hello.node_id, u32::from(BOX));
     assert_eq!(hello.mesh_id, mesh().as_bytes().to_vec());
-    assert_eq!(hello.cap, 1);
+    assert_eq!(hello.cap, wgmeshd::record::CAP);
     let heads = hello.heads.unwrap();
     assert!(heads.roster_serial >= 1, "{heads:?}");
     let nonce_c = HelloNonce::try_from(hello.nonce_c.as_slice()).unwrap();
@@ -488,6 +496,7 @@ async fn handshake_publishing(server: &mut Server, update: wire::Update, local: 
     assert_eq!(published, local, "the local endpoints of the box's record");
 
     server.send(Msg::Update(update)).await;
+    record.object().clone()
 }
 
 /// The netmap in `status` shows the hub as a peer of `wgm0`, with its key and app addresses, created at the
@@ -859,6 +868,34 @@ async fn a_record_signed_again_at_start_for_its_age_keeps_the_endpoints_the_scan
     );
     // The scanned set follows once the scans have shown it for a minute and this record is a minute old
     // by the wall clock, which paused time does not move: the test of a record an hour old shows it.
+    agent.stop().await;
+    drop(server);
+}
+
+/// An agent upgraded to the capability of the internet exit signs its record again at start, with that
+/// capability and the endpoints its old record publishes, which the scans have not confirmed otherwise yet
+/// (DESIGN.md section 13.2, decision-log row 138).
+#[tokio::test(start_paused = true)]
+async fn an_upgraded_agent_signs_its_record_again_at_start_with_its_capability_and_the_same_endpoints() {
+    // The record a version of capability 1 signed an hour ago; the first scan finds another set.
+    let own = box_record_of(&["192.0.2.3:51821"], 3_600, 1).into_wire();
+    let cached = Signed::<NodeRecord>::from_wire(own.clone())
+        .unwrap()
+        .verify(mesh(), box_identity().public_key())
+        .unwrap()
+        .object()
+        .clone();
+    assert_eq!(cached.cap(), 1);
+    let addresses = vec!["198.51.100.3".parse().unwrap()];
+    let mut agent = relay_box_with(Signed::from_wire(own).unwrap(), Some(addresses));
+    let (_, mut server) = agent.accept().await;
+    let published = handshake_publishing(&mut server, wire::Update::default(), &["192.0.2.3:51821"]).await;
+    assert_eq!(published.cap(), wgmeshd::record::CAP);
+    assert!(published.seq() > cached.seq(), "{published:?}");
+    let status = agent
+        .status_when(|status| status["coordinator"]["connected"] == true)
+        .await;
+    assert_eq!(status["record"]["seq"], published.seq().get(), "{status}");
     agent.stop().await;
     drop(server);
 }

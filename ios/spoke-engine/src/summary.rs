@@ -1,19 +1,27 @@
 //! The public part of a spoke configuration, as JSON for Swift (DESIGN.md section 11.2).
 //!
-//! Swift needs the addresses, the routes and the MTU for `NEPacketTunnelNetworkSettings`, and the endpoint's
-//! host and port to resolve it, before it can find the utun descriptor and start the engine. Handing it this
-//! summary keeps one parser, in Rust. The summary holds no secret: it says whether the keys are present and
-//! gives the spoke's public key, never a private or preshared key or anything derived from the preshared key.
+//! Swift needs the addresses, the routes, the resolvers and the MTU for `NEPacketTunnelNetworkSettings`, and
+//! the endpoint's host and port to resolve it, before it can find the utun descriptor and start the engine.
+//! Handing it this summary keeps one parser, in Rust. The summary holds no secret: it says whether the keys
+//! are present and gives the spoke's public key, never a private or preshared key or anything derived from
+//! the preshared key.
 //!
 //! ```json
 //! {"addresses":[{"address":"100.80.7.20","prefix":32},{"address":"fdf8:261a:56bb::14","prefix":128}],
+//!  "dns":["198.51.100.53"],
 //!  "mtu":1280,
-//!  "allowed_ips":[{"address":"100.80.7.0","prefix":24},{"address":"fdf8:261a:56bb::","prefix":64}],
+//!  "allowed_ips":[{"address":"100.80.7.0","prefix":24},{"address":"fdf8:261a:56bb::","prefix":64},
+//!                 {"address":"0.0.0.0","prefix":0},{"address":"::","prefix":0}],
+//!  "full_tunnel":true,
 //!  "endpoint":{"host":"home.example.net","port":51820,"is_ip":false},
 //!  "peer_public_key":"AAEC…Hh8=","persistent_keepalive":25,
 //!  "has_private_key":true,"has_preshared_key":true,"public_key":"…"}
 //! ```
 //!
+//! Every key is always present. `dns` lists the IPv4 resolvers of a full tunnel and is `[]` for a
+//! mesh-only text; `full_tunnel` is true exactly when `allowed_ips` holds `0.0.0.0/0` and `::/0`, and then
+//! `dns` is not empty and `addresses` holds an IPv4 and an IPv6 address (DESIGN.md section 9.1, row 138).
+//! Swift sets the default routes, the resolvers and the endpoint as an excluded route from these.
 //! `endpoint` is null when the text has none; an IPv6 host is given without brackets. `public_key` is null
 //! when the text has no private key. iOS ignores IPv6 prefixes longer than /120 in the interface settings
 //! (WireGuardKit clamps them); that clamp is Swift's to apply.
@@ -46,8 +54,10 @@ pub fn to_json(config: &SpokeConfig) -> Value {
     });
     json!({
         "addresses": cidrs(config.addresses()),
+        "dns": config.dns().iter().map(ToString::to_string).collect::<Vec<_>>(),
         "mtu": config.mtu(),
         "allowed_ips": cidrs(config.allowed_ips()),
+        "full_tunnel": config.full_tunnel(),
         "endpoint": endpoint,
         "peer_public_key": config.peer_public_key().to_string(),
         "persistent_keepalive": config.persistent_keepalive(),
@@ -117,6 +127,44 @@ PersistentKeepalive = 25
             value["public_key"],
             "L+V9o0fNYkMVKNqsX7spBzD/9oSvxM/C7ZCZX1jLO3Q="
         );
+    }
+
+    #[test]
+    fn the_summary_says_whether_the_text_is_a_full_tunnel_and_lists_its_resolvers() {
+        let exit = "\
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 100.80.7.20/32, fdf8:261a:56bb::14/128
+DNS = 198.51.100.53, 203.0.113.53
+MTU = 1280
+
+[Peer]
+PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+PresharedKey = //////////////////////////////////////////8=
+Endpoint = home.example.net:51820
+AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64, 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+";
+        let value: Value = serde_json::from_str(&summary(exit).unwrap()).unwrap();
+        assert_eq!(value["full_tunnel"], true);
+        assert_eq!(value["dns"], json!(["198.51.100.53", "203.0.113.53"]));
+        assert_eq!(
+            value["allowed_ips"],
+            json!([
+                {"address": "100.80.7.0", "prefix": 24},
+                {"address": "fdf8:261a:56bb::", "prefix": 64},
+                {"address": "0.0.0.0", "prefix": 0},
+                {"address": "::", "prefix": 0},
+            ])
+        );
+        // A mesh-only text has both keys too, so that Swift can decode them as required.
+        let mesh = exit
+            .replace("DNS = 198.51.100.53, 203.0.113.53\n", "")
+            .replace(", 0.0.0.0/0, ::/0", "");
+        let value: Value = serde_json::from_str(&summary(&mesh).unwrap()).unwrap();
+        assert_eq!(value["full_tunnel"], false);
+        assert_eq!(value["dns"], json!([]));
+        assert_eq!(value["allowed_ips"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]

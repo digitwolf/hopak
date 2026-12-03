@@ -1,5 +1,6 @@
 //! The text of table `inet wgmesh` for the fixture netmaps and for a newcomer's bootstrap tunnel:
-//! snapshots of the whole text, and the order rules of DESIGN.md sections 3.4 and 8.3 asserted line by line.
+//! snapshots of the whole text, and the order rules of DESIGN.md sections 3.4 and 8.3 asserted line by line,
+//! the internet exit's lines (row 138) among them.
 //!
 //! A snapshot is a file under `tests/snapshots`. When the text changes on purpose, run the tests with
 //! `WGMESH_BLESS=1` to rewrite the files, and review the difference like code.
@@ -12,6 +13,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use common::{BOX, GW2, HUB, KIOSK, NEWBOX, STOCK, Scene, T0, TABLET, VPS, node, tunnel};
@@ -664,4 +666,409 @@ fn the_bootstrap_route_stands_beside_a_netmap_whose_routes_do_not_cover_the_host
 fn the_bootstrap_text_is_the_same_for_the_same_tunnel() {
     assert_eq!(bootstrap_text(NEWBOX), bootstrap_text(NEWBOX));
     assert_ne!(bootstrap_text(NEWBOX), bootstrap_text(BOX));
+}
+
+// The internet exit (DESIGN.md section 8.3, row 138).
+
+/// The interface set of the forward chain, as the generator writes it.
+const OURS: &str = "{ \"wgm0\", \"wgm-gw0\" }";
+
+/// What `…` stands for in DESIGN.md section 8.3: from the spoke device to an interface that is not ours.
+const EXIT: &str = "iifname \"wgm-gw0\" oifname != { \"wgm0\", \"wgm-gw0\" }";
+
+/// The clamp of the TCP MSS to the routes' MTU.
+const CLAMP: &str = "tcp flags syn tcp option maxseg size set rt mtu";
+
+/// The blocked list of the exit accept, in the order and form of DESIGN.md section 8.3.
+const BLOCKED: &str = concat!(
+    "{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, ",
+    "192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }"
+);
+
+/// The ICMP errors the gateway sends an exit spoke.
+const ERRORS4: &str = "icmp type { destination-unreachable, time-exceeded }";
+
+/// The first rule of the `nat` chain.
+const NAT: &str = "type nat hook postrouting priority srcnat; policy accept;";
+
+/// The app addresses of the fixture spokes: the stock phone, the kiosk and the tablet.
+const STOCK_V4: &str = "100.80.7.20";
+const STOCK_V6: &str = "fd63:dcd:2966::14";
+const TABLET_V4: &str = "100.80.7.22";
+const TABLET_V6: &str = "fd63:dcd:2966::16";
+
+/// The lines of the internet exit, with their chains, that DESIGN.md section 8.3 gives for the exit spokes
+/// with these IPv4 and IPv6 addresses (one address, or several in braces), in the order they stand in.
+fn exit_lines(v4: &str, v6: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "forward",
+            format!("iifname != {OURS} ip saddr 100.80.7.0/24 drop"),
+        ),
+        (
+            "forward",
+            format!("iifname != {OURS} ip6 saddr fd63:dcd:2966::/48 drop"),
+        ),
+        ("forward", format!("{EXIT} ip saddr {v4} {CLAMP}")),
+        (
+            "forward",
+            format!("iifname != {OURS} oifname \"wgm-gw0\" ip daddr {v4} {CLAMP}"),
+        ),
+        (
+            "forward",
+            format!("{EXIT} ip saddr {v4} ct state {{ invalid, untracked }} drop"),
+        ),
+        (
+            "forward",
+            format!("{EXIT} ip saddr {v4} ip daddr != {BLOCKED} accept"),
+        ),
+        (
+            "forward",
+            format!("{EXIT} ip saddr {v4} reject with icmp admin-prohibited"),
+        ),
+        (
+            "forward",
+            format!("{EXIT} ip6 saddr {v6} reject with icmpv6 admin-prohibited"),
+        ),
+        (
+            "output",
+            format!("oifname \"wgm-gw0\" ip daddr {v4} {ERRORS4} accept"),
+        ),
+        (
+            "output",
+            format!("oifname \"wgm-gw0\" ip6 daddr {v6} icmpv6 type destination-unreachable accept"),
+        ),
+        ("postrouting", format!("{EXIT} ip saddr {v4} masquerade")),
+    ]
+}
+
+/// The text without the exit's lines. Each line must stand in it once, in its chain, and `postrouting` must
+/// be the last chain and hold the masquerade alone.
+fn without_exit(text: &str, v4: &str, v6: &str) -> String {
+    let lines = exit_lines(v4, v6);
+    for (name, line) in &lines {
+        let rules = chain(text, name);
+        let count = rules.iter().filter(|rule| **rule == line.as_str()).count();
+        assert_eq!(count, 1, "chain {name}: {line}\n{}", rules.join("\n"));
+    }
+    let (_, masquerade) = lines.last().unwrap();
+    let nat = format!("\n\tchain postrouting {{\n\t\t{NAT}\n\t\t{masquerade}\n\t}}\n");
+    assert!(text.ends_with(&format!("{nat}}}\n")), "{text}");
+    let mut stripped = text.replacen(&nat, "", 1);
+    for (name, line) in &lines[..lines.len() - 1] {
+        // The input chain holds the same mesh-source drops: each line is taken out of its own chain.
+        let start = stripped.find(&format!("\tchain {name} {{\n")).unwrap();
+        let at = start + stripped[start..].find(&format!("\n\t\t{line}\n")).unwrap();
+        stripped.replace_range(at..at + line.len() + 3, "");
+    }
+    stripped
+}
+
+/// The hub of `hub.nft` with the stock phone's grant.
+fn exit_scene() -> Scene {
+    Scene::home().with_invite().with_exit(STOCK, true)
+}
+
+#[test]
+fn the_hub_with_an_exit_spoke() {
+    snapshot(
+        "hub-exit.nft",
+        &filter_of(&exit_scene(), HUB, &[STOCK, KIOSK], T0 + 60),
+    );
+}
+
+#[test]
+fn the_exit_adds_its_lines_and_changes_nothing_else() {
+    let plain = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
+    let exit = filter_of(&exit_scene(), HUB, &[STOCK, KIOSK], T0 + 60);
+    assert_eq!(without_exit(&exit, STOCK_V4, STOCK_V6), plain);
+    // The second gateway's tablet is an exit there and nowhere else.
+    let scene = Scene::home().with_exit(TABLET, true);
+    let plain = filter_of(&Scene::home(), GW2, &[TABLET], T0 + 60);
+    let exit = filter_of(&scene, GW2, &[TABLET], T0 + 60);
+    assert_eq!(without_exit(&exit, TABLET_V4, TABLET_V6), plain);
+}
+
+#[test]
+fn several_exit_spokes_stand_in_one_set_in_rising_order() {
+    // The roster lists the kiosk before the stock phone; the sets follow the addresses.
+    let mut scene = exit_scene().with_exit(KIOSK, true);
+    scene.roster.spokes.reverse();
+    let exit = filter_of(&scene, HUB, &[STOCK, KIOSK], T0 + 60);
+    let plain = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
+    let v4 = "{ 100.80.7.20, 100.80.7.21 }";
+    let v6 = "{ fd63:dcd:2966::14, fd63:dcd:2966::15 }";
+    assert_eq!(without_exit(&exit, v4, v6), plain);
+}
+
+#[test]
+fn the_exit_lines_stand_where_the_outline_puts_them() {
+    let plain = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
+    let text = filter_of(&exit_scene(), HUB, &[STOCK, KIOSK], T0 + 60);
+    let lines = exit_lines(STOCK_V4, STOCK_V6);
+    let of = |name: &str| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|(chain, _)| *chain == name)
+            .map(|(_, line)| line.clone())
+            .collect()
+    };
+
+    // Forward: the mesh-source drops before the return, the clamp between the relay drop and the stateful
+    // rule, and the exit after the last compiled spoke rule, before the final drop.
+    let forward = chain(&text, "forward");
+    let exits = of("forward");
+    assert_eq!(forward[..2], exits[..2], "{}", forward.join("\n"));
+    assert_eq!(forward[2], format!("iifname != {OURS} oifname != {OURS} return"));
+    let relay_drop = position(&forward, "iifname \"wgm0\" oifname \"wgm0\" drop");
+    let related = position(&forward, "ct state related accept");
+    assert_eq!(
+        forward[relay_drop + 1..related],
+        exits[2..4],
+        "{}",
+        forward.join("\n")
+    );
+    let plain_forward = chain(&plain, "forward");
+    let last_compiled = plain_forward[plain_forward.len() - 2];
+    assert!(last_compiled.ends_with("dport 1-65535 accept"), "{last_compiled}");
+    let after = position(&forward, last_compiled) + 1;
+    assert_eq!(
+        forward[after..forward.len() - 1],
+        exits[4..],
+        "{}",
+        forward.join("\n")
+    );
+    assert_eq!(forward.last(), Some(&"drop"));
+
+    // Output: the errors to the exit spokes right after the stateful lines of the spoke device, before the
+    // compiled gateway-to-spoke rules and the drop.
+    let output = chain(&text, "output");
+    let reply = position(
+        &output,
+        "oifname \"wgm-gw0\" ct state established ct direction reply accept",
+    );
+    assert_eq!(
+        output[reply + 1..reply + 3],
+        of("output"),
+        "{}",
+        output.join("\n")
+    );
+    let compiled = position(
+        &output,
+        "oifname \"wgm-gw0\" ip daddr 100.80.7.20 icmp type 8 accept",
+    );
+    assert_eq!(compiled, reply + 3, "{}", output.join("\n"));
+    assert_eq!(output.last(), Some(&"oifname \"wgm-gw0\" drop"));
+
+    // Postrouting: the masquerade alone, in a chain of type nat.
+    assert_eq!(chain(&text, "postrouting"), of("postrouting"));
+}
+
+#[test]
+fn the_nat_chain_is_written_once_and_only_with_an_exit() {
+    let exit = filter_of(&exit_scene(), HUB, &[STOCK, KIOSK], T0 + 60);
+    assert_eq!(exit.matches(NAT).count(), 1, "{exit}");
+    assert_eq!(exit.matches("chain postrouting {").count(), 1, "{exit}");
+    // The filter chains keep their hooks, priority and policy; `chain_types` passes the nat chain over.
+    let plain = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
+    assert_eq!(chain_types(&exit), chain_types(&plain));
+    assert_eq!(chain_types(&exit).len(), 3, "{exit}");
+    let ports = Scene::home().with_policy(PORTS);
+    for text in [
+        plain,
+        filter_of(&Scene::home(), BOX, &[], T0 + 60),
+        filter_of(&Scene::home(), VPS, &[], T0 + 60),
+        filter_of(&Scene::home(), GW2, &[TABLET], T0 + 60),
+        filter_of(&ports, HUB, &[STOCK, KIOSK], T0 + 60),
+        bootstrap_text(NEWBOX),
+    ] {
+        for word in [
+            "type nat",
+            "postrouting",
+            "masquerade",
+            "maxseg",
+            "reject",
+            "untracked",
+        ] {
+            assert!(!text.contains(word), "{word}\n{text}");
+        }
+    }
+}
+
+#[test]
+fn without_an_installed_exit_spoke_every_table_is_unchanged() {
+    let home = Scene::home().with_invite();
+    let granted = exit_scene();
+    // The grant set to false, as a roster that never had it.
+    assert_eq!(
+        filter_of(
+            &home.clone().with_exit(STOCK, false),
+            HUB,
+            &[STOCK, KIOSK],
+            T0 + 60
+        ),
+        filter_of(&home, HUB, &[STOCK, KIOSK], T0 + 60)
+    );
+    // The hub does not hold the phone's key, so the phone has no peer to forward for.
+    assert_eq!(
+        filter_of(&granted, HUB, &[KIOSK], T0 + 60),
+        filter_of(&home, HUB, &[KIOSK], T0 + 60)
+    );
+    // The phone's entry has lapsed.
+    let lapse = |mut scene: Scene| {
+        for spoke in &mut scene.roster.spokes {
+            if spoke.node_id == u32::from(STOCK) {
+                spoke.not_after = T0 + 86_400;
+            }
+        }
+        scene
+    };
+    let later = T0 + 2 * 86_400;
+    assert_eq!(
+        filter_of(&lapse(granted.clone()), HUB, &[STOCK, KIOSK], later),
+        filter_of(&lapse(home.clone()), HUB, &[STOCK, KIOSK], later)
+    );
+    // A grant is the business of the spoke's own gateway alone.
+    let tablet = Scene::home().with_exit(TABLET, true);
+    for (scene, me, held) in [
+        (&tablet, HUB, vec![STOCK, KIOSK]),
+        (&tablet, BOX, vec![]),
+        (&tablet, VPS, vec![]),
+        (&granted, GW2, vec![TABLET]),
+        (&granted, BOX, vec![]),
+        (&granted, VPS, vec![]),
+    ] {
+        let mut plain = scene.clone();
+        for spoke in &mut plain.roster.spokes {
+            spoke.exit = false;
+        }
+        assert_eq!(
+            filter_of(scene, me, &held, T0 + 60),
+            filter_of(&plain, me, &held, T0 + 60),
+            "node {me}"
+        );
+    }
+    // Every node but a gateway is handed every key and still writes no exit line.
+    let every = [STOCK, KIOSK, TABLET];
+    for me in [BOX, VPS] {
+        assert_eq!(
+            filter_of(&granted, me, &every, T0 + 60),
+            filter_of(&home, me, &every, T0 + 60),
+            "node {me}"
+        );
+    }
+}
+
+#[test]
+fn the_exit_stays_under_a_policy_that_cannot_be_used() {
+    // The grant is no policy (DESIGN.md section 8.2, row 138): without a usable text the exit stays, after
+    // the stateful rule, since no compiled rule is left.
+    let nobody = "version = 1\n[[allow]]\nsrc = [\"nobody\"]\n";
+    let netmap = exit_scene()
+        .with_policy(nobody)
+        .netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    assert!(netmap.policy().fault().is_some(), "the text is refused");
+    let text = HostState::from_netmap(&netmap, FilterParams::default())
+        .filter()
+        .as_str()
+        .to_owned();
+    let plain = filter_of(
+        &Scene::home().with_invite().with_policy(nobody),
+        HUB,
+        &[STOCK, KIOSK],
+        T0 + 60,
+    );
+    assert_eq!(without_exit(&text, STOCK_V4, STOCK_V6), plain);
+    let forward = chain(&text, "forward");
+    let reply = position(&forward, "ct state established ct direction reply accept");
+    let exits: Vec<String> = exit_lines(STOCK_V4, STOCK_V6)
+        .into_iter()
+        .filter(|(chain, _)| *chain == "forward")
+        .map(|(_, line)| line)
+        .skip(4)
+        .collect();
+    assert_eq!(
+        forward[reply + 1..],
+        [exits.as_slice(), &["drop".to_owned()]].concat()
+    );
+}
+
+#[test]
+fn the_exit_names_no_interface_but_the_nodes_own() {
+    // No line names the uplink, so a moved default route never changes this table or empties `@pinned`.
+    let text = filter_of(
+        &exit_scene().with_exit(KIOSK, true),
+        HUB,
+        &[STOCK, KIOSK],
+        T0 + 60,
+    );
+    let named: BTreeSet<&str> = text.split('"').skip(1).step_by(2).collect();
+    assert_eq!(named, BTreeSet::from(["lo", "wgm-gw0", "wgm0"]), "{text}");
+}
+
+/// The exit's lines of a hub with node 20's grant in the fixture mesh, as `nft list table inet wgmesh`
+/// printed them in the spike of 2026-12-01 in `unshare -Urn` on Linux 7.2 (DESIGN.md row 138, "Measured").
+/// `nft` lists the interface set as `{ "wgm-gw0", "wgm0" }`. The spike loaded no IPv6 mesh-source drop in
+/// `forward`; that line is the input chain's, whose listing the namespace rig checks.
+const LISTED_IN_THE_SPIKE: [&str; 10] = [
+    r#"iifname != { "wgm-gw0", "wgm0" } ip saddr 100.80.7.0/24 drop"#,
+    concat!(
+        r#"iifname "wgm-gw0" oifname != { "wgm-gw0", "wgm0" } ip saddr 100.80.7.20 "#,
+        "tcp flags syn tcp option maxseg size set rt mtu"
+    ),
+    concat!(
+        r#"iifname != { "wgm-gw0", "wgm0" } oifname "wgm-gw0" ip daddr 100.80.7.20 "#,
+        "tcp flags syn tcp option maxseg size set rt mtu"
+    ),
+    concat!(
+        r#"iifname "wgm-gw0" oifname != { "wgm-gw0", "wgm0" } ip saddr 100.80.7.20 "#,
+        "ct state { invalid, untracked } drop"
+    ),
+    concat!(
+        r#"iifname "wgm-gw0" oifname != { "wgm-gw0", "wgm0" } ip saddr 100.80.7.20 "#,
+        "ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, ",
+        "172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } accept"
+    ),
+    concat!(
+        r#"iifname "wgm-gw0" oifname != { "wgm-gw0", "wgm0" } ip saddr 100.80.7.20 "#,
+        "reject with icmp admin-prohibited"
+    ),
+    concat!(
+        r#"iifname "wgm-gw0" oifname != { "wgm-gw0", "wgm0" } ip6 saddr fd63:dcd:2966::14 "#,
+        "reject with icmpv6 admin-prohibited"
+    ),
+    concat!(
+        r#"oifname "wgm-gw0" ip daddr 100.80.7.20 "#,
+        "icmp type { destination-unreachable, time-exceeded } accept"
+    ),
+    concat!(
+        r#"oifname "wgm-gw0" ip6 daddr fd63:dcd:2966::14 "#,
+        "icmpv6 type destination-unreachable accept"
+    ),
+    r#"iifname "wgm-gw0" oifname != { "wgm-gw0", "wgm0" } ip saddr 100.80.7.20 masquerade"#,
+];
+
+#[test]
+fn the_exit_lines_are_written_as_nft_listed_them() {
+    // The lines the grant adds, chain by chain, as `nft list` orders the interface set.
+    let plain = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
+    let text = filter_of(&exit_scene(), HUB, &[STOCK, KIOSK], T0 + 60);
+    let added: Vec<String> = ["forward", "output", "postrouting"]
+        .into_iter()
+        .flat_map(|name| {
+            let before = chain(&plain, name);
+            chain(&text, name)
+                .into_iter()
+                .filter(move |rule| !before.contains(rule))
+        })
+        .map(|rule| rule.replace(OURS, "{ \"wgm-gw0\", \"wgm0\" }"))
+        .collect();
+    let ipv6_source = r#"iifname != { "wgm-gw0", "wgm0" } ip6 saddr fd63:dcd:2966::/48 drop"#;
+    assert_eq!(added.get(1).map(String::as_str), Some(ipv6_source));
+    let listed: Vec<&str> = added
+        .iter()
+        .map(String::as_str)
+        .filter(|rule| *rule != ipv6_source)
+        .collect();
+    assert_eq!(listed, LISTED_IN_THE_SPIKE, "{text}");
 }

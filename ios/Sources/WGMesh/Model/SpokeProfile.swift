@@ -2,12 +2,13 @@ import Darwin
 import Foundation
 import WGMeshShared
 
-/// The public part of a spoke profile, the wg-quick text that `wgmesh admin spoke add` prints on the hub
+/// The public part of a device's profile, the wg-quick text that `wgmesh admin device add` prints on the hub
 /// (DESIGN.md section 9.1). The app reads only what it shows and checks; the extension validates the whole
 /// text with the engine when the tunnel starts. No key is kept here, only whether the text carries one.
 ///
 /// Saved as JSON in the VPN configuration's `providerConfiguration`, so the profile and the configuration in
-/// iOS Settings come and go together.
+/// iOS Settings come and go together. A field added later is optional: a configuration saved by an older
+/// build lacks it, and a field it cannot decode would lose the whole profile.
 struct SpokeProfile: Codable, Sendable, Equatable {
     /// The tunnel's own addresses as written, in CIDR form ("100.80.7.20/32").
     var addresses: [String]
@@ -15,7 +16,8 @@ struct SpokeProfile: Codable, Sendable, Equatable {
     /// The endpoint's host: a DNS name, an IPv4 address, or an IPv6 address without brackets.
     var endpointHost: String
     var endpointPort: UInt16
-    /// The routes into the tunnel, in CIDR form: the mesh's IPv4 /24 and its ULA prefix.
+    /// The routes into the tunnel, in CIDR form: the mesh's IPv4 /24 and its ULA prefix, and for a device
+    /// with the internet exit `0.0.0.0/0` and `::/0` as well (row 138).
     var allowedIPs: [String]
     /// The hub's gateway key; public, shown so the owner can compare it with the hub.
     var peerPublicKey: String
@@ -23,6 +25,19 @@ struct SpokeProfile: Codable, Sendable, Equatable {
     var hasPresharedKey: Bool
     /// When this app handed the profile to the extension.
     var importedAt: Date?
+    /// The resolvers of a profile with the internet exit, IPv4 addresses as written; nil for a mesh-only
+    /// profile, and in a configuration saved before the exit existed.
+    var dns: [String]?
+
+    /// Whether the profile is a full tunnel: `AllowedIPs` holds `0.0.0.0/0` and `::/0` (the parser takes
+    /// them only together, with `DNS` and an address of each family), so all of this device's traffic is
+    /// routed to the hub, which sends it on to the internet. Derived, so it can never disagree with the
+    /// routes.
+    var isFullTunnel: Bool { Self.isFullTunnel(allowedIPs) }
+
+    static func isFullTunnel(_ allowedIPs: [String]) -> Bool {
+        allowedIPs.contains { IPText.cidr($0, network: true).map(IPText.isDefaultRoute) ?? false }
+    }
 
     /// "home.example.net:51820" or "[2001:db8::7]:51820", as a profile writes it.
     var endpoint: String {
@@ -32,12 +47,18 @@ struct SpokeProfile: Codable, Sendable, Equatable {
     /// The addresses without their host prefix ("100.80.7.20").
     var addressesWithoutPrefix: [String] { addresses.map(Self.stripHostPrefix) }
 
-    /// The mesh prefixes the tunnel routes, IPv4 first.
-    var meshPrefixes: [String] { allowedIPs }
+    /// The mesh prefixes the tunnel routes, IPv4 first: `AllowedIPs` without the default routes.
+    var meshPrefixes: [String] { Self.meshPrefixes(in: allowedIPs) }
+
+    static func meshPrefixes(in allowedIPs: [String]) -> [String] {
+        allowedIPs.filter { !(IPText.cidr($0, network: true).map(IPText.isDefaultRoute) ?? false) }
+    }
 
     /// The hub: node 1, the first host of the mesh's IPv4 prefix (100.80.7.1 for 100.80.7.0/24).
     var hubAddress: String? { Self.hubAddress(in: allowedIPs) }
 
+    /// Only a prefix inside 100.64.0.0/10 counts, so a default route is never taken for the mesh, wherever
+    /// it stands in the list.
     static func hubAddress(in allowedIPs: [String]) -> String? {
         allowedIPs.lazy.compactMap(firstHost).first
     }
@@ -49,11 +70,12 @@ struct SpokeProfile: Codable, Sendable, Equatable {
         return (prefix == "32" && !isV6) || (prefix == "128" && isV6) ? String(cidr[..<slash]) : cidr
     }
 
-    /// The first host of an IPv4 prefix shorter than /31, or nil.
+    /// The first host of an IPv4 mesh prefix (inside 100.64.0.0/10) shorter than /31, or nil.
     private static func firstHost(of cidr: String) -> String? {
         let parts = cidr.split(separator: "/", maxSplits: 1)
-        guard parts.count == 2, let prefix = Int(parts[1]), prefix < 31,
-              let bytes = IPText.v4(String(parts[0])) else { return nil }
+        guard parts.count == 2, let parsed = IPText.cidr(cidr, network: false), parsed.bytes.count == 4,
+              parsed.prefix < 31, IPText.inMeshRange(parsed) else { return nil }
+        let bytes = parsed.bytes, prefix = parsed.prefix
         let value = bytes.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
         let mask: UInt32 = prefix == 0 ? 0 : UInt32.max << UInt32(32 - prefix)
         let host = (value & mask) &+ 1
@@ -74,8 +96,13 @@ struct ProfileFacts: Equatable {
     /// The address the engine sends to ("[64:ff9b::cb00:7107]:51820" on NAT64); nil until resolved.
     var resolvedEndpoint: String?
     var addresses: [String]
+    /// The mesh prefixes the tunnel routes, without the default routes of a full tunnel.
     var meshPrefixes: [String]
     var hubAddress: String?
+    /// Whether all of this device's traffic goes to the hub (the internet exit), and the resolvers it then
+    /// uses; empty for a mesh-only profile.
+    var fullTunnel: Bool
+    var dns: [String]
     var mtu: Int
     var peerPublicKey: String
     /// This device's public key; only the extension knows it (it derives it from the private key), so nil
@@ -96,8 +123,10 @@ struct ProfileFacts: Equatable {
         }
         resolvedEndpoint = nil
         addresses = profile.addressesWithoutPrefix
-        meshPrefixes = profile.allowedIPs
+        meshPrefixes = profile.meshPrefixes
         hubAddress = profile.hubAddress
+        fullTunnel = profile.isFullTunnel
+        dns = profile.dns ?? []
         mtu = profile.mtu
         peerPublicKey = profile.peerPublicKey
         hasPresharedKey = profile.hasPresharedKey
@@ -111,8 +140,10 @@ struct ProfileFacts: Equatable {
         profileEndpoint = info.profileEndpoint
         resolvedEndpoint = info.resolvedEndpoint
         addresses = info.addresses.map(SpokeProfile.stripHostPrefix)
-        meshPrefixes = info.allowedIPs
+        meshPrefixes = SpokeProfile.meshPrefixes(in: info.allowedIPs)
         hubAddress = SpokeProfile.hubAddress(in: info.allowedIPs)
+        fullTunnel = info.isFullTunnel
+        dns = info.dns ?? []
         mtu = info.mtu
         peerPublicKey = info.peerPublicKey
         publicKey = info.publicKey
@@ -228,18 +259,27 @@ struct ProfileProblem: Error, Sendable, Equatable {
 /// numbers are ASCII digits read as a 16-bit value, and keys are canonical padded base64. It checks shape
 /// and values and keeps only the public fields; the keys are decoded to check their length and wiped at
 /// once.
+///
+/// A profile has one of the engine's two forms (DESIGN.md section 9.1, rows 128 and 138): mesh only, with
+/// every `AllowedIPs` prefix inside 100.64.0.0/10 or fc00::/7 and no `DNS`; or a full tunnel for a device
+/// with the internet exit, which adds `0.0.0.0/0` and `::/0`, both, and a `DNS` line of 1 to 4 IPv4
+/// addresses in `[Interface]` (the key may repeat), and whose `Address` holds an IPv4 and an IPv6 address
+/// (iOS installs a family's routes only beside an address of that family). Like the engine, it judges the
+/// form once the whole text is read, since `DNS` comes before `AllowedIPs`. A change to either parser is
+/// made to both.
 enum ProfileParser {
     /// The engine's limit; the hub's text is about 400 bytes.
     static let maxLength = 4096
 
     private enum Section: String { case interface = "Interface", peer = "Peer" }
 
-    /// wg-quick keys that are valid elsewhere but never in a spoke profile; named in the error.
+    /// wg-quick keys that are valid elsewhere but not where the text has them; named in the error. `DNS` is
+    /// one of `interfaceKeys`, and stays here for `[Peer]`.
     private static let foreignKeys = ["DNS", "ListenPort", "FwMark", "Table", "PreUp", "PostUp", "PreDown",
                                       "PostDown", "SaveConfig", "Endpoint", "AllowedIPs", "PublicKey",
                                       "PresharedKey", "PersistentKeepalive", "PrivateKey", "Address", "MTU"]
 
-    private static let interfaceKeys = ["PrivateKey", "Address", "MTU"]
+    private static let interfaceKeys = ["PrivateKey", "Address", "DNS", "MTU"]
     private static let peerKeys = ["PublicKey", "PresharedKey", "Endpoint", "AllowedIPs", "PersistentKeepalive"]
 
     /// For a text that doesn't start like a profile at all, such as another QR code.
@@ -306,14 +346,41 @@ enum ProfileParser {
                 }
                 return .failure(ProfileProblem("\(at): a setting wgmesh doesn’t know in [\(section.rawValue)]."))
             }
-            if key != "Address" && key != "AllowedIPs" {
+            // The lists may be split over several lines, as the engine takes them.
+            if key != "Address" && key != "AllowedIPs" && key != "DNS" {
                 guard seen.insert(key).inserted else {
                     return .failure(ProfileProblem("\(at): \(key) is given twice."))
                 }
             }
-            if let problem = draft.set(key, value) {
+            if let problem = draft.set(key, value, line: lineNumber) {
                 return .failure(ProfileProblem("\(at): \(key) \(problem)."))
             }
+        }
+
+        // The form, before anything missing, as the engine checks it (config.rs `finish`).
+        switch (draft.defaultV4Line, draft.defaultV6Line, draft.dnsLine) {
+        case (nil, nil, nil):
+            break
+        case (let v4?, let v6?, _?):
+            // iOS installs a family's routes only beside an address of that family: without one, that
+            // family's default route would be dropped and its traffic would go around the tunnel.
+            guard draft.hasIPv4Address && draft.hasIPv6Address else {
+                return .failure(ProfileProblem("Line \(min(v4, v6)): a profile with the internet exit (0.0.0.0/0 "
+                    + "and ::/0) needs an IPv4 and an IPv6 address in Address, so that no traffic can go around "
+                    + "the tunnel. Use the profile exactly as the hub printed it."))
+            }
+        case (nil, nil, let line?):
+            return .failure(ProfileProblem("Line \(line): wgmesh uses DNS only in a profile with the internet exit, "
+                + "whose AllowedIPs hold 0.0.0.0/0 and ::/0. Use the profile exactly as the hub printed it."))
+        case (let line?, nil, _):
+            return .failure(ProfileProblem("Line \(line): AllowedIPs has 0.0.0.0/0 without ::/0. A profile with "
+                + "the internet exit routes both, so that IPv6 can’t go around the tunnel."))
+        case (nil, let line?, _):
+            return .failure(ProfileProblem("Line \(line): AllowedIPs has ::/0 without 0.0.0.0/0. A profile with "
+                + "the internet exit routes both."))
+        case (let v4?, let v6?, nil):
+            return .failure(ProfileProblem("Line \(min(v4, v6)): a profile with the internet exit (0.0.0.0/0 and "
+                + "::/0) needs a DNS line in [Interface]. Use the profile exactly as the hub printed it."))
         }
 
         guard sawInterface else { return .failure(ProfileProblem("The [Interface] section is missing.")) }
@@ -334,7 +401,8 @@ enum ProfileParser {
         return .success(SpokeProfile(
             addresses: draft.addresses, mtu: draft.mtu ?? 1280, endpointHost: endpoint.host,
             endpointPort: endpoint.port, allowedIPs: draft.allowedIPs, peerPublicKey: peerKey,
-            persistentKeepalive: draft.keepalive, hasPresharedKey: draft.hasPresharedKey, importedAt: nil))
+            persistentKeepalive: draft.keepalive, hasPresharedKey: draft.hasPresharedKey, importedAt: nil,
+            dns: draft.dns.isEmpty ? nil : draft.dns))
     }
 
     /// What has been read so far. Each setter returns the rest of an error sentence, or nil.
@@ -342,13 +410,21 @@ enum ProfileParser {
         var hasPrivateKey = false
         var hasPresharedKey = false
         var addresses: [String] = []
+        /// The families in `addresses`, as parsed: an IPv4-mapped address is IPv6, as the engine and iOS read it.
+        var hasIPv4Address = false
+        var hasIPv6Address = false
         var mtu: Int?
         var peerPublicKey: String?
         var endpoint: (host: String, port: UInt16)?
         var allowedIPs: [String] = []
         var keepalive: Int?
+        var dns: [String] = []
+        /// The first `DNS` line, and the first lines with `0.0.0.0/0` and `::/0`, for the form.
+        var dnsLine: Int?
+        var defaultV4Line: Int?
+        var defaultV6Line: Int?
 
-        mutating func set(_ key: String, _ value: String) -> String? {
+        mutating func set(_ key: String, _ value: String, line: Int) -> String? {
             switch key {
             case "PrivateKey", "PresharedKey":
                 guard ProfileParser.isKey(value) else { return "isn’t a WireGuard key (32 bytes of base64)" }
@@ -364,16 +440,39 @@ enum ProfileParser {
                         return routes ? "has an entry that isn’t a network prefix" : "has an entry that isn’t an address"
                     }
                     if routes {
-                        guard IPText.inMeshRange(cidr) else {
-                            return "may hold only mesh prefixes (inside 100.64.0.0/10 or fc00::/7)"
+                        let isDefault = IPText.isDefaultRoute(cidr)
+                        guard IPText.inMeshRange(cidr) || isDefault else {
+                            return "may hold only the mesh prefixes (inside 100.64.0.0/10 or fc00::/7), and "
+                                + "0.0.0.0/0 with ::/0 for the internet exit"
                         }
                         guard allowedIPs.count < 16 else { return "has too many entries" }
                         allowedIPs.append(cidr.text)
+                        if isDefault && cidr.bytes.count == 4 {
+                            defaultV4Line = defaultV4Line ?? line
+                        } else if isDefault {
+                            defaultV6Line = defaultV6Line ?? line
+                        }
                     } else {
                         guard addresses.count < 4 else { return "has too many entries" }
                         addresses.append(cidr.text)
+                        if cidr.bytes.count == 4 { hasIPv4Address = true } else { hasIPv6Address = true }
                     }
                 }
+            case "DNS":
+                // IPv4 literals only, as the engine reads them: no names or search domains, and no IPv6
+                // resolver, which the exit cannot reach.
+                for item in value.split(separator: ",", omittingEmptySubsequences: false) {
+                    let entry = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !entry.isEmpty else { return "has an empty entry" }
+                    guard IPText.dottedQuad(entry) != nil else {
+                        return IPText.v6(entry) != nil
+                            ? "has an IPv6 address, and the internet exit carries IPv4 only"
+                            : "has an entry that isn’t an IPv4 address"
+                    }
+                    guard dns.count < 4 else { return "may list at most 4 addresses" }
+                    dns.append(entry)
+                }
+                dnsLine = dnsLine ?? line
             case "MTU":
                 guard let mtu = ProfileParser.digits(value), (1280...1420).contains(mtu) else {
                     return "must be 1280 to 1420"
@@ -453,7 +552,9 @@ enum EndpointInput {
         guard let host = IPText.endpoint(text)?.host, let address = IPText.cidr(host, network: false) else {
             return nil
         }
-        // The profile's AllowedIPs all lie in these ranges (the parser checks), so this covers them too.
+        // The profile's mesh prefixes all lie in these ranges (the parser checks), so this covers them too.
+        // A full tunnel's default routes cover every other address as well, but the extension excludes the
+        // endpoint's address from them.
         guard IPText.inMeshRange(address) else { return nil }
         let advice = "Use its public name or address, such as \(example)."
         if let hub = profile.hubAddress, (IPText.v4(hub) ?? IPText.v6(hub)) == address.bytes {

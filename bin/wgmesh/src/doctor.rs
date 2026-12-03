@@ -3,36 +3,58 @@
 //! The checks themselves are `wgmesh-host`'s, which read and judge and change nothing. `setup` prints the
 //! exact commands and the exact file those values give, and carries them out only after an interactive yes,
 //! or with `--yes`; without a terminal to ask on it refuses.
+//!
+//! On a gateway whose agent's status lists exit devices (DESIGN.md section 9.2, decision-log row 138),
+//! `doctor` also judges the internet exit: the uplinks and their forwarding flags, table `inet wgmesh-exit`,
+//! ufw's routed policy and route rules, and the forward chains of other tables; and `setup --ufw` offers the
+//! route rule to each uplink. Without exit devices it reads nothing more and prints nothing new.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use serde_json::Value;
 use wgmesh_core::DeviceId;
-use wgmesh_host::doctor::{self, AgentForwarding, Finding, Status, UfwNeeds, UfwRule, UfwStatus};
+use wgmesh_host::doctor::{
+    self, AgentExit, AgentForwarding, ExitHost, Finding, Flag, ForwardChains, NftTable, Status, UfwNeeds,
+    UfwRule, UfwStatus,
+};
 use wgmesh_host::setup::{self, SetupCommand};
-use wgmesh_host::{LinuxHost, Nft, Proc, read_nft_table, read_ufw_status};
+use wgmesh_host::{
+    EXIT_TABLE, IfName, LinuxHost, Nft, NftError, Proc, UfwForwardPolicy, read_exit_table,
+    read_forward_chains, read_nft_table, read_ufw_forward_policy, read_ufw_status,
+};
 use wgmesh_proto::Roles;
 
 use crate::args::SetupArgs;
 
-/// What the agent's status says about the node's roles, ports and forwarding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// ufw's defaults, where its routed policy is set (`DEFAULT_FORWARD_POLICY`).
+const UFW_DEFAULTS: &str = "/etc/default/ufw";
+
+/// What the agent's status says about the node's roles, ports, forwarding and internet exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeFacts {
     /// The node's roles in the roster.
     pub roles: Roles,
     /// The port of `wgm-gw0`.
     pub gw_port: u16,
+    /// The port of `wgm0` once the node is in a mesh: other members reach it there directly, the coordinator
+    /// host's at the local endpoints a join token names (decision-log row 139).
+    pub wg_port: Option<u16>,
     /// What the agent does with the forwarding flags: whether it sets them, which a gateway's agent does
     /// on a kernel with `force_forwarding`, and how often it found them reset since it started (DESIGN.md
     /// sections 6.7 and 9.2).
     pub forwarding: AgentForwarding,
+    /// The internet exit of a gateway (DESIGN.md section 9.2, row 138): how many exit devices it has, its
+    /// uplinks and the uplink flags the agent owns and found on. No exit device on any other node, and
+    /// from an agent that predates the exit.
+    pub exit: AgentExit,
 }
 
 impl NodeFacts {
-    /// Reads the roles, the gateway port and the forwarding from the status document: the agent forwards
-    /// when its status wants flags on and does not refuse them.
+    /// Reads the roles, the gateway port, the forwarding and the internet exit from the status document:
+    /// the agent forwards when its status wants flags on and does not refuse them.
     pub fn from_status(status: &Value) -> Self {
         let node = &status["node"];
         let roles = node["roles_bits"]
@@ -44,6 +66,10 @@ impl NodeFacts {
             .as_u64()
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or(51_820);
+        let wg_port = node["wg_port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|_| node["initialised"] == Value::Bool(true));
         let forwarding = &status["forwarding"];
         let wants = forwarding["wanted"]
             .as_array()
@@ -51,6 +77,7 @@ impl NodeFacts {
         Self {
             roles,
             gw_port,
+            wg_port,
             forwarding: AgentForwarding {
                 forwards: wants && forwarding["refused"].is_null(),
                 resets: forwarding["resets"].as_u64().unwrap_or(0),
@@ -58,20 +85,64 @@ impl NodeFacts {
                     .as_array()
                     .is_some_and(|faults| !faults.is_empty()),
             },
+            exit: agent_exit(&status["exit"]),
         }
     }
 
     /// The ufw rules these roles need: a gateway's agent forwards between its devices from milestone 2, and
-    /// ufw must let it (DESIGN.md section 11.1); the relay forwards from milestone 3; no inbound direct paths
-    /// yet (the hub has no static endpoint).
-    pub fn ufw_rules(self) -> Vec<UfwRule> {
+    /// ufw must let it (DESIGN.md section 11.1); the relay forwards from milestone 3. A node in a mesh takes
+    /// direct paths on `wgm0`'s port: a newcomer's join reaches the coordinator host at its local endpoints,
+    /// and a member that a peer's handshake reaches after its own has gone quiet is reached there too
+    /// (decision-log row 139). The internet exit's route rules are not among them: `doctor` judges them in
+    /// its exit findings, and `setup` adds them ([`setup_rules`]).
+    pub fn ufw_rules(&self) -> Vec<UfwRule> {
         doctor::ufw_rules(UfwNeeds {
             roles: self.roles,
-            inbound_wg_port: None,
+            inbound_wg_port: self.wg_port,
             gateway_port: self.gw_port,
             forwarding: self.forwarding.forwards,
             relay_forwarding: false,
         })
+    }
+}
+
+/// What the agent's status says of the internet exit (DESIGN.md section 9.2, row 138), as `doctor` judges
+/// it, from the status's `exit` object:
+///
+/// - `spokes`: how many exit devices the gateway forwards for;
+/// - `uplinks`: the interface names, those that are none left out; `None` when the status names none, when
+///   no name in a list that has some is an interface name, and when the last read of the default route
+///   failed and the one before found none, so that `doctor` does not claim a default route is missing;
+/// - from `flags`, which an agent without devices leaves null: the flags it owns and found on, whether it
+///   reports a fault and how often it found an owned flag reset.
+fn agent_exit(exit: &Value) -> AgentExit {
+    let interfaces = |list: &Value| -> Vec<IfName> {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|name| IfName::new(name).ok())
+            .collect()
+    };
+    let uplinks = exit["uplinks"].as_array().and_then(|listed| {
+        let uplinks = interfaces(&exit["uplinks"]);
+        let unknown = if listed.is_empty() {
+            !exit["uplinks_error"].is_null()
+        } else {
+            uplinks.is_empty()
+        };
+        (!unknown).then_some(uplinks)
+    });
+    let flags = &exit["flags"];
+    AgentExit {
+        spokes: exit["spokes"].as_array().map_or(0, Vec::len),
+        uplinks,
+        owned: interfaces(&flags["owned"]),
+        found_on: interfaces(&flags["found_on"]),
+        faults: flags["faults"]
+            .as_array()
+            .is_some_and(|faults| !faults.is_empty()),
+        resets: flags["resets"].as_u64().unwrap_or(0),
     }
 }
 
@@ -87,9 +158,15 @@ pub async fn host_findings(facts: NodeFacts) -> Vec<Finding> {
         &proc.forwarding(&[DeviceId::Mesh, DeviceId::Gateway]),
         facts.forwarding,
     ));
-    match read_ufw_status(Path::new("ufw")).await {
-        Ok(status) => findings.push(doctor::ufw(&status, &facts.ufw_rules())),
+    let ufw = read_ufw_status(Path::new("ufw")).await;
+    match &ufw {
+        Ok(status) => findings.push(doctor::ufw(status, &facts.ufw_rules())),
         Err(error) => findings.push(unknown(doctor::Check::Ufw, &format!("{error}"))),
+    }
+    if facts.exit.spokes > 0 {
+        // ufw's error is the finding above; the exit's ufw finding then says that the rules cannot be read.
+        let ufw = ufw.unwrap_or(UfwStatus::Unreadable);
+        findings.extend(exit_findings(&facts.exit, &proc, &ufw).await);
     }
     match read_nft_table(&Nft::default()).await {
         Ok(table) => findings.push(doctor::nft_table(table)),
@@ -109,6 +186,57 @@ pub async fn host_findings(facts: NodeFacts) -> Vec<Finding> {
         Err(error) => findings.push(unknown(doctor::Check::LanAddress, &format!("{error}"))),
     }
     findings
+}
+
+/// The internet exit's findings (DESIGN.md section 9.2, row 138), for a gateway with exit devices: the host
+/// is read for them here, and `wgmesh-host` judges ([`doctor::exit`]). An uplink flag that cannot be read
+/// counts as missing. An `nft` that fails for another reason than a lack of privilege, or than its absence,
+/// is judged as one that cannot list table `inet wgmesh-exit`, and as one that prints no list of chains, as
+/// an `nft` built without JSON does; a finding after the others then gives its error.
+async fn exit_findings(agent: &AgentExit, proc: &Proc, ufw: &UfwStatus) -> Vec<Finding> {
+    let nft = Nft::default();
+    let flags: BTreeMap<IfName, Flag> = agent
+        .uplinks
+        .iter()
+        .flatten()
+        .map(|&uplink| (uplink, proc.uplink_forwarding(uplink).unwrap_or(Flag::Missing)))
+        .collect();
+    let mut failed = Vec::new();
+    let table = read_exit_table(&nft).await.unwrap_or_else(|error| {
+        failed.push(nft_failed(&format!("listing table {EXIT_TABLE}"), error));
+        NftTable::Unreadable
+    });
+    let chains = read_forward_chains(&nft).await.unwrap_or_else(|error| {
+        failed.push(nft_failed("listing the forward chains", error));
+        ForwardChains::Unparsable
+    });
+    let host = ExitHost {
+        flags,
+        table,
+        forward_policy: forward_policy().await,
+        chains,
+    };
+    let mut findings = doctor::exit(agent, &host, ufw);
+    findings.extend(failed);
+    findings
+}
+
+/// The exit's finding for an `nft` that failed at `what`, with its whole error.
+fn nft_failed(what: &str, error: NftError) -> Finding {
+    unknown(
+        doctor::Check::Exit,
+        &format!("{what}: {:#}", anyhow::Error::new(error)),
+    )
+}
+
+/// ufw's routed policy, `DEFAULT_FORWARD_POLICY` in `/etc/default/ufw`, read off the runtime's thread;
+/// `None` when it cannot be read or names none.
+async fn forward_policy() -> Option<UfwForwardPolicy> {
+    tokio::task::spawn_blocking(|| read_ufw_forward_policy(Path::new(UFW_DEFAULTS)))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
 }
 
 fn unknown(check: doctor::Check, summary: &str) -> Finding {
@@ -169,6 +297,24 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
     if let Some(error) = status.pointer("/netmap/error").and_then(Value::as_str) {
         lines.push((Status::Fail, format!("netmap: {error}")));
     }
+    // The internet exit (DESIGN.md section 9.2, row 138): a failed read of the default route, whose last
+    // good names the agent keeps, and what the agent could not do with the uplink flags, its record of them
+    // and table inet wgmesh-exit, which the exit finding of the host checks points to.
+    let exit = &status["exit"];
+    if let Some(error) = exit["uplinks_error"].as_str() {
+        lines.push((
+            Status::Warn,
+            format!("exit: cannot read the default route: {error}"),
+        ));
+    }
+    for fault in exit
+        .pointer("/flags/faults")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        lines.push((Status::Fail, format!("exit: {}", fault.as_str().unwrap_or("-"))));
+    }
     for spoke in status["spokes"].as_array().into_iter().flatten() {
         let name = spoke["name"].as_str().unwrap_or("-");
         if spoke["expiry_soon"] == Value::Bool(true) {
@@ -185,23 +331,55 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
     lines
 }
 
-/// What `setup` would do: the commands to run, in order, and the file to write first.
+/// The ufw rules `setup --ufw` offers: those of the node's roles and, on a gateway with exit devices, the
+/// route rule from `wgm-gw0` to each uplink unless ufw's routed policy is `ACCEPT` (DESIGN.md sections 9.2
+/// and 11.1, row 138). ufw's defaults are read only then.
+pub async fn setup_rules(facts: &NodeFacts) -> Vec<UfwRule> {
+    let mut rules = facts.ufw_rules();
+    if wants_exit_rules(&facts.exit) {
+        rules.extend(exit_rules(&facts.exit, forward_policy().await));
+    }
+    rules
+}
+
+/// Whether the internet exit may need ufw's route rules: there are exit devices and uplinks to route to.
+fn wants_exit_rules(exit: &AgentExit) -> bool {
+    exit.spokes > 0 && exit.uplinks.as_ref().is_some_and(|uplinks| !uplinks.is_empty())
+}
+
+/// The route rules of the internet exit under ufw's routed `policy` ([`doctor::exit_ufw_rules`]): none
+/// without exit devices or uplinks, and none under `ACCEPT`.
+fn exit_rules(exit: &AgentExit, policy: Option<UfwForwardPolicy>) -> Vec<UfwRule> {
+    if !wants_exit_rules(exit) {
+        return Vec::new();
+    }
+    doctor::exit_ufw_rules(exit.uplinks.as_deref().unwrap_or_default(), policy)
+}
+
+/// What `setup` would do: the commands to run, in order, the file to write first, and the rules it leaves
+/// to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupPlan {
     /// The `NetworkManager` drop-in, if asked for: its path and contents.
     pub file: Option<(&'static Path, &'static str)>,
     /// The commands, in order.
     pub commands: Vec<SetupCommand>,
+    /// The ufw rules it does not run: a route rule to an uplink whose name a shell reads otherwise, to be
+    /// added by hand with the name quoted (DESIGN.md section 9.2).
+    pub by_hand: Vec<UfwRule>,
 }
 
-/// The plan for `--ufw` and `--nm`, from what ufw shows and what the roles need.
+/// The plan for `--ufw` and `--nm`, from what ufw shows and what the roles and the internet exit need
+/// ([`setup_rules`]).
 pub fn setup_plan(args: SetupArgs, ufw: &UfwStatus, needed: &[UfwRule]) -> SetupPlan {
     let mut plan = SetupPlan {
         file: None,
         commands: Vec::new(),
+        by_hand: Vec::new(),
     };
     if args.ufw {
         plan.commands.extend(setup::ufw_commands(ufw, needed));
+        plan.by_hand = setup::ufw_rules_by_hand(ufw, needed);
     }
     if args.nm {
         let drop_in = setup::nm_drop_in();
@@ -212,7 +390,8 @@ pub fn setup_plan(args: SetupArgs, ufw: &UfwStatus, needed: &[UfwRule]) -> Setup
 }
 
 /// Prints the plan and decides whether to carry it out: with `--yes` at once; otherwise only after `yes`
-/// typed on a terminal, which `answer` reads. `interactive` says whether standard input is a terminal.
+/// typed on a terminal, which `answer` reads. `interactive` says whether standard input is a terminal. The
+/// rules left to the user are printed after what it would do, and without anything to do, alone.
 pub fn confirm(
     plan: &SetupPlan,
     args: SetupArgs,
@@ -221,6 +400,7 @@ pub fn confirm(
     out: &mut impl Write,
 ) -> anyhow::Result<bool> {
     if plan.file.is_none() && plan.commands.is_empty() {
+        by_hand(plan, out)?;
         writeln!(out, "nothing to do")?;
         return Ok(false);
     }
@@ -234,6 +414,7 @@ pub fn confirm(
     for command in &plan.commands {
         writeln!(out, "  run: {command}")?;
     }
+    by_hand(plan, out)?;
     if args.yes {
         return Ok(true);
     }
@@ -245,6 +426,30 @@ pub fn confirm(
     let mut line = String::new();
     answer.read_line(&mut line)?;
     Ok(line.trim() == "yes")
+}
+
+/// The rules of the plan that `setup` leaves to the user, each with a note to quote the uplink's name: its
+/// name comes from the host and holds a character other than ASCII letters, digits, `_`, `.` and `-`, which
+/// an interface name may (DESIGN.md section 9.2).
+fn by_hand(plan: &SetupPlan, out: &mut impl Write) -> anyhow::Result<()> {
+    if plan.by_hand.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "wgmesh setup leaves to you, since the name needs quoting for the shell:"
+    )?;
+    for rule in &plan.by_hand {
+        match rule {
+            UfwRule::RouteAllowOut { out: uplink, .. } => {
+                writeln!(out, "  add: {rule} (quote {uplink} for the shell)")?;
+            }
+            UfwRule::AllowInOn(_) | UfwRule::AllowUdp(_) | UfwRule::RouteAllow { .. } => {
+                writeln!(out, "  add: {rule}")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Carries the plan out: the file, then each command; stops at the first that fails.
@@ -282,7 +487,9 @@ mod tests {
         NodeFacts {
             roles: Roles::ALL,
             gw_port: 51_820,
+            wg_port: Some(51_821),
             forwarding: AgentForwarding::default(),
+            exit: AgentExit::default(),
         }
     }
 
@@ -298,6 +505,7 @@ mod tests {
             commands,
             [
                 "ufw allow in on wgm0",
+                "ufw allow 51821/udp",
                 "ufw allow 51820/udp",
                 "ufw allow in on wgm-gw0",
                 "systemctl reload NetworkManager",
@@ -332,6 +540,7 @@ mod tests {
             commands,
             [
                 "ufw allow in on wgm0",
+                "ufw allow 51821/udp",
                 "ufw allow 51820/udp",
                 "ufw allow in on wgm-gw0",
                 "ufw route allow in on wgm-gw0 out on wgm0",
@@ -379,9 +588,21 @@ mod tests {
             NodeFacts {
                 roles: Roles::ALL,
                 gw_port: 40_000,
+                wg_port: None,
                 forwarding: AgentForwarding::default(),
+                exit: AgentExit::default(),
             }
         );
+        // In a mesh, `wgm0`'s port is wanted open too.
+        let member =
+            serde_json::json!({ "node": { "initialised": true, "roles_bits": 0, "wg_port": 41_000 } });
+        assert_eq!(NodeFacts::from_status(&member).wg_port, Some(41_000));
+        let rules: Vec<String> = NodeFacts::from_status(&member)
+            .ufw_rules()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(rules, ["ufw allow in on wgm0", "ufw allow 41000/udp"]);
         // A gateway's agent forwards and found its flags reset twice; one that refuses does not forward.
         let wanted = [
             "net.ipv4.conf.wgm0.forwarding",
@@ -437,5 +658,303 @@ mod tests {
                 .iter()
                 .any(|(status, line)| *status == Status::Warn && line.contains("device renew phone-stock"))
         );
+    }
+
+    fn uplink(name: &str) -> IfName {
+        IfName::new(name).unwrap()
+    }
+
+    /// The status of a hub whose agent drives devices, with the phone as its exit device, going out through
+    /// `uplinks`, with the flags it owns and found on.
+    fn exit_hub(uplinks: &Value, owned: &[&str], found_on: &[&str]) -> Value {
+        serde_json::json!({
+            "node": { "roles_bits": 15, "gw_port": 51_820, "node_id": 1 },
+            "forwarding": { "wanted": ["net.ipv4.conf.wgm-gw0.forwarding"], "refused": null, "faults": [] },
+            "exit": {
+                "spokes": [{
+                    "node_id": 20, "name": "phone", "v4": "100.80.7.20", "v6": "fd63:dcd:2966::14",
+                }],
+                "uplinks": uplinks, "uplinks_from": "read", "uplinks_error": null,
+                "flags": {
+                    "owned": owned, "found_on": found_on, "faults": [], "resets": 0,
+                    "exit_table": !owned.is_empty(),
+                },
+            },
+        })
+    }
+
+    /// `ufw status` of an active ufw with the rules of a hub whose agent forwards, in ufw's columns, and
+    /// `extra` lines.
+    fn active_ufw(extra: &[&str]) -> UfwStatus {
+        let mut text = String::from(concat!(
+            "Status: active\n\n",
+            "To                         Action      From\n",
+            "--                         ------      ----\n",
+            "Anywhere on wgm0           ALLOW       Anywhere\n",
+            "51820/udp                  ALLOW       Anywhere\n",
+            "Anywhere on wgm-gw0        ALLOW       Anywhere\n",
+            "Anywhere on wgm0           ALLOW FWD   Anywhere on wgm-gw0\n",
+            "Anywhere on wgm-gw0        ALLOW FWD   Anywhere on wgm0\n",
+        ));
+        for line in extra {
+            text.push_str(line);
+            text.push('\n');
+        }
+        UfwStatus::parse(&text)
+    }
+
+    /// The host of a hub as the exit wants it: the flag on, table `inet wgmesh-exit` in force, ufw at
+    /// `DROP`, no other forward chain.
+    fn exit_host() -> ExitHost {
+        ExitHost {
+            flags: BTreeMap::from([(uplink("eth0"), Flag::On)]),
+            table: NftTable::Present,
+            forward_policy: Some(UfwForwardPolicy::Drop),
+            chains: ForwardChains::Listed(Vec::new()),
+        }
+    }
+
+    /// What the status says of the exit reaches `doctor` as the host crate's [`AgentExit`]: names that are
+    /// no interface's left out, and no uplinks claimed when the agent cannot know them.
+    #[test]
+    fn the_exit_facts_come_from_the_status_document() {
+        let facts = NodeFacts::from_status(&exit_hub(&serde_json::json!(["eth0"]), &["eth0"], &[]));
+        assert_eq!(
+            facts.exit,
+            AgentExit {
+                spokes: 1,
+                uplinks: Some(vec![uplink("eth0")]),
+                owned: vec![uplink("eth0")],
+                found_on: Vec::new(),
+                faults: false,
+                resets: 0,
+            }
+        );
+        let mut status = exit_hub(&serde_json::json!(["eth0", "wgm0", "wlan0"]), &[], &["eth0"]);
+        status["exit"]["flags"]["faults"] = serde_json::json!(["uplink eth0: writing"]);
+        status["exit"]["flags"]["resets"] = serde_json::json!(2);
+        let exit = NodeFacts::from_status(&status).exit;
+        assert_eq!(exit.uplinks, Some(vec![uplink("eth0"), uplink("wlan0")]));
+        assert_eq!(exit.found_on, [uplink("eth0")]);
+        assert!(exit.faults);
+        assert_eq!(exit.resets, 2);
+
+        // No default route; a failed read whose last good read found none, or none yet; no usable name.
+        let uplinks = |uplinks: Value, error: Value| {
+            let mut status = exit_hub(&uplinks, &[], &[]);
+            status["exit"]["uplinks_error"] = error;
+            NodeFacts::from_status(&status).exit.uplinks
+        };
+        let failed = serde_json::json!("reading the routes: refused");
+        assert_eq!(uplinks(serde_json::json!([]), Value::Null), Some(Vec::new()));
+        assert_eq!(uplinks(serde_json::json!([]), failed.clone()), None);
+        assert_eq!(uplinks(Value::Null, failed.clone()), None);
+        assert_eq!(uplinks(Value::Null, Value::Null), None);
+        assert_eq!(uplinks(serde_json::json!(["wgm0", "lo"]), Value::Null), None);
+        assert_eq!(
+            uplinks(serde_json::json!(["eth0"]), failed),
+            Some(vec![uplink("eth0")])
+        );
+
+        // An agent without devices, one without exit devices, and one from before the exit.
+        let mut status = exit_hub(&serde_json::json!(["eth0"]), &[], &[]);
+        status["exit"]["flags"] = Value::Null;
+        let exit = NodeFacts::from_status(&status).exit;
+        assert_eq!((exit.spokes, exit.owned, exit.faults), (1, Vec::new(), false));
+        let none = serde_json::json!({
+            "spokes": [], "uplinks": null, "uplinks_from": null, "uplinks_error": null, "flags": null,
+        });
+        let mut status = exit_hub(&Value::Null, &[], &[]);
+        status["exit"] = none;
+        assert_eq!(NodeFacts::from_status(&status).exit, AgentExit::default());
+        status.as_object_mut().unwrap().remove("exit");
+        assert_eq!(NodeFacts::from_status(&status).exit, AgentExit::default());
+    }
+
+    /// With the status of a hub, ufw routing by `DROP` and no route rule, the exit fails and prints the exact
+    /// rule; ufw inactive while the agent owns the uplink's flag is a warning; without exit devices there is
+    /// no exit check. The ufw check of the roles never asks for the exit's rule, which would report it twice.
+    #[test]
+    fn the_exit_findings_of_a_hub_from_its_status() {
+        let facts = NodeFacts::from_status(&exit_hub(&serde_json::json!(["eth0"]), &["eth0"], &[]));
+        assert!(
+            !facts
+                .ufw_rules()
+                .iter()
+                .any(|rule| matches!(rule, UfwRule::RouteAllowOut { .. })),
+            "{:?}",
+            facts.ufw_rules()
+        );
+        let findings = doctor::exit(&facts.exit, &exit_host(), &active_ufw(&[]));
+        let ufw: Vec<&Finding> = findings
+            .iter()
+            .filter(|finding| finding.summary.contains("ufw"))
+            .collect();
+        assert_eq!(ufw.len(), 1, "{findings:#?}");
+        assert_eq!(ufw[0].check, doctor::Check::Exit);
+        assert_eq!(ufw[0].status, Status::Fail);
+        assert_eq!(
+            ufw[0].summary,
+            "ufw's routed policy is DROP and no route rule lets the exit out: missing: ufw route allow in on \
+             wgm-gw0 out on eth0"
+        );
+        assert_eq!(ufw[0].remedy.as_deref(), Some("sudo wgmesh setup --ufw"));
+        assert_eq!(doctor::worst(&findings), Status::Fail);
+        // With the rule the exit is green.
+        let routed = active_ufw(&["Anywhere on eth0           ALLOW FWD   Anywhere on wgm-gw0"]);
+        let findings = doctor::exit(&facts.exit, &exit_host(), &routed);
+        assert_eq!(doctor::worst(&findings), Status::Ok, "{findings:#?}");
+
+        let findings = doctor::exit(&facts.exit, &exit_host(), &UfwStatus::Inactive);
+        let inactive: Vec<&Finding> = findings
+            .iter()
+            .filter(|finding| finding.summary.starts_with("ufw is inactive"))
+            .collect();
+        assert_eq!(inactive.len(), 1, "{findings:#?}");
+        assert_eq!(inactive[0].status, Status::Warn);
+        assert!(
+            inactive[0].summary.contains(
+                "ufw filters nothing that enters on eth0, whose forwarding flag the agent turned on"
+            ),
+            "{}",
+            inactive[0].summary
+        );
+
+        // Without exit devices: no exit finding, whatever the host shows.
+        let member = NodeFacts::from_status(&serde_json::json!({ "node": { "roles_bits": 15 } }));
+        assert_eq!(doctor::exit(&member.exit, &exit_host(), &active_ufw(&[])), []);
+        let mut granted_elsewhere = exit_hub(&Value::Null, &[], &[]);
+        granted_elsewhere["exit"]["spokes"] = serde_json::json!([]);
+        let facts = NodeFacts::from_status(&granted_elsewhere);
+        assert_eq!(doctor::exit(&facts.exit, &exit_host(), &UfwStatus::Inactive), []);
+    }
+
+    /// An `nft` that fails for another reason than a lack of privilege gives its whole error, cause and all.
+    #[test]
+    fn an_nft_that_fails_gives_its_whole_error() {
+        let error = NftError::Spawn {
+            program: "nft".into(),
+            source: std::io::Error::other("out of file descriptors"),
+        };
+        let finding = nft_failed(&format!("listing table {EXIT_TABLE}"), error);
+        assert_eq!(
+            (finding.check, finding.status, finding.summary.as_str()),
+            (
+                doctor::Check::Exit,
+                Status::Unknown,
+                "listing table inet wgmesh-exit: starting nft: out of file descriptors"
+            )
+        );
+    }
+
+    /// The agent's faults of the exit fail, as `doctor`'s exit finding points to them, and a failed read of
+    /// the default route warns; neither appears without them.
+    #[test]
+    fn the_agents_exit_faults_and_a_failed_read_of_the_default_route_are_listed() {
+        let mut status = exit_hub(&serde_json::json!(["eth0"]), &[], &[]);
+        status["exit"]["flags"]["faults"] =
+            serde_json::json!(["uplink eth0: writing /proc/sys/net/ipv4/conf/eth0/forwarding"]);
+        status["exit"]["uplinks_error"] = serde_json::json!("reading the routes: refused");
+        let lines = agent_findings(&status);
+        let exit: Vec<&(Status, String)> = lines
+            .iter()
+            .filter(|(_, line)| line.starts_with("exit: "))
+            .collect();
+        assert_eq!(
+            exit,
+            [
+                &(
+                    Status::Warn,
+                    "exit: cannot read the default route: reading the routes: refused".to_owned()
+                ),
+                &(
+                    Status::Fail,
+                    "exit: uplink eth0: writing /proc/sys/net/ipv4/conf/eth0/forwarding".to_owned()
+                ),
+            ]
+        );
+        let quiet = agent_findings(&exit_hub(&serde_json::json!(["eth0"]), &["eth0"], &[]));
+        assert!(
+            !quiet.iter().any(|(_, line)| line.starts_with("exit")),
+            "{quiet:?}"
+        );
+    }
+
+    /// `setup --ufw` offers the exit's route rule to each uplink unless ufw routes by `ACCEPT`, and leaves a
+    /// rule for a name that needs quoting to the user, printed with a note, also when it runs nothing else.
+    #[test]
+    fn setup_offers_the_exits_route_rule_and_leaves_an_odd_name_to_the_user() {
+        let facts = NodeFacts::from_status(&exit_hub(&serde_json::json!(["eth0"]), &["eth0"], &[]));
+        let route = UfwRule::RouteAllowOut {
+            from: DeviceId::Gateway,
+            out: uplink("eth0"),
+        };
+        for policy in [None, Some(UfwForwardPolicy::Drop), Some(UfwForwardPolicy::Reject)] {
+            assert_eq!(exit_rules(&facts.exit, policy), [route]);
+        }
+        assert_eq!(exit_rules(&facts.exit, Some(UfwForwardPolicy::Accept)), []);
+        // No route rule without a default route, without uplinks known, without exit devices (even beside
+        // uplinks the agent still names) and on a node without an exit.
+        let mut ended = exit_hub(&serde_json::json!(["eth0"]), &["eth0"], &[]);
+        ended["exit"]["spokes"] = serde_json::json!([]);
+        for status in [
+            exit_hub(&serde_json::json!([]), &[], &[]),
+            exit_hub(&Value::Null, &[], &[]),
+            ended,
+            serde_json::json!({ "node": { "roles_bits": 15 } }),
+        ] {
+            assert_eq!(
+                exit_rules(&NodeFacts::from_status(&status).exit, None),
+                [],
+                "{status}"
+            );
+        }
+
+        let mut needed = facts.ufw_rules();
+        needed.extend(exit_rules(&facts.exit, None));
+        let plan = setup_plan(args(true, false, false), &active_ufw(&[]), &needed);
+        let commands: Vec<String> = plan.commands.iter().map(ToString::to_string).collect();
+        assert_eq!(commands, ["ufw route allow in on wgm-gw0 out on eth0"]);
+        assert_eq!(plan.by_hand, []);
+        let mut out = Vec::new();
+        assert!(confirm(&plan, args(true, false, true), false, &mut &b""[..], &mut out).unwrap());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "wgmesh setup will:\n  run: ufw route allow in on wgm-gw0 out on eth0\n"
+        );
+
+        // An uplink whose name a shell reads otherwise is not run; it is printed with a note to quote it.
+        let mut odd = exit_hub(&serde_json::json!(["eth0", "e$x"]), &["eth0", "e$x"], &[]);
+        let exit = NodeFacts::from_status(&odd).exit;
+        let mut needed = facts.ufw_rules();
+        needed.extend(exit_rules(&exit, Some(UfwForwardPolicy::Drop)));
+        let plan = setup_plan(args(true, false, false), &active_ufw(&[]), &needed);
+        let commands: Vec<String> = plan.commands.iter().map(ToString::to_string).collect();
+        assert_eq!(commands, ["ufw route allow in on wgm-gw0 out on eth0"]);
+        let by_hand = concat!(
+            "wgmesh setup leaves to you, since the name needs quoting for the shell:\n",
+            "  add: ufw route allow in on wgm-gw0 out on e$x (quote e$x for the shell)\n",
+        );
+        let mut out = Vec::new();
+        assert!(confirm(&plan, args(true, false, true), false, &mut &b""[..], &mut out).unwrap());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("wgmesh setup will:\n  run: ufw route allow in on wgm-gw0 out on eth0\n{by_hand}")
+        );
+        odd["exit"]["uplinks"] = serde_json::json!(["e$x"]);
+        let exit = NodeFacts::from_status(&odd).exit;
+        let mut needed = facts.ufw_rules();
+        needed.extend(exit_rules(&exit, None));
+        let plan = setup_plan(args(true, false, false), &active_ufw(&[]), &needed);
+        assert_eq!(plan.commands, []);
+        let mut out = Vec::new();
+        assert!(!confirm(&plan, args(true, false, true), false, &mut &b""[..], &mut out).unwrap());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{by_hand}nothing to do\n")
+        );
+        // Only `--ufw` offers it.
+        let plan = setup_plan(args(false, true, false), &active_ufw(&[]), &needed);
+        assert_eq!(plan.by_hand, []);
     }
 }

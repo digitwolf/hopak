@@ -1816,6 +1816,7 @@ dependencies = [
  "futures-util",
  "proptest",
  "rtnetlink",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

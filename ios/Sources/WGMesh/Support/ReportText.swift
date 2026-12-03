@@ -54,6 +54,10 @@ enum ReportText {
             }
             lines.append(pad("Addresses") + facts.addresses.joined(separator: ", "))
             lines.append(pad("Mesh") + facts.meshPrefixes.joined(separator: ", "))
+            if facts.fullTunnel {
+                lines.append(pad("Routes") + "all traffic (internet exit)")
+                lines.append(pad("DNS") + (facts.dns.isEmpty ? "–" : facts.dns.joined(separator: ", ")))
+            }
             lines.append(pad("Hub") + (facts.hubAddress ?? "–"))
             lines.append(pad("MTU") + "\(facts.mtu)")
             lines.append(pad("Preshared key") + (facts.hasPresharedKey ? "present" : "none"))

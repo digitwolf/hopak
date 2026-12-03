@@ -1,28 +1,60 @@
 # Rust
 /target/
+*.rs.bk
+*.profraw
+# Every cargo-fuzz package (each also has its own .gitignore). The corpus and Cargo.lock are committed.
+**/fuzz/target/
+**/fuzz/artifacts/
+**/fuzz/coverage/
 
-# iOS (SwiftPM and xtool build output)
+# iOS (SwiftPM and xtool build output, signing material)
 .build/
 /ios/xtool/
+/ios/.bsp/
 *.xcframework/
 /ios/.swiftpm/
 /ios/rust-probe/target/
+*.ipa
+*.mobileprovision
+*.p12
 
-# Keys and secrets must never be committed
+# Keys and secrets must never be committed: keys, PSKs, join tokens, environment files.
 *.key
 *.psk
 *.pem
+*.token
+.env
+.env.*
 /secrets/
+# WireGuard profiles carry a PrivateKey. A config file that belongs here is added with `git add -f`.
+*.conf
+# Run-time state: the coordinator's store and the agent's state directory.
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+agent-state/
+
+# Claude Code: per-user settings and agent worktrees (the shared agents and skills are committed)
+/.claude/settings.local.json
+/.claude/worktrees/
 
 # Editors and OS
 .DS_Store
 *.swp
+*.swo
+*~
+.idea/
+.vscode/
 
-# Python bytecode (the rust-dev scripts)
+# Python (the rust-dev scripts, tools/, the spike harnesses)
 __pycache__/
+*.py[cod]
+.venv/
 
-# Raw spike output (pcaps, per-run logs): kept locally, summarised in each RESULTS.md
-spikes/*/results/**/*.pcap
-spikes/*/results/**/*.pcapng
+# Packet captures and logs (addresses, keys in the clear): kept locally, summarised in each RESULTS.md
+*.pcap
+*.pcapng
+*.log
 spikes/*/results/**/logs/
 spikes/s2-nested/results/c/sink.json

@@ -17,8 +17,8 @@ use wgmesh_proto::{
 use wgmesh_trust::{Alarm, FreshnessVerdict, PeerDrop, PeerStanding, Psk, TrustState};
 
 use super::{
-    Access, Device, KEEPALIVE_S, Keepalive, MemberPeer, Netmap, NetmapPolicy, Peer, PeerKind, Relay, Route,
-    SpokePeer,
+    Access, Device, ExitSpoke, KEEPALIVE_S, Keepalive, MemberPeer, Netmap, NetmapPolicy, Peer, PeerKind,
+    Relay, Route, SpokePeer,
 };
 use crate::backend::DeviceId;
 use crate::candidate::sanitise;
@@ -42,7 +42,8 @@ const TCP6_HEADERS: u16 = 60;
 ///   last known key, and its own netmap holds every peer restricted in the same way.
 /// - `psks` are the preshared keys this node holds as a gateway, by the node id of their spoke; a
 ///   preshared key is never in a roster. A spoke is installed only if its entry commits to the key held
-///   (section 9.2), so a key that fits no entry is ignored, and other nodes pass an empty map.
+///   (section 9.2), so a key that fits no entry is ignored, and other nodes pass an empty map. An installed
+///   spoke whose entry has the grant of the internet exit is in [`Netmap::exits`] (row 138).
 /// - `wall_now` decides what has lapsed: an expired spoke, an invite past its window and a member whose
 ///   record has expired are left out, with the exception of section 3.2 for relays and the coordinator
 ///   host, and a roster that is stale under the `enforce` mode cuts the node down (section 10.3).
@@ -342,6 +343,7 @@ impl<'a> Build<'a> {
             plan: self.plan,
             mesh,
             gateway,
+            exits: self.exits(&spokes.installed)?,
             routes: self.routes(&relays, &spokes.installed, own_v4, own_v6)?,
             relays,
             policy: NetmapPolicy {
@@ -553,6 +555,20 @@ impl<'a> Build<'a> {
             peers.entry(key).or_insert(peer);
         }
         Ok(peers.into_values().collect())
+    }
+
+    /// The installed spokes whose entry has the grant of the internet exit, with their app addresses, in the
+    /// order of their node ids (DESIGN.md section 9.2, row 138). `installed` is in the order of the roster.
+    /// Its lapses are noted already, so an exit ends when its spoke does.
+    fn exits(&self, installed: &[(&Spoke, &Psk)]) -> Result<Vec<ExitSpoke>, AddressError> {
+        let mut exits = Vec::new();
+        for (spoke, _) in installed.iter().filter(|(spoke, _)| spoke.exit()) {
+            let node = spoke.node_id();
+            let (v4, v6) = self.plan.app(node)?;
+            exits.push(ExitSpoke { node, v4, v6 });
+        }
+        exits.sort_unstable_by_key(ExitSpoke::node);
+        Ok(exits)
     }
 
     /// The routes of DESIGN.md section 7.3, in the order of its listing.

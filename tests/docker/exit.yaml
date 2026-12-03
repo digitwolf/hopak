@@ -1,0 +1,137 @@
+# The Docker rig of the internet exit (DESIGN.md sections 8.3, 9.1 and 9.2, decision-log row 138), driven by
+# tests/docker/exit.sh. A compose project of its own, wgmesh-rig-exit, whose subnets do not meet those of
+# compose.yaml (wgmesh-rig), so either can run beside the other. Every network is internal: Docker gives it
+# no default route and no way out of the rootless daemon's namespace, so the "internet" is the inet node.
+#
+#     cell      198.51.100.0/24             hub eth0 .10, phone eth0 .30, plain eth0 .40: the devices' side
+#     home      10.77.0.0/24, 2001:db8:77::/64, MTU 1400
+#                                           hub up0 .2 and ::2, router lan0 .254 and ::fe, nas eth0 .20 and
+#                                           ::20: the hub's RFC 1918 uplink subnet, with the hub's default
+#                                           routes via the router (exit.sh adds them)
+#     internet  203.0.113.0/24, 2001:db8:ff::/64
+#                                           router rwan .254 and ::fe, inet i0 .80 and ::80 (exit.sh adds .53)
+#
+# Docker takes the first address of each subnet for its bridge, in the daemon's namespace; no node routes
+# through it. Every node on a network with IPv6 has a fixed address in both families: one Docker picked would
+# be the lowest free, ::2, the hub's, and the hub would not start. `interface_name` gives each attachment the
+# name the script expects; the script still finds each interface by its subnet.
+#
+# Each container holds NET_ADMIN inside its own user and network namespace and nothing more (README.md, "What
+# a container may do"). /proc/sys is read-only in a container, so every sysctl a node needs is set here, at
+# start, in that node's own namespace.
+name: wgmesh-rig-exit
+
+x-node: &node
+  build: .
+  image: wgmesh-rig-node
+  init: true
+  command: ["sleep", "infinity"]
+  cap_add: [NET_ADMIN]
+  sysctls:
+    net.ipv6.conf.all.disable_ipv6: 0
+    net.ipv6.conf.default.disable_ipv6: 0
+  volumes:
+    - ${WGMESH_BIN:?set by the driver script}/wgmeshd:/usr/bin/wgmeshd:ro
+    - ${WGMESH_BIN}/wgmesh:/usr/bin/wgmesh:ro
+    - ${WGMESH_BIN}/wgmesh-coord:/usr/bin/wgmesh-coord:ro
+    - ${WGMESH_BIN}/examples/stock-phone:/usr/bin/stock-phone:ro
+
+networks:
+  cell:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.51.100.0/24
+  home:
+    internal: true
+    enable_ipv6: true
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24
+        - subnet: 2001:db8:77::/64
+  internet:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
+        - subnet: 2001:db8:ff::/64
+
+services:
+  hub:
+    <<: *node
+    hostname: hub
+    # The gateway. Its uplink's IPv4 forwarding flag, net.ipv4.conf.up0.forwarding, is what the masqueraded
+    # replies need (DESIGN.md section 9.2). The agent cannot write it here, /proc/sys being read-only, and
+    # without this line the flag would be whatever the host's net.ipv4.ip_forward hands every new namespace.
+    # net.ipv4.ip_forward: 1 turns on every interface's flag and `all` and `default`, so the flag is on
+    # whatever the host says, and the agent finds it on and uses it: the found-on path of row 138. The owned
+    # path, where the agent writes the flag, needs a writable /proc/sys: tests/exit-netns.sh, variant A.
+    # `default` also gives wgm0 and wgm-gw0, created later, their IPv4 flags; force_forwarding gives them the
+    # IPv6 ones (compose.yaml says why). nf_conntrack_tcp_loose: 0 holds for the whole run, so that a TCP
+    # packet without a connection is invalid to conntrack, as the bare-ACK case needs; the namespace rig sets
+    # it for that case alone. This map replaces the anchor's whole, so it repeats the IPv6 lines.
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+      net.ipv6.conf.default.disable_ipv6: 0
+      net.ipv4.ip_forward: 1
+      net.ipv6.conf.default.force_forwarding: 1
+      net.netfilter.nf_conntrack_tcp_loose: 0
+    networks:
+      cell:
+        ipv4_address: 198.51.100.10
+        interface_name: eth0
+      home:
+        ipv4_address: 10.77.0.2
+        ipv6_address: 2001:db8:77::2
+        interface_name: up0
+  phone:
+    <<: *node
+    hostname: phone
+    networks:
+      cell:
+        ipv4_address: 198.51.100.30
+        interface_name: eth0
+  plain:
+    <<: *node
+    hostname: plain
+    networks:
+      cell:
+        ipv4_address: 198.51.100.40
+        interface_name: eth0
+  router:
+    <<: *node
+    hostname: router
+    # Forwards between home and internet in both families, without NAT.
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+      net.ipv6.conf.default.disable_ipv6: 0
+      net.ipv4.ip_forward: 1
+      net.ipv6.conf.all.forwarding: 1
+    networks:
+      home:
+        ipv4_address: 10.77.0.254
+        ipv6_address: 2001:db8:77::fe
+        interface_name: lan0
+      internet:
+        ipv4_address: 203.0.113.254
+        ipv6_address: 2001:db8:ff::fe
+        interface_name: rwan
+  nas:
+    <<: *node
+    hostname: nas
+    networks:
+      home:
+        ipv4_address: 10.77.0.20
+        ipv6_address: 2001:db8:77::20
+        interface_name: eth0
+  inet:
+    <<: *node
+    hostname: inet
+    networks:
+      internet:
+        ipv4_address: 203.0.113.80
+        ipv6_address: 2001:db8:ff::80
+        interface_name: i0

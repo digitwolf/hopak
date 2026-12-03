@@ -226,6 +226,7 @@ pub fn add_spoke(
         psk_commit: psk_commit.into(),
         not_after,
         renewals: 0,
+        exit: false,
     });
 }
 
@@ -303,6 +304,22 @@ pub fn renew_spoke(message: &mut wire::Roster, name: &str, not_after: u64) -> an
     spoke.not_after = not_after;
     spoke.renewals = spoke.renewals.saturating_add(1);
     NodeId::try_from(spoke.node_id).context("the device's node id")
+}
+
+/// Grants or withdraws the internet exit of the spoke named `name` and leaves every other field of the
+/// roster as it is (DESIGN.md sections 9.1 and 9.2, row 138). The spoke's node id comes back with the value
+/// it had, so that a caller asked for the value already held can sign nothing (row 122).
+pub fn set_spoke_exit(message: &mut wire::Roster, name: &str, exit: bool) -> anyhow::Result<(NodeId, bool)> {
+    let spoke = message
+        .spokes
+        .iter_mut()
+        .find(|spoke| spoke.name == name)
+        .with_context(|| {
+            format!("the roster lists no device {name:?}: `wgmesh admin device ls` lists them")
+        })?;
+    let node = NodeId::try_from(spoke.node_id).context("the device's node id")?;
+    let before = std::mem::replace(&mut spoke.exit, exit);
+    Ok((node, before))
 }
 
 /// Sets the `spoke_endpoint` of member `node` and leaves every other field of the roster as it is
@@ -513,6 +530,112 @@ mod tests {
         assert_eq!(withdrawn.tombstones(), [node]);
         assert!(!name_taken(&withdrawn, "box2"));
         assert_eq!(next_node_id(&withdrawn).unwrap(), NodeId::new(3).unwrap());
+    }
+
+    /// The message of roster 1 with the spokes `phone-stock` and `tablet` of the hub added, as nodes 2
+    /// and 3, neither with the internet exit.
+    fn with_two_spokes(plain: &Base) -> wire::Roster {
+        let mut message = plain.message().unwrap();
+        for (id, name) in [(2, "phone-stock"), (3, "tablet")] {
+            let node = NodeId::new(id).unwrap();
+            let fill = u8::try_from(id).unwrap();
+            let key = wgmesh_trust::WgSecretKey::from_bytes(&[0xD0 + fill; 32]).public_key();
+            let psk = wgmesh_trust::Psk::from_bytes(&[0xE0 + fill; 32]);
+            add_spoke(&mut message, node, name, key, HUB, psk.commit(mesh(), node), 0);
+        }
+        message
+    }
+
+    /// The internet exit of each spoke of a roster, by name.
+    fn exits(roster: &Roster) -> Vec<(&str, bool)> {
+        roster
+            .spokes()
+            .iter()
+            .map(|spoke| (spoke.name().as_str(), spoke.exit()))
+            .collect()
+    }
+
+    #[test]
+    fn the_exit_of_a_device_is_granted_and_withdrawn_by_name_and_the_old_value_comes_back() {
+        let plain = base(first(&[])).unwrap();
+        let mut message = with_two_spokes(&plain);
+        let before = message.clone();
+        let phone = NodeId::new(2).unwrap();
+
+        assert_eq!(
+            set_spoke_exit(&mut message, "phone-stock", true).unwrap(),
+            (phone, false)
+        );
+        let granted = successor(plain.roster(), message.clone(), WallTime::from(T0 + 1)).unwrap();
+        assert_eq!(exits(&granted), [("phone-stock", true), ("tablet", false)]);
+        // Asked for the value it holds, the device reports it, and the message stays as it was.
+        let held = message.clone();
+        assert_eq!(
+            set_spoke_exit(&mut message, "phone-stock", true).unwrap(),
+            (phone, true)
+        );
+        assert_eq!(message, held);
+
+        assert_eq!(
+            set_spoke_exit(&mut message, "phone-stock", false).unwrap(),
+            (phone, true)
+        );
+        let withdrawn = successor(plain.roster(), message.clone(), WallTime::from(T0 + 2)).unwrap();
+        assert_eq!(exits(&withdrawn), [("phone-stock", false), ("tablet", false)]);
+        // False is not encoded: the message is the one that never had the grant.
+        assert_eq!(message, before);
+        assert_eq!(
+            encode_payload(&message).unwrap(),
+            encode_payload(&before).unwrap()
+        );
+
+        // A name that is no device, a member's among them, changes nothing.
+        for name in ["laptop", "hub"] {
+            let err = set_spoke_exit(&mut message, name, true).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("the roster lists no device {name:?}: `wgmesh admin device ls` lists them")
+            );
+            assert_eq!(message, before);
+        }
+    }
+
+    #[test]
+    fn edits_of_a_roster_keep_the_exit_of_every_device_they_do_not_name() {
+        let plain = base(first(&[])).unwrap();
+        let mut message = with_two_spokes(&plain);
+        set_spoke_exit(&mut message, "phone-stock", true).unwrap();
+
+        renew_spoke(&mut message, "phone-stock", T0 + 86_400).unwrap();
+        let endpoint: Endpoint = "home.example.net:51900".parse().unwrap();
+        set_spoke_endpoint(&mut message, HUB, &endpoint).unwrap();
+        let removed = remove(&mut message, &["tablet".to_owned()], HUB).unwrap();
+        assert_eq!(removed.len(), 1);
+
+        let next = successor(plain.roster(), message, WallTime::from(T0 + 1)).unwrap();
+        assert_eq!(exits(&next), [("phone-stock", true)]);
+        let phone = next.spoke_by_name("phone-stock").unwrap();
+        assert_eq!(
+            (phone.renewals(), phone.not_after()),
+            (1, Some(WallTime::from(T0 + 86_400)))
+        );
+    }
+
+    #[test]
+    fn a_base_whose_device_has_the_exit_passes_the_re_encoding_guard() {
+        let plain = base(first(&[])).unwrap();
+        let mut message = with_two_spokes(&plain);
+        set_spoke_exit(&mut message, "phone-stock", true).unwrap();
+        let signed = authority()
+            .sign(&Roster::from_payload(encode_payload(&message).unwrap()).unwrap())
+            .into_wire();
+        let granted = base(signed).unwrap();
+        assert_eq!(
+            exits(granted.roster()),
+            [("phone-stock", true), ("tablet", false)]
+        );
+        // This version knows the field, so the edit starts from the message as it was signed.
+        assert_eq!(granted.message().unwrap(), message);
     }
 
     #[test]

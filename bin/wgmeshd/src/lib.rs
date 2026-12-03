@@ -16,7 +16,11 @@
 //! switches to its mesh key once a roster lists it; once it holds that host's record the token's part is
 //! over for good, and its join file says so. A gateway forwards between its spokes and the mesh: it keeps
 //! the forwarding flags of `wgm0` and `wgm-gw0` on while its table is in force, off while it is not, and
-//! sets them again when they are reset behind it (sections 6.7 and 9.2). Agents gossip their `Head` on UDP
+//! sets them again when they are reset behind it (sections 6.7 and 9.2). A spoke whose roster entry grants
+//! it the internet exit reaches the internet over IPv4 through its gateway, which masquerades it to the
+//! interfaces of the host's default route and wants their IPv4 forwarding flag: it owns one it found off,
+//! with the ownership recorded in the state directory, and leaves one it found on as it is (section 9.2,
+//! decision-log row 138); its `status` shows both in `exit`. Agents gossip their `Head` on UDP
 //! 8766 between app addresses and sync with each other on their own sync port, so a roster reaches the
 //! peers of the node that signed it without the coordinator ([`peers`]; sections 4.3 and 10.3, decision-log
 //! rows 129 to 131). `Probe` and the rest of the in-band messages, the path manager, DNS and the relay's
@@ -29,6 +33,7 @@
 //! | Run it on the caller's streams (tests, the simulator) | [`Agent::with_connector`], a [`Connector`] |
 //! | Run its gossip and peer sync on the caller's transports | [`Agent::with_peer_net`], a [`PeerNet`] |
 //! | Run it on the caller's wall clock (tests, the simulator) | [`Agent::with_wall_clock`], a [`WallClock`] |
+//! | Give it the uplinks of the internet exit (tests, the simulator) | [`Agent::with_uplinks`] |
 //! | Draw keys, nonces, jitter from the caller's source | [`AgentFiles::load_with`], [`Agent::with_random`] |
 //! | Read a newcomer's join file | [`JoinAnchor`], [`JoinProgress`] |
 //! | The join's deadline | [`join_deadline`], [`REDEMPTION_HOLD`], [`JOIN_CLOCK_MARGIN`], [`LAST_CALL`] |

@@ -315,9 +315,10 @@ pub extern "C" fn wgm_spoke_status() -> *mut c_char {
 }
 
 /// The public part of a configuration text as JSON, for `NEPacketTunnelNetworkSettings` and the endpoint
-/// lookup; or `{"error": "...", "code": -3}` when the text is rejected (the message names a line and a
-/// key, never a value). Works without a running engine. Free with `wgm_free`. NULL only if `config` is
-/// NULL or allocation failed.
+/// lookup, with the keys [`crate::summary`] lists (`dns` and `full_tunnel` among them); or
+/// `{"error": "...", "code": -3}` when the text is rejected (the message names a line and a key, never a
+/// value). Works without a running engine. Free with `wgm_free`. NULL only if `config` is NULL or
+/// allocation failed.
 ///
 /// # Safety
 ///
@@ -456,7 +457,7 @@ mod tests {
     #[test]
     fn the_summary_reports_errors_as_json() {
         // SAFETY: literals with a terminator.
-        let value = take(unsafe { wgm_spoke_summary(c"[Interface]\nDNS = 1.1.1.1\n".as_ptr()) });
+        let value = take(unsafe { wgm_spoke_summary(c"[Interface]\nDNS = 192.0.2.53\n".as_ptr()) });
         assert_eq!(value["code"], Code::InvalidConfig as i32);
         assert_eq!(value["error"], "line 2: unsupported key DNS in [Interface]");
         // SAFETY: NULL.

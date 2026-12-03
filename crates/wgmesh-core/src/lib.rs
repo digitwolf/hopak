@@ -16,11 +16,13 @@
 //! | Learn what a backend can do | [`BackendCaps`] |
 //! | Compute what a node must configure | [`build_netmap`], or a [`NetmapBuilder`] that is kept |
 //! | Read the result | [`Netmap`], [`Device`], [`Peer`], [`Route`], [`Relay`], [`NetmapPolicy`] |
+//! | Tell which spokes use this gateway as their internet exit | [`Netmap::exits`], [`ExitSpoke`] |
 //! | Tell what a peer entry stands for | [`PeerKind`], [`MemberPeer`], [`SpokePeer`], [`Access`] |
 //! | Bring a device from one netmap to the next | [`diff`] |
 //! | Start beside a device that outlived the agent | [`prune`], then [`diff`] without an old netmap |
 //! | Keep a device in step when an `apply` fails | [`DeviceSync`] |
 //! | Judge a candidate address before it is used | [`sanitise`] |
+//! | Judge a destination of the internet exit, or a resolver | [`exit_forwards_to`], [`EXIT_BLOCKED_V4`] |
 //! | Carry a prefix | [`IpNet`] |
 //! | Pass time and randomness in | [`Mono`], [`Seed`]; wall-clock time is `WallTime` of `wgmesh-proto` |
 //! | Speak a control, enrolment or sync stream | [`control::ControlClient`], with [`control::ClientConfig`] |
@@ -66,6 +68,8 @@
 //! - **The filter** gets the compiled policy ([`Netmap::policy`]) and what each peer entry stands for.
 //!   The implicit infrastructure rules of section 8.1 and the pins of section 6.4 are added by the filter
 //!   generator.
+//! - **The internet exit** (row 138): the netmap lists the exit spokes ([`Netmap::exits`]) and never an
+//!   interface. Which interface is the uplink is a question about the host, which its adapter answers.
 //! - **A newcomer before its first roster** has no netmap from here: its one or two peers come from its
 //!   join token, in the join flow.
 //!
@@ -75,7 +79,8 @@
 //!   draws randomness, and it does not depend on tokio. Monotonic time, wall-clock time and seeds are
 //!   function inputs, so the same inputs give the same outputs on every platform and in the simulator.
 //! - **Deterministic.** Peers are in the order of their keys, allowed addresses in rising order, relays
-//!   and routes in the order of the roster. No output depends on a hasher's seed.
+//!   and routes in the order of the roster, exit spokes in the order of their node ids. No output depends
+//!   on a hasher's seed.
 //! - **Panic-free and unsafe-free.** Every function returns a value or a typed error.
 //! - **No authority of its own.** Who is a member, whose record is live, whether a spoke may be installed
 //!   and whether the roster is fresh are asked of `wgmesh-trust`; who may talk to whom is asked of
@@ -195,6 +200,7 @@ mod backend;
 mod candidate;
 mod diff;
 mod error;
+mod exit;
 mod net;
 mod netmap;
 mod sync;
@@ -204,10 +210,11 @@ pub use backend::{BackendCaps, DeviceId, DeviceSpec, PeerOp, PeerStats, WgBacken
 pub use candidate::sanitise;
 pub use diff::{diff, prune};
 pub use error::{CandidateError, IpNetError, NetmapError, WgError};
+pub use exit::{EXIT_BLOCKED_V4, exit_forwards_to};
 pub use net::IpNet;
 pub use netmap::{
-    Access, Device, KEEPALIVE_S, Keepalive, MemberPeer, Netmap, NetmapBuilder, NetmapPolicy, Peer, PeerKind,
-    Relay, Route, SpokePeer, build_netmap,
+    Access, Device, ExitSpoke, KEEPALIVE_S, Keepalive, MemberPeer, Netmap, NetmapBuilder, NetmapPolicy, Peer,
+    PeerKind, Relay, Route, SpokePeer, build_netmap,
 };
 pub use sync::DeviceSync;
 pub use time::{Mono, Seed};

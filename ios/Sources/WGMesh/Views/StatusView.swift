@@ -198,6 +198,8 @@ private struct HubCard: View {
             footer: model.profile == nil ? nil
                 : "This device connects to your hub’s gateway, as with the WireGuard app. Other devices in your "
                     + "mesh are reachable only where the hub forwards to them."
+                    + (model.profileFacts?.fullTunnel == true
+                        ? " Your internet traffic goes through the hub too (the internet exit)." : "")
         ) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Image(systemName: "server.rack")

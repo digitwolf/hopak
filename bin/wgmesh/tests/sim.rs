@@ -1,14 +1,16 @@
 //! The in-process simulation of the join (DESIGN.md sections 3.4, 4.2, 4.6, 13.6 and 14; decision-log rows
-//! 103, 106, 107 and 114 to 117): the real command line, two real agents and the real coordinator, which had
-//! each been tested against stand-ins of the others, meet on one paused clock and one seed. The hub runs the
-//! coordinator and an agent without devices; the newcomer `box2` runs an agent without devices whose TCP
-//! control streams cross a simulated network that lets through what both WireGuard devices would, by the
-//! plans the two agents show in their status, with WireGuard's handshake pacing, and that refuses them
-//! while the coordinator holds no listener (`sim/net.rs`). The two agents also gossip and sync with each
-//! other: their in-band sockets and sync ports sit on a simulated peer network judged the same way
-//! (`sim/peers.rs`, DESIGN.md sections 4.3 and 10.3, decision-log rows 129 to 131). `wgmesh admin init`,
-//! `admin invite`, `join`, `admin confirm`, `admin spoke add` and `admin revoke` run in process, as the owner
-//! would type them.
+//! 103, 106, 107 and 114 to 117) and of the internet exit (sections 9.1 and 9.2, row 138): the real command
+//! line, two real agents and the real coordinator, which had each been tested against stand-ins of the
+//! others, meet on one paused clock and one seed. The hub runs the coordinator and an agent without devices;
+//! the newcomer `box2` runs an agent without devices whose TCP control streams cross a simulated network that
+//! lets through what both WireGuard devices would, by the plans the two agents show in their status, with
+//! WireGuard's handshake pacing, and that refuses them while the coordinator holds no listener
+//! (`sim/net.rs`). The two agents also gossip and sync with each other: their in-band sockets and sync ports
+//! sit on a simulated peer network judged the same way (`sim/peers.rs`, DESIGN.md sections 4.3 and 10.3,
+//! decision-log rows 129 to 131). `wgmesh admin init`, `admin invite`, `join`, `admin confirm`,
+//! `admin device add` (also with `--exit`), `admin device exit` and `admin revoke` run in process, as the
+//! owner would type them. Each agent is given its uplinks, the interfaces of a default route it has none to
+//! read from, and reads them only while it plans an exit.
 //!
 //! Every scenario runs three times: twice with one seed, whose traces must agree byte for byte, keys,
 //! fingerprints and wall-clock times included, and once with another seed, which changes the keys and,
@@ -25,7 +27,11 @@
 //! acknowledges and forwards to nobody, which reaches box2 from the hub's agent by gossip and peer sync
 //! within 60 s (M2 exit criterion 7); and a box2 whose side claims a roster it cannot deliver, which makes
 //! the hub's agent sync a few times and no more, also when it takes each claim back while the sync it
-//! caused runs. A join that nothing confirmed
+//! caused runs; and the internet exit, where a device added with `--exit` gets a configuration that routes
+//! everything into the tunnel and one added without it never becomes an exit, the hub, its gateway, alone
+//! plans the exit, through uplinks that follow a moved default route within a tick, and `device exit off`
+//! and `on` withdraw and grant it again without changing a peer, while either one, given the value the
+//! roster holds, signs nothing. A join that nothing confirmed
 //! (too late, restarted before any `Enrol`, revoked) reaches its deadline, the lapse plus the coordinator's
 //! 24 h and an hour for the clocks, and, since its agent cannot tell that nobody confirmed it, fails at the
 //! end of a last call of five minutes of attempts (row 120); the scenarios reach it by stepping every wall
@@ -64,7 +70,7 @@ mod trace;
 mod world;
 
 use std::future::Future;
-use std::net::SocketAddrV6;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -73,7 +79,7 @@ use wgmesh::coord::CoordClient;
 use wgmesh::roster::Base;
 use wgmesh_proto::frame;
 use wgmesh_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
-use wgmesh_proto::{JoinToken, MeshId, NodeId, WallTime};
+use wgmesh_proto::{JoinToken, MeshId, NodeId, Ula, WallTime};
 use wgmesh_trust::{
     Anchor, AuthoritySecretKey, Batch, EnrolFingerprint, IdentitySecretKey, Passphrase, TrustState,
 };
@@ -81,7 +87,7 @@ use wgmeshd::REDEMPTION_HOLD;
 use zeroize::Zeroizing;
 
 use crate::net::{AckLoss, PeerKind, REKEY_JITTER_MS, REKEY_TIMEOUT_MS};
-use crate::node::WATCH_MS;
+use crate::node::{UPLINK, WATCH_MS};
 use crate::seed::Drawer;
 use crate::trace::{Event, Output, render, render_commands, render_shape};
 use crate::world::{CONTROL_PORT, NAME, Options, STEP, World, holds_address, peers_of, within, within_for};
@@ -1648,8 +1654,10 @@ async fn withheld(seed: u64) -> Run {
     world.trace.record(
         "test: from now on the coordinator acknowledges every roster above 4 and forwards it to nobody",
     );
-    // The owner revokes the spoke half a minute later: past the 10 s an agent waits after a sync before the
-    // next with the same peer (decision-log row 129), so the hub's Head makes box2 sync at once.
+    // The owner revokes the spoke half a minute later. box2 has not synced with the hub's agent yet (its
+    // datagrams waited while `spoke add` ran, and it took roster 4 from the coordinator), and half a minute
+    // is past the 10 s an agent waits after a sync before the next with the same peer (decision-log row
+    // 129) in any case, so the hub's Head makes box2 sync at once.
     tokio::time::sleep(REVOKE_LATER).await;
     let served = gossip_peer(&world.hub.status().await, 2)["syncs_in"]
         .as_u64()
@@ -1914,4 +1922,508 @@ async fn claiming(seed: u64, take_back: bool) -> Run {
         trace,
         switch_ms: None,
     }
+}
+
+// 12. The internet exit (DESIGN.md sections 9.1 and 9.2, decision-log row 138).
+
+/// The resolver a device with the internet exit asks for names.
+const RESOLVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
+/// The uplink to which the hub's default route moves, and from which it moves back.
+const MOVED_UPLINK: &str = "wlan0";
+/// How soon a gateway takes a moved uplink: at its next build, at most one tick of the agent away (ISSUES
+/// #81).
+const UPLINK_BOUND: Duration = Duration::from_secs(AGENT_TICK_S + 1);
+/// The flags a gateway's roles want, with or without an exit spoke: those of its own two interfaces. The
+/// uplink's flag is no part of them (`exit` holds it).
+const GATEWAY_FLAGS: [&str; 4] = [
+    "net.ipv4.conf.wgm0.forwarding",
+    "net.ipv4.conf.wgm-gw0.forwarding",
+    "net.ipv6.conf.wgm0.force_forwarding",
+    "net.ipv6.conf.wgm-gw0.force_forwarding",
+];
+
+#[test]
+fn a_device_granted_the_exit_gets_a_full_tunnel_profile_and_its_gateway_alone_plans_the_exit() {
+    check("exit", Other::KeysOnly, exit);
+}
+
+/// The internet exit on the hub, the gateway of the devices, with box2 a member (DESIGN.md sections 9.1 and
+/// 9.2, decision-log row 138): `device add phone-plain`, a device of the mesh alone, and `device add phone
+/// --exit --dns 192.0.2.53`, each with its configuration; the hub plans the exit for the phone alone, with
+/// the uplinks it is given, and follows its default route as it moves; `device exit phone off` and `on`
+/// again withdraw and grant it, and each, given the value the roster holds, signs nothing. box2 never plans
+/// an exit, and no peer of either agent holds a default route.
+async fn exit(seed: u64) -> Run {
+    let (world, token) = gossiping(seed).await;
+    no_exit_yet(&world).await;
+    let mesh = mesh_prefixes(&world).await;
+    plain_device_added(&world, &mesh).await;
+    let (phone, peers) = exit_device_added(&world, &mesh).await;
+    uplinks_move(&world, &phone, &peers).await;
+    exit_off(&world, &mesh, &peers).await;
+    exit_on(&world, &mesh, &phone, &peers).await;
+    let trace = world.finish(&token).await;
+    Run {
+        trace,
+        switch_ms: None,
+    }
+}
+
+/// A device as the roster in the coordinator's store, the signed one, names it: its node id, its app
+/// addresses by the roster's address plan, and its grant of the internet exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stored {
+    node: NodeId,
+    v4: Ipv4Addr,
+    v6: Ipv6Addr,
+    exit: bool,
+}
+
+/// Device `name` as the roster in the coordinator's store names it.
+fn stored(world: &World, name: &str) -> Stored {
+    let snapshot = world.coord.as_ref().unwrap().snapshot();
+    let roster = snapshot.state().unwrap().roster().unwrap().object();
+    let spoke = roster
+        .spoke_by_name(name)
+        .unwrap_or_else(|| panic!("the store's roster lists no device {name:?}"));
+    let (v4, v6) = roster.address_plan().app(spoke.node_id()).unwrap();
+    Stored {
+        node: spoke.node_id(),
+        v4,
+        v6,
+        exit: spoke.exit(),
+    }
+}
+
+/// The mesh's two prefixes as the `AllowedIPs` of a device of the mesh alone names them: the IPv4 prefix
+/// of the hub's roster and the app prefix of the mesh id in the coordinator's store.
+async fn mesh_prefixes(world: &World) -> String {
+    let hub = world.hub.status().await;
+    let mesh = world.coord.as_ref().unwrap().snapshot().mesh_id().unwrap();
+    format!(
+        "{}, {}",
+        hub["roster"]["mesh4"].as_str().unwrap(),
+        Ula::from_mesh_id(&mesh).app_prefix()
+    )
+}
+
+/// Waits until the hub's status `matches`, looking every 100 ms, for at most `limit`.
+async fn hub_until(world: &World, what: &str, limit: Duration, matches: impl Fn(&Value) -> bool) -> Value {
+    within_for(what, limit, async {
+        loop {
+            let status = world.hub.status().await;
+            if matches(&status) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(WATCH_MS)).await;
+        }
+    })
+    .await
+}
+
+/// The `exit` object of an agent without devices that plans no internet exit: no exit spoke, so nothing is
+/// read or given, and `flags` is null without devices (DESIGN.md section 9.2).
+fn no_exit() -> Value {
+    serde_json::json!({
+        "spokes": [],
+        "uplinks": null,
+        "uplinks_from": null,
+        "uplinks_error": null,
+        "flags": null,
+    })
+}
+
+/// The `exit` object of the hub, an agent without devices, with `phone` its one exit spoke and `uplinks` the
+/// uplinks it was given.
+fn exit_through(phone: &Stored, uplinks: &[&str]) -> Value {
+    serde_json::json!({
+        "spokes": [{
+            "node_id": u16::from(phone.node),
+            "name": "phone",
+            "v4": phone.v4.to_string(),
+            "v6": phone.v6.to_string(),
+        }],
+        "uplinks": uplinks,
+        "uplinks_from": "given",
+        "uplinks_error": null,
+        "flags": null,
+    })
+}
+
+/// Asserts that `who`, by its `status`, plans no internet exit: its `exit` object is [`no_exit`], and
+/// `uplinks`, `uplinks_from` and `uplinks_error` are there, each null, not left out.
+fn plans_no_exit(who: &str, status: &Value) {
+    let exit = status["exit"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{who} shows no exit object: {status}"));
+    for key in ["uplinks", "uplinks_from", "uplinks_error"] {
+        assert_eq!(exit.get(key), Some(&Value::Null), "{who}: {key}: {status}");
+    }
+    assert_eq!(status["exit"], no_exit(), "{who}: {status}");
+}
+
+/// The entry of `status["spokes"]` for the device named `name`.
+fn spoke_named<'a>(status: &'a Value, name: &str) -> &'a Value {
+    status["spokes"]
+        .as_array()
+        .and_then(|spokes| spokes.iter().find(|spoke| spoke["name"] == name))
+        .unwrap_or_else(|| panic!("no device {name:?} in {status}"))
+}
+
+/// Asserts that `who`'s `status` shows device `name` with the grant `exit` of the roster it holds.
+fn shows_grant(who: &str, status: &Value, name: &str, exit: bool) {
+    assert_eq!(spoke_named(status, name)["exit"], exit, "{who}: {name}: {status}");
+}
+
+/// The netmap peers in `status` that hold a default route: none, since the exit is the gateway's
+/// forwarding, never a route of the mesh (DESIGN.md section 9.2).
+fn default_routes(status: &Value) -> Vec<&Value> {
+    status["netmap"]["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|peer| {
+            peer["allowed_ips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ips| ips == "0.0.0.0/0" || ips == "::/0")
+        })
+        .collect()
+}
+
+/// The configuration that `device add` printed in `text`: its lines from `[Interface]` to
+/// `PersistentKeepalive`.
+fn profile(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().skip_while(|line| *line != "[Interface]").collect();
+    let end = lines
+        .iter()
+        .position(|line| line.starts_with("PersistentKeepalive = "))
+        .unwrap_or_else(|| panic!("no configuration in:\n{}", without_keys(text)));
+    lines[..=end].to_vec()
+}
+
+/// The value of the line `key = value` of `profile`, and where it stands.
+fn profile_line<'a>(profile: &[&'a str], key: &str) -> Option<(usize, &'a str)> {
+    let head = format!("{key} = ");
+    profile
+        .iter()
+        .enumerate()
+        .find_map(|(at, line)| line.strip_prefix(head.as_str()).map(|value| (at, value)))
+}
+
+/// The output of `device add` without its keys: its lines that are no QR code and name no `Key`, which a
+/// failure may show.
+fn without_keys(text: &str) -> String {
+    text.lines()
+        .filter(|line| (line.contains(": ") || line.contains(" = ")) && !line.contains("Key"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Asserts that each of `lines` is a whole line of `text`, in this order.
+fn in_order(text: &str, lines: &[&str]) {
+    let mut from = 0;
+    for line in lines {
+        let at = text
+            .lines()
+            .skip(from)
+            .position(|written| written == *line)
+            .unwrap_or_else(|| panic!("{line:?} not after line {from} of:\n{text}"));
+        from += at + 1;
+    }
+}
+
+/// Waits until box2 holds roster `serial`, which the coordinator holds, and no sync runs: the next signing
+/// command finds box2's `Head` of it and runs without `--force` (DESIGN.md section 4.6, ISSUES #53).
+async fn settled(world: &World, serial: u64) {
+    box2_until(world, &format!("box2 at roster {serial}"), STEP, |status| {
+        status["roster"]["serial"] == serial
+    })
+    .await;
+    assert_eq!(world.coordinator_serial(), serial);
+    syncs_over(world).await;
+}
+
+/// Before any grant, neither agent plans an exit, and the hub's roles want the flags of its own interfaces.
+async fn no_exit_yet(world: &World) {
+    let hub = world.hub.status().await;
+    assert_eq!(hub["roster"]["serial"], 3, "{hub}");
+    plans_no_exit("hub", &hub);
+    assert_eq!(
+        hub["forwarding"]["wanted"],
+        serde_json::json!(GATEWAY_FLAGS),
+        "{hub}"
+    );
+    let box2 = world.box2().status().await;
+    plans_no_exit("box2", &box2);
+    assert_eq!(box2["forwarding"]["wanted"], serde_json::json!([]), "{box2}");
+    world.trace.record("test: neither agent plans an internet exit");
+}
+
+/// `device add phone-plain`, without `--exit`: roster 4, a configuration of eleven lines that routes the
+/// mesh's prefixes alone and names no resolver, and a device the hub installs and never makes an exit.
+async fn plain_device_added(world: &World, mesh: &str) {
+    let (text, done) = world.spoke_add("phone-plain").await;
+    done.unwrap_or_else(|error| panic!("device add failed: {error:#}\n{}", without_keys(&text)));
+    let shown = without_keys(&text);
+    in_order(
+        &text,
+        &[
+            "signed: roster 4",
+            "agent: holds roster 4",
+            "coordinator: holds roster 4",
+        ],
+    );
+    let config = profile(&text);
+    assert_eq!(config.len(), 11, "{shown}");
+    assert_eq!(profile_line(&config, "AllowedIPs").unwrap().1, mesh, "{shown}");
+    assert_eq!(profile_line(&config, "DNS"), None, "{shown}");
+    // The key lines are left out: a key is random Base64, which holds "/0" about once in 4096 places.
+    assert!(
+        config
+            .iter()
+            .filter(|line| !line.contains("Key = "))
+            .all(|line| !line.contains("/0")),
+        "{shown}"
+    );
+    assert!(!text.contains("internet"), "{shown}");
+    settled(world, 4).await;
+    assert!(!stored(world, "phone-plain").exit);
+
+    let hub = hub_until(world, "phone-plain installed on the hub", STEP, |status| {
+        spoke_named(status, "phone-plain")["installed"] == true
+    })
+    .await;
+    shows_grant("hub", &hub, "phone-plain", false);
+    plans_no_exit("hub", &hub);
+    let box2 = world.box2().status().await;
+    shows_grant("box2", &box2, "phone-plain", false);
+    plans_no_exit("box2", &box2);
+    world
+        .trace
+        .record("test: phone-plain, added without --exit, is installed on the hub and is no exit");
+}
+
+/// `device add phone --exit --dns 192.0.2.53`: roster 5, a configuration of twelve lines that routes
+/// everything into the tunnel and names the resolver, and the grant, signed. The hub, its gateway, plans the
+/// exit for the phone alone through the uplink it is given, and its peer of the phone holds the phone's
+/// addresses alone; box2, a member, holds the grant and plans no exit. The phone, and the hub's netmap
+/// peers, which no grant changes.
+async fn exit_device_added(world: &World, mesh: &str) -> (Stored, Value) {
+    let (text, done) = world.spoke_add_with("phone", true, &[RESOLVER]).await;
+    done.unwrap_or_else(|error| panic!("device add failed: {error:#}\n{}", without_keys(&text)));
+    let shown = without_keys(&text);
+    in_order(
+        &text,
+        &[
+            "signed: roster 5",
+            "agent: holds roster 5",
+            "coordinator: holds roster 5",
+            "it reaches the internet through hub, IPv4 only, and asks 192.0.2.53 for names",
+        ],
+    );
+    let config = profile(&text);
+    assert_eq!(config.len(), 12, "{shown}");
+    let (address, _) = profile_line(&config, "Address").unwrap();
+    let (dns, resolvers) = profile_line(&config, "DNS").unwrap();
+    let (mtu, _) = profile_line(&config, "MTU").unwrap();
+    assert_eq!(resolvers, "192.0.2.53", "{shown}");
+    assert!(address < dns && dns < mtu, "{shown}");
+    assert_eq!(
+        profile_line(&config, "AllowedIPs").unwrap().1,
+        format!("{mesh}, 0.0.0.0/0, ::/0"),
+        "{shown}"
+    );
+    settled(world, 5).await;
+    let phone = stored(world, "phone");
+    assert!(phone.exit, "{phone:?}");
+    assert!(!stored(world, "phone-plain").exit);
+
+    // The hub takes the phone's preshared key after the roster: the exit follows once it is installed.
+    let wanted = exit_through(&phone, &[UPLINK]);
+    let hub = hub_until(world, "the hub plans the exit", STEP, |status| {
+        status["exit"] == wanted
+    })
+    .await;
+    for (name, exit) in [("phone", true), ("phone-plain", false)] {
+        assert_eq!(spoke_named(&hub, name)["installed"], true, "{name}: {hub}");
+        shows_grant("hub", &hub, name, exit);
+    }
+    assert_eq!(
+        hub["forwarding"]["wanted"],
+        serde_json::json!(GATEWAY_FLAGS),
+        "{hub}"
+    );
+    let to_phone: Vec<&Value> = peers_of(&hub, phone.node)
+        .into_iter()
+        .filter(|peer| peer["device"] == "wgm-gw0")
+        .collect();
+    assert_eq!(to_phone.len(), 1, "{hub}");
+    assert_eq!(
+        to_phone[0]["allowed_ips"],
+        serde_json::json!([format!("{}/32", phone.v4), format!("{}/128", phone.v6)]),
+        "{hub}"
+    );
+    let box2 = world.box2().status().await;
+    plans_no_exit("box2", &box2);
+    shows_grant("box2", &box2, "phone", true);
+    shows_grant("box2", &box2, "phone-plain", false);
+    // box2 reaches the phone through the hub, by the phone's two addresses.
+    let to_hub = peers_of(&box2, NodeId::try_from(1_u16).unwrap());
+    assert_eq!(to_hub.len(), 1, "{box2}");
+    let allowed = to_hub[0]["allowed_ips"].as_array().unwrap();
+    for address in [format!("{}/32", phone.v4), format!("{}/128", phone.v6)] {
+        assert!(
+            allowed.contains(&Value::from(address.as_str())),
+            "{address}: {box2}"
+        );
+    }
+    for (who, status) in [("hub", &hub), ("box2", &box2)] {
+        let routes = default_routes(status);
+        assert!(routes.is_empty(), "{who}: {routes:?}");
+    }
+    world.trace.record(format!(
+        "test: the hub plans the exit for phone alone, through [{UPLINK}] as given; box2 holds the grant \
+         and plans none"
+    ));
+    (phone, hub["netmap"]["peers"].clone())
+}
+
+/// The hub's default route moves to [`MOVED_UPLINK`], then away, then back: each time the hub takes the
+/// uplinks it is given at its next build, within a tick of its agent, and nothing else changes.
+async fn uplinks_move(world: &World, phone: &Stored, peers: &Value) {
+    for uplinks in [&[MOVED_UPLINK][..], &[], &[UPLINK]] {
+        world.hub.set_uplinks(uplinks);
+        let wanted = exit_through(phone, uplinks);
+        let hub = hub_until(world, "the hub takes the moved uplink", UPLINK_BOUND, |status| {
+            status["exit"] == wanted
+        })
+        .await;
+        assert_eq!(&hub["netmap"]["peers"], peers, "{hub}");
+        assert_eq!(
+            hub["forwarding"]["wanted"],
+            serde_json::json!(GATEWAY_FLAGS),
+            "{hub}"
+        );
+        plans_no_exit("box2", &world.box2().status().await);
+        world.trace.record(format!(
+            "test: the hub's exit takes the uplinks [{}] within a tick",
+            uplinks.join(" ")
+        ));
+    }
+}
+
+/// `device exit phone off`: roster 6 withdraws the grant, the output names the lines to change back, and
+/// the hub plans no exit, with the netmap peers of roster 5; `off` again prints that the phone does not
+/// have the exit and signs nothing.
+async fn exit_off(world: &World, mesh: &str, peers: &Value) {
+    let (output, done) = world.device_exit("phone", false, &[]).await;
+    done.unwrap_or_else(|error| panic!("device exit failed: {error:#}\n{}", output.text()));
+    let node = u16::from(stored(world, "phone").node);
+    let restore = format!("  in [Peer]:       AllowedIPs = {mesh}");
+    in_order(
+        &output.text(),
+        &[
+            "signed: roster 6",
+            "agent: holds roster 6",
+            &format!("device \"phone\" (node {node}): internet exit off"),
+            "coordinator: holds roster 6",
+            "  in [Interface]:  remove the DNS line",
+            &restore,
+        ],
+    );
+    settled(world, 6).await;
+    assert!(!stored(world, "phone").exit);
+    let hub = hub_until(world, "the hub plans no exit", STEP, |status| {
+        status["exit"] == no_exit()
+    })
+    .await;
+    plans_no_exit("hub", &hub);
+    shows_grant("hub", &hub, "phone", false);
+    shows_grant("hub", &hub, "phone-plain", false);
+    assert_eq!(spoke_named(&hub, "phone")["installed"], true, "{hub}");
+    assert_eq!(&hub["netmap"]["peers"], peers, "{hub}");
+    assert_eq!(
+        hub["forwarding"]["wanted"],
+        serde_json::json!(GATEWAY_FLAGS),
+        "{hub}"
+    );
+    let box2 = world.box2().status().await;
+    plans_no_exit("box2", &box2);
+    shows_grant("box2", &box2, "phone", false);
+    world
+        .trace
+        .record("test: roster 6 withdraws the exit: neither agent plans one, and no peer changed");
+
+    let (output, done) = world.device_exit("phone", false, &[]).await;
+    done.unwrap_or_else(|error| panic!("device exit failed: {error:#}\n{}", output.text()));
+    let text = output.text();
+    in_order(
+        &text,
+        &["\"phone\" does not have the internet exit: nothing to sign"],
+    );
+    assert!(!text.contains("signed:"), "{text}");
+    assert_eq!(serials(world).await, (6, 6));
+    plans_no_exit("hub", &world.hub.status().await);
+    world
+        .trace
+        .record("test: off again signs nothing; both hold roster 6");
+}
+
+/// `device exit phone on --dns 192.0.2.53`: roster 7 grants the exit again, the output names the lines to
+/// set, and the hub plans the exit for the phone again, with the netmap peers of roster 5; `on` again
+/// prints that the roster holds the grant and signs nothing.
+async fn exit_on(world: &World, mesh: &str, phone: &Stored, peers: &Value) {
+    let (output, done) = world.device_exit("phone", true, &[RESOLVER]).await;
+    done.unwrap_or_else(|error| panic!("device exit failed: {error:#}\n{}", output.text()));
+    let set = format!("  in [Peer]:       AllowedIPs = {mesh}, 0.0.0.0/0, ::/0");
+    in_order(
+        &output.text(),
+        &[
+            "signed: roster 7",
+            "agent: holds roster 7",
+            &format!(
+                "device \"phone\" (node {}): internet exit on, through \"hub\"",
+                u16::from(phone.node)
+            ),
+            "coordinator: holds roster 7",
+            "  in [Interface]:  DNS = 192.0.2.53",
+            &set,
+        ],
+    );
+    settled(world, 7).await;
+    assert_eq!(stored(world, "phone"), *phone);
+    let wanted = exit_through(phone, &[UPLINK]);
+    let hub = hub_until(world, "the hub plans the exit again", STEP, |status| {
+        status["exit"] == wanted
+    })
+    .await;
+    shows_grant("hub", &hub, "phone", true);
+    shows_grant("hub", &hub, "phone-plain", false);
+    assert_eq!(&hub["netmap"]["peers"], peers, "{hub}");
+    let box2 = world.box2().status().await;
+    plans_no_exit("box2", &box2);
+    shows_grant("box2", &box2, "phone", true);
+    for (who, status) in [("hub", &hub), ("box2", &box2)] {
+        let routes = default_routes(status);
+        assert!(routes.is_empty(), "{who}: {routes:?}");
+    }
+    world
+        .trace
+        .record("test: roster 7 grants the exit again: the hub plans it for phone, and no peer changed");
+
+    let (output, done) = world.device_exit("phone", true, &[RESOLVER]).await;
+    done.unwrap_or_else(|error| panic!("device exit failed: {error:#}\n{}", output.text()));
+    let text = output.text();
+    in_order(
+        &text,
+        &["device \"phone\": internet exit already on in roster 7: nothing to sign"],
+    );
+    assert!(!text.contains("signed:"), "{text}");
+    assert_eq!(serials(world).await, (7, 7));
+    assert_eq!(world.hub.status().await["exit"], wanted);
+    world
+        .trace
+        .record("test: on again signs nothing; both hold roster 7");
 }

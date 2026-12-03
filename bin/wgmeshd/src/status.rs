@@ -1,5 +1,5 @@
 //! The status document the agent hands the command line (DESIGN.md section 15.5): what `wgmesh status
-//! --json` prints, and what `wgmesh status`, `spoke ls` and `doctor` read. It names keys by their public
+//! --json` prints, and what `wgmesh status`, `device ls` and `doctor` read. It names keys by their public
 //! halves and never holds a secret.
 
 use std::collections::BTreeMap;
@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use wgmesh_core::{DeviceId, Netmap, NetmapError, Peer, PeerKind, PeerStats, WgError};
-use wgmesh_host::{ForwardFlag, Forwarding};
+use wgmesh_host::{ForwardFlag, Forwarding, IfName, Uplinks};
 use wgmesh_proto::{MeshId, NodeId, RosterHash, Serial, WallTime, chain};
 use wgmesh_trust::{Psk, SpokeStanding, TrustState, Verified};
 
@@ -65,6 +65,8 @@ pub(crate) struct View<'a> {
     pub(crate) snapshots: Option<&'a Snapshots>,
     /// The forwarding flags.
     pub(crate) forwarding: ForwardingView<'a>,
+    /// The uplinks and their flags of the internet exit.
+    pub(crate) exit: ExitView<'a>,
     /// Signed objects refused since start, from the network and the admin socket.
     pub(crate) refused: u64,
     /// The same, by where they came from.
@@ -90,6 +92,81 @@ pub(crate) struct ForwardingView<'a> {
     pub(crate) host: Option<&'a Forwarding>,
     /// When the agent last found one reset behind it.
     pub(crate) last_reset_at: Option<WallTime>,
+}
+
+/// What the status shows of the internet exit beside the netmap's exit spokes (DESIGN.md section 9.2,
+/// decision-log row 138).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExitView<'a> {
+    /// The uplinks the last build of a netmap with an exit spoke was given or read; `None` while the netmap
+    /// lists none, as the agent then keeps none, and while it cannot know them.
+    pub(crate) uplinks: Option<&'a UplinkScan>,
+    /// What the host adapter keeps of the uplink flags, when the agent drives devices.
+    pub(crate) host: Option<&'a Uplinks>,
+}
+
+/// Where the uplinks of the internet exit came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UplinksFrom {
+    /// The host adapter read the interfaces of the default route.
+    Read,
+    /// The caller gave them ([`crate::Agent::with_uplinks`]).
+    Given,
+}
+
+impl UplinksFrom {
+    /// The source, as `status` names it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Given => "given",
+        }
+    }
+}
+
+/// The uplinks of the internet exit that the last build of a netmap with an exit spoke was given or read
+/// (DESIGN.md section 9.2, decision-log row 138).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UplinkScan {
+    /// The interfaces, in rising order: none without an IPv4 default route; `None` while no read has
+    /// succeeded.
+    pub(crate) names: Option<Vec<IfName>>,
+    /// Where they came from.
+    pub(crate) from: UplinksFrom,
+    /// Why the last read failed, with the whole chain; the names are then those of the read before.
+    pub(crate) error: Option<String>,
+}
+
+impl UplinkScan {
+    /// The names a caller gave.
+    pub(crate) const fn given(names: Vec<IfName>) -> Self {
+        Self {
+            names: Some(names),
+            from: UplinksFrom::Given,
+            error: None,
+        }
+    }
+
+    /// The names a reading of the default route found.
+    pub(crate) const fn read(names: Vec<IfName>) -> Self {
+        Self {
+            names: Some(names),
+            from: UplinksFrom::Read,
+            error: None,
+        }
+    }
+
+    /// A reading of the default route that failed with `error`, the whole chain, after `last`: the names
+    /// of the last reading that succeeded stay, and there are none before the first.
+    pub(crate) fn failed(last: Option<&Self>, error: String) -> Self {
+        Self {
+            names: last
+                .filter(|last| last.from == UplinksFrom::Read)
+                .and_then(|last| last.names.clone()),
+            from: UplinksFrom::Read,
+            error: Some(error),
+        }
+    }
 }
 
 /// When the agent last found a forwarding flag reset behind it (DESIGN.md section 6.7). The host adapter
@@ -284,6 +361,7 @@ pub(crate) fn render(view: &View<'_>) -> Value {
         },
         "apply_error": view.apply_error,
         "forwarding": forwarding(view),
+        "exit": exit(view),
         "devices": devices(view),
         "spokes": spokes(view),
         "refused": view.refused,
@@ -474,6 +552,53 @@ fn forwarding(view: &View<'_>) -> Value {
     })
 }
 
+/// The internet exit (DESIGN.md section 9.2, decision-log row 138), a contract with `wgmesh status` and
+/// `doctor`:
+///
+/// - `spokes`: the exit spokes of the netmap, the installed spokes of this gateway with the grant, in node
+///   order, with their app addresses (`v4`, `v6`); `[]` on every other node, and an agent without devices
+///   shows them too.
+/// - While there is one: `uplinks`, the interfaces whose IPv4 forwarding flag the exit wants, `[]` without
+///   an IPv4 default route and null while no read has succeeded or nothing can be read; `uplinks_from`,
+///   `read` (the host adapter's reading of the default route) or `given` (a test's); `uplinks_error`, why
+///   the last read failed, with the names of the one before. Without an exit spoke all three are null:
+///   nothing is read.
+/// - `flags`, null for an agent without devices: the uplinks whose flag the agent owns (`owned`) and found on
+///   and leaves alone (`found_on`), what it could not read or write (`faults`), how often it found an owned
+///   flag reset behind it since start (`resets`), and whether table `inet wgmesh-exit` is loaded
+///   (`exit_table`).
+///
+/// `forwarding` keeps its lists: the uplink flags are only here.
+fn exit(view: &View<'_>) -> Value {
+    let exits = view.netmap.map(Netmap::exits).unwrap_or_default();
+    let spokes: Vec<Value> = exits
+        .iter()
+        .map(|spoke| {
+            json!({
+                "node_id": u16::from(spoke.node()),
+                "name": spoke_name(view, spoke.node()),
+                "v4": spoke.v4().to_string(),
+                "v6": spoke.v6().to_string(),
+            })
+        })
+        .collect();
+    let names = |names: &[IfName]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
+    let scan = view.exit.uplinks;
+    json!({
+        "spokes": spokes,
+        "uplinks": scan.and_then(|scan| scan.names.as_deref()).map(names),
+        "uplinks_from": scan.map(|scan| scan.from.as_str()),
+        "uplinks_error": scan.and_then(|scan| scan.error.as_deref()),
+        "flags": view.exit.host.map(|host| json!({
+            "owned": names(&host.owned().collect::<Vec<_>>()),
+            "found_on": names(&host.found_on().collect::<Vec<_>>()),
+            "faults": host.faults().map(|fault| chain(fault).to_string()).collect::<Vec<_>>(),
+            "resets": host.resets(),
+            "exit_table": host.exit_table_loaded(),
+        })),
+    })
+}
+
 /// The cache: whether a generation exists, which file holds it and the serial in it, how it stood at start,
 /// and why the last write failed, if it did.
 fn cache(status: &CacheStatus, file: Option<CacheFile>, write_error: Option<&str>) -> Value {
@@ -564,7 +689,9 @@ fn spoke_name(view: &View<'_>, node: NodeId) -> Option<String> {
     view.state?.spoke(node).map(|spoke| spoke.name().to_string())
 }
 
-/// Every spoke of the roster, with its expiry and whether this gateway holds its key.
+/// Every spoke of the roster, with its gateway's id and name, its expiry, whether this gateway holds its key
+/// and whether it has the internet exit (`exit`, DESIGN.md section 9.2, row 138): the roster's grant, which
+/// only its gateway acts on.
 fn spokes(view: &View<'_>) -> Value {
     let Some(state) = view.state else {
         return Value::Array(Vec::new());
@@ -585,6 +712,7 @@ fn spokes(view: &View<'_>) -> Value {
                 "node_id": u16::from(node),
                 "name": spoke.name().to_string(),
                 "gateway": u16::from(spoke.gateway()),
+                "gateway_name": member_name(view, spoke.gateway()),
                 "key": spoke.wg_key().to_string(),
                 "not_after": not_after,
                 "days_left": days_left,
@@ -598,6 +726,7 @@ fn spokes(view: &View<'_>) -> Value {
                 },
                 "psk_held": me == Some(spoke.gateway()) && view.psks.contains_key(&node),
                 "installed": gateway_peers.is_some_and(|device| device.peer_of(node).is_some()),
+                "exit": spoke.exit(),
             })
         })
         .collect();
@@ -607,6 +736,32 @@ fn spokes(view: &View<'_>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reading of the uplinks that fails keeps the names of the last one that succeeded, with the error,
+    /// for as long as the readings fail; before the first, and after names a caller gave, there are none
+    /// (DESIGN.md section 9.2, decision-log row 138).
+    #[test]
+    fn a_failed_reading_of_the_uplinks_keeps_the_names_the_last_one_found() {
+        let eth0 = vec![IfName::new("eth0").unwrap()];
+        let read = UplinkScan::read(eth0.clone());
+        let failed = UplinkScan::failed(Some(&read), "netlink".to_owned());
+        assert_eq!(failed.names.as_ref(), Some(&eth0));
+        assert_eq!(
+            (failed.from, failed.error.as_deref()),
+            (UplinksFrom::Read, Some("netlink"))
+        );
+        let again = UplinkScan::failed(Some(&failed), "netlink again".to_owned());
+        assert_eq!(again.names.as_ref(), Some(&eth0));
+        assert_eq!(again.error.as_deref(), Some("netlink again"));
+        assert_eq!(UplinkScan::failed(None, "netlink".to_owned()).names, None);
+        let given = UplinkScan::given(eth0.clone());
+        assert_eq!(UplinkScan::failed(Some(&given), "netlink".to_owned()).names, None);
+        assert_eq!(
+            UplinkScan::read(Vec::new()).names,
+            Some(Vec::new()),
+            "no default route"
+        );
+    }
 
     /// The stamp of `last_reset_at`: the time of the look whose count rose, kept until the count rises
     /// again.

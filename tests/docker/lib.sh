@@ -1,8 +1,13 @@
 # Shared by the Docker rig's scripts (tests/docker/README.md). Sourced, not run.
 #
-# Builds the release binaries, refuses a Docker daemon that is not rootless, brings the three containers up
-# and takes them down again on exit (KEEP=1 leaves them running and keeps the logs). The daemons run inside
-# the containers with their real paths, /var/lib and /run, as the units would place them.
+# Builds the release binaries, refuses a Docker daemon that is not rootless, brings the containers up and
+# takes them down again on exit (KEEP=1 leaves them running and keeps the logs). The daemons run inside the
+# containers with their real paths, /var/lib and /run, as the units would place them.
+#
+# A script may set, after sourcing this file and before rig_up:
+#   RIG_COMPOSE    the compose file (default compose.yaml beside this file; exit.sh uses exit.yaml);
+#   RIG_NODES      the nodes whose /var/log/wgmesh*.log rig_down keeps (default: hub box2 phone);
+#   RIG_LOGS_ROOT  the directory the log directory is made in (default: $TMPDIR, or /tmp).
 
 set -euo pipefail
 
@@ -16,7 +21,7 @@ fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
 skip() { echo "SKIP  $*"; }
 note() { echo "      $*"; }
 
-compose() { docker compose -f "$rig_dir/compose.yaml" "$@"; }
+compose() { docker compose -f "${RIG_COMPOSE:-$rig_dir/compose.yaml}" "$@"; }
 # on <node> <command...>: run a command in a node, standard input passed through.
 on() { local node=$1; shift; compose exec -T "$node" "$@"; }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
@@ -53,12 +58,13 @@ rig_logs=""
 rig_down() {
     local status=$?
     if [ -n "$rig_logs" ]; then
-        for node in hub box2 phone; do
+        for node in ${RIG_NODES:-hub box2 phone}; do
             on "$node" sh -c 'cat /var/log/wgmesh*.log 2>/dev/null' >"$rig_logs/$node.log" 2>/dev/null || true
         done
     fi
     if [ "${KEEP:-}" = 1 ]; then
-        echo "containers kept running (tests/docker: docker compose down); logs in $rig_logs"
+        echo "containers kept running (tests/docker: docker compose -f $(basename "${RIG_COMPOSE:-compose.yaml}")" \
+            "down); logs in $rig_logs"
     else
         compose down --volumes --remove-orphans --timeout 1 >/dev/null 2>&1 || true
         [ -n "$rig_logs" ] && rm -rf "$rig_logs"
@@ -71,7 +77,7 @@ rig_up() {
     rig_build
     compose down --volumes --remove-orphans --timeout 1 >/dev/null 2>&1 || true
     compose up --detach --build --quiet-pull >/dev/null
-    rig_logs=$(mktemp -d "${TMPDIR:-/tmp}/wgmesh-docker.XXXXXX")
+    rig_logs=$(mktemp -d "${RIG_LOGS_ROOT:-${TMPDIR:-/tmp}}/wgmesh-docker.XXXXXX")
     trap rig_down EXIT
 }
 

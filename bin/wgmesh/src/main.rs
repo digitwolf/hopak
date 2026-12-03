@@ -10,7 +10,7 @@ use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
-use wgmesh::args::{AdminCommand, Cli, Command, NodeCommand, PolicyCommand, SpokeCommand};
+use wgmesh::args::{AdminCommand, Cli, Command, NodeCommand, Paths, PolicyCommand, SpokeCommand};
 use wgmesh::runner::{self, Clock, Random, Runner, SystemConsole};
 use wgmesh::untrusted::printable;
 use wgmesh::{admin, dash, doctor, enrol, join, metrics, policy, status};
@@ -101,7 +101,7 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
             let document = status::fetch(&paths.agent_socket).await?;
             let facts = doctor::NodeFacts::from_status(&document);
             let ufw = wgmesh_host::read_ufw_status(std::path::Path::new("ufw")).await?;
-            let plan = doctor::setup_plan(args, &ufw, &facts.ufw_rules());
+            let plan = doctor::setup_plan(args, &ufw, &doctor::setup_rules(&facts).await);
             let interactive = std::io::stdin().is_terminal();
             let confirmed = doctor::confirm(&plan, args, interactive, &mut std::io::stdin().lock(), out)?;
             if confirmed {
@@ -111,37 +111,36 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
         // `main` hands the dashboard the runtime before it gets here.
         Command::Dash(_) => anyhow::bail!("wgmesh dash cannot run inside the runtime"),
         Command::Join(args) => join::join(paths, &args, &mut runner, out).await?,
-        Command::Admin(AdminCommand::Init(args)) => admin::init(paths, &args, &mut runner, out).await?,
-        Command::Admin(AdminCommand::Invite(args)) => enrol::invite(paths, &args, &mut runner, out).await?,
-        Command::Admin(AdminCommand::Confirm(args)) => {
-            enrol::confirm(paths, &args, &mut runner, out).await?;
-        }
-        Command::Admin(AdminCommand::Revoke(args)) => admin::revoke(paths, &args, &mut runner, out).await?,
-        Command::Admin(AdminCommand::Node(NodeCommand::Set(args))) => {
-            admin::node_set(paths, &args, &mut runner, out).await?;
-        }
-        Command::Admin(AdminCommand::Spoke(SpokeCommand::Add(args))) => {
-            admin::spoke_add(paths, &args, out).await?;
-        }
-        Command::Admin(AdminCommand::Spoke(SpokeCommand::Renew(args))) => {
-            admin::spoke_renew(paths, &args, out).await?;
-        }
-        Command::Admin(AdminCommand::Spoke(SpokeCommand::Rm(args))) => {
-            admin::spoke_rm(paths, &args, out).await?;
-        }
-        Command::Admin(AdminCommand::Spoke(SpokeCommand::Ls)) => {
-            let document = status::fetch(&paths.agent_socket).await?;
-            status::spokes(&document, out)?;
-        }
-        Command::Admin(AdminCommand::Policy(PolicyCommand::Check(args))) => {
-            policy::check(paths, &args, out).await?;
-        }
-        Command::Admin(AdminCommand::Policy(PolicyCommand::Plan(args))) => {
-            policy::plan(paths, &args, out).await?;
-        }
-        Command::Admin(AdminCommand::Policy(PolicyCommand::Apply(args))) => {
-            policy::apply(paths, &args, out).await?;
-        }
+        Command::Admin(command) => admin_command(paths, command, &mut runner, out).await?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Runs one of the commands that change the mesh.
+async fn admin_command(
+    paths: &Paths,
+    command: AdminCommand,
+    runner: &mut Runner<'_>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    match command {
+        AdminCommand::Init(args) => admin::init(paths, &args, runner, out).await,
+        AdminCommand::Invite(args) => enrol::invite(paths, &args, runner, out).await,
+        AdminCommand::Confirm(args) => enrol::confirm(paths, &args, runner, out).await,
+        AdminCommand::Revoke(args) => admin::revoke(paths, &args, runner, out).await,
+        AdminCommand::Node(NodeCommand::Set(args)) => admin::node_set(paths, &args, runner, out).await,
+        AdminCommand::Spoke(SpokeCommand::Add(args)) => admin::spoke_add(paths, &args, out).await,
+        AdminCommand::Spoke(SpokeCommand::Renew(args)) => admin::spoke_renew(paths, &args, out).await,
+        AdminCommand::Spoke(SpokeCommand::Rm(args)) => admin::spoke_rm(paths, &args, out).await,
+        AdminCommand::Spoke(SpokeCommand::Exit(args)) => {
+            Box::pin(admin::spoke_exit(paths, &args, runner, out)).await
+        }
+        AdminCommand::Spoke(SpokeCommand::Ls) => {
+            let document = status::fetch(&paths.agent_socket).await?;
+            status::spokes(&document, out)
+        }
+        AdminCommand::Policy(PolicyCommand::Check(args)) => policy::check(paths, &args, out).await,
+        AdminCommand::Policy(PolicyCommand::Plan(args)) => policy::plan(paths, &args, out).await,
+        AdminCommand::Policy(PolicyCommand::Apply(args)) => policy::apply(paths, &args, out).await,
+    }
 }

@@ -135,7 +135,7 @@ async fn run(
     nft: Nft,
     cli_uid: u32,
 ) -> Result<(), AgentError> {
-    let devices = Devices::open(nft)?;
+    let devices = Devices::open(nft, &StateDir::new(&config.state_dir))?;
     let agent = Agent::new(files, &config, Some(devices));
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir).map_err(|source| AgentError::Bind {
@@ -166,7 +166,8 @@ async fn run(
         std::env::var_os("WATCHDOG_PID").as_deref(),
         std::process::id(),
     );
-    let agent = agent.run(inbox, stopped, notifier, watchdog).await;
+    // The driver's future holds the agent for the life of the process: on the heap, not on this stack.
+    let agent = Box::pin(agent.run(inbox, stopped, notifier, watchdog)).await;
     stop.send_replace(true);
     signals.abort();
     if tokio::time::timeout(SHUTDOWN_GRACE, accept).await.is_err() {

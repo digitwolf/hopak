@@ -11,8 +11,9 @@ use wgmesh_trust::Signed;
 
 use crate::state::NodeKeys;
 
-/// The capability of this version (DESIGN.md section 13.2).
-pub const CAP: u32 = 1;
+/// The capability of this version (DESIGN.md section 13.2): 2, a gateway that serves the internet exit
+/// (decision-log row 138). An agent whose record holds another signs a new one ([`needs_new`]).
+pub const CAP: u32 = 2;
 /// How long a record holds: 90 days, the most a record may claim.
 pub const VALIDITY_S: u64 = 90 * 86_400;
 /// How old a record may be before the agent signs a new one: 7 days.
@@ -98,8 +99,9 @@ pub enum EndpointPace {
 }
 
 /// Whether the node must sign a new record at `now`, when it should publish `local_endpoints`: it holds
-/// none, the one it holds is 7 days old or more, it names keys or ports the node no longer has, or it
-/// publishes other local endpoints, at the `pace` the cause of the change allows.
+/// none, the one it holds is 7 days old or more, it names keys or ports the node no longer has or a
+/// capability other than [`CAP`], as after an upgrade or a rollback (section 13.2, row 138), or it publishes
+/// other local endpoints, at the `pace` the cause of the change allows.
 ///
 /// `local_endpoints` is in the order [`sign`] writes, as the agent computes it. A caller that does not know
 /// the set, because no scan of the interfaces has succeeded, passes the set the record publishes.
@@ -121,6 +123,7 @@ pub fn needs_new(
     let endpoints_moved = endpoints_to_sign(held, local_endpoints, pace, now) != published;
     stale
         || endpoints_moved
+        || record.cap() != CAP
         || record.wg_key() != keys.mesh.public_key()
         || record.wg_port() != ports.wg
         || gateway.map(|gateway| gateway.key()) != Some(keys.gateway.public_key())
@@ -339,6 +342,53 @@ mod tests {
             [] as [SocketAddr; 0]
         );
         assert_eq!(endpoints_to_sign(None, &lan, seen(0), at(T0)), lan.as_slice());
+    }
+
+    /// The record of [`keys`] with capability `cap` and the endpoints `lan`, issued at `T0`, as an agent of
+    /// another version signed it.
+    fn record_with_cap(cap: u32, lan: &[SocketAddr]) -> NodeRecord {
+        let message = wire::NodeRecord {
+            mesh_id: mesh().into(),
+            node_id: NodeId::MIN.into(),
+            seq: T0,
+            wg_pub: keys().mesh.public_key().into(),
+            gw_pub: keys().gateway.public_key().into(),
+            wg_port: Ports::default().wg.into(),
+            gw_port: Ports::default().gw.into(),
+            cap,
+            features: 0,
+            local_endpoints: lan.iter().map(ToString::to_string).collect(),
+            issued_at: T0,
+            not_after: T0 + VALIDITY_S,
+            next_wg_pub: Vec::new(),
+        };
+        NodeRecord::from_payload(encode_payload(&message).unwrap()).unwrap()
+    }
+
+    /// An upgraded agent, and one rolled back, sign a record of their own capability at start, with the
+    /// endpoints the old record publishes until the scans confirm others (DESIGN.md section 13.2, row 138).
+    #[test]
+    fn a_record_of_another_capability_is_signed_again_with_this_one_and_its_endpoints_kept() {
+        assert_eq!(CAP, 2, "the internet exit's capability");
+        let at = WallTime::from(T0 + 1);
+        let pace = EndpointPace::Settled {
+            seen_for: Duration::ZERO,
+        };
+        let ports = Ports::default();
+        let lan = endpoints(&["192.0.2.1:51821"]);
+        for cap in [1, 3] {
+            let held = record_with_cap(cap, &lan);
+            assert!(
+                needs_new(Some(&held), &keys(), ports, &lan, pace, at),
+                "cap {cap}"
+            );
+            // The scans found nothing yet: the new record keeps what the old one publishes.
+            assert!(needs_new(Some(&held), &keys(), ports, &[], pace, at), "cap {cap}");
+            assert_eq!(endpoints_to_sign(Some(&held), &[], pace, at), lan.as_slice());
+        }
+        let same = record_with_cap(CAP, &lan);
+        assert!(!needs_new(Some(&same), &keys(), ports, &lan, pace, at));
+        assert_eq!(signed(&lan, Some(T0), T0 + 1).cap(), CAP);
     }
 
     #[test]

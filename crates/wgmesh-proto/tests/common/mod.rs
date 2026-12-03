@@ -118,9 +118,10 @@ fn spoke() -> impl Strategy<Value = wire::Spoke> {
         bytes(40),
         any::<u64>(),
         any::<u32>(),
+        any::<bool>(),
     )
         .prop_map(
-            |(node_id, name, wg_pub, gateway, tags, psk_commit, not_after, renewals)| wire::Spoke {
+            |(node_id, name, wg_pub, gateway, tags, psk_commit, not_after, renewals, exit)| wire::Spoke {
                 node_id,
                 name,
                 wg_pub,
@@ -129,6 +130,7 @@ fn spoke() -> impl Strategy<Value = wire::Spoke> {
                 psk_commit,
                 not_after,
                 renewals,
+                exit,
             },
         )
 }
@@ -550,6 +552,7 @@ pub(crate) fn base_roster() -> wire::Roster {
                 psk_commit: vec![0xD1; 32],
                 not_after: 1_815_552_000,
                 renewals: 2,
+                exit: false,
             },
             wire::Spoke {
                 node_id: 21,
@@ -560,6 +563,7 @@ pub(crate) fn base_roster() -> wire::Roster {
                 psk_commit: vec![0xD2; 32],
                 not_after: 0,
                 renewals: 0,
+                exit: false,
             },
         ],
         invites: vec![

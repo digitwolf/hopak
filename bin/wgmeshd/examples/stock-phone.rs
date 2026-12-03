@@ -1,5 +1,6 @@
-//! A stand-in for the stock WireGuard app, for the namespace test of milestone 1 (`tests/m1-netns.sh`): it
-//! reads the configuration text `wgmesh admin spoke add` prints (DESIGN.md section 9.1) and configures a
+//! A stand-in for the stock WireGuard app, for the namespace tests (`tests/m1-netns.sh`, `tests/m2-netns.sh`
+//! and `tests/exit-netns.sh`): it reads the configuration text `wgmesh admin device add` prints (DESIGN.md
+//! section 9.1), the 11-line one or the 12-line one of a device with the internet exit, and configures a
 //! plain kernel WireGuard device from it, as the app would configure its tunnel.
 //!
 //! ```text
@@ -8,8 +9,9 @@
 //!
 //! It creates and configures `wgm0` in the network namespace it runs in, through the kernel backend, and
 //! prints one line per address and route the caller must add with `ip`, which the app's tunnel would set:
-//! `address <prefix>`, `route <prefix>` and `mtu <n>`. It is test code: the keys it reads come from a
-//! configuration made for the test, and it runs only inside a private network namespace.
+//! `address <prefix>`, `route <prefix>` and `mtu <n>`, then one `dns <address>` line per resolver of the
+//! `DNS` line, which the app would ask for names and the rigs leave alone. It is test code: the keys it reads
+//! come from a configuration made for the test, and it runs only inside a private network namespace.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::unwrap_used,
@@ -32,6 +34,7 @@ use wgmesh_trust::{Psk, WgSecretKey};
 struct Config {
     private_key: WgSecretKey,
     addresses: Vec<IpNet>,
+    dns: Vec<IpAddr>,
     mtu: u16,
     peer: WgPublicKey,
     psk: Option<Psk>,
@@ -61,6 +64,7 @@ fn parse(text: &str) -> Config {
     let mut section = "";
     let mut private_key = None;
     let mut addresses = Vec::new();
+    let mut dns = Vec::new();
     let mut mtu = 1280;
     let mut peer = None;
     let mut psk = None;
@@ -77,6 +81,12 @@ fn parse(text: &str) -> Config {
         match (section, key) {
             ("[Interface]", "PrivateKey") => private_key = Some(WgSecretKey::from_bytes(&key_bytes(value))),
             ("[Interface]", "Address") => addresses = value.split(',').map(prefix).collect(),
+            ("[Interface]", "DNS") => {
+                dns = value
+                    .split(',')
+                    .map(|address| address.trim().parse().expect("a resolver address"))
+                    .collect();
+            }
             ("[Interface]", "MTU") => mtu = value.parse().expect("an MTU"),
             ("[Peer]", "PublicKey") => peer = Some(WgPublicKey::from_str(value).expect("a public key")),
             ("[Peer]", "PresharedKey") => psk = Some(Psk::from_bytes(&key_bytes(value))),
@@ -91,6 +101,7 @@ fn parse(text: &str) -> Config {
     Config {
         private_key: private_key.expect("a PrivateKey line"),
         addresses,
+        dns,
         mtu,
         peer: peer.expect("a PublicKey line"),
         psk,
@@ -134,4 +145,7 @@ fn main() {
         println!("route {route}");
     }
     println!("mtu {}", config.mtu);
+    for resolver in &config.dns {
+        println!("dns {resolver}");
+    }
 }

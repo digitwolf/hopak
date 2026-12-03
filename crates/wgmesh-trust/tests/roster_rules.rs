@@ -10,14 +10,14 @@
 mod common;
 
 use common::{
-    BOX, HUB, NAS, T0, VPS, anchored, authorities, authority, hash_of, identity, member, mesh, mesh_key,
+    BOX, HUB, NAS, T0, VPS, anchored, at, authorities, authority, hash_of, identity, member, mesh, mesh_key,
     mesh_roster, node, other_mesh, raw_signed, refuse, signed_roster, started, take, validated,
 };
 use wgmesh_proto::signed::encode_payload;
 use wgmesh_proto::{JoinToken, Roles, Roster, Serial, SignedKind, wire};
 use wgmesh_trust::{
     Alarm, Anchor, Applied, AuthoritySecretKey, Batch, InviteSeed, MAX_BRIDGES, MAX_CONTENDERS, Psk,
-    RosterChange, RosterRejection, RosterStep, Signed, SignedError, TrustState, Verified,
+    RosterChange, RosterRejection, RosterStep, Signed, SignedError, SpokeRefusal, TrustState, Verified,
 };
 
 /// The fixture roster with this serial, changed by `change`.
@@ -950,6 +950,60 @@ fn a_spoke_goes_with_its_gateway_when_the_rosters_disagree_about_the_gateway() {
     assert_eq!(state.spokes().count(), 0);
     let withheld: Vec<u16> = state.withheld().iter().map(|node| node.get()).collect();
     assert_eq!(withheld, [1, 20]);
+}
+
+/// Roster 2 with two spokes of the hub, the internet exit of the first set to `exit` (DESIGN.md row 138),
+/// and this writer.
+fn with_exit(exit: bool, writer: &str) -> wire::Roster {
+    roster(2, |message| {
+        message.spokes = vec![spoke(20, "phone-stock"), spoke(21, "tablet")];
+        message.spokes[0].exit = exit;
+        message.writer = writer.into();
+    })
+}
+
+#[test]
+fn rosters_of_one_serial_that_disagree_about_a_spoke_s_exit_withhold_that_spoke() {
+    let (granted, plain) = (with_exit(true, "one"), with_exit(false, "one"));
+    assert_ne!(hash_of(&granted), hash_of(&plain));
+    for (first, second) in [(&granted, &plain), (&plain, &granted)] {
+        let mut state = started(&mesh_roster(1));
+        take(&mut state, authority(0), first);
+        let change = take(&mut state, authority(0), second);
+        assert_eq!(change.step, RosterStep::Contested { rosters: 2 });
+        // The grant is part of the entry: the node cannot know which of the two the owner meant, so the
+        // phone is withheld, with or without the exit, and the tablet both rosters agree about stays.
+        let withheld: Vec<u16> = state.withheld().iter().map(|node| node.get()).collect();
+        assert_eq!(withheld, [20]);
+        assert!(state.spoke(node(20)).is_none());
+        let spokes: Vec<u16> = state.spokes().map(|spoke| spoke.node_id().get()).collect();
+        assert_eq!(spokes, [21]);
+        let psk = Psk::from_bytes(&[0x90 + 20; 32]);
+        let refusal = state.admit_spoke(node(HUB), node(20), &psk, at(T0));
+        assert_eq!(refusal.err(), Some(SpokeRefusal::NotASpoke { node: node(20) }));
+    }
+}
+
+#[test]
+fn rosters_of_one_serial_that_agree_about_a_spoke_s_exit_keep_it_and_its_grant() {
+    // Two rosters that differ elsewhere, in their writer, and both grant the phone its exit.
+    let (one, other) = (with_exit(true, "one"), with_exit(true, "other"));
+    assert_ne!(hash_of(&one), hash_of(&other));
+    let mut state = started(&mesh_roster(1));
+    take(&mut state, authority(0), &one);
+    let change = take(&mut state, authority(0), &other);
+    assert_eq!(change.step, RosterStep::Contested { rosters: 2 });
+    assert!(state.withheld().is_empty(), "{:?}", state.withheld());
+    let spokes: Vec<(u16, bool)> = state
+        .spokes()
+        .map(|spoke| (spoke.node_id().get(), spoke.exit()))
+        .collect();
+    assert_eq!(spokes, [(20, true), (21, false)]);
+    let psk = Psk::from_bytes(&[0x90 + 20; 32]);
+    let entry = state
+        .admit_spoke(node(HUB), node(20), &psk, at(T0))
+        .expect("both rosters hold the entry as it is");
+    assert!(entry.exit());
 }
 
 #[test]

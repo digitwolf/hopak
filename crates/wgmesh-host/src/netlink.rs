@@ -1,10 +1,11 @@
 //! The Linux host over rtnetlink: the interfaces' MTU, up flag and addresses, and the routes of the main
 //! table (DESIGN.md sections 7.1, 7.3 and 11.1); and, through [`LinuxHost`], the filter and the forwarding
-//! flags beside them.
+//! flags beside them, with the uplinks of an internet exit and their table (section 9.2, row 138).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
@@ -15,18 +16,20 @@ use rtnetlink::packet_route::address::{
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use rtnetlink::packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteMetric, RouteProtocol, RouteScope,
+    RouteType,
 };
 use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 use wgmesh_core::{DeviceId, IpNet};
 use wgmesh_proto::{AddressPlan, chain};
 
-use crate::error::{EACCES, EEXIST, ENODEV, EPERM, HostError, NetlinkError, Step};
+use crate::error::{EACCES, EEXIST, ENODEV, EPERM, HostError, NetlinkError, NftError, Step};
 use crate::filter::FilterScript;
 use crate::forwarding::{FlagChange, Forwarding};
 use crate::nft::Nft;
 use crate::plan::{self, InterfaceAddress, RouteSpec};
 use crate::probe::Proc;
 use crate::state::HostState;
+use crate::uplink::{EXIT_TABLE, IfName, UplinkChange, Uplinks, exit_table_text};
 
 /// The route protocol number under which this agent adds its routes to the main table (DESIGN.md section
 /// 7.3), so that it removes its own routes and no others. 87 is in no list of `/usr/share/iproute2/rt_protos`
@@ -53,6 +56,12 @@ pub struct ApplyReport {
     /// is in force, in the order of the writes. A flag that could not be read or written is not here but in
     /// [`LinuxHost::forwarding`].
     pub forwarding: Vec<FlagChange>,
+    /// Uplink flags set, set again after a reset, cleared, turned off, and given up, in the order of the
+    /// changes (DESIGN.md section 9.2, row 138). What could not be read or written is in
+    /// [`LinuxHost::uplinks`].
+    pub uplinks: Vec<UplinkChange>,
+    /// Table `inet wgmesh-exit` loaded or removed, in the order of the changes.
+    pub exit_table: Vec<ExitTableChange>,
 }
 
 impl ApplyReport {
@@ -64,7 +73,19 @@ impl ApplyReport {
             && !self.filter_replaced
             && !self.filter_removed
             && self.forwarding.is_empty()
+            && self.uplinks.is_empty()
+            && self.exit_table.is_empty()
     }
+}
+
+/// A change of table `inet wgmesh-exit` (DESIGN.md section 8.3, row 138).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitTableChange {
+    /// The table was loaded, because the uplink flags the agent owns, or is about to own, changed, or the
+    /// table was missing from the ruleset.
+    Loaded,
+    /// The table was removed: the agent owns no uplink flag any more.
+    Removed,
 }
 
 /// An address change on an interface.
@@ -105,6 +126,8 @@ pub struct LinuxHost {
     /// The interface index of each device at the last apply that found it: one that changed was deleted and
     /// created again in between.
     indexes: BTreeMap<DeviceId, u32>,
+    /// The uplink flags of an internet exit, the record of those the agent owns, and the exit table.
+    uplinks: Uplinks,
 }
 
 impl LinuxHost {
@@ -135,6 +158,7 @@ impl LinuxHost {
             proc: Proc::default(),
             forwarding: Forwarding::default(),
             indexes: BTreeMap::new(),
+            uplinks: Uplinks::default(),
         };
         Ok((host, connection))
     }
@@ -147,12 +171,39 @@ impl LinuxHost {
         self
     }
 
+    /// Keeps the ownership of uplink flags in the record file at `path`, normally
+    /// `/var/lib/wgmesh/uplink-forwarding` (DESIGN.md section 9.2, row 138), and reads it now, so that the
+    /// first apply clears a flag a grant turned off while the agent was stopped. A host without a record
+    /// file writes no uplink flag: [`UplinkFault::NoRecord`](crate::UplinkFault::NoRecord).
+    ///
+    /// Blocking: it reads the file, of a few hundred bytes at most. The agent builds its host before its
+    /// runtime serves anything, as it reads its other files.
+    #[must_use]
+    pub fn with_uplink_record(mut self, path: impl Into<PathBuf>) -> Self {
+        self.uplinks = Uplinks::load(path);
+        for fault in self.uplinks.faults() {
+            tracing::warn!(
+                error = %chain(fault),
+                "the uplinks' ownership record was not read: nothing it lists is owned"
+            );
+        }
+        self
+    }
+
     /// The forwarding flags as this host keeps them: which it keeps on, which it could not bring to their
     /// value, whether the kernel lacks `force_forwarding`, and how often one was reset behind it
     /// (DESIGN.md section 6.7).
     #[inline]
     pub fn forwarding(&self) -> &Forwarding {
         &self.forwarding
+    }
+
+    /// The uplink flags of the internet exit as this host keeps them: which it owns, which it found on, what
+    /// could not be read or written, and how often an owned one was reset behind it (DESIGN.md section 9.2,
+    /// row 138).
+    #[inline]
+    pub fn uplinks(&self) -> &Uplinks {
+        &self.uplinks
     }
 
     /// Brings the host to `state`: the interfaces up, their addresses, the routes of this agent in the main
@@ -185,6 +236,19 @@ impl LinuxHost {
     /// A flag that cannot be read or written stops nothing: it is a fault in [`Self::forwarding`], logged
     /// when it starts, and tried again by the next call.
     ///
+    /// The uplink flags of an internet exit ([`HostState::uplinks`]) follow the forwarding flags, under rules
+    /// of their own (DESIGN.md section 9.2, row 138; [`Uplinks`] has them): owned flags that `state` does not
+    /// want are cleared first, with table `inet wgmesh-exit` and the ownership record brought to what is
+    /// still owned; wanted ones that read 0 are written last, after the forwarding flags, only while the
+    /// state's table is in force and the kernel does not refuse the gateway's flags, and only once the
+    /// record lists them and table `inet wgmesh-exit` names them, which every such call checks is in the
+    /// ruleset; while no table of the agent's is in force, owned ones are turned off. While the state's
+    /// uplinks are not known ([`HostState::with_uplinks_unknown`]), or the host's interfaces cannot be read,
+    /// no uplink flag is cleared or written: the owned ones stay as they are, and table `inet wgmesh-exit`
+    /// is still checked for them and loaded again; while it cannot be, or no table of the agent's is in
+    /// force, they are turned off. A state that wants no uplink, on a host that owns, records and finds on
+    /// none and knows of no exit table, makes no call for them.
+    ///
     /// # Errors
     ///
     /// [`HostError::LinkMissing`] for an interface that does not exist, before any address, route or table
@@ -201,6 +265,20 @@ impl LinuxHost {
             )
             .await;
         }
+        // The uplink steps run while an exit wants an uplink or the agent may own one, and read the
+        // interfaces by name first; `None` from a read that failed. While the interfaces or the uplinks are
+        // not known, no flag is cleared or written: those owned stay as they are, under the exit table.
+        let links = if state.uplinks().is_empty() && self.uplinks.is_idle() {
+            None
+        } else {
+            self.uplink_links().await
+        };
+        let uplinks_known = !state.uplinks_unknown();
+        if let Some(links) = &links
+            && uplinks_known
+        {
+            self.uplink_clear(state.uplinks(), links, &mut report).await;
+        }
         let configured = self.configure(state, &mut report).await;
         // `configure` lists the table before anything else, so a filter it leaves behind is one this call
         // found in the ruleset or wrote.
@@ -209,12 +287,30 @@ impl LinuxHost {
                 let wanted = state.forwarding().to_vec();
                 self.forwarding_step(move |forwarding, proc| forwarding.set(proc, &wanted), &mut report)
                     .await;
+                match &links {
+                    // Last, and not on a kernel that refuses the gateway's flags (DESIGN.md section 9.2).
+                    Some(links) if uplinks_known => {
+                        if !state.uplinks().is_empty() && self.forwarding.refused().is_none() {
+                            self.uplink_set(state.uplinks(), links, &mut report).await;
+                        }
+                    }
+                    links => {
+                        if !self.uplinks.is_idle() {
+                            self.uplink_hold(links.as_ref(), &mut report).await;
+                        }
+                    }
+                }
             }
-            None if self.forwarding.kept().next().is_some() => {
-                self.forwarding_step(Forwarding::suspend, &mut report).await;
+            None => {
+                if self.forwarding.kept().next().is_some() {
+                    self.forwarding_step(Forwarding::suspend, &mut report).await;
+                }
+                if !self.uplinks.is_idle() {
+                    self.uplink_suspend(links.as_ref(), &mut report).await;
+                }
             }
             // The table of an earlier state is in force: the flags stay as that state left them.
-            Some(_) | None => {}
+            Some(_) => {}
         }
         configured.map(|()| report)
     }
@@ -352,6 +448,260 @@ impl LinuxHost {
         report.forwarding.extend(changes);
     }
 
+    /// The host's interfaces by name, as the uplink steps compare them: `None`, logged, if they cannot be
+    /// read, and the uplink steps of this call are skipped. Names that are no [`IfName`] are left out: no
+    /// uplink has them.
+    async fn uplink_links(&self) -> Option<BTreeMap<IfName, u32>> {
+        match self.links().await {
+            Ok(links) => Some(
+                links
+                    .iter()
+                    .filter_map(|link| Some((IfName::new(link_name(link)?).ok()?, link.header.index)))
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    error = %chain(&error),
+                    "the interfaces were not read: the uplink flags wait for the next apply"
+                );
+                None
+            }
+        }
+    }
+
+    /// Every interface of the host.
+    async fn links(&self) -> Result<Vec<LinkMessage>, HostError> {
+        bounded(Step::ReadLinks, self.handle.link().get().execute().try_collect()).await
+    }
+
+    /// Clears the owned uplink flags that `wanted` lacks ([`Uplinks::clear`]), then brings the exit table and
+    /// the record to what is still owned.
+    async fn uplink_clear(
+        &mut self,
+        wanted: &[IfName],
+        links: &BTreeMap<IfName, u32>,
+        report: &mut ApplyReport,
+    ) {
+        let wanted_none = wanted.is_empty();
+        let (wanted, links) = (wanted.to_vec(), links.clone());
+        let Some(changes) = self
+            .uplink_step(move |uplinks, proc| uplinks.clear(proc, &wanted, &links))
+            .await
+        else {
+            return;
+        };
+        uplinks_changed(changes, report);
+        // With no uplink wanted, a fault of an earlier load is over once the table is gone.
+        if self.settle_uplinks(report).await && wanted_none {
+            self.uplinks.table_settled();
+        }
+    }
+
+    /// Sets the wanted uplink flags that read 0, the last step of an apply: the record lists them first,
+    /// then table `inet wgmesh-exit` naming them is loaded, or found in the ruleset, and only then are they
+    /// written. While the table cannot be loaded, the owned flags are off and none is written; while the
+    /// record cannot be written, none is written.
+    async fn uplink_set(
+        &mut self,
+        wanted: &[IfName],
+        links: &BTreeMap<IfName, u32>,
+        report: &mut ApplyReport,
+    ) {
+        let (wanted, read) = (wanted.to_vec(), links.clone());
+        let Some(plan) = self
+            .uplink_step(move |uplinks, proc| uplinks.plan(proc, &wanted, &read))
+            .await
+        else {
+            return;
+        };
+        let planned: Vec<(IfName, u32)> = plan.writes().collect();
+        let recorded = planned.is_empty()
+            || self
+                .uplink_step(move |uplinks, proc| uplinks.record(proc, planned))
+                .await
+                .unwrap_or(false);
+        let table = if recorded {
+            self.uplinks.table_wanted(&plan)
+        } else {
+            self.uplinks.owned().collect()
+        };
+        let in_force = self.exit_table_to(&table, true, report).await;
+        if in_force {
+            self.uplinks.table_settled();
+        } else {
+            let links = links.clone();
+            if let Some(changes) = self
+                .uplink_step(move |uplinks, proc| uplinks.suspend(proc, &links))
+                .await
+            {
+                uplinks_changed(changes, report);
+            }
+        }
+        let ready = recorded && in_force;
+        if let Some(changes) = self
+            .uplink_step(move |uplinks, proc| uplinks.commit(proc, plan, ready))
+            .await
+        {
+            uplinks_changed(changes, report);
+        }
+        self.settle_uplinks(report).await;
+    }
+
+    /// Keeps the owned uplink flags as they are while the uplinks or the interfaces are not known (`links`
+    /// is `None` if the interfaces could not be read): none is written or cleared, and table
+    /// `inet wgmesh-exit` is checked, as at a set step, and loaded again if `nft list` no longer finds it,
+    /// as after `nft flush ruleset`. While it cannot be, the owned flags go off ([`Self::uplink_suspend`]).
+    async fn uplink_hold(&mut self, links: Option<&BTreeMap<IfName, u32>>, report: &mut ApplyReport) {
+        // A record read at start is compared with this boot first, so that the flags owned are known.
+        if self.uplink_step(Uplinks::reconcile).await.is_none() {
+            return;
+        }
+        let owned: BTreeSet<IfName> = self.uplinks.owned().collect();
+        if self.exit_table_to(&owned, true, report).await {
+            self.uplinks.table_settled();
+        } else {
+            self.uplink_suspend(links, report).await;
+        }
+    }
+
+    /// Turns the owned uplink flags off while no table of the agent's is in force ([`Uplinks::suspend`]),
+    /// or without `links`, the interfaces, each on the interface it was written on
+    /// ([`Uplinks::suspend_unread`]); then removes the exit table and writes the record.
+    async fn uplink_suspend(&mut self, links: Option<&BTreeMap<IfName, u32>>, report: &mut ApplyReport) {
+        let links = links.cloned();
+        if let Some(changes) = self
+            .uplink_step(move |uplinks, proc| match &links {
+                Some(links) => uplinks.suspend(proc, links),
+                None => uplinks.suspend_unread(proc),
+            })
+            .await
+        {
+            uplinks_changed(changes, report);
+        }
+        self.settle_uplinks(report).await;
+    }
+
+    /// Brings table `inet wgmesh-exit`, then the ownership record, to the uplink flags owned now. In this
+    /// order a crash between the two leaves a record that lists more than is owned, which the next run reads
+    /// and settles, never an exit table that no record accounts for. While the table cannot be brought to
+    /// them, the record is left as it is: it may still name a flag the table names, and a restart before
+    /// the next try then removes or loads the table again ([`Uplinks::load`]).
+    /// `true` if the exit table names the flags owned now.
+    async fn settle_uplinks(&mut self, report: &mut ApplyReport) -> bool {
+        let owned: BTreeSet<IfName> = self.uplinks.owned().collect();
+        let settled = self.exit_table_to(&owned, false, report).await;
+        if settled {
+            self.uplink_step(|uplinks, proc| uplinks.record(proc, [])).await;
+        }
+        settled
+    }
+
+    /// Brings table `inet wgmesh-exit` to `uplinks`: loaded when it names others or may be missing, and,
+    /// with `check`, when `nft list` no longer finds it, as after `nft flush ruleset`; deleted when
+    /// `uplinks` is empty. `true` if it now names `uplinks`, or is not in the ruleset for none. A failure
+    /// is a fault of [`Self::uplinks`], logged when it starts.
+    async fn exit_table_to(
+        &mut self,
+        uplinks: &BTreeSet<IfName>,
+        check: bool,
+        report: &mut ApplyReport,
+    ) -> bool {
+        let known = self.uplinks.table_names();
+        if uplinks.is_empty() {
+            if known.as_ref().is_some_and(BTreeSet::is_empty) {
+                return true;
+            }
+            return match self.nft.delete(EXIT_TABLE).await {
+                Ok(removed) => {
+                    self.uplinks.table_is(BTreeSet::new());
+                    if removed {
+                        report.exit_table.push(ExitTableChange::Removed);
+                        tracing::info!(table = EXIT_TABLE, "exit table removed");
+                    }
+                    true
+                }
+                Err(error) => {
+                    self.exit_table_failed(error);
+                    false
+                }
+            };
+        }
+        if known.as_ref() == Some(uplinks) {
+            if !check {
+                return true;
+            }
+            match self.nft.list(EXIT_TABLE).await {
+                Ok(Some(_)) => return true,
+                Ok(None) => {
+                    tracing::warn!(table = EXIT_TABLE, "the exit table is missing; loading it again");
+                }
+                Err(error) => {
+                    self.exit_table_failed(error);
+                    return false;
+                }
+            }
+        }
+        match self.nft.load(&exit_table_text(uplinks)).await {
+            Ok(()) => {
+                self.uplinks.table_is(uplinks.clone());
+                report.exit_table.push(ExitTableChange::Loaded);
+                tracing::info!(table = EXIT_TABLE, uplinks = ?uplinks, "exit table loaded");
+                true
+            }
+            Err(error) => {
+                self.exit_table_failed(error);
+                false
+            }
+        }
+    }
+
+    /// Notes a failed `nft` call about the exit table, and logs it if the last one did not fail.
+    fn exit_table_failed(&mut self, error: NftError) {
+        if !self.uplinks.table_faulty() {
+            tracing::warn!(
+                error = %chain(&error),
+                table = EXIT_TABLE,
+                "the exit table could not be brought to the uplinks; the agent's uplink flags stay off, \
+                 trying again"
+            );
+        }
+        self.uplinks.table_failed(error);
+    }
+
+    /// Runs one step on the uplink flags and the record on a blocking thread, as [`Self::forwarding_step`]
+    /// does, and logs the faults that are new.
+    async fn uplink_step<T: Send + 'static>(
+        &mut self,
+        step: impl FnOnce(&mut Uplinks, &Proc) -> T + Send + 'static,
+    ) -> Option<T> {
+        let proc = self.proc.clone();
+        let forgotten = self.uplinks.forgotten();
+        let mut uplinks = std::mem::replace(&mut self.uplinks, forgotten);
+        let faulty = uplinks.fault_keys();
+        let ran = tokio::task::spawn_blocking(move || {
+            let out = step(&mut uplinks, &proc);
+            (uplinks, out)
+        })
+        .await;
+        match ran {
+            Ok((uplinks, out)) => {
+                for fault in uplinks.faults().filter(|fault| !faulty.contains(&fault.key())) {
+                    tracing::warn!(error = %chain(fault), "uplink flag not brought to its value; retrying");
+                }
+                self.uplinks = uplinks;
+                Some(out)
+            }
+            Err(error) => {
+                // Only a panic, which aborts a release build, or a runtime that shuts down gets here.
+                tracing::error!(
+                    error = %chain(&error),
+                    "the uplink flags were not read; what the agent kept of them is forgotten"
+                );
+                None
+            }
+        }
+    }
+
     /// Writes the filter of `state` as table `inet wgmesh`, in one transaction, and remembers its text.
     ///
     /// [`Self::apply`] calls it when no table of ours is in force or one with another text is. The same text
@@ -373,8 +723,9 @@ impl LinuxHost {
     }
 
     /// Takes away what this agent holds on the host beside the WireGuard peers: the forwarding flags a state
-    /// of this run wanted, the routes under [`ROUTE_PROTOCOL`] in the main table, the addresses of `wgm0`
-    /// and `wgm-gw0` but the IPv6 link-local ones, which the kernel owns, and table `inet wgmesh`. The host
+    /// of this run wanted, the uplink flags it owns with table `inet wgmesh-exit` ([`Self::clear_uplinks`]),
+    /// the routes under [`ROUTE_PROTOCOL`] in the main table, the addresses of `wgm0` and `wgm-gw0` but the
+    /// IPv6 link-local ones, which the kernel owns, and table `inet wgmesh`. The host
     /// is then as an agent that holds no roster leaves it, which applies nothing (DESIGN.md section 3.4):
     /// for a node whose join failed, after its devices let go of their peers.
     ///
@@ -395,6 +746,7 @@ impl LinuxHost {
             self.forwarding_step(|forwarding, proc| forwarding.clear(proc, &[]), &mut report)
                 .await;
         }
+        self.clear_uplinks_into(&mut report).await;
         let mut indexes = BTreeMap::new();
         for device in [DeviceId::Mesh, DeviceId::Gateway] {
             if let Some(message) = self.find_link(device).await? {
@@ -410,22 +762,108 @@ impl LinuxHost {
         Ok(report)
     }
 
-    /// The addresses of the host's other interfaces that a router could forward to: global unicast
-    /// addresses outside the mesh, on every interface but loopback and the `wgm` devices, in rising order.
-    /// `doctor` compares them with the LAN address that was recorded (DESIGN.md sections 1.5 and 15.5).
+    /// Clears the uplink flags the agent owns, and with the last of them removes table `inet wgmesh-exit`,
+    /// for a node that is no member (`NotAMember`, DESIGN.md sections 9.2 and 12.2): its devices keep their
+    /// filter and the flags of `wgm0` and `wgm-gw0` (row 118), but nothing it forwards needs the uplink.
+    /// While `net.ipv4.ip_forward` reads 1 a flag is given up instead ([`Uplinks::clear`]). The record is
+    /// written again. A host that owns, records and knows of nothing does nothing.
+    ///
+    /// Nothing fails: a flag, the record or the table that cannot be brought to its value is a fault of
+    /// [`Self::uplinks`], and the next apply or call tries again.
+    pub async fn clear_uplinks(&mut self) -> ApplyReport {
+        let mut report = ApplyReport::default();
+        self.clear_uplinks_into(&mut report).await;
+        report
+    }
+
+    async fn clear_uplinks_into(&mut self, report: &mut ApplyReport) {
+        if self.uplinks.is_idle() {
+            return;
+        }
+        if let Some(links) = self.uplink_links().await {
+            self.uplink_clear(&[], &links, report).await;
+        }
+    }
+
+    /// The uplinks of the internet exit (DESIGN.md section 9.2, row 138): the interfaces of the main table's
+    /// IPv4 default route with the lowest metric, each nexthop's for a multipath one, in rising order, never
+    /// `lo` or a `wgm` device. A second default route with a higher metric, such as a Wi-Fi beside Ethernet,
+    /// is not an uplink. Routes of other tables are not read, nor a route that names a nexthop object alone,
+    /// as with `net.ipv4.nexthop_compat_mode = 0` (ISSUES #81). An interface whose name is no [`IfName`] is
+    /// left out and logged. Empty without an IPv4 default route.
+    ///
+    /// The agent reads it when it builds a netmap with an exit spoke, and gives it to
+    /// [`HostState::with_uplinks`].
     ///
     /// # Errors
     ///
-    /// The netlink failures of reading links and addresses.
+    /// The netlink failures of reading the routes and the interfaces.
+    pub async fn default_route_interfaces(&self) -> Result<Vec<IfName>, HostError> {
+        let routes: Vec<RouteMessage> = bounded(
+            Step::ReadRoutes,
+            self.handle
+                .route()
+                .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
+                .execute()
+                .try_collect(),
+        )
+        .await?;
+        let indexes = default_route_indexes(&routes);
+        if indexes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for link in self.links().await? {
+            if !indexes.contains(&link.header.index) {
+                continue;
+            }
+            let Some(name) = link_name(&link) else {
+                continue;
+            };
+            if name == "lo" || name.starts_with("wgm") {
+                continue;
+            }
+            match IfName::new(name) {
+                Ok(name) => names.push(name),
+                Err(error) => tracing::warn!(
+                    index = link.header.index,
+                    name = ?name,
+                    %error,
+                    "the default route's interface has a name the internet exit does not take: it gets no \
+                     forwarding flag"
+                ),
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
+    }
+
+    /// The addresses of the host's other interfaces that a router could forward to: global unicast
+    /// addresses outside the mesh, on every interface but loopback, the `wgm` devices, one that is down or
+    /// has no carrier, and the bridges and links of containers and virtual machines (`is_virtual`). Those
+    /// of the interfaces the main table's default route leaves by come first, then the rest; each group in
+    /// rising order (decision-log row 139). That route is the IPv4 one the internet exit takes for its uplink
+    /// (DESIGN.md section 9.2), or the IPv6 one on a host without it. A record publishes them as its local
+    /// endpoints in this order, and a join token and a member without a static endpoint take the first
+    /// (section 13.2), so Docker's `172.17.0.1` on a hub must not come before its LAN address: a newcomer's
+    /// own `docker0` holds that address too. `doctor` compares them with the LAN address that was recorded
+    /// (sections 1.5 and 15.5).
+    ///
+    /// # Errors
+    ///
+    /// The netlink failures of reading links, addresses and routes.
     pub async fn lan_addresses(&self, plan: Option<AddressPlan>) -> Result<Vec<IpAddr>, HostError> {
         let links: Vec<LinkMessage> = bounded(
             Step::ReadAddresses,
             self.handle.link().get().execute().try_collect(),
         )
         .await?;
-        let skip: Vec<u32> = links
+        let usable: Vec<u32> = links
             .iter()
-            .filter(|link| link_name(link).is_some_and(|name| name == "lo" || name.starts_with("wgm")))
+            .filter(|link| link_name(link).is_some_and(|name| name != "lo" && !name.starts_with("wgm")))
+            .filter(|link| link_name(link).is_none_or(|name| !is_virtual(name)))
+            .filter(|link| link.header.flags.contains(LinkFlags::Up | LinkFlags::Running))
             .map(|link| link.header.index)
             .collect();
         let messages: Vec<AddressMessage> = bounded(
@@ -433,17 +871,45 @@ impl LinuxHost {
             self.handle.address().get().execute().try_collect(),
         )
         .await?;
-        let mut found: Vec<IpAddr> = messages
+        let found: Vec<(u32, IpAddr)> = messages
             .iter()
-            .filter(|message| !skip.contains(&message.header.index))
+            .filter(|message| usable.contains(&message.header.index))
             .filter(|message| message.header.scope == AddressScope::Universe)
-            .filter_map(address_of)
-            .filter(|addr| !addr.is_loopback() && !addr.is_multicast() && !addr.is_unspecified())
-            .filter(|addr| plan.is_none_or(|plan| !plan.contains(*addr)))
+            .filter_map(|message| Some((message.header.index, address_of(message)?)))
+            .filter(|(_, addr)| !addr.is_loopback() && !addr.is_multicast() && !addr.is_unspecified())
+            .filter(|(_, addr)| plan.is_none_or(|plan| !plan.contains(*addr)))
             .collect();
-        found.sort_unstable();
-        found.dedup();
-        Ok(found)
+        let lead = self.default_route_links().await?;
+        Ok(lead_first(found, &lead))
+    }
+
+    /// The interfaces the main table's default route leaves by: those of the IPv4 default routes with the
+    /// lowest metric, as for the internet exit's uplinks ([`default_route_indexes`]), or else those of the
+    /// IPv6 ones; empty without one.
+    async fn default_route_links(&self) -> Result<Vec<u32>, HostError> {
+        let v4: Vec<RouteMessage> = bounded(
+            Step::ReadRoutes,
+            self.handle
+                .route()
+                .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
+                .execute()
+                .try_collect(),
+        )
+        .await?;
+        let links = default_route_indexes(&v4);
+        if !links.is_empty() {
+            return Ok(links);
+        }
+        let v6: Vec<RouteMessage> = bounded(
+            Step::ReadRoutes,
+            self.handle
+                .route()
+                .get(RouteMessageBuilder::<Ipv6Addr>::new().build())
+                .execute()
+                .try_collect(),
+        )
+        .await?;
+        Ok(default_route_indexes_of(&v6, AddressFamily::Inet6))
     }
 
     /// Brings up the interface of `device`, which `message` read, if it is down: `true` if it was. Its MTU
@@ -657,6 +1123,37 @@ fn link_name(link: &LinkMessage) -> Option<&str> {
     })
 }
 
+/// Whether `name` is a bridge or link of containers or virtual machines, by the names their managers give:
+/// Docker's `docker0` and `br-<hex>` networks and `veth<hex>` ends, libvirt's `virbr*`, CNI, Podman, LXC,
+/// LXD, Flannel and Calico. No address on one is reachable from another host, and Docker gives every host
+/// the same `172.17.0.1`. A name that only looks like these, such as `br-lan` or `veth-hub`, is a host's
+/// own: by kind, a bridge can be a hub's LAN with its NIC enslaved for virtual machines.
+pub(crate) fn is_virtual(name: &str) -> bool {
+    let hex_after = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    };
+    name.starts_with("docker")
+        || hex_after("br-")
+        || hex_after("veth")
+        || ["virbr", "cni", "podman", "lxcbr", "lxdbr", "flannel", "cali"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// The addresses of `found`, each with the index of its interface, those of the `lead` interfaces first and
+/// then the rest, each group in rising order, an address that two interfaces hold in its first place only.
+fn lead_first(mut found: Vec<(u32, IpAddr)>, lead: &[u32]) -> Vec<IpAddr> {
+    found.sort_unstable_by_key(|&(index, addr)| (!lead.contains(&index), addr));
+    let mut ordered: Vec<IpAddr> = Vec::with_capacity(found.len());
+    for (_, addr) in found {
+        if !ordered.contains(&addr) {
+            ordered.push(addr);
+        }
+    }
+    ordered
+}
+
 /// The interface's own address of an address message: `IFA_LOCAL` for IPv4, where `IFA_ADDRESS` is the peer
 /// of a point-to-point link, and `IFA_ADDRESS` for IPv6.
 fn address_of(message: &AddressMessage) -> Option<IpAddr> {
@@ -671,18 +1168,106 @@ fn address_of(message: &AddressMessage) -> Option<IpAddr> {
     local.or(address)
 }
 
-/// Whether a route is one of this agent's in the main table.
-fn is_ours(message: &RouteMessage) -> bool {
-    let table = message
+/// The table of a route: its `RTA_TABLE` attribute, which holds table numbers above 255, or its header's.
+fn table_of(message: &RouteMessage) -> u32 {
+    message
         .attributes
         .iter()
         .find_map(|attribute| match attribute {
             RouteAttribute::Table(table) => Some(*table),
             _ => None,
         })
-        .unwrap_or_else(|| u32::from(message.header.table));
-    table == u32::from(RouteHeader::RT_TABLE_MAIN)
+        .unwrap_or_else(|| u32::from(message.header.table))
+}
+
+/// Whether a route is one of this agent's in the main table.
+fn is_ours(message: &RouteMessage) -> bool {
+    table_of(message) == u32::from(RouteHeader::RT_TABLE_MAIN)
         && message.header.protocol == RouteProtocol::from(ROUTE_PROTOCOL)
+}
+
+/// The interface indexes of the IPv4 default routes of the main table with the lowest metric, a missing
+/// metric being 0: the `Oif` of each, and the interface of every nexthop of a multipath one. Unicast routes
+/// alone, and none of this agent's. Sorted, without duplicates or 0.
+fn default_route_indexes(routes: &[RouteMessage]) -> Vec<u32> {
+    default_route_indexes_of(routes, AddressFamily::Inet)
+}
+
+/// [`default_route_indexes`] for the routes of `family`: `lan_addresses` asks for IPv6 too, on a host
+/// without an IPv4 default route.
+fn default_route_indexes_of(routes: &[RouteMessage], family: AddressFamily) -> Vec<u32> {
+    let metric = |message: &RouteMessage| {
+        message
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                RouteAttribute::Priority(metric) => Some(*metric),
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    let defaults: Vec<&RouteMessage> = routes
+        .iter()
+        .filter(|message| {
+            message.header.address_family == family
+                && message.header.destination_prefix_length == 0
+                && message.header.kind == RouteType::Unicast
+                && table_of(message) == u32::from(RouteHeader::RT_TABLE_MAIN)
+                && message.header.protocol != RouteProtocol::from(ROUTE_PROTOCOL)
+        })
+        .collect();
+    let Some(lowest) = defaults.iter().map(|message| metric(message)).min() else {
+        return Vec::new();
+    };
+    let mut indexes: Vec<u32> = defaults
+        .iter()
+        .filter(|message| metric(message) == lowest)
+        .flat_map(|message| &message.attributes)
+        .flat_map(|attribute| match attribute {
+            RouteAttribute::Oif(index) => vec![*index],
+            RouteAttribute::MultiPath(hops) => hops.iter().map(|hop| hop.interface_index).collect(),
+            _ => Vec::new(),
+        })
+        .filter(|index| *index != 0)
+        .collect();
+    indexes.sort_unstable();
+    indexes.dedup();
+    indexes
+}
+
+/// Logs what became of the uplink flags in a step and adds it to the report.
+fn uplinks_changed(changes: Vec<UplinkChange>, report: &mut ApplyReport) {
+    for change in &changes {
+        let uplink = change.uplink();
+        let key = uplink.forwarding_key();
+        match change {
+            UplinkChange::Set(_) => {
+                tracing::info!(%uplink, %key, "uplink forwarding flag set for the internet exit");
+            }
+            UplinkChange::Reset(_) => {
+                tracing::warn!(%uplink, %key, "uplink forwarding flag was reset behind the agent; set again");
+            }
+            UplinkChange::Cleared(_) => {
+                tracing::info!(%uplink, %key, "uplink forwarding flag cleared: no exit spoke needs it");
+            }
+            UplinkChange::Suspended(_) => {
+                tracing::warn!(
+                    %uplink,
+                    %key,
+                    "uplink forwarding flag turned off while the agent's tables are not in force; it goes on \
+                     again with them"
+                );
+            }
+            UplinkChange::GivenUp(_) => {
+                tracing::info!(
+                    %uplink,
+                    %key,
+                    "uplink forwarding flag left on and no longer the agent's: net.ipv4.ip_forward is 1"
+                );
+            }
+        }
+    }
+    report.uplinks.extend(changes);
 }
 
 /// A route of the kernel as this crate compares it. `None` for a route without a destination this crate
@@ -786,6 +1371,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn container_and_vm_links_are_virtual_and_a_hosts_own_names_are_not() {
+        for name in [
+            "docker0",
+            "docker_gwbridge",
+            "br-3f2a9c1e0b7d",
+            "veth1a2b3c4",
+            "virbr0",
+            "cni0",
+            "podman0",
+            "lxcbr0",
+            "lxdbr0",
+            "flannel.1",
+            "cali8d2f3a",
+        ] {
+            assert!(is_virtual(name), "{name}");
+        }
+        // The rigs' links and a hub that bridges its NIC for virtual machines keep their addresses.
+        for name in [
+            "eth0",
+            "wlp1s0f0",
+            "enp3s0",
+            "br0",
+            "br-lan",
+            "veth-hub",
+            "veth-phone",
+            "lan-box2",
+            "br-",
+        ] {
+            assert!(!is_virtual(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn without_an_ipv4_default_route_the_ipv6_one_with_the_lowest_metric_leads() {
+        use RouteAttribute::{Oif, Priority};
+        let v6 = |attributes| {
+            let mut message = route(0, attributes);
+            message.header.address_family = AddressFamily::Inet6;
+            message
+        };
+        let mut subnet = v6(vec![Oif(9)]);
+        subnet.header.destination_prefix_length = 64;
+        let mut other_table = v6(vec![Oif(5), Priority(10)]);
+        other_table.header.table = 200;
+        let routes = [
+            subnet,
+            other_table,
+            v6(vec![Oif(3), Priority(1024)]),
+            v6(vec![Oif(4), Priority(100)]),
+        ];
+        assert_eq!(
+            default_route_indexes_of(&routes, AddressFamily::Inet6),
+            [4],
+            "not the subnet, nor another table's"
+        );
+        // The exit's uplinks stay IPv4's, and an IPv4 route is no IPv6 one.
+        assert_eq!(default_route_indexes(&routes), Vec::<u32>::new());
+        assert_eq!(
+            default_route_indexes_of(&[route(0, vec![Oif(2)])], AddressFamily::Inet6),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn the_default_routes_addresses_lead_each_group_rising_and_each_address_once() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        // The LAN with the default route on 2, a second LAN on 5 that sorts first, and an address both hold.
+        let found = vec![
+            (5, ip("10.0.0.2")),
+            (2, ip("2001:db8::10")),
+            (2, ip("192.0.2.10")),
+            (5, ip("192.0.2.10")),
+            (5, ip("198.51.100.20")),
+        ];
+        assert_eq!(
+            lead_first(found.clone(), &[2]),
+            [
+                ip("192.0.2.10"),
+                ip("2001:db8::10"),
+                ip("10.0.0.2"),
+                ip("198.51.100.20")
+            ]
+        );
+        // Without a default route, and with a multipath one over both, rising order alone.
+        let rising = [
+            ip("10.0.0.2"),
+            ip("192.0.2.10"),
+            ip("198.51.100.20"),
+            ip("2001:db8::10"),
+        ];
+        assert_eq!(lead_first(found.clone(), &[]), rising);
+        assert_eq!(lead_first(found, &[2, 5]), rising);
+    }
+
+    #[test]
     fn the_protocol_number_reads_back_as_the_same_number() {
         assert_eq!(u8::from(RouteProtocol::from(ROUTE_PROTOCOL)), ROUTE_PROTOCOL);
         assert!(matches!(
@@ -808,6 +1488,61 @@ mod tests {
         assert!(is_ours(&message));
         assert_eq!(message.header.scope, RouteScope::Link);
         assert_eq!(spec_of(&message, &indexes), Some(spec));
+    }
+
+    /// A route message of the main table, IPv4, unicast, to `dst_len`, with the attributes given.
+    fn route(dst_len: u8, attributes: Vec<RouteAttribute>) -> RouteMessage {
+        let mut message = RouteMessage::default();
+        message.header.address_family = AddressFamily::Inet;
+        message.header.destination_prefix_length = dst_len;
+        message.header.table = RouteHeader::RT_TABLE_MAIN;
+        message.header.kind = RouteType::Unicast;
+        message.header.protocol = RouteProtocol::Boot;
+        message.attributes = attributes;
+        message
+    }
+
+    fn hop(index: u32) -> rtnetlink::packet_route::route::RouteNextHop {
+        let mut hop = rtnetlink::packet_route::route::RouteNextHop::default();
+        hop.interface_index = index;
+        hop
+    }
+
+    #[test]
+    fn the_uplink_is_the_default_route_of_the_main_table_with_the_lowest_metric() {
+        use RouteAttribute::{MultiPath, Oif, Priority, Table};
+        // Ethernet at the default metric, Wi-Fi at 600 beside it: the Wi-Fi is no uplink.
+        let ethernet = route(0, vec![Oif(2)]);
+        let wifi = route(0, vec![Oif(3), Priority(600)]);
+        assert_eq!(default_route_indexes(&[wifi.clone(), ethernet.clone()]), [2]);
+        assert_eq!(default_route_indexes(std::slice::from_ref(&wifi)), [3]);
+        // A multipath route: every nexthop, sorted, once each; a plain route of the same metric too.
+        let multipath = route(0, vec![Priority(100), MultiPath(vec![hop(7), hop(4), hop(7)])]);
+        let beside = route(0, vec![Priority(100), Oif(5)]);
+        assert_eq!(
+            default_route_indexes(&[wifi.clone(), multipath, beside]),
+            [4, 5, 7]
+        );
+        // Not a default route, not the main table (by header or by attribute), not unicast, the agent's
+        // own, or IPv6: none is an uplink.
+        let mut others = vec![
+            route(24, vec![Oif(8)]),
+            route(0, vec![Oif(9), Table(51_820)]),
+            route(0, vec![Oif(10)]),
+            route(0, vec![Oif(11)]),
+            route(0, vec![Oif(12)]),
+            route(0, vec![Oif(13)]),
+        ];
+        others[2].header.table = 100;
+        others[3].header.kind = RouteType::Unreachable;
+        others[4].header.protocol = RouteProtocol::from(ROUTE_PROTOCOL);
+        others[5].header.address_family = AddressFamily::Inet6;
+        assert_eq!(default_route_indexes(&others), Vec::<u32>::new());
+        others.push(wifi);
+        assert_eq!(default_route_indexes(&others), [3]);
+        // A route that names a nexthop object alone carries no interface.
+        assert_eq!(default_route_indexes(&[route(0, vec![])]), Vec::<u32>::new());
+        assert_eq!(default_route_indexes(&[ethernet, route(0, vec![Oif(0)])]), [2]);
     }
 
     #[test]

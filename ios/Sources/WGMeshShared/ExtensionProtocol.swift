@@ -280,7 +280,8 @@ public struct ProfileInfo: Codable, Sendable, Equatable {
     /// IPv6-only cellular); nil until resolved.
     public var resolvedEndpoint: String?
     public var mtu: Int
-    /// The routes sent into the tunnel, in CIDR form.
+    /// The routes sent into the tunnel, in CIDR form: the mesh prefixes, and `0.0.0.0/0` and `::/0` for a
+    /// profile with the internet exit.
     public var allowedIPs: [String]
     /// The hub's gateway key.
     public var peerPublicKey: String
@@ -290,10 +291,16 @@ public struct ProfileInfo: Codable, Sendable, Equatable {
     public var hasPresharedKey: Bool
     /// When the profile was stored in the extension's Keychain; nil when storing it failed.
     public var importedAt: Date?
+    /// The resolvers of a profile with the internet exit, IPv4 addresses as text; nil for a mesh-only
+    /// profile, and in replies from builds before the exit (DESIGN.md section 9.1, row 138).
+    public var dns: [String]?
+    /// Whether the profile is a full tunnel: `allowedIPs` holds `0.0.0.0/0` and `::/0`, and the tunnel's
+    /// resolvers answer every name. Nil in replies from builds before the exit, which took no such profile.
+    public var fullTunnel: Bool?
 
     public init(addresses: [String], endpoint: String, profileEndpoint: String? = nil, resolvedEndpoint: String?,
                 mtu: Int, allowedIPs: [String], peerPublicKey: String, publicKey: String?, persistentKeepalive: Int?,
-                hasPresharedKey: Bool, importedAt: Date?) {
+                hasPresharedKey: Bool, importedAt: Date?, dns: [String]? = nil, fullTunnel: Bool? = nil) {
         self.addresses = addresses
         self.endpoint = endpoint
         self.profileEndpoint = profileEndpoint
@@ -305,10 +312,18 @@ public struct ProfileInfo: Codable, Sendable, Equatable {
         self.persistentKeepalive = persistentKeepalive
         self.hasPresharedKey = hasPresharedKey
         self.importedAt = importedAt
+        self.dns = dns
+        self.fullTunnel = fullTunnel
     }
 
     /// Whether `endpoint` is the owner's override rather than the profile's.
     public var isEndpointOverridden: Bool { profileEndpoint != nil }
+
+    /// Whether the profile is a full tunnel; for a reply without the field, whether `allowedIPs` holds a
+    /// default route.
+    public var isFullTunnel: Bool {
+        fullTunnel ?? allowedIPs.contains { IPText.cidr($0, network: true).map(IPText.isDefaultRoute) ?? false }
+    }
 }
 
 /// One of the extension's checks: a stable `id`, an outcome, and a sentence for the Diagnostics tab.

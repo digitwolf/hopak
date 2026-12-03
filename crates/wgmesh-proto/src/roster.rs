@@ -280,6 +280,7 @@ pub struct Spoke {
     psk_commit: PskCommit,
     not_after: Option<WallTime>,
     renewals: u32,
+    exit: bool,
 }
 
 impl Spoke {
@@ -341,6 +342,14 @@ impl Spoke {
         self.renewals
     }
 
+    /// Whether the owner granted the spoke its gateway's internet exit (DESIGN.md sections 9.2 and 13.2,
+    /// row 138). The field has no rule. It is part of the entry, so two rosters of one serial that disagree
+    /// about it withhold the spoke (section 3.2).
+    #[inline]
+    pub fn exit(&self) -> bool {
+        self.exit
+    }
+
     /// Checks the fields of one spoke. That its gateway is one is checked by the caller, which knows the
     /// members.
     fn validate(at: At, plan: AddressPlan, wire: wire::Spoke) -> Result<Self, ValidationError> {
@@ -361,6 +370,7 @@ impl Spoke {
             psk_commit,
             not_after,
             renewals: wire.renewals,
+            exit: wire.exit,
         })
     }
 }

@@ -1,6 +1,9 @@
 //! Linux harness for the spoke engine, driven by the S5 rig (`spikes/s5-gotatun`): creates a TUN inside a
 //! network namespace, optionally configures it the way `setTunnelNetworkSettings` would on iOS (addresses,
 //! MTU, routes from the configuration), starts the engine and prints its status JSON on standard output.
+//! For a full-tunnel text (an internet exit, DESIGN.md section 9.1) `--configure` first routes the endpoint
+//! through its current path, as iOS's excluded routes do, and prints a `full-tunnel` event with that route
+//! and the resolvers, which it does not apply.
 //!
 //! ```text
 //! spoke-smoke --config PATH --endpoint ADDR:PORT --tun NAME [--configure] [--seconds N] [--debug]
@@ -242,8 +245,48 @@ fn ip(args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// What `setTunnelNetworkSettings` does on iOS: addresses, MTU, link up, routes for the allowed prefixes.
-fn configure(name: &str, config: &SpokeConfig) -> Result<(), String> {
+/// The endpoint's host route through the path it takes now, as iOS's `excludedRoutes` keep it out of a full
+/// tunnel: without it the default routes would send the engine's own datagrams into its TUN. Returns the
+/// route as given to `ip`.
+fn exclude_endpoint(endpoint: SocketAddr) -> Result<String, String> {
+    let addr = config::canonical_ip(endpoint.ip()).to_string();
+    let out = Command::new("ip")
+        .args(["route", "get", &addr])
+        .output()
+        .map_err(|e| format!("ip: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ip route get {addr}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    // `<addr> [from <src>] [via <gateway>] dev <device> ...`: an endpoint on a connected network has no
+    // `via`.
+    let route = String::from_utf8_lossy(&out.stdout);
+    let mut words = route.split_whitespace();
+    let (mut via, mut dev) = (None, None);
+    while let Some(word) = words.next() {
+        match word {
+            "via" => via = words.next(),
+            "dev" => dev = words.next(),
+            _ => {}
+        }
+    }
+    let dev = dev.ok_or_else(|| format!("ip route get {addr}: no device in {route:?}"))?;
+    let host = format!("{addr}/{}", if endpoint.is_ipv4() { 32 } else { 128 });
+    let mut args = vec!["route", "replace", host.as_str()];
+    if let Some(via) = via {
+        args.extend(["via", via]);
+    }
+    args.extend(["dev", dev]);
+    ip(&args)?;
+    Ok(args.get(2..).unwrap_or_default().join(" "))
+}
+
+/// What `setTunnelNetworkSettings` does on iOS: addresses, MTU, link up, routes for the allowed prefixes,
+/// and for a full tunnel first the endpoint's excluded route. The resolvers of a full tunnel are printed,
+/// not applied: the harness leaves the namespace's resolver alone.
+fn configure(name: &str, config: &SpokeConfig, endpoint: SocketAddr) -> Result<(), String> {
     let mtu = config.mtu().to_string();
     ip(&["link", "set", "dev", name, "mtu", &mtu, "up"])?;
     for address in config.addresses() {
@@ -253,6 +296,15 @@ fn configure(name: &str, config: &SpokeConfig) -> Result<(), String> {
         } else {
             ip(&["addr", "add", &cidr, "dev", name])?;
         }
+    }
+    if config.full_tunnel() {
+        // Read before the default routes exist, which would otherwise be the endpoint's path.
+        let excluded = exclude_endpoint(endpoint)?;
+        let dns: Vec<String> = config.dns().iter().map(ToString::to_string).collect();
+        println!(
+            "{}",
+            serde_json::json!({"event": "full-tunnel", "excluded": excluded, "dns": dns})
+        );
     }
     for prefix in config.allowed_ips() {
         ip(&["route", "replace", &prefix.to_string(), "dev", name])?;
@@ -486,7 +538,7 @@ fn run(args: &Args) -> Result<(), String> {
     drop(text);
     let tun = open_tun(&args.tun).map_err(|e| format!("TUN {}: {e}", args.tun))?;
     if args.configure {
-        configure(&args.tun, &config)?;
+        configure(&args.tun, &config, args.endpoint)?;
     }
     let (fd, pump) = if args.pump {
         let (fd, pump) = start_pump(tun).map_err(|e| format!("pump: {e}"))?;

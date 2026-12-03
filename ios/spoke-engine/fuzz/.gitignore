@@ -1,0 +1,4 @@
+# Build output and what a fuzz run leaves behind. The corpus and Cargo.lock are committed.
+/target/
+/artifacts/
+/coverage/

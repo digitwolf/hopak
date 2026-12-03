@@ -98,6 +98,9 @@ message Spoke {
   uint64 not_after = 7;
   // How often the entry was renewed.
   uint32 renewals = 8;
+  // Whether the spoke may send its traffic to the internet through its gateway (DESIGN.md row 138). False,
+  // the default, is not encoded, so a roster without a grant keeps the bytes it had before the field.
+  bool exit = 9;
 }
 
 // An open invitation to join as a member (DESIGN.md sections 3.3 and 3.4).

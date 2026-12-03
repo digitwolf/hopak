@@ -17,11 +17,14 @@
 //!    the TCP control stream, a `wgmesh_core::control::ControlClient` in the member form. Before a roster it
 //!    talks to no coordinator.
 //! 4. It rebuilds the netmap at the earliest expiry, at least every 60 s and after every change, and drives
-//!    each device through its `DeviceSync`. A node that is no member empties its devices; a contested one
-//!    keeps the netmap it applied last (section 12.2). A relay, a gateway or the coordinator host publishes
-//!    the addresses of its interfaces in its record (section 13.2). A gateway's forwarding flags are read
-//!    at every apply, so at least every 60 s, which is the idle tick of section 6.7: one reset behind the
-//!    agent is set again, logged, counted and shown by `status` and `doctor`.
+//!    each device through its `DeviceSync`. A node that is no member empties its devices and clears the
+//!    uplink flags it owns; a contested one keeps the netmap it applied last (section 12.2). A relay, a
+//!    gateway or the coordinator host publishes the addresses of its interfaces in its record (section
+//!    13.2). A gateway's forwarding flags are read at every apply, so at least every 60 s, which is the idle
+//!    tick of section 6.7: one reset behind the agent is set again, logged, counted and shown by `status`
+//!    and `doctor`. A gateway whose netmap lists an exit spoke reads the uplinks of the internet exit, the
+//!    interfaces of the default route, at every build, so a moved route is followed within 60 s; without
+//!    one it reads nothing (section 9.2, decision-log row 138).
 //! 5. A node that belongs to no mesh takes a join token (`LocalJoin`, section 3.4, row 106): it makes its
 //!    keys, writes them and the join file, holds the invite's keys in memory, brings `wgm0` to the bootstrap
 //!    tunnel and enrols over the control stream ([`crate::join`]), then switches to its mesh key and joins
@@ -47,7 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use wgmesh_core::{DeviceId, Netmap, NetmapBuilder, NetmapError};
-use wgmesh_host::FilterParams;
+use wgmesh_host::{FilterParams, IfName};
 use wgmesh_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use wgmesh_proto::{
     AddressPlan, MeshId, NodeId, NodeRecord, NoticeCode, Roster, Serial, SigPublicKey, Ula, WallTime,
@@ -62,7 +65,7 @@ use zeroize::Zeroize;
 use crate::cache::{self, Generation, Loaded};
 use crate::control::{Connector, ControlLink, LinkEvent, TcpConnector};
 use crate::coord::{self, Asked, CoordLink, LinkError, Unanswered};
-use crate::devices::Devices;
+use crate::devices::{Beside, Devices};
 use crate::endpoints;
 use crate::error::{AgentError, CacheError, StateError};
 use crate::handover::{self, Bound, HandOver, Holder};
@@ -75,7 +78,7 @@ use crate::peers::{KernelPeers, PeerNet};
 use crate::psk::PskStore;
 use crate::record::{self, EndpointPace, Ports};
 use crate::state::{JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir};
-use crate::status;
+use crate::status::{self, UplinkScan};
 use crate::text;
 use crate::upstream::{self, Upstream};
 
@@ -412,6 +415,13 @@ pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers> {
     /// The local endpoints the last scan of the interfaces found, and since when the scans have found that
     /// set; `None` until a scan succeeded.
     seen: Option<Seen>,
+    /// The uplinks of the internet exit as a caller gives them ([`Self::with_uplinks`]); `None` has the
+    /// agent read them through the host adapter.
+    given_uplinks: Option<watch::Receiver<Vec<String>>>,
+    /// The uplinks the last build of a netmap with an exit spoke was given or read, for the apply and
+    /// `status`; `None` while the netmap lists no exit spoke, when nothing is read (DESIGN.md section 9.2,
+    /// decision-log row 138).
+    uplinks: Option<UplinkScan>,
     /// Whether the roles in force made the node publish local endpoints when its record was last checked;
     /// a change of it is signed at once ([`record::EndpointPace`]). It starts from the restored state, so
     /// that a start signs at once only what a roster changed.
@@ -660,6 +670,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             origin: now,
             given_interfaces: None,
             seen: None,
+            given_uplinks: None,
+            uplinks: None,
             publishing: false,
             listener_at: ListenerAt::Wgm0,
             refused: 0,
@@ -681,6 +693,18 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     #[must_use]
     pub fn with_interface_addresses(mut self, addresses: Vec<IpAddr>) -> Self {
         self.given_interfaces = Some(addresses);
+        self
+    }
+
+    /// Takes the uplinks of the internet exit from the caller, in place of the host adapter's reading of the
+    /// default route (DESIGN.md section 9.2, decision-log row 138): the names `uplinks` holds whenever a
+    /// netmap that lists an exit spoke is built, so at least every 60 s, as `status` shows them, with
+    /// `uplinks_from` "given". A name that is no interface name the exit takes ([`IfName`]) is left out, with
+    /// a warning. For an agent without devices, such as one of the simulator's, and for tests; with devices
+    /// the names reach the host adapter as the read ones would.
+    #[must_use]
+    pub fn with_uplinks(mut self, uplinks: watch::Receiver<Vec<String>>) -> Self {
+        self.given_uplinks = Some(uplinks);
         self
     }
 
@@ -1509,10 +1533,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 let params = state
                     .roster()
                     .map(|roster| FilterParams::new(roster.object().params(), self.ports.wg));
-                let keep = bootstrap.as_ref();
+                let uplinks = self.read_uplinks(&netmap).await;
+                let beside = Beside {
+                    bootstrap: bootstrap.as_ref(),
+                    uplinks: uplinks.as_deref(),
+                };
                 if let (Some(devices), Some(params)) = (self.devices.as_mut(), params) {
                     let outcome = devices
-                        .apply_keeping(&netmap, &self.keys, self.ports, params, snapshot, keep)
+                        .apply_keeping(&netmap, &self.keys, self.ports, params, snapshot, beside)
                         .await;
                     self.metrics.apply(started, devices.took(), outcome.as_ref().ok());
                     match outcome {
@@ -1545,27 +1573,17 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             // A newcomer: before its first roster, and while the roster lists it as an invite.
             Err(error @ (NetmapError::NoRoster | NetmapError::NotAMember { .. })) if bootstrap.is_some() => {
                 self.netmap = None;
+                self.uplinks = None;
                 self.netmap_error = matches!(error, NetmapError::NotAMember { .. }).then_some(error);
                 if let Some(plan) = bootstrap {
                     self.apply_bootstrap(&plan).await;
                 }
             }
-            Err(NetmapError::NoRoster) => self.retire_failed_join().await,
-            Err(error @ NetmapError::NotAMember { .. }) => {
-                tracing::warn!(error = %chain(&error), "no member: the devices are emptied");
-                self.netmap = None;
-                self.netmap_error = Some(error);
-                self.wgm0 = Wgm0::Unknown;
-                if let Some(devices) = self.devices.as_mut()
-                    && let Err(error) = devices.empty().await
-                {
-                    let text = chain(&error).to_string();
-                    tracing::warn!(error = text, "devices not emptied; trying again");
-                    self.apply_error = Some(text);
-                    self.rebuild_at = self.rebuild_at.min(Instant::now() + RETRY_AFTER_FAILURE);
-                }
+            Err(NetmapError::NoRoster) => {
+                self.uplinks = None;
                 self.retire_failed_join().await;
             }
+            Err(error @ NetmapError::NotAMember { .. }) => self.no_member(error).await,
             Err(error @ NetmapError::Contested { .. }) => {
                 if self.netmap_error != Some(error) {
                     tracing::warn!(error = %chain(&error), "own entry contested: the last netmap stays");
@@ -1577,6 +1595,81 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 self.netmap_error = Some(error);
             }
         }
+    }
+
+    /// A node that is no member, by `error` (DESIGN.md section 12.2): it holds no netmap, its devices are
+    /// emptied, and the uplink flags it owns are cleared, while `wgm0` and `wgm-gw0` keep their flags
+    /// (section 9.2, rows 118 and 138); then a failed join is retired.
+    async fn no_member(&mut self, error: NetmapError) {
+        tracing::warn!(error = %chain(&error), "no member: the devices are emptied");
+        self.netmap = None;
+        self.uplinks = None;
+        self.netmap_error = Some(error);
+        self.wgm0 = Wgm0::Unknown;
+        if let Some(devices) = self.devices.as_mut() {
+            if let Err(error) = devices.empty().await {
+                let text = chain(&error).to_string();
+                tracing::warn!(error = text, "devices not emptied; trying again");
+                self.apply_error = Some(text);
+                self.rebuild_at = self.rebuild_at.min(Instant::now() + RETRY_AFTER_FAILURE);
+            }
+            // Whether or not the peers went: nothing a node that is no member forwards needs an uplink.
+            devices.clear_uplinks().await;
+        }
+        self.retire_failed_join().await;
+    }
+
+    /// The uplinks of the internet exit for `netmap` (DESIGN.md section 9.2, decision-log row 138): none, and
+    /// nothing read, unless it lists an exit spoke; then the names given ([`Self::with_uplinks`]), or those
+    /// of the default route that the host adapter reads. A read that fails keeps the names of the last one
+    /// that succeeded, with the error, for `status`. Before the first success, as after a restart, the
+    /// uplinks are not known (`None`): the host then keeps the uplink flags it owns as they are, rather
+    /// than clear them as for a host without a default route, and the read is tried again after
+    /// [`RETRY_AFTER_FAILURE`]. An agent without devices and without given names knows none. The names
+    /// come back for the host state, which keeps them only beside an exit spoke.
+    async fn read_uplinks(&mut self, netmap: &Netmap) -> Option<Vec<IfName>> {
+        if netmap.exits().is_empty() {
+            self.uplinks = None;
+            return Some(Vec::new());
+        }
+        let scan = match (&self.given_uplinks, self.devices.as_ref()) {
+            (Some(given), _) => UplinkScan::given(given_names(&given.borrow())),
+            (None, Some(devices)) => match devices.default_route_interfaces().await {
+                Ok(names) => UplinkScan::read(names),
+                Err(error) => {
+                    let text = chain(&error).to_string();
+                    let last = self.uplinks.as_ref().and_then(|last| last.error.as_deref());
+                    if last != Some(text.as_str()) {
+                        tracing::warn!(
+                            error = text,
+                            "uplinks of the internet exit not read; the last ones stay"
+                        );
+                    }
+                    let scan = UplinkScan::failed(self.uplinks.as_ref(), text);
+                    if scan.names.is_none() {
+                        // No read has succeeded, as at a start, so the uplinks are not known: soon again.
+                        self.rebuild_at = self.rebuild_at.min(Instant::now() + RETRY_AFTER_FAILURE);
+                    }
+                    scan
+                }
+            },
+            (None, None) => {
+                self.uplinks = None;
+                return Some(Vec::new());
+            }
+        };
+        let last = self.uplinks.as_ref().and_then(|last| last.names.as_ref());
+        if let Some(names) = scan.names.as_ref().filter(|names| last != Some(*names)) {
+            let names: Vec<&str> = names.iter().map(IfName::as_str).collect();
+            tracing::info!(
+                uplinks = names.join(" "),
+                from = scan.from.as_str(),
+                "uplinks of the internet exit"
+            );
+        }
+        let names = scan.names.clone();
+        self.uplinks = Some(scan);
+        names
     }
 
     /// The bootstrap tunnel, while the node has a join file, holds no record of the coordinator host the
@@ -2052,6 +2145,10 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 host: self.devices.as_ref().map(Devices::forwarding),
                 last_reset_at: self.resets.last_at(),
             },
+            exit: status::ExitView {
+                uplinks: self.uplinks.as_ref(),
+                host: self.devices.as_ref().map(Devices::uplinks),
+            },
             refused: self.refused,
             refused_from: self.refused_from,
             cache_refused: match &self.cache {
@@ -2124,6 +2221,28 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         }
         view
     }
+}
+
+/// The uplinks a caller gave ([`Agent::with_uplinks`]) as interface names the internet exit takes, in
+/// rising order and without duplicates. A name that is none is left out, with a warning.
+fn given_names(given: &[String]) -> Vec<IfName> {
+    let mut names: Vec<IfName> = given
+        .iter()
+        .filter_map(|name| match IfName::new(name) {
+            Ok(name) => Some(name),
+            Err(error) => {
+                tracing::warn!(
+                    name = ?name,
+                    %error,
+                    "a given uplink is no interface name the internet exit takes: left out"
+                );
+                None
+            }
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// The next message of the coordinator's stream, or never when there is none.
@@ -2286,5 +2405,141 @@ mod tests {
         drop(agent);
         let again = AgentFiles::load_with(StateDir::new(dir.path()), &constant(0x44)).unwrap();
         assert_eq!(again.keys.identity.public_key(), expect);
+    }
+
+    mod netns {
+        //! The agent on real devices inside a scratch user and network namespace (DESIGN.md section 9.2,
+        //! decision-log row 138): the uplink of an internet exit read from the default route, its flag set
+        //! and recorded, and cleared once the node is no member. Ignored by default; run, as the namespace
+        //! tests of [`crate::devices`], by `bin/wgmeshd/netns-test.sh`, which needs no root. Every key is
+        //! test data that configures a device inside that namespace alone.
+
+        use serde_json::{Value, json};
+        use wgmesh_host::Nft;
+        use wgmesh_proto::Roles;
+
+        use super::*;
+        use crate::devices::tests::netns::{scratch_namespace, sh};
+        use crate::devices::tests::{hub_state_with_a_spoke, phone_psk};
+        use crate::upstream::tests::{T0, authority, mesh, node, roster};
+
+        /// A sysctl's value in this namespace, by its path under `/proc/sys`.
+        fn sysctl(path: &str) -> String {
+            std::fs::read_to_string(format!("/proc/sys/{path}"))
+                .unwrap()
+                .trim()
+                .to_owned()
+        }
+
+        /// The agent's status document.
+        async fn status<C: Connector, P: PeerNet>(agent: &mut Agent<C, P>) -> Value {
+            let Some(Reply::Status(status)) = agent.status().await.reply else {
+                panic!("a status");
+            };
+            serde_json::from_str(&status.json).unwrap()
+        }
+
+        /// A hub whose roster grants its spoke the exit: once it holds the spoke's key, it reads the uplink
+        /// from the default route, sets the flag it found off and records it, and `status` shows it; a
+        /// roster that leaves the hub out clears the flag and removes the exit table, and the flags of
+        /// `wgm0` and `wgm-gw0` stay on.
+        #[test]
+        #[ignore = "changes a network namespace: run by bin/wgmeshd/netns-test.sh"]
+        fn an_exit_hub_reads_its_uplink_owns_its_flag_and_clears_it_once_no_member() {
+            scratch_namespace();
+            // A user namespace inherits the host's IPv4 flags, which may be on: start from a host that does
+            // not forward, then make the uplink, which takes the `default` flags, and its default route.
+            std::fs::write("/proc/sys/net/ipv4/conf/all/forwarding", "0").unwrap();
+            sh(&["ip", "link", "add", "up0", "type", "veth", "peer", "name", "up1"]);
+            sh(&["ip", "link", "set", "up1", "up"]);
+            sh(&["ip", "link", "set", "up0", "up"]);
+            sh(&["ip", "address", "add", "192.0.2.1/24", "dev", "up0"]);
+            sh(&[
+                "ip",
+                "route",
+                "add",
+                "default",
+                "via",
+                "192.0.2.254",
+                "dev",
+                "up0",
+            ]);
+            let uplink = "net/ipv4/conf/up0/forwarding";
+            assert_eq!(sysctl(uplink), "0");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let scratch = tempfile::tempdir().unwrap();
+                let dir = StateDir::new(scratch.path());
+                dir.ensure().unwrap();
+                // The identity of node 1 in the fixtures, so that the hub's own record verifies.
+                std::fs::write(dir.identity_key(), [0xB1; 32]).unwrap();
+                let anchor = LocalAnchor {
+                    mesh: mesh(),
+                    node: node(1),
+                    authority: authority().public_key(),
+                };
+                anchor.store(&dir).unwrap();
+                let trust = hub_state_with_a_spoke(true);
+                cache::write(&dir, &cache::encode(&trust.save()).unwrap()).unwrap();
+                let files = AgentFiles::load_with(dir.clone(), &constant(0x11)).unwrap();
+                let config = AgentConfig {
+                    state_dir: scratch.path().to_owned(),
+                    coord_socket: scratch.path().join("no-coordinator.sock"),
+                    ports: Ports::default(),
+                };
+                let devices = Devices::open(Nft::default(), &dir).unwrap();
+                let connector = TcpConnector::default();
+                let mode = PeerMode::Devices;
+                let mut agent =
+                    Agent::with_parts(files, &config, Some(devices), connector, KernelPeers, mode)
+                        .with_wall_clock(WallClock::from_fn(|| WallTime::from(T0 + 100)));
+                agent.reconcile(true).await;
+                let exit = status(&mut agent).await["exit"].clone();
+                assert_eq!(exit["spokes"], json!([]), "the spoke's key is not held: {exit}");
+                assert_eq!(exit["uplinks"], Value::Null, "nothing is read: {exit}");
+                assert_eq!(sysctl(uplink), "0");
+
+                let spoke = wire::SpokePsk {
+                    node_id: 20,
+                    psk: phone_psk().expose_bytes().to_vec(),
+                };
+                let reply = agent.spoke_psk(spoke).await;
+                assert!(matches!(reply.reply, Some(Reply::Ack(_))), "{reply:?}");
+                assert_eq!(sysctl(uplink), "1");
+                let exit = status(&mut agent).await["exit"].clone();
+                assert_eq!(exit["spokes"][0]["node_id"], 20, "{exit}");
+                assert_eq!(exit["uplinks"], json!(["up0"]), "{exit}");
+                assert_eq!(exit["uplinks_from"], "read", "{exit}");
+                assert_eq!(exit["uplinks_error"], Value::Null, "{exit}");
+                assert_eq!(exit["flags"]["owned"], json!(["up0"]), "{exit}");
+                assert_eq!(exit["flags"]["found_on"], json!([]), "{exit}");
+                assert_eq!(exit["flags"]["faults"], json!([]), "{exit}");
+                assert_eq!(exit["flags"]["exit_table"], true, "{exit}");
+                let record = std::fs::read_to_string(scratch.path().join("uplink-forwarding")).unwrap();
+                assert!(record.lines().any(|line| line.starts_with("up0 ")), "{record}");
+
+                // A roster without the hub: no member, so the uplink's flag goes with the exit table.
+                let without = authority().sign(&roster(3, &[(3, Roles::NONE, &[])]));
+                agent.state.as_mut().unwrap().apply_roster(without).unwrap();
+                agent.reconcile(false).await;
+                assert_eq!(sysctl(uplink), "0");
+                let status = status(&mut agent).await;
+                assert!(status["netmap"]["error"].is_string(), "{status}");
+                let exit = &status["exit"];
+                assert_eq!(exit["uplinks"], Value::Null, "{exit}");
+                assert_eq!(exit["flags"]["owned"], json!([]), "{exit}");
+                assert_eq!(exit["flags"]["exit_table"], false, "{exit}");
+                assert!(!sh(&["nft", "list", "tables"]).contains("wgmesh-exit"));
+                for own in [
+                    "net/ipv4/conf/wgm0/forwarding",
+                    "net/ipv4/conf/wgm-gw0/forwarding",
+                ] {
+                    assert_eq!(sysctl(own), "1", "{own}");
+                }
+            });
+        }
     }
 }

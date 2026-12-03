@@ -107,6 +107,7 @@ pub(crate) fn roster_message_with_spoke(serial: u64) -> wire::Roster {
         psk_commit: psk.commit(mesh(), node(20)).into(),
         not_after: T0 + 180 * 86_400,
         renewals: 0,
+        exit: false,
     }];
     message
 }

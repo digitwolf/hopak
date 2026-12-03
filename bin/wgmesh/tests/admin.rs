@@ -1,7 +1,7 @@
 //! The admin sequence of DESIGN.md section 4.6, end to end without root: `wgmesh admin` against a real agent
 //! (its driver without kernel devices) and a real coordinator, on sockets in a temporary directory. `init`,
-//! `spoke add`, `renew`, `rm`, `revoke` and `node set`; the agent first, then the coordinator; what each
-//! refusal stops.
+//! `spoke add` (also with the internet exit of decision-log row 138), `renew`, `rm`, `revoke`, `node set`
+//! and `device exit`; the agent first, then the coordinator; what each refusal stops.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -12,14 +12,18 @@
 mod common;
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::str::FromStr;
 use std::time::Duration;
 
 use serde_json::Value;
 use wgmesh::admin;
-use wgmesh::args::{Expiry, InitArgs, NodeSetArgs, RevokeArgs, SignArgs, SpokeRenewArgs, SpokeRmArgs};
-use wgmesh::runner::Scripted;
+use wgmesh::args::{
+    ExitState, Expiry, InitArgs, NodeSetArgs, RevokeArgs, SignArgs, SpokeExitArgs, SpokeRenewArgs,
+    SpokeRmArgs,
+};
+use wgmesh::runner::{Clock, Scripted};
 use wgmesh_proto::wire;
 use wgmesh_proto::{NodeId, Roles, SigPublicKey, WgPublicKey};
 use wgmeshd::record::Ports;
@@ -707,6 +711,8 @@ async fn a_base_that_lists_other_agent_nodes_needs_force() {
         pubkey: None,
         expires: Expiry::After(180 * common::DAY),
         lan_endpoint: None,
+        exit: false,
+        dns: Vec::new(),
         sign,
     };
     admin::spoke_add(&rig.paths, &args, &mut out).await.unwrap();
@@ -1091,4 +1097,560 @@ async fn a_spoke_endpoint_without_a_port_takes_the_port_of_wgm_gw0_from_the_reco
     assert_eq!(line(&out, "Endpoint"), "203.0.113.7:51820");
     agent.stop().await;
     coord.stop().await;
+}
+
+/// `admin device exit <name> on --dns <dns>…`, or `off` without `on`, on `clock` with nothing on standard
+/// input: as the binary runs it when `clock` is the system's. Its report, or its error.
+async fn device_exit(
+    rig: &Rig,
+    name: &str,
+    on: bool,
+    dns: &[Ipv4Addr],
+    sign: SignArgs,
+    clock: Clock,
+) -> anyhow::Result<String> {
+    let args = SpokeExitArgs {
+        name: name.into(),
+        state: if on { ExitState::On } else { ExitState::Off },
+        dns: dns.to_vec(),
+        sign,
+    };
+    let mut stdin = Scripted::piped(Vec::new());
+    let mut runner = common::system_runner(&mut stdin);
+    runner.clock = clock;
+    let mut out = Vec::new();
+    Box::pin(admin::spoke_exit(&rig.paths, &args, &mut runner, &mut out)).await?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+/// [`device_exit`] on the system's clock, with the rig's signing options.
+async fn exit(rig: &Rig, name: &str, on: bool, dns: &[Ipv4Addr]) -> anyhow::Result<String> {
+    device_exit(rig, name, on, dns, rig.sign(), Clock::system()).await
+}
+
+/// A resolver of the documentation ranges, which stand for public ones.
+const RESOLVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
+
+/// Asserts that `after` is `before` with the next serial, a later issue time and `exit` as the internet
+/// exit of the device named `name`, and nothing else changed.
+fn only_the_exit_changed(before: wire::Roster, after: &wire::Roster, name: &str, exit: bool) {
+    assert!(after.issued_at >= before.issued_at, "{after:?}");
+    let mut expected = before;
+    expected.serial += 1;
+    expected.issued_at = after.issued_at;
+    let spoke = expected
+        .spokes
+        .iter_mut()
+        .find(|spoke| spoke.name == name)
+        .unwrap();
+    assert_ne!(spoke.exit, exit, "the test changes the exit");
+    spoke.exit = exit;
+    assert_eq!(after, &expected);
+}
+
+/// The two app prefixes the configuration of a device of the mesh alone routes, from its `AllowedIPs`.
+fn mesh_prefixes(config: &str) -> String {
+    let allowed = line(config, "AllowedIPs");
+    assert!(!allowed.contains("/0"), "{allowed}");
+    allowed.to_owned()
+}
+
+/// `device add --exit --dns` (DESIGN.md section 9.1, decision-log row 138): the entry carries the grant,
+/// signed with the roster, and every configuration printed routes everything into the tunnel and names the
+/// resolvers; a device added without it gets the configuration of the mesh alone.
+#[tokio::test(flavor = "current_thread")]
+async fn device_add_with_the_exit_grants_it_and_prints_a_full_tunnel_configuration() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    let plain = rig.spoke_add("tablet", None).await.unwrap();
+    let mesh = mesh_prefixes(&plain);
+    assert!(!plain.contains("DNS") && !plain.contains("internet"), "{plain}");
+
+    let resolvers = [Ipv4Addr::new(198, 51, 100, 53), RESOLVER];
+    let out = rig
+        .spoke_add_with("phone", Some("192.0.2.10"), true, &resolvers)
+        .await
+        .unwrap();
+    let full = format!("AllowedIPs = {mesh}, 0.0.0.0/0, ::/0\n");
+    let dns = "DNS = 198.51.100.53, 192.0.2.53\n";
+    assert_eq!(out.matches(&full).count(), 2, "both configurations: {out}");
+    assert_eq!(out.matches(dns).count(), 2, "both configurations: {out}");
+    assert!(
+        position(&out, "Address = ") < position(&out, dns) && position(&out, dns) < position(&out, "MTU = "),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "it reaches the internet through hub, IPv4 only, and asks 198.51.100.53, 192.0.2.53 for names\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        position(&out, "coordinator: holds roster 3") < position(&out, "it reaches the internet"),
+        "{out}"
+    );
+    assert!(
+        out.contains("`sudo wgmesh doctor` checks what that needs here"),
+        "{out}"
+    );
+
+    // The grant is in the signed roster, for this device alone, and the agent shows it.
+    let held = held_roster(&rig, authority(&rig)).await;
+    let exits: Vec<(&str, bool)> = held
+        .spokes
+        .iter()
+        .map(|spoke| (spoke.name.as_str(), spoke.exit))
+        .collect();
+    assert_eq!(exits, [("tablet", false), ("phone", true)]);
+    let status = rig.status().await;
+    assert_eq!(status["spokes"][0]["exit"], false, "{status}");
+    assert_eq!(status["spokes"][1]["exit"], true, "{status}");
+    assert_eq!(status["spokes"][1]["gateway_name"], "hub", "{status}");
+    assert_eq!(rig.coordinator_serial().await, 3);
+    agent.stop().await;
+    coord.stop().await;
+}
+
+/// `--dns` is judged before the passphrase is asked for (DESIGN.md section 9.1): 1 to 4 IPv4 addresses the
+/// exit forwards to, without duplicates, and only with `--exit` or `on`. Nothing is signed.
+#[tokio::test(flavor = "current_thread")]
+async fn resolvers_the_exit_cannot_use_are_refused_before_the_passphrase() {
+    let rig = Rig::new();
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    rig.spoke_add("phone", None).await.unwrap();
+    let last = fs::read(rig.paths.admin_dir.join("last-signed")).unwrap();
+    let mut sign = rig.sign();
+    sign.passphrase_file = Some(rig.path().join("no-such-file"));
+    let add = |exit: bool, dns: &[Ipv4Addr]| wgmesh::args::SpokeAddArgs {
+        name: "tablet".into(),
+        pubkey: None,
+        expires: Expiry::After(180 * common::DAY),
+        lan_endpoint: None,
+        exit,
+        dns: dns.to_vec(),
+        sign: sign.clone(),
+    };
+    let public = |last: u8| Ipv4Addr::new(198, 51, 100, last);
+    let five: Vec<Ipv4Addr> = (1..=5).map(public).collect();
+    let blocked = "the hub's internet exit does not forward to private, mesh or special addresses";
+    for (dns, refusal) in [
+        (
+            vec![Ipv4Addr::new(192, 168, 1, 1)],
+            format!("--dns 192.168.1.1: {blocked}"),
+        ),
+        (
+            vec![Ipv4Addr::new(10, 0, 0, 53)],
+            format!("--dns 10.0.0.53: {blocked}"),
+        ),
+        (
+            vec![Ipv4Addr::new(100, 80, 7, 1)],
+            format!("--dns 100.80.7.1: {blocked}"),
+        ),
+        (five, "--dns takes at most 4 addresses, not 5".to_owned()),
+        (
+            vec![public(1), public(1)],
+            "--dns names 198.51.100.1 twice".to_owned(),
+        ),
+        (Vec::new(), "the internet exit needs --dns".to_owned()),
+    ] {
+        let mut out = Vec::new();
+        let err = admin::spoke_add(&rig.paths, &add(true, &dns), &mut out)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").starts_with(&refusal), "{dns:?}: {err:#}");
+        let err = device_exit(&rig, "phone", true, &dns, sign.clone(), Clock::system())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").starts_with(&refusal), "{dns:?}: {err:#}");
+    }
+    let err = admin::spoke_add(&rig.paths, &add(false, &[RESOLVER]), &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").starts_with("--dns goes with --exit"),
+        "{err:#}"
+    );
+    let err = device_exit(&rig, "phone", false, &[RESOLVER], sign.clone(), Clock::system())
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").starts_with("`off` takes no --dns"), "{err:#}");
+    assert_eq!(rig.status().await["roster"]["serial"], 2);
+    assert_eq!(
+        fs::read(rig.paths.admin_dir.join("last-signed")).unwrap(),
+        last,
+        "nothing was signed"
+    );
+    agent.stop().await;
+}
+
+/// Asserts that `out`, the report of `device exit phone on --dns 192.0.2.53` that signs roster 3, holds its
+/// steps in order and then the two lines to set in the WireGuard app, with `mesh` the device's mesh prefixes,
+/// and no key.
+fn assert_reports_the_lines_to_set(out: &str, mesh: &str) {
+    let signed = position(out, "signed: roster 3\n");
+    let held = position(out, "agent: holds roster 3\n");
+    let granted = position(
+        out,
+        "device \"phone\" (node 2): internet exit on, through \"hub\"\n",
+    );
+    let coordinator = position(out, "coordinator: holds roster 3\n");
+    let lines = position(out, "  in [Interface]:  DNS = 192.0.2.53\n");
+    assert!(
+        signed < held && held < granted && granted < coordinator && coordinator < lines,
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "  in [Peer]:       AllowedIPs = {mesh}, 0.0.0.0/0, ::/0\n"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "No new QR code: the device's private key is not kept, and the preshared key never leaves the \
+             gateway's agent."
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "`sudo wgmesh admin device rm phone`, then `sudo wgmesh admin device add phone --exit --dns \
+             192.0.2.53`"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("`sudo wgmesh doctor` checks what the internet exit needs"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("PrivateKey") && !out.contains("PresharedKey"),
+        "{out}"
+    );
+}
+
+/// Asserts that `device exit NAME on` and `off` refuse each of `names` in the device's words.
+async fn assert_no_device(rig: &Rig, names: &[&str]) {
+    for name in names {
+        for on in [true, false] {
+            let dns: &[Ipv4Addr] = if on { &[RESOLVER] } else { &[] };
+            let err = exit(rig, name, on, dns).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&format!(
+                    "the roster lists no device {name:?}: `wgmesh admin device ls` lists them"
+                )),
+                "{name} {on}: {err:#}"
+            );
+        }
+    }
+}
+
+/// `device exit NAME on|off` (DESIGN.md section 9.1, decision-log row 138) signs the grant of one device
+/// and nothing else, on the runner's clock; a value the entry holds signs nothing; `renew` keeps the grant;
+/// a name that is no device is refused in the device's words.
+#[tokio::test(flavor = "current_thread")]
+async fn exit_on_and_off_sign_the_grant_alone_and_a_value_held_signs_nothing() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    let mesh = mesh_prefixes(&rig.spoke_add("phone", None).await.unwrap());
+    let authority = authority(&rig);
+    let last = || fs::read(rig.paths.admin_dir.join("last-signed")).unwrap();
+
+    // Off for a device that does not have it: nothing is signed.
+    let before = last();
+    let out = exit(&rig, "phone", false, &[]).await.unwrap();
+    assert!(
+        out.contains("\"phone\" does not have the internet exit: nothing to sign\n"),
+        "{out}"
+    );
+    assert!(!out.contains("signed:"), "{out}");
+    assert_eq!(last(), before);
+
+    // On, signed at the runner's clock: the grant and nothing else, then the two lines to set.
+    let before = held_roster(&rig, authority).await;
+    let at = wgmeshd::wall_now().checked_add_secs(30).unwrap();
+    let clock = Clock::from_fn(move || at);
+    let out = device_exit(&rig, "phone", true, &[RESOLVER], rig.sign(), clock)
+        .await
+        .unwrap();
+    assert_reports_the_lines_to_set(&out, &mesh);
+    let after = held_roster(&rig, authority).await;
+    assert_eq!(after.issued_at, at.as_secs(), "signed at the runner's clock");
+    only_the_exit_changed(before, &after, "phone", true);
+    assert_eq!(rig.status().await["spokes"][0]["exit"], true);
+    assert_eq!(rig.coordinator_serial().await, 3);
+
+    // On again: the entry holds it, so nothing is signed.
+    let before = last();
+    let out = exit(&rig, "phone", true, &[RESOLVER]).await.unwrap();
+    assert!(
+        out.contains("device \"phone\": internet exit already on in roster 3: nothing to sign\n"),
+        "{out}"
+    );
+    assert!(!out.contains("signed:"), "{out}");
+    assert_eq!(last(), before);
+
+    // A renewal keeps the grant.
+    let args = SpokeRenewArgs {
+        name: "phone".into(),
+        expires: Expiry::Never,
+        sign: rig.sign(),
+    };
+    admin::spoke_renew(&rig.paths, &args, &mut Vec::new())
+        .await
+        .unwrap();
+    let renewed = held_roster(&rig, authority).await;
+    assert_eq!((renewed.serial, renewed.spokes[0].exit), (4, true));
+
+    // Off: the grant and nothing else, and the lines that end the full tunnel.
+    let out = exit(&rig, "phone", false, &[]).await.unwrap();
+    assert!(
+        out.contains("device \"phone\" (node 2): internet exit off\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("it has no internet while its tunnel is on, until that configuration changes"),
+        "{out}"
+    );
+    assert!(out.contains("  in [Interface]:  remove the DNS line\n"), "{out}");
+    assert!(
+        out.contains(&format!("  in [Peer]:       AllowedIPs = {mesh}\n")),
+        "{out}"
+    );
+    let withdrawn = held_roster(&rig, authority).await;
+    only_the_exit_changed(renewed, &withdrawn, "phone", false);
+    assert_eq!(rig.status().await["spokes"][0]["exit"], false);
+    let before = last();
+    let out = exit(&rig, "phone", false, &[]).await.unwrap();
+    assert!(
+        out.contains("\"phone\" does not have the internet exit: nothing to sign\n"),
+        "{out}"
+    );
+    assert_eq!(last(), before);
+
+    // A name the roster does not list, and a member's: no device, nothing signed.
+    assert_no_device(&rig, &["nobody", "hub"]).await;
+    assert_eq!(last(), before);
+    assert_eq!(rig.status().await["roster"]["serial"], 5);
+    agent.stop().await;
+    coord.stop().await;
+}
+
+/// A node record of the member `node` with capability `cap`, as its agent would sign it with `identity`.
+fn record_of(
+    identity: &wgmesh_trust::IdentitySecretKey,
+    mesh: wgmesh_proto::MeshId,
+    node: u16,
+    cap: u32,
+    seq: u64,
+) -> wire::Signed {
+    let issued_at = wgmeshd::wall_now().as_secs();
+    let message = wire::NodeRecord {
+        mesh_id: mesh.into(),
+        node_id: node.into(),
+        seq,
+        wg_pub: wgmesh_trust::WgSecretKey::from_bytes(&[0x61; 32])
+            .public_key()
+            .into(),
+        gw_pub: wgmesh_trust::WgSecretKey::from_bytes(&[0x62; 32])
+            .public_key()
+            .into(),
+        wg_port: 51_821,
+        gw_port: 51_820,
+        cap,
+        issued_at,
+        not_after: issued_at + 7 * common::DAY,
+        ..wire::NodeRecord::default()
+    };
+    let payload = wgmesh_proto::signed::encode_payload(&message).unwrap();
+    identity
+        .sign(&wgmesh_proto::NodeRecord::from_payload(payload).unwrap())
+        .into_wire()
+}
+
+/// Publishes `record` to the coordinator, as the agent of its node would, and waits until the local agent
+/// holds the record of `node` with sequence number `seq`.
+async fn publish_record(rig: &Rig, record: wire::Signed, node: u32, seq: u64) {
+    use wgmesh_proto::wire::{envelope::Msg, local_reply::Reply, local_request::Req};
+
+    let mut coord = wgmesh::coord::CoordClient::connect(&rig.paths.coord_socket)
+        .await
+        .unwrap();
+    let answer = coord
+        .ask(Msg::PublishRecord(wire::PublishRecord { record: Some(record) }))
+        .await
+        .unwrap();
+    assert!(matches!(answer, Msg::Ack(_)), "{answer:?}");
+    for _ in 0..250 {
+        let mut client = wgmeshd::LocalClient::connect(&rig.paths.agent_socket)
+            .await
+            .unwrap();
+        let reply = client
+            .request(&wire::LocalRequest::from(Req::Fetch(wire::LocalFetch {})))
+            .await
+            .unwrap();
+        let Some(Reply::State(state)) = reply.reply else {
+            panic!("a state, not {reply:?}");
+        };
+        let held = state.update.unwrap_or_default().records.iter().any(|signed| {
+            let record: wire::NodeRecord = wgmesh_proto::signed::decode_payload(&signed.payload).unwrap();
+            record.node_id == node && record.seq == seq
+        });
+        if held {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the local agent never held record {seq} of node {node}");
+}
+
+/// `exit on` asks the record of the device's gateway, before the passphrase is asked for (DESIGN.md section
+/// 9.1, decision-log row 138): none, or one of capability 1, is refused; once the gateway's agent publishes
+/// capability 2, the grant is signed, and its agent is the one that acts on it.
+#[tokio::test(flavor = "current_thread")]
+async fn exit_on_wants_the_devices_gateway_to_know_the_exit() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    let vps = wgmesh_trust::IdentitySecretKey::from_bytes(&[0x0C; 32]);
+    let psk = wgmesh_trust::Psk::from_bytes(&[0x3C; 32]);
+    let key = wgmesh_trust::WgSecretKey::from_bytes(&[0x3D; 32]).public_key();
+    let (mesh, _) = sign_edited(&rig, |message, mesh| {
+        message.members.push(wire::Member {
+            node_id: 6,
+            name: "vps".into(),
+            identity_pub: vps.public_key().to_wire(),
+            roles: Roles::GATEWAY.bits(),
+            ..wire::Member::default()
+        });
+        let node = NodeId::new(7).unwrap();
+        let gateway = NodeId::new(6).unwrap();
+        let commit = psk.commit(mesh, node);
+        wgmesh::roster::add_spoke(message, node, "tab", key, gateway, commit, 0);
+    })
+    .await;
+    // The coordinator takes roster 2 from the agent before it judges the gateway's records by it.
+    for _ in 0..250 {
+        if rig.coordinator_serial().await == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rig.coordinator_serial().await, 2);
+    let mut sign = rig.sign();
+    sign.force = true;
+    let mut unread = sign.clone();
+    unread.passphrase_file = Some(rig.path().join("no-such-file"));
+
+    let err = device_exit(&rig, "tab", true, &[RESOLVER], unread.clone(), Clock::system())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").starts_with("gateway \"vps\" has published no node record"),
+        "{err:#}"
+    );
+    // An admin directory that keeps no public key has the record judged once the key is unsealed, on the
+    // base the change would be signed on: refused all the same, and nothing signed.
+    let admin_dir = wgmesh::authority::AdminDir::new(&rig.paths.admin_dir);
+    fs::remove_file(admin_dir.public_key_path()).unwrap();
+    let last = fs::read(rig.paths.admin_dir.join("last-signed")).unwrap();
+    let err = device_exit(&rig, "tab", true, &[RESOLVER], sign.clone(), Clock::system())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").starts_with("gateway \"vps\" has published no node record"),
+        "{err:#}"
+    );
+    assert!(
+        admin_dir.public_key().unwrap().is_some(),
+        "the unsealing kept it again"
+    );
+    assert_eq!(fs::read(rig.paths.admin_dir.join("last-signed")).unwrap(), last);
+    let seq = wgmeshd::wall_now().as_secs();
+    publish_record(&rig, record_of(&vps, mesh, 6, 1, seq), 6, seq).await;
+    let err = device_exit(&rig, "tab", true, &[RESOLVER], unread, Clock::system())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").starts_with(
+            "gateway \"vps\" runs a wgmesh that ignores the exit: its node record has capability 1"
+        ),
+        "{err:#}"
+    );
+    assert_eq!(rig.status().await["roster"]["serial"], 2, "nothing was signed");
+
+    publish_record(&rig, record_of(&vps, mesh, 6, 2, seq + 1), 6, seq + 1).await;
+    let out = device_exit(&rig, "tab", true, &[RESOLVER], sign, Clock::system())
+        .await
+        .unwrap();
+    assert!(
+        out.contains("device \"tab\" (node 7): internet exit on, through \"vps\"\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\"tab\" is a device of \"vps\": its agent acts on the grant once it holds roster 3"),
+        "{out}"
+    );
+    assert_eq!(rig.status().await["spokes"][0]["exit"], true);
+    agent.stop().await;
+    coord.stop().await;
+}
+
+/// A local agent from before the internet exit, whose status has no `exit` object, ignores the grant: a
+/// record keeps its capability until its agent signs a new one, so after a rollback the record may still
+/// claim it. `device add --exit` and `device exit on` stop before the passphrase is asked for (DESIGN.md
+/// section 9.1).
+#[tokio::test(flavor = "current_thread")]
+async fn a_local_agent_whose_status_shows_no_exit_takes_no_grant() {
+    use wgmesh_proto::wire::local_reply::Reply;
+
+    let rig = Rig::new();
+    // A stand-in for the older agent: every request gets its status, which has no `exit` object.
+    let listener = wgmeshd::listen::bind(&rig.paths.agent_socket).unwrap();
+    let (calls, mut inbox) = tokio::sync::mpsc::channel(wgmeshd::listen::CALL_QUEUE);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let accept = tokio::spawn(wgmeshd::listen::serve(
+        listener,
+        common::uid(rig.path()),
+        calls,
+        stopped,
+    ));
+    let older = tokio::spawn(async move {
+        while let Some(call) = inbox.recv().await {
+            let json = r#"{"version":"0.1.0","forwarding":{"wanted":[],"kept":[]},"spokes":[]}"#;
+            let status = Reply::Status(wire::LocalStatusReply { json: json.into() });
+            drop(call.reply.send(wire::LocalReply::from(status)));
+        }
+    });
+    let mut sign = rig.sign();
+    sign.passphrase_file = Some(rig.path().join("no-such-file"));
+    let refusal = "the local agent runs a wgmesh that ignores the exit";
+
+    let args = wgmesh::args::SpokeAddArgs {
+        name: "phone".into(),
+        pubkey: None,
+        expires: Expiry::After(180 * common::DAY),
+        lan_endpoint: None,
+        exit: true,
+        dns: vec![RESOLVER],
+        sign: sign.clone(),
+    };
+    let err = admin::spoke_add(&rig.paths, &args, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").starts_with(refusal), "{err:#}");
+    let err = device_exit(&rig, "phone", true, &[RESOLVER], sign, Clock::system())
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").starts_with(refusal), "{err:#}");
+
+    stop.send_replace(true);
+    accept.await.unwrap();
+    older.await.unwrap();
 }

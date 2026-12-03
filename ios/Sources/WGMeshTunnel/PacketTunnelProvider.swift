@@ -16,6 +16,13 @@ import WGMeshShared
 /// an `NWPathMonitor` tells the engine at once when the network changes and has the endpoint resolved
 /// again, and a timer logs the memory every 10 s and re-resolves the endpoint now and then (`Lookups`).
 ///
+/// A profile with the internet exit is a full tunnel (DESIGN.md sections 9.1 and 11.2, row 138): its
+/// default routes cover the hub's address, so the settings are applied again, with the new address excluded,
+/// before the engine is handed it. Its resolvers are reached through the tunnel, which a changed home address
+/// leaves dead, so after a failed lookup, or when the engine has had no session for more than 240 s (180 s
+/// and a margin), the endpoint is looked up with the tunnel's DNS left out of the settings for a moment. None of this has run on
+/// the phone yet.
+///
 /// Threads: the start, path changes, the fatal event and the stop run on `queue`, one at a time, so a stop
 /// can never overtake a start that is waiting for its settings. Lookups while running wait on
 /// `resolverQueue`, never on `queue`, so neither a roam nor a stop waits for DNS. `snapshot` is what
@@ -159,10 +166,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             update { $0.settings = ExtensionCheck(id: ExtensionCheck.settings, outcome: .failed, detail: message) }
             return fail(done, TunnelFailure.networkSettings.error(message))
         }
-        Self.log.notice("settings applied: \(summary.settingsDescription, privacy: .public)")
+        let description = summary.settingsDescription(remote: resolved)
+        Self.log.notice("settings applied: \(description, privacy: .public)")
         update {
-            $0.settings = ExtensionCheck(id: ExtensionCheck.settings, outcome: .passed,
-                                         detail: "Applied \(summary.settingsDescription).")
+            $0.settings = ExtensionCheck(id: ExtensionCheck.settings, outcome: .passed, detail: "Applied \(description).")
         }
 
         // 4. The utun descriptor, which exists only once the settings are applied.
@@ -338,14 +345,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// address may change), and how soon a lookup that failed is retried.
     private static let refreshInterval: TimeInterval = 300
     private static let retryInterval: TimeInterval = 30
+    /// Full tunnel: a session older than this is gone, so the hub's address may have changed behind a name
+    /// the tunnel's own resolvers can no longer look up. WireGuard rejects a session after 180 s, and an idle
+    /// healthy one may show that age until its next send (a keepalive, every 25 s in the hub's profile)
+    /// handshakes again, so the bound has that margin.
+    private static let sessionLapse: TimeInterval = 240
+    /// Full tunnel: the least time between two lookups with the tunnel's DNS left out, after a failed lookup
+    /// and after a lapsed session; each leaves the device without the tunnel's resolvers for up to the
+    /// lookup's timeout.
+    private static let bypassAfterFailure: TimeInterval = 60
+    private static let bypassAfterLapse: TimeInterval = 300
 
-    /// The running tunnel's lookups; only on `queue`. One waits on `resolverQueue` at a time; a request
-    /// while it waits runs once more afterwards, and the older answer is dropped.
+    /// The running tunnel's lookups; only on `queue`. One runs at a time, with the settings that go with it
+    /// (`inFlight` holds from the first step to `endLookup`); a request while it runs runs once more
+    /// afterwards, and the older answer is dropped.
     private struct Lookups {
         var inFlight = false
         var pending = false
         var lastAt: Date?
         var lastFailed = false
+        /// Full tunnel: the settings in place leave out the tunnel's DNS. `endLookup` and the tick put it back.
+        var dnsLeftOut = false
+        /// Full tunnel: when a lookup last began with the tunnel's DNS left out.
+        var lastBypassAt: Date?
+        /// Full tunnel: when the engine last had a session, as far as its status shows; the start or the last
+        /// wake until it shows one.
+        var sessionSeenAt: Date?
     }
 
     private func startMonitoring() {
@@ -353,6 +378,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         lookups.pending = false
         lookups.lastAt = Date()
         lookups.lastFailed = false
+        lookups.dnsLeftOut = false
+        lookups.lastBypassAt = nil
+        lookups.sessionSeenAt = Date()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in self?.pathChanged(path) }
         monitor.start(queue: queue)
@@ -379,12 +407,41 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     private func tick() {
         Self.logMemory()
-        guard read().phase == .running, let endpoint = read().endpoint,
-              lastPath?.status == .satisfied, let lastAt = lookups.lastAt else { return }
-        let age = Date().timeIntervalSince(lastAt)
+        let state = read()
+        guard state.phase == .running else { return }
+        // The tunnel's DNS is still left out after iOS refused to put it back: try again.
+        if lookups.dnsLeftOut && !lookups.inFlight {
+            lookups.inFlight = true
+            return endLookup(again: false)
+        }
+        guard let endpoint = state.endpoint, lastPath?.status == .satisfied, let lastAt = lookups.lastAt else { return }
+        let now = Date()
+        if state.summary?.fullTunnel == true, let reason = bypassReason(endpoint, now: now) {
+            return resolveEndpoint(bypassing: reason)
+        }
+        let age = now.timeIntervalSince(lastAt)
         if lookups.lastFailed ? age >= Self.retryInterval : (!endpoint.isIP && age >= Self.refreshInterval) {
             resolveEndpoint()
         }
+    }
+
+    /// Full tunnel, on `queue`: why the endpoint is due a lookup with the tunnel's DNS left out, or nil. After
+    /// a failed lookup, at the retry; for a name, when the engine has had no session for more than
+    /// `sessionLapse` (a literal needs no resolver).
+    private func bypassReason(_ endpoint: SpokeSummary.Endpoint, now: Date) -> String? {
+        let sinceBypass = lookups.lastBypassAt.map { now.timeIntervalSince($0) } ?? .infinity
+        if lookups.lastFailed, sinceBypass >= Self.bypassAfterFailure,
+           let lastAt = lookups.lastAt, now.timeIntervalSince(lastAt) >= Self.retryInterval {
+            return "the last lookup failed"
+        }
+        guard !endpoint.isIP, sinceBypass >= Self.bypassAfterLapse else { return nil }
+        if let age = SpokeEngine.status()?.handshakeAgeSeconds {
+            let at = now.addingTimeInterval(-TimeInterval(age))
+            if at > lookups.sessionSeenAt ?? .distantPast { lookups.sessionSeenAt = at }
+        }
+        guard let seen = lookups.sessionSeenAt else { return nil }
+        let silent = now.timeIntervalSince(seen)
+        return silent > Self.sessionLapse ? "no session for \(Int(silent)) s" : nil
     }
 
     /// DESIGN.md section 11.2: `phys_footprint` and the headroom every 10 s. Below 8 MiB the design calls a
@@ -417,8 +474,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     /// On `queue`: resolves the endpoint on `resolverQueue` for the current path, or, when a lookup is
-    /// already waiting, has it run once more after that one.
-    private func resolveEndpoint() {
+    /// already under way, has it run once more after that one. With `bypassing` (a full tunnel only), the
+    /// settings are first applied without the tunnel's DNS, and `endLookup` puts it back.
+    private func resolveEndpoint(bypassing reason: String? = nil) {
         guard !lookups.inFlight else {
             lookups.pending = true
             return
@@ -427,49 +485,158 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         guard state.phase == .running, let endpoint = state.endpoint else { return }
         lookups.inFlight = true
         lookups.pending = false
+        if let reason, let summary = state.summary, summary.fullTunnel, let resolved = state.resolved {
+            bypass(endpoint, summary, resolved, generation: state.generation, reason: reason)
+        } else {
+            lookup(endpoint, generation: state.generation, bypassed: false)
+        }
+    }
+
+    /// On `queue`, with the slot taken: a full tunnel's settings without its DNS, then the lookup. A refusal
+    /// does not stop the lookup, which may still get through.
+    private func bypass(_ endpoint: SpokeSummary.Endpoint, _ summary: SpokeSummary, _ resolved: ResolvedEndpoint,
+                        generation: Int, reason: String) {
+        lookups.lastBypassAt = Date()
+        Self.log.notice("looking up \(endpoint.host, privacy: .public) without the tunnel’s DNS: \(reason, privacy: .public)")
+        applySettings(summary, remote: resolved, withDNS: false, generation: generation) { _ in
+            self.lookup(endpoint, generation: generation, bypassed: true)
+        }
+    }
+
+    private func lookup(_ endpoint: SpokeSummary.Endpoint, generation: Int, bypassed: Bool) {
         let family = EndpointResolver.preferredFamily(for: lastPath)
-        let generation = state.generation
         resolverQueue.async {
             let result = EndpointResolver.resolve(host: endpoint.host, port: endpoint.port, prefer: family)
-            self.queue.async { self.lookupFinished(result, generation: generation) }
+            self.queue.async { self.lookupFinished(result, generation: generation, bypassed: bypassed) }
         }
     }
 
     /// On `queue`. Moves the engine when the address changed; drops the answer when a newer path asked
-    /// meanwhile (and resolves for that one) or the tunnel is no longer the one that asked.
-    private func lookupFinished(_ result: Result<ResolvedEndpoint, ResolutionError>, generation: Int) {
-        lookups.inFlight = false
+    /// meanwhile (and resolves for that one) or the tunnel is no longer the one that asked. An answer got
+    /// with the tunnel's DNS left out is used all the same: it may be the only one that gets through.
+    private func lookupFinished(_ result: Result<ResolvedEndpoint, ResolutionError>, generation: Int, bypassed: Bool) {
         let state = read()
         guard state.phase == .running else {
+            lookups.inFlight = false
             lookups.pending = false
             return
         }
-        guard state.generation == generation, !lookups.pending else {
-            resolveEndpoint()
-            return
-        }
+        guard state.generation == generation, bypassed || !lookups.pending else { return endLookup(again: true) }
         lookups.lastAt = Date()
         switch result {
         case .failure(let error):
             // Keep the old address; the tick tries again in 30 s.
             lookups.lastFailed = true
             Self.log.error("\(error.logLine, privacy: .public)")
-        case .success(let address) where address != state.resolved:
-            let previous = state.resolved?.engineText ?? "none"
-            let rc = address.engineText.withCString { wgm_spoke_set_endpoint($0) }
-            guard rc == WGM_OK else {
-                // The engine keeps the old address, and so does the report; the tick retries.
-                lookups.lastFailed = true
-                Self.log.error("wgm_spoke_set_endpoint: \(SpokeEngine.describe(rc), privacy: .public)")
-                return
+            // A full tunnel's own resolvers may be what failed: once more without them, at once.
+            if !bypassed, let summary = state.summary, summary.fullTunnel, let endpoint = state.endpoint,
+               let resolved = state.resolved,
+               lookups.lastBypassAt.map({ Date().timeIntervalSince($0) >= Self.bypassAfterFailure }) ?? true {
+                return bypass(endpoint, summary, resolved, generation: generation, reason: "the lookup failed")
             }
-            lookups.lastFailed = false
-            update { $0.resolved = address }
-            Self.log.notice("endpoint now \(address.engineText, privacy: .public) (was \(previous, privacy: .public))")
-            // The settings are not applied again: a spoke's AllowedIPs (the mesh prefixes) never cover the
-            // hub's public address, so only the cosmetic tunnelRemoteAddress goes stale.
+            endLookup(again: false)
+        case .success(let address) where address != state.resolved:
+            moveEndpoint(to: address, state: state)
         case .success:
             lookups.lastFailed = false
+            endLookup(again: false)
+        }
+    }
+
+    /// On `queue`, with the slot taken: hands the engine the hub's new address. A mesh-only profile's routes
+    /// (the mesh prefixes) never cover the hub's public address, so the engine moves at once and only the
+    /// cosmetic tunnelRemoteAddress goes stale. A full tunnel's default routes do cover it, so its settings
+    /// are applied again first, excluding the new address and with the tunnel's DNS, and the engine moves
+    /// only once iOS has taken them; when it refuses, the engine keeps the old address, still excluded.
+    private func moveEndpoint(to address: ResolvedEndpoint, state: Snapshot) {
+        guard let summary = state.summary, summary.fullTunnel else {
+            setEngineEndpoint(address, previous: state.resolved)
+            return endLookup(again: false)
+        }
+        applySettings(summary, remote: address, withDNS: true, generation: state.generation) { applied in
+            guard applied else {
+                // The tick tries again in 30 s.
+                self.lookups.lastFailed = true
+                return self.endLookup(again: false)
+            }
+            if self.setEngineEndpoint(address, previous: state.resolved) { return self.endLookup(again: false) }
+            // The engine keeps the old address, which the settings no longer exclude: exclude it again.
+            guard let previous = state.resolved else { return self.endLookup(again: false) }
+            self.applySettings(summary, remote: previous, withDNS: true, generation: state.generation) { _ in
+                self.endLookup(again: false)
+            }
+        }
+    }
+
+    /// On `queue`: `wgm_spoke_set_endpoint`, and the report's address when it took it.
+    @discardableResult
+    private func setEngineEndpoint(_ address: ResolvedEndpoint, previous: ResolvedEndpoint?) -> Bool {
+        let rc = address.engineText.withCString { wgm_spoke_set_endpoint($0) }
+        guard rc == WGM_OK else {
+            // The engine keeps the old address, and so does the report; the tick retries.
+            lookups.lastFailed = true
+            Self.log.error("wgm_spoke_set_endpoint: \(SpokeEngine.describe(rc), privacy: .public)")
+            return false
+        }
+        lookups.lastFailed = false
+        update { $0.resolved = address }
+        let was = previous?.engineText ?? "none"
+        Self.log.notice("endpoint now \(address.engineText, privacy: .public) (was \(was, privacy: .public))")
+        return true
+    }
+
+    /// On `queue`: the end of every lookup and of the settings that went with it. Puts the tunnel's DNS back
+    /// when it is still left out, frees the slot, and runs the lookup asked for meanwhile (or, with `again`,
+    /// one for the path or start that replaced the one that asked).
+    private func endLookup(again: Bool) {
+        let state = read()
+        guard state.phase == .running else {
+            lookups.inFlight = false
+            lookups.pending = false
+            return
+        }
+        if lookups.dnsLeftOut, let summary = state.summary, let resolved = state.resolved {
+            // When iOS refuses, `dnsLeftOut` stays set and the tick tries again.
+            applySettings(summary, remote: resolved, withDNS: true, generation: state.generation) { _ in
+                self.lookups.inFlight = false
+                if again || self.lookups.pending { self.resolveEndpoint() }
+            }
+            return
+        }
+        lookups.inFlight = false
+        if again || lookups.pending { resolveEndpoint() }
+    }
+
+    /// On `queue`, while the tunnel runs as `generation`: applies `summary`'s settings for `remote`, with or
+    /// without its DNS, and continues on `queue` with whether iOS took them (false, without applying, for a
+    /// tunnel that stopped or started again meanwhile). The log and the `settings` check say what is in
+    /// place: on the phone, that line is how a re-applied excluded route shows.
+    private func applySettings(_ summary: SpokeSummary, remote: ResolvedEndpoint, withDNS: Bool, generation: Int,
+                               then next: @escaping @Sendable (Bool) -> Void) {
+        let state = read()
+        guard state.phase == .running, state.generation == generation else { return next(false) }
+        if !withDNS { lookups.dnsLeftOut = true }
+        let description = summary.settingsDescription(remote: remote, withDNS: withDNS)
+        setTunnelNetworkSettings(summary.networkSettings(remote: remote, withDNS: withDNS)) { error in
+            self.queue.async {
+                let current = self.read()
+                guard current.phase == .running, current.generation == generation else { return next(false) }
+                if let error {
+                    let message = "iOS refused the tunnel’s settings for \(remote.engineText): \(error.localizedDescription)"
+                    Self.log.error("\(message, privacy: .public)")
+                    self.update {
+                        $0.settings = ExtensionCheck(id: ExtensionCheck.settings, outcome: .warning, detail: message + ".")
+                    }
+                    return next(false)
+                }
+                if withDNS { self.lookups.dnsLeftOut = false }
+                Self.log.notice("settings applied again: \(description, privacy: .public)")
+                self.update {
+                    $0.settings = ExtensionCheck(id: ExtensionCheck.settings, outcome: .passed,
+                                                 detail: "Applied \(description).")
+                }
+                next(true)
+            }
         }
     }
 
@@ -497,7 +664,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     override func wake() {
         wgm_spoke_wake()
         queue.async {
-            if self.read().phase == .running && self.tickTimer == nil { self.startTicking() }
+            guard self.read().phase == .running else { return }
+            // The session aged while the device slept; the engine handshakes again now.
+            self.lookups.sessionSeenAt = Date()
+            if self.tickTimer == nil { self.startTicking() }
         }
     }
 

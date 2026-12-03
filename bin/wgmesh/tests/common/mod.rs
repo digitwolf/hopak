@@ -5,7 +5,7 @@
 #![allow(dead_code, reason = "each test file uses its own subset of the fixtures")]
 
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -305,12 +305,26 @@ impl Rig {
     }
 
     pub(crate) async fn spoke_add(&self, name: &str, lan: Option<&str>) -> anyhow::Result<String> {
+        self.spoke_add_with(name, lan, false, &[]).await
+    }
+
+    /// `admin device add <name>`, with `--exit` and each of `dns` as a `--dns` (DESIGN.md section 9.1,
+    /// decision-log row 138), on the system's clock as the binary runs it. Its report, or its error.
+    pub(crate) async fn spoke_add_with(
+        &self,
+        name: &str,
+        lan: Option<&str>,
+        exit: bool,
+        dns: &[Ipv4Addr],
+    ) -> anyhow::Result<String> {
         let mut out = Vec::new();
         let args = SpokeAddArgs {
             name: name.into(),
             pubkey: None,
             expires: Expiry::After(180 * DAY),
             lan_endpoint: lan.map(str::to_owned),
+            exit,
+            dns: dns.to_vec(),
             sign: self.sign(),
         };
         admin::spoke_add(&self.paths, &args, &mut out).await?;

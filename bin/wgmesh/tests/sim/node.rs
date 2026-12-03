@@ -1,7 +1,8 @@
 //! A simulated host's agent: the real `wgmeshd` driver without kernel devices, on the run's wall clock and a
 //! random stream of the run's seed, with its own state directory and `agent.sock`, its peer transports on
-//! the simulated peer network (`sim/peers.rs`), its log kept apart from every other agent's, and the watch
-//! the trace keeps on the newcomer's status.
+//! the simulated peer network (`sim/peers.rs`), the uplinks of the internet exit given in place of a default
+//! route it could read, its log kept apart from every other agent's, and the watch the trace keeps on the
+//! newcomer's status.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
 #![allow(
     clippy::unwrap_used,
@@ -47,12 +48,18 @@ pub(crate) struct Host<C: Connector> {
     pub(crate) drawer: Drawer,
 }
 
+/// The uplink every simulated host has until a scenario moves its default route ([`Node::set_uplinks`]).
+pub(crate) const UPLINK: &str = "eth0";
+
 /// A running agent.
 pub(crate) struct Node<C: Connector> {
     /// Its `agent.sock`.
     pub(crate) socket: PathBuf,
     host: Host<C>,
     incarnation: u32,
+    /// The uplinks of the internet exit it is given (`Agent::with_uplinks`), which it reads only while its
+    /// netmap lists an exit spoke; a restart keeps them.
+    uplinks: watch::Sender<Vec<String>>,
     stop: watch::Sender<bool>,
     driver: JoinHandle<()>,
     accept: JoinHandle<()>,
@@ -64,8 +71,19 @@ impl<C: Connector + Clone> Node<C> {
     /// `dir/agent.sock`, its keys, nonces and jitter from the seed's stream of the drawer and incarnation,
     /// its log in a buffer of its own, its peer transports on `peers`, which it binds once it holds a
     /// netmap (`Agent::with_peer_net`). With `interfaces`, it takes them as the host's interface addresses,
-    /// so that it publishes local endpoints as the coordinator host.
+    /// so that it publishes local endpoints as the coordinator host. Its uplink is [`UPLINK`].
     pub(crate) async fn start(host: Host<C>, incarnation: u32, log: Log) -> Self {
+        let (uplinks, _) = watch::channel(vec![UPLINK.to_owned()]);
+        Self::start_with(host, incarnation, log, uplinks).await
+    }
+
+    /// [`Self::start`], given the uplinks `uplinks` holds.
+    async fn start_with(
+        host: Host<C>,
+        incarnation: u32,
+        log: Log,
+        uplinks: watch::Sender<Vec<String>>,
+    ) -> Self {
         let state = host.dir.join("agent-state");
         let config = AgentConfig {
             state_dir: state.clone(),
@@ -84,11 +102,13 @@ impl<C: Connector + Clone> Node<C> {
         let (calls, inbox) = mpsc::channel(listen::CALL_QUEUE);
         let (stop, stopped) = watch::channel(false);
         let accept = tokio::spawn(listen::serve(listener, uid(&host.dir), calls, stop.subscribe()));
-        let driver = drive(configure(agent, &host, random), inbox, stopped, &log);
+        let agent = configure(agent, &host, random).with_uplinks(uplinks.subscribe());
+        let driver = drive(agent, inbox, stopped, &log);
         Self {
             socket,
             host,
             incarnation,
+            uplinks,
             stop,
             driver,
             accept,
@@ -97,11 +117,19 @@ impl<C: Connector + Clone> Node<C> {
     }
 
     /// Stops it and starts it again, as a restart of the daemon would: the next incarnation, its state as
-    /// it left it on disk.
+    /// it left it on disk, its uplinks as they stand.
     pub(crate) async fn restart(self) -> Self {
         let (host, incarnation, log) = (self.host.clone(), self.incarnation, self.log.clone());
+        let (uplinks, _) = watch::channel(self.uplinks.borrow().clone());
         self.stop().await;
-        Self::start(host, incarnation + 1, log).await
+        Self::start_with(host, incarnation + 1, log, uplinks).await
+    }
+
+    /// Moves the host's default route to `names`, the uplinks the agent takes at its next build of a netmap
+    /// that lists an exit spoke, within a minute; none stands for a host without a default route.
+    pub(crate) fn set_uplinks(&self, names: &[&str]) {
+        self.uplinks
+            .send_replace(names.iter().map(|name| (*name).to_owned()).collect());
     }
 
     /// Its status.

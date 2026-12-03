@@ -298,8 +298,9 @@ struct PastePage: View {
 
 // MARK: - Confirm
 
-/// What will be set up, before anything is saved: the hub, this device's addresses and the mesh prefixes.
-/// The keys are only said to be there. Confirming saves the VPN configuration (iOS asks first, and this page
+/// What will be set up, before anything is saved: the hub, this device's addresses and the mesh prefixes,
+/// and for a profile with the internet exit that all traffic goes to the hub, with its DNS servers. The keys
+/// are only said to be there. Confirming saves the VPN configuration (iOS asks first, and this page
 /// says so when it will) and connects with the new profile.
 ///
 /// Outcomes show inline, never as alerts: `RootView` cannot present an alert while this sheet is up.
@@ -384,11 +385,20 @@ struct ConfirmProfilePage: View {
                 KeyValueRow(profile.addresses.count == 1 ? "Address" : "Addresses",
                             profile.addressesWithoutPrefix.joined(separator: "\n"), mono: true, stacked: true)
                 KeyValueRow("Mesh", profile.meshPrefixes.joined(separator: "\n"), mono: true, stacked: true)
+                if profile.isFullTunnel {
+                    KeyValueRow("Routes", "All traffic")
+                    KeyValueRow("DNS", (profile.dns ?? []).joined(separator: "\n"), mono: true, stacked: true)
+                }
                 KeyValueRow("MTU", "\(profile.mtu)")
             } header: {
                 Text("This device")
             } footer: {
-                Text("Only traffic to the mesh goes through the tunnel. The rest of your traffic is unaffected.")
+                if profile.isFullTunnel {
+                    // No kill switch: iOS routes new connections into the tunnel, but not every flow is forced.
+                    Text("All your traffic goes through your hub, which sends it on to the internet over IPv4, and the DNS servers above look up every name. While the tunnel is off, traffic goes out directly, and a connection opened before it came up can stay outside it.")
+                } else {
+                    Text("Only traffic to the mesh goes through the tunnel. The rest of your traffic is unaffected.")
+                }
             }
 
             Section {

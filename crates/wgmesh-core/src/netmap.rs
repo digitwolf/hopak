@@ -9,7 +9,7 @@
 //! [`build_netmap`] is its only source, so every netmap has the properties the differ relies on: within a
 //! device no key stands twice, and no address is allowed to two peers.
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use wgmesh_policy::{Compiled, PolicyError};
 use wgmesh_proto::{AddressPlan, Endpoint, Ipv6Prefix, NodeId, PskCommit, Roles, WgPublicKey};
@@ -35,6 +35,7 @@ pub const KEEPALIVE_S: u16 = 25;
 /// | Routes | [`Self::routes`] | the host |
 /// | Compiled policy | [`Self::policy`] | the filter |
 /// | Relays and their transport prefixes | [`Self::relays`] | the path manager |
+/// | Exit spokes and their app addresses | [`Self::exits`] | the filter, the uplink flags, `status` |
 ///
 /// [`diff`]: crate::diff
 ///
@@ -48,6 +49,7 @@ pub struct Netmap {
     plan: AddressPlan,
     mesh: Device,
     gateway: Option<Device>,
+    exits: Vec<ExitSpoke>,
     routes: Vec<Route>,
     relays: Vec<Relay>,
     policy: NetmapPolicy,
@@ -83,6 +85,19 @@ impl Netmap {
     #[inline]
     pub fn gateway(&self) -> Option<&Device> {
         self.gateway.as_ref()
+    }
+
+    /// The spokes that may send their internet traffic through this node (DESIGN.md section 9.2, row
+    /// 138): the spokes it has installed on its spoke device, with the preshared key held, not lapsed and
+    /// not withheld, whose roster entry has the grant. They are in the order of their node ids, and the
+    /// list is empty on every node that is no gateway.
+    ///
+    /// The list does not follow the policy text: under a text that cannot be used an exit spoke keeps its
+    /// exit, as spokes stay in force (section 8.2). With the list empty, the filter and the forwarding flags
+    /// are those of a gateway without the feature.
+    #[inline]
+    pub fn exits(&self) -> &[ExitSpoke] {
+        &self.exits
     }
 
     /// The device with this id, or `None` for the spoke device of a node that is no gateway.
@@ -419,6 +434,39 @@ impl Keepalive {
             Self::Fixed { keepalive_s } => keepalive_s,
             Self::ByPath => 0,
         }
+    }
+}
+
+/// A spoke that may use this gateway as its internet exit (DESIGN.md section 9.2, row 138), with the two
+/// app addresses its traffic comes from.
+///
+/// The gateway masquerades IPv4 from [`Self::v4`] towards destinations outside the blocked list
+/// ([`EXIT_BLOCKED_V4`](crate::EXIT_BLOCKED_V4)) and refuses IPv6 from [`Self::v6`] at once, with
+/// admin-prohibited, so that the device falls back to IPv4 without waiting (section 8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitSpoke {
+    node: NodeId,
+    v4: Ipv4Addr,
+    v6: Ipv6Addr,
+}
+
+impl ExitSpoke {
+    /// The spoke's node id.
+    #[inline]
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// The spoke's app IPv4 address, the source of its internet traffic.
+    #[inline]
+    pub fn v4(&self) -> Ipv4Addr {
+        self.v4
+    }
+
+    /// The spoke's app IPv6 address, from which the gateway refuses internet traffic.
+    #[inline]
+    pub fn v6(&self) -> Ipv6Addr {
+        self.v6
     }
 }
 

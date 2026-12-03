@@ -53,7 +53,7 @@ struct OnboardingView: View {
                         title: "iOS asks first",
                         text: "When you confirm, iOS asks you to allow a VPN configuration and may ask for your "
                             + "passcode. iOS shows the same notice for every VPN app. Only traffic to your mesh "
-                            + "goes through the tunnel."
+                            + "goes through the tunnel, unless the profile from your hub includes the internet exit."
                     )
                 }
 

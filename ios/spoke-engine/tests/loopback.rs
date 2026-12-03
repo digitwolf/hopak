@@ -2,7 +2,8 @@
 //! framing, as a Linux TUN), each on one end of a datagram socket pair that plays its TUN, talking WireGuard
 //! over UDP on loopback. Covers the handshake, data both ways over IPv4 and IPv6, the preshared key,
 //! `set_endpoint`, `net_changed` (socket swap and the keepalive that makes the peer roam), sleep and wake,
-//! and the 2 s bound of `stop`. Keys are generated at run time.
+//! the 2 s bound of `stop`, and a full tunnel's traffic to and from the internet beside a mesh-only spoke
+//! that drops it. Keys are generated at run time.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,6 +27,9 @@ const SPOKE4: Ipv4Addr = Ipv4Addr::new(100, 80, 7, 20);
 const HUB4: Ipv4Addr = Ipv4Addr::new(100, 80, 7, 1);
 const SPOKE6: Ipv6Addr = Ipv6Addr::new(0xfdf8, 0x261a, 0x56bb, 0, 0, 0, 0, 0x14);
 const HUB6: Ipv6Addr = Ipv6Addr::new(0xfdf8, 0x261a, 0x56bb, 0, 0, 0, 0, 1);
+/// A host on the internet, past the gateway of an exit device.
+const FAR4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 80);
+const FAR6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0xff, 0, 0, 0, 0, 0x80);
 
 fn random_key() -> Zeroizing<String> {
     let mut bytes = Zeroizing::new([0_u8; 32]);
@@ -362,4 +366,101 @@ fn a_config_without_a_private_key_does_not_start() {
     )
     .unwrap_err();
     assert!(matches!(err, wgm_spoke::EngineError::MissingPrivateKey), "{err}");
+}
+
+/// A hub and a spoke whose text `edit` makes from the mesh-only one, after their handshake.
+fn pair_with(edit: impl Fn(&str) -> String) -> Pair {
+    let (spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
+    let hub = Side::start(
+        &config::parse(&hub_text).unwrap(),
+        None,
+        Framing::Plain,
+        NetChange::SwapSocket,
+    );
+    let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, hub.engine.status().local_port.unwrap()));
+    let edited = Zeroizing::new(edit(&spoke_text));
+    let spoke_text = Zeroizing::new(edited.replace("ENDPOINT", &endpoint.to_string()));
+    let spoke = Side::start(
+        &config::parse(&spoke_text).unwrap(),
+        Some(endpoint),
+        Framing::Utun,
+        NetChange::SwapSocket,
+    );
+    spoke.wait_for("handshake", |s| s.handshake_age_s.is_some());
+    Pair { spoke, hub }
+}
+
+/// The exit form of a spoke text (DESIGN.md section 9.1): both default routes after the mesh prefixes, and
+/// a resolver.
+fn full_tunnel(text: &str) -> String {
+    let mesh = "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64\n";
+    assert!(text.contains(mesh) && text.contains("MTU = 1280\n"));
+    text.replacen(
+        mesh,
+        "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64, 0.0.0.0/0, ::/0\n",
+        1,
+    )
+    .replacen("MTU = 1280\n", "DNS = 203.0.113.53\nMTU = 1280\n", 1)
+}
+
+/// Nothing comes out of `side`'s tunnel within 300 ms. A late packet still fails the test: the `exchange`
+/// that follows each use would receive it instead of its own.
+fn assert_nothing_out(side: &Side, what: &str) {
+    side.tun
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut buf = [0_u8; 2048];
+    let got = side.tun.recv(&mut buf).map(|n| buf[..n].to_vec());
+    side.tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    assert!(got.is_err(), "{what}: {got:?}");
+}
+
+#[test]
+fn a_full_tunnel_carries_the_internet_both_ways_and_a_mesh_only_spoke_drops_it() {
+    // DESIGN.md row 138: with 0.0.0.0/0 and ::/0 the spoke sends every destination to its gateway and takes
+    // the replies from every source, IPv6 too (the gateway refuses that, so it does not leave the tunnel).
+    let full = pair_with(full_tunnel);
+    exchange(&full, b"mesh");
+    let out = udp4(SPOKE4, FAR4, b"to the internet");
+    full.spoke.send(&utun(&out));
+    assert_eq!(full.hub.recv(), out, "IPv4 to the internet reaches the gateway");
+    let back = udp4(FAR4, SPOKE4, b"from the internet");
+    full.hub.send(&back);
+    assert_eq!(
+        full.spoke.recv(),
+        utun(&back),
+        "the reply from the internet arrives"
+    );
+    let out6 = udp6(SPOKE6, FAR6, b"to the internet");
+    full.spoke.send(&utun(&out6));
+    assert_eq!(full.hub.recv(), out6, "IPv6 to the internet reaches the gateway");
+    let back6 = udp6(FAR6, SPOKE6, b"from the internet");
+    full.hub.send(&back6);
+    assert_eq!(
+        full.spoke.recv(),
+        utun(&back6),
+        "an IPv6 packet from the internet arrives"
+    );
+    stop_within_2s(&full.spoke);
+    stop_within_2s(&full.hub);
+
+    // The control: a mesh-only spoke routes nothing else into its tunnel, and its cryptokey routing drops
+    // a packet from the internet that its gateway sends, while the session works before and after.
+    let mesh = pair_with(str::to_owned);
+    exchange(&mesh, b"before");
+    mesh.spoke.send(&utun(&udp4(SPOKE4, FAR4, b"no route")));
+    assert_nothing_out(&mesh.hub, "a mesh-only spoke sent a packet for the internet");
+    mesh.hub.send(&udp4(FAR4, SPOKE4, b"not from the mesh"));
+    assert_nothing_out(
+        &mesh.spoke,
+        "a mesh-only spoke took an IPv4 packet from the internet",
+    );
+    mesh.hub.send(&udp6(FAR6, SPOKE6, b"not from the mesh"));
+    assert_nothing_out(
+        &mesh.spoke,
+        "a mesh-only spoke took an IPv6 packet from the internet",
+    );
+    exchange(&mesh, b"after");
+    stop_within_2s(&mesh.spoke);
+    stop_within_2s(&mesh.hub);
 }

@@ -21,8 +21,8 @@ use common::{
     usable_policy,
 };
 use wgmesh_core::{
-    Access, DeviceId, KEEPALIVE_S, Keepalive, Netmap, NetmapBuilder, NetmapError, PeerKind, Route,
-    build_netmap,
+    Access, DeviceId, IpNet, KEEPALIVE_S, Keepalive, Netmap, NetmapBuilder, NetmapError, PeerKind, Route,
+    build_netmap, diff,
 };
 use wgmesh_policy::{PolicyError, compile};
 use wgmesh_proto::{NodeId, Roles, Serial};
@@ -1299,4 +1299,157 @@ fn the_same_inputs_give_the_same_netmap() {
     assert_eq!(transport_prefix(HUB), net("fd63:dcd:2966:1001::/64"));
     assert_eq!(app(STOCK), [net("100.80.7.20/32"), net("fd63:dcd:2966::14/128")]);
     assert_eq!(spoke(STOCK, "phone-stock", HUB, 0).gateway, 1);
+}
+
+// The internet exit.
+
+/// The node ids of a netmap's exit spokes, in the order of the netmap.
+fn exit_ids(netmap: &Netmap) -> Vec<u16> {
+    netmap.exits().iter().map(|exit| exit.node().get()).collect()
+}
+
+/// The fixture mesh with the grant of the internet exit on these spokes.
+fn granted(ids: &[u8]) -> Scene {
+    let mut scene = Scene::home();
+    for id in ids {
+        scene.spoke_mut(*id).exit = true;
+    }
+    scene
+}
+
+#[test]
+fn a_gateway_lists_the_installed_spokes_with_the_grant_as_its_exits() {
+    // DESIGN.md row 138. Only the kiosk has the grant: it is the one exit, with its two app addresses.
+    let hub = granted(&[KIOSK]).netmap(HUB, &[STOCK, KIOSK], T0);
+    let [exit] = hub.exits() else {
+        panic!("one exit: {:?}", hub.exits());
+    };
+    assert_eq!(exit.node(), node(KIOSK));
+    assert_eq!([IpNet::from(exit.v4()), IpNet::from(exit.v6())], app(KIOSK));
+    assert_eq!(exit.v4().to_string(), "100.80.7.21");
+    assert_eq!(exit.v6().to_string(), "fd63:dcd:2966::15");
+    // Both spokes are installed, with the grant or without.
+    assert_eq!(peer_ids(&hub, DeviceId::Gateway), [20, 21]);
+    // The exits are in the order of their node ids, whatever the order of the roster.
+    let mut scene = granted(&[STOCK, KIOSK]);
+    scene.roster.spokes.reverse();
+    let order: Vec<u32> = scene.roster.spokes.iter().map(|spoke| spoke.node_id).collect();
+    assert_eq!(order, [22, 21, 20]);
+    assert_eq!(exit_ids(&scene.netmap(HUB, &[STOCK, KIOSK], T0)), [20, 21]);
+    // Without a grant no node has an exit, whatever keys it holds.
+    let state = Scene::home().state();
+    for id in [HUB, VPS, BOX, NAS, PHONE, GW2] {
+        let netmap = netmap(&state, id, &[STOCK, KIOSK, TABLET], T0);
+        assert_eq!(exit_ids(&netmap), [] as [u16; 0], "{id}");
+    }
+}
+
+#[test]
+fn a_spoke_with_the_grant_is_an_exit_only_where_it_is_installed() {
+    let state = granted(&[STOCK, KIOSK, TABLET]).state();
+    // Each gateway lists its own, with the keys it holds.
+    assert_eq!(exit_ids(&netmap(&state, HUB, &[STOCK, KIOSK], T0)), [20, 21]);
+    assert_eq!(exit_ids(&netmap(&state, GW2, &[TABLET], T0)), [22]);
+    // Without the stock phone's key, or with another spoke's key in its place, it is not installed.
+    assert_eq!(exit_ids(&netmap(&state, HUB, &[KIOSK], T0)), [21]);
+    let mut held = BTreeMap::new();
+    held.insert(node(STOCK), psk(TABLET));
+    let (hub, _) = build_netmap(&state, node(HUB), &held, at(T0)).expect("the hub has a netmap");
+    assert_eq!(exit_ids(&hub), [] as [u16; 0]);
+    // The key of a spoke of another gateway makes no exit here.
+    assert_eq!(exit_ids(&netmap(&state, HUB, &[TABLET], T0)), [] as [u16; 0]);
+    assert_eq!(
+        exit_ids(&netmap(&state, GW2, &[STOCK, KIOSK], T0)),
+        [] as [u16; 0]
+    );
+    // The exit lapses with its spoke, at the time the builder names; the kiosk never lapses.
+    assert_eq!(
+        next_change(&state, HUB, &[STOCK, KIOSK], RECORDS_LAPSE),
+        Some(SPOKES_LAPSE)
+    );
+    let before = netmap(&state, HUB, &[STOCK, KIOSK], SPOKES_LAPSE - 1);
+    assert_eq!(exit_ids(&before), [20, 21]);
+    let lapsed = netmap(&state, HUB, &[STOCK, KIOSK], SPOKES_LAPSE);
+    assert_eq!(exit_ids(&lapsed), [21]);
+    // A node that is no gateway lists none, even with every key.
+    for id in [VPS, BOX, NAS, PHONE] {
+        let netmap = netmap(&state, id, &[STOCK, KIOSK, TABLET], T0);
+        assert_eq!(exit_ids(&netmap), [] as [u16; 0], "{id}");
+    }
+}
+
+#[test]
+fn rosters_of_one_serial_that_disagree_about_a_grant_leave_the_spoke_out() {
+    // Section 3.2: the grant is part of the entry, so the spoke is withheld and its gateway installs
+    // nothing for it. The kiosk has the grant in both rosters and stays an exit.
+    let mut scene = granted(&[KIOSK]);
+    let mut rival = scene.roster.clone();
+    let stock = rival
+        .spokes
+        .iter_mut()
+        .find(|spoke| spoke.node_id == u32::from(STOCK));
+    stock.expect("the rival lists the stock phone").exit = true;
+    scene.rival = Some(rival);
+    let state = scene.state();
+    assert!(state.equivocation().is_some(), "the fixture is contested");
+    let withheld: Vec<u16> = state.withheld().iter().map(|id| id.get()).collect();
+    assert_eq!(withheld, [20]);
+    let hub = netmap(&state, HUB, &[STOCK, KIOSK], T0);
+    assert_eq!(peer_ids(&hub, DeviceId::Gateway), [21]);
+    assert_eq!(exit_ids(&hub), [21]);
+}
+
+#[test]
+fn a_grant_changes_the_netmap_but_no_peer_route_or_rule() {
+    // A grant that comes or goes touches the filter and the uplink flags alone: no WireGuard operation,
+    // no route and no compiled rule, so no device of the gateway is disturbed.
+    let plain = Scene::home().netmap(HUB, &[STOCK, KIOSK], T0);
+    let exit = granted(&[STOCK]).netmap(HUB, &[STOCK, KIOSK], T0);
+    assert_ne!(plain, exit);
+    assert_eq!((exit_ids(&plain), exit_ids(&exit)), (vec![], vec![20]));
+    for (from, to) in [(&plain, &exit), (&exit, &plain)] {
+        for device in [DeviceId::Mesh, DeviceId::Gateway] {
+            let ops = diff(device, Some(from), to);
+            assert!(ops.is_empty(), "{device}: {ops:?}");
+        }
+    }
+    assert_eq!(plain.mesh(), exit.mesh());
+    assert_eq!(plain.gateway(), exit.gateway());
+    assert_eq!(plain.routes(), exit.routes());
+    assert_eq!(plain.relays(), exit.relays());
+    assert_eq!(plain.policy(), exit.policy());
+    // Every other node's netmap is the same: the grant is the gateway's business.
+    for id in [VPS, BOX, NAS, PHONE, GW2] {
+        let plain = Scene::home().netmap(id, &[TABLET], T0);
+        assert_eq!(plain, granted(&[STOCK]).netmap(id, &[TABLET], T0), "{id}");
+    }
+    // A builder that is kept gives what a fresh one gives as the grant comes and goes.
+    let mut builder = NetmapBuilder::new(node(HUB));
+    let held = psks(&[STOCK, KIOSK]);
+    for scene in [Scene::home(), granted(&[STOCK]), Scene::home()] {
+        let state = scene.state();
+        let kept = builder.build(&state, &held, at(T0));
+        assert_eq!(kept, build_netmap(&state, node(HUB), &held, at(T0)));
+    }
+}
+
+#[test]
+fn an_exit_spoke_keeps_its_exit_while_its_spoke_stays_in_force() {
+    // Row 138: under a policy text that cannot be used, the grant still holds, as spokes stay in force
+    // (section 8.2), while no flow of the mesh is allowed.
+    let hub = granted(&[STOCK])
+        .with_policy("version = 2\n")
+        .netmap(HUB, &[STOCK, KIOSK], T0);
+    assert!(hub.policy().fault().is_some(), "{:?}", hub.policy());
+    assert_eq!(hub.policy().compiled().forward(), []);
+    assert_eq!(exit_ids(&hub), [20]);
+    // Section 10.3: a gateway cut down under `enforce` keeps its spokes until their not_after, and so their
+    // exits.
+    let mut scene = granted(&[STOCK]);
+    scene.params_mut().freshness_mode = 2;
+    scene.params_mut().freshness_quorum = 2;
+    let cut = scene.netmap(HUB, &[STOCK, KIOSK], T0 + TTL + 1);
+    assert_eq!(as_member(mesh_peer(&cut, BOX)).access(), Access::ControlOnly);
+    assert_eq!(peer_ids(&cut, DeviceId::Gateway), [20, 21]);
+    assert_eq!(exit_ids(&cut), [20]);
 }

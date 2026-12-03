@@ -1,5 +1,5 @@
-//! Running `nft` (DESIGN.md section 11.1): the filter is replaced by spawning `nft -f -`, which applies the
-//! whole text as one transaction.
+//! Running `nft` (DESIGN.md section 11.1): the filter, and the exit table beside it (section 8.3, row 138),
+//! are replaced by spawning `nft -f -`, which applies the whole text as one transaction.
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -47,7 +47,13 @@ impl Nft {
     /// [`NftError::Permission`] without `CAP_NET_ADMIN`, [`NftError::Failed`] if `nft` refuses the text, and
     /// the errors of running a child. The table in force before the call stays in force after any error.
     pub async fn apply(&self, script: &FilterScript) -> Result<(), NftError> {
-        self.run(&["-f", "-"], script.as_str()).await.map(drop)
+        self.load(script.as_str()).await
+    }
+
+    /// Applies a text of rules in one transaction, `nft -f -`: the filter's, or the exit table's
+    /// ([`crate::exit_table_text`]).
+    pub(crate) async fn load(&self, text: &str) -> Result<(), NftError> {
+        self.run(&["-f", "-"], text).await.map(drop)
     }
 
     /// Checks the script without applying it: `nft -c -f -`. The kernel still judges every rule, so this
@@ -67,7 +73,12 @@ impl Nft {
     ///
     /// As [`Self::apply`].
     pub async fn remove_table(&self) -> Result<bool, NftError> {
-        let (family, name) = TABLE.split_once(' ').unwrap_or(("inet", TABLE));
+        self.delete(TABLE).await
+    }
+
+    /// Removes a table given as `<family> <name>`: `true` if it was there, `false` if there was none.
+    pub(crate) async fn delete(&self, table: &str) -> Result<bool, NftError> {
+        let (family, name) = table.split_once(' ').unwrap_or(("inet", table));
         match self.run(&["delete", "table", family, name], "").await {
             Ok(_) => Ok(true),
             Err(NftError::Failed { stderr, .. }) if stderr.contains("No such file or directory") => Ok(false),
@@ -81,12 +92,24 @@ impl Nft {
     ///
     /// As [`Self::apply`].
     pub async fn list_table(&self) -> Result<Option<String>, NftError> {
-        let (family, name) = TABLE.split_once(' ').unwrap_or(("inet", TABLE));
+        self.list(TABLE).await
+    }
+
+    /// A table given as `<family> <name>` as the kernel holds it, or `None` if there is none.
+    pub(crate) async fn list(&self, table: &str) -> Result<Option<String>, NftError> {
+        let (family, name) = table.split_once(' ').unwrap_or(("inet", table));
         match self.run(&["list", "table", family, name], "").await {
             Ok(output) => Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned())),
             Err(NftError::Failed { stderr, .. }) if stderr.contains("No such file or directory") => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Every chain of the ruleset without its rules, as JSON: `nft -j list chains`, which `doctor` reads for
+    /// the forward chains of other tables (DESIGN.md section 9.2, row 138).
+    pub(crate) async fn list_chains(&self) -> Result<String, NftError> {
+        let output = self.run(&["-j", "list", "chains"], "").await?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     async fn run(&self, args: &[&str], input: &str) -> Result<Output, NftError> {

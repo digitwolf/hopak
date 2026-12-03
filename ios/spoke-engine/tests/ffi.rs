@@ -2,7 +2,7 @@
 //! engine started through the Rust API, both on loopback. Checks the status JSON, `set_endpoint`,
 //! `net_changed`, sleep and wake, that `stop` returns within 2 s and ends the log callback, that a second
 //! start is refused, that overlapping stops and a start that overlaps a stop keep the log callback right,
-//! and that no log line holds a key. Keys are generated at run time.
+//! and that no log line holds a key; and the summary of an exit profile. Keys are generated at run time.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -315,4 +315,39 @@ fn the_c_abi_runs_a_spoke() {
             assert!(!line.contains(&secret[..12]), "part of a key in a log line");
         }
     }
+}
+
+/// The summary of an exit profile through the C ABI: the resolvers and the full tunnel reach Swift, and a
+/// full tunnel without `DNS` is refused with a message that names a line, not a value.
+#[test]
+fn the_summary_of_an_exit_profile_through_the_c_abi() {
+    let key = random_key();
+    let exit = Zeroizing::new(format!(
+        "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32, fdf8:261a:56bb::14/128\n\
+         DNS = 198.51.100.53\nMTU = 1280\n\n[Peer]\n\
+         PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nEndpoint = home.example.net:51820\n\
+         AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64, 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
+        key.as_str()
+    ));
+    let c_exit = Zeroizing::new(CString::new(exit.as_str()).unwrap().into_bytes_with_nul());
+    // SAFETY: a NUL-terminated string valid for the call.
+    let summary = take_json(unsafe { wgm_spoke_summary(c_exit.as_ptr().cast()) });
+    assert_eq!(summary["full_tunnel"], true, "{summary}");
+    assert_eq!(summary["dns"], serde_json::json!(["198.51.100.53"]), "{summary}");
+    assert_eq!(summary["allowed_ips"][2]["address"], "0.0.0.0", "{summary}");
+    assert_eq!(summary["allowed_ips"][3]["prefix"], 0, "{summary}");
+    assert!(
+        !summary.to_string().contains(key.as_str()),
+        "the private key in the summary"
+    );
+
+    let no_dns = Zeroizing::new(exit.replace("DNS = 198.51.100.53\n", ""));
+    let c_no_dns = Zeroizing::new(CString::new(no_dns.as_str()).unwrap().into_bytes_with_nul());
+    // SAFETY: a NUL-terminated string valid for the call.
+    let refused = take_json(unsafe { wgm_spoke_summary(c_no_dns.as_ptr().cast()) });
+    assert_eq!(refused["code"], -3, "{refused}");
+    assert_eq!(
+        refused["error"],
+        "line 9: AllowedIPs 0.0.0.0/0 and ::/0 need a DNS line in [Interface]"
+    );
 }

@@ -20,6 +20,7 @@
 //! stream `sync box2 #1: connects to hub` and each frame with the serials of the rosters it carries. Each
 //! line's observer (the text before its first `:`) is one task, so two runs of a seed agree on the order.
 //! [`SimPeers::forge_head`] puts a `Head` of the test's own on the wire as if an agent sent it.
+//! [`SimPeers::hold`] delays every datagram to one host until [`SimPeers::release`], as `device add` needs.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
 #![allow(
     clippy::unwrap_used,
@@ -115,6 +116,10 @@ struct Registry {
     opened: Vec<Opened>,
     /// The serials of the rosters each sync stream's `Update`s carried: from, to, serial.
     carried: Vec<(&'static str, String, u64)>,
+    /// The app address whose datagrams wait in `parked` until [`SimPeers::release`] ([`SimPeers::hold`]).
+    held: Option<Ipv6Addr>,
+    /// The datagrams held on their way: the sending side, its socket, the destination, the bytes, forged.
+    parked: Vec<(Side, SocketAddrV6, SocketAddrV6, Vec<u8>, bool)>,
 }
 
 /// The agents' peer network, shared by every host; each agent holds a handle of its own side
@@ -196,6 +201,26 @@ impl SimPeers {
         outbox.is_some_and(|outbox| outbox.try_send((datagram, to, true)).is_ok())
     }
 
+    /// Holds every datagram to the app address `to` from now on, until [`Self::release`]: the wire delays
+    /// them, and none is lost. A scenario holds box2's datagrams while `device add` runs, which hands the
+    /// agent a preshared key that it writes on a blocking thread: beside that write, whether box2 takes the
+    /// new roster from the hub's `Head` and a sync or from the coordinator would follow real time, and two
+    /// runs of one seed would part. Held, box2 takes it from the coordinator alone.
+    pub(crate) fn hold(&self, to: Ipv6Addr) {
+        self.with(|registry| registry.held = Some(to));
+    }
+
+    /// Ends [`Self::hold`]: each held datagram crosses now, in the order it was sent, judged as it crosses.
+    pub(crate) async fn release(&self) {
+        let parked = self.with(|registry| {
+            registry.held = None;
+            std::mem::take(&mut registry.parked)
+        });
+        for (side, at, to, datagram, forged) in parked {
+            deliver(self, &side, at, to, datagram, forged).await;
+        }
+    }
+
     /// The name of the host at `addr`, or its node id when none was ever bound there.
     fn name_of(&self, addr: Ipv6Addr) -> String {
         self.with(|registry| registry.names.get(&addr).map(|name| (*name).to_owned()))
@@ -272,23 +297,54 @@ fn datagram_name(bytes: &[u8]) -> String {
 /// crosses and delivered to the socket bound at its destination, or lost.
 async fn relay_datagrams(net: SimPeers, side: Side, at: SocketAddrV6, mut outbox: mpsc::Receiver<Outgoing>) {
     while let Some((datagram, to, forged)) = outbox.recv().await {
-        let what = datagram_name(&datagram);
-        let receiver = net.with(|registry| registry.sockets.get(&to).cloned());
-        let to_name = net.name_of(*to.ip());
-        let forged = if forged { " (forged)" } else { "" };
-        let line = format!("udp {} -> {to_name}: {what}{forged}", side.name);
-        let Some(receiver) = receiver else {
-            net.inner.trace.record(format!("{line} (lost: no socket there)"));
-            continue;
-        };
-        match net.path((&side, *at.ip()), (&receiver.side, *to.ip())).await {
-            Ok(()) => {
-                net.inner.trace.record(line);
-                // A full queue loses the datagram, as the wire may.
-                let _ = receiver.inbox.try_send((datagram, at));
+        let held = net.with(|registry| {
+            let held = registry.held == Some(*to.ip());
+            if held {
+                registry
+                    .parked
+                    .push((side.clone(), at, to, datagram.clone(), forged));
             }
-            Err(why) => net.inner.trace.record(format!("{line} (lost: {why})")),
+            held
+        });
+        if held {
+            let line = udp_line(&net, &side, to, &datagram, forged);
+            net.inner.trace.record(format!("{line} (held)"));
+            continue;
         }
+        deliver(&net, &side, at, to, datagram, forged).await;
+    }
+}
+
+/// The trace line of a datagram from `side` to `to`.
+fn udp_line(net: &SimPeers, side: &Side, to: SocketAddrV6, datagram: &[u8], forged: bool) -> String {
+    let what = datagram_name(datagram);
+    let to_name = net.name_of(*to.ip());
+    let forged = if forged { " (forged)" } else { "" };
+    format!("udp {} -> {to_name}: {what}{forged}", side.name)
+}
+
+/// Judges one datagram as it crosses and delivers it to the socket bound at `to`, or loses it.
+async fn deliver(
+    net: &SimPeers,
+    side: &Side,
+    at: SocketAddrV6,
+    to: SocketAddrV6,
+    datagram: Vec<u8>,
+    forged: bool,
+) {
+    let line = udp_line(net, side, to, &datagram, forged);
+    let receiver = net.with(|registry| registry.sockets.get(&to).cloned());
+    let Some(receiver) = receiver else {
+        net.inner.trace.record(format!("{line} (lost: no socket there)"));
+        return;
+    };
+    match net.path((side, *at.ip()), (&receiver.side, *to.ip())).await {
+        Ok(()) => {
+            net.inner.trace.record(line);
+            // A full queue loses the datagram, as the wire may.
+            let _ = receiver.inbox.try_send((datagram, at));
+        }
+        Err(why) => net.inner.trace.record(format!("{line} (lost: {why})")),
     }
 }
 

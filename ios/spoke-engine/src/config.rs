@@ -6,16 +6,34 @@
 //! borrows the text and makes no copy of it; the caller owns the text and wipes it.
 //!
 //! Accepted, case-insensitively as wg-quick does: `[Interface]` with `PrivateKey` (optional: a key made in
-//! the app leaves it out), `Address` and `MTU`; `[Peer]` with `PublicKey`, `PresharedKey`, `Endpoint`,
-//! `AllowedIPs` and `PersistentKeepalive`. `#` starts a comment, blank lines are skipped. Every other key and
-//! section is an error that names it, because a stock text never carries one and a silently dropped `DNS` or
-//! `AllowedIPs = 0.0.0.0/0` would change what the tunnel does.
+//! the app leaves it out), `Address`, `DNS` and `MTU`; `[Peer]` with `PublicKey`, `PresharedKey`,
+//! `Endpoint`, `AllowedIPs` and `PersistentKeepalive`. `#` starts a comment, blank lines are skipped. Every
+//! other key and section is an error that names it, because a stock text never carries one and a silently
+//! dropped key would change what the tunnel does.
 //!
-//! `AllowedIPs` is limited to the mesh ranges (DESIGN.md section 7.1): IPv4 inside the shared space
-//! `100.64.0.0/10`, where `mesh4` lives, and IPv6 inside the unique local `fc00::/7`, where the ULA lives.
-//! Swift routes these prefixes into the tunnel, and the hub's gateway forwards only the mesh, so a wider
-//! prefix (a default route, or one split in halves such as `0.0.0.0/1, 128.0.0.0/1`) would send the
-//! phone's other traffic into a tunnel that drops it.
+//! A text has one of two forms (DESIGN.md section 9.1 and decision-log rows 128 and 138):
+//!
+//! - **Mesh only**, the form of every device without the internet exit. `AllowedIPs` lies inside the mesh
+//!   ranges (DESIGN.md section 7.1): IPv4 inside the shared space `100.64.0.0/10`, where `mesh4` lives, and
+//!   IPv6 inside the unique local `fc00::/7`, where the ULA lives. There is no `DNS` line. Swift routes these
+//!   prefixes into the tunnel, and the hub's gateway forwards only the mesh for such a device, so a wider
+//!   prefix (a default route, or one split in halves such as `0.0.0.0/1, 128.0.0.0/1`) would send the
+//!   phone's other traffic into a tunnel that drops it, and a resolver would take its lookups there too.
+//! - **Full tunnel**, the form of a device with the internet exit. `AllowedIPs` also holds `0.0.0.0/0` and
+//!   `::/0`, both: the hub forwards the device's IPv4 to the internet and refuses its IPv6 at once, and a
+//!   default route for IPv4 alone would let IPv6 leave past the tunnel. `[Interface]` holds `DNS` with 1 to
+//!   [`MAX_DNS`] IPv4 addresses (comma-separated, the key may repeat), because every lookup then goes
+//!   through the gateway, which carries IPv4 only and blocks the private resolver of the network the phone
+//!   is on. `Address` holds an IPv4 and an IPv6 address: iOS installs a family's routes only beside an
+//!   address of that family, so a default route without one would be dropped and that family would leave
+//!   past the tunnel. Prefixes split in halves stay refused: only the two default routes make a full tunnel.
+//!
+//! The parser judges the form once it has read the whole text, because `DNS` comes before `AllowedIPs`.
+//! A refusal keeps the shape it had before full tunnels existed: a `DNS` line in a text without a default
+//! route is an unsupported key at its line, and a default route without its other family is a prefix
+//! outside the mesh ranges at its line. A full tunnel without `DNS` is [`ConfigError::FullTunnelWithoutDns`],
+//! and one without an address of each family is [`ConfigError::FullTunnelWithoutBothFamilies`]. These four
+//! come before the checks for a missing section or key.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -38,6 +56,13 @@ const MAX_ADDRESSES: usize = 4;
 
 /// At most this many prefixes in `AllowedIPs`.
 const MAX_ALLOWED_IPS: usize = 16;
+
+/// At most this many addresses in `DNS`, across all its lines; the command line prints 1 to 4 (DESIGN.md
+/// section 9.1).
+pub const MAX_DNS: usize = 4;
+
+/// Why a prefix of `AllowedIPs` is refused, and why a default route without its other family is.
+const OUTSIDE_MESH: &str = "not inside 100.64.0.0/10 or fc00::/7";
 
 /// The IPv4 range every `AllowedIPs` prefix must lie in: the shared address space that holds `mesh4`.
 const MESH_RANGE_V4: (Ipv4Addr, u8) = (Ipv4Addr::new(100, 64, 0, 0), 10);
@@ -72,6 +97,8 @@ pub enum Key {
     Address,
     /// `[Interface] MTU`.
     Mtu,
+    /// `[Interface] DNS`, in a full-tunnel text only.
+    Dns,
     /// `[Peer] PublicKey`.
     PublicKey,
     /// `[Peer] PresharedKey`.
@@ -91,6 +118,7 @@ impl Key {
             Key::PrivateKey => "PrivateKey",
             Key::Address => "Address",
             Key::Mtu => "MTU",
+            Key::Dns => "DNS",
             Key::PublicKey => "PublicKey",
             Key::PresharedKey => "PresharedKey",
             Key::Endpoint => "Endpoint",
@@ -101,7 +129,7 @@ impl Key {
 
     fn lookup(section: Section, name: &str) -> Option<Key> {
         let keys: &[Key] = match section {
-            Section::Interface => &[Key::PrivateKey, Key::Address, Key::Mtu],
+            Section::Interface => &[Key::PrivateKey, Key::Address, Key::Dns, Key::Mtu],
             Section::Peer => &[
                 Key::PublicKey,
                 Key::PresharedKey,
@@ -129,7 +157,9 @@ impl fmt::Display for Key {
 pub struct Name(Option<&'static str>);
 
 impl Name {
-    /// wg-quick and `wg setconf` keys that are valid elsewhere but not in a spoke text.
+    /// wg-quick and `wg setconf` keys that are valid elsewhere but not where a spoke text has them. `DNS`
+    /// is one of the parser's keys in `[Interface]`; it stays here for `[Peer]`, and for a text without a
+    /// default route, where it is refused under this name (see the module documentation).
     const KNOWN: [&'static str; 10] = [
         "DNS",
         "ListenPort",
@@ -193,7 +223,7 @@ pub enum ConfigError {
         /// The 1-based line number.
         line: usize,
     },
-    /// A key this parser does not accept in this section.
+    /// A key this parser does not accept in this section; also `DNS` in a text without a default route.
     #[error("line {line}: unsupported key {name} in [{section}]")]
     UnknownKey {
         /// The 1-based line number.
@@ -211,7 +241,8 @@ pub enum ConfigError {
         /// The repeated key.
         key: Key,
     },
-    /// A value that does not parse or is out of range.
+    /// A value that does not parse or is out of range; also a default route of `AllowedIPs` without the
+    /// other family's, at its line.
     #[error("line {line}: invalid {key}: {reason}")]
     InvalidValue {
         /// The 1-based line number.
@@ -220,6 +251,21 @@ pub enum ConfigError {
         key: Key,
         /// What is wrong, without the value.
         reason: &'static str,
+    },
+    /// `AllowedIPs` holds `0.0.0.0/0` and `::/0`, and the text has no `DNS`: every lookup would go to the
+    /// resolver of the network the phone is on, which the gateway does not forward to.
+    #[error("line {line}: AllowedIPs 0.0.0.0/0 and ::/0 need a DNS line in [Interface]")]
+    FullTunnelWithoutDns {
+        /// The 1-based line of the first default route.
+        line: usize,
+    },
+    /// `AllowedIPs` holds `0.0.0.0/0` and `::/0`, and `Address` lacks an IPv4 or an IPv6 address: iOS
+    /// installs a family's routes only beside an address of that family, so that family's default route
+    /// would be dropped and its traffic would leave past the tunnel.
+    #[error("line {line}: AllowedIPs 0.0.0.0/0 and ::/0 need an IPv4 and an IPv6 address in Address")]
+    FullTunnelWithoutBothFamilies {
+        /// The 1-based line of the first default route.
+        line: usize,
     },
     /// A required section is missing.
     #[error("missing [{0}] section")]
@@ -471,6 +517,7 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
 pub struct SpokeConfig {
     private_key: Option<SecretKey>,
     addresses: Vec<Cidr>,
+    dns: Vec<Ipv4Addr>,
     mtu: u16,
     peer_public_key: PublicKey,
     preshared_key: Option<SecretKey>,
@@ -488,6 +535,18 @@ impl SpokeConfig {
     /// The spoke's tunnel addresses (`/32` and `/128` in a stock text).
     pub fn addresses(&self) -> &[Cidr] {
         &self.addresses
+    }
+
+    /// The resolvers of a full tunnel, 1 to [`MAX_DNS`] in the order of the text; empty for a mesh-only
+    /// text.
+    pub fn dns(&self) -> &[Ipv4Addr] {
+        &self.dns
+    }
+
+    /// Whether the text is a full tunnel: `AllowedIPs` holds `0.0.0.0/0` and `::/0`, and [`Self::dns`] is
+    /// not empty. Otherwise every prefix lies inside the mesh ranges.
+    pub fn full_tunnel(&self) -> bool {
+        self.allowed_ips.iter().copied().any(is_default_route)
     }
 
     /// The tunnel MTU.
@@ -510,7 +569,8 @@ impl SpokeConfig {
         self.endpoint.as_ref()
     }
 
-    /// The prefixes routed into the tunnel: mesh4 and the ULA app prefix.
+    /// The prefixes routed into the tunnel, in the order of the text: mesh4 and the ULA app prefix, and in
+    /// a full tunnel `0.0.0.0/0` and `::/0`.
     pub fn allowed_ips(&self) -> &[Cidr] {
         &self.allowed_ips
     }
@@ -528,6 +588,7 @@ impl fmt::Debug for SpokeConfig {
         f.debug_struct("SpokeConfig")
             .field("private_key", &self.private_key)
             .field("addresses", &self.addresses)
+            .field("dns", &self.dns)
             .field("mtu", &self.mtu)
             .field("peer_public_key", &self.peer_public_key)
             .field("preshared_key", &self.preshared_key)
@@ -572,6 +633,11 @@ fn in_mesh_range(cidr: Cidr) -> bool {
     }
 }
 
+/// Whether `cidr` is `0.0.0.0/0` or `::/0`.
+fn is_default_route(cidr: Cidr) -> bool {
+    cidr.prefix == 0 && cidr.addr.is_unspecified()
+}
+
 fn parse_list(
     line: usize,
     key: Key,
@@ -587,14 +653,43 @@ fn parse_list(
             return Err(invalid("empty entry"));
         }
         let cidr = Cidr::parse(item, network).map_err(invalid)?;
-        if network && !in_mesh_range(cidr) {
-            // Only the mesh prefixes are routed into a spoke's tunnel (DESIGN.md section 9.1).
-            return Err(invalid("not inside 100.64.0.0/10 or fc00::/7"));
+        // Only the mesh prefixes are routed into a spoke's tunnel, and the two default routes of a full
+        // tunnel, whose pairing `Draft::finish` checks (DESIGN.md section 9.1).
+        if network && !in_mesh_range(cidr) && !is_default_route(cidr) {
+            return Err(invalid(OUTSIDE_MESH));
         }
         if into.len() >= max {
             return Err(invalid("too many entries"));
         }
         into.push(cidr);
+    }
+    Ok(())
+}
+
+/// `DNS`: IPv4 literals only. A name or a search domain, which wg-quick also takes here, is refused, as is
+/// an IPv6 resolver: the exit carries IPv4 only (DESIGN.md section 9.1).
+fn parse_dns(line: usize, value: &str, into: &mut Vec<Ipv4Addr>) -> Result<(), ConfigError> {
+    let invalid = |reason| ConfigError::InvalidValue {
+        line,
+        key: Key::Dns,
+        reason,
+    };
+    for item in value.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err(invalid("empty entry"));
+        }
+        let addr = match item.parse::<Ipv4Addr>() {
+            Ok(addr) => addr,
+            Err(_) if item.parse::<Ipv6Addr>().is_ok() => {
+                return Err(invalid("an IPv6 resolver, and the exit carries IPv4 only"));
+            }
+            Err(_) => return Err(invalid("not an IPv4 address")),
+        };
+        if into.len() >= MAX_DNS {
+            return Err(invalid("too many entries"));
+        }
+        into.push(addr);
     }
     Ok(())
 }
@@ -606,6 +701,12 @@ struct Draft {
     peer_seen: bool,
     private_key: Option<SecretKey>,
     addresses: Vec<Cidr>,
+    dns: Vec<Ipv4Addr>,
+    // The first `DNS` line, and the first lines with `0.0.0.0/0` and `::/0`: the form of the text is judged
+    // in `finish`, and a refusal names one of these lines.
+    dns_line: Option<usize>,
+    default_v4_line: Option<usize>,
+    default_v6_line: Option<usize>,
     mtu: Option<u16>,
     peer_public_key: Option<PublicKey>,
     preshared_key: Option<SecretKey>,
@@ -648,7 +749,24 @@ impl Draft {
                 self.peer_public_key = Some(PublicKey(bytes));
             }
             Key::Address => parse_list(line, key, value, false, MAX_ADDRESSES, &mut self.addresses)?,
-            Key::AllowedIps => parse_list(line, key, value, true, MAX_ALLOWED_IPS, &mut self.allowed_ips)?,
+            Key::AllowedIps => {
+                let before = self.allowed_ips.len();
+                parse_list(line, key, value, true, MAX_ALLOWED_IPS, &mut self.allowed_ips)?;
+                for cidr in self.allowed_ips.iter().skip(before) {
+                    if is_default_route(*cidr) {
+                        let first = if cidr.addr.is_ipv4() {
+                            &mut self.default_v4_line
+                        } else {
+                            &mut self.default_v6_line
+                        };
+                        first.get_or_insert(line);
+                    }
+                }
+            }
+            Key::Dns => {
+                parse_dns(line, value, &mut self.dns)?;
+                self.dns_line.get_or_insert(line);
+            }
             Key::Mtu => {
                 if self.mtu.is_some() {
                     return Err(duplicate);
@@ -680,7 +798,37 @@ impl Draft {
         Ok(())
     }
 
+    /// Judges the form of the text (see the module documentation), then checks what is missing.
     fn finish(self) -> Result<SpokeConfig, ConfigError> {
+        // The form first: these refusals name a line, as every refusal made while reading does, and a `DNS`
+        // line in a mesh-only text was refused where it stood before full tunnels existed (rows 128 and 138).
+        match (self.default_v4_line, self.default_v6_line, self.dns_line) {
+            (None, None, None) => {}
+            (Some(v4), Some(v6), Some(_)) => {
+                // Judged on the family as parsed: an IPv4-mapped address is IPv6 to iOS as well.
+                let has = |ipv6: bool| self.addresses.iter().any(|cidr| cidr.addr.is_ipv6() == ipv6);
+                if !(has(false) && has(true)) {
+                    return Err(ConfigError::FullTunnelWithoutBothFamilies { line: v4.min(v6) });
+                }
+            }
+            (None, None, Some(line)) => {
+                return Err(ConfigError::UnknownKey {
+                    line,
+                    section: Section::Interface,
+                    name: Name(Some(Key::Dns.name())),
+                });
+            }
+            (Some(line), None, _) | (None, Some(line), _) => {
+                return Err(ConfigError::InvalidValue {
+                    line,
+                    key: Key::AllowedIps,
+                    reason: OUTSIDE_MESH,
+                });
+            }
+            (Some(v4), Some(v6), None) => {
+                return Err(ConfigError::FullTunnelWithoutDns { line: v4.min(v6) });
+            }
+        }
         if !self.interface_seen {
             return Err(ConfigError::MissingSection(Section::Interface));
         }
@@ -699,6 +847,7 @@ impl Draft {
         Ok(SpokeConfig {
             private_key: self.private_key,
             addresses: self.addresses,
+            dns: self.dns,
             mtu: self.mtu.unwrap_or(DEFAULT_MTU),
             peer_public_key,
             preshared_key: self.preshared_key,
@@ -774,10 +923,35 @@ AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64
 PersistentKeepalive = 25
 ";
 
+    /// The full-tunnel form of the same device, in the layout DESIGN.md section 9.1 gives the text that
+    /// `wgmesh admin device add --exit --dns` prints: `DNS` after `Address`, the mesh prefixes first in
+    /// `AllowedIPs`.
+    const STOCK_EXIT: &str = "\
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 100.80.7.20/32, fdf8:261a:56bb::14/128
+DNS = 198.51.100.53
+MTU = 1280
+
+[Peer]
+PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+PresharedKey = //////////////////////////////////////////8=
+Endpoint = home.example.net:51820
+AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64, 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+";
+
     fn with_line(old: &str, new: &str) -> String {
         assert!(STOCK.contains(old), "{old}");
         STOCK.replacen(old, new, 1)
     }
+
+    fn exit_with_line(old: &str, new: &str) -> String {
+        assert!(STOCK_EXIT.contains(old), "{old}");
+        STOCK_EXIT.replacen(old, new, 1)
+    }
+
+    const EXIT_ALLOWED: &str = "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64, 0.0.0.0/0, ::/0";
 
     #[test]
     fn the_stock_text_parses_to_its_values() {
@@ -1097,6 +1271,434 @@ PersistentKeepalive = 25
                 }
             ),
             "{err}"
+        );
+    }
+
+    /// The form of a parsed text, checked without the parser's own range helpers: both default routes or
+    /// neither, DNS exactly with them and at most [`MAX_DNS`], an address of each family with them, every
+    /// other prefix inside the mesh ranges.
+    fn assert_form(config: &SpokeConfig) {
+        let default = |v4: bool| {
+            config
+                .allowed_ips()
+                .iter()
+                .any(|c| c.prefix() == 0 && c.addr().is_ipv4() == v4)
+        };
+        let (v4, v6) = (default(true), default(false));
+        assert_eq!(v4, v6, "{config:?}");
+        assert_eq!(config.full_tunnel(), v4, "{config:?}");
+        assert_eq!(config.full_tunnel(), !config.dns().is_empty(), "{config:?}");
+        assert!(config.dns().len() <= MAX_DNS, "{config:?}");
+        if config.full_tunnel() {
+            for (ipv4, family) in [(true, "IPv4"), (false, "IPv6")] {
+                let has = config.addresses().iter().any(|c| c.addr().is_ipv4() == ipv4);
+                assert!(has, "a full tunnel without an {family} address: {config:?}");
+            }
+        }
+        for cidr in config.allowed_ips() {
+            let fits = match cidr.addr() {
+                IpAddr::V4(a) => {
+                    (cidr.prefix() >= 10 && u32::from(a) & 0xFFC0_0000 == 0x6440_0000)
+                        || (cidr.prefix() == 0 && a == Ipv4Addr::UNSPECIFIED)
+                }
+                IpAddr::V6(a) => {
+                    (cidr.prefix() >= 7 && a.octets()[0] & 0xFE == 0xFC)
+                        || (cidr.prefix() == 0 && a == Ipv6Addr::UNSPECIFIED)
+                }
+            };
+            assert!(fits, "{cidr} in {config:?}");
+        }
+    }
+
+    #[test]
+    fn the_full_tunnel_text_parses_to_its_values() {
+        let config = parse(STOCK_EXIT).unwrap();
+        assert!(config.full_tunnel());
+        assert_eq!(config.dns(), [Ipv4Addr::new(198, 51, 100, 53)]);
+        let allowed: Vec<String> = config.allowed_ips().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            allowed,
+            ["100.80.7.0/24", "fdf8:261a:56bb::/64", "0.0.0.0/0", "::/0"]
+        );
+        assert_eq!(config.mtu(), 1280);
+        assert_eq!(config.persistent_keepalive(), Some(25));
+        assert_form(&config);
+        let debug = format!("{config:?}");
+        assert!(debug.contains("dns: [198.51.100.53]"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        // The mesh-only text is not a full tunnel and has no resolver.
+        let mesh = parse(STOCK).unwrap();
+        assert!(!mesh.full_tunnel());
+        assert_eq!(mesh.dns(), Vec::<Ipv4Addr>::new());
+        assert_form(&mesh);
+    }
+
+    /// Every combination of the three lines that make a full tunnel, with the default routes on one line or
+    /// on two: only all three or none parse, and each other combination is refused as the module documents.
+    #[test]
+    fn every_combination_of_the_default_routes_and_dns() {
+        let mesh = "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64";
+        for bits in 0_u8..8 {
+            let (v4, v6, dns) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            for same_line in [false, true] {
+                let mut allowed = String::from(mesh);
+                match (v4, v6, same_line) {
+                    (true, true, true) => allowed.push_str(", 0.0.0.0/0, ::/0"),
+                    (true, true, false) => allowed.push_str("\nAllowedIPs = 0.0.0.0/0\nAllowedIPs = ::/0"),
+                    (true, false, _) => allowed.push_str("\nAllowedIPs = 0.0.0.0/0"),
+                    (false, true, _) => allowed.push_str("\nAllowedIPs = ::/0"),
+                    (false, false, _) => {}
+                }
+                let mut text = with_line(mesh, &allowed);
+                if dns {
+                    text = text.replacen("MTU = 1280", "MTU = 1280\nDNS = 198.51.100.53", 1);
+                }
+                let case = format!("v4 {v4}, v6 {v6}, dns {dns}, one line {same_line}");
+                let result = parse(&text);
+                match (v4, v6, dns) {
+                    (false, false, false) | (true, true, true) => {
+                        let config = result.unwrap();
+                        assert_eq!(config.full_tunnel(), dns, "{case}");
+                        assert_form(&config);
+                    }
+                    (false, false, true) => assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "line 5: unsupported key DNS in [Interface]",
+                        "{case}"
+                    ),
+                    (true, false, _) | (false, true, _) => {
+                        let err = result.unwrap_err();
+                        assert!(
+                            matches!(
+                                err,
+                                ConfigError::InvalidValue {
+                                    line: 11 | 12,
+                                    key: Key::AllowedIps,
+                                    reason: OUTSIDE_MESH,
+                                }
+                            ),
+                            "{case}: {err}"
+                        );
+                    }
+                    (true, true, false) => {
+                        let err = result.unwrap_err();
+                        let line = if same_line { 10 } else { 11 };
+                        assert_eq!(err, ConfigError::FullTunnelWithoutDns { line }, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_default_route_is_refused_with_or_without_dns() {
+        for lone in ["0.0.0.0/0", "::/0"] {
+            let text = exit_with_line(
+                EXIT_ALLOWED,
+                &format!("AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64, {lone}"),
+            );
+            assert_eq!(
+                parse(&text).unwrap_err().to_string(),
+                "line 11: invalid AllowedIPs: not inside 100.64.0.0/10 or fc00::/7",
+                "{lone} beside DNS would leave the other family outside the tunnel"
+            );
+            let text = with_line(
+                "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64",
+                &format!("AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64, {lone}"),
+            );
+            assert_eq!(
+                parse(&text).unwrap_err().to_string(),
+                "line 10: invalid AllowedIPs: not inside 100.64.0.0/10 or fc00::/7",
+                "{lone}"
+            );
+        }
+        // Only the two default routes make a full tunnel: halves, a wider IPv6 half or host bits do not.
+        for (extra, reason) in [
+            ("0.0.0.0/1, 128.0.0.0/1", OUTSIDE_MESH),
+            ("::/1, 8000::/1", OUTSIDE_MESH),
+            ("0.0.0.1/0", "host bits set"),
+            ("::1/0", "host bits set"),
+        ] {
+            let text = exit_with_line(EXIT_ALLOWED, &format!("{EXIT_ALLOWED}, {extra}"));
+            let err = parse(&text).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::InvalidValue {
+                    line: 11,
+                    key: Key::AllowedIps,
+                    reason
+                },
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_without_a_default_route_is_refused_before_anything_is_missing() {
+        // Before full tunnels existed this was refused at its line, ahead of a missing [Peer]; it still is.
+        assert_eq!(
+            parse("[Interface]\nDNS = 198.51.100.53\n").unwrap_err(),
+            ConfigError::UnknownKey {
+                line: 2,
+                section: Section::Interface,
+                name: Name(Some("DNS")),
+            }
+        );
+        // In [Peer], DNS is not a key at all.
+        let text = exit_with_line("PersistentKeepalive = 25", "DNS = 198.51.100.53");
+        assert_eq!(
+            parse(&text).unwrap_err().to_string(),
+            "line 12: unsupported key DNS in [Peer]"
+        );
+    }
+
+    #[test]
+    fn a_full_tunnel_without_dns_is_refused() {
+        let text = exit_with_line("DNS = 198.51.100.53\n", "");
+        let err = parse(&text).unwrap_err();
+        assert_eq!(err, ConfigError::FullTunnelWithoutDns { line: 10 });
+        assert_eq!(
+            err.to_string(),
+            "line 10: AllowedIPs 0.0.0.0/0 and ::/0 need a DNS line in [Interface]"
+        );
+    }
+
+    /// Regression (review of row 138): a full tunnel with an IPv4 address alone parsed, and iOS, which
+    /// installs a family's routes only beside an address of that family, dropped `::/0`, so the device's
+    /// IPv6 left past the tunnel while the app said all traffic went through the hub.
+    #[test]
+    fn a_full_tunnel_needs_an_address_of_each_family() {
+        let both = "Address = 100.80.7.20/32, fdf8:261a:56bb::14/128";
+        for one in [
+            "Address = 100.80.7.20/32",
+            "Address = fdf8:261a:56bb::14/128",
+            "Address = 100.80.7.20/32, 100.80.7.21/32",
+            "Address = fdf8:261a:56bb::14/128\nAddress = fdf8:261a:56bb::15/128",
+            // The parser keeps an IPv4-mapped address as IPv6, as iOS reads it.
+            "Address = ::ffff:100.80.7.20/128",
+        ] {
+            let err = parse(&exit_with_line(both, one)).unwrap_err();
+            let line = 11 + one.matches('\n').count();
+            assert_eq!(err, ConfigError::FullTunnelWithoutBothFamilies { line }, "{one}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "line {line}: AllowedIPs 0.0.0.0/0 and ::/0 need an IPv4 and an IPv6 address in Address"
+                ),
+                "{one}"
+            );
+        }
+        // The first default route is named when they are on two lines.
+        let text = exit_with_line(both, "Address = 100.80.7.20/32").replacen(
+            EXIT_ALLOWED,
+            "AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64\nAllowedIPs = ::/0\nAllowedIPs = 0.0.0.0/0",
+            1,
+        );
+        assert_eq!(
+            parse(&text).unwrap_err(),
+            ConfigError::FullTunnelWithoutBothFamilies { line: 12 }
+        );
+        // Like the other refusals of the form, it comes before a missing key: Address itself, or another.
+        let text = exit_with_line(&format!("{both}\n"), "");
+        assert_eq!(
+            parse(&text).unwrap_err(),
+            ConfigError::FullTunnelWithoutBothFamilies { line: 10 }
+        );
+        let text = exit_with_line(both, "Address = 100.80.7.20/32").replacen(
+            "PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n",
+            "",
+            1,
+        );
+        assert_eq!(
+            parse(&text).unwrap_err(),
+            ConfigError::FullTunnelWithoutBothFamilies { line: 10 }
+        );
+        // An address of each family, on one line or two, in either order, is a full tunnel.
+        for each in [
+            "Address = fdf8:261a:56bb::14/128, 100.80.7.20/32",
+            "Address = 100.80.7.20/32\nAddress = fdf8:261a:56bb::14/128",
+            "Address = 100.80.7.20/32, ::ffff:100.80.7.21/128",
+        ] {
+            let config = parse(&exit_with_line(both, each)).unwrap();
+            assert!(config.full_tunnel(), "{each}");
+            assert_form(&config);
+        }
+        // A mesh-only text may still have one family: no default route can be dropped.
+        let config = parse(&with_line(both, "Address = 100.80.7.20/32")).unwrap();
+        assert!(!config.full_tunnel());
+        assert_form(&config);
+    }
+
+    #[test]
+    fn dns_takes_one_to_four_ipv4_addresses_and_never_echoes_a_value() {
+        let dns = "DNS = 198.51.100.53";
+        let invalid = |new: &str| parse(&exit_with_line(dns, new)).unwrap_err();
+        for ipv6 in [
+            "DNS = 2001:db8::53",
+            "DNS = 198.51.100.53, 2001:db8::53",
+            "DNS = ::ffff:198.51.100.53",
+        ] {
+            assert_eq!(
+                invalid(ipv6).to_string(),
+                "line 4: invalid DNS: an IPv6 resolver, and the exit carries IPv4 only",
+                "{ipv6}"
+            );
+        }
+        // A name, a search domain or a malformed address: refused without the value.
+        for bad in [
+            "DNS = resolver.example.net",
+            "DNS = 198.51.100.53, example.net",
+            "DNS = 198.51.100.053",
+            "DNS = 198.51.100",
+            "DNS = 198.51.100.53/32",
+        ] {
+            let err = invalid(bad);
+            assert_eq!(
+                err.to_string(),
+                "line 4: invalid DNS: not an IPv4 address",
+                "{bad}"
+            );
+        }
+        for empty in ["DNS =", "DNS = 198.51.100.53,", "DNS = , 198.51.100.53"] {
+            assert_eq!(
+                invalid(empty).to_string(),
+                "line 4: invalid DNS: empty entry",
+                "{empty}"
+            );
+        }
+        // Five addresses, on one line or across two, are one too many.
+        let five = "DNS = 192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4, 192.0.2.5";
+        assert_eq!(invalid(five).to_string(), "line 4: invalid DNS: too many entries");
+        let split = "DNS = 192.0.2.1, 192.0.2.2, 192.0.2.3\nDNS = 192.0.2.4, 192.0.2.5";
+        assert_eq!(
+            invalid(split).to_string(),
+            "line 5: invalid DNS: too many entries"
+        );
+        // Four across two lines, in the order of the text.
+        let four = "DNS = 192.0.2.1, 192.0.2.2\nDNS = 203.0.113.53, 198.51.100.53";
+        let config = parse(&exit_with_line(dns, four)).unwrap();
+        let expected: [Ipv4Addr; 4] = [
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(192, 0, 2, 2),
+            Ipv4Addr::new(203, 0, 113, 53),
+            Ipv4Addr::new(198, 51, 100, 53),
+        ];
+        assert_eq!(config.dns(), expected);
+        assert_form(&config);
+    }
+
+    /// xorshift64*, seeded: the property tests below draw from it, so a failure reproduces exactly.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    /// Arbitrary bytes, and bytes from the characters the grammar uses, parse or fail without a panic, and
+    /// what parses has the form of the module documentation.
+    #[test]
+    fn arbitrary_bytes_parse_or_fail_without_a_panic() {
+        let grammar = b"[]=#,./:\n\r \t0123456789abcdefABCDEFxXInterfacePeerDNSAllowedIPs";
+        let mut rng = Rng(0x5EED_C0FF_EE00_0001);
+        for _ in 0..20_000 {
+            let len = rng.below(600);
+            let bytes: Vec<u8> = if rng.below(2) == 0 {
+                (0..len).map(|_| rng.next().to_le_bytes()[0]).collect()
+            } else {
+                (0..len).map(|_| grammar[rng.below(grammar.len())]).collect()
+            };
+            if let Ok(config) = parse(&String::from_utf8_lossy(&bytes)) {
+                assert_form(&config);
+            }
+        }
+    }
+
+    /// Texts made by editing the two stock texts line by line with good and bad fragments: whatever parses
+    /// has the form of the module documentation, both forms are reached, and no message shows a value (every
+    /// fragment that could be echoed carries the marker `q7Xz`).
+    #[test]
+    fn edited_texts_keep_the_form_and_never_echo_a_value() {
+        let fragments = [
+            "[Interface]",
+            "[Peer]",
+            "[q7Xz]",
+            "",
+            "# q7Xz comment",
+            "AllowedIPs = 0.0.0.0/0",
+            "AllowedIPs = ::/0",
+            "AllowedIPs = 0.0.0.0/0, ::/0",
+            "AllowedIPs = 100.80.7.0/24",
+            "AllowedIPs = 0.0.0.0/1, 128.0.0.0/1",
+            "AllowedIPs = 10.0.0.0/8",
+            "AllowedIPs = q7Xz",
+            "DNS = 198.51.100.53",
+            "DNS = 192.0.2.1, 192.0.2.2, 203.0.113.53",
+            "DNS = 2001:db8::53",
+            "DNS = q7Xz.example.net",
+            "DNS = 198.51.100.53, q7Xz",
+            "DNS =",
+            "MTU = 1420",
+            "MTU = q7Xz",
+            "Address = 100.80.7.21/32",
+            "Address = fdf8:261a:56bb::15/128",
+            "Endpoint = 192.0.2.1:51820",
+            "Endpoint = q7Xz:0",
+            "PresharedKey = q7XzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "q7XzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "q7Xz = 1",
+            "ListenPort = 51820",
+            "PersistentKeepalive = q7Xz",
+        ];
+        let mut rng = Rng(0x0DDB_A11C_0DE0_D00D);
+        let (mut full, mut mesh_only) = (0_u32, 0_u32);
+        for _ in 0..20_000 {
+            let base = if rng.below(2) == 0 { STOCK } else { STOCK_EXIT };
+            let mut lines: Vec<&str> = base.lines().collect();
+            for _ in 0..rng.below(4) {
+                let at = rng.below(lines.len() + 1);
+                match rng.below(4) {
+                    0 if at < lines.len() => {
+                        lines.remove(at);
+                    }
+                    1 if at < lines.len() => lines[at] = rng.pick(&fragments),
+                    2 if at < lines.len() => {
+                        let other = rng.below(lines.len());
+                        lines.swap(at, other);
+                    }
+                    _ => lines.insert(at, rng.pick(&fragments)),
+                }
+            }
+            let separator = if rng.below(4) == 0 { "\r\n" } else { "\n" };
+            let text = lines.join(separator);
+            match parse(&text) {
+                Ok(config) => {
+                    assert_form(&config);
+                    if config.full_tunnel() {
+                        full += 1;
+                    } else {
+                        mesh_only += 1;
+                    }
+                }
+                Err(err) => assert!(!err.to_string().contains("q7Xz"), "{err}\n{text}"),
+            }
+        }
+        // Both forms must be reached, or the property says nothing about one of them.
+        assert!(
+            full > 1000 && mesh_only > 1000,
+            "full {full}, mesh only {mesh_only}"
         );
     }
 }

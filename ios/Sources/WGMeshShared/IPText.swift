@@ -57,6 +57,31 @@ public enum IPText {
         return cidr.prefix >= 7 && cidr.bytes[0] & 0xFE == 0xFC
     }
 
+    /// `0.0.0.0/0` or `::/0`: the default routes of a profile with the internet exit (DESIGN.md section 9.1,
+    /// row 138), which the engine takes beside the mesh prefixes, both together (config.rs
+    /// `is_default_route`).
+    public static func isDefaultRoute(_ cidr: Cidr) -> Bool {
+        cidr.prefix == 0 && cidr.bytes.allSatisfy { $0 == 0 }
+    }
+
+    /// An IPv4 address in dotted-quad form as Rust's `Ipv4Addr` parser reads it: four decimal octets of one
+    /// to three ASCII digits, at most 255, without a leading zero ("198.51.100.053" is refused). The engine
+    /// reads a `DNS` entry this way; written out here rather than left to `inet_pton`, so that the two
+    /// parsers agree on it whatever the C library does.
+    public static func dottedQuad(_ text: String) -> [UInt8]? {
+        let parts = text.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var bytes: [UInt8] = []
+        for part in parts {
+            guard (1...3).contains(part.count), part.allSatisfy({ (48...57).contains($0) }),
+                  part.count == 1 || part.first != UInt8(ascii: "0") else { return nil }
+            let value = part.reduce(0) { $0 * 10 + Int($1 - 48) }
+            guard value <= 255 else { return nil }
+            bytes.append(UInt8(value))
+        }
+        return bytes
+    }
+
     /// `a.b.c.d:port`, `[v6]:port` or `name:port`; the host comes back without brackets. An IPv4-mapped
     /// IPv6 host (`[::ffff:192.0.2.7]`) comes back as its IPv4 address, as the engine's `canonical_ip` has it.
     public static func endpoint(_ text: String) -> (host: String, port: UInt16)? {

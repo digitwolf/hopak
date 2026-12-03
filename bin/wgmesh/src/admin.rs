@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::io::Write;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -31,13 +32,14 @@ use wgmeshd::{LocalClient, random};
 use zeroize::Zeroize;
 
 use crate::args::{
-    InitArgs, NodeSetArgs, Paths, RevokeArgs, SignArgs, SpokeAddArgs, SpokeRenewArgs, SpokeRmArgs,
+    ExitState, InitArgs, NodeSetArgs, Paths, RevokeArgs, SignArgs, SpokeAddArgs, SpokeExitArgs,
+    SpokeRenewArgs, SpokeRmArgs,
 };
 use crate::authority::{AdminDir, PassphraseSource};
 use crate::coord::CoordClient;
 use crate::roster::{self, Base, Removed};
 use crate::runner::{Clock, Random, Runner};
-use crate::stock::{self, StockConfig};
+use crate::stock::{self, Resolvers, StockConfig};
 use crate::untrusted::printable;
 
 /// The prompt for the passphrase of the authority key.
@@ -1009,8 +1011,15 @@ async fn give_coordinator_the_mesh(
     }
 }
 
-/// `wgmesh admin spoke add` (DESIGN.md section 9.1, shape 1).
+/// `wgmesh admin spoke add` (DESIGN.md section 9.1, shape 1). With `--exit` the entry carries the internet
+/// exit (decision-log row 138) and the configuration routes everything into the tunnel, with the resolvers
+/// of `--dns`; those, the local agent's status and the gateway's node record are judged before the
+/// passphrase is asked for. Without it, the command and its output are those of a device of the mesh alone.
 pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write) -> anyhow::Result<()> {
+    let exit = add_resolvers(args.exit, &args.dns)?;
+    if exit.is_some() {
+        exit_preflight(paths, None).await?;
+    }
     let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
     session.fresh_enough(&args.sign)?;
     let base = session.base.roster();
@@ -1025,6 +1034,10 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
     let spoke_endpoint = gateway.spoke_endpoint().cloned().context(
         "this gateway has no address for devices in the roster: set one with wgmesh admin node set",
     )?;
+    let gateway_name = gateway.name().to_string();
+    if exit.is_some() {
+        gateway_knows_the_exit(&session.base, me)?;
+    }
     let record = session
         .base
         .state()
@@ -1060,6 +1073,9 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
     let mut message = session.base.message()?;
     let commit = psk.commit(session.mesh, node);
     roster::add_spoke(&mut message, node, &args.name, key, me, commit, not_after);
+    if exit.is_some() {
+        roster::set_spoke_exit(&mut message, &args.name, true)?;
+    }
     let (roster, signed) = session.sign_and_hand(message, out).await?;
     hand_psk(&mut session.agent, node, &psk).await?;
     writeln!(out, "agent: holds the preshared key of device {node}")?;
@@ -1072,6 +1088,12 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
         expiry_text(not_after)
     )?;
     print_reach(&roster, node, out)?;
+    if let Some(resolvers) = &exit {
+        writeln!(
+            out,
+            "it reaches the internet through {gateway_name}, IPv4 only, and asks {resolvers} for names"
+        )?;
+    }
     // The port the router forwards is the one in the configuration, which may differ from wgm-gw0's.
     let outside = spoke_endpoint.port();
     let mut endpoints = vec![("", spoke_endpoint)];
@@ -1087,17 +1109,130 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
             psk: &psk,
             endpoint,
             plan,
+            exit: exit.as_ref(),
         };
         print_config(&config, which, out)?;
     }
-    print_next_steps(&args.name, (outside, gw.port()), home, out)?;
+    print_next_steps(&args.name, (outside, gw.port()), home, exit.is_some(), out)?;
     // The private key and the preshared key are wiped when they go out of scope here.
     Ok(())
 }
 
+/// The node-record capability from which a gateway acts on the internet exit (DESIGN.md section 13.2,
+/// decision-log row 138). An older gateway takes the roster and ignores the grant, so its device would send
+/// everything into a tunnel that forwards none of it.
+pub const EXIT_CAP: u32 = 2;
+
+/// The resolvers of `device add`: none without `--exit`, and `--dns` refused without it; with it, those of
+/// `--dns` as [`Resolvers::new`] judges them. The parser refuses either option alone too; this holds for a
+/// caller that builds the arguments in code.
+fn add_resolvers(exit: bool, dns: &[Ipv4Addr]) -> anyhow::Result<Option<Resolvers>> {
+    match (exit, dns.is_empty()) {
+        (false, true) => Ok(None),
+        (false, false) => {
+            bail!("--dns goes with --exit: a device of the mesh alone asks its own network for names")
+        }
+        (true, _) => Resolvers::new(dns).map(Some),
+    }
+}
+
+/// Whether the local agent's status document has the `exit` object of an agent that knows the internet
+/// exit (DESIGN.md section 9.2). A record keeps its `cap` until its agent signs a new one, so after a
+/// rollback the record can still claim the exit that the running agent ignores; the status shows what runs.
+fn agent_knows_the_exit(status: &serde_json::Value) -> bool {
+    status.get("exit").is_some_and(serde_json::Value::is_object)
+}
+
+/// The quoted name of member `node`, or its node id when the roster names no such member.
+fn member_label(roster: &Roster, node: NodeId) -> String {
+    roster.member(node).map_or_else(
+        || format!("node {node}"),
+        |member| format!("{:?}", member.name().as_str()),
+    )
+}
+
+/// Refuses the internet exit for the devices of gateway `gateway` unless its node record in `base` has a
+/// `cap` of [`EXIT_CAP`] or more (DESIGN.md sections 9.1 and 13.2, decision-log row 138). Only the gateway
+/// acts on the grant, so only its record is asked, not the lowest `cap` of the mesh; a gateway whose record
+/// the base does not hold is refused too, since nothing shows what it runs.
+fn gateway_knows_the_exit(base: &Base, gateway: NodeId) -> anyhow::Result<()> {
+    let name = member_label(base.roster(), gateway);
+    let Some(record) = base.state().record(gateway) else {
+        bail!(
+            "gateway {name} has published no node record, so nothing shows that it runs a wgmesh that knows \
+             the internet exit: start its agent and try again"
+        );
+    };
+    let cap = record.object().cap();
+    if cap < EXIT_CAP {
+        bail!(
+            "gateway {name} runs a wgmesh that ignores the exit: its node record has capability {cap}, and \
+             the internet exit needs {EXIT_CAP}; upgrade wgmesh there and restart its agent, which then \
+             signs a new record"
+        );
+    }
+    Ok(())
+}
+
+/// The checks of the internet exit that read the local agent, before the passphrase is asked for (DESIGN.md
+/// section 9.1, decision-log row 138): its status has the `exit` object ([`agent_knows_the_exit`]), and the
+/// gateway of the device named `device`, or of a new device of this host (`None`), has a node record of
+/// [`EXIT_CAP`] or more ([`gateway_knows_the_exit`]). The record is read from the agent's state, verified
+/// under the authority's public key kept beside the sealed key (row 121). In an admin directory that keeps
+/// none yet, or for a name the agent's roster does not list, the gateway is judged once the key is unsealed,
+/// on the base the change is signed on, as it is always judged again there.
+async fn exit_preflight(paths: &Paths, device: Option<&str>) -> anyhow::Result<()> {
+    let status = crate::status::fetch(&paths.agent_socket)
+        .await
+        .context("asking the local agent whether it knows the internet exit")?;
+    if !agent_knows_the_exit(&status) {
+        bail!(
+            "the local agent runs a wgmesh that ignores the exit: its status shows no internet exit; restart \
+             wgmeshd after the upgrade"
+        );
+    }
+    let admin = AdminDir::new(&paths.admin_dir);
+    let Some(authority) = admin.public_key()? else {
+        return Ok(());
+    };
+    let mut agent = LocalClient::connect(&paths.agent_socket)
+        .await
+        .context("the local agent is not reachable")?;
+    let (held, update) = fetch(&mut agent).await?;
+    drop(agent);
+    let Some((mesh, me)) = held else {
+        bail!("the local agent belongs to no mesh yet: run wgmesh admin init");
+    };
+    let base = Base::verify(mesh, authority, update).with_context(|| {
+        format!(
+            "verifying the local agent's roster under the authority key kept in {}",
+            admin.public_key_path().display()
+        )
+    })?;
+    let gateway = match device {
+        None => Some(me),
+        Some(name) => base
+            .roster()
+            .spoke_by_name(name)
+            .map(wgmesh_proto::Spoke::gateway),
+    };
+    if let Some(gateway) = gateway {
+        gateway_knows_the_exit(&base, gateway)?;
+    }
+    Ok(())
+}
+
 /// What to do on the device after `admin device add`, for a person who has not done it before. `ports` are
-/// the port of the configuration's endpoint, which the router forwards, and the one `wgm-gw0` listens on.
-fn print_next_steps(name: &str, ports: (u16, u16), lan: bool, out: &mut impl Write) -> anyhow::Result<()> {
+/// the port of the configuration's endpoint, which the router forwards, and the one `wgm-gw0` listens on;
+/// `lan` says whether a second configuration was printed, and `exit` whether the device has the internet
+/// exit, whose needs on this computer `doctor` checks.
+fn print_next_steps(
+    name: &str,
+    ports: (u16, u16),
+    lan: bool,
+    exit: bool,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     writeln!(out, "Next, on the device:")?;
     writeln!(
         out,
@@ -1131,6 +1266,14 @@ fn print_next_steps(name: &str, ports: (u16, u16), lan: bool, out: &mut impl Wri
         out,
         "  - The codes hold the device's private key: don't photograph them or send them by mail or chat."
     )?;
+    if exit {
+        writeln!(
+            out,
+            "  - The device's internet traffic leaves with this computer's address, which sees it as a VPN \
+             provider would. `sudo wgmesh doctor` checks what that needs here: the default route, its \
+             forwarding and the firewall's route rule."
+        )?;
+    }
     Ok(())
 }
 
@@ -1254,6 +1397,135 @@ pub async fn spoke_rm(paths: &Paths, args: &SpokeRmArgs, out: &mut impl Write) -
         )?;
     }
     session.finish(paths, &signed, roster.serial(), out).await?;
+    Ok(())
+}
+
+/// `wgmesh admin device exit NAME on --dns … | off` (DESIGN.md section 9.1, decision-log row 138): grants or
+/// withdraws the internet exit of one device and changes nothing else in the roster, which is signed at
+/// `runner`'s clock. `on` judges its resolvers, the local agent's status and the node record of the device's
+/// gateway before the passphrase is asked for, and the record again on the base it signs on, as
+/// [`spoke_add`] does with `--exit`. A device that holds the value asked for signs nothing (row 122).
+/// Neither prints a configuration: the device's private key is not kept, and the preshared key never leaves
+/// the gateway's agent; the lines to change in its WireGuard app are printed instead.
+pub async fn spoke_exit(
+    paths: &Paths,
+    args: &SpokeExitArgs,
+    runner: &mut Runner<'_>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let name = &args.name;
+    let resolvers = match args.state {
+        ExitState::On => Some(Resolvers::new(&args.dns)?),
+        ExitState::Off if args.dns.is_empty() => None,
+        ExitState::Off => {
+            bail!("`off` takes no --dns: a device without the internet exit asks its own network for names")
+        }
+    };
+    if resolvers.is_some() {
+        exit_preflight(paths, Some(name)).await?;
+    }
+    let mut session = Session::open(paths, &args.sign, out, runner.clock.clone()).await?;
+    session.fresh_enough(&args.sign)?;
+    let base = session.base.roster();
+    let Some(spoke) = base.spoke_by_name(name) else {
+        bail!("the roster lists no device {name:?}: `wgmesh admin device ls` lists them");
+    };
+    let gateway = spoke.gateway();
+    let through = member_label(base, gateway);
+    let plan = base.address_plan();
+    if spoke.exit() == resolvers.is_some() {
+        if resolvers.is_some() {
+            writeln!(
+                out,
+                "device {name:?}: internet exit already on in roster {}: nothing to sign",
+                base.serial()
+            )?;
+        } else {
+            writeln!(out, "{name:?} does not have the internet exit: nothing to sign")?;
+        }
+        return Ok(());
+    }
+    if resolvers.is_some() {
+        gateway_knows_the_exit(&session.base, gateway)?;
+    }
+    let mut message = session.base.message()?;
+    let (node, _) = roster::set_spoke_exit(&mut message, name, resolvers.is_some())?;
+    let (roster, signed) = session.sign_and_hand(message, out).await?;
+    if resolvers.is_some() {
+        writeln!(
+            out,
+            "device {name:?} (node {node}): internet exit on, through {through}"
+        )?;
+    } else {
+        writeln!(out, "device {name:?} (node {node}): internet exit off")?;
+    }
+    session.finish(paths, &signed, roster.serial(), out).await?;
+    print_exit_lines(name, plan, resolvers.as_ref(), out)?;
+    if let Some(resolvers) = &resolvers {
+        let dns: Vec<String> = resolvers
+            .as_slice()
+            .iter()
+            .map(|address| format!("--dns {address}"))
+            .collect();
+        writeln!(
+            out,
+            "A device of the wgmesh app is added again instead, with a new QR code: `sudo wgmesh admin \
+             device rm {name}`, then `sudo wgmesh admin device add {name} --exit {}`.",
+            dns.join(" ")
+        )?;
+        if gateway == session.me {
+            writeln!(
+                out,
+                "`sudo wgmesh doctor` checks what the internet exit needs on this computer: the default \
+                 route, its forwarding and the firewall's route rule."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{name:?} is a device of {through}: its agent acts on the grant once it holds roster {}, and \
+                 `sudo wgmesh doctor` there checks what the internet exit needs.",
+                roster.serial()
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The lines to change in the WireGuard app of device `name` once its internet exit is on (`resolvers`) or
+/// off: a configuration cannot be printed again, since its private key is not kept and the preshared key
+/// never leaves the gateway's agent (DESIGN.md section 9.1). The values are those `device add` writes.
+fn print_exit_lines(
+    name: &str,
+    plan: wgmesh_proto::AddressPlan,
+    resolvers: Option<&Resolvers>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    if let Some(resolvers) = resolvers {
+        writeln!(
+            out,
+            "\nNo new QR code: the device's private key is not kept, and the preshared key never leaves the \
+             gateway's agent. In the WireGuard app, edit the tunnel of {name:?} and set two lines:"
+        )?;
+        writeln!(out, "  in [Interface]:  DNS = {resolvers}")?;
+        writeln!(
+            out,
+            "  in [Peer]:       AllowedIPs = {}",
+            stock::allowed_ips(plan, true)
+        )?;
+    } else {
+        writeln!(
+            out,
+            "\nIf {name:?} still has a configuration that sends all its traffic to the hub, it has no \
+             internet while its tunnel is on, until that configuration changes. In the WireGuard app, edit \
+             its tunnel:"
+        )?;
+        writeln!(out, "  in [Interface]:  remove the DNS line")?;
+        writeln!(
+            out,
+            "  in [Peer]:       AllowedIPs = {}",
+            stock::allowed_ips(plan, false)
+        )?;
+    }
     Ok(())
 }
 
@@ -1550,6 +1822,131 @@ mod tests {
         assert!(advice.contains(&format!("at least every {period} s")), "{advice}");
         assert!(advice.contains("also after this agent restarted"), "{advice}");
         assert!(advice.ends_with("or with --force"), "{advice}");
+    }
+
+    /// A node record of `node` of the test mesh with capability `cap`, signed by `identity` at `issued_at`.
+    fn record_of(
+        identity: &wgmesh_trust::IdentitySecretKey,
+        node: u16,
+        cap: u32,
+        issued_at: u64,
+    ) -> wire::Signed {
+        // Each node's WireGuard keys are its own.
+        let fill = u8::try_from(node).unwrap();
+        let message = wire::NodeRecord {
+            mesh_id: MeshId::from_bytes([0x4D; 32]).into(),
+            node_id: node.into(),
+            seq: issued_at,
+            wg_pub: WgSecretKey::from_bytes(&[0x20 ^ fill; 32]).public_key().into(),
+            gw_pub: WgSecretKey::from_bytes(&[0x40 ^ fill; 32]).public_key().into(),
+            wg_port: 51_821,
+            gw_port: 51_820,
+            cap,
+            issued_at,
+            not_after: issued_at + 7 * 86_400,
+            ..wire::NodeRecord::default()
+        };
+        let payload = wgmesh_proto::signed::encode_payload(&message).unwrap();
+        identity
+            .sign(&NodeRecord::from_payload(payload).unwrap())
+            .into_wire()
+    }
+
+    /// The internet exit asks the record of the device's gateway (DESIGN.md sections 9.1 and 13.2,
+    /// decision-log row 138): capability 2 or more serves it, 1 ignores the grant, and a gateway that
+    /// published no record is not known to serve it.
+    #[test]
+    fn the_exit_wants_the_record_of_the_devices_gateway_at_capability_2() {
+        const T: u64 = 1_900_000_000;
+        let mesh = MeshId::from_bytes([0x4D; 32]);
+        let authority = AuthoritySecretKey::from_bytes(&[0xA0; 32]);
+        let identity = |fill| wgmesh_trust::IdentitySecretKey::from_bytes(&[fill; 32]);
+        let endpoint: Endpoint = "home.example.net:51820".parse().unwrap();
+        let mut message = roster::init_roster(
+            mesh,
+            authority.public_key(),
+            "100.80.7.0/24".parse().unwrap(),
+            "hub",
+            identity(0xB1).public_key(),
+            &endpoint,
+            wgmesh_proto::WallTime::from(T),
+        );
+        for (node, name, fill) in [(5, "box2", 0xB5), (6, "vps", 0xB6)] {
+            message.members.push(wire::Member {
+                node_id: node,
+                name: name.into(),
+                identity_pub: identity(fill).public_key().to_wire(),
+                roles: Roles::GATEWAY.bits(),
+                ..wire::Member::default()
+            });
+        }
+        let roster = Roster::from_payload(wgmesh_proto::signed::encode_payload(&message).unwrap()).unwrap();
+        let base_with = |vps_cap: u32| {
+            let update = wire::Update {
+                roster_path: vec![authority.sign(&roster).into_wire()],
+                records: vec![
+                    record_of(&identity(0xB1), 1, EXIT_CAP, T),
+                    record_of(&identity(0xB6), 6, vps_cap, T),
+                ],
+                ..wire::Update::default()
+            };
+            Base::verify(mesh, authority.public_key(), update).unwrap()
+        };
+        let node = |id| NodeId::new(id).unwrap();
+
+        let base = base_with(1);
+        gateway_knows_the_exit(&base, node(1)).unwrap();
+        let err = format!("{:#}", gateway_knows_the_exit(&base, node(6)).unwrap_err());
+        assert!(
+            err.starts_with(
+                "gateway \"vps\" runs a wgmesh that ignores the exit: its node record has capability 1, and \
+                 the internet exit needs 2"
+            ),
+            "{err}"
+        );
+        let err = format!("{:#}", gateway_knows_the_exit(&base, node(5)).unwrap_err());
+        assert!(
+            err.starts_with("gateway \"box2\" has published no node record"),
+            "{err}"
+        );
+        let err = format!("{:#}", gateway_knows_the_exit(&base, node(9)).unwrap_err());
+        assert!(
+            err.starts_with("gateway node 9 has published no node record"),
+            "{err}"
+        );
+        for cap in [EXIT_CAP, EXIT_CAP + 1] {
+            gateway_knows_the_exit(&base_with(cap), node(6)).unwrap();
+        }
+    }
+
+    /// The local agent knows the exit when its status has the `exit` object (DESIGN.md section 9.2).
+    #[test]
+    fn an_agent_knows_the_exit_by_the_exit_object_of_its_status() {
+        let status = serde_json::json!({ "exit": { "spokes": [], "uplinks": null, "flags": null } });
+        assert!(agent_knows_the_exit(&status));
+        for older in [
+            serde_json::json!({ "forwarding": {} }),
+            serde_json::json!({ "exit": null }),
+            serde_json::json!({ "exit": [] }),
+            serde_json::json!([]),
+        ] {
+            assert!(!agent_knows_the_exit(&older), "{older}");
+        }
+    }
+
+    /// `device add` takes `--dns` with `--exit` alone, also from arguments built in code.
+    #[test]
+    fn device_add_takes_resolvers_with_the_exit_alone() {
+        let resolver = Ipv4Addr::new(198, 51, 100, 53);
+        assert_eq!(add_resolvers(false, &[]).unwrap(), None);
+        assert_eq!(
+            add_resolvers(true, &[resolver]).unwrap().unwrap().as_slice(),
+            [resolver]
+        );
+        let err = format!("{:#}", add_resolvers(false, &[resolver]).unwrap_err());
+        assert!(err.starts_with("--dns goes with --exit"), "{err}");
+        let err = format!("{:#}", add_resolvers(true, &[]).unwrap_err());
+        assert!(err.starts_with("the internet exit needs --dns"), "{err}");
     }
 
     /// Step 4 counts a peer as answering only with a `Head` of the roster signed, and waits only for the

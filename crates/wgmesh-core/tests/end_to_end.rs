@@ -128,6 +128,7 @@ fn roster_message(keys: &Keys, serial: u64) -> wire::Roster {
         psk_commit: keys.psk.commit(mesh(), node(PHONE)).into(),
         not_after: SPOKE_LAPSES,
         renewals: 0,
+        exit: false,
     };
     wire::Roster {
         format: 1,
