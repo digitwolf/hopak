@@ -13,17 +13,18 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap};
 use wgmesh_host::doctor::{Finding, Status};
 
+use super::actions::Actions;
 use super::app::{App, Checks, Confirm, Menu, Modal, Tab};
 use super::form::Form;
+use super::graph_view;
 use super::model::{
-    Field, Lapse, MemberKind, MemberRow, Peers, Snapshot, SpokeRow, Tone, bytes, date, duration, micros,
+    FRESH_S, Field, Lapse, MemberKind, MemberRow, Peers, Snapshot, SpokeRow, Tone, bytes, date, duration,
+    micros,
 };
 use super::theme;
 use super::tips::{self, Tip};
 use crate::untrusted::printable;
 
-/// The handshake age past which a session is no longer fresh: WireGuard's `REJECT_AFTER_TIME`.
-const FRESH_S: u64 = 180;
 /// The handshake age past which a peer is shown as quiet.
 const QUIET_S: u64 = 3600;
 
@@ -53,6 +54,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, now: Instant) {
             Tab::Spokes => draw_spokes(frame, app, snapshot, body),
             Tab::Doctor => draw_doctor(frame, app, snapshot, body),
             Tab::Performance => draw_performance(frame, snapshot, body),
+            Tab::Graph => {
+                let detailed = graph_view::draw_graph(frame, &app.graph, app.graph_at, body, app.graph_boxes);
+                app.graph_detailed.set(detailed);
+            }
         },
     }
     draw_keys(frame, app, keys);
@@ -62,6 +67,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, now: Instant) {
         Modal::Menu(menu) => draw_menu(frame, app, menu, area),
         Modal::Form(form) => draw_form(frame, form, area),
         Modal::Confirm(confirm) => draw_confirm(frame, confirm, area),
+        Modal::Actions(actions) => draw_actions(frame, actions, area),
     }
 }
 
@@ -227,18 +233,43 @@ fn draw_keys(frame: &mut Frame<'_>, app: &App, area: Rect) {
         (Tab::Overview, true) => &[("a", "add device"), ("i", "invite computer"), ("e", "address")],
         (Tab::Members, true) => &[
             ("j/k", "move"),
+            ("enter", "actions"),
             ("i", "invite"),
             ("c", "confirm"),
             ("x", "remove"),
             ("e", "address"),
         ],
-        (Tab::Spokes, true) => &[("j/k", "move"), ("a", "add"), ("r", "renew"), ("x", "remove")],
+        (Tab::Spokes, true) => &[
+            ("j/k", "move"),
+            ("enter", "actions"),
+            ("a", "add"),
+            ("r", "renew"),
+            ("n", "internet"),
+            ("x", "remove"),
+        ],
         (Tab::Doctor, true) => &[("d", "check again"), ("u", "set up ufw"), ("n", "NetworkManager")],
         (Tab::Performance, true) => &[("R", "measure again")],
+        (Tab::Graph, true) if app.graph_detailed.get() => &[
+            ("←↓↑→ hjkl", "move"),
+            ("tab", "every node"),
+            ("enter", "details"),
+            ("v", "compact"),
+        ],
+        (Tab::Graph, true) => &[
+            ("←↓↑→ hjkl", "move"),
+            ("tab", "every node"),
+            ("enter", "details"),
+            ("v", "detailed"),
+        ],
     };
+    // On the graph, tab moves between nodes, so the digits change the tab.
     let global = [
         ("space", "menu"),
-        ("tab", "next"),
+        if app.tab == Tab::Graph {
+            ("1-6", "tabs")
+        } else {
+            ("tab", "next")
+        },
         ("R", "refresh"),
         ("?", "help"),
         ("q", "quit"),
@@ -607,6 +638,15 @@ fn spoke_row(row: &SpokeRow) -> Row<'static> {
     ])
 }
 
+/// Whether a device reaches the internet through its hub, in words (DESIGN.md row 138).
+fn internet_words(exit: bool) -> &'static str {
+    if exit {
+        "through its hub"
+    } else {
+        "no: the mesh only"
+    }
+}
+
 fn draw_spokes(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect) {
     let rows = snapshot.spokes.iter().map(spoke_row).collect();
     let detail = draw_table(
@@ -673,6 +713,11 @@ fn draw_spokes(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect
                 Lapse::Past => Tone::Bad,
                 Lapse::In { soon: false, .. } | Lapse::Never => Tone::Plain,
             },
+        },
+        Field {
+            label: "internet",
+            value: internet_words(row.exit).to_owned(),
+            tone: Tone::Plain,
         },
         Field {
             label: "on this hub",
@@ -870,7 +915,12 @@ fn draw_menu(frame: &mut Frame<'_>, app: &App, menu: &Menu, area: Rect) {
     let entries = app.menu_entries(&menu.filter);
     let popup = popup_area(area, 72, entries.len() + 4);
     frame.render_widget(Clear, popup);
-    let block = theme::popup("Menu");
+    // Before the first status, the menu does not know yet whether this computer is in a mesh.
+    let block = theme::popup(match (&app.snapshot, &app.error) {
+        (Some(_), _) => "Menu",
+        (None, None) => "Menu: asking the agent…",
+        (None, Some(_)) => "Menu: the agent is not reachable",
+    });
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let [search, rule, list] =
@@ -1002,27 +1052,41 @@ fn draw_confirm(frame: &mut Frame<'_>, confirm: &Confirm, area: Rect) {
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
-    const KEYS: [(&str, &str); 15] = [
+    const KEYS: [(&str, &str); 17] = [
         ("space  m", "the menu: every action, with a search"),
-        ("tab  1-5", "the next tab, or a tab by its number"),
-        ("j k  ↓ ↑", "move in a list; g G: the first or the last"),
+        (
+            "tab  1-6",
+            "the next tab, or one by its number (on Graph: 1-6 only)",
+        ),
+        (
+            "j k  ↓ ↑",
+            "move in a list or the graph (also h l ← →); g G: first, last",
+        ),
+        ("enter", "on a row or a node of the graph: details and actions"),
+        (
+            "v",
+            "on Graph: detailed boxes with addresses and traffic, or compact",
+        ),
         ("R  F5", "refresh now (it also refreshes by itself)"),
         (
             "a",
             "add a device: a phone, tablet or laptop with the WireGuard app",
         ),
         ("r", "renew the selected device before it expires"),
+        (
+            "n",
+            "on Devices: let the selected device reach the internet through its hub, or stop it",
+        ),
         ("x", "remove the selected device or member"),
         ("i", "invite a computer that runs wgmesh to join as a member"),
         ("c", "confirm a computer that used its invite"),
         ("e", "set the address devices connect to"),
         ("d", "check this computer (the doctor)"),
         ("u  n", "on the Doctor tab: set up ufw, NetworkManager"),
-        ("?", "this help"),
-        ("q  esc", "quit"),
+        ("?  q  esc", "this help; q and esc quit"),
         (
             "",
-            "Changes open wgmesh on this terminal and ask for the mesh passphrase.",
+            "Changes run wgmesh on this terminal; it asks for the passphrase.",
         ),
     ];
     const WORDS: [(&str, &str); 4] = [
@@ -1057,8 +1121,67 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
     );
 }
 
-/// The widths of the form, the confirmation and the help pop-ups, borders included.
+/// The pop-up of Enter: what a row or node is, and its actions, each with its key.
+fn draw_actions(frame: &mut Frame<'_>, actions: &Actions, area: Rect) {
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let width = actions
+        .fields
+        .iter()
+        .map(|field| field.label.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    for field in &actions.fields {
+        lines.push(Line::from(vec![
+            span(format!("{:<width$}", field.label), theme::label()),
+            toned(field.value.clone(), field.tone),
+        ]));
+    }
+    if !actions.fields.is_empty() {
+        lines.push(Line::default());
+    }
+    if let Some(note) = &actions.note {
+        lines.push(Line::from(toned(note.clone(), Tone::Warn)));
+        lines.push(Line::default());
+    }
+    for (index, choice) in actions.choices.iter().enumerate() {
+        let selected = index == actions.selected;
+        let line = Line::from(vec![
+            span(if selected { "▌ " } else { "  " }, theme::key()),
+            span(choice.key.to_string(), theme::key()),
+            toned(format!("  {}", choice.label), Tone::Plain),
+        ]);
+        lines.push(if selected {
+            line.style(Style::new().bg(theme::SELECTION).add_modifier(Modifier::BOLD))
+        } else {
+            line
+        });
+    }
+    if actions.choices.is_empty() {
+        lines.push(Line::from(toned("Nothing to do with it from here.", Tone::Dim)));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        span("enter", theme::key()),
+        span(" do it  ", theme::label()),
+        span("↑ ↓", theme::key()),
+        span(" choose  ", theme::label()),
+        span("esc", theme::key()),
+        span(" close", theme::label()),
+    ]));
+    let popup = popup_area(area, ACTIONS_WIDTH, rows(&lines, ACTIONS_WIDTH) + 2);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(theme::popup(&actions.title)),
+        popup,
+    );
+}
+
+/// The widths of the form, the confirmation, the help and the actions pop-ups, borders included.
 const FORM_WIDTH: usize = 72;
+const ACTIONS_WIDTH: usize = 72;
 const CONFIRM_WIDTH: usize = 66;
 const HELP_WIDTH: usize = 80;
 
@@ -1244,11 +1367,27 @@ mod tests {
     fn a_tiny_terminal_draws_without_a_fault() {
         let mut app = App::new("/run/wgmesh/agent.sock");
         app.on_status(Ok(hub()), Instant::now());
-        for tab in ['1', '2', '3', '4', ' '] {
+        let sizes = [(1, 1), (10, 4), (30, 8), (80, 24)];
+        for tab in ['1', '2', '3', '4', '5', '6'] {
+            press(&mut app, KeyCode::Esc);
             press(&mut app, KeyCode::Char(tab));
-            for (width, height) in [(1, 1), (10, 4), (30, 8), (80, 24)] {
+            for (width, height) in sizes {
                 let _ = screen(&app, width, height);
             }
+            // Enter opens the actions of the selected row or node, where the tab has them.
+            press(&mut app, KeyCode::Enter);
+            for (width, height) in sizes {
+                let _ = screen(&app, width, height);
+            }
+        }
+        assert!(
+            matches!(app.modal, Modal::Actions(_)),
+            "the graph's details were drawn"
+        );
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char(' '));
+        for (width, height) in sizes {
+            let _ = screen(&app, width, height);
         }
     }
 }

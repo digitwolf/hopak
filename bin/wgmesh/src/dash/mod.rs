@@ -3,16 +3,19 @@
 //! its Tokyo Night colours: the node, its roster, its coordinator, its members and spokes (shown as
 //! devices, the word a user knows; decision-log row 136) with their handshakes and traffic, and the
 //! doctor's checks, read from the agent's status every two seconds, with a tip line that says what to do
-//! next.
+//! next. A Graph tab draws the mesh as this computer sees it, and Enter on a row or a node offers what can be
+//! done with it. `wgmesh admin` without a command opens the dashboard with its menu open ([`Start`]).
 //!
 //! | Need | Use |
 //! |---|---|
-//! | Run the dashboard on this terminal | [`run`] |
+//! | Run the dashboard on this terminal | [`run`], [`Start`] |
 //! | The state, and what a key does to it | [`App`], [`Effect`] |
 //! | Draw the state | [`draw`] |
 //! | Read a status document | [`model::Snapshot`] |
 //! | The forms and the command lines they make | [`form`] |
 //! | The tip line: what to do next, in plain words | `tips` |
+//! | The mesh as a graph, and drawing it | `graph`, `graph_view` |
+//! | What Enter offers on a row or a node | `actions` |
 //!
 //! # Guarantees
 //!
@@ -55,8 +58,11 @@ use wgmesh_host::doctor::Finding;
 use crate::args::{DashArgs, Paths};
 use crate::{doctor, status};
 
+mod actions;
 pub mod app;
 pub mod form;
+mod graph;
+mod graph_view;
 pub mod model;
 mod theme;
 mod tips;
@@ -75,6 +81,16 @@ const POLL: Duration = Duration::from_millis(100);
 /// How often the screen is drawn without news, so that the ages it shows move on.
 const REDRAW: Duration = Duration::from_secs(1);
 
+/// What the dashboard shows first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The Overview tab: `wgmesh dash`.
+    Overview,
+    /// The menu of every action, the commands that change the mesh among them: `wgmesh admin` without a
+    /// command.
+    AdminMenu,
+}
+
 /// What the screen asks of the thread that talks to the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
@@ -90,10 +106,18 @@ enum Update {
 }
 
 /// Runs the dashboard on this terminal until the owner quits, with `runtime` for the questions to the
-/// agent and the host checks.
-pub fn run(runtime: Runtime, paths: &Paths, args: DashArgs) -> anyhow::Result<()> {
+/// agent and the host checks, showing `start` first.
+pub fn run(runtime: Runtime, paths: &Paths, args: DashArgs, start: Start) -> anyhow::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        bail!("wgmesh dash needs a terminal; wgmesh status prints the status as text, and --json as JSON");
+        match start {
+            Start::Overview => bail!(
+                "wgmesh dash needs a terminal; wgmesh status prints the status as text, and --json as JSON"
+            ),
+            Start::AdminMenu => bail!(
+                "wgmesh admin without a command opens the dashboard, which needs a terminal; wgmesh admin \
+                 --help lists the commands"
+            ),
+        }
     }
     // From here on an interrupt is the runtime's to take, so that one typed while a command runs on the
     // terminal ends the command and not the dashboard. Raw mode delivers Ctrl-C to the dashboard as a key.
@@ -111,7 +135,11 @@ pub fn run(runtime: Runtime, paths: &Paths, args: DashArgs) -> anyhow::Result<()
         .spawn(move || ask_agent(&runtime, interrupts, &agent_socket, interval, &inbox, &outbox))
         .context("starting the thread that asks the agent")?;
 
-    let mut app = App::new(&paths.agent_socket.display().to_string());
+    let socket = paths.agent_socket.display().to_string();
+    let mut app = match start {
+        Start::Overview => App::new(&socket),
+        Start::AdminMenu => App::with_menu(&socket),
+    };
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
         Err(error) => {
@@ -270,6 +298,9 @@ fn on_terminal(
         ResetColor,
     )
     .context("leaving the screen")?;
+    if let Some(preface) = command.preface() {
+        execute!(stdout, Print(format!("{preface}\n\n"))).context("saying what happens")?;
+    }
     let outcome = std::env::current_exe().and_then(|program| {
         Command::new(program)
             .args(path_args(paths))

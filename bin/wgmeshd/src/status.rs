@@ -513,8 +513,11 @@ fn netmap_peers(view: &View<'_>) -> Value {
             let (kind, name) = match peer.kind() {
                 PeerKind::Member(_) => ("member", member_name(view, peer.node())),
                 PeerKind::Spoke(_) => ("spoke", spoke_name(view, peer.node())),
-                PeerKind::Invite => ("invite", None),
+                PeerKind::Invite => ("invite", invite_name(view, peer.node())),
             };
+            let roles = matches!(peer.kind(), PeerKind::Member(_))
+                .then(|| member_roles(view, peer.node()))
+                .flatten();
             let allowed: Vec<String> = peer.allowed_ips().iter().map(ToString::to_string).collect();
             json!({
                 "device": device.id().interface(),
@@ -522,6 +525,7 @@ fn netmap_peers(view: &View<'_>) -> Value {
                 "node_id": u16::from(peer.node()),
                 "name": name,
                 "kind": kind,
+                "roles": roles,
                 "allowed_ips": allowed,
                 "first_endpoint": first_endpoint(peer).map(|endpoint| endpoint.to_string()),
             })
@@ -656,7 +660,9 @@ fn devices(view: &View<'_>) -> Value {
                                 Some(PeerKind::Spoke(_)) => {
                                     ("spoke", node.and_then(|node| spoke_name(view, node)))
                                 }
-                                Some(PeerKind::Invite) => ("invite", None),
+                                Some(PeerKind::Invite) => {
+                                    ("invite", node.and_then(|node| invite_name(view, node)))
+                                }
                                 None => ("unknown", None),
                             };
                             json!({
@@ -683,6 +689,16 @@ fn devices(view: &View<'_>) -> Value {
 
 fn member_name(view: &View<'_>, node: NodeId) -> Option<String> {
     view.state?.member(node).map(|member| member.name().to_string())
+}
+
+/// The roles of a member, as `node.roles` shows this node's: what a dashboard marks a hub by.
+fn member_roles(view: &View<'_>, node: NodeId) -> Option<String> {
+    view.state?.member(node).map(|member| member.roles().to_string())
+}
+
+/// The name of an open invite, which its peer carries while the newcomer enrols.
+fn invite_name(view: &View<'_>, node: NodeId) -> Option<String> {
+    view.state?.invite(node).map(|invite| invite.name().to_string())
 }
 
 fn spoke_name(view: &View<'_>, node: NodeId) -> Option<String> {

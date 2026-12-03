@@ -3,11 +3,12 @@
 //! What needs doing comes first, in this order: a node in no mesh, a failed host check, a device that has
 //! expired, one that expires soon, one that has never connected, no device at all on a gateway, and a
 //! coordinator out of reach. Otherwise the line turns through general tips, one every [`TURN_S`] seconds of
-//! the agent's clock, so that the tests see the same tip for the same document.
+//! the agent's clock, so that the tests see the same tip for the same document; on the Graph tab, through
+//! the tips of the graph.
 
 use wgmesh_host::doctor::Status;
 
-use super::app::{App, Checks};
+use super::app::{App, Checks, Tab};
 use super::model::{Lapse, Snapshot, SpokeRow, Tone};
 use crate::untrusted::printable;
 
@@ -15,7 +16,7 @@ use crate::untrusted::printable;
 pub(crate) const TURN_S: u64 = 12;
 
 /// The general tips, for when nothing needs doing.
-pub(crate) const GENERAL: [&str; 9] = [
+pub(crate) const GENERAL: [&str; 10] = [
     "press space for every action; type a few letters to search the menu.",
     "renewing a device keeps its configuration: nothing to scan again on the phone.",
     "lost a phone? Select it on the Devices tab and press x: it can't connect any more.",
@@ -25,6 +26,21 @@ pub(crate) const GENERAL: [&str; 9] = [
     "press d for the doctor: it checks the firewall, forwarding and IPv6 this computer needs.",
     "wgmesh status prints this screen as text, and wgmesh status --json for scripts.",
     "the Performance tab (5) shows how long the agent's work takes; wgmesh metrics prints it for Prometheus.",
+    "enter on a member, an invite, a device or a node of the Graph tab (6) shows what you can do with it.",
+];
+
+/// The tips of the Graph tab, for when nothing needs doing.
+pub(crate) const GRAPH: [&str; 5] = [
+    "this is the mesh as this computer sees it: a line is one of its own peers; a dotted one comes from the \
+     roster alone.",
+    "move with the arrow keys or h j k l, and tab goes through every node; enter shows the details and what \
+     you can do.",
+    "a green line talked in the last 3 minutes, yellow longer ago, red never. ↑ goes to the hub a device \
+     uses.",
+    "a hub is a computer devices connect through, or the coordinator. The keys 1 to 5 go back to the other \
+     tabs.",
+    "v shows detailed boxes: each address, ↑ TX what this computer sent and ↓ RX what it received; a heavy \
+     line moves data now.",
 ];
 
 /// A tip and how urgent it is.
@@ -45,13 +61,24 @@ impl Tip {
 /// The tip for what the dashboard shows; `None` while there is no status to go by.
 pub(crate) fn tip(app: &App) -> Option<Tip> {
     let snapshot = app.snapshot.as_ref()?;
-    Some(needed(app, snapshot).unwrap_or_else(|| general(snapshot.now)))
+    Some(needed(app, snapshot).unwrap_or_else(|| {
+        if app.tab() == Tab::Graph {
+            turning(&GRAPH, snapshot.now)
+        } else {
+            general(snapshot.now)
+        }
+    }))
 }
 
 /// The general tip of the moment `now`, in the agent's seconds.
 pub(crate) fn general(now: u64) -> Tip {
-    let turn = usize::try_from(now / TURN_S).unwrap_or(0) % GENERAL.len();
-    let text = GENERAL.get(turn).copied().unwrap_or_default();
+    turning(&GENERAL, now)
+}
+
+/// The tip of `tips` for the moment `now`, in the agent's seconds.
+fn turning(tips: &[&str], now: u64) -> Tip {
+    let turn = usize::try_from(now / TURN_S).unwrap_or(0) % tips.len().max(1);
+    let text = tips.get(turn).copied().unwrap_or_default();
     Tip::new(text.to_owned(), Tone::Plain)
 }
 
@@ -221,6 +248,27 @@ mod tests {
         assert!(
             tip.text.starts_with("the coordinator is not connected"),
             "{tip:?}"
+        );
+    }
+
+    #[test]
+    fn the_graph_tab_has_tips_of_its_own_when_nothing_needs_doing() {
+        let mut status = hub();
+        status["spokes"][1]["expiry_soon"] = false.into();
+        let mut app = app_with(&status);
+        app.on_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Char('6'),
+        ));
+        let now = status["now"].as_u64().unwrap();
+        let tip = tip(&app).unwrap();
+        assert_eq!(tip, turning(&GRAPH, now));
+        assert!(GRAPH.contains(&tip.text.as_str()), "{tip:?}");
+        status["spokes"][1]["expiry_soon"] = true.into();
+        app.on_status(Ok(status), Instant::now());
+        let needed = super::tip(&app).unwrap();
+        assert!(
+            needed.text.contains("tablet"),
+            "what needs doing comes first: {needed:?}"
         );
     }
 

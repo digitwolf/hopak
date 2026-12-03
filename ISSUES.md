@@ -1788,3 +1788,12 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
   the simulation (the forged-roster scenarios).
 - An owner decision: reword criterion 3 and turn case 3b into a check that the coordinator refused the row (and a
   pointer to the simulation), or keep the case failing as a reminder. Until then the M2 rigs end with exit 1.
+
+## #89 The dashboard's terminal test timed out once
+
+- Found 2026-12-02. Touches `bin/wgmesh/tests/dash.rs`.
+- `the_binary_draws_on_a_terminal_answers_keys_and_gives_the_terminal_back` runs `wgmesh dash` on a pseudo
+  terminal and waits up to 20 s for each screen it expects. It timed out once in a full run of the file, while
+  another session's build loaded the machine; eleven runs after it passed. Which text never arrived was not kept.
+- A fix: on a timeout, print the last screen the test read, so that the next failure says what was missing; then
+  decide between a longer wait and a real fault.

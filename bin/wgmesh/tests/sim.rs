@@ -410,6 +410,8 @@ async fn check_waiting(world: &World) {
     let peers = peers_of(&status, box2.invited.node);
     assert_eq!(peers.len(), 1, "{status}");
     assert_eq!(peers[0]["kind"], "invite", "{status}");
+    // The invite's peer carries its name, for a dashboard's confirm and withdraw (row 140).
+    assert_eq!(peers[0]["name"], NAME, "{status}");
     assert_eq!(peers[0]["key"], box2.invited.invite_key.to_string(), "{status}");
     assert!(holds_address(peers[0], box2.invited.app), "{status}");
 }
@@ -439,6 +441,9 @@ async fn check_member(world: &World) {
     assert_eq!(to_hub.len(), 1, "{status}");
     assert_eq!(to_hub[0]["kind"], "member", "{status}");
     assert_eq!(to_hub[0]["key"], hub_status["node"]["mesh_key"], "{status}");
+    // Each side sees the other's roles, as the other's own status writes them (row 140).
+    assert_eq!(to_hub[0]["roles"], hub_status["node"]["roles"], "{status}");
+    assert_eq!(peers[0]["roles"], status["node"]["roles"], "{hub_status}");
 
     let snapshot = world.coord.as_ref().unwrap().snapshot();
     let state = snapshot.state().unwrap();

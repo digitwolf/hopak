@@ -101,9 +101,17 @@ pub enum Command {
     /// A dashboard on the terminal: this computer, the members and devices, the doctor's checks, and the
     /// admin commands one key away, with tips (as root, like `status`).
     Dash(DashArgs),
-    /// Change the mesh: everything that is signed with the authority key.
+    /// Change the mesh: everything that is signed with the authority key. Without a command, the
+    /// dashboard opens with its menu of these commands.
+    Admin(AdminArgs),
+}
+
+/// `admin`: one of its commands, or none for the dashboard with its menu open.
+#[derive(Debug, Args)]
+pub struct AdminArgs {
+    /// The command; none opens `wgmesh dash` with its menu open.
     #[command(subcommand)]
-    Admin(AdminCommand),
+    pub command: Option<AdminCommand>,
 }
 
 /// `dash`.
@@ -113,10 +121,24 @@ pub struct DashArgs {
     #[arg(
         long,
         value_name = "SECONDS",
-        default_value_t = 2,
+        default_value_t = DashArgs::INTERVAL_S,
         value_parser = clap::value_parser!(u64).range(1..=60)
     )]
     pub interval: u64,
+}
+
+impl DashArgs {
+    /// The seconds between two questions to the agent unless `--interval` says otherwise.
+    pub const INTERVAL_S: u64 = 2;
+}
+
+impl Default for DashArgs {
+    /// The options of `wgmesh dash` without any given, as `wgmesh admin` opens it.
+    fn default() -> Self {
+        Self {
+            interval: Self::INTERVAL_S,
+        }
+    }
 }
 
 /// What `setup` applies.
@@ -571,9 +593,32 @@ mod tests {
     /// The admin command of a command line that has one.
     fn admin(command: Command) -> AdminCommand {
         match command {
-            Command::Admin(admin) => admin,
+            Command::Admin(AdminArgs { command: Some(admin) }) => admin,
             other => panic!("no admin command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn admin_without_a_command_opens_the_dashboard_and_every_command_still_parses() {
+        let cli = parse(&["admin"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Admin(AdminArgs { command: None })),
+            "{:?}",
+            cli.command
+        );
+        let cli = parse(&["--agent-socket", "/tmp/a.sock", "admin"]).unwrap();
+        assert_eq!(cli.paths.agent_socket, PathBuf::from("/tmp/a.sock"));
+        let rm = admin(parse(&["admin", "device", "rm", "phone"]).unwrap().command);
+        assert!(matches!(rm, AdminCommand::Spoke(SpokeCommand::Rm(rm)) if rm.name == "phone"));
+        assert!(
+            parse(&["admin", "nothing"]).is_err(),
+            "an unknown command is still refused"
+        );
+        assert_eq!(DashArgs::default().interval, 2);
+        let Command::Dash(dash) = parse(&["dash"]).unwrap().command else {
+            panic!("dash");
+        };
+        assert_eq!(dash.interval, DashArgs::default().interval);
     }
 
     #[test]

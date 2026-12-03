@@ -7,12 +7,19 @@
 //! because the commands the dashboard runs take them as arguments.
 
 use std::fmt::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde_json::Value;
 use wgmesh_host::doctor::Status;
+use wgmesh_proto::{Mesh4, MeshId, NodeId, Ula};
+use wgmeshd::text::parse_hex;
 
 use crate::doctor;
 use crate::untrusted::printable;
+
+/// The handshake age up to which a session is fresh, in seconds: WireGuard's `REJECT_AFTER_TIME`, 3
+/// minutes.
+pub const FRESH_S: u64 = 180;
 
 /// How a value reads; the theme gives each tone its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +81,8 @@ pub struct MemberRow {
     pub name: Option<String>,
     /// The node id.
     pub node_id: Option<u64>,
+    /// Its roles, such as `coordinator,gateway`; none from an agent that does not send them.
+    pub roles: Option<String>,
     /// The WireGuard public key of its peer.
     pub key: Option<String>,
     /// The addresses its peer is allowed.
@@ -129,8 +138,12 @@ pub struct SpokeRow {
     pub psk_held: bool,
     /// Whether its peer is on this gateway's `wgm-gw0`.
     pub installed: bool,
+    /// Whether it may reach the internet through its gateway (DESIGN.md row 138).
+    pub exit: bool,
     /// Its WireGuard public key.
     pub key: Option<String>,
+    /// The addresses its peer is allowed on this gateway's `wgm-gw0`; empty when it is not a peer here.
+    pub allowed_ips: Vec<String>,
     /// Where it was last heard from.
     pub endpoint: Option<String>,
     /// Seconds since its last handshake; none before the first.
@@ -253,6 +266,13 @@ pub struct Snapshot {
     pub roster_serial: Option<u64>,
     /// Whether the agent's stream to the coordinator is open.
     pub coordinator_connected: bool,
+    /// The node id of the coordinator host, as the agent knows it.
+    pub coordinator_node: Option<u64>,
+    /// The mesh IPv4 prefix of the roster, from which every node's IPv4 address follows (DESIGN.md section
+    /// 7.1).
+    pub mesh4: Option<Mesh4>,
+    /// The mesh's IPv6 prefix, which follows from its id.
+    pub ula: Option<Ula>,
     /// The UDP port `wgm-gw0` listens on.
     pub gw_port: Option<u64>,
     /// The port of the address devices connect to, which the router forwards; it may differ from
@@ -379,6 +399,13 @@ impl Snapshot {
             roles: text(&node["roles"]),
             roster_serial: roster["serial"].as_u64(),
             coordinator_connected: is_true(&coord["connected"]),
+            coordinator_node: coord["node_id"].as_u64(),
+            mesh4: roster["mesh4"].as_str().and_then(|text| text.parse().ok()),
+            ula: node["mesh_id"]
+                .as_str()
+                .and_then(parse_hex)
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .map(|bytes| Ula::from_mesh_id(&MeshId::from_bytes(bytes))),
             gw_port: node["gw_port"].as_u64(),
             outside_port: node["spoke_endpoint"]
                 .as_str()
@@ -395,6 +422,20 @@ impl Snapshot {
             devices: devices(status),
             performance: Performance::read(status),
         }
+    }
+}
+
+impl Snapshot {
+    /// The app addresses of node `id` by the address plan (DESIGN.md section 7.1), as far as the status
+    /// gives what the plan needs: the roster's IPv4 prefix and the mesh id.
+    pub fn plan_addresses(&self, id: Option<u64>) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+        let Some(node) = id.and_then(|id| u16::try_from(id).ok()).and_then(NodeId::new) else {
+            return (None, None);
+        };
+        (
+            self.mesh4.and_then(|mesh4| mesh4.app(node).ok()),
+            self.ula.map(|ula| ula.app(node)),
+        )
     }
 }
 
@@ -619,6 +660,7 @@ fn members(status: &Value) -> Vec<MemberRow> {
             kind: MemberKind::This,
             name: string(&node["name"]),
             node_id: node["node_id"].as_u64(),
+            roles: string(&node["roles"]),
             key: string(&node["mesh_key"]),
             allowed_ips: Vec::new(),
             endpoint: None,
@@ -652,6 +694,7 @@ fn members(status: &Value) -> Vec<MemberRow> {
             kind,
             name: string(&peer["name"]),
             node_id,
+            roles: string(&peer["roles"]),
             key: key.map(str::to_owned),
             allowed_ips: peer["allowed_ips"]
                 .as_array()
@@ -671,6 +714,23 @@ fn members(status: &Value) -> Vec<MemberRow> {
         });
     }
     rows
+}
+
+/// The addresses the netmap allows a peer of `device` with `key`.
+fn allowed_ips(status: &Value, device: &str, key: Option<&str>) -> Vec<String> {
+    let Some(key) = key else {
+        return Vec::new();
+    };
+    status
+        .pointer("/netmap/peers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|peer| peer["device"] == device && peer["key"] == key)
+        .flat_map(|peer| peer["allowed_ips"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn spokes(status: &Value) -> Vec<SpokeRow> {
@@ -698,7 +758,9 @@ fn spokes(status: &Value) -> Vec<SpokeRow> {
                 renewals: spoke["renewals"].as_u64(),
                 psk_held: is_true(&spoke["psk_held"]),
                 installed: is_true(&spoke["installed"]),
+                exit: is_true(&spoke["exit"]),
                 key: key.map(str::to_owned),
+                allowed_ips: allowed_ips(status, "wgm-gw0", key),
                 endpoint: live.and_then(|live| string(&live["endpoint"])),
                 handshake_age_s: live.and_then(|live| live["handshake_age_s"].as_u64()),
                 rx_bytes: live.and_then(|live| live["rx_bytes"].as_u64()),
@@ -853,6 +915,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn addresses_follow_from_the_plan_when_the_status_gives_the_prefix_and_the_mesh_id() {
+        let mut status = hub();
+        status["node"]["mesh_id"] = json!("AB".repeat(32));
+        let snapshot = Snapshot::read(&status);
+        let (v4, v6) = snapshot.plan_addresses(Some(1));
+        assert_eq!(v4, Some(Ipv4Addr::new(100, 64, 0, 1)));
+        let v6 = v6.unwrap();
+        assert_eq!((v6.segments()[0] >> 8, v6.segments()[7]), (0xFD, 1), "{v6}");
+        assert_eq!(snapshot.plan_addresses(None), (None, None));
+        assert_eq!(snapshot.plan_addresses(Some(70_000)), (None, None), "no node id");
+        status["roster"]["mesh4"] = json!("192.0.2.0/24");
+        assert_eq!(
+            Snapshot::read(&status).plan_addresses(Some(1)).0,
+            None,
+            "a prefix outside 100.64.0.0/10 gives no address"
+        );
+    }
+
+    #[test]
     fn durations_read_as_a_person_says_them() {
         assert_eq!(micros(0), "0 µs");
         assert_eq!(micros(850), "850 µs");
@@ -888,6 +969,22 @@ pub(crate) mod tests {
         assert_eq!(names, [Some("phone"), Some("tablet")]);
         let phone = &snapshot.spokes[0];
         assert_eq!(phone.handshake_age_s, Some(900));
+        assert_eq!(
+            phone.allowed_ips,
+            ["100.64.0.10/32"],
+            "from the netmap of wgm-gw0"
+        );
+        assert_eq!(
+            snapshot.spokes[1].allowed_ips,
+            Vec::<String>::new(),
+            "not a peer here"
+        );
+        assert_eq!(snapshot.coordinator_node, Some(1));
+        assert_eq!(
+            snapshot.plan_addresses(Some(10)),
+            (Some(Ipv4Addr::new(100, 64, 0, 10)), None),
+            "the fixture's mesh id is too short for an IPv6 prefix"
+        );
         assert_eq!(phone.rx_bytes, Some(5_000_000));
         assert!(phone.installed && phone.psk_held);
         assert_eq!(

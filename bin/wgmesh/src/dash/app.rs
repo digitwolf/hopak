@@ -2,6 +2,7 @@
 //! returns the effect for the terminal loop to carry out ([`Effect`]). Time comes in as an argument, so
 //! the tests drive it with times of their own.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::io;
@@ -12,7 +13,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 use wgmesh_host::doctor::Finding;
 
+use super::actions::{Act, Actions, Subject, choices};
 use super::form::{Form, FormKind};
+use super::graph::{Graph, Move, NodeKind, Selection};
+use super::graph_view::Boxes;
 use super::model::{MemberKind, Snapshot, Tone};
 use crate::untrusted::printable;
 
@@ -32,16 +36,19 @@ pub enum Tab {
     Doctor,
     /// How long the agent's steps take, and its counts (decision-log row 137).
     Performance,
+    /// The mesh as a graph, as this computer sees it.
+    Graph,
 }
 
 impl Tab {
     /// Every tab, in order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Overview,
         Self::Members,
         Self::Spokes,
         Self::Doctor,
         Self::Performance,
+        Self::Graph,
     ];
 
     /// The tab's title.
@@ -52,6 +59,7 @@ impl Tab {
             Self::Spokes => "Devices",
             Self::Doctor => "Doctor",
             Self::Performance => "Performance",
+            Self::Graph => "Graph",
         }
     }
 
@@ -89,6 +97,46 @@ impl Run {
         }
         printable(&line).into_owned()
     }
+
+    /// What happens once the command runs, in plain words, for the commands that ask or wait on the
+    /// terminal; escaped. The terminal loop prints it before the command starts.
+    pub fn preface(&self) -> Option<String> {
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        let text = match args.as_slice() {
+            ["admin", "invite", name, rest @ ..] => {
+                let expires = rest
+                    .windows(2)
+                    .find_map(|pair| match pair {
+                        ["--expires", value] => Some(*value),
+                        _ => None,
+                    })
+                    .unwrap_or("15m");
+                format!(
+                    "What happens now: wgmesh asks for the mesh passphrase and prints a join token for \
+                     {name}. On that computer, run sudo wgmesh join and paste the token; it works for \
+                     {expires}. wgmesh waits here until the token is used, then shows a fingerprint: \
+                     type yes if it is the one the new computer shows, and it becomes a member. Ctrl-C \
+                     stops waiting; the invite stays open, and Confirm in the dashboard's menu finishes it \
+                     later."
+                )
+            }
+            ["admin", "device", "add", ..] => "What happens now: wgmesh asks for the mesh passphrase, then \
+                                              shows a QR code once. In the WireGuard app tap +, then \
+                                              \"Create from QR code\", and scan it. The code holds the \
+                                              device's private key: don't photograph or send it."
+                .to_owned(),
+            ["admin", "confirm", ..] => "What happens now: wgmesh asks for the mesh passphrase and shows \
+                                        the fingerprint of the computer that used the invite. Type yes if it \
+                                        is the one sudo wgmesh join printed there."
+                .to_owned(),
+            ["admin", "policy", "check" | "plan", ..] | ["admin", "device", "ls"] => return None,
+            ["admin", ..] => "What happens now: wgmesh asks for the mesh passphrase, signs the change, and \
+                             hands it to this computer's agent and to the coordinator."
+                .to_owned(),
+            _ => return None,
+        };
+        Some(printable(&text).into_owned())
+    }
 }
 
 /// What the terminal loop does after a key.
@@ -119,7 +167,7 @@ pub(crate) enum Action {
 }
 
 /// The menu: a glyph, a label, the key that does the same outside the menu, and the action.
-pub(crate) const MENU: [(&str, &str, &str, Action); 19] = [
+pub(crate) const MENU: [(&str, &str, &str, Action); 20] = [
     (
         "◆",
         "Create a mesh with this computer as its hub",
@@ -140,6 +188,12 @@ pub(crate) const MENU: [(&str, &str, &str, Action); 19] = [
         Action::Form(FormKind::SpokeRenew),
     ),
     ("−", "Remove a device", "x", Action::Form(FormKind::SpokeRm)),
+    (
+        "⇅",
+        "Let a device reach the internet through this hub, or stop it",
+        "n",
+        Action::Form(FormKind::SpokeExit),
+    ),
     (
         "✉",
         "Invite a computer to join as a member",
@@ -231,6 +285,7 @@ pub(crate) enum Modal {
     Menu(Menu),
     Form(Form),
     Confirm(Confirm),
+    Actions(Actions),
 }
 
 /// The doctor's checks of the host.
@@ -312,6 +367,17 @@ pub struct App {
     pub(crate) updated: Option<Instant>,
     pub(crate) member: usize,
     pub(crate) spoke: usize,
+    /// The mesh as a graph, built from the last status.
+    pub(crate) graph: Graph,
+    /// The selected node of the graph.
+    pub(crate) graph_at: usize,
+    /// The same, to find it again in the next graph.
+    graph_selection: Option<Selection>,
+    /// How the graph's boxes are drawn: as they fit, or as the owner chose with `v`.
+    pub(crate) graph_boxes: Boxes,
+    /// Whether the last drawing of the graph had detailed boxes, so that `v` switches what is shown. The
+    /// drawing sets it.
+    pub(crate) graph_detailed: Cell<bool>,
     pub(crate) modal: Modal,
     pub(crate) checks: Checks,
     pub(crate) traffic: Traffic,
@@ -330,10 +396,25 @@ impl App {
             updated: None,
             member: 0,
             spoke: 0,
+            graph: Graph::default(),
+            graph_at: 0,
+            graph_selection: None,
+            graph_boxes: Boxes::Auto,
+            graph_detailed: Cell::new(false),
             modal: Modal::None,
             checks: Checks::NotRun,
             traffic: Traffic::default(),
             notice: None,
+        }
+    }
+
+    /// A dashboard of the agent on `agent_socket` with its menu open, as `wgmesh admin` opens it. The menu
+    /// offers the commands that change the mesh once the agent's status says whether this computer is in
+    /// one.
+    pub fn with_menu(agent_socket: &str) -> Self {
+        Self {
+            modal: Modal::Menu(Menu::default()),
+            ..Self::new(agent_socket)
         }
     }
 
@@ -351,8 +432,15 @@ impl App {
                 let snapshot = Snapshot::read(&status);
                 self.member = self.member.min(snapshot.members.len().saturating_sub(1));
                 self.spoke = self.spoke.min(snapshot.spokes.len().saturating_sub(1));
+                // A rate needs two statuses: until then the graph has none, rather than zeros.
+                let rates = (!self.traffic.history.is_empty()).then_some(&self.traffic.rates);
+                let graph = Graph::build(&snapshot, rates);
+                self.graph_at = graph.find(self.graph_selection.as_ref());
+                self.graph_selection = graph.selection(self.graph_at);
+                self.graph = graph;
                 self.snapshot = Some(snapshot);
                 self.error = None;
+                self.refresh_details();
             }
             Err(error) => self.error = Some(printable(&format!("{error:#}")).into_owned()),
         }
@@ -379,16 +467,21 @@ impl App {
             .is_some_and(|snapshot| snapshot.initialised)
     }
 
-    /// The menu's entries for this node, narrowed by `filter`.
+    /// The menu's entries for this node, narrowed by `filter`: before the first status, only those that
+    /// fit a node in a mesh and one in none alike.
     pub(crate) fn menu_entries(
         &self,
         filter: &str,
     ) -> Vec<(&'static str, &'static str, &'static str, Action)> {
-        let initialised = self.initialised();
+        let initialised = self.snapshot.as_ref().map(|snapshot| snapshot.initialised);
         let filter = filter.to_lowercase();
         MENU.iter()
             .copied()
-            .filter(|(_, _, _, action)| action.wants_mesh().is_none_or(|wants| wants == initialised))
+            .filter(|(_, _, _, action)| match (action.wants_mesh(), initialised) {
+                (None, _) => true,
+                (Some(wants), Some(initialised)) => wants == initialised,
+                (Some(_), None) => false,
+            })
             .filter(|(_, label, _, _)| label.to_lowercase().contains(&filter))
             .collect()
     }
@@ -416,7 +509,7 @@ impl App {
         match self.tab {
             Tab::Members => snapshot.members.len(),
             Tab::Spokes => snapshot.spokes.len(),
-            Tab::Overview | Tab::Doctor | Tab::Performance => 0,
+            Tab::Overview | Tab::Doctor | Tab::Performance | Tab::Graph => 0,
         }
     }
 
@@ -429,7 +522,7 @@ impl App {
         match self.tab {
             Tab::Members => self.member = to(self.member, last).min(last),
             Tab::Spokes => self.spoke = to(self.spoke, last).min(last),
-            Tab::Overview | Tab::Doctor | Tab::Performance => {}
+            Tab::Overview | Tab::Doctor | Tab::Performance | Tab::Graph => {}
         }
     }
 
@@ -442,10 +535,24 @@ impl App {
         None
     }
 
-    /// Opens the form of `kind`, its name filled in from the selection where the tab shows one.
+    /// Opens the form of `kind`, its name filled in from the selection where the tab shows one: on the
+    /// graph, the name the selected node's action of that form fills in.
     fn open(&mut self, kind: FormKind) -> Option<Effect> {
+        if self.tab == Tab::Graph {
+            let act = self
+                .node_subject(self.graph_at)
+                .and_then(|subject| {
+                    choices(&subject)
+                        .into_iter()
+                        .find(|choice| choice.act.kind() == kind)
+                })
+                .map(|choice| choice.act);
+            let name = act.as_ref().and_then(Act::name);
+            self.modal = Modal::Form(Form::new(kind, name));
+            return None;
+        }
         let name = match kind {
-            FormKind::SpokeRenew | FormKind::SpokeRm => self.selected_spoke(),
+            FormKind::SpokeRenew | FormKind::SpokeRm | FormKind::SpokeExit => self.selected_spoke(),
             FormKind::Revoke => match self.tab {
                 Tab::Spokes => self.selected_spoke(),
                 _ => self
@@ -497,6 +604,126 @@ impl App {
         None
     }
 
+    /// The question before withdrawing the invite `name`: `admin revoke`, in the words of an invite.
+    fn withdraw(&mut self, name: &str) -> Option<Effect> {
+        let form = Form::new(FormKind::Revoke, Some(name));
+        self.modal = match form.args() {
+            Ok(args) => Modal::Confirm(Confirm {
+                question: printable(&format!(
+                    "Withdraw the invite {name}? Its join token stops working, and the name is free for a \
+                     new invite."
+                ))
+                .into_owned(),
+                run: Run { args },
+            }),
+            Err(_) => Modal::Form(form),
+        };
+        None
+    }
+
+    /// Does an action of the pop-up of Enter.
+    fn take(&mut self, act: Act) -> Option<Effect> {
+        match act {
+            Act::Form(kind, name) => {
+                self.modal = Modal::Form(Form::new(kind, name.as_deref()));
+                None
+            }
+            Act::Ask(kind, name) => self.ask(kind, &name),
+            Act::Withdraw(name) => self.withdraw(&name),
+        }
+    }
+
+    /// What the node of the graph at `at` is, for its actions.
+    fn node_subject(&self, at: usize) -> Option<Subject> {
+        let node = self.graph.node(at)?;
+        Some(match node.kind() {
+            NodeKind::This => Subject::This(node.name.clone()),
+            NodeKind::Member => Subject::Member {
+                name: node.name.clone(),
+                gateway: node.devices > 0,
+            },
+            NodeKind::Device => Subject::Device {
+                name: node.name.clone(),
+                hub: node
+                    .parent
+                    .and_then(|parent| self.graph.node(parent))
+                    .and_then(|hub| hub.name.clone()),
+            },
+        })
+    }
+
+    /// The name of the member with node id `gateway`, this computer included.
+    fn hub_name(&self, gateway: Option<u64>) -> Option<String> {
+        let gateway = gateway?;
+        self.snapshot
+            .as_ref()?
+            .members
+            .iter()
+            .find(|row| row.node_id == Some(gateway))
+            .and_then(|row| row.name.clone())
+    }
+
+    /// The pop-up of Enter for the selected row or node of the tab shown.
+    fn actions(&self) -> Option<Actions> {
+        let snapshot = self.snapshot.as_ref()?;
+        let title = |name: Option<&String>, otherwise: &str| {
+            name.map_or_else(|| otherwise.to_owned(), |name| printable(name).into_owned())
+        };
+        match self.tab {
+            Tab::Members => {
+                let row = snapshot.members.get(self.member)?;
+                let subject = match row.kind {
+                    MemberKind::This => Subject::This(row.name.clone()),
+                    MemberKind::Member => Subject::Member {
+                        name: row.name.clone(),
+                        gateway: row.node_id.is_some()
+                            && snapshot.spokes.iter().any(|spoke| spoke.gateway == row.node_id),
+                    },
+                    MemberKind::Invite => Subject::Invite(row.name.clone()),
+                };
+                Some(Actions::new(title(row.name.as_ref(), "invite"), &subject))
+            }
+            Tab::Spokes => {
+                let row = snapshot.spokes.get(self.spoke)?;
+                let subject = Subject::Device {
+                    name: row.name.clone(),
+                    hub: self.hub_name(row.gateway),
+                };
+                Some(Actions::new(title(row.name.as_ref(), "device"), &subject))
+            }
+            Tab::Graph => {
+                let node = self.graph.node(self.graph_at)?;
+                let mut actions = Actions::new(node.label(), &self.node_subject(self.graph_at)?);
+                actions.fields = self.graph.fields(self.graph_at);
+                actions.node = self.graph.selection(self.graph_at);
+                Some(actions)
+            }
+            Tab::Overview | Tab::Doctor | Tab::Performance => None,
+        }
+    }
+
+    /// Shows the node of an open details pop-up as the new graph has it, or says that it is gone.
+    fn refresh_details(&mut self) {
+        let Modal::Actions(Actions { node: Some(node), .. }) = &self.modal else {
+            return;
+        };
+        let fresh = self.graph.position(node).and_then(|at| {
+            let subject = self.node_subject(at)?;
+            Some((self.graph.fields(at), choices(&subject)))
+        });
+        let Modal::Actions(actions) = &mut self.modal else {
+            return;
+        };
+        if let Some((fields, choices)) = fresh {
+            actions.fields = fields;
+            actions.choices = choices;
+        } else {
+            actions.note = Some("It is gone from the agent's status: nothing to do with it here.".to_owned());
+            actions.choices.clear();
+        }
+        actions.selected = actions.selected.min(actions.choices.len().saturating_sub(1));
+    }
+
     fn act(&mut self, action: Action) -> Option<Effect> {
         self.modal = Modal::None;
         let run = |args: &[&str]| {
@@ -535,6 +762,7 @@ impl App {
             Modal::Help => None,
             Modal::Menu(menu) => self.on_menu_key(menu, key.code, ctrl),
             Modal::Form(form) => self.on_form_key(form, key.code, ctrl),
+            Modal::Actions(actions) => self.on_actions_key(actions, key.code),
             Modal::Confirm(confirm) => match key.code {
                 KeyCode::Char('y' | 'Y') => Some(Effect::Run(confirm.run)),
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => None,
@@ -547,6 +775,14 @@ impl App {
     }
 
     fn on_tab_key(&mut self, code: KeyCode, ctrl: bool) -> Option<Effect> {
+        if self.tab == Tab::Graph
+            && !ctrl
+            && let Some(to) = graph_move(code)
+        {
+            self.graph_at = self.graph.step(self.graph_at, to);
+            self.graph_selection = self.graph.selection(self.graph_at);
+            return None;
+        }
         match (code, ctrl) {
             (KeyCode::Char('q') | KeyCode::Esc, _) => Some(Effect::Quit),
             (KeyCode::Tab | KeyCode::Right | KeyCode::Char('l'), _) => {
@@ -555,7 +791,7 @@ impl App {
             (KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h'), _) => {
                 self.show(Tab::by_index(self.tab.index() + Tab::ALL.len() - 1))
             }
-            (KeyCode::Char(digit @ '1'..='5'), _) => {
+            (KeyCode::Char(digit @ '1'..='6'), _) => {
                 let index = digit.to_digit(10).and_then(|digit| usize::try_from(digit).ok());
                 self.show(Tab::by_index(index.unwrap_or(1).saturating_sub(1)))
             }
@@ -584,17 +820,39 @@ impl App {
                 None
             }
             (KeyCode::Char('R') | KeyCode::F(5), _) => Some(Effect::Refresh),
+            (KeyCode::Char('v'), false) if self.tab == Tab::Graph => {
+                self.graph_boxes = if self.graph_detailed.get() {
+                    Boxes::Compact
+                } else {
+                    Boxes::Detailed
+                };
+                None
+            }
+            (KeyCode::Enter, _) if self.initialised() => {
+                if let Some(actions) = self.actions() {
+                    self.modal = Modal::Actions(actions);
+                }
+                None
+            }
             (KeyCode::Char('d'), _) => self.act(Action::Doctor),
             (KeyCode::Char(c), false) if self.initialised() => self.on_action_key(c),
             _ => None,
         }
     }
 
-    /// The keys of the tab shown that change the mesh.
+    /// The keys of the tab shown that change the mesh: first those of the selected row's or node's actions,
+    /// as the pop-up of Enter shows them.
     fn on_action_key(&mut self, c: char) -> Option<Effect> {
+        let chosen = self
+            .actions()
+            .and_then(|actions| actions.choices.into_iter().find(|choice| choice.key == c));
+        if let Some(choice) = chosen {
+            return self.take(choice.act);
+        }
         match (self.tab, c) {
             (Tab::Spokes | Tab::Overview, 'a') => self.open(FormKind::SpokeAdd),
             (Tab::Spokes, 'r') => self.open(FormKind::SpokeRenew),
+            (Tab::Spokes, 'n') => self.open(FormKind::SpokeExit),
             (Tab::Spokes, 'x') => match self.selected_spoke().map(str::to_owned) {
                 Some(name) => self.ask(FormKind::SpokeRm, &name),
                 None => self.open(FormKind::SpokeRm),
@@ -610,6 +868,33 @@ impl App {
             (Tab::Doctor, 'n') => self.act(Action::SetupNm),
             _ => None,
         }
+    }
+
+    fn on_actions_key(&mut self, mut actions: Actions, code: KeyCode) -> Option<Effect> {
+        let chosen = match code {
+            KeyCode::Esc | KeyCode::Char('q') => return None,
+            KeyCode::Enter => Some(actions.selected),
+            KeyCode::Char(c) => actions.choices.iter().position(|choice| choice.key == c),
+            KeyCode::Up | KeyCode::BackTab => {
+                actions.selected = actions.selected.saturating_sub(1);
+                None
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                actions.selected = (actions.selected + 1).min(actions.choices.len().saturating_sub(1));
+                None
+            }
+            _ => None,
+        };
+        if let Some(index) = chosen {
+            // Enter with nothing to choose closes the pop-up.
+            return actions
+                .choices
+                .into_iter()
+                .nth(index)
+                .and_then(|choice| self.take(choice.act));
+        }
+        self.modal = Modal::Actions(actions);
+        None
     }
 
     fn on_menu_key(&mut self, mut menu: Menu, code: KeyCode, ctrl: bool) -> Option<Effect> {
@@ -669,6 +954,21 @@ impl App {
     }
 }
 
+/// The move of the graph's selection a key makes.
+fn graph_move(code: KeyCode) -> Option<Move> {
+    Some(match code {
+        KeyCode::Left | KeyCode::Char('h') => Move::Left,
+        KeyCode::Right | KeyCode::Char('l') => Move::Right,
+        KeyCode::Up | KeyCode::Char('k') => Move::Up,
+        KeyCode::Down | KeyCode::Char('j') => Move::Down,
+        KeyCode::Tab => Move::Next,
+        KeyCode::BackTab => Move::Previous,
+        KeyCode::Home | KeyCode::Char('g') => Move::First,
+        KeyCode::End | KeyCode::Char('G') => Move::Last,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -676,6 +976,7 @@ mod tests {
     use ratatui::crossterm::event::KeyEventKind;
 
     use super::*;
+    use crate::dash::graph::Node;
     use crate::dash::model::tests::hub;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -714,9 +1015,16 @@ mod tests {
         assert_eq!(app.on_key(key(KeyCode::Tab)), None);
         assert_eq!(app.tab(), Tab::Performance);
         assert_eq!(app.on_key(key(KeyCode::Tab)), None);
-        assert_eq!(app.tab(), Tab::Overview, "round");
+        assert_eq!(app.tab(), Tab::Graph);
+        for code in [KeyCode::Tab, KeyCode::BackTab, KeyCode::Left, KeyCode::Char('l')] {
+            assert_eq!(app.on_key(key(code)), None);
+            assert_eq!(app.tab(), Tab::Graph, "{code:?} moves on the graph");
+        }
+        assert_eq!(app.on_key(key(KeyCode::Char('1'))), None);
+        assert_eq!(app.tab(), Tab::Overview, "a digit leaves it");
         assert_eq!(app.on_key(key(KeyCode::BackTab)), None);
-        assert_eq!(app.tab(), Tab::Performance);
+        assert_eq!(app.tab(), Tab::Graph, "round");
+        assert_eq!(app.on_key(key(KeyCode::Char('5'))), None);
         assert_eq!(app.on_key(key(KeyCode::BackTab)), None, "the doctor ran already");
         assert_eq!(app.tab(), Tab::Doctor);
         assert_eq!(
@@ -902,6 +1210,296 @@ mod tests {
         app.on_finished(&run, &Err(io::Error::from(io::ErrorKind::NotFound)));
         let notice = app.notice.map(|(notice, _)| notice).unwrap_or_default();
         assert!(notice.starts_with("✗ wgmesh admin device rm phone: "), "{notice}");
+    }
+
+    fn graph_name(app: &App) -> String {
+        app.graph.node(app.graph_at).map(Node::label).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_graph_is_moved_on_with_arrows_and_keeps_its_selection_across_a_refresh() {
+        let mut app = hub_app();
+        app.on_key(key(KeyCode::Char('6')));
+        assert_eq!((app.tab(), graph_name(&app)), (Tab::Graph, "hub".to_owned()));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(graph_name(&app), "box2");
+        app.on_key(key(KeyCode::Char('l')));
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(graph_name(&app), "tablet");
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(graph_name(&app), "tablet", "the end of the layer");
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(graph_name(&app), "hub");
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(
+            graph_name(&app),
+            "tablet",
+            "shift-tab goes round to the last node"
+        );
+        // The phone goes: the tablet stays selected; then the tablet goes: its hub is.
+        let mut status = hub();
+        status["spokes"].as_array_mut().unwrap().remove(0);
+        app.on_status(Ok(status.clone()), Instant::now());
+        assert_eq!(graph_name(&app), "tablet");
+        status["spokes"] = serde_json::json!([]);
+        app.on_status(Ok(status), Instant::now());
+        assert_eq!(graph_name(&app), "hub");
+    }
+
+    #[test]
+    fn enter_on_a_graph_node_shows_its_details_and_its_actions_run_the_menus_commands() {
+        let mut app = hub_app();
+        app.on_key(key(KeyCode::Char('6')));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(graph_name(&app), "phone");
+        assert_eq!(app.on_key(key(KeyCode::Enter)), None);
+        let Modal::Actions(actions) = &app.modal else {
+            panic!("the details: {:?}", app.modal)
+        };
+        assert_eq!(actions.title, "phone");
+        assert!(
+            actions.fields.iter().any(|field| field.label == "expires"),
+            "{actions:?}"
+        );
+        let keys: Vec<char> = actions.choices.iter().map(|choice| choice.key).collect();
+        assert_eq!(keys, ['r', 'e', 'n', 'x']);
+        // Down to "change the address", enter: the hub's address form, with the hub's name.
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        let Modal::Form(form) = &app.modal else {
+            panic!("a form: {:?}", app.modal)
+        };
+        assert_eq!(
+            (form.kind, form.fields[0].value.as_str()),
+            (FormKind::SpokeEndpoint, "hub")
+        );
+        app.on_key(key(KeyCode::Esc));
+        // x on the node, without the pop-up: the same question as the Devices tab asks.
+        assert_eq!(app.on_key(key(KeyCode::Char('x'))), None);
+        let Modal::Confirm(confirm) = &app.modal else {
+            panic!("a question: {:?}", app.modal)
+        };
+        assert!(confirm.question.contains("Remove device phone"), "{confirm:?}");
+        assert_eq!(
+            args(app.on_key(key(KeyCode::Char('y')))),
+            ["admin", "device", "rm", "phone"]
+        );
+        // r in the pop-up renews; esc closes it.
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.on_key(key(KeyCode::Char('r'))), None);
+        assert!(
+            matches!(&app.modal, Modal::Form(form) if form.kind == FormKind::SpokeRenew
+            && form.fields[0].value == "phone")
+        );
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('g')));
+        app.on_key(key(KeyCode::Char('x')));
+        assert_eq!(
+            app.modal,
+            Modal::None,
+            "this computer is never offered for removal"
+        );
+        // The menu's renew on the graph takes the selected device.
+        app.on_key(key(KeyCode::Char('G')));
+        app.act(Action::Form(FormKind::SpokeRenew));
+        assert!(matches!(&app.modal, Modal::Form(form) if form.fields[0].value == "tablet"));
+    }
+
+    #[test]
+    fn an_open_details_popup_follows_the_refresh_and_says_when_its_node_is_gone() {
+        let mut app = hub_app();
+        app.on_key(key(KeyCode::Char('6')));
+        app.on_key(key(KeyCode::Char('G')));
+        app.on_key(key(KeyCode::Enter));
+        let mut status = hub();
+        status["spokes"][1]["renewals"] = serde_json::json!(4);
+        app.on_status(Ok(status.clone()), Instant::now());
+        let Modal::Actions(actions) = &app.modal else {
+            panic!("still open")
+        };
+        assert!(
+            actions
+                .fields
+                .iter()
+                .any(|field| field.value.contains("renewed 4 time(s)")),
+            "{actions:?}"
+        );
+        status["spokes"].as_array_mut().unwrap().remove(1);
+        app.on_status(Ok(status), Instant::now());
+        let Modal::Actions(actions) = &app.modal else {
+            panic!("still open")
+        };
+        assert!(
+            actions.note.as_deref().is_some_and(|note| note.contains("gone")),
+            "{actions:?}"
+        );
+        assert_eq!(actions.choices, []);
+        assert_eq!(app.on_key(key(KeyCode::Enter)), None);
+        assert_eq!(app.modal, Modal::None, "enter with nothing to do closes it");
+    }
+
+    #[test]
+    fn enter_on_a_row_offers_what_its_commands_do() {
+        let mut app = hub_app();
+        app.on_key(key(KeyCode::Char('2')));
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Enter));
+        let Modal::Actions(actions) = &app.modal else {
+            panic!("actions: {:?}", app.modal)
+        };
+        assert_eq!(actions.title, "box2");
+        assert_eq!(app.on_key(key(KeyCode::Char('x'))), None);
+        assert_eq!(
+            args(app.on_key(key(KeyCode::Char('y')))),
+            ["admin", "revoke", "box2"]
+        );
+        // The invite: the status names none, so the forms ask for the name.
+        app.on_key(key(KeyCode::Char('G')));
+        app.on_key(key(KeyCode::Enter));
+        let Modal::Actions(actions) = &app.modal else {
+            panic!("actions: {:?}", app.modal)
+        };
+        assert!(actions.note.is_some(), "{actions:?}");
+        app.on_key(key(KeyCode::Enter));
+        assert!(
+            matches!(&app.modal, Modal::Form(form) if form.kind == FormKind::Confirm
+            && form.fields[0].value.is_empty())
+        );
+        app.on_key(key(KeyCode::Esc));
+        // A device on the Devices tab: change its address is its hub's.
+        app.on_key(key(KeyCode::Char('3')));
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('e')));
+        assert!(
+            matches!(&app.modal, Modal::Form(form) if form.kind == FormKind::SpokeEndpoint
+            && form.fields[0].value == "hub")
+        );
+    }
+
+    #[test]
+    fn a_named_invite_is_withdrawn_in_its_own_words() {
+        let mut status = hub();
+        status["netmap"]["peers"][1]["name"] = serde_json::json!("box9");
+        let mut app = App::new("agent.sock");
+        app.on_status(Ok(status), Instant::now());
+        app.on_key(key(KeyCode::Char('2')));
+        app.on_key(key(KeyCode::Char('G')));
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Char('x')));
+        let Modal::Confirm(confirm) = &app.modal else {
+            panic!("a question: {:?}", app.modal)
+        };
+        assert!(
+            confirm.question.starts_with("Withdraw the invite box9?"),
+            "{confirm:?}"
+        );
+        assert_eq!(
+            args(app.on_key(key(KeyCode::Char('y')))),
+            ["admin", "revoke", "box9"]
+        );
+    }
+
+    #[test]
+    fn the_admin_menu_offers_the_mesh_commands_once_the_status_says_there_is_a_mesh() {
+        let mut app = App::with_menu("agent.sock");
+        let Modal::Menu(_) = &app.modal else {
+            panic!("the menu is open")
+        };
+        let labels = |app: &App| -> Vec<&str> { app.menu_entries("").iter().map(|entry| entry.1).collect() };
+        let before = labels(&app);
+        assert!(
+            !before
+                .iter()
+                .any(|label| label.starts_with("Create a mesh") || label.starts_with("Add")),
+            "nothing that depends on the mesh before the status: {before:?}"
+        );
+        assert!(before.contains(&"Quit"), "{before:?}");
+        app.on_status(Ok(hub()), Instant::now());
+        let after = labels(&app);
+        assert!(
+            after.iter().any(|label| label.starts_with("Add a device")),
+            "{after:?}"
+        );
+        assert!(
+            !after.iter().any(|label| label.starts_with("Create a mesh")),
+            "{after:?}"
+        );
+        assert!(matches!(app.modal, Modal::Menu(_)), "the menu stays open");
+    }
+
+    #[test]
+    fn the_commands_that_ask_or_wait_say_what_happens_first() {
+        let run = |args: &[&str]| Run {
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        };
+        let invite = run(&["admin", "invite", "box9", "--expires", "2h"])
+            .preface()
+            .unwrap();
+        for needle in [
+            "passphrase",
+            "join token for box9",
+            "sudo wgmesh join",
+            "works for 2h",
+            "type yes",
+            "Ctrl-C stops waiting",
+        ] {
+            assert!(invite.contains(needle), "{needle}: {invite}");
+        }
+        let add = run(&["admin", "device", "add", "phone", "--expires", "180d"])
+            .preface()
+            .unwrap();
+        assert!(add.contains("QR code"), "{add}");
+        assert!(
+            run(&["admin", "revoke", "box2"])
+                .preface()
+                .unwrap()
+                .contains("passphrase")
+        );
+        assert_eq!(run(&["admin", "policy", "check"]).preface(), None);
+        assert_eq!(run(&["status"]).preface(), None);
+        let escaped = run(&["admin", "invite", "a\u{1b}[2J"]).preface().unwrap();
+        assert!(!escaped.chars().any(char::is_control), "{escaped:?}");
+    }
+
+    #[test]
+    fn the_graph_takes_its_rates_from_two_statuses_as_the_traffic_card_does() {
+        let mut app = App::new("agent.sock");
+        let start = Instant::now();
+        let mut status = hub();
+        app.on_status(Ok(status.clone()), start);
+        assert_eq!(app.graph.nodes[1].totals, Some((2048, 1024)));
+        assert_eq!(app.graph.nodes[1].rate, None, "one status gives no rate");
+        status["devices"][0]["peers"][0]["rx_bytes"] = serde_json::json!(2048 + 4000);
+        app.on_status(Ok(status), start + Duration::from_secs(2));
+        assert_eq!(
+            app.graph.nodes[1].rate,
+            Some((2000, 0)),
+            "box2: 4000 B received in 2 s"
+        );
+        assert!(app.graph.nodes[1].live());
+        assert_eq!(app.graph.nodes[2].rate, Some((0, 0)), "the phone moved nothing");
+        assert_eq!(
+            app.graph.nodes[0].rate,
+            Some((2000, 0)),
+            "this computer: every peer"
+        );
+        assert_eq!(app.traffic.history, [2000], "the Traffic card agrees");
+    }
+
+    #[test]
+    fn v_switches_the_graph_between_detailed_and_compact_boxes() {
+        let mut app = hub_app();
+        app.on_key(key(KeyCode::Char('6')));
+        assert_eq!(app.graph_boxes, Boxes::Auto);
+        app.on_key(key(KeyCode::Char('v')));
+        assert_eq!(app.graph_boxes, Boxes::Detailed, "compact was shown");
+        app.graph_detailed.set(true);
+        app.on_key(key(KeyCode::Char('v')));
+        assert_eq!(app.graph_boxes, Boxes::Compact, "detailed was shown");
+        app.on_key(key(KeyCode::Char('2')));
+        app.on_key(key(KeyCode::Char('v')));
+        assert_eq!(app.graph_boxes, Boxes::Compact, "v is the graph's alone");
     }
 
     #[test]

@@ -81,10 +81,14 @@ sudo wgmesh dash                                                  # the same on 
 
 `wgmesh dash` is a terminal dashboard in Omarchy's Tokyo Night colours: the node, roster and coordinator, the
 members and devices with their handshakes and traffic, and the doctor's checks, asked again every two seconds.
-`space` opens a menu of every action; `a`, `r` and `x` add, renew and remove devices, `i`, `c` and `x` invite,
-confirm and remove members, `?` lists the keys and the words below. A tip line says what to do next, such as
-renewing a device that expires soon. Each change runs `wgmesh admin …` on the terminal, which asks for the
-passphrase as it does when typed, and the dashboard comes back when it is done.
+`space` opens a menu of every action; `a`, `r` and `x` add, renew and remove devices, `n` lets a device reach
+the internet through the hub (or stops it), `i`, `c` and `x` invite, confirm and remove members, `?` lists the
+keys and the words below. The Graph tab (`6`) draws the mesh as this computer sees it: the hub, its members and
+devices, each with its addresses, what it sent (TX) and received (RX) and how fast; arrows or `hjkl` move,
+`enter` shows the details and what you can do with that member or device. A tip line says what to do next, such
+as renewing a device that expires soon. Each change runs `wgmesh admin …` on the terminal, which asks for the
+passphrase as it does when typed, and the dashboard comes back when it is done. `sudo wgmesh admin` on its own
+opens the dashboard with its menu up.
 
 ### Words, and tips for the first day
 
