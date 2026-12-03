@@ -11,8 +11,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use libfuzzer_sys::fuzz_target;
-use wgm_spoke::config::{self, MAX_CONFIG_LEN, MAX_DNS};
-use wgm_spoke::summary;
+use hpk_spoke::config::{self, MAX_CONFIG_LEN, MAX_DNS};
+use hpk_spoke::summary;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {

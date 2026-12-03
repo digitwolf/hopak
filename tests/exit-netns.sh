@@ -5,8 +5,8 @@
 # Like tests/m2-netns.sh, the script re-runs itself inside `unshare -Urn`, once per variant:
 #
 #   A  forwarding zeroed in the hub's namespace before any interface exists, so the agent turns the uplink's
-#      IPv4 flag on and owns it: the flag, the ownership record and table inet wgmesh-exit appear with the
-#      grant and go away with `wgmesh admin device exit phone off`;
+#      IPv4 flag on and owns it: the flag, the ownership record and table inet hopak-exit appear with the
+#      grant and go away with `hopak admin device exit phone off`;
 #   B  forwarding on as inherited from the host (written to 1 again, so the variant does not depend on the
 #      host): the agent finds the flag on and uses it, writes and clears nothing, and loads no exit table.
 #
@@ -17,7 +17,7 @@
 #                              the hub's RFC 1918 uplink subnet, with the hub's default routes via the router
 #     router - inet (a veth)   router rwan 203.0.113.254, inet i0 203.0.113.80 and .53, 2001:db8:ff::/64
 #
-#     hub    wgmeshd and wgmesh-coord (`admin init`): hub, gateway and coordinator
+#     hub    hopakd and hopak-coord (`admin init`): hub, gateway and coordinator
 #     phone  the `stock-phone` example with the profile of device `phone`, granted the exit
 #     plain  the same with device `phone-plain`, not granted, whose AllowedIPs gain 0.0.0.0/0 and ::/0 to
 #            stand in for a device that sends everything to the hub without a grant
@@ -28,24 +28,24 @@
 # Neither router nor inet has a route to the mesh (checked with `ip route get`), so a packet that left the hub
 # with a mesh source could not be answered. The router, inet and nas count what arrives, per destination port
 # and source class (the hub's uplink address 10.77.0.2, the mesh range 100.64.0.0/10, any), in probe tables at
-# prerouting priority -300; the hub counts what arrives from wgm-gw0 per port the same way, so that a zero at
+# prerouting priority -300; the hub counts what arrives from hpk-gw0 per port the same way, so that a zero at
 # the far side is not just a dead tunnel. Each case has a destination port of its own. Every veth has the same
-# MTU at both ends (1500); wgm-gw0 and the devices' wgm0 have the profile's 1280.
+# MTU at both ends (1500); hpk-gw0 and the devices' hpk0 have the profile's 1280.
 #
 # Checks, in each variant: the setup (forwarding as the variant wants it, no mesh route at router and inet,
-# both 11-line profiles, the table without exit lines); the grant (the exit lines in inet wgmesh, the uplink
+# both 11-line profiles, the table without exit lines); the grant (the exit lines in inet hopak, the uplink
 # flag, owned or found on, the record and the exit table, forwarding.wanted unchanged); the flagged device
 # reaching the hub's own mesh addresses (v4 and v6, before and after the blocked cases); NAT (TCP and UDP at
 # the far side from the hub's uplink address, nothing from the mesh range); the unflagged device blocked; the
 # private host refused within 1 s with nothing arriving; the router's public face, reachable, printed as the
 # KNOWN LIMIT of ISSUES #82 and not counted as a pass; the MSS (tests/exit-sniff.py on inet's veth and on the
-# phone's wgm0: 1240 both ways); IPv6 to a non-mesh address refused within 1 s; with nf_conntrack_tcp_loose=0,
+# phone's hpk0: 1240 both ways); IPv6 to a non-mesh address refused within 1 s; with nf_conntrack_tcp_loose=0,
 # a bare ACK from the flagged device leaves no packet with a mesh source; idle applies after the grant rewrite
-# nothing (the handles of both tables and the agent's host_changed count stay while two applies run); `wgmesh
+# nothing (the handles of both tables and the agent's host_changed count stay while two applies run); `hopak
 # doctor` run as root in the hub's namespace prints exactly the variant's exit lines of DESIGN.md section 9.2,
 # in order, and no other exit line (a stub `ufw` that reports "inactive" stands first on its PATH, so the
 # host's ufw is not run and its output does not depend on the host); and `device exit phone off`, after which
-# the table is T0 again, status names no uplink found on, and the flagged device reaches nothing outside. Variant A also loads table inet wgmesh-exit for the switch's bridge br-home as the
+# the table is T0 again, status names no uplink found on, and the flagged device reaches nothing outside. Variant A also loads table inet hopak-exit for the switch's bridge br-home as the
 # uplink and checks that IPv4 bridged across it passes under br_netfilter; a SKIP where br_netfilter is not
 # loaded.
 #
@@ -54,8 +54,8 @@
 # clamp to the route's MTU, ct state invalid/untracked, an interval set, admin-prohibited in both families,
 # the ICMP output accepts, the exit table's drop by interface); if nft refuses one, this host's kernel or nft
 # lacks something, and the variant prints SKIP with nft's error. Then the generator's text: the pinned snapshot
-# crates/wgmesh-host/tests/snapshots/hub-exit.nft (WGMESH_BLESS rewrites it, and tests/filter.rs compares text
-# only) and table inet wgmesh-exit with one uplink and with two. nft refusing one of those is a FAIL, with
+# crates/hopak-host/tests/snapshots/hub-exit.nft (HOPAK_BLESS rewrites it, and tests/filter.rs compares text
+# only) and table inet hopak-exit with one uplink and with two. nft refusing one of those is a FAIL, with
 # nft's error, and the variant stops with exit status 1. The modules nf_nat, nft_masq, nft_reject_inet,
 # nf_conntrack and wireguard must be loaded already: no module is loaded from inside a user namespace.
 #
@@ -73,28 +73,28 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 
-if [ "${WGMESH_EXIT_INSIDE:-}" != 1 ]; then
+if [ "${HOPAK_EXIT_INSIDE:-}" != 1 ]; then
     cd "$repo"
     if [ "${NOBUILD:-}" != 1 ]; then
         echo "building the release binaries..."
-        cargo build --release --quiet -p wgmeshd -p wgmesh -p wgmesh-coord --bins
-        cargo build --release --quiet -p wgmeshd --example stock-phone
+        cargo build --release --quiet -p hopakd -p hopak -p hopak-coord --bins
+        cargo build --release --quiet -p hopakd --example stock-phone
     fi
-    export WGMESH_EXIT_INSIDE=1 WGMESH_EXIT_BIN="$repo/target/release"
+    export HOPAK_EXIT_INSIDE=1 HOPAK_EXIT_BIN="$repo/target/release"
     status=0
     for variant in ${VARIANTS:-A B}; do
         case $variant in
             A | B) ;;
             *) echo "exit-netns: unknown variant $variant (A or B)" >&2; exit 2 ;;
         esac
-        WGMESH_EXIT_VARIANT=$variant unshare -Urn "$0" "$@" || status=1
+        HOPAK_EXIT_VARIANT=$variant unshare -Urn "$0" "$@" || status=1
     done
     exit "$status"
 fi
 
-variant=$WGMESH_EXIT_VARIANT
-bin=$WGMESH_EXIT_BIN
-for tool in "$bin/wgmeshd" "$bin/wgmesh" "$bin/wgmesh-coord" "$bin/examples/stock-phone"; do
+variant=$HOPAK_EXIT_VARIANT
+bin=$HOPAK_EXIT_BIN
+for tool in "$bin/hopakd" "$bin/hopak" "$bin/hopak-coord" "$bin/examples/stock-phone"; do
     [ -x "$tool" ] || { echo "missing $tool" >&2; exit 2; }
 done
 
@@ -164,18 +164,18 @@ probe_table() { # probe_table <in-interface or "">: the rig's counting table, on
     echo '}'
 }
 probe_table "" >"$work/probe.nft"
-probe_table wgm-gw0 >"$work/probe-hub.nft"
-# Table inet wgmesh-exit as wgmesh-host's exit_table_text writes it, for the uplinks given in rising order:
-# one rule each, which drops IPv4 entering that uplink unless it leaves on wgm-gw0 or on the same uplink, the
+probe_table hpk-gw0 >"$work/probe-hub.nft"
+# Table inet hopak-exit as hopak-host's exit_table_text writes it, for the uplinks given in rising order:
+# one rule each, which drops IPv4 entering that uplink unless it leaves on hpk-gw0 or on the same uplink, the
 # pair in the order of its bytes as nft lists it.
 exit_rule() { # exit_rule <uplink>
     local pair
-    pair=$(printf '"%s"\n' "$1" wgm-gw0 | LC_ALL=C sort | paste -sd, - | sed 's/,/, /')
+    pair=$(printf '"%s"\n' "$1" hpk-gw0 | LC_ALL=C sort | paste -sd, - | sed 's/,/, /')
     printf 'meta nfproto ipv4 iifname "%s" oifname != { %s } drop' "$1" "$pair"
 }
 exit_table() { # exit_table <uplink>...
     local uplink
-    printf 'table inet wgmesh-exit\ndelete table inet wgmesh-exit\ntable inet wgmesh-exit {\n'
+    printf 'table inet hopak-exit\ndelete table inet hopak-exit\ntable inet hopak-exit {\n'
     printf '\tchain forward {\n\t\ttype filter hook forward priority filter - 10; policy accept;\n'
     for uplink in "$@"; do printf '\t\t%s\n' "$(exit_rule "$uplink")"; done
     printf '\t}\n}\n'
@@ -190,22 +190,22 @@ cat >"$work/features.nft" <<'EOF'
 table inet probe-features {
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname "wgm-gw0" oifname != { "wgm0", "wgm-gw0" } ip saddr 100.64.0.20 tcp flags syn tcp option maxseg size set rt mtu
+		iifname "hpk-gw0" oifname != { "hpk0", "hpk-gw0" } ip saddr 100.64.0.20 tcp flags syn tcp option maxseg size set rt mtu
 		ct state established ct direction reply accept
-		iifname "wgm-gw0" ip saddr 100.64.0.20 ct state { invalid, untracked } drop
-		iifname "wgm-gw0" ip saddr 100.64.0.20 ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 192.168.0.0/16 } accept
-		iifname "wgm-gw0" ip saddr 100.64.0.20 reject with icmp admin-prohibited
-		iifname "wgm-gw0" ip6 saddr 2001:db8::20 reject with icmpv6 admin-prohibited
-		meta nfproto ipv4 iifname "up0" oifname != { "up0", "wgm-gw0" } drop
+		iifname "hpk-gw0" ip saddr 100.64.0.20 ct state { invalid, untracked } drop
+		iifname "hpk-gw0" ip saddr 100.64.0.20 ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 192.168.0.0/16 } accept
+		iifname "hpk-gw0" ip saddr 100.64.0.20 reject with icmp admin-prohibited
+		iifname "hpk-gw0" ip6 saddr 2001:db8::20 reject with icmpv6 admin-prohibited
+		meta nfproto ipv4 iifname "up0" oifname != { "up0", "hpk-gw0" } drop
 	}
 	chain output {
 		type filter hook output priority filter - 10; policy accept;
-		oifname "wgm-gw0" ip daddr 100.64.0.20 icmp type { destination-unreachable, time-exceeded } accept
-		oifname "wgm-gw0" ip6 daddr 2001:db8::20 icmpv6 type destination-unreachable accept
+		oifname "hpk-gw0" ip daddr 100.64.0.20 icmp type { destination-unreachable, time-exceeded } accept
+		oifname "hpk-gw0" ip6 daddr 2001:db8::20 icmpv6 type destination-unreachable accept
 	}
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
-		iifname "wgm-gw0" oifname != { "wgm0", "wgm-gw0" } ip saddr 100.64.0.20 masquerade
+		iifname "hpk-gw0" oifname != { "hpk0", "hpk-gw0" } ip saddr 100.64.0.20 masquerade
 	}
 }
 EOF
@@ -215,7 +215,7 @@ nft_load() { # nft_load <file>...: loads the files in turn in a throwaway nested
             if ! out=$(nft -f "$file" 2>&1); then echo "$file: $(head -n 3 <<<"$out" | tr -s "\n " "  ")"; exit 1; fi
         done' nft_load "$@"
 }
-snapshot=$repo/crates/wgmesh-host/tests/snapshots/hub-exit.nft
+snapshot=$repo/crates/hopak-host/tests/snapshots/hub-exit.nft
 precheck_error=$(nft_load "$work/probe.nft" "$work/probe-hub.nft" "$work/features.nft") || {
     skip "the whole variant: this host's kernel or nft refuses one of the rig's own tables (the probe tables, or features.nft with each construct the exit needs) in a nested namespace: $precheck_error"
     exit 0
@@ -224,7 +224,7 @@ precheck_error=$(nft_load "$snapshot" "$work/exit-one.nft" "$work/exit-two.nft")
     fail "precheck: nft refuses the exit's text in a nested namespace, although it loads each construct the exit needs in the rig's own features.nft: $precheck_error"
     exit 1
 }
-pass "precheck: the probe tables and the rig's features.nft load in a throwaway namespace, and so do the pinned exit snapshot (masquerade, maxseg, admin-prohibited both families, ct state invalid/untracked, the blocked interval set, the ICMP output accepts) and table inet wgmesh-exit with one and two uplinks"
+pass "precheck: the probe tables and the rig's features.nft load in a throwaway namespace, and so do the pinned exit snapshot (masquerade, maxseg, admin-prohibited both families, ct state invalid/untracked, the blocked interval set, the ICMP output accepts) and table inet hopak-exit with one and two uplinks"
 
 # ----- small programs the namespaces run -----
 cat >"$work/serve.py" <<'EOF'
@@ -463,16 +463,16 @@ fi
 # enslaved: with br_netfilter loaded and bridge-nf-call-iptables at 1, the kernel hands IPv4 bridged between
 # its ports to the forward hook with the bridge as both interfaces, whatever the bridge's forwarding flag.
 # The outer namespace's br-home stands for that bridge, with the nas and the router on two of its ports; it
-# gets table inet wgmesh-exit for uplink br-home. The exit table must pass what crosses the bridge, and the
+# gets table inet hopak-exit for uplink br-home. The exit table must pass what crosses the bridge, and the
 # rule without the uplink in its set, the text before 2026-12-02, must drop it, which shows that br_netfilter
 # judged the frames at all. br_netfilter cannot be loaded from inside a user namespace.
 if [ "$variant" = A ]; then
     nf_call=/proc/sys/net/bridge/bridge-nf-call-iptables
     bridged() { on nas ping -c 1 -W 1 10.77.0.254 >/dev/null 2>&1; }
     old_exit() {
-        printf 'table inet wgmesh-exit\ndelete table inet wgmesh-exit\ntable inet wgmesh-exit {\n'
+        printf 'table inet hopak-exit\ndelete table inet hopak-exit\ntable inet hopak-exit {\n'
         printf '\tchain forward {\n\t\ttype filter hook forward priority filter - 10; policy accept;\n'
-        printf '\t\tmeta nfproto ipv4 iifname "br-home" oifname != "wgm-gw0" drop\n\t}\n}\n'
+        printf '\t\tmeta nfproto ipv4 iifname "br-home" oifname != "hpk-gw0" drop\n\t}\n}\n'
     }
     if [ ! -e "$nf_call" ]; then
         skip "bridge uplink: br_netfilter is not loaded ($nf_call is missing), so no bridged frame meets a forward chain; modprobe br_netfilter as root on the host to run this case"
@@ -486,9 +486,9 @@ if [ "$variant" = A ]; then
         old="not loaded" new="not loaded"
         if nft -f "$work/exit-bridge-old.nft"; then if bridged; then old=passed; else old=dropped; fi; fi
         if nft -f "$work/exit-bridge.nft"; then if bridged; then new=passed; else new=dropped; fi; fi
-        nft delete table inet wgmesh-exit 2>/dev/null || true
+        nft delete table inet hopak-exit 2>/dev/null || true
         if [ "$old" = dropped ] && [ "$new" = passed ]; then
-            pass "bridge uplink: with br_netfilter, IPv4 bridged across br-home between the nas and the router passes table inet wgmesh-exit for uplink br-home ($(exit_rule br-home)); the rule without br-home in its set drops it"
+            pass "bridge uplink: with br_netfilter, IPv4 bridged across br-home between the nas and the router passes table inet hopak-exit for uplink br-home ($(exit_rule br-home)); the rule without br-home in its set drops it"
         elif [ "$old" = passed ] && [ "$new" = passed ]; then
             skip "bridge uplink: bridged IPv4 passed even the rule without br-home in its set, so br_netfilter did not hand it to the forward hook here and the case shows nothing"
         else
@@ -498,14 +498,14 @@ if [ "$variant" = A ]; then
 fi
 
 # ----- the hub: coordinator, agent, mesh and two devices -----
-hub_cli() { hub "$bin/wgmesh" "${hub_paths[@]}" "$@"; }
+hub_cli() { hub "$bin/hopak" "${hub_paths[@]}" "$@"; }
 hub_status() { hub_cli status --json; }
 rm -f "$work/hub/coord-run/admin.sock" "$work/hub/coord-run/agent.sock" "$work/hub/run/agent.sock"
-nsenter -t "${ns[hub]}" -n "$bin/wgmesh-coord" --state-dir "$work/hub/coord-state" \
+nsenter -t "${ns[hub]}" -n "$bin/hopak-coord" --state-dir "$work/hub/coord-state" \
     --runtime-dir "$work/hub/coord-run" --admin-group none --agent-uid 0 >>"$work/coord.log" 2>&1 &
 pids+=("$!")
 wait_for 10 test -S "$work/hub/coord-run/admin.sock"
-nsenter -t "${ns[hub]}" -n "$bin/wgmeshd" --state-dir "$work/hub/state" --runtime-dir "$work/hub/run" \
+nsenter -t "${ns[hub]}" -n "$bin/hopakd" --state-dir "$work/hub/state" --runtime-dir "$work/hub/run" \
     --coord-socket "$work/hub/coord-run/agent.sock" >>"$work/hub-agent.log" 2>&1 &
 hub_agent_pid=$!; pids+=("$hub_agent_pid")
 wait_for 10 hub_status
@@ -550,14 +550,14 @@ else
     fail "setup: a mesh route outside the hub: ${no_route[*]}"
 fi
 
-table_text() { hub nft list table inet wgmesh | sed -E 's/ expires [0-9a-z.]+//g'; }
+table_text() { hub nft list table inet hopak | sed -E 's/ expires [0-9a-z.]+//g'; }
 table_handle() { { hub nft -a list table "$1" 2>/dev/null | sed -n '1s/.*# handle \([0-9]*\).*/\1/p'; } || true; }
 t0=$(table_text)
 w0=$(hub_status | json 'json.dumps(d["forwarding"]["wanted"])')
 if grep -qE 'type nat|masquerade|maxseg|admin-prohibited' <<<"$t0"; then
-    fail "setup: table inet wgmesh has exit lines before any grant"
+    fail "setup: table inet hopak has exit lines before any grant"
 else
-    pass "setup: T0, table inet wgmesh before the grant, has no nat chain, masquerade, maxseg or admin-prohibited; up0's flag reads $(uplink_flag)"
+    pass "setup: T0, table inet hopak before the grant, has no nat chain, masquerade, maxseg or admin-prohibited; up0's flag reads $(uplink_flag)"
 fi
 
 # ----- the grant -----
@@ -565,7 +565,7 @@ grant_deadline=$((SECONDS + 20))
 until hub_cli admin device exit phone on --dns 203.0.113.53 --passphrase-file "$work/passphrase" \
     >"$work/grant.out" 2>"$work/grant.err"; do
     if [ "$SECONDS" -ge "$grant_deadline" ]; then
-        fail "grant: wgmesh admin device exit phone on: $(tr '\n' ' ' <"$work/grant.err")"
+        fail "grant: hopak admin device exit phone on: $(tr '\n' ' ' <"$work/grant.err")"
         break
     fi
     sleep 1
@@ -598,20 +598,20 @@ exit_json=$(hub_status | json 'json.dumps(d["exit"])')
 note "status exit: $exit_json"
 t1=$(table_text)
 missing=()
-grep -qF "iifname \"wgm-gw0\" oifname != { \"wgm-gw0\", \"wgm0\" } ip saddr $phone_v4 masquerade" <<<"$t1" || missing+=(masquerade)
+grep -qF "iifname \"hpk-gw0\" oifname != { \"hpk-gw0\", \"hpk0\" } ip saddr $phone_v4 masquerade" <<<"$t1" || missing+=(masquerade)
 [ "$(grep -c 'tcp option maxseg size set rt mtu' <<<"$t1")" = 2 ] || missing+=("two maxseg lines")
 grep -qF "ip saddr $phone_v4 ct state { invalid, untracked } drop" <<<"$t1" || missing+=("ct state drop")
 grep -qF "ip saddr $phone_v4 reject with icmp admin-prohibited" <<<"$t1" || missing+=("icmp reject")
 grep -qE "ip6 saddr $phone_v6 reject with icmpv6 (type )?admin-prohibited" <<<"$t1" || missing+=("icmpv6 reject")
-grep -qF "oifname \"wgm-gw0\" ip daddr $phone_v4 icmp type { destination-unreachable, time-exceeded } accept" <<<"$t1" \
+grep -qF "oifname \"hpk-gw0\" ip daddr $phone_v4 icmp type { destination-unreachable, time-exceeded } accept" <<<"$t1" \
     || missing+=("output icmp accept")
 grep -qE "ip saddr $plain_v4 (masquerade|.*reject)" <<<"$t1" && missing+=("phone-plain has exit lines")
 w1=$(hub_status | json 'json.dumps(d["forwarding"]["wanted"])')
 [ "$w1" = "$w0" ] || missing+=("forwarding.wanted changed: $w0 -> $w1")
 if [ "${#missing[@]}" = 0 ]; then
-    pass "grant: table inet wgmesh gained the exit lines for $phone_v4 alone (masquerade with iifname wgm-gw0, both clamps, the invalid/untracked drop, both rejects, the ICMP output accepts); forwarding.wanted is unchanged ($w0)"
+    pass "grant: table inet hopak gained the exit lines for $phone_v4 alone (masquerade with iifname hpk-gw0, both clamps, the invalid/untracked drop, both rejects, the ICMP output accepts); forwarding.wanted is unchanged ($w0)"
 else
-    fail "grant: table inet wgmesh: ${missing[*]}"
+    fail "grant: table inet hopak: ${missing[*]}"
 fi
 
 up0_index=$(hub ip -o link show dev up0 | cut -d: -f1)
@@ -625,30 +625,30 @@ record_flags() {
         echo "no record file"
     fi
 }
-exit_table_present() { hub nft list table inet wgmesh-exit >/dev/null 2>&1; }
+exit_table_present() { hub nft list table inet hopak-exit >/dev/null 2>&1; }
 flags_now="ip_forward=$(fwd ip_forward), all=$(fwd conf/all/forwarding), default=$(fwd conf/default/forwarding), up0=$(uplink_flag)"
 owned=$(json 'json.dumps(d["flags"]["owned"]) + " " + json.dumps(d["flags"]["found_on"]) + " " + json.dumps(d["flags"]["faults"]) + " " + str(d["flags"]["exit_table"])' <<<"$exit_json")
 if [ "$variant" = A ]; then
-    exit_text=$(hub nft list table inet wgmesh-exit 2>&1 || true)
+    exit_text=$(hub nft list table inet hopak-exit 2>&1 || true)
     if [ "$flags_now" = "ip_forward=0, all=0, default=0, up0=1" ] && record_has_up0 \
         && grep -qF "$(exit_rule up0)" <<<"$exit_text" \
         && [ "$owned" = '["up0"] [] [] True' ]; then
-        pass "grant: the agent set and owns up0's flag ($flags_now), the record lists 'up0 $up0_index' after the boot id, table inet wgmesh-exit drops IPv4 from up0 not leaving on wgm-gw0 or up0, and status flags owned/found_on/faults/exit_table are $owned"
+        pass "grant: the agent set and owns up0's flag ($flags_now), the record lists 'up0 $up0_index' after the boot id, table inet hopak-exit drops IPv4 from up0 not leaving on hpk-gw0 or up0, and status flags owned/found_on/faults/exit_table are $owned"
     else
         fail "grant: uplink ownership: $flags_now; record: $(record_flags); exit table: $(head -n 4 <<<"$exit_text" | tr '\n' ' '); flags $owned"
     fi
 else
     if [ "$flags_now" = "ip_forward=1, all=1, default=1, up0=1" ] && ! record_has_up0 && ! exit_table_present \
         && [ "$owned" = '[] ["up0"] [] False' ]; then
-        pass "grant: the agent found up0's flag on and uses it ($flags_now): no record of up0, no table inet wgmesh-exit, status flags owned/found_on/faults/exit_table are $owned"
+        pass "grant: the agent found up0's flag on and uses it ($flags_now): no record of up0, no table inet hopak-exit, status flags owned/found_on/faults/exit_table are $owned"
     else
         fail "grant: found-on flag: $flags_now; record: $(record_flags); exit table present: $(exit_table_present && echo yes || echo no); flags $owned"
     fi
 fi
 
 # The idle window starts here: the cases below change no state of the agent's.
-idle_handle=$(table_handle "inet wgmesh")
-idle_exit_handle=$(table_handle "inet wgmesh-exit")
+idle_handle=$(table_handle "inet hopak")
+idle_exit_handle=$(table_handle "inet hopak-exit")
 idle_metrics=$(hub_status | json 'str(d["metrics"]["timings"]["apply"]["count"]) + " " + str(d["metrics"]["counts"]["host_changed"])')
 idle_since=$SECONDS
 
@@ -659,11 +659,11 @@ plan() { # plan <node> <conf>: runs stock-phone and adds the addresses and route
         fail "devices: stock-phone refused $conf: $(tail -n 2 "$work/$node.plan.err" | tr '\n' ' ')"
         return 0
     fi
-    on "$node" ip link set wgm0 up
+    on "$node" ip link set hpk0 up
     while read -r what value; do
         case $what in
-            address) on "$node" ip addr add "$value" dev wgm0 || fail "devices: $node: ip addr add $value" ;;
-            route) on "$node" ip route add "$value" dev wgm0 || fail "devices: $node: ip route add $value" ;;
+            address) on "$node" ip addr add "$value" dev hpk0 || fail "devices: $node: ip addr add $value" ;;
+            route) on "$node" ip route add "$value" dev hpk0 || fail "devices: $node: ip route add $value" ;;
         esac
     done <"$work/$node.plan"
 }
@@ -671,8 +671,8 @@ sed -E 's/^(AllowedIPs = .*)$/\1, 0.0.0.0\/0, ::\/0/' "$work/plain.conf" >"$work
 plan phone "$work/phone-exit.conf"
 plan plain "$work/plain-full.conf"
 note "phone plan: $(tr '\n' ';' <"$work/phone.plan")"
-if grep -qx 'dns 203.0.113.53' "$work/phone.plan" && phone ip route get 203.0.113.80 | grep -q 'dev wgm0' \
-    && plain ip route get 203.0.113.80 | grep -q 'dev wgm0'; then
+if grep -qx 'dns 203.0.113.53' "$work/phone.plan" && phone ip route get 203.0.113.80 | grep -q 'dev hpk0' \
+    && plain ip route get 203.0.113.80 | grep -q 'dev hpk0'; then
     pass "devices: stock-phone took the 12-line exit profile (DNS line: 'dns 203.0.113.53'); both devices route 203.0.113.80 into their tunnel"
 else
     fail "devices: the full-tunnel routes or the DNS line are missing"
@@ -710,7 +710,7 @@ fi
 # ----- the unflagged device -----
 rc=0; out=$(plain python3 "$work/conn.py" tcp 203.0.113.80 8002 2) || rc=$?
 sleep 0.3
-plain_counts="hub from wgm-gw0 $(count hub 8002 gw); router any $(count router 8002 any); inet any $(count inet 8002 any)"
+plain_counts="hub from hpk-gw0 $(count hub 8002 gw); router any $(count router 8002 any); inet any $(count inet 8002 any)"
 if [ "$rc" != 0 ] && [ "$(count hub 8002 gw)" -gt 0 ] && [ "$(count router 8002 any)" = 0 ] \
     && [ "$(count inet 8002 any)" = 0 ] && [ "$(logged tcp 8002 inet)" = 0 ]; then
     pass "unflagged: phone-plain, routing everything into its tunnel, reaches nothing outside: TCP 8002 '$out'; counters: $plain_counts"
@@ -722,7 +722,7 @@ fi
 rc=0; out=$(phone python3 "$work/conn.py" tcp 10.77.0.20 8003 3) || rc=$?
 sleep 0.3
 took=${out##* }; took=${took%s}
-nas_counts="hub from wgm-gw0 $(count hub 8003 gw); nas any $(count nas 8003 any)"
+nas_counts="hub from hpk-gw0 $(count hub 8003 gw); nas any $(count nas 8003 any)"
 if [ "$rc" = 1 ] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) < 1 else 1)" "$took" \
     && [ "$(count hub 8003 gw)" -gt 0 ] && [ "$(count nas 8003 any)" = 0 ] && [ "$(logged tcp 8003 nas)" = 0 ]; then
     hub_out=$(hub python3 "$work/conn.py" tcp 10.77.0.20 8003 3 || true)
@@ -746,7 +746,7 @@ fi
 nsenter -t "${ns[inet]}" -n python3 "$repo/tests/exit-sniff.py" i0 8005 --count 2 --timeout 8 \
     >"$work/sniff-inet.out" 2>"$work/sniff-inet.err" &
 sniff_inet=$!; pids+=("$sniff_inet")
-nsenter -t "${ns[phone]}" -n python3 "$repo/tests/exit-sniff.py" wgm0 8005 --count 2 --timeout 8 \
+nsenter -t "${ns[phone]}" -n python3 "$repo/tests/exit-sniff.py" hpk0 8005 --count 2 --timeout 8 \
     >"$work/sniff-phone.out" 2>"$work/sniff-phone.err" &
 sniff_phone=$!; pids+=("$sniff_phone")
 wait_for 5 grep -q listening "$work/sniff-inet.err" || true
@@ -758,9 +758,9 @@ synack_left=$(sed -n 's/^out syn-ack .* mss \(.*\)$/\1/p' "$work/sniff-inet.out"
 syn_phone=$(sed -n 's/^out syn .* mss \(.*\)$/\1/p' "$work/sniff-phone.out" | head -n 1)
 synack_phone=$(sed -n 's/^in syn-ack .* mss \(.*\)$/\1/p' "$work/sniff-phone.out" | head -n 1)
 note "sniff inet i0 (Ethernet): $(tr '\n' ';' <"$work/sniff-inet.out")"
-note "sniff phone wgm0 (bare IP): $(tr '\n' ';' <"$work/sniff-phone.out")"
+note "sniff phone hpk0 (bare IP): $(tr '\n' ';' <"$work/sniff-phone.out")"
 if [ "$rc" = 0 ] && [ "$syn_inet" = 1240 ] && [ "$synack_phone" = 1240 ]; then
-    pass "MSS: exactly 1240 both ways: the SYN arrives at inet with $syn_inet (it left the phone with $syn_phone, its wgm0 MTU 1280, so this direction shows only that nothing raised it), the SYN-ACK left inet with $synack_left and arrives at the phone with $synack_phone (the clamp to wgm-gw0's 1280)"
+    pass "MSS: exactly 1240 both ways: the SYN arrives at inet with $syn_inet (it left the phone with $syn_phone, its hpk0 MTU 1280, so this direction shows only that nothing raised it), the SYN-ACK left inet with $synack_left and arrives at the phone with $synack_phone (the clamp to hpk-gw0's 1280)"
 else
     fail "MSS: SYN at inet '$syn_inet' (left the phone with '$syn_phone'), SYN-ACK left inet with '$synack_left' and arrived at the phone with '$synack_phone'; connection '$out'"
 fi
@@ -770,7 +770,7 @@ rc=0; out=$(phone python3 "$work/conn.py" tcp 2001:db8:ff::80 8006 3) || rc=$?
 sleep 0.3
 took=${out##* }; took=${took%s}
 v6_hub=$(count hub 8006 gw) v6_inet=$(count inet 8006 any)
-v6_counts="hub from wgm-gw0 $v6_hub; inet any $v6_inet"
+v6_counts="hub from hpk-gw0 $v6_hub; inet any $v6_inet"
 # The hub's own connection, the control, comes after the counters were read.
 hub_v6_out=$(hub python3 "$work/conn.py" tcp 2001:db8:ff::80 8006 3 || true)
 if [ "$rc" = 1 ] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) < 1 else 1)" "$took" \
@@ -792,7 +792,7 @@ if [ "$loose_now" != 0 ]; then
 else
     phone python3 "$work/ack.py" "$phone_v4" 203.0.113.80 8008 3
     sleep 0.5
-    ack_counts="hub from wgm-gw0 $(count hub 8008 gw); router mesh/hub/any $(count router 8008 mesh)/$(count router 8008 hub)/$(count router 8008 any)"
+    ack_counts="hub from hpk-gw0 $(count hub 8008 gw); router mesh/hub/any $(count router 8008 mesh)/$(count router 8008 hub)/$(count router 8008 any)"
     if [ "$(count hub 8008 gw)" -ge 3 ] && [ "$(count router 8008 mesh)" = 0 ]; then
         pass "bare ACK: with $loose_key=0, three bare ACKs from the flagged device reach the hub and none leaves with a mesh source ($ack_counts)"
     else
@@ -807,10 +807,10 @@ start_count=${idle_metrics% *}
 deadline=$((SECONDS + 150))
 while [ "$(apply_count)" -lt $((start_count + 2)) ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 2; done
 end_metrics=$(hub_status | json 'str(d["metrics"]["timings"]["apply"]["count"]) + " " + str(d["metrics"]["counts"]["host_changed"])')
-end_handle=$(table_handle "inet wgmesh")
-end_exit_handle=$(table_handle "inet wgmesh-exit")
+end_handle=$(table_handle "inet hopak")
+end_exit_handle=$(table_handle "inet hopak-exit")
 end_count=${end_metrics% *}
-idle_text="applies ${idle_metrics% *} -> $end_count, host_changed ${idle_metrics#* } -> ${end_metrics#* }, inet wgmesh handle $idle_handle -> $end_handle, inet wgmesh-exit handle ${idle_exit_handle:-none} -> ${end_exit_handle:-none}, over $((SECONDS - idle_since)) s"
+idle_text="applies ${idle_metrics% *} -> $end_count, host_changed ${idle_metrics#* } -> ${end_metrics#* }, inet hopak handle $idle_handle -> $end_handle, inet hopak-exit handle ${idle_exit_handle:-none} -> ${end_exit_handle:-none}, over $((SECONDS - idle_since)) s"
 if [ "$end_count" -ge $((start_count + 2)) ] && [ "${end_metrics#* }" = "${idle_metrics#* }" ] \
     && [ -n "$idle_handle" ] && [ "$end_handle" = "$idle_handle" ] && [ "$end_exit_handle" = "$idle_exit_handle" ]; then
     pass "idle: the applies after the grant rewrite nothing: $idle_text"
@@ -841,28 +841,28 @@ exit_lines_differ() {
     for line in "${got[@]:i}"; do diffs+=("extra '$line'"); done
     if [ "${#diffs[@]}" != 0 ]; then (IFS=';'; echo "${diffs[*]}"); fi
 }
-hub env PATH="$work/stub:$PATH" "$bin/wgmesh" "${hub_paths[@]}" doctor >"$work/doctor.out" 2>&1 || true
+hub env PATH="$work/stub:$PATH" "$bin/hopak" "${hub_paths[@]}" doctor >"$work/doctor.out" 2>&1 || true
 grep -i 'exit\|up0' "$work/doctor.out" | sed 's/^/      doctor: /' || true
 flag_on="1 exit device(s) go out through up0, whose forwarding flag is on"
 no_chain="ok|no forward chain of another table drops the exit's packets by its policy"
 if [ "$variant" = A ]; then
     ufw_warn="ufw is inactive, so ufw filters nothing that enters on up0, whose forwarding flag the agent turned"
-    ufw_warn+=" on; table inet wgmesh-exit alone drops what of it does not go to the exit devices"
+    ufw_warn+=" on; table inet hopak-exit alone drops what of it does not go to the exit devices"
     doctor_diff=$(exit_lines_differ "$work/doctor.out" "ok|$flag_on" \
-        "ok|table inet wgmesh-exit is in force for up0" "warn|$ufw_warn" "$no_chain")
+        "ok|table inet hopak-exit is in force for up0" "warn|$ufw_warn" "$no_chain")
 else
     doctor_diff=$(exit_lines_differ "$work/doctor.out" \
         "ok|$flag_on; the agent found up0 on and leaves it on when the exit ends" \
         "info|ufw is inactive: it drops none of the exit's packets" "$no_chain")
-    if grep -q 'inet wgmesh-exit' "$work/doctor.out"; then
-        doctor_diff+="${doctor_diff:+;}a line names inet wgmesh-exit"
+    if grep -q 'inet hopak-exit' "$work/doctor.out"; then
+        doctor_diff+="${doctor_diff:+;}a line names inet hopak-exit"
     fi
 fi
 if [ -z "$doctor_diff" ]; then
     if [ "$variant" = A ]; then
-        pass "doctor: exactly the four exit lines of section 9.2 for an owned flag, in order and no other: up0's flag on, table inet wgmesh-exit in force for up0, [warn] ufw (stubbed) inactive while the agent owns the flag, [ok] no other forward chain drops"
+        pass "doctor: exactly the four exit lines of section 9.2 for an owned flag, in order and no other: up0's flag on, table inet hopak-exit in force for up0, [warn] ufw (stubbed) inactive while the agent owns the flag, [ok] no other forward chain drops"
     else
-        pass "doctor: exactly the three exit lines of section 9.2 for a flag found on, in order and no other: up0's flag on, found on and left on, [info] ufw (stubbed) inactive, [ok] no other forward chain drops; no line names inet wgmesh-exit"
+        pass "doctor: exactly the three exit lines of section 9.2 for a flag found on, in order and no other: up0's flag on, found on and left on, [info] ufw (stubbed) inactive, [ok] no other forward chain drops; no line names inet hopak-exit"
     fi
 else
     fail "doctor: the exit lines differ from section 9.2's for variant $variant: $doctor_diff (output in the work directory, doctor.out)"
@@ -870,7 +870,7 @@ fi
 
 # ----- the grant ends -----
 if ! hub_cli admin device exit phone off --passphrase-file "$work/passphrase" >"$work/off.out" 2>"$work/off.err"; then
-    fail "off: wgmesh admin device exit phone off: $(tr '\n' ' ' <"$work/off.err")"
+    fail "off: hopak admin device exit phone off: $(tr '\n' ' ' <"$work/off.err")"
 fi
 ended() {
     hub_status | json 'd["exit"]["spokes"] == [] and (d["exit"]["flags"] or {}).get("owned") == [] and not (d["exit"]["flags"] or {}).get("exit_table")' \
@@ -884,11 +884,11 @@ spoke_exit=$(hub_status | json '[s["exit"] for s in d["spokes"] if s["name"] == 
 t2=$(table_text)
 flags_off="ip_forward=$(fwd ip_forward), all=$(fwd conf/all/forwarding), default=$(fwd conf/default/forwarding), up0=$(uplink_flag)"
 problems=()
-[ "$t2" = "$t0" ] || problems+=("table inet wgmesh differs from T0: $(diff <(echo "$t0") <(echo "$t2") | head -n 6 | tr '\n' ' ')")
+[ "$t2" = "$t0" ] || problems+=("table inet hopak differs from T0: $(diff <(echo "$t0") <(echo "$t2") | head -n 6 | tr '\n' ' ')")
 [ "$spoke_exit" = "[False]" ] || problems+=("spokes[phone].exit is $spoke_exit")
 [ "$found_after" = "[]" ] || problems+=("status still names an uplink found on: $found_after")
 grep -q 'AllowedIPs' "$work/off.out" || problems+=("the command printed no AllowedIPs to restore")
-exit_table_present && problems+=("table inet wgmesh-exit still stands")
+exit_table_present && problems+=("table inet hopak-exit still stands")
 record_has_up0 && problems+=("the record still lists up0")
 if [ "$variant" = A ]; then
     [ "$flags_off" = "ip_forward=0, all=0, default=0, up0=$f0" ] || problems+=("forwarding $flags_off")
@@ -902,9 +902,9 @@ sleep 0.3
 [ "$(count inet 8009 any)" = 0 ] || problems+=("inet counted $(count inet 8009 any) packets on 8009")
 if [ "${#problems[@]}" = 0 ]; then
     if [ "$variant" = A ]; then
-        pass "off: device exit phone off cleared up0's flag ($flags_off), dropped up0 from the record ($(record_flags)) and removed table inet wgmesh-exit; table inet wgmesh is T0 again byte for byte; status exit $off_json; the device's TCP 8009 reaches the hub and nothing outside ('$out')"
+        pass "off: device exit phone off cleared up0's flag ($flags_off), dropped up0 from the record ($(record_flags)) and removed table inet hopak-exit; table inet hopak is T0 again byte for byte; status exit $off_json; the device's TCP 8009 reaches the hub and nothing outside ('$out')"
     else
-        pass "off: device exit phone off wrote and cleared nothing ($flags_off), no table inet wgmesh-exit ever stood; table inet wgmesh is T0 again byte for byte; status exit $off_json; the device's TCP 8009 reaches the hub and nothing outside ('$out')"
+        pass "off: device exit phone off wrote and cleared nothing ($flags_off), no table inet hopak-exit ever stood; table inet hopak is T0 again byte for byte; status exit $off_json; the device's TCP 8009 reaches the hub and nothing outside ('$out')"
     fi
 else
     fail "off: $(IFS=';'; echo "${problems[*]}"); status exit $off_json"

@@ -1,0 +1,49 @@
+# Fuzz targets for hopak-trust (DESIGN.md section 14): the way from the bytes of a `Signed` to a verified
+# object, the way from signed objects to the state of a mesh, and the reader of sealed files. Run with
+# cargo-fuzz on a nightly toolchain:
+#
+#   cd crates/hopak-trust && cargo +nightly fuzz run <target> -- -max_total_time=60
+#
+# The package is not a member of the workspace above it, so the gate and cargo-deny do not see it. Neither
+# nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
+[package]
+name = "hopak-trust-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "hopak: fuzz targets for the signed objects, the state and the sealed files of hopak-trust"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# (MIT OR Apache-2.0) AND NCSA. The libFuzzer runtime and the fuzz_target macro.
+libfuzzer-sys = "0.4"
+hopak-proto = { path = "../../hopak-proto" }
+hopak-trust = { path = ".." }
+
+[[bin]]
+name = "seal"
+path = "fuzz_targets/seal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signed"
+path = "fuzz_targets/signed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state"
+path = "fuzz_targets/state.rs"
+test = false
+doc = false
+bench = false
+
+# An empty table: without it Cargo takes this package for a member of the workspace above and refuses it.
+[workspace]

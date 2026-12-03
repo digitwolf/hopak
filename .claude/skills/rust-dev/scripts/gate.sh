@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Rust quality gate for the wgmesh workspace. It gates the repository it lives in and works from any directory.
+# Rust quality gate for the hopak workspace. It gates the repository it lives in and works from any directory.
 #
-#   gate.sh wgmesh-proto wgmesh-core   # the crates you touched: fmt, clippy -D warnings, tests, doctests, rustdoc
+#   gate.sh hopak-proto hopak-core     # the crates you touched: fmt, clippy -D warnings, tests, doctests, rustdoc
 #   gate.sh --workspace                # the same for every crate; also what a run without arguments does
-#   gate.sh --msrv wgmesh-core         # add `cargo +<rust-version> check`: catches the macros and syntax newer than
+#   gate.sh --msrv hopak-core          # add `cargo +<rust-version> check`: catches the macros and syntax newer than
 #                                      # the minimum version, which clippy's incompatible_msrv does not check
-#   gate.sh --miri wgmesh-ffi          # add Miri (nightly, tree borrows, strict provenance) for the named crates;
+#   gate.sh --miri hopak-ffi           # add Miri (nightly, tree borrows, strict provenance) for the named crates;
 #                                      # without crate names, for every crate that does not forbid unsafe code
 #
 # The target check, the ring check and cargo-deny cover the whole workspace on every run. With --workspace, crate

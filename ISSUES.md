@@ -27,7 +27,7 @@ A closed item keeps its heading and gains a last line `Closed YYYY-MM-DD:` with 
 
 ## #1 Type names differ between DESIGN.md and the working agreement, and no crate is named as their home
 
-- Found 2026-11-27. Touches `wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy` and `wgmesh-core`.
+- Found 2026-11-27. Touches `hopak-proto`, `hopak-trust`, `hopak-policy` and `hopak-core`.
 - The rust-dev skill (rule 7) and `lint-edit.py` name the domain newtypes `NodeId`, `MeshId`, `KeyId`,
   `WgPublicKey`, `WgSecretKey`, `Psk`, `Serial` and `RecordSeq`, plus explicit monotonic and wall-clock time
   types. `DESIGN.md` writes the public key as `WgPub` (section 5.2) and monotonic time as `Mono` (section
@@ -35,9 +35,9 @@ A closed item keeps its heading and gains a last line `Closed YYYY-MM-DD:` with 
   `[u8; 32]` (section 12.2), and names no `MeshId`, `KeyId`, `Serial`, `RecordSeq` or `WgSecretKey` type.
   `grep -n -e WgPub -e 'Mono\b' -e SystemTime -e 'seed: \[u8; 32\]' DESIGN.md` shows the lines.
 - Also open: which crate defines each type, and how a secret's `Debug` fingerprint is computed. Section 12.1
-  lists no types. `compile(roster, me: NodeId)` in section 8.2 puts `NodeId` in `wgmesh-proto`, the only
-  wgmesh crate `wgmesh-policy` may depend on, while section 5.2 says the backend's types live in
-  `wgmesh-core`. Section 12.4 says only that `Debug` prints a fingerprint.
+  lists no types. `compile(roster, me: NodeId)` in section 8.2 puts `NodeId` in `hopak-proto`, the only
+  Hopak crate `hopak-policy` may depend on, while section 5.2 says the backend's types live in
+  `hopak-core`. Section 12.4 says only that `Debug` prints a fingerprint.
 - A fix needs the owner's choice of one name per type, written into `DESIGN.md` sections 5.2, 12.1 and 12.2
   with a decision-log row, and then the same names in the skill and in `lint-edit.py`. Until then new code
   uses the skill's names, and the change that first defines a type states its home crate in its report.
@@ -47,19 +47,19 @@ decision-log row 30; sections 5.2 and 12.2 use them, and the skill's rule 7 poin
 paragraph stands in section 12.1, not 12.2 as this line and row 30 first said; the code and row 30 now cite
 12.1, and the skill's rule 7 still says 12.2, see #5.)
 
-## #2 Two packages would be named `wgmesh-coord`
+## #2 Two packages would be named `hopak-coord`
 
 - Found 2026-11-27. Touches the coordinator library and the coordinator binary, neither of which exists yet.
-- `DESIGN.md` section 12.1 lists `wgmesh-coord` under `crates/` and again under `bin/`. Cargo refuses a
-  workspace with two packages of one name: a scratch workspace with `crates/wgmesh-coord` and
-  `bin/wgmesh-coord` makes `cargo metadata` fail with "two packages named `wgmesh-coord` in this workspace".
+- `DESIGN.md` section 12.1 lists `hopak-coord` under `crates/` and again under `bin/`. Cargo refuses a
+  workspace with two packages of one name: a scratch workspace with `crates/hopak-coord` and
+  `bin/hopak-coord` makes `cargo metadata` fail with "two packages named `hopak-coord` in this workspace".
   `check-layers.py` assigns rings by package name, so the binary's ring depends on the answer as well.
 - A fix needs a decision before the coordinator binary is created: another package name for the binary, or a
   `[[bin]]` target inside the library package. Then section 12.1 and the `RING` table in `check-layers.py`
   are brought into line.
 
-Closed 2026-11-27: the coordinator's binary is a bin target of `crates/wgmesh-coord` (`DESIGN.md` section 12.1,
-decision-log row 31). The `RING` table already lists one `wgmesh-coord` package.
+Closed 2026-11-27: the coordinator's binary is a bin target of `crates/hopak-coord` (`DESIGN.md` section 12.1,
+decision-log row 31). The `RING` table already lists one `hopak-coord` package.
 
 ## #3 The decision log does not record the engineering rules the workspace enforces
 
@@ -72,11 +72,11 @@ decision-log row 31). The `RING` table already lists one `wgmesh-coord` package.
   - the crates that rings 0 and 1 may not link (`FRAMEWORKS` in `check-layers.py`), and the std clocks,
     sockets, files and threads their own code may not use (the `clippy.toml` in each of the four crates);
     section 12.2 says only that core and trust code reads no clock and takes randomness as an input;
-  - `wgmesh-ffi` as the crate that builds the iOS engine's Tokio runtime: section 12.4 gives the engine one
+  - `hopak-ffi` as the crate that builds the iOS engine's Tokio runtime: section 12.4 gives the engine one
     runtime with two workers and does not say which crate builds it, `check-layers.py` allows tokio's
     `rt-multi-thread` feature in ring 3 only, and `lint-edit.py` accepts runtime construction in
-    `wgmesh-ffi`;
-  - `wgmesh-ffi` never depending on `wgmesh-kernel`, `wgmesh-host` or the netlink crates: section 12.1 says
+    `hopak-ffi`;
+  - `hopak-ffi` never depending on `hopak-kernel`, `hopak-host` or the netlink crates: section 12.1 says
     it of the engine only.
 - A fix needs the owner's confirmation of each and a row in section 18, because `DESIGN.md` is the source of
   truth and `CLAUDE.md` asks for a row when a decision is made.
@@ -86,8 +86,8 @@ used for this project.
 
 ## #4 Miri and fuzz runs cannot happen on this machine yet
 
-- Found 2026-11-27. Touches every crate that will decode untrusted bytes (first `wgmesh-proto`) and every
-  crate that will hold unsafe code (first `wgmesh-ffi`).
+- Found 2026-11-27. Touches every crate that will decode untrusted bytes (first `hopak-proto`) and every
+  crate that will hold unsafe code (first `hopak-ffi`).
 - No nightly toolchain, no Miri and no cargo-fuzz are installed: `rustup toolchain list` has no `nightly`
   entry, and `command -v cargo-fuzz` finds nothing. So `gate.sh --miri <crate>` prints SKIP for a crate with
   unsafe code, and the fuzz run the rust-dev skill asks for after a decoder change cannot be started. Nothing
@@ -97,28 +97,28 @@ used for this project.
   project of this user: `rustup toolchain install nightly --profile minimal --component miri` and
   `cargo install cargo-fuzz --locked`. Then one real `gate.sh --miri` run and one real fuzz run prove both
   paths, and the status notes in the skill's `references/testing.md` and `references/project.md` are updated.
-- 2026-11-27: the layout now exists once. `crates/wgmesh-proto/fuzz` holds four targets (`frame`, `inband`,
+- 2026-11-27: the layout now exists once. `crates/hopak-proto/fuzz` holds four targets (`frame`, `inband`,
   `signed`, `token`) and a seed corpus that the crate's tests decode. `cargo check` of that package passes
   on stable 1.100.1; no target has been run.
-- 2026-11-27: `crates/wgmesh-policy/fuzz` holds one more target, `policy`, with three seeds that the crate's
+- 2026-11-27: `crates/hopak-policy/fuzz` holds one more target, `policy`, with three seeds that the crate's
   tests parse and compile. `cargo check` of that package passes on stable 1.100.1; the target has not been
   run.
-- 2026-11-27: `crates/wgmesh-trust/fuzz` holds two targets, `signed` (the way from the bytes of a `Signed`
+- 2026-11-27: `crates/hopak-trust/fuzz` holds two targets, `signed` (the way from the bytes of a `Signed`
   to a verified object) and `seal` (the reader of sealed files), with seeds that the crate's tests pin.
   `cargo check` of that package passes on stable 1.100.1; neither target has been run.
-- 2026-11-27: `crates/wgmesh-trust/fuzz` holds a third target, `state`: a sequence of envelopes is offered
+- 2026-11-27: `crates/hopak-trust/fuzz` holds a third target, `state`: a sequence of envelopes is offered
   to a `TrustState` as rosters, node records and freshness statements, and the state must keep its serial,
   show no trace of an object it did not take, and be rebuilt from what it saves. Two seeds, which
-  `crates/wgmesh-trust/tests/state.rs` pins. `cargo check` of the package passes on stable 1.100.1; the
+  `crates/hopak-trust/tests/state.rs` pins. `cargo check` of the package passes on stable 1.100.1; the
   target has not been run.
 - 2026-11-28, from the integration review: the three fuzz packages hold nine targets (`frame`, `inband`,
-  `signed`, `token` and `model` in `wgmesh-proto`; `signed`, `seal` and `state` in `wgmesh-trust`; `policy`
-  in `wgmesh-policy`). The gate does not see them, so they were checked by hand against the four crates as
+  `signed`, `token` and `model` in `hopak-proto`; `signed`, `seal` and `state` in `hopak-trust`; `policy`
+  in `hopak-policy`). The gate does not see them, so they were checked by hand against the four crates as
   they now stand together: `cargo check --offline` passes in each `fuzz/` directory on stable 1.100.1, in a
   scratch copy of the tree. No target has been run for a second, and Miri has not been run.
-- 2026-11-29: `bin/wgmeshd/fuzz` holds a tenth target, `cache`, the reader of the agent's cache (`DESIGN.md`
+- 2026-11-29: `bin/hopakd/fuzz` holds a tenth target, `cache`, the reader of the agent's cache (`DESIGN.md`
   section 4.4), with one seed made from the crate's test fixtures. `cargo check` of the package passes on
-  stable 1.100.1; the target has not been run. `bin/wgmeshd/tests/cache.rs` covers the same ground with two
+  stable 1.100.1; the target has not been run. `bin/hopakd/tests/cache.rs` covers the same ground with two
   property tests over arbitrary bytes.
 
 
@@ -127,8 +127,8 @@ used for this project.
 - Found 2026-11-27. Touches `CLAUDE.md` and the rust-dev skill (`SKILL.md`, `references/project.md`,
   `references/testing.md`, `references/api-and-errors.md`, `references/idioms.md`).
 - They say that the four crates are skeletons with no types, tests or dependencies, that `proptest` is not a
-  dependency yet, that no dependency has been audited, and that none of the wgmesh types is defined.
-  `wgmesh-proto` now has its types, codecs and tests, and links `prost`, `sha2`, `thiserror` and `zeroize`,
+  dependency yet, that no dependency has been audited, and that none of the Hopak types is defined.
+  `hopak-proto` now has its types, codecs and tests, and links `prost`, `sha2`, `thiserror` and `zeroize`,
   with `prost-build` at build time and `proptest` for tests. The change that did this was limited to the
   crate, `DESIGN.md` and this file, so the notes were left as they were. `grep -n skeleton CLAUDE.md
   .claude/skills/rust-dev/SKILL.md .claude/skills/rust-dev/references/project.md` shows the lines.
@@ -143,34 +143,34 @@ used for this project.
   - The length of a nested message is compared with what is left of the whole input, not with what is left
     of the message around it. A nested message that runs past its parent is therefore built from the bytes
     that follow the parent, and the overrun is reported only afterwards (`merge_loop`). A count taken on the
-    encoded form must count such a field by its key; `wgmesh-proto` does so for the objects of an `Update`.
+    encoded form must count such a field by its key; `hopak-proto` does so for the objects of an `Update`.
   - A repeated message field grows by one element per occurrence, and an empty element is 2 bytes on the
     wire. Memory can therefore exceed the input many times: 40 times for `Signed`, 68 for `Member`. That is
-    why `wgmesh-proto` counts the objects of an `Update` before decoding (`DESIGN.md` sections 4.2 and 13.3)
+    why `hopak-proto` counts the objects of an `Update` before decoding (`DESIGN.md` sections 4.2 and 13.3)
     and why payloads are decoded only after their signature is verified.
   - With the generated code: lints apply to it as to any other code, and it passes the whole wall as long as
     every schema item has a comment; `skip_debug` is the only prost-build option in use, for `Token`.
 - A fix needs those notes brought up to date by whoever owns them: the crate map and status, the dependency
   facts above, `proptest` and the fuzz package as existing, and the statements that no type is defined yet.
-- 2026-11-27: `wgmesh-proto` now also holds the validated model of the signed objects (`Roster`,
+- 2026-11-27: `hopak-proto` now also holds the validated model of the signed objects (`Roster`,
   `NodeRecord`, `Redemption`, `FreshnessStmt`, `JoinToken`) and a fifth fuzz target, `model`. The notes
   describe none of it, and `references/api-and-errors.md` §10 still sketches the verified wrapper as holding
   a decoded value where it would now hold a validated one.
-- 2026-11-27: `wgmesh-policy` now has its parser, compiler, test runner and reachability difference, and links
+- 2026-11-27: `hopak-policy` now has its parser, compiler, test runner and reachability difference, and links
   `toml` 1.2 with the features `parse` and `std` only, without serde. The notes describe none of it. For
   the dependency audit that `references/project.md` asks for, what a reading of toml 1.2.3 (`src/de`) and
   toml_parser 1.1.7 found:
   - Nesting of arrays and inline tables stops at a depth of 80; the `unbounded` feature, which lifts that,
     is off.
   - The parser's error keeps a copy of the whole input, and its `Display` indexes into that copy and calls
-    `expect`. `wgmesh-policy` drops the copy (`TomlError`) and prints the error's message alone, so neither
+    `expect`. `hopak-policy` drops the copy (`TomlError`) and prints the error's message alone, so neither
     the policy text nor that code path leaves the crate.
   - The parsers hold `unwrap`, `expect` and `unreachable!` behind invariants of their own: seven places in
     `toml/src/de/parser`, about ten in `toml_parser`. They were not followed one by one. A policy text
     reaches a node only inside a roster whose signature was verified, its length is checked first, and
     `Policy::parse` runs under property tests with arbitrary text, strings of TOML tokens and damaged
     policies.
-- 2026-11-27: `wgmesh-trust` now has its secret types, `Signed<T>` and `Verified<T>`, the hello signature,
+- 2026-11-27: `hopak-trust` now has its secret types, `Signed<T>` and `Verified<T>`, the hello signature,
   the derivations and the sealed files, and links `ed25519-dalek` 3.0.0, `x25519-dalek` 3.0.0, `hkdf`
   0.13.0, `argon2` 0.6.0 and `chacha20poly1305` 0.11.0, all without their default features. The notes
   describe none of it; `references/api-and-errors.md` still shows `Psk::from_bytes` taking the array by
@@ -184,31 +184,31 @@ used for this project.
     returns `Ok` on every path, so signing cannot panic. `verify_strict` refuses a key or an `R` of small
     order and compares the recomputed `R` byte for byte. `VerifyingKey::from_bytes` follows ZIP-215, so it
     takes a non-canonical encoding of a point; such a key has a key id of its own. Since the review of
-    that code `wgmesh-trust` refuses such a key itself, by encoding the point again and comparing
+    that code `hopak-trust` refuses such a key itself, by encoding the point again and comparing
     (`KeyError::NotCanonical`, `DESIGN.md` section 13.1 and decision-log row 47). `SigningKey` wipes
-    itself only with the `zeroize` feature, which `wgmesh-trust` asserts at compile time.
+    itself only with the `zeroize` feature, which `hopak-trust` asserts at compile time.
   - `hkdf`: `expand` fails only for more than 255 blocks; its inner `expect` calls cannot fire below that.
   - `argon2`: holds unsafe code (the AVX2 compression, its memory views, its allocation). It takes its
     memory with `alloc_zeroed` and returns `OutOfMemory` for a null pointer. Under Linux overcommit a large
-    request can succeed and the process be killed when the pages are touched, which is why `wgmesh-trust`
+    request can succeed and the process be killed when the pages are touched, which is why `hopak-trust`
     bounds the parameters a file's header may ask for.
   - `chacha20poly1305`: checks the tag in constant time before it decrypts, so a refused file leaves
     ciphertext in the buffer. It refuses a message of 256 GiB or more. The cipher wipes its key only with
     the `zeroize` feature, asserted at compile time.
   - `x25519-dalek`: the function `x25519` takes the private key by value and clamps it; the copy on the
     callee's stack is not wiped.
-- 2026-11-27: `wgmesh-trust` now also holds the acceptance rules: `TrustState` with its `apply_` functions,
+- 2026-11-27: `hopak-trust` now also holds the acceptance rules: `TrustState` with its `apply_` functions,
   the rejection enums, `Anchor`, and the standing and freshness questions (`DESIGN.md` section 12.1, "The
   state"). The notes describe none of it. `references/testing.md` could name
-  `crates/wgmesh-trust/tests/common/mod.rs` as the place where fixture keys are made once for each test
+  `crates/hopak-trust/tests/common/mod.rs` as the place where fixture keys are made once for each test
   binary: an unoptimised Ed25519 key derivation takes about 5 ms, and a fixture roster names five keys.
-- 2026-11-28: `wgmesh-core` now has its first part: `Mono` and `Seed`, the backend contract (`WgBackend`
+- 2026-11-28: `hopak-core` now has its first part: `Mono` and `Seed`, the backend contract (`WgBackend`
   with its types), the netmap with `build_netmap` and `NetmapBuilder`, the differ (`diff`, `prune`), the
   candidate sanitiser and `IpNet`. It links the three inner crates and `thiserror`, and `proptest` for its
   tests. The notes still call the crate a skeleton, and `references/architecture.md` and
   `references/testing.md` still sketch `build_netmap` with a bare roster and no error. For
   `references/testing.md`: a state of six members costs about 60 ms to sign and verify in an unoptimised
-  build, so the property tests of `crates/wgmesh-core/tests/properties.rs` build one state for each case
+  build, so the property tests of `crates/hopak-core/tests/properties.rs` build one state for each case
   and look at it from two nodes and several times.
 - 2026-11-28, from the integration review: `README.md` and the crate-level docs now say what exists and
   what does not. `CLAUDE.md` and the files under `.claude/` are as they were. The review ran as a step of a
@@ -217,47 +217,47 @@ used for this project.
   false in them today, and what would be true:
   - `CLAUDE.md`, "What this is": "four skeleton crates ... that hold crate docs and no code; nothing is
     implemented yet". True: the four inner crates are implemented as far as they need no I/O:
-    `wgmesh-proto` (shared types, address plan, wire schemas and codecs, the validated model),
-    `wgmesh-trust` (keys, signatures, sealed files, `TrustState` with the roster, record, enrolment, spoke
-    and freshness rules), `wgmesh-policy` (parser, compiler, test runner, reachability difference) and the
-    first part of `wgmesh-core` (backend contract, netmap, differ, candidate sanitiser). Nothing runs yet:
+    `hopak-proto` (shared types, address plan, wire schemas and codecs, the validated model),
+    `hopak-trust` (keys, signatures, sealed files, `TrustState` with the roster, record, enrolment, spoke
+    and freshness rules), `hopak-policy` (parser, compiler, test runner, reachability difference) and the
+    first part of `hopak-core` (backend contract, netmap, differ, candidate sanitiser). Nothing runs yet:
     no path manager, control client or DNS codec, no adapter crate, no daemon, no command line, no iOS
     code.
   - `CLAUDE.md`, "Layout": "Only the four skeletons exist". True: the four sans-IO crates exist; each of
-    `wgmesh-proto`, `wgmesh-trust` and `wgmesh-policy` has a `fuzz/` package outside the workspace.
+    `hopak-proto`, `hopak-trust` and `hopak-policy` has a `fuzz/` package outside the workspace.
   - `SKILL.md`, the status paragraph after the introduction: the same sentence as in `CLAUDE.md`, and the
     same replacement. Its rule 7 and `references/api-and-errors.md` (twice) and `references/architecture.md`
     (once) cite `DESIGN.md` section 12.2 for the types' homes and for the fingerprint; the paragraph
     "Shared types and their homes" stands in section 12.1.
   - `references/project.md`, "Crate map and status": the four rows say "skeleton", and the line below
     says that they have no dependencies, no types and no tests. True: the status of the list above;
-    `wgmesh-proto` links `prost`, `sha2`, `thiserror` and `zeroize` and builds with `prost-build`;
-    `wgmesh-trust` adds `ed25519-dalek`, `x25519-dalek`, `hkdf`, `argon2` and `chacha20poly1305`;
-    `wgmesh-policy` adds `toml`; `wgmesh-core` links the three and `thiserror`; all four test with
+    `hopak-proto` links `prost`, `sha2`, `thiserror` and `zeroize` and builds with `prost-build`;
+    `hopak-trust` adds `ed25519-dalek`, `x25519-dalek`, `hkdf`, `argon2` and `chacha20poly1305`;
+    `hopak-policy` adds `toml`; `hopak-core` links the three and `thiserror`; all four test with
     `proptest`.
   - `references/project.md`, "Panics that no lint can see": "none is linked yet, so none has been
     audited". True: the audits of prost, toml and the cryptographic crates are the notes above in this
     item, and belong there.
   - `references/project.md`, "Cargo, as of 1.100": "four `unused workspace dependency` warnings". True:
-    one, for `wgmesh-core`, which no member inherits. "The real dependency set has not been through
+    one, for `hopak-core`, which no member inherits. "The real dependency set has not been through
     [cargo-deny] yet". True: it passes, with warnings for two duplicated crates that only build scripts
     and proc-macros use (`hashbrown` 0.15 and 0.17 under `prost-build`, `syn` 2 and 3), which the
     lockfile cannot unify, and for the licences and exceptions no dependency uses yet.
   - `references/project.md`, "Toolchain and tools": `protoc` is no longer something `prost-build` "will
-    need"; the build of `wgmesh-proto` runs it.
+    need"; the build of `hopak-proto` runs it.
   - `references/testing.md`, the status paragraph: "the workspace has no tests ... `proptest` is not a
     dependency yet ... every fuzz target [is] still to be created". True: every crate has unit,
-    integration and property tests, `crates/wgmesh-core/tests/end_to_end.rs` runs the four together,
+    integration and property tests, `crates/hopak-core/tests/end_to_end.rs` runs the four together,
     nine fuzz targets exist and none has been run (#4). Its `build_netmap` sketch and the one in
     `references/architecture.md` section 3 take a bare roster; the function takes a `TrustState` and a
     map of preshared keys and returns a `Result` (`DESIGN.md` section 12.2).
   - `references/architecture.md`, the introduction: "only the four inner crates exist, as empty
     skeletons". `references/api-and-errors.md` and `references/idioms.md`: "none is defined yet" of the
-    wgmesh types, and "the four skeleton crates show the form". True: the types exist as section 12.1
+    Hopak types, and "the four skeleton crates show the form". True: the types exist as section 12.1
     lists them. `Psk::from_bytes` takes `&[u8; 32]`, and the verified wrapper holds a validated object,
     the signer's key and the signature, where the sketches show an array by value and a decoded value.
 - 2026-11-28, for the prost audit above: the review of 2026-11-27 left two lists of the control stream
-  uncounted and a `Signed` in an envelope unbounded. `wgmesh-proto` now counts `Heads.record_seqs` and
+  uncounted and a `Signed` in an envelope unbounded. `hopak-proto` now counts `Heads.record_seqs` and
   `Presence.online` on the encoded frame (at most 65,534 each) and holds every `Signed` of an envelope to
   131,200 bytes, by its stated length before decoding and by its encoded length after, because prost merges
   two copies of a field that holds one message into one longer than either (`DESIGN.md` sections 4.2 and
@@ -270,7 +270,7 @@ Closed 2026-11-28: the main session brought `CLAUDE.md`, `SKILL.md` and the skil
 (status, crate map, citations of section 12.1, the `build_netmap` sketches). The dependency audits stay
 in this item, and `references/project.md` points here for them.
 
-- 2026-11-29: `wgmesh-kernel` links `netlink-packet-wireguard` 0.5.1, `netlink-packet-core` 0.9.0,
+- 2026-11-29: `hopak-kernel` links `netlink-packet-wireguard` 0.5.1, `netlink-packet-core` 0.9.0,
   `netlink-packet-generic` 0.5.0, `netlink-sys` 0.9.0 and `rtnetlink` 0.24.0, which bring `netlink-proto`
   0.14.1, `netlink-packet-route` 0.34.0, `nix` 0.31 and the `futures` crates. What a reading of them found:
   - `netlink-packet-wireguard` indexes without a length check in one place: an allowed address whose
@@ -294,11 +294,11 @@ in this item, and `references/project.md` points here for them.
 
 ## #6 Two points of the control protocol that the schemas could not settle
 
-- Found 2026-11-27. Touches `wgmesh-trust`, `wgmesh-core` and `wgmesh-coord`.
+- Found 2026-11-27. Touches `hopak-trust`, `hopak-core` and `hopak-coord`.
 - The hello signature. `DESIGN.md` section 4.2 signs `(coordinator node_id, client node_id, nonce_s, nonce_c,
   binding)` as kind 5, and section 13.1 says that the signing input ends with "the payload". The byte
   encoding of that tuple is not written down anywhere, so two implementations could not agree on it.
-  `wgmesh-proto` carries only the result, `Auth{sig}`.
+  `hopak-proto` carries only the result, `Auth{sig}`.
 - Freshness statements have no head. `Heads` is `roster_serial, roster_hash, record_seqs[]` (section 4.2), so
   neither side of a stream can tell from the heads which freshness statements the other lacks. Section 4.3
   has the server track what each session holds; peer sync has no such memory.
@@ -306,66 +306,66 @@ in this item, and `references/project.md` points here for them.
   layout for the hello's signed bytes with a test vector (section 13.1), and either a head for freshness
   statements, which would be a new field of `Heads`, or the rule by which they are sent without one.
 - 2026-11-27: the hello half is settled. `DESIGN.md` section 13.1 gives the 100 signed bytes and section
-  4.2 the order of the two keys in the binding (decision-log row 44); `wgmesh-trust` builds them as
+  4.2 the order of the two keys in the binding (decision-log row 44); `hopak-trust` builds them as
   `HelloAuth` and pins a vector in `tests/vectors.rs`. The head for freshness statements is still open.
-- 2026-11-29, `wgmesh-core`: the control client (`wgmesh_core::control`, decision-log row 102) sends no
+- 2026-11-29, `hopak-core`: the control client (`hopak_core::control`, decision-log row 102) sends no
   freshness statement, because nothing in the heads says which ones the server lacks; it hands on those the
   server sends. The rule for sending them is still to be written before milestone 5.
 
 ## #7 The join token's `authority_pub` has no stated meaning
 
-- Found 2026-11-27. Touches `wgmesh-proto` (a schema comment), `wgmesh-trust`, and the join path in
-  `wgmesh-core` and the `wgmesh` command line.
+- Found 2026-11-27. Touches `hopak-proto` (a schema comment), `hopak-trust`, and the join path in
+  `hopak-core` and the `hopak` command line.
 - `DESIGN.md` section 3.3 lists `authority_pub` among the token's fields and section 13.1 gives its encoding.
   No section says which authority key it is when the roster lists several, nor what the newcomer checks with
   it: `roster_hash` already pins the first roster the newcomer accepts, and every later roster is judged by
   the `authorities` of the one before it (section 3.2). The schema comment in
-  `crates/wgmesh-proto/proto/wgmesh/v1/objects.proto` said "the first authority's", which the design does
+  `crates/hopak-proto/proto/hopak/v1/objects.proto` said "the first authority's", which the design does
   not say; it now says only what section 3.3 does. `grep -n authority_pub DESIGN.md` shows the three places.
 - A fix needs one sentence in section 3.3: which key `invite` writes into the token (the first in rank, or
   the signer of the roster that holds the invite) and what the newcomer checks with it (that the pinned
-  roster lists it, or that the pinned roster was signed by it). The validation of a token in `wgmesh-trust`
+  roster lists it, or that the pinned roster was signed by it). The validation of a token in `hopak-trust`
   then implements that rule and no other.
-- 2026-11-27: `JoinToken` in `wgmesh-proto` now checks a token's structure (`DESIGN.md` section 13.2). Of
+- 2026-11-27: `JoinToken` in `hopak-proto` now checks a token's structure (`DESIGN.md` section 13.2). Of
   `authority_pub` it checks the form alone, a known type byte and the length; the rule asked for here is
-  still unwritten and stays with `wgmesh-trust`.
+  still unwritten and stays with `hopak-trust`.
 
 Closed 2026-11-27: `DESIGN.md` section 3.3 now says that `authority_pub` is the key that signed the pinned
 roster and that the joiner verifies the roster against it before reading it (decision-log row 48).
-`wgmesh-trust` implements that as `Anchor::PinnedRoster`, built by `Anchor::from_token`. What is left is for
+`hopak-trust` implements that as `Anchor::PinnedRoster`, built by `Anchor::from_token`. What is left is for
 the admin tool: `invite` must write the key it signed the invite's roster with, and hand the coordinator that
 envelope and no other signature of the same payload.
 
 ## #8 Sections 8.2 and 12.2 take a `Roster` without saying whether it is verified
 
-- Found 2026-11-27. Touches `wgmesh-trust`, `wgmesh-policy` and `wgmesh-core`.
-- `DESIGN.md` section 12.1 now gives a signed object three forms, and `wgmesh-proto` defines `Roster`,
+- Found 2026-11-27. Touches `hopak-trust`, `hopak-policy` and `hopak-core`.
+- `DESIGN.md` section 12.1 now gives a signed object three forms, and `hopak-proto` defines `Roster`,
   `NodeRecord` and `FreshnessStmt` as the validated one, which is no proof of a signature. Section 12.2 still
   writes `build_netmap(roster: &Roster, records: &Records, fresh: &[FreshnessStmt], …)` with those bare
   names, and neither it nor section 3.2 names the verified wrapper or says what `Records` holds.
-  `wgmesh-policy` may not depend on `wgmesh-trust`, so `compile(roster: &Roster, …)` of section 8.2 can only
-  take the bare type; `wgmesh-core` can take the wrapper. `grep -n 'roster: &Roster' DESIGN.md` shows both
+  `hopak-policy` may not depend on `hopak-trust`, so `compile(roster: &Roster, …)` of section 8.2 can only
+  take the bare type; `hopak-core` can take the wrapper. `grep -n 'roster: &Roster' DESIGN.md` shows both
   signatures.
-- A fix needs `wgmesh-trust` to name the wrapper when it builds `Signed<T>::verify`, and section 12.2 to
+- A fix needs `hopak-trust` to name the wrapper when it builds `Signed<T>::verify`, and section 12.2 to
   write `build_netmap`, `Records` and whatever else acts on an object's authority against that wrapper.
-- 2026-11-27: the wrapper has its name, `Verified<T>` in `wgmesh-trust`, and section 12.1 says what it
+- 2026-11-27: the wrapper has its name, `Verified<T>` in `hopak-trust`, and section 12.1 says what it
   holds. Section 12.2 still writes `build_netmap` and `Records` with the bare types; that half waits for
   the crate that builds them.
-- 2026-11-27: `wgmesh-trust` now has one type for what `build_netmap` reads: `TrustState` holds the verified
+- 2026-11-27: `hopak-trust` now has one type for what `build_netmap` reads: `TrustState` holds the verified
   roster, the records and the freshness statements, and answers what depends on them (`peer_standing`,
   `spoke_standing`, `freshness`, `next_expiry`); section 12.1 describes it. The signature in section 12.2
   still lists a bare `Roster`, `Records` and `&[FreshnessStmt]`. It can become
-  `build_netmap(state: &TrustState, me: NodeId, wall_now: WallTime)` when `wgmesh-core` builds it; a bare
+  `build_netmap(state: &TrustState, me: NodeId, wall_now: WallTime)` when `hopak-core` builds it; a bare
   `Roster` no longer needs to cross that boundary, and there is no `Records` type.
 
 Closed 2026-11-28: section 12.2 writes `build_netmap(state: &TrustState, me, psks, wall_now)` (decision-log
-row 55), and `wgmesh-core` builds it so. The policy compiler is handed the roster out of the state's
+row 55), and `hopak-core` builds it so. The policy compiler is handed the roster out of the state's
 `Verified<Roster>` inside the builder, the one place that calls it for a node.
 
 ## #9 Three roster rules that one roster cannot show
 
-- Found 2026-11-27. Touches `wgmesh-trust`, `wgmesh-core` and the `wgmesh` command line.
-- The validation in `wgmesh-proto` judges one object at a time (`DESIGN.md` section 13.2). Three rules that
+- Found 2026-11-27. Touches `hopak-trust`, `hopak-core` and the `hopak` command line.
+- The validation in `hopak-proto` judges one object at a time (`DESIGN.md` section 13.2). Three rules that
   the design states or implies need more than that, and no section gives them a home:
   - **Ids across rosters.** Sections 3.6 and 7.1 say a `node_id` is never reused. Inside one roster that
     is checked: a tombstoned id is never live. Nothing says whether a node refuses a successor roster that
@@ -377,9 +377,9 @@ row 55), and `wgmesh-core` builds it so. The policy compiler is handed the roste
     invite may still carry the role. The member entry that replaces it would then make the roster invalid,
     which `confirm` has to find before it signs.
 - A fix needs one sentence for each in `DESIGN.md` (sections 3.2, 10.3 and 3.4), then the checks where they
-  belong: succession in `wgmesh-trust`, the other two in the admin tool, or in the validation of
-  `wgmesh-proto` if the owner wants every node to refuse such a roster.
-- 2026-11-27, with the acceptance rules of `wgmesh-trust`:
+  belong: succession in `hopak-trust`, the other two in the admin tool, or in the validation of
+  `hopak-proto` if the owner wants every node to refuse such a roster.
+- 2026-11-27, with the acceptance rules of `hopak-trust`:
   - **Ids across rosters** are not judged by a node. A node that refused a successor for dropping a
     tombstone or reusing an id would refuse or accept one roster depending on which roster it happened to
     hold, and two nodes would then disagree for good about a roster the owner signed; the step bound exists
@@ -394,12 +394,12 @@ row 55), and `wgmesh-core` builds it so. The policy compiler is handed the roste
 
 ## #10 A node record's validity and sequence number have no ceiling
 
-- Found 2026-11-27, in the review of the validated model. Touches `wgmesh-proto` (a structural rule, if the
-  owner wants one) and `wgmesh-trust` (the record rules).
+- Found 2026-11-27, in the review of the validated model. Touches `hopak-proto` (a structural rule, if the
+  owner wants one) and `hopak-trust` (the record rules).
 - `DESIGN.md` section 3.2 says that a record's `not_after` is 90 days after issue and that its `seq` is the
   larger of the issue time and the last `seq` plus one. Both say what an honest agent writes; no section
   says what a receiver refuses. `NodeRecord::from_payload` accepts any `not_after` later than `issued_at`
-  and any `seq` (section 13.2): the base record of `crates/wgmesh-proto/tests/common/mod.rs` with `seq` and
+  and any `seq` (section 13.2): the base record of `crates/hopak-proto/tests/common/mod.rs` with `seq` and
   `not_after` set to 2^64 - 1 is valid.
 - So one record written under a clock fault, or with a copied identity key, outlives every later one. "An
   old record dies at `not_after`" (section 10.3) bounds nothing for it, no later record of that node can
@@ -407,27 +407,27 @@ row 55), and `wgmesh-core` builds it so. The policy compiler is handed the roste
   step bound for this very reason (section 3.2). The way out today is to revoke the member and let it join
   again under a new node id.
 - A fix needs the owner's decision on two bounds: a longest validity, `not_after - issued_at`, which would be
-  a structural rule of section 13.2 checked in `wgmesh-proto`; and a limit on `seq` or `issued_at` against
+  a structural rule of section 13.2 checked in `hopak-proto`; and a limit on `seq` or `issued_at` against
   the receiver's wall clock or against the record that is replaced, which would be a record rule of section
-  3.2 checked in `wgmesh-trust`.
-- 2026-11-27: `wgmesh-trust` takes a record whatever its dates say, because no acceptance rule reads the
+  3.2 checked in `hopak-trust`.
+- 2026-11-27: `hopak-trust` takes a record whatever its dates say, because no acceptance rule reads the
   clock (`DESIGN.md` section 3.2, decision-log row 51); the ceiling asked for here is still missing. The
   same gap exists for freshness statements: a statement dated in the future vouches for its roster until
   that date and the limit after it, and nothing bounds the date. A witness whose key is stolen can sign
   current statements just as well, so this matters for an honest witness with a wrong clock. A bound would
   be a rule on the statement's `time` against the receiver's clock, and it would be the first acceptance
   rule that reads one.
-- 2026-11-28: the validity half is decided and in `wgmesh-proto`: a record whose `not_after - issued_at`
+- 2026-11-28: the validity half is decided and in `hopak-proto`: a record whose `not_after - issued_at`
   exceeds 90 days is structurally invalid (`DESIGN.md` section 13.2, decision-log row 64;
   `NodeRecord::MAX_VALIDITY_SECS`, `Rule::LongValidity`, tested in
-  `crates/wgmesh-proto/tests/objects.rs`). The record of the second point, with `not_after` 2^64 - 1, is
-  now refused. The bound on `seq` against the record it replaces and the matching rule in `wgmesh-trust`
+  `crates/hopak-proto/tests/objects.rs`). The record of the second point, with `not_after` 2^64 - 1, is
+  now refused. The bound on `seq` against the record it replaces and the matching rule in `hopak-trust`
   are that crate's part.
 Closed 2026-11-28: the owner decided the validity bound and no clock-based rule. A record whose
-`not_after - issued_at` exceeds 90 days is invalid in `wgmesh-proto` (row 64), and `wgmesh-trust` refuses it
+`not_after - issued_at` exceeds 90 days is invalid in `hopak-proto` (row 64), and `hopak-trust` refuses it
 after its signature holds, as `RecordRejection::NotVerified` with the rule, and leaves the state as it was;
 so does the check of an enrolment's first record (`DESIGN.md` section 3.2; tests
-`a_record_valid_for_longer_than_ninety_days_is_refused` in `crates/wgmesh-trust/tests/record_rules.rs`
+`a_record_valid_for_longer_than_ninety_days_is_refused` in `crates/hopak-trust/tests/record_rules.rs`
 and `a_first_record_valid_for_longer_than_a_record_may_be_is_refused` in `tests/enrolment.rs`). No ceiling
 on `seq` was added: a record with a very high `seq` now lapses within 90 days but still sets the floor for
 its node, which then needs revocation and a new join, as before. The freshness statement's `time` stays
@@ -435,12 +435,12 @@ unbounded for the same reason, no acceptance rule reads the clock.
 
 ## #11 A verified roster whose policy cannot be used: what a node does is not written down
 
-- Found 2026-11-27. Touches `wgmesh-core` (the netmap builder), the agent, the engine and `wgmesh admin`.
+- Found 2026-11-27. Touches `hopak-core` (the netmap builder), the agent, the engine and `hopak admin`.
 - `compile` (`DESIGN.md` section 8.2) fails as a whole when the policy text of a roster does not parse, is of
-  a later `version`, or names what the roster does not hold, and `wgmesh-policy` gives every node the same
+  a later `version`, or names what the roster does not hold, and `hopak-policy` gives every node the same
   `PolicyError` for the same roster. No section says what a node does then. The test
   `a_policy_that_does_not_parse_is_the_same_error_for_every_node` in
-  `crates/wgmesh-policy/tests/compile.rs` shows the error; three answers are possible, and each has a price:
+  `crates/hopak-policy/tests/compile.rs` shows the error; three answers are possible, and each has a price:
   - keep the peer set and the filter of the last roster, as for an unknown roster `format` (section 3.2):
     a member that the new roster revokes stays;
   - apply the new membership with a filter that denies everything: a typing error cuts a healthy mesh;
@@ -451,26 +451,26 @@ unbounded for the same reason, no acceptance rule reads the clock.
   names the entry. Whether `revoke` may edit the text itself is open. A later policy `version` under roster
   format 1 would stop every older node in the same way, which section 15.3 does not cover.
 - A fix needs a paragraph in sections 8.2 and 3.2 for the node and one in section 4.6 for the admin
-  commands, then the behaviour in `wgmesh-core` and in the admin tool.
+  commands, then the behaviour in `hopak-core` and in the admin tool.
 - 2026-11-28: the node's half has an answer, which the netmap builder needed: the roster is applied, and
   the node enforces the policy without a rule, so it allows no flow and keeps relays, the coordinator host
   and gateways as peers (`DESIGN.md` section 8.2, decision-log row 57). `Netmap::policy` carries the
   compiler's error; the test
   `a_policy_that_cannot_be_used_leaves_the_peers_that_need_no_flow_and_allows_nothing` in
-  `crates/wgmesh-core/tests/netmap.rs` shows it. It is the second of the three answers above, with its
+  `crates/hopak-core/tests/netmap.rs` shows it. It is the second of the three answers above, with its
   price: a typing error that reaches a signed roster cuts every flow of the mesh until the next roster. The
   owner may still choose otherwise. The admin tool's half is open: nothing yet keeps such a roster from
   being signed, and a later policy `version` would cut older nodes down in the same way.
 
 ## #12 The filter of section 8.3 does not yet use everything a compiled policy carries
 
-- Found 2026-11-27. Touches `wgmesh-host` (the nft text), `wgmesh-engine` (the iOS filter) and
-  `wgmesh-policy`.
+- Found 2026-11-27. Touches `hopak-host` (the nft text), `hopak-engine` (the iOS filter) and
+  `hopak-policy`.
 - `Compiled` (`DESIGN.md` section 8.2) carries what the policy allows. The outline of the Linux table in
   section 8.3 and the description of the engine's filter leave four points open:
   - **Two directions without a rule.** `forward` lists `ForwardDirection::SpokeToSpoke` (in and out on
-    `wgm-gw0`) and `ForwardDirection::GatewayToSpoke` (the gateway's own packets, leaving on `wgm-gw0`).
-    The outline accepts "wgm-gw0 to wgm0 and back" only, and its output chain covers `wgm0` only. As
+    `hpk-gw0`) and `ForwardDirection::GatewayToSpoke` (the gateway's own packets, leaving on `hpk-gw0`).
+    The outline accepts "hpk-gw0 to hpk0 and back" only, and its output chain covers `hpk0` only. As
     outlined, the first is dropped whatever the policy says and the second passes whatever the policy
     says: a gateway's local processes reach a spoke that no rule lets the gateway reach.
   - **What `icmp` opens.** The policy language says ICMP and ICMPv6. Which message types may start a flow,
@@ -485,8 +485,8 @@ unbounded for the same reason, no acceptance rule reads the clock.
     relay fleet (shape 3) needs a shorter form.
 - A fix needs the table outline of section 8.3 extended for the two directions, one sentence on ICMP types
   in section 8.1, and a decision on the implicit rules, before the filter generator is built.
-- 2026-11-27, from the review of `wgmesh-policy`: what `compile` costs, measured once on the development
-  machine with an optimised build. It touches `wgmesh-core` too, whose netmap builder calls it.
+- 2026-11-27, from the review of `hopak-policy`: what `compile` costs, measured once on the development
+  machine with an optimised build. It touches `hopak-core` too, whose netmap builder calls it.
   - 250 ends (200 members, 50 spokes behind one gateway) under the policy of `init`: 0.04 ms for an ordinary
     node, 4 ms for a node that is relay and gateway, 10 ms for `Reachability::of`.
   - A roster near its size limit, 900 members and 100 spokes with 1 000 rules of one name each (110 KiB):
@@ -500,7 +500,7 @@ unbounded for the same reason, no acceptance rule reads the clock.
     reads no clock, so the builder compiles once for each roster and applies `Compiled::without` at each
     rebuild. For a large mesh, each rule is resolved once to the ends it selects, so that the work follows
     the flows that exist and not every pair. Rules whose port sets are equal share one set.
-- 2026-11-28: the first of those three is done. `NetmapBuilder` of `wgmesh-core` keeps the compiled policy
+- 2026-11-28: the first of those three is done. `NetmapBuilder` of `hopak-core` keeps the compiled policy
   of the roster it last saw, by the roster's hash, and applies `Compiled::without` to a copy at each
   build; `build_netmap` is the same thing with a builder that is thrown away. The copy is still the whole
   value, 31 000 pairs on the relay of a 250-node mesh. For the filter generator: the netmap marks an invite
@@ -508,7 +508,7 @@ unbounded for the same reason, no acceptance rule reads the clock.
   The outline of section 8.3 has no forward rule for an introducer that is not the coordinator host, which
   forwards between an invite's transport address and the coordinator host's (section 3.3); the generator
   has to add it from the invite peer and the peer with the coordinator role.
-- 2026-11-28, `wgmesh-policy`: three of the four points and the rest of the cost are settled.
+- 2026-11-28, `hopak-policy`: three of the four points and the rest of the cost are settled.
   - **ICMP** lets an echo request start a flow and nothing else, ICMP type 8 and ICMPv6 type 128
     (`DESIGN.md` section 8.1, decision-log row 72). `Ports::icmp_messages` gives the types, from
     `IcmpMessage`, for both filters.
@@ -516,7 +516,7 @@ unbounded for the same reason, no acceptance rule reads the clock.
     (TCP and UDP, under the roster's control and sync ports) to spokes before the `[[allow]]` tables, and
     such a failure is `Cause::Implicit`, whose message names the implicit rule (row 73;
     `a_spoke_never_reaches_the_dns_or_agent_ports_of_a_node_and_the_failure_names_the_implicit_rule` in
-    `crates/wgmesh-policy/tests/check.rs`). The ports are written in `check.rs` from the outline of section
+    `crates/hopak-policy/tests/check.rs`). The ports are written in `check.rs` from the outline of section
     8.3; once the filter generator exists, the two should read one list. Two parts of the outline the
     runner still leaves to the rules: from a node, the input chain also drops port 53 and the agents' ports
     other than its own channel, and it accepts echo requests from visible peers whatever the rules say.
@@ -527,15 +527,15 @@ unbounded for the same reason, no acceptance rule reads the clock.
     on such a relay, and the reachability several GB). Two unit tests in `src/compile.rs` hold the work under
     bounds counted in steps. Open: the two directions without a rule, and the shorter form of
     `relay_pairs` for a relay fleet.
-- 2026-11-29, `wgmesh-host` (the filter generator of M1):
+- 2026-11-29, `hopak-host` (the filter generator of M1):
   - **The two directions** are settled (`DESIGN.md` section 8.3, decision-log row 86). A gateway's output
-    chain filters what leaves on `wgm-gw0`: the reply direction, the compiled `GatewayToSpoke` rules, then a
-    drop. `SpokeToSpoke` rules stand in `forward`, in and out on `wgm-gw0`. Both are in the snapshots under
-    `crates/wgmesh-host/tests/snapshots/`; the forward chain sees no packet in M1, where nothing forwards.
+    chain filters what leaves on `hpk-gw0`: the reply direction, the compiled `GatewayToSpoke` rules, then a
+    drop. `SpokeToSpoke` rules stand in `forward`, in and out on `hpk-gw0`. Both are in the snapshots under
+    `crates/hopak-host/tests/snapshots/`; the forward chain sees no packet in M1, where nothing forwards.
   - **One list of the implicit ports.** The generator closes 53, the control port, 8766 and the sync port
-    (`crates/wgmesh-host/src/filter.rs`, from `FilterParams`), and `check.rs` of `wgmesh-policy` writes the
+    (`crates/hopak-host/src/filter.rs`, from `FilterParams`), and `check.rs` of `hopak-policy` writes the
     same four from the roster. Still two lists: one of them should read the other's, which needs a home both
-    crates can depend on (`wgmesh-proto`, beside `inband::PORT`). Open.
+    crates can depend on (`hopak-proto`, beside `inband::PORT`). Open.
   - **What the test runner still leaves to the rules** (the input chain's drop of the agents' ports from
     nodes other than through their own channel, and the echo requests from visible peers): unchanged, open.
   - **The introducer's forward rule** for an invite on a relay that is not the coordinator host: not
@@ -545,36 +545,36 @@ unbounded for the same reason, no acceptance rule reads the clock.
 
 ## #13 The fingerprint that the owner compares at enrolment has no definition
 
-- Found 2026-11-27. Touches `wgmesh-trust`, the join path in `wgmesh-core` and the `wgmesh` command line.
+- Found 2026-11-27. Touches `hopak-trust`, the join path in `hopak-core` and the `hopak` command line.
 - `DESIGN.md` section 3.4 has `join` print "the identity fingerprint" and the waiting CLI show it, and the
   owner's comparison of the two is the gate of enrolment (decision-log row 9). No section says what that
   fingerprint is: over which bytes, how long, in what spelling. The one fingerprint the design defines
-  (section 12.1) is the four bytes that a secret's `Debug` prints, which `wgmesh-trust` implements as
+  (section 12.1) is the four bytes that a secret's `Debug` prints, which `hopak-trust` implements as
   `Fingerprint`. Four bytes cannot be the gate: whoever holds a photographed token can try keys until one
   matches a given 32-bit value, in minutes. Section 12.1 and the type's documentation now say that the two
   are different things. `grep -n fingerprint DESIGN.md` shows the places.
 - A fix needs one sentence in section 3.4 and one in section 13.1: the hash input (the identity key in its
   wire form, and whether the mesh id and the node id are bound in), its length, and the spelling the owner
-  reads. Then a function in `wgmesh-trust` beside `Fingerprint`, with a test vector.
+  reads. Then a function in `hopak-trust` beside `Fingerprint`, with a test vector.
 Closed 2026-11-28: the enrolment fingerprint is the first 16 bytes of SHA-256 over
-`wgmesh/v1/enrol-fp`, the mesh id, the node id (2 bytes, big-endian) and the identity key as it travels,
+`hopak/v1/enrol-fp`, the mesh id, the node id (2 bytes, big-endian) and the identity key as it travels,
 shown in RFC 4648 base32, upper case, unpadded, in groups of four (`DESIGN.md` sections 3.4 and 13.1,
-decision-log row 70). `wgmesh_trust::EnrolFingerprint` computes it; the vector in
-`crates/wgmesh-trust/tests/vectors.rs` comes from `tests/vectors/generate.py` (Python's `hashlib` and
-`base64`). `wgmesh join` and the waiting `wgmesh admin` are to print it when they exist.
+decision-log row 70). `hopak_trust::EnrolFingerprint` computes it; the vector in
+`crates/hopak-trust/tests/vectors.rs` comes from `tests/vectors/generate.py` (Python's `hashlib` and
+`base64`). `hopak join` and the waiting `hopak admin` are to print it when they exist.
 
 ## #14 One signing key type for three roles, where the working agreement keeps the authority key out of the daemons
 
-- Found 2026-11-27, in the review of the keys and signatures of `wgmesh-trust`. Touches `wgmesh-trust`, the
-  agent, the coordinator and the `wgmesh` command line.
-- `DESIGN.md` section 12.1 names one signing key type, `SigSecretKey`, and `wgmesh-trust` builds it so: an
+- Found 2026-11-27, in the review of the keys and signatures of `hopak-trust`. Touches `hopak-trust`, the
+  agent, the coordinator and the `hopak` command line.
+- `DESIGN.md` section 12.1 names one signing key type, `SigSecretKey`, and `hopak-trust` builds it so: an
   authority key, an identity key and an invite credential key are the same type, and
   `SigSecretKey::sign<T>` signs any of the four objects with any of them. The rust-dev skill
   (`references/architecture.md` section 9) says that signing with the authority key happens in the
-  `wgmesh admin` process only, "so no library function reachable from `wgmeshd` or `wgmesh-coord` takes
+  `hopak admin` process only, "so no library function reachable from `hopakd` or `hopak-coord` takes
   it". With one type that sentence cannot be checked: every function that takes a `&SigSecretKey` takes
   what may be an authority key, and an agent that holds its identity key can call `sign` on a roster.
-  `grep -n 'pub fn sign' crates/wgmesh-trust/src/*.rs` shows the two entry points.
+  `grep -n 'pub fn sign' crates/hopak-trust/src/*.rs` shows the two entry points.
 - Nothing is broken by it. A roster signed by a key that is no authority is refused by every verifier, and
   the daemons never read the authority key file (section 4.6). What is missing is the second line of
   defence the working agreement describes, a daemon that cannot sign a roster even by mistake.
@@ -587,13 +587,13 @@ Closed 2026-11-28: a key type per role (`DESIGN.md` section 12.1, decision-log r
 `AuthoritySecretKey::sign` takes a `Roster` and nothing else, `IdentitySecretKey::sign` a `NodeRecord` or a
 `FreshnessStmt` (the sealed trait `IdentitySigned`) and `sign_hello`, `CredentialSecretKey::sign` a
 `Redemption` and `sign_hello`; `InviteSeed::credential_key` gives the third. `SigSecretKey` is gone. Two
-`compile_fail` doctests in `crates/wgmesh-trust/src/keys.rs` pin that an identity key cannot sign a roster
-and a credential key cannot sign a record. The test fixtures of `wgmesh-core` follow.
+`compile_fail` doctests in `crates/hopak-trust/src/keys.rs` pin that an identity key cannot sign a roster
+and a credential key cannot sign a record. The test fixtures of `hopak-core` follow.
 
 ## #15 Two rosters with one serial: what a node says in its heads, and what the coordinator stores
 
-- Found 2026-11-27. Touches `wgmesh-core` (the control client, peer sync, the `Head` gossip) and
-  `wgmesh-coord` (the store and its compare-and-swap).
+- Found 2026-11-27. Touches `hopak-core` (the control client, peer sync, the `Head` gossip) and
+  `hopak-coord` (the store and its compare-and-swap).
 - `DESIGN.md` section 3.2 has a node hold several rosters of one serial when one authority signed them, and
   `TrustState` does so, up to four. `Heads`, the in-band `Head` and a freshness statement each carry one
   serial and one hash (sections 13.2 to 13.4). `TrustState::hash` gives the lowest hash; nothing says that
@@ -605,7 +605,7 @@ and a credential key cannot sign a record. The test fixtures of `wgmesh-core` fo
   roster", so a coordinator can neither hold nor forward the second one.
   `TrustState::rosters_since(serial)` serves every roster of the serial asked for, so a node that is asked
   can answer; the test `at_one_serial_and_one_rank_the_node_acts_on_what_both_rosters_hold` in
-  `crates/wgmesh-trust/tests/roster_rules.rs` shows the state the two nodes should both reach.
+  `crates/hopak-trust/tests/roster_rules.rs` shows the state the two nodes should both reach.
 - A fix needs a sentence in sections 4.3 and 10.3 on the head of a node in that state (the lowest hash
   alone, or a mark that there is more than one), the rule that a sync from the serial held always sends
   every roster of that serial, and a decision on whether the coordinator stores a second roster of a
@@ -616,26 +616,26 @@ and a credential key cannot sign a record. The test fixtures of `wgmesh-core` fo
   key that signed the roster it pins (section 3.3), and a newcomer refuses that roster under any other
   signature with `RosterRejection::UnknownSigner`. Whoever serves newcomers has to keep the envelope the
   token was made for, as the closing note of #7 asks of the coordinator.
-- 2026-11-29, `wgmesh-core`: the control client's heads name the lowest hash (`TrustState::hash`), and it
+- 2026-11-29, `hopak-core`: the control client's heads name the lowest hash (`TrustState::hash`), and it
   sends a server every roster at or above the server's serial whose hash the server's heads do not name,
   so a rival of the serial the server holds goes out
   (`a_second_roster_of_the_servers_serial_goes_out_although_the_serials_are_equal` in
-  `crates/wgmesh-core/tests/control.rs`). What the coordinator does with it, and the in-band `Head`, stay
+  `crates/hopak-core/tests/control.rs`). What the coordinator does with it, and the in-band `Head`, stay
   open.
 
 ## #16 A node record with a `cap` below the roster's `min_cap` has no stated effect
 
-- Found 2026-11-27. Touches `wgmesh-trust` and `wgmesh-core`.
+- Found 2026-11-27. Touches `hopak-trust` and `hopak-core`.
 - `DESIGN.md` section 13.2 makes `min_cap` owner-signed, "so the coordinator can neither lock a client out
-  nor force a downgrade", section 3.2 has `wgmesh admin` refuse to sign what needs more than the lowest
+  nor force a downgrade", section 3.2 has `hopak admin` refuse to sign what needs more than the lowest
   `cap` among live records, and `NoticeCode` has `upgrade required`. No section says what a node does with
   the record of a member whose `cap` is below `min_cap`: take it and keep the peer, take it and drop the
   peer, or refuse it. `TrustState::apply_record` takes it and `TrustState::peer_standing` does not look at
-  `cap`; `grep -n min_cap crates/wgmesh-trust/src` finds nothing.
+  `cap`; `grep -n min_cap crates/hopak-trust/src` finds nothing.
 - A fix needs one sentence in section 3.2 or 13.2. If the peer is to be dropped, `PeerDrop` gains a variant
   and `peer_standing` the comparison; if the record is to be refused, a roster that raises `min_cap` drops
   records as one that raises `min_record_seq` does.
-- 2026-11-28, `wgmesh-core`: the netmap marks the peer entry of such a member
+- 2026-11-28, `hopak-core`: the netmap marks the peer entry of such a member
   (`MemberPeer::upgrade_required`, from `TrustState::upgrade_required`) and keeps it (`DESIGN.md` sections 3.2
   and 12.2; test `a_member_whose_record_is_below_the_min_cap_stays_a_peer_marked_for_an_upgrade`). `status`
   reads the full list from the state, since a member that is no peer of the node is in no netmap.
@@ -643,12 +643,12 @@ Closed 2026-11-28: the record is taken and the peer kept; `TrustState::upgrade_r
 `Alarm::UpgradeRequired { node, cap, min_cap }` for each member in force whose record is below `min_cap`,
 for `status` (`DESIGN.md` section 3.2, decision-log row 68; test
 `a_record_below_the_min_cap_of_the_roster_is_taken_and_reported_as_upgrade_required`). The netmap of
-`wgmesh-core` marks the member's peer entry (the note above).
+`hopak-core` marks the member's peer entry (the note above).
 
 ## #17 A node record that a roster change cost leaves no floor behind
 
-- Found 2026-11-28, in the review of the trust rules. Touches `wgmesh-trust` and, for what a fix stores,
-  `wgmesh-core` (the cache).
+- Found 2026-11-28, in the review of the trust rules. Touches `hopak-trust` and, for what a fix stores,
+  `hopak-core` (the cache).
 - `DESIGN.md` section 3.2 has a node drop a record at once when the roster in force no longer admits it,
   and section 10.3 item 6 says that a lower record `seq` is rejected. The two do not hold together.
   `TrustState` is the objects it holds and nothing else (section 4.4), so a dropped record takes its `seq`
@@ -659,7 +659,7 @@ for `status` (`DESIGN.md` section 3.2, decision-log row 68; test
   coordinator for one, can then put the node's earlier WireGuard key and endpoints back into force at a
   node until that node syncs with a peer that holds the newer record. The test
   `a_record_dropped_with_a_contested_serial_leaves_no_floor_for_its_sequence_number` in
-  `crates/wgmesh-trust/tests/record_rules.rs` shows it.
+  `crates/hopak-trust/tests/record_rules.rs` shows it.
 - A fix needs the owner's decision between two things that decision-log row 52 weighed only in part: keep a
   record that is not in force (held, saved to the cache, hidden from `record` and `peer_standing`) so that
   its `seq` stays the floor, or accept the window and say so in section 10.3. A floor kept beside the
@@ -677,7 +677,7 @@ next sync brings it back, as before. The pinned test became
 
 ## #18 A second-rank authority can make every node keep every roster it signs
 
-- Found 2026-11-28, in the review of the trust rules. Touches `wgmesh-trust` and `wgmesh-core` (the cache,
+- Found 2026-11-28, in the review of the trust rules. Touches `hopak-trust` and `hopak-core` (the cache,
   and sync, which sends the path in frames of 256 KiB).
 - A node keeps a roster on the path when the last roster kept lies more than 2^32 serials below the
   successor (`DESIGN.md` section 3.2, decision-log row 50), and the path is never pruned. A successor may
@@ -687,7 +687,7 @@ next sync brings it back, as before. The pinned test became
   authorities, six rosters signed by the second one at serials 1 + n * 2^32 leave all seven in
   `TrustState::rosters_since(0)`, as the test
   `every_successor_that_steps_by_the_whole_bound_leaves_a_bridge_behind` in
-  `crates/wgmesh-trust/tests/roster_rules.rs` shows. Each may take 128 KiB in memory and in the cache of
+  `crates/hopak-trust/tests/roster_rules.rs` shows. Each may take 128 KiB in memory and in the cache of
   every node, for good, and retiring the key removes none of them. An authority key is trusted with
   membership, so this adds no power over the mesh; what it adds is growth that the owner cannot undo, from
   a key that section 3.6 means to be retirable.
@@ -701,7 +701,7 @@ bridges re-joins or syncs from a peer that holds the path (`DESIGN.md` sections 
 
 ## #19 An invite peer goes with its roster entry, not 60 s after the member roster
 
-- Found 2026-11-28. Touches `wgmesh-core` (the netmap, the path manager, the join flow) and the agent.
+- Found 2026-11-28. Touches `hopak-core` (the netmap, the path manager, the join flow) and the agent.
 - `DESIGN.md` section 3.4 has the hub remove the invite peer "at `not_after`, or 60 s after the member
   roster", so that the newcomer still receives, over its invite session, the roster that makes it a
   member. The netmap is a function of the state and the clock (section 12.2): once the member roster is in
@@ -709,7 +709,7 @@ bridges re-joins or syncs from a peer that holds the path (`DESIGN.md` sections 
   kept in the device either. The member's entry allows the app addresses that the invite's entry allowed,
   one address is on one peer at a time, and the differ removes the invite peer before it creates the
   member (`an_invite_that_became_a_member_gives_up_its_addresses_before_the_member_takes_them` in
-  `crates/wgmesh-core/tests/diff.rs`).
+  `crates/hopak-core/tests/diff.rs`).
 - Enrolment still completes, by the sentence that follows in section 3.4: "a newcomer whose invite session
   ends tries its mesh key". The newcomer's first record reached the coordinator with its `Enrol`, so the
   hub holds a peer for the mesh key as soon as the member roster is in force, and the newcomer fetches that
@@ -721,26 +721,26 @@ bridges re-joins or syncs from a peer that holds the path (`DESIGN.md` sections 
 - 2026-11-29: decided in `DESIGN.md` section 3.4, decision-log row 103: the 60 s is dropped, the enrolment
   stream pings every 2 s and ends after 8 s of silence, and the newcomer then tries its mesh key. The
   coordinator stores the redemption's record as the node's record once a member roster lists it. The code
-  follows in M2 (`wgmesh-core` control client, `wgmesh-coord`, `bin/wgmeshd`).
+  follows in M2 (`hopak-core` control client, `hopak-coord`, `bin/hopakd`).
 
 ## #20 Who is a peer under a policy that cannot be used is written down in two crates
 
-- Found 2026-11-28. Touches `wgmesh-policy` and `wgmesh-core`.
+- Found 2026-11-28. Touches `hopak-policy` and `hopak-core`.
 - Under a policy that cannot be used a node keeps the peers that need no flow (`DESIGN.md` section 8.2).
-  That is the rule of section 8.3 for relays, the coordinator host and gateways, which `wgmesh-policy`
+  That is the rule of section 8.3 for relays, the coordinator host and gateways, which `hopak-policy`
   holds as `Who::is_always_visible` and applies in `compile`. `compile` returns no value at all for such a
-  policy, and `Compiled` has no other constructor, so `wgmesh-core` holds the rule a second time, as
-  `peers_with_everyone` in `crates/wgmesh-core/src/netmap/build.rs`. The test
+  policy, and `Compiled` has no other constructor, so `hopak-core` holds the rule a second time, as
+  `peers_with_everyone` in `crates/hopak-core/src/netmap/build.rs`. The test
   `the_peers_under_an_unusable_policy_are_those_of_a_policy_without_a_rule` in
-  `crates/wgmesh-core/tests/netmap.rs` compares the two for the fixture mesh; nothing else keeps them
+  `crates/hopak-core/tests/netmap.rs` compares the two for the fixture mesh; nothing else keeps them
   equal when a role is added.
-- A fix needs `wgmesh-policy` to give the compiled value of a policy without a rule for any roster, for
+- A fix needs `hopak-policy` to give the compiled value of a policy without a rule for any roster, for
   example `Compiled::without_rules(roster, me)`, which fails only for a node that is no member. The builder
   then uses that value where it now keeps the error beside its own rule, and `Netmap::policy` can give the
   value and the fault together.
-- 2026-11-28, from the integration review: the rule is written once now. `wgmesh-policy` exports
+- 2026-11-28, from the integration review: the rule is written once now. `hopak-policy` exports
   `peers_with_everyone(roles)`, its compiler applies it for `Compiled::visible`, and the netmap builder
-  calls it for the peers under a policy that cannot be used; the copy in `wgmesh-core` is gone. The other
+  calls it for the peers under a policy that cannot be used; the copy in `hopak-core` is gone. The other
   half of the fix above is open, and it is more than tidiness. `DESIGN.md` section 8.2 says that such a
   node "enforces the text without a rule", and for a relay the netmap does not: under the text
   `version = 1`, which has no rule, `compile` gives the relay of the fixture mesh seven `relay_pairs`, each
@@ -751,13 +751,13 @@ bridges re-joins or syncs from a peer that holds the path (`DESIGN.md` sections 
   peer sync. Section 8.2 now names the gap. The constructor needs an error type of its own, or the builder
   a place to put three variants that cannot occur: a compilation without rules fails only for a node that
   is no member and for an address the plan lacks, and `PolicyError` has three variants more.
-- 2026-11-28, `wgmesh-policy`: the constructor exists. `Compiled::without_rules(roster, me)` gives the value
+- 2026-11-28, `hopak-policy`: the constructor exists. `Compiled::without_rules(roster, me)` gives the value
   of the text `version = 1` for any roster without reading its text, relay pairs included, and fails with
   `WithoutRulesError` (`NotAMember`, `Address`), which turns into the `PolicyError` of the same name
   (`DESIGN.md` section 8.2, decision-log row 74). The tests
   `without_rules_is_the_value_of_the_text_without_a_rule_for_every_node` in
-  `crates/wgmesh-policy/tests/compile.rs` and `without_rules_is_the_compiled_text_without_a_rule` in
-  `tests/differential.rs` compare it with `compile`. Open: the netmap builder of `wgmesh-core` still keeps
+  `crates/hopak-policy/tests/compile.rs` and `without_rules_is_the_compiled_text_without_a_rule` in
+  `tests/differential.rs` compare it with `compile`. Open: the netmap builder of `hopak-core` still keeps
   the error alone; it should put this value beside the error.
 Closed 2026-11-28: the netmap builder enforces `Compiled::without_rules` under a text that cannot be used,
 so a relay keeps its relay pairs, and `Netmap::policy` gives the value and the fault together
@@ -765,12 +765,12 @@ so a relay keeps its relay pairs, and `Netmap::policy` gives the value and the f
 `a_relay_under_an_unusable_policy_keeps_the_pairs_that_hold_infrastructure` and
 `an_unusable_policy_is_enforced_as_the_text_without_a_rule` (which replaces
 `the_peers_under_an_unusable_policy_are_those_of_a_policy_without_a_rule`) in
-`crates/wgmesh-core/tests/netmap.rs`.
+`crates/hopak-core/tests/netmap.rs`.
 
 ## #21 A failed `apply` leaves a device that no later difference repairs
 
-- Found 2026-11-28, by the review of the differ. Touches `wgmesh-core` (the path manager and the driver
-  rules), `wgmesh-kernel`, `wgmesh-engine` and `wgmesh-sim`.
+- Found 2026-11-28, by the review of the differ. Touches `hopak-core` (the path manager and the driver
+  rules), `hopak-kernel`, `hopak-engine` and `hopak-sim`.
 - `diff(dev, old, new)` gives the operations for a device that holds `old` (`DESIGN.md` section 12.2). The
   driver rules of the same section say that a failed backend operation is not reported, because "the next
   snapshot and the probe timeout show it", and the port does not promise whether a list that failed was
@@ -780,11 +780,11 @@ so a relay keeps its relay pairs, and `Netmap::policy` gives the value and the f
   and every later `diff` starts from a state the device is not in. A `Remove` that was lost keeps a
   revoked member or a lapsed spoke as a peer until the agent restarts, since a kernel peer has no expiry
   of its own (section 3.6); an `Upsert` that was lost leaves addresses on the wrong peer or on none. No
-  test shows it: the model device of `crates/wgmesh-core/tests/common/model.rs` never fails on its own, and
+  test shows it: the model device of `crates/hopak-core/tests/common/model.rs` never fails on its own, and
   `grep -n "is not reported" DESIGN.md` shows the rule.
 - Open beside it: whether a `SetKeepalive`, `SetEndpoint` or `SetEndpointIf` for a peer the device does
   not hold makes the list fail. The port says that it changes nothing and creates no peer (section 5.2,
-  decision-log row 62), and `a_set_operation_creates_no_peer` in `crates/wgmesh-core/tests/diff.rs` is that
+  decision-log row 62), and `a_set_operation_creates_no_peer` in `crates/hopak-core/tests/diff.rs` is that
   case for any backend. The test model refuses the operation (`ModelError::NoPeer`); a backend that passes
   over it in silence meets the port as well, and the two then differ in what they do with the rest of the
   list.
@@ -794,12 +794,12 @@ so a relay keeps its relay pairs, and `Netmap::policy` gives the value and the f
   error. Then a model backend that can fail, for the tests of the path manager and for the simulator.
 Closed 2026-11-28: after an `apply` that failed the device is unknown and is brought back from a
 snapshot with `prune`, the shrinking `Upsert` of every peer that may hold an address another peer is to get,
-and `diff(dev, None, netmap)`; `prune` runs on every snapshot. `DeviceSync` of `wgmesh-core` holds the rule
+and `diff(dev, None, netmap)`; `prune` runs on every snapshot. `DeviceSync` of `hopak-core` holds the rule
 for every driver (`DESIGN.md` sections 5.2 and 12.2, decision-log row 76). The shrinking part goes beyond the
 answer above: on a backend that takes no prefix from another peer, `prune` and `diff(dev, None, netmap)`
 alone are refused for an address a later peer still holds, on every retry
 (`the_restart_list_alone_would_put_an_address_on_two_peers_where_the_shrinking_part_does_not` in
-`crates/wgmesh-core/tests/sync.rs`). The model device can fail an `apply` after part of a list, in an unknown
+`crates/hopak-core/tests/sync.rs`). The model device can fail an `apply` after part of a list, in an unknown
 part of it, or lose one operation without an error (`Fault` in `tests/common/model.rs`), and the property
 `a_device_kept_by_its_record_holds_the_netmap_after_every_apply_that_succeeds` in `tests/properties.rs`
 checks that the device holds the netmap after every `apply` that succeeds and that the model never refuses
@@ -808,7 +808,7 @@ peer, and `DeviceSync` recovers either way, since any error makes the device unk
 
 ## #22 Two rosters of one serial that differ in the hub's entry cut every node off from the hub
 
-- Found 2026-11-28, by the integration review. Touches `wgmesh-trust` (what is in force), `wgmesh-core`
+- Found 2026-11-28, by the integration review. Touches `hopak-trust` (what is in force), `hopak-core`
   (the netmap and the driver rules) and `DESIGN.md` section 3.2.
 - While a node holds two rosters of one serial from one signer, a member is in force only if both hold it
   with every field equal (section 3.2, decision-log row 49), and the netmap builder gives a peer entry to
@@ -821,7 +821,7 @@ peer, and `DeviceSync` recovers either way, since any error makes the device unk
   section 3.2 says; but the next roster is signed on the authority machine, which in shape 1 is the hub,
   and a node behind NAT whose only static peer was the hub holds nobody to hear it from. The test
   `a_hub_that_two_rosters_of_one_serial_disagree_about_is_no_peer_of_any_node` in
-  `crates/wgmesh-core/tests/netmap.rs` shows the state.
+  `crates/hopak-core/tests/netmap.rs` shows the state.
 - Only the holder of an authority key can bring this about, and that holder can revoke every member
   outright, so a thief gains nothing by it. The honest way into it is the one section 3.2 names, a
   restored backup: an authority machine restored to before its last edit signs that serial again, with
@@ -836,17 +836,17 @@ peer, and `DeviceSync` recovers either way, since any error makes the device unk
   peer restricted to the control and sync ports, on the last key known for it, as for an expired record;
   and the error says which of its two cases it is. `TrustState::peer_standing` and the builder follow,
   and the pinned test changes.
-- 2026-11-28, the `wgmesh-trust` half (`DESIGN.md` section 3.2, decision-log row 69): a member that
+- 2026-11-28, the `hopak-trust` half (`DESIGN.md` section 3.2, decision-log row 69): a member that
   every roster of the contested serial lists with the relay or the coordinator role and one identity key is
   a contested host. Its record stays in force (`TrustState::record`), `TrustState::peer_standing` gives
   `PeerStanding::ControlOnly` for it and, in the other direction, for every member it asks about, and
   `TrustState::contested_host(node)` gives its entry, which `members()` leaves out. A contested member that
   is no such host gets `PeerDrop::Contested` instead of `PeerDrop::NotAMember`, and
   `TrustState::withheld` tells a node whose own entry is contested from a revoked one. Open: the netmap
-  builder of `wgmesh-core` still iterates `members()` only, so the pinned test
+  builder of `hopak-core` still iterates `members()` only, so the pinned test
   `a_hub_that_two_rosters_of_one_serial_disagree_about_is_no_peer_of_any_node` passes unchanged; the
   builder, `NetmapError` and the driver rule of section 12.2 are the core half.
-Closed 2026-11-28, the `wgmesh-core` half: every node holds a contested host as a peer restricted to the
+Closed 2026-11-28, the `hopak-core` half: every node holds a contested host as a peer restricted to the
 control and sync ports on its last known key, and the host keeps its netmap with every member restricted in
 turn; its spokes stay withheld. `NetmapError::Contested` is the error of a node whose own entry is contested
 and that is no such host, and `NotAMember` that of a node no roster lists. Driver rule in section 12.2: on
@@ -859,8 +859,8 @@ hash: a member that only another roster of the serial lists is not in it, and is
 
 ## #23 The netmap does not carry what three later parts need from the signed state
 
-- Found 2026-11-28, by the integration review. Touches `wgmesh-core` (the netmap, the path manager, the
-  control client, the DNS codec) and `wgmesh-host`.
+- Found 2026-11-28, by the integration review. Touches `hopak-core` (the netmap, the path manager, the
+  control client, the DNS codec) and `hopak-host`.
 - By `DESIGN.md` section 12.2 the path manager is handed the netmap (`Event::Netmap`) and nothing else of
   the signed state. `Netmap` and `MemberPeer` hold what the builder needed for peers, addresses and
   routes. They do not hold:
@@ -870,59 +870,59 @@ hash: a member that only another roster of the serial lists is not in it, and is
     which the filter generator, the control client and a `DeviceSpec` need;
   - the DNS suffix and the names, which the responder of section 7.4 serves;
   - a member's `cap`, should section 3.2 come to act on it (#16).
-  `grep -rn 'next_wg_key\|dns_suffix\|control_port' crates/wgmesh-core/src/netmap.rs
-  crates/wgmesh-core/src/netmap/` finds nothing.
+  `grep -rn 'next_wg_key\|dns_suffix\|control_port' crates/hopak-core/src/netmap.rs
+  crates/hopak-core/src/netmap/` finds nothing.
 - Nothing is wrong today: no consumer exists, and a driver that holds the `TrustState` can read all of it
   there. It is written down so that the choice is made once. Two readers of one roster through two doors
   is how a peer's key and its port come to be read from different rosters across a change.
 - A fix needs a sentence in section 12.2 on which it is, the netmap grows or those parts are handed the
   state beside it, before the path manager and the control client are built.
-- 2026-11-29, `wgmesh-host`: the filter generator takes the control and sync ports and the node's own
+- 2026-11-29, `hopak-host`: the filter generator takes the control and sync ports and the node's own
   WireGuard port as a `FilterParams` value beside the netmap (`FilterParams::new(&Params, wg_port)`;
   decision-log row 88), so the driver reads them from the `TrustState` the netmap was built from. That is
   the second door this item warns of; it stays until the choice above is made.
-- 2026-11-29, `wgmesh-core`: the control client reads the `TrustState` beside the netmap, by reference at
+- 2026-11-29, `hopak-core`: the control client reads the `TrustState` beside the netmap, by reference at
   each step, for its heads and for what the server lacks (decision-log row 102). It takes no port from the
   roster: the driver connects to the coordinator's `control_port` and hands the client a stream.
 
 ## #24 The helper that renders an error's cause chain has no shared home
 
-- Found 2026-11-29. Touches `wgmesh-coord`, and every crate that logs an error: `wgmesh-kernel`, `wgmesh-host`,
+- Found 2026-11-29. Touches `hopak-coord`, and every crate that logs an error: `hopak-kernel`, `hopak-host`,
   the agent and the CLI.
 - The working agreement (`api-and-errors.md` §7) asks for one `sources` and `chain` helper, in the innermost crate
-  that all of its callers can depend on. `wgmesh-coord` is the first crate that logs errors and has its own,
-  `wgmesh_coord::chain` in `crates/wgmesh-coord/src/error.rs`. The adapters of ring 2 cannot depend on it, so
+  that all of its callers can depend on. `hopak-coord` is the first crate that logs errors and has its own,
+  `hopak_coord::chain` in `crates/hopak-coord/src/error.rs`. The adapters of ring 2 cannot depend on it, so
   they would write a second copy. `grep -rn 'fn chain' crates/` shows where they are.
-- A fix needs a home every crate may use: `wgmesh-proto`, the one crate all others depend on, though it logs
-  nothing itself, or a small crate of its own. Then `wgmesh-coord` uses it and drops its copy.
-- #29, opened by a parallel change the same day, is the same problem seen from `wgmesh-kernel` and
-  `wgmesh-host`; the two items should be closed together.
+- A fix needs a home every crate may use: `hopak-proto`, the one crate all others depend on, though it logs
+  nothing itself, or a small crate of its own. Then `hopak-coord` uses it and drops its copy.
+- #29, opened by a parallel change the same day, is the same problem seen from `hopak-kernel` and
+  `hopak-host`; the two items should be closed together.
 
-Closed 2026-11-29: `sources` and `chain` live in `wgmesh-proto` (`crates/wgmesh-proto/src/report.rs`, decision-log row 95); `wgmesh-coord` re-exports them and keeps no copy, and the kernel backend, the agent and the command line use them.
+Closed 2026-11-29: `sources` and `chain` live in `hopak-proto` (`crates/hopak-proto/src/report.rs`, decision-log row 95); `hopak-coord` re-exports them and keeps no copy, and the kernel backend, the agent and the command line use them.
 
 ## #25 A `Notice` has no code for an object the rules refused
 
-- Found 2026-11-29. Touches `wgmesh-proto` (`NoticeCode`), `wgmesh-coord` and the admin CLI.
+- Found 2026-11-29. Touches `hopak-proto` (`NoticeCode`), `hopak-coord` and the admin CLI.
 - `DESIGN.md` section 13.3 defines `Ack`, `Conflict` and `Notice{overload, store cannot be written, upgrade
   required}`. A roster with a bad signature or an unknown signer, or a record that the record rules refuse, fits
   none of them. The coordinator answers it with `Notice` code 0 and the refusal in its text (decision-log row
   78; `a_lost_compare_and_swap_is_answered_with_the_winner_and_a_forgery_with_a_notice` in
-  `crates/wgmesh-coord/tests/session.rs`). `NoticeCode::try_from(0)` fails, so a client that converts every
+  `crates/hopak-coord/tests/session.rs`). `NoticeCode::try_from(0)` fails, so a client that converts every
   code reads such a notice as an unknown code.
 - A fix needs a code in section 13.3 and in `NoticeCode` (4, "refused"), which is a schema change of
-  `wgmesh-proto`, and the coordinator then sends it instead of 0.
-- 2026-11-29, `wgmesh-core`: the control client reads code 0 as `NoticeKind::Refused` and keeps a code it
+  `hopak-proto`, and the coordinator then sends it instead of 0.
+- 2026-11-29, `hopak-core`: the control client reads code 0 as `NoticeKind::Refused` and keeps a code it
   does not know as `NoticeKind::Unknown`, so it works today and keeps working when code 4 arrives.
 
 ## #26 The coordinator cannot take the control listener the agent hands over yet
 
-- Found 2026-11-29. Touches `wgmesh-coord` and the agent (M2).
+- Found 2026-11-29. Touches `hopak-coord` and the agent (M2).
 - By `DESIGN.md` section 4.2 the agent binds the TCP control listener and passes the descriptor over
-  `/run/wgmesh-coord/agent.sock`, because the coordinator may not create IP sockets. Receiving a descriptor needs
+  `/run/hopak-coord/agent.sock`, because the coordinator may not create IP sockets. Receiving a descriptor needs
   `SCM_RIGHTS`, and std's ancillary-data API is unstable on 1.100.1 (`unix_socket_ancillary_data`). Stable code
-  needs `recvmsg` through `unsafe` and `libc`, which `wgmesh-coord` forbids, or a crate with a safe wrapper
+  needs `recvmsg` through `unsafe` and `libc`, which `hopak-coord` forbids, or a crate with a safe wrapper
   (`rustix` with its `net` feature, or `nix`, which the netlink crates already pull in). M1 needs neither, so the
-  seam is not written: `grep -n SCM_RIGHTS -r crates/wgmesh-coord` finds nothing.
+  seam is not written: `grep -n SCM_RIGHTS -r crates/hopak-coord` finds nothing.
 - A fix needs a dependency decision (a safe wrapper or a few audited lines of `unsafe`), a message on
   `agent.sock` that carries the descriptor, and a `TcpListener::from_std` for the coordinator's control
   sessions, with the peer check of section 4.2.
@@ -930,28 +930,28 @@ Closed 2026-11-29: `sources` and `chain` live in `wgmesh-proto` (`crates/wgmesh-
   both sides, the frame `ControlListener{}` (field 14 of `Envelope`) with the descriptor in one `sendmsg`,
   `Ack` or `Notice` in answer, and `EADDRINUSE` on the agent's bind as the sign that the coordinator still
   holds a listener. The code follows in M2.
-- 2026-11-30: done. The coordinator receives the descriptor through `recvmsg` (`crates/wgmesh-coord/src/handover.rs`), judges it (family, type, protocol, listening, port, and the coordinator host's app address once the roster names one), keeps the first and serves the TCP control stream from it (`control.rs`); the agent binds and sends it in one `sendmsg` (`bin/wgmeshd/src/handover.rs`, `CoordLink::send_listener`). `EADDRINUSE` is now judged by the holder's uid (decision-log row 112, #44).
+- 2026-11-30: done. The coordinator receives the descriptor through `recvmsg` (`crates/hopak-coord/src/handover.rs`), judges it (family, type, protocol, listening, port, and the coordinator host's app address once the roster names one), keeps the first and serves the TCP control stream from it (`control.rs`); the agent binds and sends it in one `sendmsg` (`bin/hopakd/src/handover.rs`, `CoordLink::send_listener`). `EADDRINUSE` is now judged by the holder's uid (decision-log row 112, #44).
 
 Closed 2026-11-30.
 
-## #27 `wgmesh admin init` has no way yet to give the coordinator its mesh
+## #27 `hopak admin init` has no way yet to give the coordinator its mesh
 
-- Found 2026-11-29. Touches `wgmesh-coord`, the admin CLI and the package.
-- The coordinator learns its mesh id and authority key from `wgmesh-coord init`, run as the user `wgmesh-coord`
+- Found 2026-11-29. Touches `hopak-coord`, the admin CLI and the package.
+- The coordinator learns its mesh id and authority key from `hopak-coord init`, run as the user `hopak-coord`
   (decision-log row 79), because it cannot read them from an unverified roster. `DESIGN.md` section 15.1 step 3
-  has `sudo wgmesh admin init` give roster 1 "to the agent and the coordinator" in one step. Run as root,
-  `wgmesh-coord init` would create a database the daemon cannot write; nothing checks the user.
-- A fix needs the CLI to run `runuser -u wgmesh-coord -- wgmesh-coord init …` (or `systemd-run --uid`) before it
+  has `sudo hopak admin init` give roster 1 "to the agent and the coordinator" in one step. Run as root,
+  `hopak-coord init` would create a database the daemon cannot write; nothing checks the user.
+- A fix needs the CLI to run `runuser -u hopak-coord -- hopak-coord init …` (or `systemd-run --uid`) before it
   submits roster 1, or a message on `admin.sock` that carries the anchor, which is a schema change. Either goes in
   section 15.1.
 
-Closed 2026-11-29: the owner chose the message. `Init{mesh_id, authority_pub}` is field 13 of `Envelope`, taken on `admin.sock` alone while the store holds no mesh (`StoreService::init`, `crates/wgmesh-coord/tests/session.rs`), and `wgmesh admin init` sends it before roster 1 (`DESIGN.md` sections 4.5, 13.3 and 15.1, decision-log row 90). `wgmesh-coord init` stays for a coordinator set up by hand.
+Closed 2026-11-29: the owner chose the message. `Init{mesh_id, authority_pub}` is field 13 of `Envelope`, taken on `admin.sock` alone while the store holds no mesh (`StoreService::init`, `crates/hopak-coord/tests/session.rs`), and `hopak admin init` sends it before roster 1 (`DESIGN.md` sections 4.5, 13.3 and 15.1, decision-log row 90). `hopak-coord init` stays for a coordinator set up by hand.
 
 ## #28 The coordinator's audit table grows without bound, and a forged row is audited at every start
 
-- Found 2026-11-29. Touches `wgmesh-coord`.
+- Found 2026-11-29. Touches `hopak-coord`.
 - Every refused object adds a row to `audit` with its envelope, up to 131,200 bytes, and nothing removes rows.
-  Only members of `wgmesh-admin` and uid 0 reach the sockets, so the writers are trusted, but a broken agent that
+  Only members of `hopak-admin` and uid 0 reach the sockets, so the writers are trusted, but a broken agent that
   resends a refused object fills the disk. A row of `roster` that does not verify stays in the table
   (decision-log row 80) and is audited again whenever the state is rebuilt, at every start among others, so one
   forged row becomes one audit row per start.
@@ -961,45 +961,45 @@ Closed 2026-11-29: the owner chose the message. `Init{mesh_id, authority_pub}` i
 
 ## #29 The error-chain helper has no shared home, and two crates carry a copy
 
-- Found 2026-11-29. Touches `wgmesh-kernel`, `wgmesh-coord`, and every later crate that logs or renders an
+- Found 2026-11-29. Touches `hopak-kernel`, `hopak-coord`, and every later crate that logs or renders an
   error.
 - `references/api-and-errors.md` §7 asks for `sources` and `chain` once, in the innermost crate all callers can
   depend on. The kernel backend needs `chain` to fill `WgError::Other` and has a private copy in
-  `crates/wgmesh-kernel/src/error.rs`; `crates/wgmesh-coord/src/error.rs` has a public one. Neither can use the
+  `crates/hopak-kernel/src/error.rs`; `crates/hopak-coord/src/error.rs` has a public one. Neither can use the
   other: the coordinator is ring 3, and the kernel backend was limited to its own crate.
   `grep -rn "fn chain" crates/` shows them.
-- A fix needs the helper in `wgmesh-core` (or `wgmesh-proto`, if a ring 0 crate is to log), and both copies
+- A fix needs the helper in `hopak-core` (or `hopak-proto`, if a ring 0 crate is to log), and both copies
   replaced by it.
 
-Closed 2026-11-29 together with #24: the kernel backend's private copy is gone; `WgError::Other` takes `wgmesh_proto::chain`.
+Closed 2026-11-29 together with #24: the kernel backend's private copy is gone; `WgError::Other` takes `hopak_proto::chain`.
 
 ## #30 `DeviceSpec` has no device MTU, so the kernel backend takes it when it is opened
 
-- Found 2026-11-29. Touches `wgmesh-core` (`DeviceSpec`) and `wgmesh-kernel`.
-- `DESIGN.md` section 5.6 fixes the device MTU of `wgm0` at the roster's `mtu` + 80 and that of `wgm-gw0` at
+- Found 2026-11-29. Touches `hopak-core` (`DeviceSpec`) and `hopak-kernel`.
+- `DESIGN.md` section 5.6 fixes the device MTU of `hpk0` at the roster's `mtu` + 80 and that of `hpk-gw0` at
   `mtu`, and section 5.2 gives `DeviceSpec` the key and port only. `KernelBackend::open(device, mtu)` therefore
   takes the MTU (decision-log row 83), and a roster that changes `mtu` needs a new backend value before
   `configure` applies it. The engine's IP-side MTU of section 5.6 has the same need.
 - A fix needs the owner's choice: an `mtu` field in `DeviceSpec`, set by the driver from the roster for both
   backends, or the MTU kept out of the port. With the field, `KernelBackend::open` loses its parameter.
 
-Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set by the driver from `Device::mtu` of the netmap; `KernelBackend::open(device)` takes no MTU, and `configure` refuses one below 1280 before it touches the link (`DESIGN.md` section 5.2, decision-log row 89). The namespace tests of `wgmesh-kernel` pass with it.
+Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set by the driver from `Device::mtu` of the netmap; `KernelBackend::open(device)` takes no MTU, and `configure` refuses one below 1280 before it touches the link (`DESIGN.md` section 5.2, decision-log row 89). The namespace tests of `hopak-kernel` pass with it.
 
 ## #31 `PeerStats` shows a handshake by its age only, so a new handshake cannot be told from a clock step
 
-- Found 2026-11-29. Touches `wgmesh-core` (`PeerStats`) and `wgmesh-kernel`.
+- Found 2026-11-29. Touches `hopak-core` (`PeerStats`) and `hopak-kernel`.
 - `DESIGN.md` section 5.2 says the agent detects a new handshake by a change of the kernel's stamp.
   `PeerStats` carries `handshake_age` and nothing else, so the kernel backend turns the stamp into an age at
-  each read (`crates/wgmesh-kernel/src/handshake.rs`) and the stamp never reaches the core. A wall clock that
+  each read (`crates/hopak-kernel/src/handshake.rs`) and the stamp never reaches the core. A wall clock that
   steps back by more than the age makes the age `None`, and one that steps forward makes it larger, which reads
   as an older session, never as a newer one; a new handshake shows only as an age that fell.
 - A fix needs a decision on whether the path manager needs to see a new handshake at all. If it does,
   `PeerStats` gains a value that changes with each handshake (the stamp as a `WallTime`, or a count the backend
   keeps), and the model backend of the simulator gives it too.
 
-## #32 Replacing table `inet wgmesh` empties the `pinned` set
+## #32 Replacing table `inet hopak` empties the `pinned` set
 
-- Found 2026-11-29. Touches `wgmesh-host` and, from M3, the path manager's pins.
+- Found 2026-11-29. Touches `hopak-host` and, from M3, the path manager's pins.
 - `LinuxHost::apply` replaces the table with one `nft -f -` file that declares, deletes and declares it
   again (`DESIGN.md` section 8.3, decision-log row 87). The new table's `pinned` set is empty, so a filter
   change during an upgrade exchange drops the pins of section 6.4 until they are written again; for up to
@@ -1010,29 +1010,29 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
 
 ## #33 `setup --nm` writes a `NetworkManager` key that a later drop-in replaces
 
-- Found 2026-11-29. Touches `wgmesh-host` (`setup::nm_drop_in`) and the `wgmesh` binary.
-- The drop-in sets `unmanaged-devices=interface-name:wgm*` in `[keyfile]`. NetworkManager does not merge
-  that key across files: a drop-in that sorts after `90-wgmesh.conf` and sets it too replaces ours, and the
-  `wgm` interfaces become managed again. The doctor does not look at NetworkManager, so nothing would show
+- Found 2026-11-29. Touches `hopak-host` (`setup::nm_drop_in`) and the `hopak` binary.
+- The drop-in sets `unmanaged-devices=interface-name:hpk*` in `[keyfile]`. NetworkManager does not merge
+  that key across files: a drop-in that sorts after `90-hopak.conf` and sets it too replaces ours, and the
+  `hpk` interfaces become managed again. The doctor does not look at NetworkManager, so nothing would show
   it. The `[device-*]` sections with `managed=0` merge, but in which release they arrived was not checked.
-- A fix needs the NetworkManager version of the target hosts checked: a `[device-wgmesh]` section with
-  `match-device=interface-name:wgm*` and `managed=0` if it is supported there, and a doctor check that asks
-  `nmcli -t -f DEVICE,STATE device` whether `wgm0` is unmanaged.
+- A fix needs the NetworkManager version of the target hosts checked: a `[device-hopak]` section with
+  `match-device=interface-name:hpk*` and `managed=0` if it is supported there, and a doctor check that asks
+  `nmcli -t -f DEVICE,STATE device` whether `hpk0` is unmanaged.
 
 ## #34 The frame decoder keeps a copy of a partial local frame, which may hold a spoke's preshared key
 
-- Found 2026-11-29. Touches `wgmesh-proto` (`frame::FrameDecoder`) and `bin/wgmeshd` (`local::FrameReader`).
+- Found 2026-11-29. Touches `hopak-proto` (`frame::FrameDecoder`) and `bin/hopakd` (`local::FrameReader`).
 - The agent's local socket carries `SpokePsk` (`DESIGN.md` section 13.6). `FrameReader` reads into a buffer that
   wipes itself and wraps each finished frame in `Zeroizing`, and both ends wipe the `psk` field once used. A
   frame that arrives in pieces is assembled inside `FrameDecoder`, whose buffer is a plain `Vec` that is not
   wiped, so a copy of the key can stay in the agent's freed memory. The socket is root's alone, so the copy is
   in a process that holds the key anyway.
 - A fix needs `FrameDecoder` to wipe its buffer when a frame is taken out and when it is dropped (a few lines
-  with `zeroize`, which `wgmesh-proto` already links).
+  with `zeroize`, which `hopak-proto` already links).
 
 ## #35 A member known by name alone would reach the kernel with a keepalive and no endpoint
 
-- Found 2026-11-29. Touches `bin/wgmeshd` and, from M2, the path manager of `wgmesh-core`.
+- Found 2026-11-29. Touches `bin/hopakd` and, from M2, the path manager of `hopak-core`.
 - `DESIGN.md` section 12.2: a static peer the roster knows by name alone leaves the differ with a keepalive
   and no endpoint, and must not reach a kernel device like that; the path manager fills in a resolved name, a
   relay handle or the cached endpoint. The M1 agent has no path manager and hands the `DeviceSync` lists to the
@@ -1043,12 +1043,12 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
 
 ## #36 `status` and `doctor` show part of what section 15.5 lists
 
-- Found 2026-11-29. Touches `bin/wgmesh`, `bin/wgmeshd` (the status document) and `wgmesh-host`.
-- `wgmesh status` shows the node, the roster serial and its alarms, the coordinator, the cache, the peers with
+- Found 2026-11-29. Touches `bin/hopak`, `bin/hopakd` (the status document) and `hopak-host`.
+- `hopak status` shows the node, the roster serial and its alarms, the coordinator, the cache, the peers with
   endpoint, handshake age, counters and the gateway-visible mark, and the spokes with expiry, renewals and
   whether their key is held. It shows no freshness (M5), no open invites (M2), no backup age (M5) and no path
-  or relay (M3). `wgmesh doctor` runs the checks of `wgmesh-host` (kernel, forwarding, ufw, nft, IPv6 on
-  `wgm0`, LAN address) and adds the agent's state; the LAN address is judged against none recorded, because
+  or relay (M3). `hopak doctor` runs the checks of `hopak-host` (kernel, forwarding, ufw, nft, IPv6 on
+  `hpk0`, LAN address) and adds the agent's state; the LAN address is judged against none recorded, because
   nothing records one yet, and there is no check of the clock, the home name, the boot passphrase or the
   snapshot placement.
 - A fix needs a place where the LAN address the router forwards to is recorded (`agent.toml` or the roster),
@@ -1056,7 +1056,7 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
 
 ## #37 Every node record of version one carries a gateway key and port
 
-- Found 2026-11-29. Touches `bin/wgmeshd` (`record::sign`).
+- Found 2026-11-29. Touches `bin/hopakd` (`record::sign`).
 - The agent signs its first record at `init`, before the roster that gives it its roles exists, so it always
   sets `gw_pub` and `gw_port` (`DESIGN.md` section 13.2 lets a record carry them or not). On the hub of M1 that is
   right. A member without the gateway role (M2) would announce a gateway key that nothing uses, and a node that
@@ -1065,20 +1065,20 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
   role, and, for the second, the agent signing a new record when its roles change.
 - 2026-11-29: decided in `DESIGN.md` section 13.2, decision-log row 105: every record of version one carries
   the gateway key and port. The agent already does so; this item closes when the M2 agent work lands.
-- 2026-11-30: the M2 agent signs `gw_pub` and `gw_port` for every role (`bin/wgmeshd/src/record.rs`).
+- 2026-11-30: the M2 agent signs `gw_pub` and `gw_port` for every role (`bin/hopakd/src/record.rs`).
 
 Closed 2026-11-30.
 
 ## #38 A roster the CLI recorded in `last-signed` and the agent did not take blocks every later change
 
-- Found 2026-11-29 by the review of milestone 1. Touches `bin/wgmesh` (`admin::Session::sign_and_hand`) and
+- Found 2026-11-29 by the review of milestone 1. Touches `bin/hopak` (`admin::Session::sign_and_hand`) and
   `DESIGN.md` sections 3.2 and 4.6.
 - The CLI records serial N in `last-signed` before it hands roster N to the local agent, as section 3.2 asks,
   and keeps no copy of the signed roster. When the agent refuses it, times out before applying it, or cannot
   cache it (a full disk, which the agent now answers with `Notice` code 2), the agent holds N - 1 and every
   later command signs N again with other content (its `issued_at` differs) and is refused with "signed here
   already". Nothing can resubmit roster N, so the owner is stuck until `last-signed` is edited by hand.
-  `a_wrong_passphrase_or_a_conflicting_last_signed_signs_nothing` in `bin/wgmesh/tests/admin.rs` shows the
+  `a_wrong_passphrase_or_a_conflicting_last_signed_signs_nothing` in `bin/hopak/tests/admin.rs` shows the
   refusal.
 - A fix needs a decision in section 3.2: keep the signed bytes of roster N beside `last-signed` and hand them
   to the agent again when it holds N - 1 (they are the same roster, so no rule is broken), or let a command
@@ -1090,11 +1090,11 @@ The CLI writes `last-signed.roster` (0600, the roster as signed) before `last-si
 the agent below `last-signed` hands it that copy again, once it verifies and matches the serial and hash, before
 it signs anything; a missing or mismatched copy stops the command. Tests:
 `a_roster_signed_here_that_the_agent_lost_is_handed_to_it_again_before_anything_is_signed` and
-`a_copy_that_is_not_the_roster_last_signed_names_is_not_handed_out` in `bin/wgmesh/tests/admin.rs`.
+`a_copy_that_is_not_the_roster_last_signed_names_is_not_handed_out` in `bin/hopak/tests/admin.rs`.
 
 ## #39 The WireGuard dump parser leaves copies of the keys in memory it frees
 
-- Found 2026-11-29. Touches `wgmesh-kernel` and its dependency `netlink-packet-wireguard` 0.5.1.
+- Found 2026-11-29. Touches `hopak-kernel` and its dependency `netlink-packet-wireguard` 0.5.1.
 - `netlink-packet-wireguard` parses a dump into `Vec`s it grows with `push` (`parse_attributes`, the peer and
   allowed-address lists). A growing `Vec` copies its items to a new buffer and frees the old one, so the
   device's private key and the peers' preshared keys can stay in freed heap memory of the agent; an error in
@@ -1109,7 +1109,7 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 ## #40 The upgrade exchange of section 6.4 still describes what spike S2 refuted
 
 - Found 2026-11-29 by spike S2 (`spikes/s2-nested/RESULTS.md`, decision-log row 101). Touches `DESIGN.md` section 6.4
-  and the path manager in `wgmesh-core` (M3), which does not exist yet.
+  and the path manager in `hopak-core` (M3), which does not exist yet.
 - The pseudo-code and the "Cost" paragraph of section 6.4 still describe three behaviours that S2 measured otherwise:
   the loss bound omits the peer's relayed traffic dropped during `PIN_SETTLE`; a one-way path costs two `T_PIN`, not
   one, and leaves the prober roaming onto the dead endpoint; and `attempt` writes `SetEndpoint` where it must write
@@ -1120,23 +1120,23 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 
 ## #41 The agent's coordinator stream duplicates the control client, and its back-off exceeds 60 s
 
-- Found 2026-11-29, while the control client was built. Touches `bin/wgmeshd` (`coord.rs`, `agent.rs`) and
-  `wgmesh-core` (`control`).
-- `bin/wgmeshd/src/coord.rs` has its own `heads` and `missing`, which `wgmesh_core::control` now holds
+- Found 2026-11-29, while the control client was built. Touches `bin/hopakd` (`coord.rs`, `agent.rs`) and
+  `hopak-core` (`control`).
+- `bin/hopakd/src/coord.rs` has its own `heads` and `missing`, which `hopak_core::control` now holds
   (`control::heads` and the client's reconciliation, decision-log row 102), so the two can drift apart.
-  `grep -n 'fn heads\|fn missing' bin/wgmeshd/src/coord.rs crates/wgmesh-core/src/control/reconcile.rs`
+  `grep -n 'fn heads\|fn missing' bin/hopakd/src/coord.rs crates/hopak-core/src/control/reconcile.rs`
   shows both. The agent's pause before a reconnect is `backoff + jitter(backoff / 4)` with `backoff` up to
-  60 s (`link_failed` in `bin/wgmeshd/src/agent.rs`), so it reaches 75 s, where section 4.2 says 1 to 60 s.
+  60 s (`link_failed` in `bin/hopakd/src/agent.rs`), so it reaches 75 s, where section 4.2 says 1 to 60 s.
   Its local-socket status also re-sends `Hello` (rows 93 and 98), which the client does not do on any form.
 - A fix needs the agent to drive `ControlClient` with `Form::Unauthenticated` on the local socket and
   `Form::Member` on the TCP stream, with `control::Backoff` between sessions, and to drop its copies. It
   also needs `status` to read the server's heads in a way that does not depend on a second `Hello`, such as
   the heads the client keeps, which the client would then expose.
-- 2026-11-30: the TCP half is done. The member's TCP control stream drives `ControlClient` in `Form::Member` with `control::Backoff` (`bin/wgmeshd/src/control.rs`, `agent/remote.rs`). The local half stays: `agent.sock` still uses `coord.rs`'s `heads` and `missing` and its own back-off of up to 75 s, and `status` sends a second `Hello` (row 98). Moving it to `Form::Unauthenticated` means `status` reads the client's belief (`server_serial`) instead of a fresh answer, which changes row 98, and the M1 rigs check that status.
+- 2026-11-30: the TCP half is done. The member's TCP control stream drives `ControlClient` in `Form::Member` with `control::Backoff` (`bin/hopakd/src/control.rs`, `agent/remote.rs`). The local half stays: `agent.sock` still uses `coord.rs`'s `heads` and `missing` and its own back-off of up to 75 s, and `status` sends a second `Hello` (row 98). Moving it to `Form::Unauthenticated` means `status` reads the client's belief (`server_serial`) instead of a fresh answer, which changes row 98, and the M1 rigs check that status.
 
 ## #42 The first endpoint of a member without a static candidate is an interim rule
 
-- Found 2026-11-29. Touches `bin/wgmeshd` (`endpoints.rs`, `devices.rs`), `wgmesh-host` (`lan_addresses`) and
+- Found 2026-11-29. Touches `bin/hopakd` (`endpoints.rs`, `devices.rs`), `hopak-host` (`lan_addresses`) and
   the path manager (M3).
 - Until the path manager exists, the agent fills `initial_endpoint` with the first local endpoint of the
   member's record, and writes it with one `SetEndpoint` when a fresh snapshot shows the peer with no endpoint
@@ -1156,23 +1156,23 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 - With no static endpoint on either side, both directions have keepalive 0 (section 5.7). The hub learns a second
   host's endpoint only from that host's own traffic, so behind NAT the mapping may lapse between the client's
   55 s pings. A host off the hub's LAN needs a static endpoint on the hub's roster entry.
-- A fix needs the path manager (relay handle, probing every candidate) and, in `wgmesh-host`, address flags in
+- A fix needs the path manager (relay handle, probing every candidate) and, in `hopak-host`, address flags in
   `lan_addresses`, to leave out temporary addresses; link state is there since row 139.
 
 ## #43 A newcomer holds no record of the coordinator host
 
-- Found 2026-11-30. Touches `bin/wgmeshd` (`upstream.rs`, `agent/remote.rs`) and the join flow (M2).
+- Found 2026-11-30. Touches `bin/hopakd` (`upstream.rs`, `agent/remote.rs`) and the join flow (M2).
 - An enrolment stream delivers rosters only (section 4.2), so a newcomer holds no record of the coordinator host.
   `upstream::choose` then gives `NoRecord`, and the netmap has no hub peer. The join flow must take the
   coordinator's key and endpoints from the token (`Token.coordinator.wg_pub`, the introducer's endpoints), and
   handle the `Form::Enrolment` arm of the driver's signing, which today ends the session.
-- 2026-11-30: built in `bin/wgmeshd` (`join.rs`, `agent/enrol.rs`, `upstream.rs`). The token's coordinator key and
+- 2026-11-30: built in `bin/hopakd` (`join.rs`, `agent/enrol.rs`, `upstream.rs`). The token's coordinator key and
   endpoints serve the bootstrap peer and the member binding only until the join is over (`progress joined` in the
   `join` file), then never again.
 
 ## #44 Control port squatting
 
-- Found 2026-11-30. Touches `bin/wgmeshd/src/handover.rs`, the coordinator and the roster defaults.
+- Found 2026-11-30. Touches `bin/hopakd/src/handover.rs`, the coordinator and the roster defaults.
 - `control_port` 8765 is unprivileged. While no listener exists (at boot before the agent's first bind, and 1 to
   60 s after a coordinator restart), any local user can listen on `[::]:8765`, or on the app address with
   `IPV6_FREEBIND`.
@@ -1184,7 +1184,7 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 
 ## #45 Tokio's short-read rule on Unix streams that carry `SCM_RIGHTS`
 
-- Found 2026-11-30. Touches `wgmesh-coord` (`session.rs`, `handover.rs`).
+- Found 2026-11-30. Touches `hopak-coord` (`session.rs`, `handover.rs`).
 - Tokio's `AsyncRead` treats a short read on a Linux Unix socket as "drained", but a read that ends at an
   `SCM_RIGHTS` message is short with data still queued, so frames after a descriptor stalled. Both daemon sockets
   now read through `readable()` and `try_io` (`recv_unix`). `session::serve` over `AsyncRead` still has the rule
@@ -1194,7 +1194,7 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 
 ## #46 The control stream's bounds hold per session, not per time
 
-- Found 2026-11-30. Touches `wgmesh-coord` (`control.rs`).
+- Found 2026-11-30. Touches `hopak-coord` (`control.rs`).
 - A node that reconnects in a loop writes an INFO "authenticated" line and up to two WARN lines per session, and
   costs up to 16 store requests per session. A `Conflict` is not counted. A local process on a member node owns
   that node's source address, so it can hold the node's two handshake slots and keep its own agent out.
@@ -1202,35 +1202,35 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 
 ## #47 A newcomer's bootstrap tunnel has no host half
 
-- Found 2026-11-30. Touches `wgmesh-host` (`state.rs`, `filter.rs`) and `bin/wgmeshd` (`devices.rs`).
+- Found 2026-11-30. Touches `hopak-host` (`state.rs`, `filter.rs`) and `bin/hopakd` (`devices.rs`).
 - `HostState` exists only through `from_netmap`, and a newcomer has no netmap. `Devices::bootstrap` applies the
   WireGuard half and then returns `DeviceError::BootstrapHost`, so `control_ready` stays false and an agent with
   kernel devices never opens its enrolment stream. `tests/m2-netns.sh` case 1 cannot pass.
 - Until this is fixed, no attempt of an agent with devices ever ends, so `ended()` never runs: such a join never
-  fails, and `wgm0` keeps the invite key and the bootstrap keepalive past `not_after`.
-- Fix: a `HostState` for the bootstrap tunnel (the app address on `wgm0`, a route to the coordinator host's app
+  fails, and `hpk0` keeps the invite key and the bootstrap keepalive past `not_after`.
+- Fix: a `HostState` for the bootstrap tunnel (the app address on `hpk0`, a route to the coordinator host's app
   /128, a filter that lets the agent's control stream out and its replies in), merged with the netmap's while the
-  bootstrap peer is kept beside a netmap, and taken away when a failed join retires `wgm0`.
-- Closed 2026-11-30: `wgmesh-host` gains `BootstrapHost`, `HostState::bootstrap` and `with_bootstrap`, and
+  bootstrap peer is kept beside a netmap, and taken away when a failed join retires `hpk0`.
+- Closed 2026-11-30: `hopak-host` gains `BootstrapHost`, `HostState::bootstrap` and `with_bootstrap`, and
   `LinuxHost::withdraw`; while no table of the agent's is in force, `apply` writes the table before any link comes
   up. `Devices::bootstrap` applies the host half after the WireGuard half, `retire_bootstrap` withdraws it, and a
   failed join is recorded in the join file (decision-log row 117). `tests/m2-netns.sh` case 1a and 1b pass;
-  `crates/wgmesh-host/netns-test.sh` and `bin/wgmeshd/netns-test.sh` cover bootstrap, netmap beside the tunnel,
+  `crates/hopak-host/netns-test.sh` and `bin/hopakd/netns-test.sh` cover bootstrap, netmap beside the tunnel,
   netmap, withdrawn, a refusing `nft`, and packets.
 
 ## #48 Corners of the newcomer's join
 
-- Found 2026-11-30. Touches `bin/wgmeshd` (`join.rs`, `agent/enrol.rs`).
+- Found 2026-11-30. Touches `bin/hopakd` (`join.rs`, `agent/enrol.rs`).
 1. An agent restarted before the pinned roster was cached holds no roster. It judges the invite by the token's
    `not_after`, and a member stream may not send the pinned roster first.
 2. A join whose redemption may be held never reaches `failed`: every join restored without a recorded `Ack`,
    and every join with an `Enrol` answered by neither an `Ack` nor a `Notice`. A real refusal whose answer was
    lost, or a lapse with nothing stored, leaves it `enrolling` on the mesh key. A possible bound is `not_after`
-   plus the coordinator's 24 h hold of unconfirmed redemptions (see #57). Reproduced by `bin/wgmesh/tests/sim.rs`
+   plus the coordinator's 24 h hold of unconfirmed redemptions (see #57). Reproduced by `bin/hopak/tests/sim.rs`
    (an agent restarted before any `Enrol`, without the token: `enrolling` on the mesh key 120 s after the CLI
    gave up, with no redemption anywhere). Bounded 2026-11-30 (row 120): such a join fails at the end of the last
    call after `not_after` + 25 h (sim scenario agent-before-enrol). Until then it runs on the mesh key with
-   nothing stored, and `wgmesh join` exits 1 at the lapse while its agent could still become a member.
+   nothing stored, and `hopak join` exits 1 at the lapse while its agent could still become a member.
 3. A failed join is recorded (`progress failed`) and stays failed after a restart. A failed or abandoned join
    leaves an initialised node that refuses another token, so joining again means wiping the state directory.
    They fail at the end of the last call after the deadline (row 120).
@@ -1240,29 +1240,29 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 
 ## #49 The agent keeps an enrolment in `waiting_for_confirmation` after the coordinator dropped its redemption
 
-- Found 2026-11-30. Touches `bin/wgmeshd` (`join.rs`).
-- `wgmesh join` gives up 24 hours after the invite lapsed, when the coordinator drops a redemption no roster
-  confirmed. The agent's own enrolment does not turn `failed` then, so `wgmesh status` shows it waiting for good.
-- Reproduced by `bin/wgmesh/tests/sim.rs` (a confirmation after the coordinator's 24 hours). The bound of #57
+- Found 2026-11-30. Touches `bin/hopakd` (`join.rs`).
+- `hopak join` gives up 24 hours after the invite lapsed, when the coordinator drops a redemption no roster
+  confirmed. The agent's own enrolment does not turn `failed` then, so `hopak status` shows it waiting for good.
+- Reproduced by `bin/hopak/tests/sim.rs` (a confirmation after the coordinator's 24 hours). The bound of #57
   would end it.
 - Closed 2026-11-30 by row 120: a waiting enrolment fails at the end of the last call after its deadline, an hour
-  and five minutes after the coordinator's drop, and `wgmesh join` reports the agent's failure (sim scenario
+  and five minutes after the coordinator's drop, and `hopak join` reports the agent's failure (sim scenario
   too-late).
 
-## #50 `wgmeshd` may dump core with its keys
+## #50 `hopakd` may dump core with its keys
 
-- Found 2026-11-30. Touches `bin/wgmeshd` (systemd unit, `main`).
+- Found 2026-11-30. Touches `bin/hopakd` (systemd unit, `main`).
 - The agent holds the identity, mesh and gateway keys and the spoke PSKs, and release builds abort on a panic.
   With `fs.suid_dumpable` at 2 and systemd-coredump, a core is stored. The CLI sets `RLIMIT_CORE` to 0 and makes
-  itself non-dumpable (`wgmesh::runner::no_core_dumps`); the agent's unit file has no `LimitCORE=0` and the agent
+  itself non-dumpable (`hopak::runner::no_core_dumps`); the agent's unit file has no `LimitCORE=0` and the agent
   does neither.
 
-## #51 Removing the last IPv4 address from `wgm0` drops every IPv4 route through it
+## #51 Removing the last IPv4 address from `hpk0` drops every IPv4 route through it
 
-- Found 2026-11-30 in `wgmesh-host`'s namespace tests. Touches `wgmesh-host` (`netlink.rs`).
+- Found 2026-11-30 in `hopak-host`'s namespace tests. Touches `hopak-host` (`netlink.rs`).
 - When the last IPv4 address of an interface is deleted, the kernel flushes every IPv4 route through that
-  interface, other protocols' included (`fib_disable_ip`). A host-state change that takes `wgm0`'s IPv4 address
-  away therefore removes a static IPv4 route through `wgm0` that is not ours, against section 7.3's "keeps what
+  interface, other protocols' included (`fib_disable_ip`). A host-state change that takes `hpk0`'s IPv4 address
+  away therefore removes a static IPv4 route through `hpk0` that is not ours, against section 7.3's "keeps what
   is not ours".
 - No transition in normal operation reaches it: a netmap always has an IPv4 address, and the tunnel follows a
   netmap only after a restart whose cache was lost, of a node that is confirmed but holds no record of the
@@ -1270,15 +1270,15 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
 
 ## #52 The agent's status names no invites
 
-- Found 2026-11-30. Touches `bin/wgmeshd` (`status.rs`) and `bin/wgmesh` (`status.rs`).
-- Section 3.4 says "status lists open invites". `wgmesh status` reads `invites: [{"name", "node_id",
+- Found 2026-11-30. Touches `bin/hopakd` (`status.rs`) and `bin/hopak` (`status.rs`).
+- Section 3.4 says "status lists open invites". `hopak status` reads `invites: [{"name", "node_id",
   "not_after"}]` (every invite of the roster in force; the CLI filters them by its clock), but the agent does not
   send it. Until it does, the text shows only the node ids of the netmap's invite peers, on the hosts that hold
   them.
 
 ## #53 Every admin command wants `--force` once the roster lists a second agent node
 
-- Found 2026-11-30. Touches `bin/wgmesh` (`admin.rs`) and peer sync.
+- Found 2026-11-30. Touches `bin/hopak` (`admin.rs`) and peer sync.
 - The milestone-1 stale-base check (section 4.6) counts every other member as a node with no exchanged head.
   After the first `confirm`, every signing command, a second `invite` included, needs `--force` until the agent
   reports the heads it exchanged, which needs peer sync. `confirm` of an existing member makes the check only when
@@ -1292,53 +1292,53 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
   sessions up, the check wants `--force` for up to 60 s (#75). The "coordinator just restored" clause moves to
   #71.
 
-Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`PeerHeads`, `StaleBase`).
+Closed 2026-11-30: decision-log rows 129 to 132; `bin/hopak/src/admin.rs` (`PeerHeads`, `StaleBase`).
 
 ## #54 The in-process simulation lacks seams for randomness and one clock
 
-- Found 2026-11-30 by `bin/wgmesh/tests/sim.rs`. Touches `bin/wgmeshd`, `bin/wgmesh` and `wgmesh-coord`.
+- Found 2026-11-30 by `bin/hopak/tests/sim.rs`. Touches `bin/hopakd`, `bin/hopak` and `hopak-coord`.
 1. The agent draws keys, hello nonces and back-off jitter from getrandom (`state::random`, `control::jitter`,
    `jitter` in `agent.rs`); the CLI draws the authority key, the mesh id and the invite seed from it. Only the
    coordinator's nonces take a seed (`Nonces::from_fn`), so a path through a back-off does not repeat. DESIGN.md
    section 12.2 says seeds are parameters.
-2. `admin init` reads `wall_now()` directly (`bin/wgmesh/src/admin.rs`), not the `Runner` clock.
-3. Three clock types for one seam: `wgmesh_coord::Clock` is a plain `fn() -> WallTime`, which forced a
-   thread-local in the simulation; `wgmeshd::WallClock` and `wgmesh::runner::Clock` are
+2. `admin init` reads `wall_now()` directly (`bin/hopak/src/admin.rs`), not the `Runner` clock.
+3. Three clock types for one seam: `hopak_coord::Clock` is a plain `fn() -> WallTime`, which forced a
+   thread-local in the simulation; `hopakd::WallClock` and `hopak::runner::Clock` are
    `Arc<dyn Fn() -> WallTime + Send + Sync>`.
 4. The hub's netmap is visible only through `status`, one coordinator round trip per request.
-5. `bin/wgmesh/src/runner.rs` says paused time's auto-advance can fire the 10 s and 20 s socket timeouts while a
+5. `bin/hopak/src/runner.rs` says paused time's auto-advance can fire the 10 s and 20 s socket timeouts while a
    daemon works on a blocking thread; in Tokio 1.54 it cannot (the simulation's ticker experiment).
 - 2026-11-30: items 1, 2, 3 and 5 done (DESIGN.md row 119); `tests/sim.rs` runs 16 seeded scenarios with
   byte-identical traces. Still from the operating system: the authority key's sealing salt and nonce, and spoke
   keys and PSKs. Item 4 stays open.
 6. The simulation stands in for the control listener's hand-over (row 104) with the hub agent's reconnect, so a
-   hand-over regression is caught only by `bin/wgmeshd/tests/handover.rs`. Playing it in the simulation needs a
+   hand-over regression is caught only by `bin/hopakd/tests/handover.rs`. Playing it in the simulation needs a
    seam for the agent's bind of the listener and the coordinator's check of it, or a namespace.
 7. An agent without devices shows its plan, not what it applied, so the simulation cannot see a key switch that
-   `wgm0` never applied before a connect.
+   `hpk0` never applied before a connect.
 
-## #55 A node that loses the gateway role keeps `wgm-gw0` and its spokes
+## #55 A node that loses the gateway role keeps `hpk-gw0` and its spokes
 
-- Found 2026-11-30. Touches `bin/wgmeshd` (`devices.rs`, `Slot::try_apply`), and perhaps `wgmesh-kernel` (a link
+- Found 2026-11-30. Touches `bin/hopakd` (`devices.rs`, `Slot::try_apply`), and perhaps `hopak-kernel` (a link
   delete).
-- When the netmap has no spoke device, `Slot::try_apply` returns `Ok(0)`: `wgm-gw0` keeps its key, its spoke
+- When the netmap has no spoke device, `Slot::try_apply` returns `Ok(0)`: `hpk-gw0` keeps its key, its spoke
   peers with live sessions, and its addresses. Its routes go, and the input chain no longer counts it as the
   node's own, so a former spoke's packets to the node meet the mesh-source drop.
 - Its forwarding flags are cleared when the role goes within a run (DESIGN.md row 118). They stay on when the
   role went across a restart, including the window where `after_change` writes the cache before the host apply,
   a device step that fails before the host apply, and a global switch that turns them on again.
-- Since row 118 the forward chain names `wgm-gw0` on every node, so what a former spoke sends meets the final
-  drop; this is checked with packets in `crates/wgmesh-host/tests/netns.rs` (without it, both address families
+- Since row 118 the forward chain names `hpk-gw0` on every node, so what a former spoke sends meets the final
+  drop; this is checked with packets in `crates/hopak-host/tests/netns.rs` (without it, both address families
   reached the LAN). `doctor` on such a node warns of the flags.
-- Not covered: after a failed join, `withdraw` removes table `inet wgmesh` entirely, so a `wgm-gw0` left by an
+- Not covered: after a failed join, `withdraw` removes table `inet hopak` entirely, so a `hpk-gw0` left by an
   earlier membership has no forward chain.
-- A fix: empty `wgm-gw0` when the netmap has no spoke device, and on withdraw; or delete the link through a new
+- A fix: empty `hpk-gw0` when the netmap has no spoke device, and on withdraw; or delete the link through a new
   backend operation (row 117 has none).
 
-## #56 The table check sees only that table `inet wgmesh` exists
+## #56 The table check sees only that table `inet hopak` exists
 
-- Found 2026-11-30 in review. Touches `wgmesh-host` (`Nft::list_table`, `LinuxHost::apply`).
-- A table whose chains were flushed or edited, for example `nft flush chain inet wgmesh forward`, counts as in
+- Found 2026-11-30 in review. Touches `hopak-host` (`Nft::list_table`, `LinuxHost::apply`).
+- A table whose chains were flushed or edited, for example `nft flush chain inet hopak forward`, counts as in
   force until the text changes. On a gateway the flags then forward through an empty chain whose policy is
   accept. Between a flush and the next apply (up to the 60 s rebuild) nothing notices; the link monitor of
   section 6.8 or an `nft monitor` could.
@@ -1348,28 +1348,28 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #57 A revoked or abandoned newcomer never stops joining
 
-- Found 2026-11-30 by `bin/wgmesh/tests/sim.rs` (a revoked invite). Touches `bin/wgmeshd` (`join.rs`,
+- Found 2026-11-30 by `bin/hopak/tests/sim.rs` (a revoked invite). Touches `bin/hopakd` (`join.rs`,
   `Enrolment::ended`, the rebuild).
 - The hub drops the invite peer before the coordinator ends the enrolment stream, so a newcomer whose invite is
   revoked never receives that roster or the ending `Notice`. It keeps roster 2 and its bootstrap tunnel and
   alternates invite-key and mesh-key attempts until the lapse (in the simulation from 8 s to 298 s after a
-  revoke at 1 s), then tries the mesh key alone, every 60 s or less, for good. `wgmesh join` waits its 24 hours.
+  revoke at 1 s), then tries the mesh key alone, every 60 s or less, for good. `hopak join` waits its 24 hours.
   Section 3.4 says a node "the roster lists as neither … holds none", but this node can never see that roster.
 - Proposed fix: fail an active join at `not_after` plus the coordinator's 24 h hold (`REDEMPTION_HOLD`) and retire
   the tunnel. That also bounds #48 item 2 and #49.
 - Closed 2026-11-30 by DESIGN.md row 120: a join that no roster confirmed fails at the end of a five-minute last
   call after its deadline, `not_after` + 24 h + 1 h, and retires the tunnel through the failed join's withdraw.
-  Shown by `bin/wgmesh/tests/sim.rs` scenario revoke and by `bin/wgmeshd/tests/join.rs`. In the scenario the
+  Shown by `bin/hopak/tests/sim.rs` scenario revoke and by `bin/hopakd/tests/join.rs`. In the scenario the
   clocks step to 150 s before the deadline, no whole number of the agent's ticks, so only the agent's wakes put the
   failure within a second of its due second, by the agent's stamp and the test's clock. Afterwards bootstrap is
   null and no attempt follows, also after a restart.
 
 ## #58 Loose ends of the join deadline
 
-- Found 2026-11-30. Touches `wgmesh-proto`, `bin/wgmesh` (`enrol.rs`, `join.rs`), `bin/wgmeshd` (`join.rs`,
-  `status.rs`, `systemd/wgmeshd.service`).
-1. `REDEMPTION_HOLD` lives in `wgmeshd`, which the CLI re-exports, and in `wgmesh-coord`, held equal by
-   `bin/wgmesh/tests/invite.rs` and `sim.rs`. It is a protocol fact; its single home would be `wgmesh-proto`.
+- Found 2026-11-30. Touches `hopak-proto`, `bin/hopak` (`enrol.rs`, `join.rs`), `bin/hopakd` (`join.rs`,
+  `status.rs`, `systemd/hopakd.service`).
+1. `REDEMPTION_HOLD` lives in `hopakd`, which the CLI re-exports, and in `hopak-coord`, held equal by
+   `bin/hopak/tests/invite.rs` and `sim.rs`. It is a protocol fact; its single home would be `hopak-proto`.
 2. `confirm` of a lapsed invite ends with "connects as a member about 10 s from now" even when the newcomer is
    offline. It could say that the newcomer must come back by `not_after` + 25 h by its clock (plus its last
    call), and that `revoke` removes a member that never comes.
@@ -1388,14 +1388,14 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
    for the node. Its last call finds nothing and it fails, while the coordinator keeps the redemption and the
    owner sees a member that waits.
 8. `status` shows neither the deadline, nor the last call, nor whether the agent counts the join confirmed.
-   `wgmesh join` counts its own bound from its own first reading past the deadline, so an agent restarted later
+   `hopak join` counts its own bound from its own first reading past the deadline, so an agent restarted later
    than that may still be in its last call when the command gives up; the command then says what the agent last
    showed. Its "lists this node as member" message reads `node.name`, which is looked up by node id alone, so a
    rival's member entry shows the same way.
 
 ## #59 The agent's status does not say which policy and filter are in force
 
-- Found 2026-11-30. Touches `bin/wgmeshd` (the status document), `bin/wgmesh` (`status`, `policy apply`).
+- Found 2026-11-30. Touches `bin/hopakd` (the status document), `bin/hopak` (`status`, `policy apply`).
 - Section 8.2 says `status` shows the compiler's fault (`Netmap::policy`: `compiled` and `fault`). The status
   document carries neither the fault nor anything that names the policy or the table in force (a hash of the
   text, when the table was written). It does carry `apply_error`, the chain of a device or host-state failure that
@@ -1441,7 +1441,7 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #63 The extension resolves the hub's name differently from section 6.2
 
-- Found 2026-11-30. Touches `ios/Sources/WGMeshTunnel` (`EndpointResolver.swift`) and DESIGN.md section 6.2.
+- Found 2026-11-30. Touches `ios/Sources/HopakTunnel` (`EndpointResolver.swift`) and DESIGN.md section 6.2.
 - Section 6.2 says names resolve with flags 0, at start and on every network change. The spoke-mode extension
   calls `getaddrinfo` with `AI_ADDRCONFIG` and a family preference, at start, on every path change and, for a
   name, every 5 minutes (row 128). Either is defensible (`AI_ADDRCONFIG` drops families the device has no address
@@ -1458,10 +1458,10 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #65 A local user who binds the in-band port or the sync port first takes the node out of gossip or peer sync
 
-- Found 2026-11-30. Touches `bin/wgmeshd` (`agent/peers.rs`, `peers.rs`), the roster defaults and `inband::PORT`
+- Found 2026-11-30. Touches `bin/hopakd` (`agent/peers.rs`, `peers.rs`), the roster defaults and `inband::PORT`
   (section 13.4).
 - UDP 8766 and the roster's `sync_port` (8767) are unprivileged. While the agent holds neither (at boot before
-  its first apply, during a restart, after `wgm0` is made again), any local user can bind `[::]:8766` or
+  its first apply, during a restart, after `hpk0` is made again), any local user can bind `[::]:8766` or
   `[::]:8767`, or the app address with `IPV6_FREEBIND`, and the agent's bind fails with `EADDRINUSE`.
   - 8766: the node sends no `Head` and takes none, so it never learns of a newer roster by gossip (a withheld
     revocation does not reach it, M2 criterion 7) and never announces its own. The input filter admits by
@@ -1484,7 +1484,7 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #66 Peer sync runs only when a `Head` differs
 
-- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`) and `bin/wgmeshd` (`agent/peers.rs`).
+- Found 2026-11-30. Touches `hopak-core` (`gossip.rs`) and `bin/hopakd` (`agent/peers.rs`).
 - Section 4.3 also has a node sync with one active peer every 10 minutes, and when handshakes to a static peer
   keep failing. Neither is built, so a re-signed record spreads by peer sync only when a roster `Head` differs;
   the coordinator still distributes it. `Probe`, `ProbeAck` and the other in-band types are counted as
@@ -1493,21 +1493,21 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #67 A `Head` every 60 s keeps WireGuard sessions alive
 
-- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`) and the iOS engine (M4).
+- Found 2026-11-30. Touches `hopak-core` (`gossip.rs`) and the iOS engine (M4).
 - Every live peer gets a `Head` every 60 s, so no session between agents goes idle. On Linux in M2 that costs
   nothing that matters; on the phone it keeps the radio awake (section 6.9).
 - Revisit before M4: a longer period, or no periodic `Head` toward the phone.
 
 ## #68 The coordinator and the core each reckon what a peer holds
 
-- Found 2026-11-30. Touches `wgmesh-coord` (`snapshot.rs`) and `wgmesh-core` (`control/reconcile.rs`).
+- Found 2026-11-30. Touches `hopak-coord` (`snapshot.rs`) and `hopak-core` (`control/reconcile.rs`).
 - The coordinator's `Held` and `Difference` duplicate the core's `PeerHeld` and `Lacking`, which the control
-  client and the sync server share. No refactor yet: `wgmesh-coord` does not depend on `wgmesh-core`.
+  client and the sync server share. No refactor yet: `hopak-coord` does not depend on `hopak-core`.
 - A fix moves one reckoning where both may use it.
 
 ## #69 `Head` names only the lowest hash of a serial
 
-- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`) and section 13.4. A note on #15.
+- Found 2026-11-30. Touches `hopak-core` (`gossip.rs`) and section 13.4. A note on #15.
 - A node that holds both rival rosters of a serial announces the lowest hash. Its peer that holds only that
   lower one announces the same head, so the higher rival never spreads by gossip; only a sync started for
   another reason, or the coordinator, carries it.
@@ -1515,7 +1515,7 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #70 A peer's sync pacing starts afresh when it leaves the gossip list and comes back
 
-- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`).
+- Found 2026-11-30. Touches `hopak-core` (`gossip.rs`).
 - `Gossip` forgets a peer that leaves the driver's list (the netmap's members with full access), with its
   back-off. Only signed state changes the list, but a roster that takes a member's full access away and gives
   it back resets its pacing.
@@ -1523,14 +1523,14 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #71 The stale-base check does not judge a restored coordinator
 
-- Found 2026-11-30. Touches `bin/wgmesh` (`admin.rs`) and `wgmesh-coord`.
+- Found 2026-11-30. Touches `bin/hopak` (`admin.rs`) and `hopak-coord`.
 - Section 4.6 also wants `--force` when "the coordinator was just restored". Nothing tells the CLI that the
   coordinator's store was restored, so after a restore the base is judged by the peers' heads alone (row 132).
 - A fix: the coordinator states a restore in its answer or status until the owner acknowledges it.
 
 ## #72 Two agents whose sessions start together send one `Head` too many
 
-- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`).
+- Found 2026-11-30. Touches `hopak-core` (`gossip.rs`).
 - `Gossip::in_band` answers the first `Head` of a peer's session even when this node already sent its own
   `Head` at its session start, so two agents that turn live together send three datagrams where two would do;
   every simulated join shows box2 sending `Head 3` twice.
@@ -1539,7 +1539,7 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #73 A sync that reached its head delays the next sync with that peer by 10 s
 
-- Found 2026-11-30. Touches `wgmesh-core` (`gossip.rs`).
+- Found 2026-11-30. Touches `hopak-core` (`gossip.rs`).
 - After a sync that reached the head it was started for, the next sync with that peer waits `SYNC_PAUSE`
   (10 s), even for a new, genuine head. A second roster signed 2 to 10 s after the first reaches the peer
   only when that pause ends (within 2 s it rides the session still open), and step 4's 3 s wait then reports
@@ -1550,14 +1550,14 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #74 `spoke add`, `renew` and `rm` read the system clock
 
-- Found 2026-11-30. Touches `bin/wgmesh` and the simulation.
+- Found 2026-11-30. Touches `bin/hopak` and the simulation.
 - They sign on `Clock::system()`, so in the simulation `spoke add`'s roster differs on every run and stays
   out of the trace. Giving them the `Runner`'s clock, as `revoke` and `node set` have, makes it repeatable;
   the keys stay on the operating system's source (row 119).
 
 ## #75 An agent that restarts inside live WireGuard sessions waits up to 60 s for its peers' `Head`s
 
-- Found 2026-11-30 by review. Touches `wgmesh-core` (`gossip.rs`), `bin/wgmesh` (`admin.rs`) and section
+- Found 2026-11-30 by review. Touches `hopak-core` (`gossip.rs`), `bin/hopak` (`admin.rs`) and section
   13.4.
 - A kernel session outlives an agent restart (section 4.4), so the peers' gossip sees no new session. It does
   not answer the restarted agent's session-start `Head` when that equals its own: it answers only the first
@@ -1565,14 +1565,14 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
   that peer's next periodic one, up to 60 s later. Until then every signing command wants `--force` (row
   132), and the advice says to wait. Pinned by
   `a_peer_whose_agent_restarts_inside_its_session_is_not_answered_and_has_the_next_periodic_head`
-  (`crates/wgmesh-core/tests/gossip.rs`).
+  (`crates/hopak-core/tests/gossip.rs`).
 - Answering an equal `Head` that comes outside the peer's 60 s period does not work: the answers are outside
   the period too, and two nodes then answer each other every period. A fix needs the `Head` to tell a new run
   of its sender (a boot counter, nonce or flag in the in-band format), which changes section 13.4.
 
 ## #76 Peer sync's bounds hold per session, not per time
 
-- Found 2026-11-30 by review. Touches `bin/wgmeshd` (`agent/peers.rs`, `peer_sync.rs`).
+- Found 2026-11-30 by review. Touches `bin/hopakd` (`agent/peers.rs`, `peer_sync.rs`).
 - A session ends after 16 refused objects, after more than 1024 objects that changed nothing, after 16
   objects whose signer had already changed the state in that session, or 60 s (server) or 30 s (client)
   after the connection, whatever it is doing then. An unchanged object costs a signature check, about 45 ms
@@ -1580,7 +1580,7 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
   netmap rebuilt and applied, `Hello` to the coordinator), about 2 ms in a release build on disk, more in a
   large mesh. An honest end brings each node's record once. The limits are judged after each batch the driver
   applied, so a session can verify one `Update` (up to 1024 objects) past them: about 2 x 1024 signature
-  checks (pinned by "closed after 2048 objects that changed nothing" in `bin/wgmeshd/tests/peers.rs`). The
+  checks (pinned by "closed after 2048 objects that changed nothing" in `bin/hopakd/tests/peers.rs`). The
   repeats of a session count together, so a member that re-signs its own record with a rising `seq` brings
   its first change and 16 repeats, 17 full changes per stream, 18 for a witness (its record and its statement). Repeats are
   counted per stream: a member that opens one sync stream after another starts each afresh: a newer stream replaces the older at once (row 130), and every accepted stream clones the
@@ -1596,27 +1596,27 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
   owner's choice: a window that long cuts an honest session when more than 16 records it brings were
   re-signed within the window, and a session that is cut falls short and doubles its pause (row 129).
 
-## #78 The control listener stays on a deleted `wgm0`
+## #78 The control listener stays on a deleted `hpk0`
 
-- Found 2026-11-30 by review. Touches `bin/wgmeshd` (`handover.rs`, `agent.rs`) and `wgmesh-coord`
+- Found 2026-11-30 by review. Touches `bin/hopakd` (`handover.rs`, `agent.rs`) and `hopak-coord`
   (`handover.rs`).
-- The agent on the coordinator's host binds the control listener to `wgm0` (`SO_BINDTODEVICE`, which the
-  kernel keeps as an interface index) and hands it to the coordinator (row 104). When `wgm0` is deleted and
+- The agent on the coordinator's host binds the control listener to `hpk0` (`SO_BINDTODEVICE`, which the
+  kernel keeps as an interface index) and hands it to the coordinator (row 104). When `hpk0` is deleted and
   made again, the agent configures the new device and binds its peer sockets again (rows 130 and 135), but
   the listener stays on the old index: a member's connection to `[app]:control_port` arriving on the new
-  `wgm0` is reset, so members have no control stream to the coordinator (record pushes, `Presence`) until the
+  `hpk0` is reset, so members have no control stream to the coordinator (record pushes, `Presence`) until the
   coordinator restarts. Gossip and peer sync still carry rosters, so M2 criterion 7 holds. The agent does not
   hand over again (the hand-over is due only after a new stream to the coordinator), and the coordinator
   refuses a second listener (`ListenerRefusal::Held`). Shown by a kernel probe in `unshare -Urn`; no rig case
-  replaces `wgm0` on the hub.
-- A fix needs both ends: the agent makes the hand-over due again when `wgm0`'s index changes from the one the
+  replaces `hpk0` on the hub.
+- A fix needs both ends: the agent makes the hand-over due again when `hpk0`'s index changes from the one the
   listener was bound under, and the coordinator takes a replacement listener from the agent socket instead
-  of keeping the first for its lifetime, which changes row 104. A rig case that replaces the hub's `wgm0`
+  of keeping the first for its lifetime, which changes row 104. A rig case that replaces the hub's `hpk0`
   and checks that box2's control stream comes back.
 
 ## #77 A peer's sync pause outlasts the claim it was for
 
-- Found 2026-11-30 by review. Touches `wgmesh-core` (`gossip.rs`).
+- Found 2026-11-30 by review. Touches `hopak-core` (`gossip.rs`).
 - After syncs with a peer that opened a stream and fell short, the pause doubles up to 10 minutes, and only a
   sync that reached its head resets it. A claim the node reaches by another path (the coordinator) is
   dropped, but the pause stays. A later genuine head of that peer, a withheld revocation included, waits for
@@ -1630,9 +1630,9 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #79 The policy language says `kind:spoke` where the user's text says device
 
-- Found 2026-12-01 with the word device (DESIGN.md row 136). Touches `wgmesh-policy` and `bin/wgmesh`.
+- Found 2026-12-01 with the word device (DESIGN.md row 136). Touches `hopak-policy` and `bin/hopak`.
 - Every text a user reads says device for a spoke, but a policy file still selects them with `kind:spoke`
-  (`wgmesh admin policy check | plan | apply`, and `init`'s policy that `plan` prints). An owner who writes
+  (`hopak admin policy check | plan | apply`, and `init`'s policy that `plan` prints). An owner who writes
   `kind:device` gets an unknown-kind error.
 - A fix: accept `kind:device` as a second spelling of `kind:spoke` in the compiler, print `kind:device` where
   the CLI shows a policy, and add a test that both spellings compile to the same rules. The roster and the
@@ -1640,32 +1640,32 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 
 ## #80 The coordinator measures nothing of its own
 
-- Found 2026-12-01 with the agent's metrics (DESIGN.md row 137). Touches `wgmesh-coord`, `wgmesh-proto`
-  (`control.proto` or `local.proto`) and `bin/wgmesh`.
-- The agent times its steps and `wgmesh metrics` prints them, but the coordinator's own work (the store owner's
+- Found 2026-12-01 with the agent's metrics (DESIGN.md row 137). Touches `hopak-coord`, `hopak-proto`
+  (`control.proto` or `local.proto`) and `bin/hopak`.
+- The agent times its steps and `hopak metrics` prints them, but the coordinator's own work (the store owner's
   queue wait and SQLite time per request kind, snapshot publishes, sessions open) has no number. The agent's
   `coordinator_hello` round trip covers it from outside only, and only on the coordinator host: a member on
   another node reaches the coordinator over the TCP control stream (`control.rs`), whose round trips are not
   timed.
 - A fix: time the requests in `service.rs`'s owner task on Tokio's clock with the same buckets, answer a new
-  `CoordStatus` request on the admin socket with them, and have `wgmesh metrics` print them as
-  `wgmesh_coordinator_*` when the admin socket answers. The fuzz lockfiles move with any change of
-  `wgmesh-proto`.
+  `CoordStatus` request on the admin socket with them, and have `hopak metrics` print them as
+  `hopak_coordinator_*` when the admin socket answers. The fuzz lockfiles move with any change of
+  `hopak-proto`.
 
 ## #81 The internet exit follows its uplink only at the next build, and only in the main table
 
-- Found 2026-12-01 with the internet exit (DESIGN.md row 138). Touches `wgmesh-host` (`netlink.rs`) and
-  `bin/wgmeshd` (`agent.rs`).
+- Found 2026-12-01 with the internet exit (DESIGN.md row 138). Touches `hopak-host` (`netlink.rs`) and
+  `bin/hopakd` (`agent.rs`).
 - The uplink is the interface of the main table's IPv4 default route with the lowest metric. The agent reads
   it when it builds a netmap with an exit spoke, at least every 60 s (`REBUILD_INTERVAL`); there is no route
   monitor. After the default route moves (Wi-Fi to Ethernet, a redial on a new interface), masquerade
-  follows at once, since `inet wgmesh` names no uplink, but replies that arrive on the new uplink are dropped
+  follows at once, since `inet hopak` names no uplink, but replies that arrive on the new uplink are dropped
   until the next build sets its flag, unless the flag was on already; for as long, the old uplink keeps the
   flag the agent owns. Default routes outside the main table (wg-quick's table, another VPN client, policy
   routing) are not read, so their interfaces get no flag and the device's replies through them are dropped.
   Nor is a default route that names a nexthop object alone (`ip route add default nhid <id>` with
   `net.ipv4.nexthop_compat_mode = 0`): its dump carries no interface, so the exit has no uplink.
-  `bin/wgmeshd/tests/exit.rs`
+  `bin/hopakd/tests/exit.rs`
   (`the_uplinks_are_taken_again_at_each_build_so_a_moved_route_is_followed_within_a_minute`) shows the agent
   take the uplink names it is given again at the next build, on a paused clock: not yet at 30 s, taken at
   61 s. No rig moves a real default route or measures the replies dropped on the new uplink until then:
@@ -1677,13 +1677,13 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 - A fix: the link monitor of section 6.8. Keep the rtnetlink multicast receiver that `LinuxHost::connect`
   drops, subscribe to `RTNLGRP_IPV4_ROUTE` and `RTNLGRP_LINK`, and schedule a build within 1 s of a change
   to a default route or to a link that is not ours. Find the uplink with `RTM_GETROUTE` for a far
-  destination from an exit spoke's address with `iif wgm-gw0`, as the kernel routes the device's packets,
+  destination from an exit spoke's address with `iif hpk-gw0`, as the kernel routes the device's packets,
   rather than by reading the main table, so that policy routing is followed too.
 
 ## #82 An exit device reaches the home router's public address and public prefixes connected to the hub
 
-- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `wgmesh-core` (the blocked
-  list), `wgmesh-host` (the exit table), `bin/wgmeshd` and `bin/wgmesh` (`--dns`).
+- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `hopak-core` (the blocked
+  list), `hopak-host` (the exit table), `bin/hopakd` and `bin/hopak` (`--dns`).
 - The exit's blocked list holds private and special ranges only. A packet from an exit device to the home
   router's public address leaves the hub on the uplink, masqueraded, and reaches the router from its LAN
   side, where a typical home router serves its admin pages, SSH and DNS. Through NAT loopback the router's
@@ -1696,28 +1696,28 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 - A fix: while exits exist, drop for exit sources the addresses that the gateway's own `spoke_endpoint`
   resolves to, normally the router's public address, resolved again at each build, and the IPv4 prefixes
   connected to interfaces that are not ours. Both are values of the host, so they belong in
-  `inet wgmesh-exit`, which then exists while exits do and not only while the agent owns an uplink flag.
+  `inet hopak-exit`, which then exists while exits do and not only while the agent owns an uplink flag.
   `--dns` refuses the same addresses. Rig cases: a listener on the router's public address and a router DNAT
   to a LAN host, both out of the device's reach.
 
 ## #83 A gateway whose uplink forwards anyway passes mesh sources from the LAN into its interfaces
 
-- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `wgmesh-host` (`filter.rs`).
+- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `hopak-host` (`filter.rs`).
 - The input chain drops a mesh source address that arrives on an interface not ours. The forward chain drops
-  it only while exits exist (row 138); otherwise a packet from the LAN bound for `wgm0` or `wgm-gw0` is not
+  it only while exits exist (row 138); otherwise a packet from the LAN bound for `hpk0` or `hpk-gw0` is not
   returned, since it leaves through one of them, and meets the stateful accepts, which match on any interface.
   On a gateway whose uplink forwards without the exit (`net.ipv4.ip_forward = 1`, set by Docker or the interim
   star) and whose reverse-path filter is loose (systemd's default of 2), a LAN host can send a packet with a
   mesh source that matches the reply direction of a live flow through the gateway, which is easy for UDP, and
-  the hub forwards it into `wgm-gw0` or `wgm0`. Reasoned, not run; a strict reverse-path filter stops it.
+  the hub forwards it into `hpk-gw0` or `hpk0`. Reasoned, not run; a strict reverse-path filter stops it.
 - A fix: write the mesh-source drop of both families first in the forward chain of every gateway, or of
   every node, not only while exits exist. That changes the table of every gateway and its snapshots, which
   row 138 keeps unchanged without an exit, so it needs a decision-log row of its own.
 
 ## #84 The uplink's large receive offload stays off after the exit ends
 
-- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `wgmesh-host` (the uplink
-  flags) and `bin/wgmesh` (`doctor.rs`).
+- Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `hopak-host` (the uplink
+  flags) and `bin/hopak` (`doctor.rs`).
 - Writing 1 to `net.ipv4.conf.<if>.forwarding` makes the kernel turn off large receive offload (LRO) on the
   device, and on the lower devices of a bridge or a bond (`devinet_sysctl_forward` calls `dev_disable_lro`);
   writing 0 does not turn it on again. On a network card that had LRO on, the first grant on a hub whose flag
@@ -1730,11 +1730,11 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/wgmesh/src/admin.rs` (`Pee
 ## #85 An uplink flag the agent owns stays owned when the host turns `ip_forward` on during the grant
 
 - Found 2026-12-01 by review of the internet exit's uplink flags (DESIGN.md section 9.2, row 138). Touches
-  `wgmesh-host` (`uplink.rs`).
+  `hopak-host` (`uplink.rs`).
 - The agent gives an owned uplink flag up as found on only when it would clear or suspend it while
   `net.ipv4.ip_forward` reads 1. If the host turns `ip_forward` on while a grant is on and the agent owns
-  the flag, as Docker does when it starts, the flag stays owned, and with it table `inet wgmesh-exit`, whose
-  forward chain drops IPv4 that enters the uplink unless it leaves through `wgm-gw0`. Forwarding the host
+  the flag, as Docker does when it starts, the flag stays owned, and with it table `inet hopak-exit`, whose
+  forward chain drops IPv4 that enters the uplink unless it leaves through `hpk-gw0`. Forwarding the host
   set up for itself on that uplink, such as Docker's published ports reached from the LAN, is then dropped
   until the grant ends or the agent restarts. Reasoned, not run.
 - A fix: at every set step, give up an owned flag that reads 1 while `ip_forward` reads 1, as the clear step
@@ -1753,26 +1753,26 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
 ## #86 `doctor` judges other forward chains by their policy and never reads their rules
 
 - Found 2026-12-01 while writing the internet exit's doctor checks (DESIGN.md section 9.2, row 138). Touches
-  `wgmesh-host` (`doctor.rs`, `probe.rs`) and `bin/wgmesh` (`doctor.rs`).
-- `doctor` lists the base chains on the forward hook of tables `ip` and `inet` other than wgmesh's whose
+  `hopak-host` (`doctor.rs`, `probe.rs`) and `bin/hopak` (`doctor.rs`).
+- `doctor` lists the base chains on the forward hook of tables `ip` and `inet` other than Hopak's whose
   policy is drop, from `nft -j list chains`, which carries no rules. On a Docker host it therefore warns
   about `ip filter FORWARD` and prints the two `DOCKER-USER` rules even after the owner added them, and it
   cannot tell a firewall of the owner's that accepts the exit from one that drops it. Chains that
   `iptables-legacy` keeps outside nftables are not seen at all.
 - A fix: list the rules of `DOCKER-USER` and of each listed chain (`nft -j list chain <family> <table>
-  <name>`) and drop the warning for a chain whose rules accept what enters on `wgm-gw0` and leaves on the
+  <name>`) and drop the warning for a chain whose rules accept what enters on `hpk-gw0` and leaves on the
   uplink, and its replies; for `iptables-legacy`, read `iptables -S FORWARD` beside it.
 
 ## #87 The rigs have no ufw, and no container bridge but in one namespace test
 
 - Found 2026-12-01 on the owner's hub, after a join timed out there (DESIGN.md sections 11.1 and 13.2, row
-  139). Touches the rigs (`tests/m2-netns.sh`, `tests/docker/`) and `bin/wgmesh` (`doctor.rs`, `setup --ufw`).
+  139). Touches the rigs (`tests/m2-netns.sh`, `tests/docker/`) and `bin/hopak` (`doctor.rs`, `setup --ufw`).
 - What broke on the hub could not break in the rigs. No rig runs ufw with its default deny, so a missing
-  `ufw allow 51821/udp` (`wgm0`'s port) never stopped a join or a peer there. No rig host had a container
+  `ufw allow 51821/udp` (`hpk0`'s port) never stopped a join or a peer there. No rig host had a container
   bridge, so the order of local endpoints never mattered.
 - The host adapter's namespace test now has a `docker0`-like dummy and a down link
   (`the_lan_addresses_lead_with_the_default_route_and_leave_out_containers`). An M2 rig variant with ufw
-  active (default deny incoming and routed), set up by `wgmesh setup --ufw` alone, would catch the next
+  active (default deny incoming and routed), set up by `hopak setup --ufw` alone, would catch the next
   missing rule, and would show that the doctor's ufw check and `setup` agree. A rig node with a down
   `docker0` that sorts before its LAN would show the order end to end, from the record to the newcomer's
   bootstrap tunnel.
@@ -1791,8 +1791,8 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
 
 ## #89 The dashboard's terminal test timed out once
 
-- Found 2026-12-02. Touches `bin/wgmesh/tests/dash.rs`.
-- `the_binary_draws_on_a_terminal_answers_keys_and_gives_the_terminal_back` runs `wgmesh dash` on a pseudo
+- Found 2026-12-02. Touches `bin/hopak/tests/dash.rs`.
+- `the_binary_draws_on_a_terminal_answers_keys_and_gives_the_terminal_back` runs `hopak dash` on a pseudo
   terminal and waits up to 20 s for each screen it expects. It timed out once in a full run of the file, while
   another session's build loaded the machine; eleven runs after it passed. Which text never arrived was not kept.
 - A fix: on a timeout, print the last screen the test read, so that the next failure says what was missing; then

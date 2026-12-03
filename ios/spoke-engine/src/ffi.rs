@@ -1,5 +1,5 @@
 //! The C ABI that the packet-tunnel extension calls (DESIGN.md section 11.2), declared by hand in
-//! `include/wgm_spoke.h`. Every function may be called on any thread, but not on one of the engine's own
+//! `include/hpk_spoke.h`. Every function may be called on any thread, but not on one of the engine's own
 //! threads (from inside the log callback).
 //!
 //! # Ownership
@@ -7,20 +7,20 @@
 //! - Strings passed in are NUL-terminated UTF-8, borrowed for the call only. The configuration text holds
 //!   the private key and the preshared key: Rust copies neither the text nor the keys outside buffers that
 //!   wipe themselves, and Swift wipes its own buffer after the call.
-//! - Strings returned (`wgm_spoke_status`, `wgm_spoke_summary`) are allocated by Rust and freed with
-//!   `wgm_free`, exactly once. They hold no secret.
-//! - `tun_fd` stays Swift's: the engine works on a duplicate, which it closes in `wgm_spoke_stop`.
+//! - Strings returned (`hpk_spoke_status`, `hpk_spoke_summary`) are allocated by Rust and freed with
+//!   `hpk_free`, exactly once. They hold no secret.
+//! - `tun_fd` stays Swift's: the engine works on a duplicate, which it closes in `hpk_spoke_stop`.
 //! - `log` runs on the library's one logger thread, one call at a time (see [`crate::logging`]). It must
-//!   return promptly and must not wait for the thread or queue that calls `wgm_spoke_start` or
-//!   `wgm_spoke_stop`. The `line` passed to it is valid during that call only.
-//! - `log` and `ctx` must stay valid until `wgm_spoke_stop` (or a failed `wgm_spoke_start`) returns, which
+//!   return promptly and must not wait for the thread or queue that calls `hpk_spoke_start` or
+//!   `hpk_spoke_stop`. The `line` passed to it is valid during that call only.
+//! - `log` and `ctx` must stay valid until `hpk_spoke_stop` (or a failed `hpk_spoke_start`) returns, which
 //!   is after the last call into `log` as long as each call returns within 0.5 s. A call still running
 //!   after that is abandoned: the stop returns anyway, no further call starts, and `ctx` must stay valid
 //!   until the abandoned call has returned.
 //!
 //! # One lifecycle at a time
 //!
-//! `wgm_spoke_start` and `wgm_spoke_stop` hold one lifecycle lock for their whole run, so a stop and a
+//! `hpk_spoke_start` and `hpk_spoke_stop` hold one lifecycle lock for their whole run, so a stop and a
 //! start, or two stops, never overlap: each installs or removes the log callback of the engine it starts
 //! or stops. The engine's slot has a lock of its own, held only to read or swap the slot, so the other
 //! calls never wait for a start or a stop in progress; during a start they see no engine, and the status
@@ -64,7 +64,7 @@ pub enum Code {
     NullArgument = -1,
     /// A string was not UTF-8, or longer than its limit (4096 bytes for the configuration).
     InvalidString = -2,
-    /// The configuration text was rejected; `wgm_spoke_summary` says why.
+    /// The configuration text was rejected; `hpk_spoke_summary` says why.
     InvalidConfig = -3,
     /// The endpoint is not `a.b.c.d:port` or `[v6]:port`.
     InvalidEndpoint = -4,
@@ -104,10 +104,10 @@ impl Code {
 /// or swap the slot.
 static ENGINE: Mutex<Option<Arc<Engine>>> = Mutex::new(None);
 
-/// Held by `wgm_spoke_start` and `wgm_spoke_stop` for their whole run (see the module documentation).
+/// Held by `hpk_spoke_start` and `hpk_spoke_stop` for their whole run (see the module documentation).
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 
-/// True while `wgm_spoke_start` builds an engine, for the status.
+/// True while `hpk_spoke_start` builds an engine, for the status.
 static STARTING: AtomicBool = AtomicBool::new(false);
 
 fn current() -> Option<Arc<Engine>> {
@@ -155,8 +155,8 @@ struct SwiftLog {
 }
 
 // SAFETY: the ABI contract (header and module docs) makes `log` callable with `ctx` from any thread until
-// `wgm_spoke_stop` returns; the logger thread is the only one that calls it, one call at a time, and
-// `logging::set_sink(None)` in `wgm_spoke_stop` ends that thread's calls.
+// `hpk_spoke_stop` returns; the logger thread is the only one that calls it, one call at a time, and
+// `logging::set_sink(None)` in `hpk_spoke_stop` ends that thread's calls.
 unsafe impl Send for SwiftLog {}
 
 impl SwiftLog {
@@ -180,7 +180,7 @@ fn to_c_string(text: String) -> *mut c_char {
 /// - `config`: the wg-quick text of the spoke, at most 4096 bytes, with `PrivateKey`.
 /// - `endpoint`: the gateway's resolved address, `a.b.c.d:port` or `[v6]:port`; NULL waits for the peer to
 ///   dial (tests only).
-/// - `tun_fd`: the utun descriptor (`wgm_spoke_utun_fd`); the engine duplicates it.
+/// - `tun_fd`: the utun descriptor (`hpk_spoke_utun_fd`); the engine duplicates it.
 /// - `log`, `ctx`: the log callback, or NULL for none.
 ///
 /// Returns 0, or a negative [`Code`]. Returns within 3 s, after a stop in progress has finished.
@@ -189,9 +189,9 @@ fn to_c_string(text: String) -> *mut c_char {
 ///
 /// `config` and `endpoint` are NULL or NUL-terminated strings valid for the call. `tun_fd` is an open
 /// descriptor for the call's duration. `log` with `ctx` may be called from any thread until
-/// `wgm_spoke_stop` returns.
+/// `hpk_spoke_stop` returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wgm_spoke_start(
+pub unsafe extern "C" fn hpk_spoke_start(
     config: *const c_char,
     endpoint: *const c_char,
     tun_fd: i32,
@@ -257,7 +257,7 @@ pub unsafe extern "C" fn wgm_spoke_start(
 ///
 /// `endpoint` is NULL or a NUL-terminated string valid for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wgm_spoke_set_endpoint(endpoint: *const c_char) -> i32 {
+pub unsafe extern "C" fn hpk_spoke_set_endpoint(endpoint: *const c_char) -> i32 {
     // SAFETY: the caller's contract for `endpoint`.
     let parsed = match unsafe { borrow_str(endpoint, MAX_ENDPOINT_LEN) }.and_then(parse_endpoint) {
         Ok(endpoint) => endpoint,
@@ -276,7 +276,7 @@ pub unsafe extern "C" fn wgm_spoke_set_endpoint(endpoint: *const c_char) -> i32 
 /// The device's network path changed (`NWPathMonitor`): the engine re-binds its UDP socket and gets a
 /// keepalive out so the hub roams. Returns at once; does nothing when no engine runs or it is suspended.
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_spoke_net_changed() {
+pub extern "C" fn hpk_spoke_net_changed() {
     if let Some(engine) = current() {
         // A full queue drops this change; the next path update brings another.
         let _ = engine.net_changed();
@@ -286,26 +286,26 @@ pub extern "C" fn wgm_spoke_net_changed() {
 /// Suspends the engine (`sleepWithCompletionHandler`); returns once suspended, within 2 s. Call the
 /// system's completion handler after it returns.
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_spoke_sleep() {
+pub extern "C" fn hpk_spoke_sleep() {
     if let Some(engine) = current() {
         // A timeout leaves the engine to finish on its own; the system may freeze the process now.
         let _ = engine.sleep();
     }
 }
 
-/// Resumes after `wgm_spoke_sleep` (`wake`): fresh socket, fresh handshake. Returns at once.
+/// Resumes after `hpk_spoke_sleep` (`wake`): fresh socket, fresh handshake. Returns at once.
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_spoke_wake() {
+pub extern "C" fn hpk_spoke_wake() {
     if let Some(engine) = current() {
         let _ = engine.wake();
     }
 }
 
 /// The status as JSON: `{"state", "handshake_age_s", "rx_bytes", "tx_bytes", "endpoint", "last_error",
-/// ...}`; state `stopped` when no engine runs, `starting` while `wgm_spoke_start` builds one. Free with
-/// `wgm_free`. NULL only if allocation failed.
+/// ...}`; state `stopped` when no engine runs, `starting` while `hpk_spoke_start` builds one. Free with
+/// `hpk_free`. NULL only if allocation failed.
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_spoke_status() -> *mut c_char {
+pub extern "C" fn hpk_spoke_status() -> *mut c_char {
     let json = match current() {
         Some(engine) => engine.status().to_json(),
         None if STARTING.load(Ordering::Relaxed) => Status::idle_json(State::Starting),
@@ -317,14 +317,14 @@ pub extern "C" fn wgm_spoke_status() -> *mut c_char {
 /// The public part of a configuration text as JSON, for `NEPacketTunnelNetworkSettings` and the endpoint
 /// lookup, with the keys [`crate::summary`] lists (`dns` and `full_tunnel` among them); or
 /// `{"error": "...", "code": -3}` when the text is rejected (the message names a line and a key, never a
-/// value). Works without a running engine. Free with `wgm_free`. NULL only if `config` is NULL or
+/// value). Works without a running engine. Free with `hpk_free`. NULL only if `config` is NULL or
 /// allocation failed.
 ///
 /// # Safety
 ///
 /// `config` is NULL or a NUL-terminated string valid for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wgm_spoke_summary(config: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn hpk_spoke_summary(config: *const c_char) -> *mut c_char {
     // SAFETY: the caller's contract for `config`.
     let json = match unsafe { borrow_str(config, MAX_CONFIG_LEN) } {
         Err(Code::NullArgument) => return std::ptr::null_mut(),
@@ -345,7 +345,7 @@ fn error_json(message: &str, code: Code) -> String {
 /// start or stop in progress has finished. After it returns no call into `log` starts (see the module
 /// documentation for a call that is still running). Does nothing when no engine runs.
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_spoke_stop() {
+pub extern "C" fn hpk_spoke_stop() {
     let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
     let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(engine) = engine {
@@ -360,7 +360,7 @@ pub extern "C" fn wgm_spoke_stop() {
 /// WireGuardKit does; -1 when none is open, and always -1 off Apple platforms. Call it after
 /// `setTunnelNetworkSettings` has completed.
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_spoke_utun_fd() -> i32 {
+pub extern "C" fn hpk_spoke_utun_fd() -> i32 {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     {
         crate::tun::find_utun_fd().unwrap_or(-1)
@@ -375,9 +375,9 @@ pub extern "C" fn wgm_spoke_utun_fd() -> i32 {
 ///
 /// # Safety
 ///
-/// `ptr` is NULL or a pointer returned by `wgm_spoke_status` or `wgm_spoke_summary` and not freed yet.
+/// `ptr` is NULL or a pointer returned by `hpk_spoke_status` or `hpk_spoke_summary` and not freed yet.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wgm_free(ptr: *mut c_char) {
+pub unsafe extern "C" fn hpk_free(ptr: *mut c_char) {
     if !ptr.is_null() {
         // SAFETY: the caller's contract: `ptr` came from `CString::into_raw` in this library, once.
         drop(unsafe { CString::from_raw(ptr) });
@@ -395,7 +395,7 @@ mod tests {
         // SAFETY: a string this library returned, freed right after.
         let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
         // SAFETY: NULL.
-        unsafe { wgm_free(ptr) };
+        unsafe { hpk_free(ptr) };
         serde_json::from_str(&text).unwrap()
     }
 
@@ -427,44 +427,44 @@ mod tests {
 
     #[test]
     fn calls_without_an_engine() {
-        let status = take(wgm_spoke_status());
+        let status = take(hpk_spoke_status());
         assert_eq!(status["state"], "stopped");
         let null = std::ptr::null_mut();
         // SAFETY: literals with a terminator, or NULL.
-        let rc = unsafe { wgm_spoke_set_endpoint(c"192.0.2.1:51820".as_ptr()) };
+        let rc = unsafe { hpk_spoke_set_endpoint(c"192.0.2.1:51820".as_ptr()) };
         assert_eq!(rc, Code::NotRunning as i32);
         // SAFETY: a literal with a terminator, or NULL.
-        let rc = unsafe { wgm_spoke_set_endpoint(c"nope".as_ptr()) };
+        let rc = unsafe { hpk_spoke_set_endpoint(c"nope".as_ptr()) };
         assert_eq!(rc, Code::InvalidEndpoint as i32);
         // SAFETY: a literal with a terminator, or NULL.
-        let rc = unsafe { wgm_spoke_set_endpoint(std::ptr::null()) };
+        let rc = unsafe { hpk_spoke_set_endpoint(std::ptr::null()) };
         assert_eq!(rc, Code::NullArgument as i32);
         // SAFETY: a literal with a terminator, or NULL.
-        let rc = unsafe { wgm_spoke_start(std::ptr::null(), std::ptr::null(), 0, None, null) };
+        let rc = unsafe { hpk_spoke_start(std::ptr::null(), std::ptr::null(), 0, None, null) };
         assert_eq!(rc, Code::NullArgument as i32);
         // SAFETY: a literal with a terminator, or NULL.
-        let rc = unsafe { wgm_spoke_start(c"[Interface]\n".as_ptr(), std::ptr::null(), 0, None, null) };
+        let rc = unsafe { hpk_spoke_start(c"[Interface]\n".as_ptr(), std::ptr::null(), 0, None, null) };
         assert_eq!(rc, Code::InvalidConfig as i32);
         // SAFETY: NULL.
-        unsafe { wgm_free(std::ptr::null_mut()) };
-        wgm_spoke_net_changed();
-        wgm_spoke_sleep();
-        wgm_spoke_wake();
-        wgm_spoke_stop();
-        assert_eq!(wgm_spoke_utun_fd(), -1);
+        unsafe { hpk_free(std::ptr::null_mut()) };
+        hpk_spoke_net_changed();
+        hpk_spoke_sleep();
+        hpk_spoke_wake();
+        hpk_spoke_stop();
+        assert_eq!(hpk_spoke_utun_fd(), -1);
     }
 
     #[test]
     fn the_summary_reports_errors_as_json() {
         // SAFETY: literals with a terminator.
-        let value = take(unsafe { wgm_spoke_summary(c"[Interface]\nDNS = 192.0.2.53\n".as_ptr()) });
+        let value = take(unsafe { hpk_spoke_summary(c"[Interface]\nDNS = 192.0.2.53\n".as_ptr()) });
         assert_eq!(value["code"], Code::InvalidConfig as i32);
         assert_eq!(value["error"], "line 2: unsupported key DNS in [Interface]");
         // SAFETY: NULL.
-        assert!(unsafe { wgm_spoke_summary(std::ptr::null()) }.is_null());
+        assert!(unsafe { hpk_spoke_summary(std::ptr::null()) }.is_null());
         let long = CString::new("#".repeat(MAX_CONFIG_LEN + 1)).unwrap();
         // SAFETY: a string with a terminator.
-        let value = take(unsafe { wgm_spoke_summary(long.as_ptr()) });
+        let value = take(unsafe { hpk_spoke_summary(long.as_ptr()) });
         assert_eq!(value["code"], Code::InvalidString as i32);
     }
 }

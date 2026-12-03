@@ -1,4 +1,4 @@
-//! The C ABI end to end: a spoke started through `wgm_spoke_start` (plain framing on Linux) against a hub
+//! The C ABI end to end: a spoke started through `hpk_spoke_start` (plain framing on Linux) against a hub
 //! engine started through the Rust API, both on loopback. Checks the status JSON, `set_endpoint`,
 //! `net_changed`, sleep and wake, that `stop` returns within 2 s and ends the log callback, that a second
 //! start is refused, that overlapping stops and a start that overlaps a stop keep the log callback right,
@@ -23,17 +23,17 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
-use wgm_spoke::config;
-use wgm_spoke::ffi::{
-    wgm_free, wgm_spoke_net_changed, wgm_spoke_set_endpoint, wgm_spoke_sleep, wgm_spoke_start,
-    wgm_spoke_status, wgm_spoke_stop, wgm_spoke_summary, wgm_spoke_wake,
+use hpk_spoke::config;
+use hpk_spoke::ffi::{
+    hpk_free, hpk_spoke_net_changed, hpk_spoke_set_endpoint, hpk_spoke_sleep, hpk_spoke_start,
+    hpk_spoke_status, hpk_spoke_stop, hpk_spoke_summary, hpk_spoke_wake,
 };
-use wgm_spoke::{Engine, Framing, summary};
+use hpk_spoke::{Engine, Framing, summary};
 use zeroize::Zeroizing;
 
 static LINES: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
 static AFTER_STOP: Mutex<bool> = Mutex::new(false);
-/// Set when `log` ran after a `wgm_spoke_stop` had returned; checked at the end (a panic in the callback
+/// Set when `log` ran after a `hpk_spoke_stop` had returned; checked at the end (a panic in the callback
 /// would abort the test process).
 static LATE: AtomicBool = AtomicBool::new(false);
 /// Makes each call into `log` take 100 ms, so that a stop is still delivering lines when another call
@@ -60,7 +60,7 @@ fn start_spoke(config: &[u8], endpoint: &CString) -> UnixDatagram {
     // SAFETY: NUL-terminated strings and an open descriptor, valid for the call; `log` with its context
     // stays callable for the whole test.
     let rc = unsafe {
-        wgm_spoke_start(
+        hpk_spoke_start(
             config.as_ptr().cast(),
             endpoint.as_ptr(),
             spoke_end.as_raw_fd(),
@@ -86,12 +86,12 @@ fn take_json(ptr: *mut c_char) -> Value {
     // SAFETY: a string this library returned, freed right after.
     let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
     // SAFETY: as above.
-    unsafe { wgm_free(ptr) };
+    unsafe { hpk_free(ptr) };
     serde_json::from_str(&text).unwrap()
 }
 
 fn status() -> Value {
-    take_json(wgm_spoke_status())
+    take_json(hpk_spoke_status())
 }
 
 fn wait_for(what: &str, done: impl Fn(&Value) -> bool) -> Value {
@@ -157,15 +157,15 @@ fn the_c_abi_runs_a_spoke() {
 
     // The summary Swift reads before it applies the network settings.
     // SAFETY: a NUL-terminated string valid for the call.
-    let summary = take_json(unsafe { wgm_spoke_summary(c_config.as_ptr().cast()) });
+    let summary = take_json(unsafe { hpk_spoke_summary(c_config.as_ptr().cast()) });
     assert_eq!(summary["endpoint"]["port"], hub_port);
     assert_eq!(summary["public_key"], public(&spoke_key));
 
     let ctx = 0x5EED as *mut c_void;
     // SAFETY: NUL-terminated strings and an open descriptor, valid for the call; `log` with `ctx` stays
-    // callable until `wgm_spoke_stop` returns.
+    // callable until `hpk_spoke_stop` returns.
     let rc = unsafe {
-        wgm_spoke_start(
+        hpk_spoke_start(
             c_config.as_ptr().cast(),
             c_endpoint.as_ptr(),
             spoke_end.as_raw_fd(),
@@ -178,7 +178,7 @@ fn the_c_abi_runs_a_spoke() {
     drop(spoke_end);
     // SAFETY: as above.
     let again = unsafe {
-        wgm_spoke_start(
+        hpk_spoke_start(
             c_config.as_ptr().cast(),
             c_endpoint.as_ptr(),
             spoke_tun.as_raw_fd(),
@@ -211,18 +211,18 @@ fn the_c_abi_runs_a_spoke() {
 
     let v6 = CString::new(format!("[::1]:{hub_port}")).unwrap();
     // SAFETY: a NUL-terminated string valid for the call.
-    assert_eq!(unsafe { wgm_spoke_set_endpoint(v6.as_ptr()) }, 0);
+    assert_eq!(unsafe { hpk_spoke_set_endpoint(v6.as_ptr()) }, 0);
     wait_for("IPv6 endpoint", |s| s["endpoint"] == format!("[::1]:{hub_port}"));
-    wgm_spoke_net_changed();
-    wgm_spoke_sleep();
+    hpk_spoke_net_changed();
+    hpk_spoke_sleep();
     assert_eq!(status()["state"], "suspended");
-    wgm_spoke_wake();
+    hpk_spoke_wake();
     wait_for("awake", |s| {
         s["state"] == "running" && s["handshake_age_s"].is_u64()
     });
 
     let start = Instant::now();
-    wgm_spoke_stop();
+    hpk_spoke_stop();
     assert!(
         start.elapsed() < Duration::from_secs(2),
         "stop took {:?}",
@@ -233,14 +233,14 @@ fn the_c_abi_runs_a_spoke() {
     // The engine's duplicate of the descriptor is closed: the test end of the pair has no peer any more.
     let err = spoke_tun.send(b"after stop").unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::ECONNREFUSED), "{err}");
-    wgm_spoke_stop();
+    hpk_spoke_stop();
 
     // The extension starts again in the same process after a stop (on-demand, a re-import).
     *AFTER_STOP.lock().unwrap() = false;
     let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
     // SAFETY: as for the first start.
     let rc = unsafe {
-        wgm_spoke_start(
+        hpk_spoke_start(
             c_config.as_ptr().cast(),
             c_endpoint.as_ptr(),
             spoke_end.as_raw_fd(),
@@ -263,7 +263,7 @@ fn the_c_abi_runs_a_spoke() {
     let stops: Vec<_> = (0..2)
         .map(|_| {
             std::thread::spawn(|| {
-                wgm_spoke_stop();
+                hpk_spoke_stop();
                 *AFTER_STOP.lock().unwrap() = true;
             })
         })
@@ -274,7 +274,7 @@ fn the_c_abi_runs_a_spoke() {
     SLOW.store(false, Ordering::SeqCst);
     assert!(
         !LATE.load(Ordering::SeqCst),
-        "log called after a wgm_spoke_stop returned"
+        "log called after a hpk_spoke_stop returned"
     );
 
     // Regression (review): a start that overlapped a stop installed its callback, and the stop then
@@ -283,15 +283,15 @@ fn the_c_abi_runs_a_spoke() {
     let _first = start_spoke(&c_config, &c_endpoint);
     wait_for("handshake before the overlap", |s| s["handshake_age_s"].is_u64());
     SLOW.store(true, Ordering::SeqCst);
-    let stopper = std::thread::spawn(|| wgm_spoke_stop());
+    let stopper = std::thread::spawn(|| hpk_spoke_stop());
     // The stop has taken the engine and is delivering its last lines, 100 ms each.
     wait_for("stop in progress", |s| s["state"] == "stopped");
     let _second = start_spoke(&c_config, &c_endpoint);
     stopper.join().unwrap();
     SLOW.store(false, Ordering::SeqCst);
     let mark = LINES.lock().unwrap().len();
-    wgm_spoke_sleep();
-    wgm_spoke_stop();
+    hpk_spoke_sleep();
+    hpk_spoke_stop();
     *AFTER_STOP.lock().unwrap() = true;
     assert!(
         LINES.lock().unwrap()[mark..]
@@ -331,7 +331,7 @@ fn the_summary_of_an_exit_profile_through_the_c_abi() {
     ));
     let c_exit = Zeroizing::new(CString::new(exit.as_str()).unwrap().into_bytes_with_nul());
     // SAFETY: a NUL-terminated string valid for the call.
-    let summary = take_json(unsafe { wgm_spoke_summary(c_exit.as_ptr().cast()) });
+    let summary = take_json(unsafe { hpk_spoke_summary(c_exit.as_ptr().cast()) });
     assert_eq!(summary["full_tunnel"], true, "{summary}");
     assert_eq!(summary["dns"], serde_json::json!(["198.51.100.53"]), "{summary}");
     assert_eq!(summary["allowed_ips"][2]["address"], "0.0.0.0", "{summary}");
@@ -344,7 +344,7 @@ fn the_summary_of_an_exit_profile_through_the_c_abi() {
     let no_dns = Zeroizing::new(exit.replace("DNS = 198.51.100.53\n", ""));
     let c_no_dns = Zeroizing::new(CString::new(no_dns.as_str()).unwrap().into_bytes_with_nul());
     // SAFETY: a NUL-terminated string valid for the call.
-    let refused = take_json(unsafe { wgm_spoke_summary(c_no_dns.as_ptr().cast()) });
+    let refused = take_json(unsafe { hpk_spoke_summary(c_no_dns.as_ptr().cast()) });
     assert_eq!(refused["code"], -3, "{refused}");
     assert_eq!(
         refused["error"],

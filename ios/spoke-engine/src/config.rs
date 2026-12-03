@@ -1,5 +1,5 @@
 //! The wg-quick text of a stock WireGuard app spoke, as the hub prints it (DESIGN.md section 9.1, rendered
-//! by `bin/wgmesh/src/stock.rs`), parsed strictly.
+//! by `bin/hopak/src/stock.rs`), parsed strictly.
 //!
 //! The text holds the spoke's private key and its preshared key. Both are decoded straight into buffers
 //! that wipe themselves, no value is ever copied into an error, and `Debug` prints neither key. The parser
@@ -908,7 +908,7 @@ pub fn parse(text: &str) -> Result<SpokeConfig, ConfigError> {
 mod tests {
     use super::*;
 
-    /// The text that `bin/wgmesh/src/stock.rs`'s own test renders, line for line.
+    /// The text that `bin/hopak/src/stock.rs`'s own test renders, line for line.
     const STOCK: &str = "\
 [Interface]
 PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
@@ -924,7 +924,7 @@ PersistentKeepalive = 25
 ";
 
     /// The full-tunnel form of the same device, in the layout DESIGN.md section 9.1 gives the text that
-    /// `wgmesh admin device add --exit --dns` prints: `DNS` after `Address`, the mesh prefixes first in
+    /// `hopak admin device add --exit --dns` prints: `DNS` after `Address`, the mesh prefixes first in
     /// `AllowedIPs`.
     const STOCK_EXIT: &str = "\
 [Interface]

@@ -1,0 +1,60 @@
+# The hopak coordinator (DESIGN.md section 11.1). The package installs this file, creates the user
+# hopak-coord and the group hopak-admin through sysusers.d, and enables the unit.
+#
+# Before the first roster, record the mesh once, as the service user:
+#   runuser -u hopak-coord -- hopak-coord init --mesh-id <hex> --authority-key Ed25519:<hex>
+#
+# Sockets: /run/hopak-coord/admin.sock (0660, group hopak-admin) and agent.sock (0666, uid 0 only).
+# The coordinator opens no IP socket; in M2 the agent hands it the TCP control listener (section 4.2).
+
+[Unit]
+Description=hopak coordinator
+# Ordered after the agent, never bound to it: either may start first (section 4.2).
+After=hopakd.service
+Wants=hopakd.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/hopak-coord
+User=hopak-coord
+Group=hopak-coord
+SupplementaryGroups=hopak-admin
+StateDirectory=hopak-coord
+StateDirectoryMode=0700
+# 0755, so that the agent, root with two capabilities and no CAP_DAC_OVERRIDE, can reach agent.sock.
+RuntimeDirectory=hopak-coord
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+
+# No capabilities, and no way to gain any.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+# Unix sockets only: a compromised coordinator cannot open connections as the hub.
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# @system-service includes the chown(2) the admin socket's group needs; anything else fails with EPERM.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

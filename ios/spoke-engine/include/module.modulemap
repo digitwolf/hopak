@@ -1,4 +1,4 @@
-module CWgmeshSpoke {
-    header "wgm_spoke.h"
+module CHopakSpoke {
+    header "hpk_spoke.h"
     export *
 }

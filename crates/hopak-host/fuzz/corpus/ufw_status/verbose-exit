@@ -1,0 +1,12 @@
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+Anywhere on hpk0           ALLOW       Anywhere                  
+51820/udp                  ALLOW       Anywhere                  
+Anywhere (v6) on hpk0      ALLOW       Anywhere (v6)             
+Anywhere on wlp0s20f3      ALLOW FWD   Anywhere on hpk-gw0       
+Anywhere (v6) on wlp0s20f3 ALLOW FWD   Anywhere (v6) on hpk-gw0  
+Anywhere on eth0           ALLOW FWD   Anywhere on hpk-gw0        (log) # hopak exit

@@ -21,28 +21,28 @@ the same change.
 
 | Ring | Package | Holds (DESIGN.md section 12.1) | Status |
 |---|---|---|---|
-| 0 | `wgmesh-proto` | shared types, address plan, prost messages, codecs, the validated model of the signed objects | implemented; links `prost`, `sha2`, `thiserror`, `zeroize`; builds with `prost-build` |
-| 0 | `wgmesh-trust` | keys, `Signed<T>` and `Verified<T>`, derivations, sealed files, `TrustState` with the roster, record, enrolment, spoke and freshness rules | implemented; adds `ed25519-dalek`, `x25519-dalek`, `hkdf`, `argon2`, `chacha20poly1305` |
-| 0 | `wgmesh-policy` | parse, compile, policy tests, reachability diff | implemented; adds `toml` (features `parse` and `std`, no serde) |
-| 1 | `wgmesh-core` | sans-IO: backend trait and types, netmap and differ, path manager, control client, DNS codec | first part: backend contract, netmap, differ, candidate sanitiser. No path manager, control client or DNS codec yet |
-| 2 | `wgmesh-kernel` | kernel backend over netlink; Linux only | implemented: `KernelBackend` on its own generic netlink socket, the link over `rtnetlink`, the device MTU from `DeviceSpec`; namespace tests in `tests/netns.rs`, run by `tests/run-netns.sh` inside `unshare -Urn` (C1 to C5, not part of the gate) |
-| 2 | `wgmesh-host` | Linux links, routes, sysctls, nft text and pin elements, resolvectl, link monitor | M1 part: `HostState::from_netmap`, `LinuxHost::apply` (links up, addresses, routes under protocol 87, table `inet wgmesh` through `nft -f -`), the doctor's checks and the values of `setup --ufw --nm`; namespace tests by `netns-test.sh`. No sysctl writes, pins, DNS or link monitor yet |
-| 2 | `wgmesh-engine` | userspace node: GotaTun backend, transports, nesting, pins, filter, smoltcp | not created |
-| 3 | `wgmesh-coord` | coordinator: store, admin and agent sockets, distribution; its daemon is the bin target `wgmesh-coord` | M1 part: SQLite store, both sockets, `Update` pushes, `init`, unit file. No control stream or listener hand-over (M2), no `backup` or `restore` (M5); adds `rusqlite`, `tokio`, `tracing`, `tracing-subscriber` |
-| 3 | `wgmesh-ffi` | static library with the C ABI | not created |
-| 3 | `wgmesh-sim` | deterministic simulator | not created |
-| 3 | `wgmeshd` under `bin/` | the agent: driver, cache, spoke keys, local socket, coordinator stream; library and bin target, unit file in `systemd/` | M1: the hub with stock spokes; adds `clap`, `getrandom`, `serde_json`; a fuzz package `fuzz/` (`cache`); the example `stock-phone` stands in for the stock app in `tests/m1-netns.sh` |
-| 3 | `wgmesh` under `bin/` | the command line: `admin init`, `spoke add \| renew \| rm \| ls`, `revoke`, `status`, `doctor`, `setup` | M1; adds `anyhow`, `qrcode`, `rustix` (termios only); its admin-sequence tests run a real agent and coordinator without root |
+| 0 | `hopak-proto` | shared types, address plan, prost messages, codecs, the validated model of the signed objects | implemented; links `prost`, `sha2`, `thiserror`, `zeroize`; builds with `prost-build` |
+| 0 | `hopak-trust` | keys, `Signed<T>` and `Verified<T>`, derivations, sealed files, `TrustState` with the roster, record, enrolment, spoke and freshness rules | implemented; adds `ed25519-dalek`, `x25519-dalek`, `hkdf`, `argon2`, `chacha20poly1305` |
+| 0 | `hopak-policy` | parse, compile, policy tests, reachability diff | implemented; adds `toml` (features `parse` and `std`, no serde) |
+| 1 | `hopak-core` | sans-IO: backend trait and types, netmap and differ, path manager, control client, DNS codec | first part: backend contract, netmap, differ, candidate sanitiser. No path manager, control client or DNS codec yet |
+| 2 | `hopak-kernel` | kernel backend over netlink; Linux only | implemented: `KernelBackend` on its own generic netlink socket, the link over `rtnetlink`, the device MTU from `DeviceSpec`; namespace tests in `tests/netns.rs`, run by `tests/run-netns.sh` inside `unshare -Urn` (C1 to C5, not part of the gate) |
+| 2 | `hopak-host` | Linux links, routes, sysctls, nft text and pin elements, resolvectl, link monitor | M1 part: `HostState::from_netmap`, `LinuxHost::apply` (links up, addresses, routes under protocol 87, table `inet hopak` through `nft -f -`), the doctor's checks and the values of `setup --ufw --nm`; namespace tests by `netns-test.sh`. No sysctl writes, pins, DNS or link monitor yet |
+| 2 | `hopak-engine` | userspace node: GotaTun backend, transports, nesting, pins, filter, smoltcp | not created |
+| 3 | `hopak-coord` | coordinator: store, admin and agent sockets, distribution; its daemon is the bin target `hopak-coord` | M1 part: SQLite store, both sockets, `Update` pushes, `init`, unit file. No control stream or listener hand-over (M2), no `backup` or `restore` (M5); adds `rusqlite`, `tokio`, `tracing`, `tracing-subscriber` |
+| 3 | `hopak-ffi` | static library with the C ABI | not created |
+| 3 | `hopak-sim` | deterministic simulator | not created |
+| 3 | `hopakd` under `bin/` | the agent: driver, cache, spoke keys, local socket, coordinator stream; library and bin target, unit file in `systemd/` | M1: the hub with stock spokes; adds `clap`, `getrandom`, `serde_json`; a fuzz package `fuzz/` (`cache`); the example `stock-phone` stands in for the stock app in `tests/m1-netns.sh` |
+| 3 | `hopak` under `bin/` | the command line: `admin init`, `spoke add \| renew \| rm \| ls`, `revoke`, `status`, `doctor`, `setup` | M1; adds `anyhow`, `qrcode`, `rustix` (termios only); its admin-sequence tests run a real agent and coordinator without root |
 
-- All four test with `proptest`. `wgmesh-proto`, `wgmesh-trust` and `wgmesh-policy` each have a `fuzz/` package
-  outside the workspace, and so does `bin/wgmeshd` (ten targets, type-checked on stable, never run: ISSUES #4).
+- All four test with `proptest`. `hopak-proto`, `hopak-trust` and `hopak-policy` each have a `fuzz/` package
+  outside the workspace, and so does `bin/hopakd` (ten targets, type-checked on stable, never run: ISSUES #4).
   The gate passes on the workspace.
 - `tests/m1-netns.sh` runs milestone 1's exit criteria 1 to 4 end to end inside `unshare -Urn` (an unprivileged
   user and network namespace, a nested one for the stock phone): coordinator, agent, `admin init`, `spoke add`,
   a kernel WireGuard phone, `kill -9`, a restart from the cache, `spoke rm` and a forged row. It is not part of
   the gate. `ios/` and the namespace rig `tests/netns` of section 14 do not exist yet. Parts are created when a
   milestone needs them, not before (`CLAUDE.md`).
-- The coordinator's binary is a bin target of `crates/wgmesh-coord`, not a second package (DESIGN.md section 12.1).
+- The coordinator's binary is a bin target of `crates/hopak-coord`, not a second package (DESIGN.md section 12.1).
 - A dependency that points outward is a design error. Move the shared type inward or invert with a port owned by
   the inner crate; `scripts/check-layers.py` checks the rule and references/architecture.md explains it.
 
@@ -86,8 +86,8 @@ touches their area.
   2026-11-27, are the dated notes under ISSUES #5. The points that shape code: prost builds a nested message
   that runs past its parent before it reports the overrun, and a repeated field can cost 40 to 68 times its
   wire size in memory, so counts are taken on the encoded form and payloads are decoded only after their
-  signature is verified; `VerifyingKey::from_bytes` accepts non-canonical point encodings, so `wgmesh-trust`
-  re-encodes and compares; toml's error keeps a copy of the whole input, so `wgmesh-policy` drops it.
+  signature is verified; `VerifyingKey::from_bytes` accepts non-canonical point encodings, so `hopak-trust`
+  re-encodes and compares; toml's error keeps a copy of the whole input, so `hopak-policy` drops it.
 
 ## Toolchain and tools
 
@@ -102,7 +102,7 @@ touches their area.
   `clippy.toml` of its own, which replaces the root file for that crate: it repeats `doc-valid-idents` and adds
   the `disallowed-methods` and `disallowed-types` lists that enforce the sans-IO rule (architecture.md §3). A
   product name added to one list is added to all five; the ring check fails otherwise.
-- Installed: cargo-deny 0.22.2; `protoc` (libprotoc 36.1), which the build of `wgmesh-proto` runs (section 11.1); Python
+- Installed: cargo-deny 0.22.2; `protoc` (libprotoc 36.1), which the build of `hopak-proto` runs (section 11.1); Python
   3.14 (`check-targets.py` and `check-layers.py` need 3.11 or later).
 - Not installed: a nightly toolchain, Miri and cargo-fuzz (ISSUES #4); cargo-nextest (the gate uses `cargo test`);
   cbindgen; any profiler (`perf`, `samply`); `tcpdump` and `iperf3`, which the namespace rig needs (section 14).
@@ -196,12 +196,12 @@ Checked on 1.100.1 with this workspace's lint wall:
 ## Cargo, as of 1.100
 
 - **Manifest warnings.** `cargo::unused_workspace_dependencies` and `cargo::unused_dependencies` warn by default.
-  Today every cargo command on stable prints one `unused workspace dependency` warning, for `wgmesh-core`, until
+  Today every cargo command on stable prints one `unused workspace dependency` warning, for `hopak-core`, until
   a member inherits the entry. It does not fail the gate
   and the entry stays. A dependency listed in a crate and not used in its code draws `unused dependency`, so
   declare a dependency in the change that uses it. Cargo 1.95 prints neither.
 - **Member patterns.** A `members` pattern that matches nothing is an error; `"bin/*"` joined `members` with
-  `bin/wgmeshd` and `bin/wgmesh`.
+  `bin/hopakd` and `bin/hopak`.
 - **Targets without files.** A `[[test]]`, `[[bench]]` or `[[example]]` entry with no `path` and no file makes
   every build command fail for the whole workspace, even `cargo check -p <another crate>`. A `[[bin]]` with no
   file makes `cargo metadata` fail too. `check-targets.py` catches both, and an entry whose explicit `path` is
@@ -213,7 +213,7 @@ Checked on 1.100.1 with this workspace's lint wall:
 - **Feature unification.** Under `--all-targets` Cargo builds a library with its dev-dependencies' features, so
   code that needs a dev-only feature (tokio's `test-util`) compiles there and fails in a plain build.
 - **Internal crates** are named in `[workspace.dependencies]` with a path and a version; the version is what lets
-  cargo-deny's `wildcards = "deny"` pass. A member adds `wgmesh-proto.workspace = true` when its code needs it.
+  cargo-deny's `wildcards = "deny"` pass. A member adds `hopak-proto.workspace = true` when its code needs it.
 - **cargo-deny** (`deny.toml`): the allow-list is MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD, Zlib,
   Unicode-3.0 and NCSA, with MPL-2.0 as a per-crate exception for `gotatun` and `cbindgen`. Unknown registries and
   git sources are denied, yanked crates are denied, duplicate versions warn. A crate available only under another
@@ -228,15 +228,15 @@ Checked on 1.100.1 with this workspace's lint wall:
 
 Nothing has been cross-built. `rustup target list --installed` shows only the host target, so no iOS target is
 installed for the current toolchain. The iOS build recipe is in section 11.2 and is unproven until spike S4.
-`wgmesh-kernel` and `wgmesh-host` are Linux-only, and the crates built for Apple targets (`wgmesh-engine`,
-`wgmesh-ffi`) must never depend on them or on the netlink crates; `check-layers.py` enforces that.
+`hopak-kernel` and `hopak-host` are Linux-only, and the crates built for Apple targets (`hopak-engine`,
+`hopak-ffi`) must never depend on them or on the netlink crates; `check-layers.py` enforces that.
 
 ## Working alongside other agents
 
 - Several agents may build and edit the workspace at once. Cargo serialises on the target-dir lock ("Blocking
   waiting for file lock"), which is normal, so wait for it.
 - Declare manifest targets and create their files in the same change.
-- Keep changes inside the crates your task names. For anything shared (`wgmesh-proto`, the root `Cargo.toml`,
+- Keep changes inside the crates your task names. For anything shared (`hopak-proto`, the root `Cargo.toml`,
   `Cargo.lock`, `deny.toml`, `clippy.toml`, the `RING` table), make the smallest change that works and say so in
   the report, because it rebuilds or re-gates everyone.
 - Do not "fix" compile errors in files another agent is editing. Report them.

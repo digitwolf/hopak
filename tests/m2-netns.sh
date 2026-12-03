@@ -3,11 +3,11 @@
 #
 # ASSUMPTION about commands that do not exist yet (written against DESIGN.md section 3.4; adjust the
 # functions in the block "the M2 commands" below when the real interface lands):
-#   - `wgmesh admin invite box2 --tag server` prints the token (a line starting `wgm1.`) and then may wait;
+#   - `hopak admin invite box2 --tag server` prints the token (a line starting `hpk1.`) and then may wait;
 #     it runs in the background with standard input closed, and the rig reads the token from its output.
-#   - `wgmesh join --token-file FILE` reads the token from that file (never from the argument list) and
+#   - `hopak join --token-file FILE` reads the token from that file (never from the argument list) and
 #     prints the enrolment fingerprint: 26 base32 characters, in groups of four.
-#   - `wgmesh admin confirm box2 --fingerprint <26 characters>` is a non-interactive confirm that is handed
+#   - `hopak admin confirm box2 --fingerprint <26 characters>` is a non-interactive confirm that is handed
 #     the fingerprint `join` printed, without the spaces, and signs the member roster.
 #   - Every signing command takes the hidden `--passphrase-file`, as in tests/m1-netns.sh.
 #
@@ -15,8 +15,8 @@
 # whose root owns a new network namespace. Here that outer namespace is only the home LAN's switch: it holds
 # the bridge `br-lan` and nothing else. Three nested `unshare -n` namespaces hang off the bridge by veth pairs:
 #
-#     hub    192.0.2.1/24   wgmeshd and wgmesh-coord: hub, gateway and coordinator (`admin init`)
-#     box2   192.0.2.2/24   wgmeshd: the second Linux node, which joins
+#     hub    192.0.2.1/24   hopakd and hopak-coord: hub, gateway and coordinator (`admin init`)
+#     box2   192.0.2.2/24   hopakd: the second Linux node, which joins
 #     phone  192.0.2.3/24   the `stock-phone` example: a stock app spoke of the hub's gateway
 #
 # Unix sockets and directories are not namespaced, so every node gets its own state directory, runtime
@@ -40,16 +40,16 @@
 #      (criterion 7): box2's status says its roster came from the hub's agent by peer sync, and its log
 #      too, the hub's agent served the sync, the coordinator holds the roster and could not send it, and
 #      box2 no longer lists or routes the spoke. It runs before case 4, which kills the daemons;
-#  5c. box2's wgm0 replaced between two rebuilds by a WireGuard device of the same name (decision-log rows
-#      130 and 135): ss shows box2's in-band socket and sync listener on the old index at once and on wgm0 again
+#  5c. box2's hpk0 replaced between two rebuilds by a WireGuard device of the same name (decision-log rows
+#      130 and 135): ss shows box2's in-band socket and sync listener on the old index at once and on hpk0 again
 #      within 75 s, box2 then pings the hub within 15 s, and its in-band socket hears a Head from the hub
-#      stamped after the swap within 75 s more; wgm0 has its MTU and box2 its WireGuard port again, and
-#      box2's log shows wgm0 configured again and the sockets closed and bound again, with no failed apply;
-#  5b. box2's wgm0 deleted under its running agent, after 5c: within 180 s the agent has made wgm0 again,
+#      stamped after the swap within 75 s more; hpk0 has its MTU and box2 its WireGuard port again, and
+#      box2's log shows hpk0 configured again and the sockets closed and bound again, with no failed apply;
+#  5b. box2's hpk0 deleted under its running agent, after 5c: within 180 s the agent has made hpk0 again,
 #      with a new index, and bound its in-band socket and sync listener to it again, and that socket hears a
 #      Head from the hub stamped after the deletion; the status shows both bound with no error, the hub
-#      connects to box2's sync port, and box2 still pings the hub. The agent's next rebuild finds wgm0
-#      gone and makes it again, and binds the sockets again since wgm0's index changed, as in 5c;
+#      connects to box2's sync port, and box2 still pings the hub. The agent's next rebuild finds hpk0
+#      gone and makes it again, and binds the sockets again since hpk0's index changed, as in 5c;
 #   4. `kill -9` of coordinator and hub agent leaves the box2-hub tunnel up, and box2's agent, restarted
 #      with its device and filter deleted, comes back from its cache (criterion 5).
 # Criterion 6 (Wi-Fi off) and the DNS part of 1 print SKIP lines.
@@ -65,19 +65,19 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 
-if [ "${WGMESH_M2_INSIDE:-}" != 1 ]; then
+if [ "${HOPAK_M2_INSIDE:-}" != 1 ]; then
     cd "$repo"
     if [ "${NOBUILD:-}" != 1 ]; then
         echo "building the release binaries..."
-        cargo build --release --quiet -p wgmeshd -p wgmesh -p wgmesh-coord --bins
-        cargo build --release --quiet -p wgmeshd --example stock-phone
+        cargo build --release --quiet -p hopakd -p hopak -p hopak-coord --bins
+        cargo build --release --quiet -p hopakd --example stock-phone
     fi
-    export WGMESH_M2_INSIDE=1 WGMESH_M2_BIN="$repo/target/release"
+    export HOPAK_M2_INSIDE=1 HOPAK_M2_BIN="$repo/target/release"
     exec unshare -Urn "$0" "$@"
 fi
 
-bin=$WGMESH_M2_BIN
-for tool in "$bin/wgmeshd" "$bin/wgmesh" "$bin/wgmesh-coord" "$bin/examples/stock-phone"; do
+bin=$HOPAK_M2_BIN
+for tool in "$bin/hopakd" "$bin/hopak" "$bin/hopak-coord" "$bin/examples/stock-phone"; do
     [ -x "$tool" ] || { echo "missing $tool" >&2; exit 2; }
 done
 
@@ -88,7 +88,7 @@ if [ "$(id -u)" != 0 ] || [ "$(ip -o link show | wc -l)" != 1 ]; then
 fi
 
 umask 077
-work=$(mktemp -d "${TMPDIR:-/tmp}/wgmesh-m2.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/hopak-m2.XXXXXX")
 # A unix socket path holds at most 107 bytes; the longest one here is $work/box2/coord-run/agent.sock.
 if [ "${#work}" -gt 70 ]; then
     echo "m2-netns: work directory $work is too long for unix socket paths; set a shorter TMPDIR" >&2
@@ -123,7 +123,7 @@ for node in hub box2; do
     mkdir -p "$work/$node/state" "$work/$node/run" "$work/$node/coord-state" "$work/$node/coord-run" \
         "$work/$node/admin"
 done
-# box2 has no coordinator of its own: its --coord-socket names a path where nothing listens, since wgmeshd
+# box2 has no coordinator of its own: its --coord-socket names a path where nothing listens, since hopakd
 # has no way yet to say "no local coordinator".
 hub_paths=(--agent-socket "$work/hub/run/agent.sock" --coord-socket "$work/hub/coord-run/admin.sock"
     --admin-dir "$work/hub/admin")
@@ -158,28 +158,28 @@ for node in hub box2 phone; do
 done
 hub_lan=192.0.2.1 box2_lan=192.0.2.2
 
-hub_cli() { hub "$bin/wgmesh" "${hub_paths[@]}" "$@"; }
-box2_cli() { box2 "$bin/wgmesh" "${box2_paths[@]}" "$@"; }
+hub_cli() { hub "$bin/hopak" "${hub_paths[@]}" "$@"; }
+box2_cli() { box2 "$bin/hopak" "${box2_paths[@]}" "$@"; }
 hub_status() { hub_cli status --json; }
 box2_status() { box2_cli status --json; }
 
 start_coord() {
     rm -f "$work/hub/coord-run/admin.sock" "$work/hub/coord-run/agent.sock"
-    nsenter -t "${ns[hub]}" -n "$bin/wgmesh-coord" --state-dir "$work/hub/coord-state" --runtime-dir "$work/hub/coord-run" \
+    nsenter -t "${ns[hub]}" -n "$bin/hopak-coord" --state-dir "$work/hub/coord-state" --runtime-dir "$work/hub/coord-run" \
         --admin-group none --agent-uid 0 >>"$work/coord.log" 2>&1 &
     coord_pid=$!; pids+=("$coord_pid")
     wait_for 10 test -S "$work/hub/coord-run/admin.sock"
 }
 start_hub_agent() {
     rm -f "$work/hub/run/agent.sock"
-    nsenter -t "${ns[hub]}" -n "$bin/wgmeshd" --state-dir "$work/hub/state" --runtime-dir "$work/hub/run" \
+    nsenter -t "${ns[hub]}" -n "$bin/hopakd" --state-dir "$work/hub/state" --runtime-dir "$work/hub/run" \
         --coord-socket "$work/hub/coord-run/agent.sock" >>"$work/hub-agent.log" 2>&1 &
     hub_agent_pid=$!; pids+=("$hub_agent_pid")
     wait_for 10 hub_status
 }
 start_box2_agent() {
     rm -f "$work/box2/run/agent.sock"
-    nsenter -t "${ns[box2]}" -n "$bin/wgmeshd" --state-dir "$work/box2/state" --runtime-dir "$work/box2/run" \
+    nsenter -t "${ns[box2]}" -n "$bin/hopakd" --state-dir "$work/box2/state" --runtime-dir "$work/box2/run" \
         --coord-socket "$work/box2/coord-run/agent.sock" >>"$work/box2-agent.log" 2>&1 &
     box2_agent_pid=$!; pids+=("$box2_agent_pid")
     wait_for 10 box2_status
@@ -204,25 +204,25 @@ else:
 # $work/<name>.token (mode 0600). The token is never printed. Fails with the command's error text.
 admin_invite() {
     local name=$1 tag=$2
-    nsenter -t "${ns[hub]}" -n "$bin/wgmesh" "${hub_paths[@]}" admin invite "$name" --tag "$tag" \
+    nsenter -t "${ns[hub]}" -n "$bin/hopak" "${hub_paths[@]}" admin invite "$name" --tag "$tag" \
         --passphrase-file "$work/passphrase" </dev/null >"$work/invite.out" 2>"$work/invite.err" &
     invite_pid=$!; pids+=("$invite_pid")
     local deadline=$((SECONDS + 15))
-    until grep -q '^wgm1\.' "$work/invite.out"; do
+    until grep -q '^hpk1\.' "$work/invite.out"; do
         if ! kill -0 "$invite_pid" 2>/dev/null; then
             wait "$invite_pid" 2>/dev/null || true
-            grep -q '^wgm1\.' "$work/invite.out" && break
+            grep -q '^hpk1\.' "$work/invite.out" && break
             return 1
         fi
         [ "$SECONDS" -lt "$deadline" ] || return 1
         sleep 0.1
     done
-    grep -m 1 '^wgm1\.' "$work/invite.out" >"$work/$name.token"
+    grep -m 1 '^hpk1\.' "$work/invite.out" >"$work/$name.token"
 }
 # node_join <name>: runs `join` on box2 in the background with the token file; waits for the fingerprint.
 node_join() {
     local name=$1
-    nsenter -t "${ns[box2]}" -n "$bin/wgmesh" "${box2_paths[@]}" join --token-file "$work/$name.token" \
+    nsenter -t "${ns[box2]}" -n "$bin/hopak" "${box2_paths[@]}" join --token-file "$work/$name.token" \
         </dev/null >"$work/join.out" 2>"$work/join.err" &
     join_pid=$!; pids+=("$join_pid")
     local deadline=$((SECONDS + 30))
@@ -281,11 +281,11 @@ else
 fi
 
 phone "$bin/examples/stock-phone" "$work/phone.conf" 51900 >"$work/phone.plan"
-phone ip link set wgm0 up
+phone ip link set hpk0 up
 while read -r what value; do
     case $what in
-        address) phone ip addr add "$value" dev wgm0 ;;
-        route) phone ip route add "$value" dev wgm0 ;;
+        address) phone ip addr add "$value" dev hpk0 ;;
+        route) phone ip route add "$value" dev hpk0 ;;
     esac
 done <"$work/phone.plan"
 if phone ping -c 3 -W 2 "$hub_v4" >/dev/null 2>&1 && phone ping -c 3 -W 2 "$hub_v6" >/dev/null 2>&1; then
@@ -323,12 +323,12 @@ box2_node_id() {
     [ "$id" != None ] && echo "$id"
 }
 if ! admin_invite box2 server; then
-    fail "case 1: wgmesh admin invite box2 --tag server: $(tr '\n' ' ' <"$work/invite.err")"
+    fail "case 1: hopak admin invite box2 --tag server: $(tr '\n' ' ' <"$work/invite.err")"
 elif ! node_join box2; then
-    fail "case 1: wgmesh join --token-file: no fingerprint; $(tr '\n' ' ' <"$work/join.err")"
+    fail "case 1: hopak join --token-file: no fingerprint; $(tr '\n' ' ' <"$work/join.err")"
 else
     fp=$(join_fingerprint)
-    sed -n '/^wgm1\./!s/^/      invite: /p' "$work/invite.out"
+    sed -n '/^hpk1\./!s/^/      invite: /p' "$work/invite.out"
     note "join printed the fingerprint $fp"
     if id=$(box2_node_id); then
         box2_v4=$(mesh_addr "$hub_json" "$id" 4); box2_v6=$(mesh_addr "$hub_json" "$id" 6)
@@ -348,7 +348,7 @@ else
         pre_ok=0; note "before confirmation box2 connects to TCP 8022 on $hub_v6"
     fi
     # The other direction tests box2's own bootstrap table (ISSUES #47): the hub's output chain does not filter
-    # wgm0 and the hub holds the invite peer with box2's /128, so only box2's input chain can drop these.
+    # hpk0 and the hub holds the invite peer with box2's /128, so only box2's input chain can drop these.
     if [ -n "$box2_v6" ]; then
         nsenter -t "${ns[box2]}" -n python3 -c '
 import socket
@@ -376,7 +376,7 @@ while True: s.accept()[0].close()
         fail "case 1a: before confirmation box2 must reach TCP 8765 on $hub_v6 and nothing else"
     fi
     if ! admin_confirm box2 "$fp"; then
-        fail "case 1: wgmesh admin confirm box2 --fingerprint: $(tr '\n' ' ' <"$work/confirm.err")"
+        fail "case 1: hopak admin confirm box2 --fingerprint: $(tr '\n' ' ' <"$work/confirm.err")"
     else
         sed 's/^/      confirm: /' "$work/confirm.out"
         wait_for 10 bash -c "! kill -0 $join_pid" || note "join still running after confirmation; left to the cleanup"
@@ -403,7 +403,7 @@ kill "${invite_pid:-}" 2>/dev/null || true
 if [ "$case1" != pass ]; then
     skip "case 2 (M2 criterion 2): not run: needs case 1"
 else
-    # The agents' own account: the hub keeps the four flags of wgm0 and wgm-gw0 and reports no fault; box2,
+    # The agents' own account: the hub keeps the four flags of hpk0 and hpk-gw0 and reports no fault; box2,
     # no gateway, wants none (DESIGN.md row 118).
     hub_fwd=$(hub_status | json '"%s kept, %d faults, refused %s" % (len(d["forwarding"]["kept"] or []), len(d["forwarding"]["faults"]), d["forwarding"]["refused"])' 2>/dev/null || echo "no status")
     box2_fwd=$(box2_status | json 'len(d["forwarding"]["wanted"])' 2>/dev/null || echo "no status")
@@ -419,7 +419,7 @@ fi
 # ----- case P: a policy that denies the spoke SSH on box2 (criterion 4) -----
 # The python3 programs of the case, the same in tests/docker/m2.sh.
 # echo22 <port>...: stands in for sshd on box2: an echo server on each TCP port, both families.
-echo22='# wgmesh-rig-echo22
+echo22='# hopak-rig-echo22
 import socket, sys, threading
 def echo(c):
     with c:
@@ -447,7 +447,7 @@ serve(listeners[0])
 # is never given up: the longest wait for an echo is its result. Lines: "echo <kind> <addr> <t>" at the first
 # echo, "silent cut <addr> <t> last_echo <t>", "late cut <addr> <t>", "closed <kind> <addr> <t>", then at
 # the end "keep <addr> worst <ms> last <t>" and "done <t> late <bytes>"; t is the wall clock.
-session='# wgmesh-rig-session
+session='# hopak-rig-session
 import collections, select, socket, sys, time
 ports = {"cut": int(sys.argv[1]), "keep": int(sys.argv[2])}
 conns, sent, last, worst = {}, {}, {}, {}
@@ -506,7 +506,7 @@ print("done %.3f late %d" % (now, late), flush=True)
 # apart: "connect-timeout", "refused" or "connect-error-<errno>" when no connection was made, "echo",
 # "connected-timeout", "connected-closed" or "connected-error-<errno>" when one was. Exit status 0 when every
 # one echoed.
-fresh='# wgmesh-rig-fresh
+fresh='# hopak-rig-fresh
 import socket, sys, threading, time
 timeout, outcomes = float(sys.argv[1]), []
 def attempt(addr):
@@ -625,9 +625,9 @@ EOF
         # check and plan sign nothing and leave the authority key sealed (decision-log row 121): they run
         # without the passphrase and without a controlling terminal, so one that asks for it fails at once.
         check_status=0 plan_status=0
-        setsid -w nsenter -t "${ns[hub]}" -n "$bin/wgmesh" "${hub_paths[@]}" admin policy check "$work/policy.toml" \
+        setsid -w nsenter -t "${ns[hub]}" -n "$bin/hopak" "${hub_paths[@]}" admin policy check "$work/policy.toml" \
             </dev/null >"$work/policy-check.out" 2>"$work/policy-check.err" || check_status=$?
-        setsid -w nsenter -t "${ns[hub]}" -n "$bin/wgmesh" "${hub_paths[@]}" admin policy plan "$work/policy.toml" \
+        setsid -w nsenter -t "${ns[hub]}" -n "$bin/hopak" "${hub_paths[@]}" admin policy plan "$work/policy.toml" \
             </dev/null >"$work/policy-plan.out" 2>"$work/policy-plan.err" || plan_status=$?
         sed 's/^/      plan: /' "$work/policy-plan.out"
         plan_hash=$(sed -n 's/^plan: //p' "$work/policy-plan.out")
@@ -765,7 +765,7 @@ fi
 # namespace drops box2's TCP 8765 both ways, in and out, so that neither box2's packets nor the coordinator's
 # pushes on box2's established control stream cross (the agent's own table answers established replies, so
 # an input rule alone would let the coordinator's push through). It touches no other port: UDP 8766 and TCP
-# 8767 stay open, as the agent's table has them. The agent's applies replace `inet wgmesh` alone, and a drop
+# 8767 stay open, as the agent's table has them. The agent's applies replace `inet hopak` alone, and a drop
 # in any base chain is final, so the rig's table holds across them. The coordinator here is honest and does
 # hold the roster; it cannot reach box2, which is what a coordinator that withholds would look like to box2.
 # head_from <status command> <node id>: the serial of the last Head the agent received from that node in
@@ -777,7 +777,7 @@ head_from() {
 peer_field() {
     "$1" | json "next((p['$3'] for p in d['gossip']['peers'] if p['node_id'] == $2), None)"
 }
-# box2_routes_phone: whether a peer of box2's wgm0 holds the stock spoke's address /32 or /128.
+# box2_routes_phone: whether a peer of box2's hpk0 holds the stock spoke's address /32 or /128.
 box2_routes_phone() {
     box2_status | python3 -c '
 import ipaddress, json, sys
@@ -812,13 +812,13 @@ else
 table inet rig_withhold {
     chain input {
         type filter hook input priority filter - 20; policy accept;
-        iifname "wgm0" ip6 saddr $box2_v6 tcp dport 8765 counter drop
-        iifname "wgm0" ip saddr $box2_v4 tcp dport 8765 counter drop
+        iifname "hpk0" ip6 saddr $box2_v6 tcp dport 8765 counter drop
+        iifname "hpk0" ip saddr $box2_v4 tcp dport 8765 counter drop
     }
     chain output {
         type filter hook output priority filter - 20; policy accept;
-        oifname "wgm0" ip6 daddr $box2_v6 tcp sport 8765 counter drop
-        oifname "wgm0" ip daddr $box2_v4 tcp sport 8765 counter drop
+        oifname "hpk0" ip6 daddr $box2_v6 tcp sport 8765 counter drop
+        oifname "hpk0" ip daddr $box2_v4 tcp sport 8765 counter drop
     }
 }
 EOF
@@ -843,7 +843,7 @@ EOF
                 sleep 0.2
             done
             counters=$(hub nft list table inet rig_withhold | sed -n 's/.*\(ip6\? [sd]addr\) .* tcp \([ds]port\) 8765 counter packets \([0-9]*\) .*/\1 \2 \3/p' | tr '\n' ',')
-            pushed=$(hub nft list table inet rig_withhold | sed -n 's/.*oifname "wgm0" ip6 daddr .* tcp sport 8765 counter packets \([0-9]*\) .*/\1/p')
+            pushed=$(hub nft list table inet rig_withhold | sed -n 's/.*oifname "hpk0" ip6 daddr .* tcp sport 8765 counter packets \([0-9]*\) .*/\1/p')
             box2_json=$(box2_status || echo '{}')
             from=$(json '"%s %s %s" % (d["roster"]["from"]["source"], d["roster"]["from"]["node_id"], d["roster"]["from"]["via"])' <<<"$box2_json" || echo "?")
             box2_took=$(json 'd["roster"]["from"]["at"]' <<<"$box2_json" || echo None)
@@ -894,40 +894,40 @@ EOF
     fi
 fi
 
-# ----- case 5c: wgm0 replaced between two rebuilds of box2's agent (decision-log rows 130 and 135) -----
-# Row 130 has the agent bind its in-band socket and sync listener again when wgm0's index changes, read with
+# ----- case 5c: hpk0 replaced between two rebuilds of box2's agent (decision-log rows 130 and 135) -----
+# Row 130 has the agent bind its in-band socket and sync listener again when hpk0's index changes, read with
 # SIOCGIFINDEX in its own namespace, and row 135 has it configure a WireGuard device again when its index is not
 # the one it had when the agent configured it: key, listen port and MTU set again, and its peers read again
-# before the next list. Case 5b needs neither rule: a wgm0 that is simply gone fails the apply if the agent
+# before the next list. Case 5b needs neither rule: a hpk0 that is simply gone fails the apply if the agent
 # does not notice it first, and a failed apply closes the sockets and forgets the device whatever the index.
-# Here the rig deletes wgm0 and at once makes a WireGuard device of that name again, down and empty, so the
-# agent's next rebuild finds a wgm0 and its apply goes through: only the index tells the agent the device is
-# another. The kernel shows which device a socket is bound to: ss prints [address]%wgm0:port for a socket
-# bound to wgm0's index, and %if<n> for one bound to an index that no device has any more. The case passes
+# Here the rig deletes hpk0 and at once makes a WireGuard device of that name again, down and empty, so the
+# agent's next rebuild finds a hpk0 and its apply goes through: only the index tells the agent the device is
+# another. The kernel shows which device a socket is bound to: ss prints [address]%hpk0:port for a socket
+# bound to hpk0's index, and %if<n> for one bound to an index that no device has any more. The case passes
 # when, one step after the other:
-#   - both sockets show the old index straight after the swap, and %wgm0 again within 75 s of it: the next
+#   - both sockets show the old index straight after the swap, and %hpk0 again within 75 s of it: the next
 #     rebuild is at most 60 s away;
-#   - box2 then pings the hub's mesh addresses within 15 s: the new wgm0 holds box2's key and the hub as its
+#   - box2 then pings the hub's mesh addresses within 15 s: the new hpk0 holds box2's key and the hub as its
 #     peer, and the first ping starts a WireGuard handshake;
 #   - box2's in-band socket then hears a Head from the hub, stamped after the swap, within 75 s of the ping:
 #     the hub's next periodic Head is at most 60 s away (one sent before the tunnel was back is lost, and the
 #     hub does not answer box2's equal Head, ISSUES #75), or comes at once if the hub saw the session end and
 #     start again, at its next liveness read (every 10 s); at most 165 s from the swap in all;
-# and box2's wgm0 has the MTU it had before the swap and box2 the same UDP ports bound to the wildcard address
+# and box2's hpk0 has the MTU it had before the swap and box2 the same UDP ports bound to the wildcard address
 # (a device made by `ip link add` has MTU 1420 and draws a random port when it comes up), and box2's log has
-# the warning that wgm0 was configured again, the sockets closed and bound again, and no failed apply or failed
+# the warning that hpk0 was configured again, the sockets closed and bound again, and no failed apply or failed
 # in-band socket, either of which closes the sockets whatever the index. It runs before case 5b.
-# wgm0_index: wgm0's index in box2's namespace, from the kernel (not sysfs, which shows the host's), or
+# hpk0_index: hpk0's index in box2's namespace, from the kernel (not sysfs, which shows the host's), or
 # nothing.
-wgm0_index() { { box2 ip -o link show dev wgm0 2>/dev/null || true; } | cut -d: -f1; }
-# wgm0_mtu: wgm0's MTU in box2's namespace, or nothing.
-wgm0_mtu() { { box2 ip -o link show dev wgm0 2>/dev/null || true; } | sed -n 's/.* mtu \([0-9]*\) .*/\1/p'; }
+hpk0_index() { { box2 ip -o link show dev hpk0 2>/dev/null || true; } | cut -d: -f1; }
+# hpk0_mtu: hpk0's MTU in box2's namespace, or nothing.
+hpk0_mtu() { { box2 ip -o link show dev hpk0 2>/dev/null || true; } | sed -n 's/.* mtu \([0-9]*\) .*/\1/p'; }
 # box2_logged <text>: how many lines of box2's agent log hold the text.
 box2_logged() { grep -c "$1" "$work/box2-agent.log" || true; }
 # socket_now <status json> <in_band|sync>: where the socket is bound and its error, as "<address> <error>".
 socket_now() { json '"%s %s" % (d["gossip"]["'"$2"'"]["address"], d["gossip"]["'"$2"'"]["error"])' <<<"$1" || echo "?"; }
 # sock_dev <u|t> <port>: the device ss names after the address of box2's UDP socket or TCP listener on that
-# port: wgm0, if<n> for an index no device has, or nothing.
+# port: hpk0, if<n> for an index no device has, or nothing.
 sock_dev() {
     { box2 ss -Hnl -"$1" 2>/dev/null || true; } | python3 -c '
 import re, sys
@@ -961,11 +961,11 @@ else
     head_at() { peer_field box2_status "$hub_id" head_received_at 2>/dev/null || echo None; }
     sync_port=$(box2_status | json 'd["gossip"]["sync"]["address"].rsplit(":", 1)[1]' 2>/dev/null || echo none)
     udp_was=$(sock_dev u 8766) tcp_was=$(sock_dev t "$sync_port")
-    if [ "$udp_was" != wgm0 ] || [ "$tcp_was" != wgm0 ]; then
-        skip "case 5c (decision-log rows 130 and 135): not run: ss shows box2's UDP 8766 on '%$udp_was' and TCP $sync_port on '%$tcp_was', not both on %wgm0"
+    if [ "$udp_was" != hpk0 ] || [ "$tcp_was" != hpk0 ]; then
+        skip "case 5c (decision-log rows 130 and 135): not run: ss shows box2's UDP 8766 on '%$udp_was' and TCP $sync_port on '%$tcp_was', not both on %hpk0"
     else
-        index_before=$(wgm0_index)
-        mtu_before=$(wgm0_mtu)
+        index_before=$(hpk0_index)
+        mtu_before=$(hpk0_mtu)
         ports_before=$(wild_udp)
         head_before=$(head_at)
         bound_before=$(box2_logged 'in-band socket bound at=')
@@ -976,14 +976,14 @@ else
         warned_before=$(box2_logged 'the device was deleted behind the agent')
         swapped=0
         t_swap=$EPOCHREALTIME
-        box2 sh -c 'ip link del wgm0 && ip link add wgm0 type wireguard' && swapped=1
-        index_after=$(wgm0_index)
+        box2 sh -c 'ip link del hpk0 && ip link add hpk0 type wireguard' && swapped=1
+        index_after=$(hpk0_index)
         udp_stale=$(sock_dev u 8766) tcp_stale=$(sock_dev t "$sync_port")
-        # 1: the sockets on %wgm0 again, within 75 s of the swap.
+        # 1: the sockets on %hpk0 again, within 75 s of the swap.
         rebound="" deadline=$((SECONDS + 75))
         while [ "$swapped" = 1 ]; do
             now=$EPOCHREALTIME
-            if [ "$(sock_dev u 8766)" = wgm0 ] && [ "$(sock_dev t "$sync_port")" = wgm0 ]; then rebound=$now; break; fi
+            if [ "$(sock_dev u 8766)" = hpk0 ] && [ "$(sock_dev t "$sync_port")" = hpk0 ]; then rebound=$now; break; fi
             [ "$SECONDS" -lt "$deadline" ] || break
             sleep 0.2
         done
@@ -1009,9 +1009,9 @@ else
         done
         listened() { [ "$(box2_logged 'sync listener bound at=')" -gt "$listening_before" ]; }
         [ -z "$rebound" ] || wait_for 5 listened || true
-        mtu_after=$(wgm0_mtu)
+        mtu_after=$(hpk0_mtu)
         ports_after=$(wild_udp)
-        handshake=$(box2_status | json 'next((p["handshake_age_s"] for x in d["devices"] if x["device"] == "wgm0" for p in x.get("peers", []) if p["node_id"] == '"$hub_id"'), "no peer")' 2>/dev/null || echo "?")
+        handshake=$(box2_status | json 'next((p["handshake_age_s"] for x in d["devices"] if x["device"] == "hpk0" for p in x.get("peers", []) if p["node_id"] == '"$hub_id"'), "no peer")' 2>/dev/null || echo "?")
         bound_after=$(box2_logged 'in-band socket bound at=')
         listening_after=$(box2_logged 'sync listener bound at=')
         failed_after=$(box2_logged 'devices not brought to the netmap')
@@ -1019,19 +1019,19 @@ else
         closed_after=$(box2_logged 'in-band socket and sync listener closed')
         warned_after=$(box2_logged 'the device was deleted behind the agent')
         problems=()
-        [ "$swapped" = 1 ] || problems+=("the swap of wgm0 failed in box2's namespace")
+        [ "$swapped" = 1 ] || problems+=("the swap of hpk0 failed in box2's namespace")
         { [ -n "$index_after" ] && [ "$index_after" != "$index_before" ]; } \
-            || problems+=("wgm0's index went from '$index_before' to '$index_after' across the swap")
+            || problems+=("hpk0's index went from '$index_before' to '$index_after' across the swap")
         { [ "$udp_stale" = "if$index_before" ] && [ "$tcp_stale" = "if$index_before" ]; } \
             || problems+=("straight after the swap ss shows the sockets on '%$udp_stale' and '%$tcp_stale', not on the old index %if$index_before")
-        [ -n "$rebound" ] || problems+=("75 s after the swap ss shows box2's UDP 8766 on '%$udp_now' and TCP $sync_port on '%$tcp_now', not on %wgm0")
+        [ -n "$rebound" ] || problems+=("75 s after the swap ss shows box2's UDP 8766 on '%$udp_now' and TCP $sync_port on '%$tcp_now', not on %hpk0")
         [ -n "$pinged" ] || problems+=("box2 does not ping the hub at $hub_v6 and $hub_v4 within 15 s of $(since "$t_swap" "$t_step") s after the swap (mtu $mtu_after, handshake age with the hub $handshake)")
         [ -n "$head" ] || problems+=("box2's in-band socket heard no Head from the hub within 75 s of $(since "$t_swap" "$t_pinged") s after the swap (the last stamped $head_now, the swap at ${t_swap%.*})")
         [ -n "$mtu_before" ] && [ "$mtu_after" = "$mtu_before" ] \
-            || problems+=("wgm0's MTU is '$mtu_after' after the swap, '$mtu_before' before")
+            || problems+=("hpk0's MTU is '$mtu_after' after the swap, '$mtu_before' before")
         [ -n "$ports_before" ] && [ "$ports_after" = "$ports_before" ] \
             || problems+=("box2's UDP ports on the wildcard address are '$ports_after' after the swap, '$ports_before' before")
-        [ "$warned_after" -gt "$warned_before" ] || problems+=("box2's log has no new warning that wgm0 was deleted behind the agent and configured again")
+        [ "$warned_after" -gt "$warned_before" ] || problems+=("box2's log has no new warning that hpk0 was deleted behind the agent and configured again")
         { [ "$failed_after" = "$failed_before" ] && [ "$broken_after" = "$broken_before" ]; } \
             || problems+=("box2's log has $((failed_after - failed_before)) failed apply and $((broken_after - broken_before)) failed in-band socket line(s) after the swap, so the case cannot tell an index change from those")
         [ "$closed_after" -gt "$closed_before" ] || problems+=("box2's log has no new 'in-band socket and sync listener closed'")
@@ -1041,26 +1041,26 @@ else
         if [ "${#problems[@]}" = 0 ]; then
             last="none"
             [[ $head_before =~ ^[0-9]+$ ]] && last="stamped $(( ${t_swap%.*} - head_before )) s before it"
-            pass "case 5c (decision-log rows 130 and 135): box2's wgm0 replaced between two rebuilds by a WireGuard device of the same name (index $index_before -> $index_after): ss showed box2's UDP 8766 and TCP $sync_port on %if$index_before at once and on %wgm0 again $(since "$t_swap" "$rebound") s after the swap; box2 pinged the hub at $hub_v6 and $hub_v4 $(since "$t_swap" "$pinged") s after it, and its in-band socket heard a Head from the hub $(since "$t_swap" "$head") s after it (stamped $((head_now - ${t_swap%.*})) s after it; the last before, $last); wgm0 has MTU $mtu_after and box2 UDP $ports_after on the wildcard address, as before; box2's log has $((warned_after - warned_before)) warning(s) that wgm0 was configured again, the sockets closed ($((closed_after - closed_before))) and bound again ($((bound_after - bound_before)) and $((listening_after - listening_before))), and no failed apply"
+            pass "case 5c (decision-log rows 130 and 135): box2's hpk0 replaced between two rebuilds by a WireGuard device of the same name (index $index_before -> $index_after): ss showed box2's UDP 8766 and TCP $sync_port on %if$index_before at once and on %hpk0 again $(since "$t_swap" "$rebound") s after the swap; box2 pinged the hub at $hub_v6 and $hub_v4 $(since "$t_swap" "$pinged") s after it, and its in-band socket heard a Head from the hub $(since "$t_swap" "$head") s after it (stamped $((head_now - ${t_swap%.*})) s after it; the last before, $last); hpk0 has MTU $mtu_after and box2 UDP $ports_after on the wildcard address, as before; box2's log has $((warned_after - warned_before)) warning(s) that hpk0 was configured again, the sockets closed ($((closed_after - closed_before))) and bound again ($((bound_after - bound_before)) and $((listening_after - listening_before))), and no failed apply"
         else
             fail "case 5c (decision-log rows 130 and 135): $(IFS=';'; echo "${problems[*]}")"
-            { grep -E 'in-band|sync listener|devices|wgm0|deleted behind' "$work/box2-agent.log" || true; } | tail -n 10 | sed 's/^/      box2 agent: /'
+            { grep -E 'in-band|sync listener|devices|hpk0|deleted behind' "$work/box2-agent.log" || true; } | tail -n 10 | sed 's/^/      box2 agent: /'
         fi
     fi
 fi
 
-# ----- case 5b: wgm0 deleted under box2's running agent; its gossip comes back -----
-# box2's in-band socket and sync listener are bound to wgm0 (SO_BINDTODEVICE), which the kernel keeps as an
-# interface index: a socket left on the index of a deleted wgm0 hears nothing of the wgm0 made again, which
-# gets a new index. The case deletes box2's wgm0 under its running agent and waits for a Head from the hub
+# ----- case 5b: hpk0 deleted under box2's running agent; its gossip comes back -----
+# box2's in-band socket and sync listener are bound to hpk0 (SO_BINDTODEVICE), which the kernel keeps as an
+# interface index: a socket left on the index of a deleted hpk0 hears nothing of the hpk0 made again, which
+# gets a new index. The case deletes box2's hpk0 under its running agent and waits for a Head from the hub
 # that box2's in-band socket hears, stamped after the deletion; the status alone cannot tell, since a socket
-# left on the old index still shows its address and no error. The agent's next rebuild finds no wgm0 where it
-# configured one: as for a wgm0 whose index changed (case 5c, which runs before this one), it configures the
-# device again, which makes it, its apply goes through, and the sockets are bound again since wgm0's index
+# left on the old index still shows its address and no error. The agent's next rebuild finds no hpk0 where it
+# configured one: as for a hpk0 whose index changed (case 5c, which runs before this one), it configures the
+# device again, which makes it, its apply goes through, and the sockets are bound again since hpk0's index
 # changed. Should that rebuild fail its apply instead ("the WireGuard device does not exist"), the failure
-# closes both sockets and the retry 2 s later makes wgm0 and binds them anew; the pass line says which path
-# box2's log shows. The bound is 180 s: the agent makes wgm0 again at most 62 s after the deletion (its next
-# rebuild, or that and the 2 s retry) and binds the sockets then; the new wgm0 has a WireGuard session once
+# closes both sockets and the retry 2 s later makes hpk0 and binds them anew; the pass line says which path
+# box2's log shows. The bound is 180 s: the agent makes hpk0 again at most 62 s after the deletion (its next
+# rebuild, or that and the 2 s retry) and binds the sockets then; the new hpk0 has a WireGuard session once
 # traffic crosses (box2's control stream connects again, or the hub's next Head), and box2's next liveness
 # read, every 10 s, lists the hub as live again; the hub's Head then comes at once if the hub saw the session
 # end and start again, or else with its next periodic one, at most 60 s later, since the hub does not answer
@@ -1078,7 +1078,7 @@ else
     in_band_before=$(json 'd["gossip"]["in_band"]["address"]' <<<"$before_json")
     sync_before=$(json 'd["gossip"]["sync"]["address"]' <<<"$before_json")
     sync_port=${sync_before##*:}
-    index_before=$(wgm0_index)
+    index_before=$(hpk0_index)
     head_before=$(head_at)
     bound_before=$(box2_logged 'in-band socket bound at=')
     listening_before=$(box2_logged 'sync listener bound at=')
@@ -1086,13 +1086,13 @@ else
     closed_before=$(box2_logged 'in-band socket and sync listener closed')
     warned_before=$(box2_logged 'the device was deleted behind the agent')
     t_del=$EPOCHREALTIME
-    box2 ip link del wgm0
-    gone=$(wgm0_index)
+    box2 ip link del hpk0
+    gone=$(hpk0_index)
     back="" head="" index_after="" head_now=None deadline=$((SECONDS + 180))
     while :; do
         now=$EPOCHREALTIME
         if [ -z "$back" ]; then
-            index_after=$(wgm0_index)
+            index_after=$(hpk0_index)
             [ -n "$index_after" ] && back=$now
         fi
         if [ -n "$back" ]; then
@@ -1111,14 +1111,14 @@ else
     closed_after=$(box2_logged 'in-band socket and sync listener closed')
     warned_after=$(box2_logged 'the device was deleted behind the agent')
     problems=()
-    [ -n "$index_before" ] || problems+=("box2 had no wgm0 before the deletion")
+    [ -n "$index_before" ] || problems+=("box2 had no hpk0 before the deletion")
     [ "$in_band_before" != None ] && [ "$sync_before" != None ] \
         || problems+=("box2's sockets were not both bound before the deletion: '$in_band_before', '$sync_before'")
-    [ -z "$gone" ] || problems+=("wgm0 was still there (index $gone) after ip link del")
+    [ -z "$gone" ] || problems+=("hpk0 was still there (index $gone) after ip link del")
     if [ -z "$back" ]; then
-        problems+=("wgm0 is not back 180 s after the deletion")
+        problems+=("hpk0 is not back 180 s after the deletion")
     elif [ "$index_after" = "$index_before" ]; then
-        problems+=("wgm0 came back with its old index $index_before, so nothing here needs a new bind")
+        problems+=("hpk0 came back with its old index $index_before, so nothing here needs a new bind")
     fi
     [ -n "$head" ] || problems+=("box2's in-band socket heard no Head from the hub within 180 s of the deletion (the last stamped $head_now, the deletion at ${t_del%.*})")
     [ "$bound_after" -gt "$bound_before" ] || problems+=("box2's log has no new 'in-band socket bound' ($bound_before -> $bound_after)")
@@ -1136,14 +1136,14 @@ else
         if [ "$failed_after" -gt "$failed_before" ]; then
             path="after a failed apply closed them (box2's log: $((failed_after - failed_before)) 'devices not brought to the netmap', $((closed_after - closed_before)) 'in-band socket and sync listener closed')"
         else
-            path="with no failed apply: the agent's next rebuild found wgm0 gone and made it again (box2's log: $((warned_after - warned_before)) warning(s) that wgm0 was configured again, $((closed_after - closed_before)) 'in-band socket and sync listener closed')"
+            path="with no failed apply: the agent's next rebuild found hpk0 gone and made it again (box2's log: $((warned_after - warned_before)) warning(s) that hpk0 was configured again, $((closed_after - closed_before)) 'in-band socket and sync listener closed')"
         fi
-        pass "case 5b: box2's wgm0, deleted under its running agent, was made again as index $index_after (was $index_before) $(since "$t_del" "$back") s after the deletion; the agent bound its in-band socket ($in_band_before) and sync listener again ($((bound_after - bound_before)) and $((listening_after - listening_before)) new bind(s) in its log) $path, and the in-band socket heard a Head from the hub $(since "$t_del" "$head") s after the deletion (stamped $((head_now - ${t_del%.*})) s after it; the last before, $last); the status shows both bound with no error, the hub connects to box2's TCP $sync_port again, and box2 pings the hub at $hub_v4 and $hub_v6"
+        pass "case 5b: box2's hpk0, deleted under its running agent, was made again as index $index_after (was $index_before) $(since "$t_del" "$back") s after the deletion; the agent bound its in-band socket ($in_band_before) and sync listener again ($((bound_after - bound_before)) and $((listening_after - listening_before)) new bind(s) in its log) $path, and the in-band socket heard a Head from the hub $(since "$t_del" "$head") s after the deletion (stamped $((head_now - ${t_del%.*})) s after it; the last before, $last); the status shows both bound with no error, the hub connects to box2's TCP $sync_port again, and box2 pings the hub at $hub_v4 and $hub_v6"
     else
         back_text=never
         [ -n "$back" ] && back_text="$(since "$t_del" "$back") s after the deletion"
-        fail "case 5b: $(IFS=';'; echo "${problems[*]}") (wgm0 index $index_before -> ${index_after:-none}, back $back_text)"
-        { grep -E 'in-band|sync listener|devices|wgm0' "$work/box2-agent.log" || true; } | tail -n 8 | sed 's/^/      box2 agent: /'
+        fail "case 5b: $(IFS=';'; echo "${problems[*]}") (hpk0 index $index_before -> ${index_after:-none}, back $back_text)"
+        { grep -E 'in-band|sync listener|devices|hpk0' "$work/box2-agent.log" || true; } | tail -n 8 | sed 's/^/      box2 agent: /'
     fi
 fi
 
@@ -1167,8 +1167,8 @@ else
         fail "case 4a: the box2-hub ping lost packets across kill -9: $(tail -n 2 "$work/ping4.out" | head -n 1)"
     fi
     kill -9 "$box2_agent_pid"; wait "$box2_agent_pid" 2>/dev/null || true
-    box2 ip link del wgm0 2>/dev/null || true
-    box2 nft delete table inet wgmesh 2>/dev/null || true
+    box2 ip link del hpk0 2>/dev/null || true
+    box2 nft delete table inet hopak 2>/dev/null || true
     if box2 ping -c 1 -W 1 "$hub_v4" >/dev/null 2>&1; then
         fail "case 4b: box2 still reaches the hub with its device deleted"
     fi

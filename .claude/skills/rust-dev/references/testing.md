@@ -5,10 +5,10 @@ promises, so name and structure them to be read. `DESIGN.md` section 14 is the t
 write its Rust parts.
 
 Status 2026-11-28: each of the four inner crates has unit, integration and property tests (`proptest` is a
-dev-dependency of all four), and `crates/wgmesh-core/tests/end_to_end.rs` runs the four together without I/O.
+dev-dependency of all four), and `crates/hopak-core/tests/end_to_end.rs` runs the four together without I/O.
 Nine fuzz targets exist in three `fuzz/` packages outside the workspace; none has been run, because nightly and
 cargo-fuzz are not installed (ISSUES #4). The simulator crate and the namespace rig are still to be created.
-Fixture keys are made once per test binary (`crates/wgmesh-trust/tests/common/mod.rs`): an unoptimised Ed25519
+Fixture keys are made once per test binary (`crates/hopak-trust/tests/common/mod.rs`): an unoptimised Ed25519
 key derivation takes about 5 ms, and signing and verifying a state of six members about 60 ms. The datagram
 test, the error-path assertions, the paused-time driver test and the property test below ran in a scratch
 workspace under this lint wall, with proptest 1.12.0 and tokio 1.54.1; the `build_netmap` test is a sketch.
@@ -21,7 +21,7 @@ workspace under this lint wall, with proptest 1.12.0 and tokio 1.54.1; the `buil
 - Async drivers and paused time
 - Property tests (`proptest`)
 - Test vectors
-- The simulator (`wgmesh-sim`)
+- The simulator (`hopak-sim`)
 - The namespace rig, and what needs root
 - Fuzzing (`cargo fuzz`, nightly)
 - Inject failures through seams, not OS tricks
@@ -126,7 +126,7 @@ fn a_spoke_past_its_not_after_gets_no_peer_entry() {
     assert!(before.has_peer(SPOKE) && !after.has_peer(SPOKE));
 }
 ```
-(A sketch against `build_netmap` of section 12.2; the helpers are the test's own. `crates/wgmesh-core/tests` has
+(A sketch against `build_netmap` of section 12.2; the helpers are the test's own. `crates/hopak-core/tests` has
 the real ones.)
 - Test both sides of every boundary: one second before an expiry and at it, a serial step of 2^32 and one more.
 - A state machine test is a list of `(now, event)` pairs and the exact actions each step returns. Assert the whole
@@ -209,7 +209,7 @@ files, `psk_commit` and the invite keys.
 - Keys in vectors are generated from a constant seed that the test shows. They are test data, and the comment says
   so.
 
-## The simulator (`wgmesh-sim`)
+## The simulator (`hopak-sim`)
 
 Planned for M3 (section 16.2): N path managers, modelled NATs, one virtual clock and one seed, so that every
 connectivity bug is a reproducible seed (section 14).

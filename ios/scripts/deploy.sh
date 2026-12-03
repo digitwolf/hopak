@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build, sign and install wgmesh (app and packet-tunnel extension) from Linux (DESIGN.md section 11.2).
+# Build, sign and install hopak (app and packet-tunnel extension) from Linux (DESIGN.md section 11.2).
 # Usage: scripts/deploy.sh                   (same as `xtool dev`: build, sign, install, launch)
 #        scripts/deploy.sh build ...         (any `xtool dev` subcommand, e.g. `build --sign --ipa`)
 # Env:   XTOOL   the xtool binary; default the patched 1.24.0 build (branch wgmesh-ne-1.24) that
@@ -12,8 +12,8 @@ if [ ! -x "$XTOOL" ]; then
     echo "error: patched xtool not found at $XTOOL (set XTOOL=...)" >&2
     exit 1
 fi
-if [ ! -f CWgmeshSpoke.xcframework/ios-arm64/libwgm_spoke.a ]; then
-    echo "error: CWgmeshSpoke.xcframework missing; run spoke-engine/build-ios.sh first" >&2
+if [ ! -f CHopakSpoke.xcframework/ios-arm64/libhpk_spoke.a ]; then
+    echo "error: CHopakSpoke.xcframework missing; run spoke-engine/build-ios.sh first" >&2
     exit 1
 fi
 # The installed Darwin SDK was built by an older xtool. Unpatched 1.24 would re-install it from an

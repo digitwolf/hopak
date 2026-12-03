@@ -1,7 +1,7 @@
 # Unsafe code and the C ABI
 
 Sources: the Rustonomicon, the Rust Reference on `extern` and unwinding, and `DESIGN.md` section 11.2 for the C
-ABI. Status 2026-11-27: every crate forbids unsafe code, `wgmesh-ffi` does not exist, and Miri is not installed
+ABI. Status 2026-11-27: every crate forbids unsafe code, `hopak-ffi` does not exist, and Miri is not installed
 (ISSUES #4). The C ABI patterns below were built under this lint wall in a scratch crate: they pass clippy on
 1.100.1 and compile on 1.95. They have not run under Miri or on a device.
 
@@ -9,13 +9,13 @@ ABI. Status 2026-11-27: every crate forbids unsafe code, `wgmesh-ffi` does not e
 - When unsafe is allowed
 - Rules for every unsafe block
 - Edition 2024 syntax, panics and foreign exceptions at the boundary
-- The C ABI (`wgmesh-ffi`)
+- The C ABI (`hopak-ffi`)
 
 ## When unsafe is allowed
 
 Only in three crates, each saying why in its `lib.rs`:
-- `wgmesh-ffi`: the C ABI for the iOS app cannot be written without raw pointers.
-- `wgmesh-host` and `wgmesh-kernel`: only where a system call truly needs it and no safe wrapper exists, with the
+- `hopak-ffi`: the C ABI for the iOS app cannot be written without raw pointers.
+- `hopak-host` and `hopak-kernel`: only where a system call truly needs it and no safe wrapper exists, with the
   reason written beside the code.
 
 Every other crate keeps `#![forbid(unsafe_code)]`, and `lint-edit.py` reports `unsafe` under `src/` of any other
@@ -38,7 +38,7 @@ Most "performance" unsafe disappears once these are used.
    denies `undocumented_unsafe_blocks` and `multiple_unsafe_ops_per_block`, so each block holds one unsafe
    operation.
    ```rust
-   // SAFETY: `p` came from `CString::into_raw` in `wgm_status` and, by the caller's contract, ownership
+   // SAFETY: `p` came from `CString::into_raw` in `hpk_status` and, by the caller's contract, ownership
    // returns here exactly once.
    drop(unsafe { CString::from_raw(p) });
    ```
@@ -75,7 +75,7 @@ unsafe extern "C" {
     fn labs(x: c_long) -> c_long;    // still unsafe to call
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_wake() { … }
+pub extern "C" fn hpk_wake() { … }
 let p = &raw const pair.1;           // no intermediate reference
 ```
 - A C function that returns nothing is declared with no return type, never `-> c_void`. `c_void` is only for
@@ -89,11 +89,11 @@ let p = &raw const pair.1;           // no intermediate reference
   `lock().unwrap_or_else(PoisonError::into_inner)` only when the guarded data has no multi-step invariant;
   otherwise return an error (concurrency.md §7).
 
-## The C ABI (`wgmesh-ffi`)
+## The C ABI (`hopak-ffi`)
 
 The ABI is hand-written, and `cbindgen` generates the header; there is no UniFFI in this project (section 11.2).
-The design's surface is `wgm_start`, `wgm_stop`, `wgm_sleep`, `wgm_wake`, `wgm_net_changed`, `wgm_status`,
-`wgm_enrol` and `wgm_free`, with the callbacks `apply_settings`, `keys_load`, `keys_store` and `log`. A change to
+The design's surface is `hpk_start`, `hpk_stop`, `hpk_sleep`, `hpk_wake`, `hpk_net_changed`, `hpk_status`,
+`hpk_enrol` and `hpk_free`, with the callbacks `apply_settings`, `keys_load`, `keys_store` and `log`. A change to
 that surface is a design change. `cbindgen` is MPL-2.0 and allowed as a build tool only (rule 14).
 
 - **The crate only translates** (architecture.md §8). Each export checks its arguments, converts them, calls one
@@ -104,9 +104,9 @@ that surface is a design change. `cbindgen` is MPL-2.0 and allowed as a build to
   /// # Safety
   /// `token` is null or points to a NUL-terminated string that stays valid and unchanged for this call.
   #[unsafe(no_mangle)]
-  pub unsafe extern "C" fn wgm_enrol(token: *const c_char) -> i32 {
+  pub unsafe extern "C" fn hpk_enrol(token: *const c_char) -> i32 {
       if token.is_null() {
-          return WgmCode::InvalidArgument as i32;
+          return HpkCode::InvalidArgument as i32;
       }
       // SAFETY: `token` is not null (checked above), and the caller guarantees a NUL-terminated string that
       // stays valid for this call. The bytes are copied before the function returns.
@@ -114,17 +114,17 @@ that surface is a design change. `cbindgen` is MPL-2.0 and allowed as a build to
       …
   }
   ```
-  `WgmCode` stands for the code table, which is not designed yet (api-and-errors.md §7).
+  `HpkCode` stands for the code table, which is not designed yet (api-and-errors.md §7).
 - **Everything that crosses is untrusted input** (rule 8): `cfg_json`, `path_json` and the token are parsed with
   bounds and errors like any network input, and the token is a secret (rule 7).
-- **Strings out.** `wgm_status` returns a string Rust allocated (`CString::into_raw`), and only `wgm_free` releases
-  it (`CString::from_raw`); the host's `free` must never see it. `wgm_free(NULL)` is a no-op.
+- **Strings out.** `hpk_status` returns a string Rust allocated (`CString::into_raw`), and only `hpk_free` releases
+  it (`CString::from_raw`); the host's `free` must never see it. `hpk_free(NULL)` is a no-op.
 - **Descriptors.** `tun_fd` belongs to the system's tunnel provider. Decide in the function's `# Safety` text who
   closes it, and wrap it accordingly: an `OwnedFd` closes on drop, a `BorrowedFd` does not.
 - **One engine, one static.** No function takes a handle, so the running engine lives in a single guarded `static`
-  in this crate. `wgm_start` on a running engine and every other call on a stopped one return a code; none
+  in this crate. `hpk_start` on a running engine and every other call on a stopped one return a code; none
   panics.
-- **Calls return quickly.** They enqueue a command with `try_send`. Only `wgm_sleep` and `wgm_stop` wait, for 2 s at
+- **Calls return quickly.** They enqueue a command with `try_send`. Only `hpk_sleep` and `hpk_stop` wait, for 2 s at
   most, and Swift calls the system's completion handlers after they return (sections 11.2 and 12.4).
 - **Callbacks out.** Never call one while holding a lock: Swift can block or call back into the C ABI. Copy what
   you need, drop the guard, then call. `apply_settings` blocks until the system's completion handler ran, so it
@@ -136,11 +136,11 @@ that surface is a design change. `cbindgen` is MPL-2.0 and allowed as a build to
   /// The host's context pointer, handed back to every callback and never dereferenced in Rust.
   struct ForeignCtx(*mut c_void);
 
-  // SAFETY: Rust never dereferences the pointer. The contract of `wgm_start` requires the callbacks to accept
-  // this `ctx` from any thread until `wgm_stop` has returned.
+  // SAFETY: Rust never dereferences the pointer. The contract of `hpk_start` requires the callbacks to accept
+  // this `ctx` from any thread until `hpk_stop` has returned.
   unsafe impl Send for ForeignCtx {}
   ```
-- **The runtime** is built in `wgm_start` and dropped in `wgm_stop`, on a thread Tokio does not own
+- **The runtime** is built in `hpk_start` and dropped in `hpk_stop`, on a thread Tokio does not own
   (concurrency.md §2).
 - **After changing the surface:** regenerate the header, rebuild the static library and re-run the app's smoke
   path. None of that tooling exists yet: the `ios/` directory, the header step and the cross-build are work for

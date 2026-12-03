@@ -38,9 +38,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use wgm_spoke::config::{self, SpokeConfig};
-use wgm_spoke::logging::{self, Level};
-use wgm_spoke::{Engine, Framing, NetChange};
+use hpk_spoke::config::{self, SpokeConfig};
+use hpk_spoke::logging::{self, Level};
+use hpk_spoke::{Engine, Framing, NetChange};
 use zeroize::Zeroizing;
 
 /// The counting allocator: the system allocator plus three counters.
@@ -314,7 +314,7 @@ fn configure(name: &str, config: &SpokeConfig, endpoint: SocketAddr) -> Result<(
 
 #[cfg(target_os = "linux")]
 fn open_tun(name: &str) -> std::io::Result<OwnedFd> {
-    wgm_spoke::tun::open_linux_tun(name)
+    hpk_spoke::tun::open_linux_tun(name)
 }
 
 #[cfg(not(target_os = "linux"))]

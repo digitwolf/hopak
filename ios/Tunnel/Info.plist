@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>wgmesh tunnel</string>
+	<string>hopak tunnel</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>iPhoneOS</string>
@@ -13,7 +13,7 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.networkextension.packet-tunnel</string>
 		<key>NSExtensionPrincipalClass</key>
-		<string>WGMeshTunnel.PacketTunnelProvider</string>
+		<string>HopakTunnel.PacketTunnelProvider</string>
 	</dict>
 </dict>
 </plist>

@@ -1,10 +1,10 @@
 # xtool project (DESIGN.md section 11.2). xtool rewrites the identifiers below when it signs:
-#   bundle IDs  -> XTL-<id>.<bundle id>         (app: XTL-<id>.org.wgmesh.app,
-#                                               extension: XTL-<id>.org.wgmesh.app.WGMeshTunnel)
-#   App Groups  -> group.XTL-<id>.<name>        (group.XTL-<id>.org.wgmesh.app)
+#   bundle IDs  -> XTL-<id>.<bundle id>         (app: XTL-<id>.org.hopak.app,
+#                                               extension: XTL-<id>.org.hopak.app.HopakTunnel)
+#   App Groups  -> group.XTL-<id>.<name>        (group.XTL-<id>.org.hopak.app)
 #   keychain-access-groups -> one group per bundle, so app and extension share no Keychain items.
 # <id> is the team ID under Apple-ID login. Code reads every identifier at run time
-# (Sources/WGMeshShared); never write the rewritten forms into this repository.
+# (Sources/HopakShared); never write the rewritten forms into this repository.
 #
 # The Network Extension entitlement needs the patched xtool (~/.local/opt/xtool-wgmesh-1.24/xtool,
 # branch wgmesh-ne-1.24); stock xtool (1.19.2 to 1.24.0) does not parse it and the profile lacks it.
@@ -13,12 +13,12 @@
 version: 1
 # xtool 1.24 would write .bsp/xtool.json, which runs `xtool dev build-server` from PATH (stock xtool).
 skipLSP: true
-bundleID: org.wgmesh.app
-product: WGMesh
+bundleID: org.hopak.app
+product: Hopak
 infoPath: App/Info.plist
 iconPath: AppIcon.png
-entitlementsPath: App/WGMesh.entitlements
+entitlementsPath: App/Hopak.entitlements
 extensions:
-  - product: WGMeshTunnel
+  - product: HopakTunnel
     infoPath: Tunnel/Info.plist
-    entitlementsPath: Tunnel/WGMeshTunnel.entitlements
+    entitlementsPath: Tunnel/HopakTunnel.entitlements

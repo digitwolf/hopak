@@ -1,6 +1,6 @@
 # The Docker rig of the internet exit (DESIGN.md sections 8.3, 9.1 and 9.2, decision-log row 138), driven by
-# tests/docker/exit.sh. A compose project of its own, wgmesh-rig-exit, whose subnets do not meet those of
-# compose.yaml (wgmesh-rig), so either can run beside the other. Every network is internal: Docker gives it
+# tests/docker/exit.sh. A compose project of its own, hopak-rig-exit, whose subnets do not meet those of
+# compose.yaml (hopak-rig), so either can run beside the other. Every network is internal: Docker gives it
 # no default route and no way out of the rootless daemon's namespace, so the "internet" is the inet node.
 #
 #     cell      198.51.100.0/24             hub eth0 .10, phone eth0 .30, plain eth0 .40: the devices' side
@@ -19,11 +19,11 @@
 # Each container holds NET_ADMIN inside its own user and network namespace and nothing more (README.md, "What
 # a container may do"). /proc/sys is read-only in a container, so every sysctl a node needs is set here, at
 # start, in that node's own namespace.
-name: wgmesh-rig-exit
+name: hopak-rig-exit
 
 x-node: &node
   build: .
-  image: wgmesh-rig-node
+  image: hopak-rig-node
   init: true
   command: ["sleep", "infinity"]
   cap_add: [NET_ADMIN]
@@ -31,10 +31,10 @@ x-node: &node
     net.ipv6.conf.all.disable_ipv6: 0
     net.ipv6.conf.default.disable_ipv6: 0
   volumes:
-    - ${WGMESH_BIN:?set by the driver script}/wgmeshd:/usr/bin/wgmeshd:ro
-    - ${WGMESH_BIN}/wgmesh:/usr/bin/wgmesh:ro
-    - ${WGMESH_BIN}/wgmesh-coord:/usr/bin/wgmesh-coord:ro
-    - ${WGMESH_BIN}/examples/stock-phone:/usr/bin/stock-phone:ro
+    - ${HOPAK_BIN:?set by the driver script}/hopakd:/usr/bin/hopakd:ro
+    - ${HOPAK_BIN}/hopak:/usr/bin/hopak:ro
+    - ${HOPAK_BIN}/hopak-coord:/usr/bin/hopak-coord:ro
+    - ${HOPAK_BIN}/examples/stock-phone:/usr/bin/stock-phone:ro
 
 networks:
   cell:
@@ -69,7 +69,7 @@ services:
     # net.ipv4.ip_forward: 1 turns on every interface's flag and `all` and `default`, so the flag is on
     # whatever the host says, and the agent finds it on and uses it: the found-on path of row 138. The owned
     # path, where the agent writes the flag, needs a writable /proc/sys: tests/exit-netns.sh, variant A.
-    # `default` also gives wgm0 and wgm-gw0, created later, their IPv4 flags; force_forwarding gives them the
+    # `default` also gives hpk0 and hpk-gw0, created later, their IPv4 flags; force_forwarding gives them the
     # IPv6 ones (compose.yaml says why). nf_conntrack_tcp_loose: 0 holds for the whole run, so that a TCP
     # packet without a connection is invalid to conntrack, as the bare-ACK case needs; the namespace rig sets
     # it for that case alone. This map replaces the anchor's whole, so it repeats the IPv6 lines.

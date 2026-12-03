@@ -1,10 +1,10 @@
 # API design, errors and untrusted input
 
 Condensed from the Rust API Guidelines (https://rust-lang.github.io/api-guidelines/checklist.html), the Book's
-chapter 9, the Rustonomicon and std's `Error` docs, adapted to wgmesh. The multi-line code blocks below (the
+chapter 9, the Rustonomicon and std's `Error` docs, adapted to Hopak. The multi-line code blocks below (the
 newtype method, the secret type, the error enums, the chain helper, the verified wrapper) were built in a scratch
 workspace under this workspace's lint wall on 2026-11-27, with thiserror 2.0.21 and zeroize 1.9.2: they compile on
-Rust 1.100.1 and 1.95 and their tests pass on 1.100.1. One-line fragments are illustrations. The wgmesh types of
+Rust 1.100.1 and 1.95 and their tests pass on 1.100.1. One-line fragments are illustrations. The Hopak types of
 the four inner crates now exist (DESIGN.md section 12.1 lists them); where a sketch here and the code differ,
 the code is right: `Psk::from_bytes` takes `&[u8; 32]` so that no copy is left behind, and the verified wrapper
 holds a validated object, the signer's key and the signature.
@@ -31,10 +31,10 @@ holds a validated object, the signer's key and the signature.
 - Keep `lib.rs` to declarations and re-exports. Public modules (`pub mod token;`) exist when their path means
   something. Everything else is private, with a `pub use` of what callers need.
 - One `error.rs` holds the crate's error enum, re-exported at the root (`pub use error::TrustError;`).
-- A new crate copies an existing manifest (`crates/wgmesh-core/Cargo.toml`): workspace-inherited `version`,
+- A new crate copies an existing manifest (`crates/hopak-core/Cargo.toml`): workspace-inherited `version`,
   `edition`, `rust-version`, `license` and `publish`, a `description`, and `[lints] workspace = true`. Its `lib.rs`
   carries the crate docs, `#![forbid(unsafe_code)]` and the test exemption block. A crate in ring 0 or 1 also
-  copies `crates/wgmesh-core/clippy.toml`, the sans-IO lists (architecture.md §3). Add the crate to
+  copies `crates/hopak-core/clippy.toml`, the sans-IO lists (architecture.md §3). Add the crate to
   `[workspace.dependencies]` as `{ path = "crates/<name>", version = "0.1.0" }`; the version is what lets
   cargo-deny's `wildcards = "deny"` accept the path dependency. The crates of DESIGN.md section 12.1 already have
   a ring in `scripts/check-layers.py`; any other name needs a line in its `RING` table.
@@ -134,7 +134,7 @@ impl fmt::Debug for Psk {
 - `Clone` is written by hand and only when a second owner is real. Every copy is one more buffer to wipe.
 - The accessor has an ugly, greppable name (`expose_bytes`) and few callers. A function that needs the secret takes
   `&Psk`, not the array.
-- DESIGN.md section 12.1 defines the fingerprint (four bytes of SHA-256 over the label `wgmesh/v1/fp` and the
+- DESIGN.md section 12.1 defines the fingerprint (four bytes of SHA-256 over the label `hopak/v1/fp` and the
   public key, or the secret for a symmetric one); use that one construction for every secret type.
 - Wiping is best effort: a value moved before it was dropped may leave copies on the stack. Keep secrets boxed or
   in place where they live long, and never rely on wiping for anything but shortening exposure.
@@ -260,7 +260,7 @@ first three by kind, and puts the *rendered chain* (§7) into `Other`, so the te
 ## 7. Errors: rendering, logging and the edges
 
 Any error that leaves the process as text is rendered with its whole chain: a `tracing` field, a line of
-`wgmesh status`, the C ABI's log callback. `e.to_string()` and `%e` print only the outer layer, because messages
+`hopak status`, the C ABI's log callback. `e.to_string()` and `%e` print only the outer layer, because messages
 do not echo their sources. The helper is small and within the minimum version (`fmt::from_fn` is 1.93):
 ```rust
 pub fn sources<'a>(e: &'a (dyn Error + 'static)) -> impl Iterator<Item = &'a (dyn Error + 'static)> {
@@ -290,7 +290,7 @@ rejected objects are counted and logged (section 12.4), and a node never stops a
 The driver also does not report a failed backend operation or in-band send back into the core: the next snapshot
 and the probe timeout show it (section 12.2).
 
-**At the C ABI (`wgmesh-ffi`, planned).** `wgm_start` and `wgm_enrol` return `int32_t` (section 11.2). Exactly one
+**At the C ABI (`hopak-ffi`, planned).** `hpk_start` and `hpk_enrol` return `int32_t` (section 11.2). Exactly one
 exhaustive mapping per core error chooses the code, from the variant and from source kinds, never by parsing
 text. It compiles only while the core enum is exhaustive, so a new variant forces a decision there. The text
 goes through the `log` callback, rendered with `chain`. The code table itself is not designed yet: the change
@@ -333,7 +333,7 @@ plain `Box<dyn Error>` is fine for a test's `TestResult`.
 
 ## 9. Panics are not errors
 
-The Rustonomicon's tiers, the wgmesh way:
+The Rustonomicon's tiers, the Hopak way:
 - `Option`: absence is normal.
 - `Result`: anything a peer, a file, the kernel or the user can cause.
 - Panic: a bug only, and in release it is an abort. Where the Book panics on a contract violation (`Guess::new`),
@@ -376,7 +376,7 @@ ABI and of the command line. A forged row in the database must be rejected by ev
 - **Keep the bytes that were signed.** Payload bytes travel and are stored exactly as signed (section 3.2). The
   cache, the coordinator's store and peer sync hand on the received bytes, never a re-encoding of the decoded
   value: prost drops unknown fields, so re-encoding would strip what a newer writer added and break the
-  signature. The roster hash is SHA-256 of those bytes (section 13.1). The one re-encoder, `wgmesh admin`,
+  signature. The roster hash is SHA-256 of those bytes (section 13.1). The one re-encoder, `hopak admin`,
   refuses to edit a roster whose re-encoding differs from the stored payload (section 3.2).
 - **Unknown is a case, not an accident.** An unknown roster `format` keeps the last roster and reports `upgrade
   required` (section 3.2). An unknown message type, enum number or key type byte is an explicit error or a

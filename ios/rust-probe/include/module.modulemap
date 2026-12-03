@@ -1,4 +1,4 @@
-module CWgmeshProbe {
-    header "wgm_probe.h"
+module CHopakProbe {
+    header "hpk_probe.h"
     export *
 }

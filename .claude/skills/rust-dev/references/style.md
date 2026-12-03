@@ -11,7 +11,7 @@ rustfmt leaves alone was checked with rustfmt 1.11.0 and this repository's `rust
 4. Imports and module order
 5. Naming and expressions
 6. Cargo.toml
-7. wgmesh's deviations from the guide
+7. Hopak's deviations from the guide
 
 ## 1. What the tools already do: leave it to them
 
@@ -76,11 +76,11 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use tokio::sync::mpsc;
-use wgmesh_proto::InBand;
+use hopak_proto::InBand;
 
 use crate::error::PathError;
 ```
-- Group 1 is `std`, `core` and `alloc`; group 2 every external crate, `wgmesh_*` included; group 3 `crate::`,
+- Group 1 is `std`, `core` and `alloc`; group 2 every external crate, `hopak_*` included; group 3 `crate::`,
   `super::` and `self::`.
 - One `use` per module path. Prefer several short imports to one nested multi-line import.
 - Do not import enum variants (`use PeerOp::{Upsert, Remove}`); clippy flags only the `*` form.
@@ -108,7 +108,7 @@ use crate::error::PathError;
 rustfmt never touches manifests, and nothing checks their layout, so they drift. For new manifests and for keys
 you add:
 - `[package]` first: `name`, then the workspace-inherited keys in the order the existing crates use, `description`
-  last. Copy `crates/wgmesh-core/Cargo.toml`.
+  last. Copy `crates/hopak-core/Cargo.toml`.
 - `[workspace.dependencies]` in the root manifest has two parts. The internal crates come first, in ring order,
   each as `{ path = "crates/<name>", version = "0.1.0" }`. External crates follow, sorted by name, each directly
   under a comment that gives its licence and what it is for, so sorting moves them together.
@@ -119,14 +119,14 @@ you add:
   sub-table.
 - Arrays on one line if they fit; otherwise block form with a trailing comma.
 - Bare keys, not quoted ones.
-- `description` is one line that starts with `wgmesh:` and then says what the crate holds, as the existing four do.
+- `description` is one line that starts with `hopak:` and then says what the crate holds, as the existing four do.
 - No `authors` and no `repository` key: the repository carries no personal data.
 - The lint tables in the root manifest are grouped by purpose, not sorted. Do not re-sort a manifest in an
   unrelated change: it churns the file and can detach licence comments.
 
-## 7. wgmesh's deviations from the guide
+## 7. Hopak's deviations from the guide
 
-| Guide | wgmesh | Why |
+| Guide | Hopak | Why |
 |---|---|---|
 | `max_width = 100` | 110 (`rustfmt.toml`) | Longer domain names and nested generics; set at the start and applied everywhere |
 | Comment-only lines wrap at 80 columns excluding indentation | 110, the code width | The code already uses 110; a second width inside one file reads worse |

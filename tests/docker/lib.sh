@@ -6,14 +6,14 @@
 #
 # A script may set, after sourcing this file and before rig_up:
 #   RIG_COMPOSE    the compose file (default compose.yaml beside this file; exit.sh uses exit.yaml);
-#   RIG_NODES      the nodes whose /var/log/wgmesh*.log rig_down keeps (default: hub box2 phone);
+#   RIG_NODES      the nodes whose /var/log/hopak*.log rig_down keeps (default: hub box2 phone);
 #   RIG_LOGS_ROOT  the directory the log directory is made in (default: $TMPDIR, or /tmp).
 
 set -euo pipefail
 
 rig_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$rig_dir/../.." && pwd)
-export WGMESH_BIN="$repo/target/release"
+export HOPAK_BIN="$repo/target/release"
 
 failures=0
 pass() { echo "PASS  $*"; }
@@ -44,14 +44,14 @@ rig_require_rootless() {
 
 rig_build() { # NOBUILD=1 uses the binaries already in target/release
     if [ "${NOBUILD:-}" = 1 ]; then
-        for tool in wgmeshd wgmesh wgmesh-coord examples/stock-phone; do
-            [ -x "$WGMESH_BIN/$tool" ] || { echo "docker rig: missing $WGMESH_BIN/$tool" >&2; exit 2; }
+        for tool in hopakd hopak hopak-coord examples/stock-phone; do
+            [ -x "$HOPAK_BIN/$tool" ] || { echo "docker rig: missing $HOPAK_BIN/$tool" >&2; exit 2; }
         done
         return
     fi
     echo "building the release binaries..."
-    (cd "$repo" && cargo build --release --quiet -p wgmeshd -p wgmesh -p wgmesh-coord --bins \
-        && cargo build --release --quiet -p wgmeshd --example stock-phone)
+    (cd "$repo" && cargo build --release --quiet -p hopakd -p hopak -p hopak-coord --bins \
+        && cargo build --release --quiet -p hopakd --example stock-phone)
 }
 
 rig_logs=""
@@ -59,7 +59,7 @@ rig_down() {
     local status=$?
     if [ -n "$rig_logs" ]; then
         for node in ${RIG_NODES:-hub box2 phone}; do
-            on "$node" sh -c 'cat /var/log/wgmesh*.log 2>/dev/null' >"$rig_logs/$node.log" 2>/dev/null || true
+            on "$node" sh -c 'cat /var/log/hopak*.log 2>/dev/null' >"$rig_logs/$node.log" 2>/dev/null || true
         done
     fi
     if [ "${KEEP:-}" = 1 ]; then
@@ -77,28 +77,28 @@ rig_up() {
     rig_build
     compose down --volumes --remove-orphans --timeout 1 >/dev/null 2>&1 || true
     compose up --detach --build --quiet-pull >/dev/null
-    rig_logs=$(mktemp -d "${RIG_LOGS_ROOT:-${TMPDIR:-/tmp}}/wgmesh-docker.XXXXXX")
+    rig_logs=$(mktemp -d "${RIG_LOGS_ROOT:-${TMPDIR:-/tmp}}/hopak-docker.XXXXXX")
     trap rig_down EXIT
 }
 
 # ----- the daemons, with the paths and users of their units -----
 
-cli() { local node=$1; shift; on "$node" wgmesh "$@"; }
+cli() { local node=$1; shift; on "$node" hopak "$@"; }
 status_json() { cli "$1" status --json; }
 
 start_coord() { # start_coord <node>
-    on "$1" install -d -o wgmesh-coord -g wgmesh-coord -m 0700 /var/lib/wgmesh-coord
-    on "$1" install -d -o wgmesh-coord -g wgmesh-coord -m 0755 /run/wgmesh-coord
-    # User=, Group= and SupplementaryGroups= of the unit: the admin socket is handed to group wgmesh-admin.
-    compose exec -d "$1" sh -c 'exec setpriv --reuid wgmesh-coord --regid wgmesh-coord --groups wgmesh-admin \
-        --inh-caps=-all wgmesh-coord >>/var/log/wgmesh-coord.log 2>&1'
-    wait_for 10 on "$1" test -S /run/wgmesh-coord/admin.sock
+    on "$1" install -d -o hopak-coord -g hopak-coord -m 0700 /var/lib/hopak-coord
+    on "$1" install -d -o hopak-coord -g hopak-coord -m 0755 /run/hopak-coord
+    # User=, Group= and SupplementaryGroups= of the unit: the admin socket is handed to group hopak-admin.
+    compose exec -d "$1" sh -c 'exec setpriv --reuid hopak-coord --regid hopak-coord --groups hopak-admin \
+        --inh-caps=-all hopak-coord >>/var/log/hopak-coord.log 2>&1'
+    wait_for 10 on "$1" test -S /run/hopak-coord/admin.sock
 }
-start_agent() { # start_agent <node> [wgmeshd flags...]
+start_agent() { # start_agent <node> [hopakd flags...]
     local node=$1; shift
-    on "$node" install -d -m 0700 /var/lib/wgmesh
-    on "$node" rm -f /run/wgmesh/agent.sock
-    compose exec -d "$node" sh -c 'exec wgmeshd "$@" >>/var/log/wgmeshd.log 2>&1' wgmeshd "$@"
+    on "$node" install -d -m 0700 /var/lib/hopak
+    on "$node" rm -f /run/hopak/agent.sock
+    compose exec -d "$node" sh -c 'exec hopakd "$@" >>/var/log/hopakd.log 2>&1' hopakd "$@"
     wait_for 10 status_json "$node"
 }
 kill9() { on "$1" pkill -9 -x "$2" || true; }

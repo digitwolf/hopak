@@ -1,0 +1,20 @@
+[package]
+name = "hopak-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "hopak: sans-IO core (backend contract, netmap and differ, candidate sanitiser)"
+
+[dependencies]
+thiserror.workspace = true
+hopak-policy.workspace = true
+hopak-proto.workspace = true
+hopak-trust.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

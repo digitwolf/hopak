@@ -1,10 +1,10 @@
-# wgmesh: architecture overview
+# Hopak: architecture overview
 
 For a principal engineer reviewing the design. Written 2026-11-29 from `DESIGN.md` (the source of truth; "§6.4" means its section 6.4), `README.md`, `ISSUES.md`, `tools/status.toml` and the code. Claims are marked **verified** (with how) or **assumed** (with the spike that settles them). Where code and design differ, the text says so. Addresses are the design's examples or documentation ranges.
 
 ## 1. What it is, and the requirements
 
-wgmesh is a managed WireGuard mesh for a few devices of one owner, built so that it can later become a hosted service. Linux nodes use in-kernel WireGuard; a root agent, `wgmeshd`, only edits peers, routes and nftables. The iPhone will run a userspace engine in a packet-tunnel extension. A coordinator, `wgmesh-coord`, stores and forwards signed objects and holds no authority. The owner's authority key signs one small document, the roster; every node compiles its own peers and filter from it.
+Hopak is a managed WireGuard mesh for a few devices of one owner, built so that it can later become a hosted service. Linux nodes use in-kernel WireGuard; a root agent, `hopakd`, only edits peers, routes and nftables. The iPhone will run a userspace engine in a packet-tunnel extension. A coordinator, `hopak-coord`, stores and forwards signed objects and holds no authority. The owner's authority key signs one small document, the roster; every node compiles its own peers and filter from it.
 
 Requirements, in the owner's priority order (§1.1):
 
@@ -17,7 +17,7 @@ Goals (§1.2): direct where possible, otherwise a relay that cannot read traffic
 
 ## 2. The five decisions that shape everything
 
-**D1. Kernel WireGuard on Linux; a userspace engine only on iOS** (§5.1; log rows 2, 19). The agent never touches packets: it configures `wgm0` and `wgm-gw0` over generic netlink and the kernel owns the UDP sockets. iOS gets `gotatun` 0.10.3 `Device` with our own transports, `noise::Tunn` as fallback. *Rejected:* one userspace engine everywhere, which puts new data-plane code into the first milestone. *Risk:* dependence on kernel behaviour: the endpoint follows every authenticated packet, there are no notifications, every dump carries private keys, and relay and gateway roles need Linux 6.17 for per-interface `force_forwarding`.
+**D1. Kernel WireGuard on Linux; a userspace engine only on iOS** (§5.1; log rows 2, 19). The agent never touches packets: it configures `hpk0` and `hpk-gw0` over generic netlink and the kernel owns the UDP sockets. iOS gets `gotatun` 0.10.3 `Device` with our own transports, `noise::Tunn` as fallback. *Rejected:* one userspace engine everywhere, which puts new data-plane code into the first milestone. *Risk:* dependence on kernel behaviour: the endpoint follows every authenticated packet, there are no notifications, every dump carries private keys, and relay and gateway roles need Linux 6.17 for per-interface `force_forwarding`.
 
 **D2. An owner-signed roster is the root of trust** (§3.2; rows 7, 8, 12). The roster is state with a serial, not a log; a successor is accepted when signed by an authority of the previous one. Every node verifies it and compiles its own netmap and filter. *Rejected:* the coordinator as root (proposal B); a hash chain (A, C, D), which needs a fork rule and compaction and can be stalled. *Risk:* complexity and key placement. Equal serials, rank, rival intersection and "contested hosts" fill much of log rows 48 to 75, and in shape 1 the sealed key sits on the hub (§10.2).
 
@@ -25,7 +25,7 @@ Goals (§1.2): direct where possible, otherwise a relay that cannot read traffic
 
 **D4. A path is a WireGuard endpoint; the relay is nested WireGuard; upgrades commit under a pin** (§§5.4, 6.1, 6.4; rows 3 to 5). A relayed pair runs its own end-to-end session, carried inside each end's session with the relay, which forwards ciphertext in its kernel with no protocol, daemon or port. Probes and candidates are datagrams inside the end-to-end session: no STUN, no raw sockets. Roaming would pull an upgraded pair back onto the slower relay path, so each side briefly pins the other while three datagrams that can only travel direct are exchanged. *Rejected:* B's decrypting relay; custom UDP or TCP relay protocols; sealed disco frames. *Risk:* the combination is new; nesting at relay and receiver, and the pin, are **assumed** (S2).
 
-**D5. The stock app attaches to a separate gateway interface with its own key** (§9; rows 15, 16). `wgm-gw0` on UDP 51820 has a long-lived gateway key that every QR code pins, so the mesh key can rotate freely. The spoke PSK never leaves the gateway host. *Rejected:* the mesh key for spokes (rotation breaks every code); moving PSKs between hosts. *Risk:* the gateway reads and can impersonate its spokes; a spoke gets no updates; the stock app has had no commits since 2023-02 (§17.1).
+**D5. The stock app attaches to a separate gateway interface with its own key** (§9; rows 15, 16). `hpk-gw0` on UDP 51820 has a long-lived gateway key that every QR code pins, so the mesh key can rotate freely. The spoke PSK never leaves the gateway host. *Rejected:* the mesh key for spokes (rotation breaks every code); moving PSKs between hosts. *Risk:* the gateway reads and can impersonate its spokes; a spoke gets no updates; the stock app has had no commits since 2023-02 (§17.1).
 
 ## 3. System context
 
@@ -38,15 +38,15 @@ flowchart LR
         router["Consumer router<br/>forwards UDP 51820, 51821"]
     end
     stock["iPhone: stock WireGuard app<br/>(spoke, from M1)"]
-    app["iPhone: wgmesh app + extension<br/>(member, M4)"]
+    app["iPhone: hopak app + extension<br/>(member, M4)"]
     vps["Optional VPS<br/>relay + gateway (shape 2)"]
-    owner -->|"wgmesh admin (on the hub)"| hub
-    stock -->|"WireGuard to wgm-gw0, UDP 51820"| router
+    owner -->|"hopak admin (on the hub)"| hub
+    stock -->|"WireGuard to hpk-gw0, UDP 51820"| router
     router --> hub
-    app -->|"WireGuard to wgm0, UDP 51821"| router
-    box2 <-->|"wgm0, direct on the LAN"| hub
+    app -->|"WireGuard to hpk0, UDP 51821"| router
+    box2 <-->|"hpk0, direct on the LAN"| hub
     app -.->|"relayed or direct"| box2
-    vps <-->|"wgm0, static endpoint"| hub
+    vps <-->|"hpk0, static endpoint"| hub
     stock -.->|"CGNAT case: spoke of the VPS"| vps
 ```
 
@@ -86,9 +86,9 @@ flowchart LR
 
 | Component | Runs as | Holds | Trusted for |
 |---|---|---|---|
-| `wgmeshd` | root, `CAP_NET_ADMIN CAP_NET_BIND_SERVICE` only | identity key (Ed25519), mesh and gateway keys (X25519), spoke PSKs, cache | its own addresses within policy; its own record |
-| `wgmesh-coord` | unprivileged user, `AF_UNIX` only | signed objects in SQLite, no private key | availability only |
-| `wgmesh admin` | the owner via sudo | authority key, sealed (Argon2id, XChaCha20-Poly1305), loaded only in this process | it is the root |
+| `hopakd` | root, `CAP_NET_ADMIN CAP_NET_BIND_SERVICE` only | identity key (Ed25519), mesh and gateway keys (X25519), spoke PSKs, cache | its own addresses within policy; its own record |
+| `hopak-coord` | unprivileged user, `AF_UNIX` only | signed objects in SQLite, no private key | availability only |
+| `hopak admin` | the owner via sudo | authority key, sealed (Argon2id, XChaCha20-Poly1305), loaded only in this process | it is the root |
 | iOS extension (M4) | iOS | identity and mesh key in its Keychain | as any node |
 | Stock app | iOS | spoke key and PSK from the QR code | nothing; its gateway vouches for it |
 
@@ -97,24 +97,24 @@ Signing keys are distinct Rust types per role, so a daemon signing a roster does
 ```mermaid
 flowchart TB
     subgraph hubhost["Hub host (root boundary)"]
-        cli["wgmesh admin<br/>authority key (sealed)"]
-        agent["wgmeshd (root, 2 caps)<br/>identity, mesh, gateway keys, PSKs"]
-        coord["wgmesh-coord (unprivileged)<br/>no keys, AF_UNIX only"]
-        wgm0["wgm0<br/>mesh key, UDP 51821"]
-        gw0["wgm-gw0<br/>gateway key, UDP 51820"]
-        nft["nftables table inet wgmesh"]
+        cli["hopak admin<br/>authority key (sealed)"]
+        agent["hopakd (root, 2 caps)<br/>identity, mesh, gateway keys, PSKs"]
+        coord["hopak-coord (unprivileged)<br/>no keys, AF_UNIX only"]
+        hpk0["hpk0<br/>mesh key, UDP 51821"]
+        gw0["hpk-gw0<br/>gateway key, UDP 51820"]
+        nft["nftables table inet hopak"]
     end
     subgraph phone["iPhone"]
-        ext["wgmesh extension (M4)<br/>identity + mesh key in Keychain"]
+        ext["hopak extension (M4)<br/>identity + mesh key in Keychain"]
         stockapp["Stock app<br/>spoke key + PSK"]
     end
     cli -->|"agent.sock 0600, uid 0"| agent
-    cli -->|"admin.sock 0660, group wgmesh-admin"| coord
+    cli -->|"admin.sock 0660, group hopak-admin"| coord
     agent -->|"agent.sock, uid 0 only"| coord
-    agent -->|"netlink"| wgm0
+    agent -->|"netlink"| hpk0
     agent -->|"netlink"| gw0
     agent -->|"nft -f -"| nft
-    ext <-->|"nested or direct WireGuard"| wgm0
+    ext <-->|"nested or direct WireGuard"| hpk0
     stockapp <-->|"WireGuard + PSK"| gw0
 ```
 
@@ -122,7 +122,7 @@ flowchart TB
 
 ## 5. Identity and the signed roster
 
-Every signed object is `Signed{kind, payload, key_id, alg, sig}`; the signing input binds kind, algorithm, key and `mesh_id`, and payload bytes travel as signed. Verification is strict Ed25519 (canonical points only, row 47) and runs before decoding. The code makes this a type distinction: *decoded* (prost), *validated* (`wgmesh-proto`, built only from payload bytes), *verified* (`Verified<T>`, built only by `wgmesh-trust`) (§12.1). Objects: `Roster` (authority), `NodeRecord` (member identity key; WireGuard keys, ports, `cap`, at most 90 days), `Redemption` (invite credential key), `FreshnessStmt` (witness).
+Every signed object is `Signed{kind, payload, key_id, alg, sig}`; the signing input binds kind, algorithm, key and `mesh_id`, and payload bytes travel as signed. Verification is strict Ed25519 (canonical points only, row 47) and runs before decoding. The code makes this a type distinction: *decoded* (prost), *validated* (`hopak-proto`, built only from payload bytes), *verified* (`Verified<T>`, built only by `hopak-trust`) (§12.1). Objects: `Roster` (authority), `NodeRecord` (member identity key; WireGuard keys, ports, `cap`, at most 90 days), `Redemption` (invite credential key), `FreshnessStmt` (witness).
 
 Roster rules (§3.2), condensed:
 
@@ -134,12 +134,12 @@ Roster rules (§3.2), condensed:
 
 The CLI signs on the local agent's verified roster, never the coordinator's, and never signs two rosters for one serial (`last-signed`, row 99). Addresses derive from `node_id` (§7.1): a random /24 inside 100.64.0.0/10 (example 100.80.7.0/24) plus a ULA /48 from SHA-256(`mesh_id`); transport addresses `ula:(0x1000+R)::N` per relay R. Names are `<name>.mesh.internal` from the roster.
 
-**Enrolment of a headless Linux node** (§3.3, §3.4; M2, not built). The token (`wgm1.`, about 375 characters, 15 minutes) pins mesh, authority key and the invite roster's serial and hash, names introducer and coordinator by WireGuard key, and carries an `invite_seed` for the credential and invite keys. It is never read from the command line.
+**Enrolment of a headless Linux node** (§3.3, §3.4; M2, not built). The token (`hpk1.`, about 375 characters, 15 minutes) pins mesh, authority key and the invite roster's serial and hash, names introducer and coordinator by WireGuard key, and carries an `invite_seed` for the credential and invite keys. It is never read from the command line.
 
 ```mermaid
 sequenceDiagram
     participant O as Owner
-    participant CLI as wgmesh admin (hub)
+    participant CLI as hopak admin (hub)
     participant HA as Hub agent
     participant CO as Coordinator
     participant N as New node
@@ -147,7 +147,7 @@ sequenceDiagram
     Note over CLI: sign roster n+1 with Invite entry, print token
     CLI->>HA: roster n+1
     Note over HA: add invite peer, control port only
-    O->>N: sudo wgmesh join, token from prompt or file
+    O->>N: sudo hopak join, token from prompt or file
     Note over N: generate identity and mesh keys, print fingerprint
     N->>CO: handshake on invite key, Auth by credential key
     CO-->>N: rosters, checked against the token's key and hash
@@ -159,7 +159,7 @@ sequenceDiagram
     CLI->>HA: roster n+2
     CLI->>CO: SubmitRoster n+2
     CO-->>N: roster n+2
-    Note over N: switch wgm0 to mesh key and reconnect
+    Note over N: switch hpk0 to mesh key and reconnect
 ```
 
 *Caption: the owner's fingerprint check, not the redemption, makes a member; a stolen token reaches only the control port, and the coordinator, which never sees the seed, can refuse a join but not perform one.*
@@ -173,7 +173,7 @@ Distribution is two-way reconciliation of heads (serial, hash, record sequence n
 ```mermaid
 sequenceDiagram
     autonumber
-    participant CLI as wgmesh admin (hub)
+    participant CLI as hopak admin (hub)
     participant HA as Hub agent
     participant CO as Coordinator
     participant B as Agent B
@@ -200,17 +200,17 @@ The agent acknowledges only after applying to devices and writing its cache (row
 
 ## 7. Data plane and connectivity
 
-**Direct:** B's app address routes to `wgm0`; AllowedIPs picks B, whose endpoint is a real address. **Relayed through R** (§5.4): B's endpoint on A is the relay handle `[B's transport address in R's prefix]:51821`. A's `wgm0` encrypts for B, the transport address routes back into `wgm0` to peer R (which owns that /64), and the datagram is encrypted again. R decrypts the outer layer, forwards UDP between two transport addresses in its kernel under one nftables rule per allowed pair, and encrypts to B. B's WireGuard socket receives the inner datagram and roams A's endpoint to A's transport address. Sender-side nesting is a kernel selftest; relay and receiver are **assumed** (S2, contract row C6).
+**Direct:** B's app address routes to `hpk0`; AllowedIPs picks B, whose endpoint is a real address. **Relayed through R** (§5.4): B's endpoint on A is the relay handle `[B's transport address in R's prefix]:51821`. A's `hpk0` encrypts for B, the transport address routes back into `hpk0` to peer R (which owns that /64), and the datagram is encrypted again. R decrypts the outer layer, forwards UDP between two transport addresses in its kernel under one nftables rule per allowed pair, and encrypts to B. B's WireGuard socket receives the inner datagram and roams A's endpoint to A's transport address. Sender-side nesting is a kernel selftest; relay and receiver are **assumed** (S2, contract row C6).
 
 ```mermaid
 flowchart LR
-    A["Node A wgm0"]
-    B["Node B wgm0"]
-    R["Relay R wgm0<br/>kernel forward, 1 rule per pair"]
+    A["Node A hpk0"]
+    B["Node B hpk0"]
+    R["Relay R hpk0<br/>kernel forward, 1 rule per pair"]
     Rsees["R sees: transport addresses,<br/>sizes, timing, real endpoints<br/>R cannot: read, alter or forge inner"]
     P["Stock app spoke"]
-    G1["Gateway wgm-gw0"]
-    G2["Gateway wgm0"]
+    G1["Gateway hpk-gw0"]
+    G2["Gateway hpk0"]
     Gsees["Gateway sees spoke plaintext"]
     A -->|"direct: WG A-B to B's real endpoint"| B
     A -->|"outer WG A-R carrying inner WG A-B"| R
@@ -224,7 +224,7 @@ flowchart LR
 
 *Caption: agent pairs stay end to end through a relay; a stock spoke terminates at its gateway, which decrypts and re-encrypts.*
 
-**MTU** (§5.6): route MTU 1280, `wgm0` device MTU 1360 so a nested 1280-byte packet fits, TCP clamped to 1200-byte packets. Relayed non-TCP packets of 1201 to 1280 bytes need up to 1440 bytes on IPv6 and depend on Packet Too Big.
+**MTU** (§5.6): route MTU 1280, `hpk0` device MTU 1360 so a nested 1280-byte packet fits, TCP clamped to 1200-byte packets. Relayed non-TCP packets of 1201 to 1280 bytes need up to 1440 bytes on IPv6 and depend on Packet Too Big.
 
 **Path selection** (§6):
 
@@ -262,29 +262,29 @@ stateDiagram-v2
 
 Policy is TOML inside the roster, so it is owner-signed: default deny, allow-only, stateful. Selectors are `*`, a name, `tag:x`, `kind:node`, `kind:spoke`; ports are `*`, `icmp`, `tcp/N`, `udp/N` and ranges. `policy check` runs `[[test]]` cases offline; `policy apply --plan <hash>` signs only the roster that `plan` showed. The language is closed: anything unknown is an error on every node (row 41). A roster with an unusable policy still applies for membership, and the node then enforces "no rule" (row 57).
 
-`compile(roster, me)` is pure and runs on every node; the coordinator never produces a filter, so it cannot widen one. Output (§8.2, §8.3): **visibility** (peer entries only where a flow exists, plus relays, coordinator host and gateways); the authoritative **destination filter** (`inet wgmesh` via `nft -f -`; on iOS an engine filter), where only reply-direction packets take the stateful shortcut, so narrowing stops open flows; **gateway forward and output chains** for spokes; and the **relay forward rule** for `relay_pairs`. Ports 8765, 8766, 8767 and 53 are implicit rules closed to spokes, and an output rule keeps non-root processes off them.
+`compile(roster, me)` is pure and runs on every node; the coordinator never produces a filter, so it cannot widen one. Output (§8.2, §8.3): **visibility** (peer entries only where a flow exists, plus relays, coordinator host and gateways); the authoritative **destination filter** (`inet hopak` via `nft -f -`; on iOS an engine filter), where only reply-direction packets take the stateful shortcut, so narrowing stops open flows; **gateway forward and output chains** for spokes; and the **relay forward rule** for `relay_pairs`. Ports 8765, 8766, 8767 and 53 are implicit rules closed to spokes, and an output rule keeps non-root processes off them.
 
-**Verified:** reply-direction, destination and mesh-source rules with packets in a namespace pair (`crates/wgmesh-host/tests/netns.rs`); compiler covered by unit, property and differential tests; a maximal roster compiles in about 40 ms. Port rules on a live mesh are M2. The price: every member sees the whole roster, policy and records, and `relay_pairs` grows as n(n-1)/2 (ISSUES #12).
+**Verified:** reply-direction, destination and mesh-source rules with packets in a namespace pair (`crates/hopak-host/tests/netns.rs`); compiler covered by unit, property and differential tests; a maximal roster compiles in about 40 ms. Port rules on a live mesh are M2. The price: every member sees the whole roster, policy and records, and `relay_pairs` grows as n(n-1)/2 (ISSUES #12).
 
 ## 9. Stock app spoke (R2)
 
-`sudo wgmesh admin spoke add phone-stock` (§9.1) generates the spoke key and PSK in the CLI (or takes `--pubkey`), signs a roster with a `Spoke` entry holding the public key, gateway, `not_after` (180 days, renewable) and `psk_commit`, hands the PSK to the local agent (stored only if it matches a verified commitment), prints a QR code and wipes the private key. The config routes only the two mesh prefixes, sets `MTU = 1280` and `PersistentKeepalive = 25`, and has no `DNS =` line, which would capture every query.
+`sudo hopak admin spoke add phone-stock` (§9.1) generates the spoke key and PSK in the CLI (or takes `--pubkey`), signs a roster with a `Spoke` entry holding the public key, gateway, `not_after` (180 days, renewable) and `psk_commit`, hands the PSK to the local agent (stored only if it matches a verified commitment), prints a QR code and wipes the private key. The config routes only the two mesh prefixes, sets `MTU = 1280` and `PersistentKeepalive = 25`, and has no `DNS =` line, which would capture every query.
 
 ```mermaid
 sequenceDiagram
     participant O as Owner
-    participant CLI as wgmesh admin
+    participant CLI as hopak admin
     participant HA as Hub agent
     participant CO as Coordinator
     participant P as Stock app
     O->>CLI: spoke add phone-stock
     Note over CLI: generate key pair and PSK, sign roster with Spoke entry and psk_commit
     CLI->>HA: roster, then PSK (agent.sock)
-    Note over HA: store PSK only if it matches psk_commit, install peer on wgm-gw0
+    Note over HA: store PSK only if it matches psk_commit, install peer on hpk-gw0
     CLI->>CO: SubmitRoster (no PSK)
     CLI-->>O: QR code shown once, private key wiped
     O->>P: scan QR code
-    P->>HA: handshake to wgm-gw0 with PSK
+    P->>HA: handshake to hpk-gw0 with PSK
 ```
 
 *Caption: the PSK never leaves the gateway host, so the coordinator cannot add a spoke; in shape 2 the flow splits into `spoke prepare` on the gateway and `admin spoke add --psk-commit` at home.*
@@ -295,7 +295,7 @@ A spoke cannot (§9.4): go direct to anything but its gateway, receive updates, 
 
 ## 10. iOS client (M4; spikes S3 and S4 passed on the iPhone)
 
-A SwiftPM package with the SwiftUI app `WGMesh` (without the `State` macro, which the SDK cannot expand on Linux), the `NEPacketTunnelProvider` extension `WGMeshTunnel` (a thin shim), and `CWgmesh` wrapping `libwgmesh_ffi.a` behind a hand-written C ABI (§11.2). `wgmesh-engine` is GotaTun `Device` with our transports, the same sans-IO core, `smoltcp` sockets for control and sync (no reliance on unverified iOS sockets), and filter, TCP clamp and DNS on decrypted packets; for a relay handle the engine wraps the datagram itself and feeds it back into GotaTun. Constraints: about 50 MiB of memory (undocumented; target 20, gate 30), while GotaTun's queues block and its pool retains up to 15.6 MiB, so all our hand-offs drop when full; xtool gives each bundle its own Keychain group, so keys and enrolment live in the extension; builds use a patched xtool on Linux, no Mac. **Verified on the phone (S3, S4):** install with the Network Extension entitlement, `startTunnel`, settings, the App Group, the per-bundle Keychain group, app messages, logs over USB, ring's AEAD, and an idle tokio runtime at 2.5 MiB of a measured 50 MiB limit (`spikes/s3-s4-ios/RESULTS.md`). The engine and on-device behaviour remain **assumed** until S5 and S6.
+A SwiftPM package with the SwiftUI app `Hopak` (without the `State` macro, which the SDK cannot expand on Linux), the `NEPacketTunnelProvider` extension `HopakTunnel` (a thin shim), and `CHopak` wrapping `libhopak_ffi.a` behind a hand-written C ABI (§11.2). `hopak-engine` is GotaTun `Device` with our transports, the same sans-IO core, `smoltcp` sockets for control and sync (no reliance on unverified iOS sockets), and filter, TCP clamp and DNS on decrypted packets; for a relay handle the engine wraps the datagram itself and feeds it back into GotaTun. Constraints: about 50 MiB of memory (undocumented; target 20, gate 30), while GotaTun's queues block and its pool retains up to 15.6 MiB, so all our hand-offs drop when full; xtool gives each bundle its own Keychain group, so keys and enrolment live in the extension; builds use a patched xtool on Linux, no Mac. **Verified on the phone (S3, S4):** install with the Network Extension entitlement, `startTunnel`, settings, the App Group, the per-bundle Keychain group, app messages, logs over USB, ring's AEAD, and an idle tokio runtime at 2.5 MiB of a measured 50 MiB limit (`spikes/s3-s4-ios/RESULTS.md`). The engine and on-device behaviour remain **assumed** until S5 and S6.
 
 ## 11. Code structure
 
@@ -304,24 +304,24 @@ A SwiftPM package with the SwiftUI app `WGMesh` (without the `State` macro, whic
 ```mermaid
 flowchart BT
     subgraph r0["Ring 0: pure kernel"]
-        proto["wgmesh-proto"]
-        trust["wgmesh-trust"]
-        policy["wgmesh-policy"]
+        proto["hopak-proto"]
+        trust["hopak-trust"]
+        policy["hopak-policy"]
     end
     subgraph r1["Ring 1: sans-IO core"]
-        core["wgmesh-core"]
+        core["hopak-core"]
     end
     subgraph r2["Ring 2: adapters"]
-        kernel["wgmesh-kernel"]
-        host["wgmesh-host"]
-        engine["wgmesh-engine (planned)"]
+        kernel["hopak-kernel"]
+        host["hopak-host"]
+        engine["hopak-engine (planned)"]
     end
     subgraph r3["Ring 3: composition"]
-        coordc["wgmesh-coord"]
-        agentb["wgmeshd"]
-        clib["wgmesh"]
-        ffi["wgmesh-ffi (planned)"]
-        sim["wgmesh-sim (planned)"]
+        coordc["hopak-coord"]
+        agentb["hopakd"]
+        clib["hopak"]
+        ffi["hopak-ffi (planned)"]
+        sim["hopak-sim (planned)"]
     end
     trust --> proto
     policy --> proto
@@ -340,7 +340,7 @@ flowchart BT
     class engine,ffi,sim planned
 ```
 
-*Caption: arrows point from a crate to its dependencies, always inward; dashed crates do not exist; only main edges are drawn (`wgmesh-coord` uses `proto` and `trust`, not `core`).*
+*Caption: arrows point from a crate to its dependencies, always inward; dashed crates do not exist; only main edges are drawn (`hopak-coord` uses `proto` and `trust`, not `core`).*
 
 **Sans-IO core** (§12.2): `PathManager::step(now, Event) -> Vec<Action>` and `ControlClient::step` take time and seed as inputs; `build_netmap(state, me, psks, wall_now)` returns the netmap and the next instant it changes by clock alone; `diff` emits removals, shrinking `Upsert`s, then the rest, so no address is ever on two peers; `DeviceSync` rebuilds a device from a snapshot after any failed apply. The payoff is a deterministic simulator (M3 criterion 6: 10,000 seeds).
 
@@ -353,9 +353,9 @@ flowchart BT
 | C6 | an endpoint in another peer's prefix nests | verified (S2, three namespaces) | S5 |
 | C7 | a pinned peer's nested datagrams cannot move its endpoint | verified (S2) | S5 |
 
-Kernel rows run in `crates/wgmesh-kernel/tests/run-netns.sh` (unprivileged, Linux 7.2). The backend uses its own netlink socket and zeroes buffers, rejecting `nl-wireguard` for logging keys (row 82); **code differs:** the upstream dump parser still leaves key copies in freed memory (ISSUES #39).
+Kernel rows run in `crates/hopak-kernel/tests/run-netns.sh` (unprivileged, Linux 7.2). The backend uses its own netlink socket and zeroes buffers, rejecting `nl-wireguard` for logging keys (row 82); **code differs:** the upstream dump parser still leaves key copies in freed memory (ISSUES #39).
 
-**Exists versus §12.1:** `wgmesh-proto`, `-trust`, `-policy`, `-core` (without path manager, control client and DNS codec), `-kernel`, `-host`, `-coord`, `bin/wgmeshd`, `bin/wgmesh`. `ios/` holds the app and packet-tunnel extension skeleton with a Rust probe library (S3, S4). Not created: `wgmesh-engine`, `-ffi`, `-sim`, `tests/netns`.
+**Exists versus §12.1:** `hopak-proto`, `-trust`, `-policy`, `-core` (without path manager, control client and DNS codec), `-kernel`, `-host`, `-coord`, `bin/hopakd`, `bin/hopak`. `ios/` holds the app and packet-tunnel extension skeleton with a Rust probe library (S3, S4). Not created: `hopak-engine`, `-ffi`, `-sim`, `tests/netns`.
 
 ## 12. Security model
 
@@ -410,7 +410,7 @@ flowchart LR
 
 **Exists:** M1 scope in seven crates and two binaries, about 66,000 lines of Rust with tests: coordinator and store, `admin init`, sealed authority key, hub agent with kernel backend, cache and both devices, `device add | renew | rm | ls` (spokes, called devices where a user reads them, row 136), `revoke`, input filter, `status`, `doctor`, `setup --ufw --nm`, the terminal dashboard `dash` (DESIGN.md row 134) with tips, and the agent's timings in `status --json`, `metrics` and the dashboard (row 137). The interim star still carries the phone.
 
-**Verified:** unit, property and vector tests in every crate, under a gate covering lints, docs, `cargo deny`, rings and MSRV; `crates/wgmesh-core/tests/end_to_end.rs` (M1 hub with a spoke through the four inner crates, no I/O); real kernel WireGuard in unprivileged namespaces for C1 to C5, nftables with packets, and M1 criteria 1 to 4 end to end (`tests/m1-netns.sh`: `kill -9` of both daemons, restart from cache with the coordinator stopped, `spoke rm` within 2 s, forged database row). On the real hub, M1 is installed and running; log rows 98 to 100 came from that run. The stock iPhone app reaches the hub from outside and SSH runs over the tunnel (criterion 1, owner-confirmed); criteria 2 (reboot with disk unlock) and 5 (cutover) are open.
+**Verified:** unit, property and vector tests in every crate, under a gate covering lints, docs, `cargo deny`, rings and MSRV; `crates/hopak-core/tests/end_to_end.rs` (M1 hub with a spoke through the four inner crates, no I/O); real kernel WireGuard in unprivileged namespaces for C1 to C5, nftables with packets, and M1 criteria 1 to 4 end to end (`tests/m1-netns.sh`: `kill -9` of both daemons, restart from cache with the coordinator stopped, `spoke rm` within 2 s, forged database row). On the real hub, M1 is installed and running; log rows 98 to 100 came from that run. The stock iPhone app reaches the hub from outside and SSH runs over the tunnel (criterion 1, owner-confirmed); criteria 2 (reboot with disk unlock) and 5 (cutover) are open.
 
 **Not verified:** no fuzz or Miri run (ten fuzz targets type-check; ISSUES #4); no external review; on the iPhone only the spike extension has run (no engine, no traffic), so S6 (first unlock, on-demand restart, sleep, path changes, jetsam) is open.
 

@@ -1,4 +1,4 @@
-<!-- wgmesh app icon source; render with: rsvg-convert -w 1024 -h 1024 icon/AppIcon.svg -o AppIcon.png, then make it opaque -->
+<!-- hopak app icon source; render with: rsvg-convert -w 1024 -h 1024 icon/AppIcon.svg -o AppIcon.png, then make it opaque -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
     <radialGradient id="bg" cx="530" cy="480" r="760" gradientUnits="userSpaceOnUse">

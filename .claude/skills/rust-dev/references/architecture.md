@@ -14,7 +14,7 @@ path manager, the control client and the DNS codec (project.md has the status of
 1. Rings: the dependency rule as a crate-graph rule
 2. Checking the rule
 3. The sans-IO rule
-4. SOLID in Rust, with wgmesh examples
+4. SOLID in Rust, with Hopak examples
 5. When a trait is warranted (the port rule)
 6. Ports and adapters: where things live
 7. Composition roots
@@ -25,20 +25,20 @@ path manager, the control client and the DNS codec (project.md has the status of
 
 | Ring | Crates | Holds | May link |
 |---|---|---|---|
-| 0 kernel | `wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy` | Wire schemas and codecs, signed state and its acceptance rules, the policy compiler: pure functions of their inputs | pure crates only (prost, hashing and signature crates, `zeroize`, `thiserror`) |
-| 1 use cases and their ports | `wgmesh-core` | The backend trait and its types, the netmap and its differ, the path manager, the control client, the DNS codec; time and seeds as parameters | the same |
-| 2 adapters | `wgmesh-kernel`, `wgmesh-host`, `wgmesh-engine` | Code that owns a platform or a framework and implements inner ports: netlink, the Linux host, the userspace engine | tokio, sockets, the netlink crates, `gotatun`, `smoltcp` |
-| 3 composition and delivery | `wgmesh-coord`, `wgmesh-ffi`, `wgmesh-sim`, the binaries `wgmeshd`, `wgmesh-coord`, `wgmesh` | Wiring, the runtimes, the coordinator and its store, the C ABI, the simulator, the command line | also `rusqlite`, tokio's multi-thread runtime |
+| 0 kernel | `hopak-proto`, `hopak-trust`, `hopak-policy` | Wire schemas and codecs, signed state and its acceptance rules, the policy compiler: pure functions of their inputs | pure crates only (prost, hashing and signature crates, `zeroize`, `thiserror`) |
+| 1 use cases and their ports | `hopak-core` | The backend trait and its types, the netmap and its differ, the path manager, the control client, the DNS codec; time and seeds as parameters | the same |
+| 2 adapters | `hopak-kernel`, `hopak-host`, `hopak-engine` | Code that owns a platform or a framework and implements inner ports: netlink, the Linux host, the userspace engine | tokio, sockets, the netlink crates, `gotatun`, `smoltcp` |
+| 3 composition and delivery | `hopak-coord`, `hopak-ffi`, `hopak-sim`, the binaries `hopakd`, `hopak-coord`, `hopak` | Wiring, the runtimes, the coordinator and its store, the C ABI, the simulator, the command line | also `rusqlite`, tokio's multi-thread runtime |
 
 - A normal dependency (not dev, not build) points to the same ring or an inner one. Dev-dependencies are not
   architecture.
-- Ring 0 has two allowed internal edges and no others: `wgmesh-trust` → `wgmesh-proto` and `wgmesh-policy` →
-  `wgmesh-proto`. Trust and policy do not know each other. Same-ring edges in rings 2 and 3 are allowed.
-- The Swift app and extension are beyond ring 3. They reach the core only through `wgmesh-ffi`.
+- Ring 0 has two allowed internal edges and no others: `hopak-trust` → `hopak-proto` and `hopak-policy` →
+  `hopak-proto`. Trust and policy do not know each other. Same-ring edges in rings 2 and 3 are allowed.
+- The Swift app and extension are beyond ring 3. They reach the core only through `hopak-ffi`.
 - An upward need means the type is in the wrong place. Move shared vocabulary down, or invert the edge with a port
-  owned by the inner crate. `wgmesh-proto` is the only crate every other crate may depend on, so vocabulary that
+  owned by the inner crate. `hopak-proto` is the only crate every other crate may depend on, so vocabulary that
   policy, trust and core all use lives there (DESIGN.md section 12.1 lists those types).
-- The backend trait lives in `wgmesh-core`, not beside either implementation, so that the engine never depends on
+- The backend trait lives in `hopak-core`, not beside either implementation, so that the engine never depends on
   the netlink crates, which do not build for Apple targets (section 12.1).
 
 ## 2. Checking the rule
@@ -54,7 +54,7 @@ fails on:
   `nl-wireguard`, `rtnetlink`, `gotatun`, `smoltcp`, `tun-rs` and `portmapper`; ring 3 for `rusqlite`;
 - a feature below its ring: tokio's `full` never, tokio's `rt-multi-thread` in ring 3 only, and `rand_core`'s
   `os_rng` or `getrandom` from ring 2 outward;
-- `wgmesh-engine` or `wgmesh-ffi` depending on `wgmesh-kernel`, `wgmesh-host` or a netlink crate;
+- `hopak-engine` or `hopak-ffi` depending on `hopak-kernel`, `hopak-host` or a netlink crate;
 - a ring 0 or ring 1 crate whose own `clippy.toml` is missing, lacks one of the std paths the script lists
   (`SANS_IO_STD`), or has a `doc-valid-idents` that differs from the root `clippy.toml` (§3).
 
@@ -64,7 +64,7 @@ yours to notice. There is no known-violations list: the first violation fails th
 
 ## 3. The sans-IO rule
 
-`wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy` and `wgmesh-core` never open a socket or a file, read a clock,
+`hopak-proto`, `hopak-trust`, `hopak-policy` and `hopak-core` never open a socket or a file, read a clock,
 spawn a thread or task, or draw randomness. They do not depend on tokio. Everything they need arrives as an
 argument, and everything they want done leaves as a value:
 ```rust
@@ -118,12 +118,12 @@ A crate-level `clippy.toml` replaces the root file for that crate, so the four c
 one. There is no escape hatch inside these crates. Code that needs I/O is an adapter in ring 2 or a driver in
 ring 3.
 
-## 4. SOLID in Rust, with wgmesh examples
+## 4. SOLID in Rust, with Hopak examples
 
 **Single responsibility: gather what changes for the same reason.** Knowledge of one format or rule lives in
 exactly one place, and others call it. Two copies drift, and in a VPN the drift is a security defect. Wire codecs
-live in `wgmesh-proto`; acceptance rules for rosters and records in `wgmesh-trust`; policy compilation in
-`wgmesh-policy`. The derivation of a node's addresses from `node_id` (section 7.1) is one function, and so is
+live in `hopak-proto`; acceptance rules for rosters and records in `hopak-trust`; policy compilation in
+`hopak-policy`. The derivation of a node's addresses from `node_id` (section 7.1) is one function, and so is
 candidate sanitisation (section 6.2). *Anti-pattern:* the coordinator re-deriving "is this roster newer" with its
 own comparison instead of calling the trust crate.
 
@@ -157,8 +157,8 @@ compiles and links all of it, frameworks included, so ISP applies to crates too:
 netlink, and the coordinator must not pull in the path manager's adapters.
 
 **Dependency inversion: the policy crate owns the port; the composition root injects the adapter.** Control flows
-outward (the core asks for a peer to be upserted) while the source dependency points inward (`wgmesh-kernel`
-depends on `wgmesh-core`). Injection is a constructor or a generic parameter.
+outward (the core asks for a peer to be upserted) while the source dependency points inward (`hopak-kernel`
+depends on `hopak-core`). Injection is a constructor or a generic parameter.
 
 **Composition over inheritance.** Structs own their parts. Shared behaviour is a free function or a default derived
 from required methods. Never `impl Deref` to make one struct look like another.
@@ -205,10 +205,10 @@ indirection and parallel types with no substitution to show for them.
 ## 7. Composition roots
 
 The composition root is the only place that names concrete adapters (Seemann: unique, and as close as possible to
-the entry point). wgmesh will have these; none exists yet:
-- The `main` of each binary: `wgmeshd` (kernel backend, Linux host, the agent's runtime), `wgmesh-coord` (store,
-  sessions, its runtime) and `wgmesh` (the command line, and `wgmesh admin`'s signing).
-- `wgm_start` in `wgmesh-ffi`: the engine, its runtime, the Swift callbacks.
+the entry point). Hopak will have these; none exists yet:
+- The `main` of each binary: `hopakd` (kernel backend, Linux host, the agent's runtime), `hopak-coord` (store,
+  sessions, its runtime) and `hopak` (the command line, and `hopak admin`'s signing).
+- `hpk_start` in `hopak-ffi`: the engine, its runtime, the Swift callbacks.
 - The simulator's harness, and each test's set-up.
 
 Inner crates never build a runtime, open a socket, read a configuration or key file, or install a `tracing`
@@ -217,7 +217,7 @@ is tested without a runtime and runs unchanged in the simulator.
 
 ## 8. Delivery crates only translate
 
-`wgmesh-ffi` maps C arguments to core calls and core values to C results (unsafe-ffi.md). The `wgmesh` command
+`hopak-ffi` maps C arguments to core calls and core values to C results (unsafe-ffi.md). The `hopak` command
 line maps arguments to core and trust calls and prints. Neither computes domain values, decides acceptance or
 re-derives an address; they ask the inner crates. A rule found in a delivery crate is a rule the simulator and the
 other platform do not have.
@@ -225,10 +225,10 @@ other platform do not have.
 ## 9. Authority stays where the design puts it
 
 The trust boundaries of DESIGN.md section 2.2 are code-placement rules as much as protocol rules:
-- **Signing with the authority key happens in the `wgmesh admin` process only.** The daemons never load that key
-  (section 4.6), so no library function reachable from `wgmeshd` or `wgmesh-coord` takes it.
+- **Signing with the authority key happens in the `hopak admin` process only.** The daemons never load that key
+  (section 4.6), so no library function reachable from `hopakd` or `hopak-coord` takes it.
 - **The coordinator stores and forwards signed objects and holds no authority** (section 0). It checks signatures
-  before storing, by calling `wgmesh-trust`, and nodes check again (section 4.1). It never builds a roster, a
+  before storing, by calling `hopak-trust`, and nodes check again (section 4.1). It never builds a roster, a
   record, a key or a filter of its own: a coordinator that produces no filter cannot widen one (section 8.2).
 - **Every node compiles its own policy** from the verified roster (section 8.2). Nothing accepts a compiled result
   from the network.

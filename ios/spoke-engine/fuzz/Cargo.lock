@@ -410,6 +410,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hopak-spoke-engine"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "gotatun",
+ "ipnetwork",
+ "libc",
+ "serde_json",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "hopak-spoke-engine-fuzz"
+version = "0.0.0"
+dependencies = [
+ "hopak-spoke-engine",
+ "libfuzzer-sys",
+]
+
+[[package]]
 name = "indenter"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -987,29 +1010,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
-]
-
-[[package]]
-name = "wgmesh-spoke-engine"
-version = "0.1.0"
-dependencies = [
- "base64",
- "gotatun",
- "ipnetwork",
- "libc",
- "serde_json",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "wgmesh-spoke-engine-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "wgmesh-spoke-engine",
 ]
 
 [[package]]

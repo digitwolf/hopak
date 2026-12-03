@@ -1,23 +1,23 @@
 ---
 name: rust-dev
-description: "Production Rust for the wgmesh workspace (crates/*: wgmesh-proto, wgmesh-trust, wgmesh-policy and wgmesh-core today; the other crates and the binaries later). Carries the project rules that override everyday Rust habits (panic = abort with a no-panic lint wall, MSRV 1.95 on edition 2024, newtypes for ids, keys and times, secrets that wipe themselves and cannot be logged, verify before decode, bounded handling of untrusted input, sans-IO inner crates, one Tokio model per process, crate rings with ports and adapters, thiserror errors that keep their cause chain, a hand-written C ABI), modern idioms, style beyond rustfmt, unsafe/FFI hygiene, testing, and a scripted gate. Use it whenever you write, fix, refactor or review any .rs file or Cargo.toml in this repo, add a crate or dependency, chase a rustc or clippy error, touch async, unsafe or FFI code, or write Rust tests or fuzz targets, even for a one-line fix, because the lint wall and panic policy reject code that is fine elsewhere."
+description: "Production Rust for the Hopak workspace (crates/*: hopak-proto, hopak-trust, hopak-policy and hopak-core today; the other crates and the binaries later). Carries the project rules that override everyday Rust habits (panic = abort with a no-panic lint wall, MSRV 1.95 on edition 2024, newtypes for ids, keys and times, secrets that wipe themselves and cannot be logged, verify before decode, bounded handling of untrusted input, sans-IO inner crates, one Tokio model per process, crate rings with ports and adapters, thiserror errors that keep their cause chain, a hand-written C ABI), modern idioms, style beyond rustfmt, unsafe/FFI hygiene, testing, and a scripted gate. Use it whenever you write, fix, refactor or review any .rs file or Cargo.toml in this repo, add a crate or dependency, chase a rustc or clippy error, touch async, unsafe or FFI code, or write Rust tests or fuzz targets, even for a one-line fix, because the lint wall and panic policy reject code that is fine elsewhere."
 paths:
   - "**/*.rs"
   - "**/Cargo.toml"
 ---
 
-# Rust development for wgmesh
+# Rust development for Hopak
 
-wgmesh is a managed WireGuard mesh VPN. Its Linux agent runs as root and edits the host's interfaces, routes and
+Hopak is a managed WireGuard mesh VPN. Its Linux agent runs as root and edits the host's interfaces, routes and
 firewall table. Its engine runs inside an iOS network extension. Both act on signed state that arrives over the
 network. The bar is code a senior Rust reviewer merges without comments: explicit, panic-free, tested and
 idiomatic for Rust 2024, and unmoved by hostile input. The rules come first. Each gives its reason and, where one
 exists, its escape hatch, so you can apply its intent to cases it does not name.
 
-Status on 2026-11-28: the four inner crates are implemented as far as they need no I/O: `wgmesh-proto` (shared types, address plan,
-wire schemas and codecs, the validated model of the signed objects), `wgmesh-trust` (keys, signatures, sealed
-files, `TrustState` with the roster, record, enrolment, spoke and freshness rules), `wgmesh-policy` (parser,
-compiler, test runner, reachability difference) and the first part of `wgmesh-core` (backend contract, netmap,
+Status on 2026-11-28: the four inner crates are implemented as far as they need no I/O: `hopak-proto` (shared types, address plan,
+wire schemas and codecs, the validated model of the signed objects), `hopak-trust` (keys, signatures, sealed
+files, `TrustState` with the roster, record, enrolment, spoke and freshness rules), `hopak-policy` (parser,
+compiler, test runner, reachability difference) and the first part of `hopak-core` (backend contract, netmap,
 differ, candidate sanitiser). Nothing runs yet: there is no path manager, control client or DNS codec, no adapter
 crate, no daemon, no command line and no iOS code. Every other crate and type named
 below is planned in `DESIGN.md`, the source of truth, and is created when a milestone needs it.
@@ -55,7 +55,7 @@ below is planned in `DESIGN.md`, the source of truth, and is created when a mile
    item. `expect` goes stale loudly, and `allow` does not, so `allow` is only for lints that may or may not fire, as
    in the test blocks. Fix the code first: `.clone()`, `unwrap` or `#[allow]` added to go green hides the defect.
 5. **Unsafe code is rare and audited.** Every crate carries `#![forbid(unsafe_code)]`. The exceptions are
-   `wgmesh-ffi` (the C ABI for iOS) and, where a system call truly needs it, `wgmesh-host` and `wgmesh-kernel`, each
+   `hopak-ffi` (the C ABI for iOS) and, where a system call truly needs it, `hopak-host` and `hopak-kernel`, each
    with the reason written in its `lib.rs`. Every unsafe block needs a `// SAFETY:` comment naming its invariants,
    every `unsafe fn` a `# Safety` section, and Miri must pass. Soundness never depends on the panic strategy,
    because tests and dev builds unwind. No crate holds unsafe code today, and Miri is not installed (ISSUES #4).
@@ -85,7 +85,7 @@ below is planned in `DESIGN.md`, the source of truth, and is created when a mile
      for monotonic and wall-clock time. A bare `[u8; 32]`, `u16` or `u64` in a public signature where one of these
      is meant is a bug: two keys, or a serial and a sequence number, swap without a compile error. Validate once
      where the value enters, then carry the type. DESIGN.md section 12.1 names each type and its home crate:
-     public-data types in `wgmesh-proto`, secrets in `wgmesh-trust`, `Mono` and `Seed` in `wgmesh-core`.
+     public-data types in `hopak-proto`, secrets in `hopak-trust`, `Mono` and `Seed` in `hopak-core`.
    - A secret (a WireGuard or signing private key, a PSK, a join token, an invite seed) wipes itself on drop with
      `zeroize`, and writes `Debug` by hand so that it prints a short fingerprint, never the value. It has no
      `Copy`, `Display`, `PartialEq`, `Hash` or serde derive.
@@ -104,7 +104,7 @@ below is planned in `DESIGN.md`, the source of truth, and is created when a mile
      numbers uses `checked_*` and `try_from`.
    - Membership, policy and keys come only from a verified roster or record. The coordinator and relays are
      trusted for availability, nothing else (section 2.2).
-9. **The inner crates are sans-IO.** `wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy` and `wgmesh-core` never open
+9. **The inner crates are sans-IO.** `hopak-proto`, `hopak-trust`, `hopak-policy` and `hopak-core` never open
    a socket or a file, read a clock, spawn a thread or task, or draw randomness, and they do not depend on tokio.
    Monotonic time, wall-clock time and seeds are function inputs; results are values and actions for a driver to
    execute (section 12.2). The agent, the iOS engine and the deterministic simulator then run the same code, and
@@ -117,7 +117,7 @@ below is planned in `DESIGN.md`, the source of truth, and is created when a mile
       with a task per session and SQLite on `spawn_blocking`. The iOS engine runs one runtime with two workers,
       shared with GotaTun.
     - No `#[tokio::main]`, `Runtime::new` or runtime builder in a library crate. A binary's `main` builds the
-      runtime, and `wgmesh-ffi` builds the engine's. Other crates take a `Handle` or need none.
+      runtime, and `hopak-ffi` builds the engine's. Other crates take a `Handle` or need none.
     - One task owns each state machine and is its only writer: it feeds one event, executes the returned actions
       in order, then takes the next event.
     - Never block a runtime thread; the agent has exactly one. SQLite and file syncs go to `spawn_blocking`, and
@@ -130,13 +130,13 @@ below is planned in `DESIGN.md`, the source of truth, and is created when a mile
     - Tokio misuse panics, so it aborts: no `block_on` or `blocking_*` on a runtime thread, no `block_in_place`,
       no timer or `spawn` outside a runtime, and a `select!` always has a branch that cannot be disabled.
 11. **The crate graph is the architecture** (references/architecture.md).
-    - Rings: 0 kernel (`wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy`), 1 use cases and their ports
-      (`wgmesh-core`), 2 adapters that own a platform or framework (`wgmesh-kernel`, `wgmesh-host`,
-      `wgmesh-engine`), 3 composition and delivery (`wgmesh-coord`, `wgmesh-ffi`, `wgmesh-sim` and the binaries).
+    - Rings: 0 kernel (`hopak-proto`, `hopak-trust`, `hopak-policy`), 1 use cases and their ports
+      (`hopak-core`), 2 adapters that own a platform or framework (`hopak-kernel`, `hopak-host`,
+      `hopak-engine`), 3 composition and delivery (`hopak-coord`, `hopak-ffi`, `hopak-sim` and the binaries).
       A normal dependency points to the same or an inner ring. In ring 0, trust and policy may depend on proto and
       not on each other. `scripts/check-layers.py` checks it, and a new crate needs a line in its `RING` table.
     - The crate with the policy owns the port (a trait); an outer crate implements it. `WgBackend` (section 5.2)
-      is the model: defined in `wgmesh-core`, implemented by the kernel backend and the engine, used through
+      is the model: defined in `hopak-core`, implemented by the kernel backend and the engine, used through
       generics and never as a trait object. Only composition roots name concrete adapters.
     - Add a trait only for two real implementations now, or to invert an outward crate edge. Inside the core,
       prefer events in and actions out: a clock or a random source is a value there, not a trait. Port methods
@@ -144,7 +144,7 @@ below is planned in `DESIGN.md`, the source of truth, and is created when a mile
 12. **Style beyond rustfmt** (references/style.md). `cargo fmt` and clippy own layout; you own what they skip.
     - `///` docs go before attributes. Comments are full sentences, on their own line where possible, wrapped at
       110 columns, because rustfmt never wraps comments, string literals or `#[error]` text.
-    - Imports in three groups (std, external including `wgmesh_*`, then `crate`/`super`), uppercase hex, qualified
+    - Imports in three groups (std, external including `hopak_*`, then `crate`/`super`), uppercase hex, qualified
       enum variants, `r#type` rather than `typ`.
     - Cargo.toml by hand: `[package]` first, a new dependency at its sorted position under its licence comment.
 13. **Observable, not noisy.** Log with `tracing` and structured fields. `println!` fails the gate in libraries
@@ -227,7 +227,7 @@ below is planned in `DESIGN.md`, the source of truth, and is created when a mile
 | One task that owns the state machine; bounded `mpsc`; `try_send` on packet paths | `Arc<Mutex<T>>` through every signature, `unbounded_channel` | One writer, no lock-order puzzles, and overload is a decision |
 | `spawn_blocking` for SQLite and file syncs | Blocking calls on a runtime thread | The agent has one thread: timers and the watchdog ping stall with it |
 | Buffers reused per packet, per datagram and per `step`; counters logged on a timer | `format!`, a log line or an allocation per packet or tick | The extension's memory limit and the 2 ms ticks of a hold (performance.md); measure before claiming speed |
-| A port in `wgmesh-core`, its impl in the adapter crate, used as `B: WgBackend` | The core depending on `wgmesh-kernel`; `Box<dyn WgBackend>`; a trait per struct for mocking | Dependencies point inward, and indirection must pay for itself |
+| A port in `hopak-core`, its impl in the adapter crate, used as `B: WgBackend` | The core depending on `hopak-kernel`; `Box<dyn WgBackend>`; a trait per struct for mocking | Dependencies point inward, and indirection must pay for itself |
 | `assert_eq!(ids, [])`, `assert!(names.is_empty(), "{names:?}")`, `assert!(matches!(e, E::X { .. }), "{e:?}")` in tests | `assert!(v.is_empty())`, `assert_matches!` | The failure prints the value; clippy rejects the bare form, and the macro is newer than 1.95 |
 | `atomic.try_update(set, fetch, \|v\| …)`, `atomic.update(…)` | `fetch_update` | Deprecated on 1.100, so `-D warnings` fails; `try_update` takes the same arguments |
 
@@ -273,7 +273,7 @@ for a bump.
 | `references/architecture.md` | Which crate code belongs in, new crates or dependencies, the sans-IO rule, ports and adapters, the composition roots |
 | `references/concurrency.md` | Tokio, the driver loop, queues, locks, blocking work, shutdown, timers and the core's clock |
 | `references/style.md` | Comments, doc comments, imports, naming, Cargo.toml: the Style Guide parts rustfmt does not do |
-| `references/unsafe-ffi.md` | Any `unsafe`, `extern`, raw pointer, `Send`/`Sync` impl, or change to the C ABI in `wgmesh-ffi` |
+| `references/unsafe-ffi.md` | Any `unsafe`, `extern`, raw pointer, `Send`/`Sync` impl, or change to the C ABI in `hopak-ffi` |
 | `references/testing.md` | Tests, error-path tests, time as an input, paused-time async tests, property tests, test vectors, the simulator, the namespace rig, fuzzing |
 | `references/performance.md` | The engine's packet path and memory limits, per-datagram code, anything that runs every tick |
 | `references/project.md` | Crate map and status, panics no lint sees, toolchain, gate and Cargo facts, what is installed, sharing the workspace |

@@ -1,0 +1,36 @@
+# Fuzz targets for hopak-coord (DESIGN.md section 14): the handshake of the TCP control stream, which takes
+# a `Hello` and an `Auth` from any node that reaches the control port. Run with cargo-fuzz on a nightly
+# toolchain:
+#
+#   cd crates/hopak-coord && cargo +nightly fuzz run <target> -- -max_total_time=60
+#
+# The package is not a member of the workspace above it, so the gate and cargo-deny do not see it. Neither
+# nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
+[package]
+name = "hopak-coord-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "hopak: fuzz targets for the control stream handshake of hopak-coord"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# (MIT OR Apache-2.0) AND NCSA. The libFuzzer runtime and the fuzz_target macro.
+libfuzzer-sys = "0.4"
+hopak-coord = { path = ".." }
+hopak-proto = { path = "../../hopak-proto" }
+hopak-trust = { path = "../../hopak-trust" }
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+# An empty table: without it Cargo takes this package for a member of the workspace above and refuses it.
+[workspace]

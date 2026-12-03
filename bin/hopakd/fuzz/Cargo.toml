@@ -1,0 +1,54 @@
+# Fuzz targets for hopakd (DESIGN.md section 14): the readers of the agent's cache and of its join file,
+# which read files that anyone with write access to the state directory could have changed, and the sync
+# server of hopak-core, which reads what any member peer sends to the agent's sync port. Run with
+# cargo-fuzz on a nightly toolchain:
+#
+#   cd bin/hopakd && cargo +nightly fuzz run cache -- -max_total_time=60
+#   cd bin/hopakd && cargo +nightly fuzz run join_file -- -max_total_time=60
+#   cd bin/hopakd && cargo +nightly fuzz run sync_server -- -max_total_time=60
+#
+# The package is not a member of the workspace above it, so the gate and cargo-deny do not see it. Neither
+# nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
+[package]
+name = "hopakd-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "hopak: fuzz targets for the cache and join file readers of hopakd"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# (MIT OR Apache-2.0) AND NCSA. The libFuzzer runtime and the fuzz_target macro.
+libfuzzer-sys = "0.4"
+hopak-core = { path = "../../../crates/hopak-core" }
+hopak-proto = { path = "../../../crates/hopak-proto" }
+hopak-trust = { path = "../../../crates/hopak-trust" }
+hopakd = { path = ".." }
+
+[[bin]]
+name = "cache"
+path = "fuzz_targets/cache.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_file"
+path = "fuzz_targets/join_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_server"
+path = "fuzz_targets/sync_server.rs"
+test = false
+doc = false
+bench = false
+
+# An empty table: without it Cargo takes this package for a member of the workspace above and refuses it.
+[workspace]

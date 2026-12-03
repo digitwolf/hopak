@@ -1,0 +1,34 @@
+# Fuzz targets for the policy text reader of hopak-policy (DESIGN.md sections 8.1 and 14), run with
+# cargo-fuzz on a nightly toolchain:
+#
+#   cd crates/hopak-policy && cargo +nightly fuzz run <target> -- -max_total_time=60
+#
+# The package is not a member of the workspace above it, so the gate and cargo-deny do not see it. Neither
+# nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
+[package]
+name = "hopak-policy-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "hopak: fuzz targets for the policy text reader of hopak-policy"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# (MIT OR Apache-2.0) AND NCSA. The libFuzzer runtime and the fuzz_target macro.
+libfuzzer-sys = "0.4"
+hopak-policy = { path = ".." }
+hopak-proto = { path = "../../hopak-proto" }
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+# An empty table: without it Cargo takes this package for a member of the workspace above and refuses it.
+[workspace]

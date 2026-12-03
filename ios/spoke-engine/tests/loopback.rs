@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use wgm_spoke::config::{self, SpokeConfig};
-use wgm_spoke::{Engine, Framing, NetChange, State, Status, summary};
+use hpk_spoke::config::{self, SpokeConfig};
+use hpk_spoke::{Engine, Framing, NetChange, State, Status, summary};
 use zeroize::Zeroizing;
 
 const SPOKE4: Ipv4Addr = Ipv4Addr::new(100, 80, 7, 20);
@@ -365,7 +365,7 @@ fn a_config_without_a_private_key_does_not_start() {
         Framing::Plain,
     )
     .unwrap_err();
-    assert!(matches!(err, wgm_spoke::EngineError::MissingPrivateKey), "{err}");
+    assert!(matches!(err, hpk_spoke::EngineError::MissingPrivateKey), "{err}");
 }
 
 /// A hub and a spoke whose text `edit` makes from the mesh-only one, after their handshake.

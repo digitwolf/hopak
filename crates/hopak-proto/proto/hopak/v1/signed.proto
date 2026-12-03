@@ -1,0 +1,23 @@
+// The signed envelope of DESIGN.md section 13.1.
+syntax = "proto3";
+
+package hopak.v1;
+
+// A signed object (DESIGN.md sections 3.2 and 13.1).
+//
+// The signature covers the signing input of section 13.1, which binds `kind`, `alg`, `key_id`, the mesh id
+// and the payload. The payload bytes travel and are stored exactly as signed, and a receiver verifies the
+// signature before it decodes them.
+message Signed {
+  // What the payload is: 1 roster, 2 node record, 3 redemption, 4 freshness statement. Kind 5, the control
+  // hello, exists only as a signing input and never travels in this message.
+  uint32 kind = 1;
+  // The encoded payload message, exactly as it was signed.
+  bytes payload = 2;
+  // The signer's key id: the first 8 bytes of SHA-256 over the signer's public key in its wire form.
+  bytes key_id = 3;
+  // The signature algorithm: 1 Ed25519. It equals the type byte of the signer's public key.
+  uint32 alg = 4;
+  // The signature: 64 bytes for Ed25519.
+  bytes sig = 5;
+}

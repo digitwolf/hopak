@@ -1,4 +1,4 @@
-# Concurrency in wgmesh: one model per process
+# Concurrency in Hopak: one model per process
 
 `DESIGN.md` section 12.4 fixes how each process runs. Tokio is the only async runtime, the inner crates have no
 concurrency at all, and no process uses more threads than its job needs: the agent runs on one, and the iOS
@@ -6,7 +6,7 @@ engine lives under a memory limit where every thread and every queued buffer cou
 
 Status 2026-11-27: no crate depends on tokio yet, and the workspace has no driver, runtime or task. The Tokio
 behaviour below was checked with tokio 1.54.1 in a scratch workspace under this lint wall, on Rust 1.100.1 and
-1.95. The wgmesh names (`PathManager`, `WgBackend`, `Event`, `Action`) are the design's.
+1.95. The Hopak names (`PathManager`, `WgBackend`, `Event`, `Action`) are the design's.
 
 ## Contents
 1. Who runs what
@@ -26,15 +26,15 @@ behaviour below was checked with tokio 1.54.1 in a scratch workspace under this 
 
 | Process or crate | Model (section 12.4) | What follows |
 |---|---|---|
-| `wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy`, `wgmesh-core` | None: functions and state machines (architecture.md §3) | No runtime, channel, lock or timer. Types are `Send`, so a driver can own them in a task |
-| The agent, `wgmeshd` | One current-thread Tokio runtime for netlink, the control and sync streams, the in-band socket, timers and DNS. Never on the packet path | Everything shares one thread: a blocking call stalls every timer, every stream and the watchdog ping. State owned by that thread needs no lock |
-| The coordinator, `wgmesh-coord` | Tokio, one task per session, SQLite on `spawn_blocking` | Sessions are independent tasks. The store is the shared resource, and it is slow |
-| The iOS engine, `wgmesh-engine` under `wgmesh-ffi` | One runtime with two workers, shared by GotaTun and the core. FFI calls enqueue commands, except `wgm_sleep` and `wgm_stop`, which wait. Our transports never await | Futures are `Send`. A blocked worker is half the runtime. Queues are small and drop when full |
-| The simulator, `wgmesh-sim` | One virtual clock and one seed (section 14) | It drives the core directly, with no real time anywhere |
+| `hopak-proto`, `hopak-trust`, `hopak-policy`, `hopak-core` | None: functions and state machines (architecture.md §3) | No runtime, channel, lock or timer. Types are `Send`, so a driver can own them in a task |
+| The agent, `hopakd` | One current-thread Tokio runtime for netlink, the control and sync streams, the in-band socket, timers and DNS. Never on the packet path | Everything shares one thread: a blocking call stalls every timer, every stream and the watchdog ping. State owned by that thread needs no lock |
+| The coordinator, `hopak-coord` | Tokio, one task per session, SQLite on `spawn_blocking` | Sessions are independent tasks. The store is the shared resource, and it is slow |
+| The iOS engine, `hopak-engine` under `hopak-ffi` | One runtime with two workers, shared by GotaTun and the core. FFI calls enqueue commands, except `hpk_sleep` and `hpk_stop`, which wait. Our transports never await | Futures are `Send`. A blocked worker is half the runtime. Queues are small and drop when full |
+| The simulator, `hopak-sim` | One virtual clock and one seed (section 14) | It drives the core directly, with no real time anywhere |
 
 ## 2. The runtime: built once, by the composition root
 
-A binary's `main` builds its runtime, and `wgm_start` in `wgmesh-ffi` builds the engine's. Everything else is
+A binary's `main` builds its runtime, and `hpk_start` in `hopak-ffi` builds the engine's. Everything else is
 handed a runtime by running on it, takes a `tokio::runtime::Handle`, or is sans-IO and needs none.
 ```rust
 // The agent: one thread, and the builder says so.
@@ -42,9 +42,9 @@ let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_
 rt.block_on(agent::run(config))
 ```
 - No `#[tokio::main]`, `Runtime::new` or builder in a library crate, none per object or per call.
-  `check-layers.py` allows tokio's `rt-multi-thread` feature in ring 3 only, so `wgmesh-engine` cannot build the
-  two-worker runtime it runs on; `wgmesh-ffi` does and passes it in.
-- The C ABI takes no handle (`wgm_stop(void)`, section 11.2), so `wgmesh-ffi` holds the one running engine,
+  `check-layers.py` allows tokio's `rt-multi-thread` feature in ring 3 only, so `hopak-engine` cannot build the
+  two-worker runtime it runs on; `hopak-ffi` does and passes it in.
+- The C ABI takes no handle (`hpk_stop(void)`, section 11.2), so `hopak-ffi` holds the one running engine,
   runtime included, in a single guarded `static`. That is the only global the design needs.
 - Size the engine's runtime on purpose: two workers (section 11.2), and a small `max_blocking_threads`, because
   Tokio's default allows 512 blocking threads and the extension has about 50 MiB.
@@ -138,7 +138,7 @@ dependencies (section 12.3); a `watch` channel and a `JoinSet` cover one stop si
 - **State is latest-wins, not queued.** The coordinator keeps one slot per node and session and sends the
   difference; it never queues updates behind a slow client (section 4.3).
 - **Commands are refused, not lost.** A caller that needs an answer gets `Busy` from a full queue and decides. FFI
-  entry points use `try_send`; only `wgm_sleep` and `wgm_stop` wait, for 2 s at most (section 11.2).
+  entry points use `try_send`; only `hpk_sleep` and `hpk_stop` wait, for 2 s at most (section 11.2).
 - A wait on another component (`send().await`, a reply `rx.await`, a stream read) sits under
   `tokio::time::timeout`. A peer that stops reading must not hold a session task for ever.
 - Publish to `watch` with `send_replace` or `send_modify`; `send` returns an error and discards the value when
@@ -223,7 +223,7 @@ thread that owns it, or with `shutdown_background`.
 - Tasks are tracked. A `JoinSet` owns the coordinator's sessions; `.await` or `shutdown()` every handle. Never
   drop the `JoinHandle` of a `tokio::spawn`: in unwinding test builds a panicking task reports only through it.
 - A started `spawn_blocking` outlives a shutdown time-out. Give shutdown a deadline and log what is still running.
-- Stopping the agent leaves the interfaces up; only `wgmesh down` removes them (section 11.1). Do not "clean up"
+- Stopping the agent leaves the interfaces up; only `hopak down` removes them (section 11.1). Do not "clean up"
   kernel state on exit.
 - At start, the agent applies the cache before contacting anyone and never writes the endpoint of a peer that
   already exists (sections 4.4 and 5.2). Start-up after a crash and start-up after a clean stop are the same code.
@@ -232,7 +232,7 @@ thread that owns it, or with `shutdown_background`.
 
 1. **One writer per piece of state.** The driver owns the path manager, the control client owns its stream state,
    the coordinator's store owns the database. Others send messages to the owner.
-2. **Never block a thread you do not own**, such as a Swift callback thread or the thread that called `wgm_start`.
+2. **Never block a thread you do not own**, such as a Swift callback thread or the thread that called `hpk_start`.
    FFI entry points return quickly; the two that wait are bounded at 2 s.
 3. **Retry loops back off and never spin.** Reconnects back off from 1 to 60 s with jitter (section 4.2). Reject
    zero intervals in configuration, and give every retry delay a floor. In the core the jitter comes from the
@@ -253,7 +253,7 @@ thread that owns it, or with `shutdown_background`.
   `full` anywhere and `rt-multi-thread` below ring 3.
 - A `test-util` function used in non-test code compiles under `--all-targets`, where Cargo unifies features with
   the dev-dependencies, and fails in a plain build. Keep such calls inside `#[cfg(test)]`.
-- `scripts/lint-edit.py` notes the rest as you type: a runtime built outside a binary or `wgmesh-ffi`, `block_on`
+- `scripts/lint-edit.py` notes the rest as you type: a runtime built outside a binary or `hopak-ffi`, `block_on`
   or `blocking_*` in async code, `thread::sleep`, file or `rusqlite` calls in async code, `unbounded_channel`, a
   bare `tokio::spawn`, `tokio::sync::Mutex` without a comment, an `interval` in a file that never sets a
   missed-tick behaviour, and a lock guard alive across `.await`.

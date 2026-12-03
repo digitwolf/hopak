@@ -6,13 +6,13 @@
 # Like the engine, the package stands outside the Cargo workspace, so the gate and cargo-deny do not see it
 # (ISSUES #60). Neither nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
 [package]
-name = "wgmesh-spoke-engine-fuzz"
+name = "hopak-spoke-engine-fuzz"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "wgmesh: fuzz target for the spoke engine's configuration parser"
+description = "hopak: fuzz target for the spoke engine's configuration parser"
 
 [package.metadata]
 cargo-fuzz = true
@@ -20,7 +20,7 @@ cargo-fuzz = true
 [dependencies]
 # (MIT OR Apache-2.0) AND NCSA. The libFuzzer runtime and the fuzz_target macro.
 libfuzzer-sys = "0.4"
-wgmesh-spoke-engine = { path = ".." }
+hopak-spoke-engine = { path = ".." }
 
 [[bin]]
 name = "config"

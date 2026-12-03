@@ -1,4 +1,4 @@
-# wgmesh
+# Hopak
 
 A managed WireGuard mesh VPN in Rust that connects Linux and iOS devices.
 Milestone 1 is written (DESIGN.md section 16.2): a coordinator, a Linux agent that drives kernel WireGuard
@@ -6,6 +6,10 @@ and the host's addresses, routes and filter, and a command line that signs roste
 stock WireGuard app spokes from signed state. Its exit criteria 1 to 4 pass end to end in unprivileged network
 namespaces (`tests/m1-netns.sh`); nothing has run on the real hub, as root, under systemd or with the phone.
 There is no iOS code yet, and no second node can join (M2).
+
+**Why "Hopak"?** The hopak (гопак, say HO-pak) is the Ukrainian Cossack dance of squat-kicks and high leaps. Packets
+in a mesh move the same way: in hops, from one device to the next, until they land where they should. Hopak keeps your
+computers and phones in one private network, wherever they are.
 
 ## What is here
 
@@ -17,7 +21,7 @@ There is no iOS code yet, and no second node can join (M2).
 | `interim-star/` | Shell scripts for a plain kernel-WireGuard star (hub plus stock-app spokes) that carries the phone until the milestone 1 cutover. They need sudo. |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml` | The Rust workspace, its lint wall and its licence policy. |
 | `crates/` | The library crates: the four sans-IO crates, the two Linux adapters and the coordinator. |
-| `bin/` | The agent `wgmeshd` and the command line `wgmesh`. |
+| `bin/` | The agent `hopakd` and the command line `hopak`. |
 | `tests/m1-netns.sh` | Milestone 1's exit criteria 1 to 4, end to end inside `unshare -Urn`, without root. |
 | `ISSUES.md` | Open cross-crate problems, numbered. It takes the place of to-do comments. |
 | `.claude/` | The `rust-dev` agent and skill for Claude Code, with the gate scripts. |
@@ -27,17 +31,17 @@ There is no iOS code yet, and no second node can join (M2).
 
 | Crate | Holds | Still to come in it |
 |---|---|---|
-| `wgmesh-proto` | The shared types for ids, keys and times; the address plan; the protobuf schemas of DESIGN.md section 13 with bounded codecs for signed objects, control frames, in-band datagrams, the join token and the agent's local socket; the validated model of roster, node record, redemption, freshness statement and join token; the error-chain helper. | Nothing the design names. |
-| `wgmesh-trust` | The secret key types; signing and strict verification (`Signed<T>`, `Verified<T>`); the hello signature; the invite keys, the PSK commitment and the roster hash; sealed files; `TrustState`, which holds the roster, record, enrolment, spoke and freshness rules. | The fingerprint the owner compares at enrolment (ISSUES #13). |
-| `wgmesh-policy` | The policy parser, the compiler, the `[[test]]` runner and the reachability difference. | Nothing the design names. |
-| `wgmesh-core` | The backend contract (`WgBackend` and its types), the netmap builder, the differ, `DeviceSync`, the candidate sanitiser, the control client and the peer-sync server (`control`), and gossip (`gossip`, M2). | The path manager and the DNS codec. |
-| `wgmesh-kernel` | The kernel WireGuard backend over its own generic netlink socket, the link over route netlink. | Nothing for M1. |
-| `wgmesh-host` | Links up, addresses, routes under protocol 87, table `inet wgmesh` through `nft -f -`; a newcomer's bootstrap tunnel and its withdrawal; a gateway's forwarding flags on `wgm0` and `wgm-gw0`; the doctor's checks; the commands of `setup --ufw --nm`. | DNS (M2), pins (M3), the link monitor. |
-| `wgmesh-coord` | The coordinator: SQLite store, admin and agent sockets, distribution, the `Init` of `wgmesh admin init`, the control stream with enrolment and the listener hand-over (M2), its daemon and unit. | Backup and restore (M5). |
-| `wgmeshd` | The agent: keys, anchor, cache with its previous generation, spoke keys, its local socket, the stream to the coordinator on its own host or over the mesh, a newcomer's join and bootstrap tunnel (M2), the driver of both devices and the host, `sd_notify` and the watchdog, its unit; gossip of `Head`s on the in-band socket and peer sync on the sync port, with where each roster came from in `status` (M2). | `Probe` and `ProbeAck` with static and local candidates and static reselection (M2), DNS (M2), the path manager (M3). |
-| `wgmesh` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (DESIGN.md's spokes; `spoke` still works), `admin revoke`, `admin node set --device-endpoint`, `admin policy check \| plan \| apply`, `status [--json]`, `metrics`, `doctor`, `setup --ufw --nm`, `dash`; the stock-app configuration as text and QR code; the stale-base check by the peers' `Head`s. | `node set` for roles, tags and static endpoints, `rekey`, `backup` and the rest of section 4.6. |
+| `hopak-proto` | The shared types for ids, keys and times; the address plan; the protobuf schemas of DESIGN.md section 13 with bounded codecs for signed objects, control frames, in-band datagrams, the join token and the agent's local socket; the validated model of roster, node record, redemption, freshness statement and join token; the error-chain helper. | Nothing the design names. |
+| `hopak-trust` | The secret key types; signing and strict verification (`Signed<T>`, `Verified<T>`); the hello signature; the invite keys, the PSK commitment and the roster hash; sealed files; `TrustState`, which holds the roster, record, enrolment, spoke and freshness rules. | The fingerprint the owner compares at enrolment (ISSUES #13). |
+| `hopak-policy` | The policy parser, the compiler, the `[[test]]` runner and the reachability difference. | Nothing the design names. |
+| `hopak-core` | The backend contract (`WgBackend` and its types), the netmap builder, the differ, `DeviceSync`, the candidate sanitiser, the control client and the peer-sync server (`control`), and gossip (`gossip`, M2). | The path manager and the DNS codec. |
+| `hopak-kernel` | The kernel WireGuard backend over its own generic netlink socket, the link over route netlink. | Nothing for M1. |
+| `hopak-host` | Links up, addresses, routes under protocol 87, table `inet hopak` through `nft -f -`; a newcomer's bootstrap tunnel and its withdrawal; a gateway's forwarding flags on `hpk0` and `hpk-gw0`; the doctor's checks; the commands of `setup --ufw --nm`. | DNS (M2), pins (M3), the link monitor. |
+| `hopak-coord` | The coordinator: SQLite store, admin and agent sockets, distribution, the `Init` of `hopak admin init`, the control stream with enrolment and the listener hand-over (M2), its daemon and unit. | Backup and restore (M5). |
+| `hopakd` | The agent: keys, anchor, cache with its previous generation, spoke keys, its local socket, the stream to the coordinator on its own host or over the mesh, a newcomer's join and bootstrap tunnel (M2), the driver of both devices and the host, `sd_notify` and the watchdog, its unit; gossip of `Head`s on the in-band socket and peer sync on the sync port, with where each roster came from in `status` (M2). | `Probe` and `ProbeAck` with static and local candidates and static reselection (M2), DNS (M2), the path manager (M3). |
+| `hopak` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (DESIGN.md's spokes; `spoke` still works), `admin revoke`, `admin node set --device-endpoint`, `admin policy check \| plan \| apply`, `status [--json]`, `metrics`, `doctor`, `setup --ufw --nm`, `dash`; the stock-app configuration as text and QR code; the stale-base check by the peers' `Head`s. | `node set` for roles, tags and static endpoints, `rekey`, `backup` and the rest of section 4.6. |
 
-Not created yet: `wgmesh-engine`, the C ABI and the simulator of section 14 (`wgmesh-sim`). The join has an in-process simulation (`bin/wgmesh/tests/sim.rs`), and the milestones' exit criteria run in unprivileged namespaces (`tests/m1-netns.sh`, `tests/m2-netns.sh`) and in rootless Docker (`tests/docker/`).
+Not created yet: `hopak-engine`, the C ABI and the simulator of section 14 (`hopak-sim`). The join has an in-process simulation (`bin/hopak/tests/sim.rs`), and the milestones' exit criteria run in unprivileged namespaces (`tests/m1-netns.sh`, `tests/m2-netns.sh`) and in rootless Docker (`tests/docker/`).
 The interim star scripts still carry the phone until the cutover of section 15.1.
 
 ## Install and try milestone 1 on the hub
@@ -46,81 +50,81 @@ What is installed:
 
 | What | Where |
 |---|---|
-| `wgmeshd`, `wgmesh`, `wgmesh-coord` | `/usr/bin` |
-| `bin/wgmeshd/systemd/wgmeshd.service` | `/etc/systemd/system`: root, `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE` only, `Type=notify`, `WatchdogSec=30s` |
-| `crates/wgmesh-coord/systemd/wgmesh-coord.service` | `/etc/systemd/system`: user `wgmesh-coord`, no capabilities, Unix sockets only |
-| user and group `wgmesh-coord`, group `wgmesh-admin` | sysusers.d; members of `wgmesh-admin` may use the coordinator's admin socket |
-| `/var/lib/wgmesh` (agent), `/var/lib/wgmesh-coord` (coordinator) | created by the units' `StateDirectory=`, mode 0700 |
-| `/var/lib/wgmesh-admin` | the sealed authority key, `last-signed` and the copy of that roster `last-signed.roster`, created by `wgmesh admin init`, mode 0700 |
+| `hopakd`, `hopak`, `hopak-coord` | `/usr/bin` |
+| `bin/hopakd/systemd/hopakd.service` | `/etc/systemd/system`: root, `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE` only, `Type=notify`, `WatchdogSec=30s` |
+| `crates/hopak-coord/systemd/hopak-coord.service` | `/etc/systemd/system`: user `hopak-coord`, no capabilities, Unix sockets only |
+| user and group `hopak-coord`, group `hopak-admin` | sysusers.d; members of `hopak-admin` may use the coordinator's admin socket |
+| `/var/lib/hopak` (agent), `/var/lib/hopak-coord` (coordinator) | created by the units' `StateDirectory=`, mode 0700 |
+| `/var/lib/hopak-admin` | the sealed authority key, `last-signed` and the copy of that roster `last-signed.roster`, created by `hopak admin init`, mode 0700 |
 
 The host needs nftables and a kernel with WireGuard (Arch's kernels have the module; the agent's unit sets
 `ProtectKernelModules=`, so the module is loaded by the kernel's own autoload when the first WireGuard link is
 created, which has not been tried under the unit). `protoc` is needed to build. On Arch:
 `sudo pacman -S --needed nftables protobuf`. While the interim star still
-holds UDP 51820, `wgm-gw0` listens on a development port (section 15.1); `51830` below is an example.
+holds UDP 51820, `hpk-gw0` listens on a development port (section 15.1); `51830` below is an example.
 
 ```
-cargo build --release --locked -p wgmeshd -p wgmesh -p wgmesh-coord --bins
-sudo install -m 0755 target/release/wgmeshd target/release/wgmesh target/release/wgmesh-coord /usr/bin/
-sudo install -m 0644 bin/wgmeshd/systemd/wgmeshd.service crates/wgmesh-coord/systemd/wgmesh-coord.service \
+cargo build --release --locked -p hopakd -p hopak -p hopak-coord --bins
+sudo install -m 0755 target/release/hopakd target/release/hopak target/release/hopak-coord /usr/bin/
+sudo install -m 0644 bin/hopakd/systemd/hopakd.service crates/hopak-coord/systemd/hopak-coord.service \
     /etc/systemd/system/
-printf 'u wgmesh-coord - "wgmesh coordinator" -\ng wgmesh-admin -\n' | sudo tee /etc/sysusers.d/wgmesh.conf
+printf 'u hopak-coord - "hopak coordinator" -\ng hopak-admin -\n' | sudo tee /etc/sysusers.d/hopak.conf
 sudo systemd-sysusers
-sudo mkdir -p /etc/systemd/system/wgmeshd.service.d
-printf '[Service]\nExecStart=\nExecStart=/usr/bin/wgmeshd --gw-port 51830\n' \
-    | sudo tee /etc/systemd/system/wgmeshd.service.d/dev-port.conf
+sudo mkdir -p /etc/systemd/system/hopakd.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/hopakd --gw-port 51830\n' \
+    | sudo tee /etc/systemd/system/hopakd.service.d/dev-port.conf
 sudo systemctl daemon-reload
-sudo systemctl enable --now wgmeshd.service wgmesh-coord.service
-sudo wgmesh admin init --name hub --endpoint home.example.net     # the port defaults to wgm-gw0's
-sudo wgmesh doctor
-sudo wgmesh setup --ufw --nm                                      # prints the commands, asks before running them
-sudo wgmesh admin device add my-phone --lan-endpoint 192.0.2.10  # scan the QR code in the WireGuard app
-sudo wgmesh status
-sudo wgmesh dash                                                  # the same on one screen, with the admin commands
+sudo systemctl enable --now hopakd.service hopak-coord.service
+sudo hopak admin init --name hub --endpoint home.example.net      # the port defaults to hpk-gw0's
+sudo hopak doctor
+sudo hopak setup --ufw --nm                                       # prints the commands, asks before running them
+sudo hopak admin device add my-phone --lan-endpoint 192.0.2.10   # scan the QR code in the WireGuard app
+sudo hopak status
+sudo hopak dash                                                   # the same on one screen, with the admin commands
 ```
 
-`wgmesh dash` is a terminal dashboard in Omarchy's Tokyo Night colours: the node, roster and coordinator, the
+`hopak dash` is a terminal dashboard in Omarchy's Tokyo Night colours: the node, roster and coordinator, the
 members and devices with their handshakes and traffic, and the doctor's checks, asked again every two seconds.
 `space` opens a menu of every action; `a`, `r` and `x` add, renew and remove devices, `n` lets a device reach
 the internet through the hub (or stops it), `i`, `c` and `x` invite, confirm and remove members, `?` lists the
 keys and the words below. The Graph tab (`6`) draws the mesh as this computer sees it: the hub, its members and
 devices, each with its addresses, what it sent (TX) and received (RX) and how fast; arrows or `hjkl` move,
 `enter` shows the details and what you can do with that member or device. A tip line says what to do next, such
-as renewing a device that expires soon. Each change runs `wgmesh admin …` on the terminal, which asks for the
-passphrase as it does when typed, and the dashboard comes back when it is done. `sudo wgmesh admin` on its own
+as renewing a device that expires soon. Each change runs `hopak admin …` on the terminal, which asks for the
+passphrase as it does when typed, and the dashboard comes back when it is done. `sudo hopak admin` on its own
 opens the dashboard with its menu up.
 
 ### Words, and tips for the first day
 
-- A **member** is a computer that runs wgmesh, such as the hub at home. A **device** is a phone, tablet or laptop
+- A **member** is a computer that runs Hopak, such as the hub at home. A **device** is a phone, tablet or laptop
   that connects through the hub with the WireGuard app, from a QR code; DESIGN.md calls it a spoke. The
   **roster** is the signed list of both, and every change makes a new version of it.
-- Add your phone with `sudo wgmesh admin device add my-phone`, then in the WireGuard app tap **+**, choose
+- Add your phone with `sudo hopak admin device add my-phone`, then in the WireGuard app tap **+**, choose
   *Create from QR code* (iOS) or *Scan from QR code* (Android), and scan. The command prints these steps too.
 - Away from home the phone reaches the hub through your router: forward UDP port 51820 (or the `--gw-port` you
   chose) to the hub. If the phone connects away but not at home, the router cannot loop back to its own public
   address: add the device with `--lan-endpoint` and use the second QR code at home.
-- A device expires after 180 days unless you say otherwise. `sudo wgmesh admin device renew my-phone` lets it
-  connect for longer, and nothing changes on the phone. Lost a phone? `sudo wgmesh admin device rm my-phone`.
+- A device expires after 180 days unless you say otherwise. `sudo hopak admin device renew my-phone` lets it
+  connect for longer, and nothing changes on the phone. Lost a phone? `sudo hopak admin device rm my-phone`.
 - Every change asks for the passphrase you chose at `admin init`. Keep it, and a copy of
-  `/var/lib/wgmesh-admin/authority.key`, somewhere safe: without both, nothing can be changed again.
-- Not sure what is wrong? `sudo wgmesh doctor` checks the firewall, forwarding and IPv6, and says how to fix
+  `/var/lib/hopak-admin/authority.key`, somewhere safe: without both, nothing can be changed again.
+- Not sure what is wrong? `sudo hopak doctor` checks the firewall, forwarding and IPv6, and says how to fix
   what fails.
 - How fast is it? The dashboard's Performance tab (`5`) shows how long the agent's work takes: an apply and
-  its parts, saving the roster, the round trip to the coordinator. `sudo wgmesh metrics` prints the same in
+  its parts, saving the roster, the round trip to the coordinator. `sudo hopak metrics` prints the same in
   Prometheus' text format, for example every minute into a node exporter's textfile collector. Nothing listens
   for it and nothing leaves the computer.
 
 If `admin init` reports that the coordinator did not record the mesh (it was not running), it prints the
-`runuser -u wgmesh-coord -- wgmesh-coord init …` command that records it. Run that once the coordinator is
-up, then `sudo systemctl restart wgmeshd` (the tunnels stay up): the agent gives a coordinator its rosters when
-it connects or its state changes, not when another process records the mesh. Run `wgmesh-coord init` as that user, never as root, or the database is
+`runuser -u hopak-coord -- hopak-coord init …` command that records it. Run that once the coordinator is
+up, then `sudo systemctl restart hopakd` (the tunnels stay up): the agent gives a coordinator its rosters when
+it connects or its state changes, not when another process records the mesh. Run `hopak-coord init` as that user, never as root, or the database is
 root's and the service cannot write it.
 
-The configuration and its QR code are shown once; nothing keeps the device's private key. `wgmesh admin device
-rm my-phone` cuts the device off. Logs: `journalctl -u wgmeshd -u wgmesh-coord`. For the cutover from the interim
+The configuration and its QR code are shown once; nothing keeps the device's private key. `hopak admin device
+rm my-phone` cuts the device off. Logs: `journalctl -u hopakd -u hopak-coord`. For the cutover from the interim
 star and the cellular test, follow DESIGN.md section 15.1: drop the development port by removing the drop-in,
-restart `wgmeshd`, and add the device again, since the QR code pins the port.
+restart `hopakd`, and add the device again, since the QR code pins the port.
 
 To run the namespace test of exit criteria 1 to 4 on any Linux machine with unprivileged user namespaces, as
 an ordinary user: `tests/m1-netns.sh`.
@@ -147,12 +151,12 @@ The code is checked by its own tests and by the gate on one x86-64 Linux machine
 namespace tests:
 
 - `tests/m1-netns.sh` runs exit criteria 1 to 4 inside unprivileged network namespaces with real kernel
-  WireGuard devices, nftables and a stand-in for the phone; `crates/wgmesh-kernel/tests/run-netns.sh` pins
+  WireGuard devices, nftables and a stand-in for the phone; `crates/hopak-kernel/tests/run-netns.sh` pins
   the backend contract C1 to C5. Nothing has run as real root, under systemd (the units, their sandboxing,
   the watchdog), with ufw or NetworkManager, on the hub, from cellular, or with the stock app scanning a code.
 - No fuzz target has been run and Miri has not been run: nightly and cargo-fuzz are not installed
   (ISSUES #4). Ten fuzz targets exist and are type-checked.
-- The cryptographic code of `wgmesh-trust` rests on published libraries and on test vectors that a second
+- The cryptographic code of `hopak-trust` rests on published libraries and on test vectors that a second
   implementation computed. Nobody outside the project has reviewed it.
 - Where the design was silent, the engineers chose: the decision-log rows from 32 on (section 18) record each
   choice; rows 89 to 91 are the owner's. `ISSUES.md` lists what is open across crates.
@@ -186,7 +190,7 @@ worked-out fallback. The two that matter most:
 
 The gate checks formatting, lints, tests, docs, licences, the crate layering and the minimum Rust version
 (1.95). It needs `protoc`, and its licence step fetches the advisory database. It does not build the fuzz
-packages under `crates/*/fuzz` and `bin/wgmeshd/fuzz`, which stand outside the workspace, and it does not run
+packages under `crates/*/fuzz` and `bin/hopakd/fuzz`, which stand outside the workspace, and it does not run
 the namespace tests. `CLAUDE.md` and `.claude/skills/rust-dev/SKILL.md` hold the working rules.
 
 ## First steps
@@ -194,3 +198,9 @@ the namespace tests. `CLAUDE.md` and `.claude/skills/rust-dev/SKILL.md` hold the
 Week 1 (M0): repair the Swift toolchain, then run S1 (is the forwarded UDP port reachable from
 cellular?), S3 and S4. S1 uses the interim star scripts: `interim-star/setup-wg.sh`, then
 `interim-star/add-peer.sh <name>` for each further device.
+
+## Licence
+
+Hopak is licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT licence](LICENSE-MIT), at
+your option. Unless you say otherwise, any contribution you submit for inclusion in Hopak is licensed the same way,
+without any other terms or conditions.

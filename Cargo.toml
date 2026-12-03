@@ -1,27 +1,27 @@
 [workspace]
 resolver = "3"
 # Libraries live under crates/, the agent and the command line of DESIGN.md section 12.1 under bin/; the
-# coordinator's daemon is a bin target of crates/wgmesh-coord.
+# coordinator's daemon is a bin target of crates/hopak-coord.
 members = ["crates/*", "bin/*"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-license = "LicenseRef-Proprietary"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
 # Internal crates, in ring order (DESIGN.md section 12.1). A crate is added here in the change that creates
 # it. Cargo warns that an entry is unused until a member inherits it; the entry stays.
-wgmesh-proto = { path = "crates/wgmesh-proto", version = "0.1.0" }
-wgmesh-trust = { path = "crates/wgmesh-trust", version = "0.1.0" }
-wgmesh-policy = { path = "crates/wgmesh-policy", version = "0.1.0" }
-wgmesh-core = { path = "crates/wgmesh-core", version = "0.1.0" }
-wgmesh-kernel = { path = "crates/wgmesh-kernel", version = "0.1.0" }
-wgmesh-host = { path = "crates/wgmesh-host", version = "0.1.0" }
-wgmesh-coord = { path = "crates/wgmesh-coord", version = "0.1.0" }
-wgmeshd = { path = "bin/wgmeshd", version = "0.1.0" }
+hopak-proto = { path = "crates/hopak-proto", version = "0.1.0" }
+hopak-trust = { path = "crates/hopak-trust", version = "0.1.0" }
+hopak-policy = { path = "crates/hopak-policy", version = "0.1.0" }
+hopak-core = { path = "crates/hopak-core", version = "0.1.0" }
+hopak-kernel = { path = "crates/hopak-kernel", version = "0.1.0" }
+hopak-host = { path = "crates/hopak-host", version = "0.1.0" }
+hopak-coord = { path = "crates/hopak-coord", version = "0.1.0" }
+hopakd = { path = "bin/hopakd", version = "0.1.0" }
 
 # External crates are added one at a time, by the change that first needs them: a minimum version,
 # `default-features = false` where the crate allows it, and a comment giving its licence and what it is for
@@ -30,7 +30,7 @@ wgmeshd = { path = "bin/wgmeshd", version = "0.1.0" }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. Argon2id, the passphrase hash of sealed files (DESIGN.md section 13.1).
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
-# MIT OR Apache-2.0. The command lines of `wgmeshd` and `wgmesh` (DESIGN.md section 12.3).
+# MIT OR Apache-2.0. The command lines of `hopakd` and `hopak` (DESIGN.md section 12.3).
 clap = { version = "4.5", default-features = false, features = [
     "std",
     "derive",
@@ -50,7 +50,7 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.4", default-features = false }
 # MIT OR Apache-2.0. HKDF-SHA256, which derives the invite keys from the invite seed (section 13.1).
 hkdf = { version = "0.13", default-features = false }
-# MIT OR Apache-2.0. The terminal QR code of `wgmesh admin spoke add` (DESIGN.md section 9.1), without the
+# MIT OR Apache-2.0. The terminal QR code of `hopak admin spoke add` (DESIGN.md section 9.1), without the
 # image renderers.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 # MIT. Netlink message framing, under the generic netlink and WireGuard messages (DESIGN.md section 5.1).
@@ -67,19 +67,19 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 # Apache-2.0. Generates the message types from the .proto files at build time; needs protoc (section 11.1).
 prost-build = { version = "0.14", default-features = false }
-# MIT. The terminal dashboard `wgmesh dash` (decision-log row 134), with the crossterm backend alone: widgets,
+# MIT. The terminal dashboard `hopak dash` (decision-log row 134), with the crossterm backend alone: widgets,
 # layout, raw mode, the alternate screen and key events.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 # MIT. Links over route netlink: creates the WireGuard devices and sets their MTU (sections 5.1, 5.6).
 rtnetlink = { version = "0.24", default-features = false, features = ["tokio_socket"] }
-# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. Safe termios calls, so that `wgmesh admin` reads the
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. Safe termios calls, so that `hopak admin` reads the
 # passphrase from the terminal without echo, and safe `sendmsg` and `recvmsg` with `SCM_RIGHTS`, which hand
 # the control listener from the agent to the coordinator (decision-log row 104); already under tempfile, so
 # it adds no crate.
 rustix = { version = "1", default-features = false, features = ["net", "std", "termios"] }
 # MIT. SQLite, built from the bundled source, for the coordinator's store (DESIGN.md section 4.5); ring 3.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
-# MIT OR Apache-2.0. `wgmesh status --json` and the status the agent hands the command line (section 12.3).
+# MIT OR Apache-2.0. `hopak status --json` and the status the agent hands the command line (section 12.3).
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. SHA-256, for key ids and the ULA prefix (DESIGN.md sections 2.3 and 7.1).
 sha2 = { version = "0.11", default-features = false }
@@ -131,7 +131,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 # Panic policy: abort. A panic is a bug, and neither product may run on with state that a panic left
-# half-updated: wgmeshd edits the host's interfaces, routes and firewall table, and the engine is a library
+# half-updated: hopakd edits the host's interfaces, routes and firewall table, and the engine is a library
 # inside an iOS network extension. The process ends instead. Kernel WireGuard sessions outlive the agent, and
 # a restarted agent reconciles against the live device (DESIGN.md sections 4.4 and 5.2); the extension can be
 # killed at any time and keeps only its cache (section 11.2). Panics are also forbidden by the lints above,

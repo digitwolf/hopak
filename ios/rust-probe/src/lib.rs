@@ -1,11 +1,11 @@
 //! Spike S4: one C function that runs an AEAD test vector through `ring`.
 //!
 //! The vector is RFC 8439 section 2.8.2 (ChaCha20-Poly1305, the AEAD WireGuard uses).
-//! `wgm_probe_aead` seals the plaintext, compares ciphertext and tag with the RFC, opens it
+//! `hpk_probe_aead` seals the plaintext, compares ciphertext and tag with the RFC, opens it
 //! again and compares the plaintext. It returns 0 on success and a distinct positive code
 //! for the step that failed, so the extension's log says which step broke.
 //!
-//! `wgm_probe_runtime_start` starts the runtime the engine will use (DESIGN.md section 11.2: one
+//! `hpk_probe_runtime_start` starts the runtime the engine will use (DESIGN.md section 11.2: one
 //! tokio multi-thread runtime with two workers) with one idle timer task and keeps it for the
 //! life of the process, so the extension can log its idle `phys_footprint` (S4's second question).
 
@@ -84,24 +84,24 @@ pub fn run_aead_vector() -> ProbeResult {
 
 /// C entry point: 0 when the vector passes, otherwise the [`ProbeResult`] code of the failed step.
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_probe_aead() -> i32 {
+pub extern "C" fn hpk_probe_aead() -> i32 {
     run_aead_vector() as i32
 }
 
-/// The runtime started by [`wgm_probe_runtime_start`]; it lives until the process exits.
+/// The runtime started by [`hpk_probe_runtime_start`]; it lives until the process exits.
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 /// C entry point: starts a tokio multi-thread runtime with two worker threads and one idle task
 /// that wakes every 10 s. Returns 0 when the runtime runs (also on a second call), 1 when tokio
 /// could not build it.
 #[unsafe(no_mangle)]
-pub extern "C" fn wgm_probe_runtime_start() -> i32 {
+pub extern "C" fn hpk_probe_runtime_start() -> i32 {
     if RUNTIME.get().is_some() {
         return 0;
     }
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("wgm-probe")
+        .thread_name("hpk-probe")
         .enable_time()
         .build()
     else {
@@ -119,17 +119,17 @@ pub extern "C" fn wgm_probe_runtime_start() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProbeResult, run_aead_vector, wgm_probe_aead, wgm_probe_runtime_start};
+    use super::{ProbeResult, run_aead_vector, hpk_probe_aead, hpk_probe_runtime_start};
 
     #[test]
     fn runtime_starts_once_and_again() {
-        assert_eq!(wgm_probe_runtime_start(), 0);
-        assert_eq!(wgm_probe_runtime_start(), 0);
+        assert_eq!(hpk_probe_runtime_start(), 0);
+        assert_eq!(hpk_probe_runtime_start(), 0);
     }
 
     #[test]
     fn rfc8439_vector_passes() {
         assert_eq!(run_aead_vector(), ProbeResult::Ok);
-        assert_eq!(wgm_probe_aead(), 0);
+        assert_eq!(hpk_probe_aead(), 0);
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Project dashboard for wgmesh.
+"""Project dashboard for hopak.
 
 Reads the repository (git, crates, ISSUES.md, DESIGN.md, Cargo metadata) plus the hand-kept tools/status.toml,
 and writes one self-contained HTML page to target/dashboard/index.html.
@@ -28,18 +28,18 @@ GATE_FILE = OUT / "gate.txt"
 
 # DESIGN.md section 12.1, in ring order.
 PLANNED = [
-    ("wgmesh-proto", 0, "Shared types, address plan, wire schemas, codecs, validated model"),
-    ("wgmesh-trust", 0, "Keys, signatures, sealed files, roster/record/freshness rules"),
-    ("wgmesh-policy", 0, "Policy parser, compiler, test runner, reachability diff"),
-    ("wgmesh-core", 1, "Backend contract, netmap, differ; later path manager, control client, DNS"),
-    ("wgmesh-kernel", 2, "Kernel WireGuard backend over netlink"),
-    ("wgmesh-host", 2, "Linux addresses, routes, nftables, sysctls, resolvectl"),
-    ("wgmesh-engine", 2, "Userspace engine for iOS (GotaTun)"),
-    ("wgmesh-coord", 3, "Coordinator and its binary"),
-    ("wgmesh-ffi", 3, "C ABI for the iOS extension"),
-    ("wgmesh-sim", 3, "Deterministic simulator"),
-    ("bin/wgmeshd", 3, "The Linux agent"),
-    ("bin/wgmesh", 3, "The command line"),
+    ("hopak-proto", 0, "Shared types, address plan, wire schemas, codecs, validated model"),
+    ("hopak-trust", 0, "Keys, signatures, sealed files, roster/record/freshness rules"),
+    ("hopak-policy", 0, "Policy parser, compiler, test runner, reachability diff"),
+    ("hopak-core", 1, "Backend contract, netmap, differ; later path manager, control client, DNS"),
+    ("hopak-kernel", 2, "Kernel WireGuard backend over netlink"),
+    ("hopak-host", 2, "Linux addresses, routes, nftables, sysctls, resolvectl"),
+    ("hopak-engine", 2, "Userspace engine for iOS (GotaTun)"),
+    ("hopak-coord", 3, "Coordinator and its binary"),
+    ("hopak-ffi", 3, "C ABI for the iOS extension"),
+    ("hopak-sim", 3, "Deterministic simulator"),
+    ("bin/hopakd", 3, "The Linux agent"),
+    ("bin/hopak", 3, "The command line"),
 ]
 
 STATUS_LABEL = {
@@ -290,9 +290,9 @@ details summary{cursor:pointer;color:var(--text2)}
 # Everything here is read without root and without the network. Nothing personal is shown: no Apple ID, team ID,
 # device ID or address.
 
-HUB_UNITS = ("wgmeshd", "wgmesh-coord")
-HUB_LINKS = ("wgm0", "wgm-gw0")
-IPA = ROOT / "ios" / "xtool" / "WGMesh.ipa"
+HUB_UNITS = ("hopakd", "hopak-coord")
+HUB_LINKS = ("hpk0", "hpk-gw0")
+IPA = ROOT / "ios" / "xtool" / "Hopak.ipa"
 PATCHED_XTOOL = Path.home() / ".local" / "opt" / "xtool-wgmesh-1.24" / "xtool"
 XTOOL_LOGIN = Path.home() / ".config" / "xtool" / "data" / "XTLAuthToken"
 
@@ -380,17 +380,17 @@ def render_live(h: dict, i: dict) -> str:
             continue
         out.append(f"<tr><td><code>{e(link)}</code><div class='muted'>received {l['rx']:,} bytes, "
                    f"sent {l['tx']:,} bytes</div></td><td>{flag(True, 'up', '')}</td></tr>")
-    gw = h["links"].get("wgm-gw0")
+    gw = h["links"].get("hpk-gw0")
     if gw is not None:
         out.append("<tr><td>Stock app spoke has reached the hub</td><td>"
                    + flag(gw["rx_packets"] > 0, "packets arriving", "no packet yet") + "</td></tr>")
     out.append("</table><p class='muted'>Read from systemd and <code>/sys/class/net</code> without root. "
-               "Handshakes need <code>sudo wgmesh status</code>.</p></section>")
+               "Handshakes need <code>sudo hopak status</code>.</p></section>")
 
     out.append("<section><h2>iOS build, live</h2><table><tr><th>What</th><th>State</th></tr>")
     out.append(f"<tr><td>Patched xtool 1.24</td><td>{flag(i['xtool'], 'present', 'missing')}</td></tr>")
     out.append(f"<tr><td>xtool login</td><td>{flag(i['login'], 'saved', 'logged out')}</td></tr>")
-    out.append(f"<tr><td>Signed app (<code>ios/xtool/WGMesh.ipa</code>)</td><td>"
+    out.append(f"<tr><td>Signed app (<code>ios/xtool/Hopak.ipa</code>)</td><td>"
                + flag(i["ipa"] is not None, f"built {i['ipa']}" if i["ipa"] else "", "not built") + "</td></tr>")
     for b in i["bundles"]:
         if "error" in b:
@@ -431,9 +431,9 @@ def render(data: dict) -> str:
     ]
     out = [f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-           f"<title>wgmesh dashboard</title><style>{CSS}</style></head><body><main>",
+           f"<title>hopak dashboard</title><style>{CSS}</style></head><body><main>",
            "<nav class='tabs'><b>Status</b> · <a href='architecture.html'>Architecture overview</a></nav>",
-           "<h1>wgmesh project dashboard</h1>",
+           "<h1>hopak project dashboard</h1>",
            f"<p class='sub'>Generated {e(data['generated'])} from the repository on branch "
            f"<code>{e(g['branch'])}</code>. Hand-kept status last updated {e(st.get('updated', '?'))} "
            f"(<code>tools/status.toml</code>).</p>",
@@ -551,7 +551,7 @@ def render(data: dict) -> str:
 ARCH_DOC = ROOT / "docs" / "architecture.md"
 
 ARCH_TEMPLATE = """<!doctype html><html lang='en'><head><meta charset='utf-8'>
-<meta name='viewport' content='width=device-width,initial-scale=1'><title>wgmesh architecture</title>
+<meta name='viewport' content='width=device-width,initial-scale=1'><title>hopak architecture</title>
 <style>%(css)s
 article{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:24px 28px}
 article h1{font-size:24px}article h2{font-size:19px;margin:28px 0 10px;border-top:1px solid var(--border);padding-top:18px}

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Spoke mode: cross-compile the spoke engine for aarch64-apple-ios on Linux (no Xcode) and wrap the static
-# library in a hand-made XCFramework that ios/Package.swift can consume as the binary target CWgmeshSpoke
+# library in a hand-made XCFramework that ios/Package.swift can consume as the binary target CHopakSpoke
 # (DESIGN.md section 11.2, build steps 3 and 4; modelled on ios/rust-probe/build-ios.sh).
 #
-#   ios/CWgmeshSpoke.xcframework/            gitignored build product (*.xcframework/)
+#   ios/CHopakSpoke.xcframework/             gitignored build product (*.xcframework/)
 #     Info.plist                             CFBundlePackageType XFWK, one library: ios-arm64
-#     ios-arm64/libwgm_spoke.a               aarch64-apple-ios staticlib, release (LTO, panic = abort)
-#     ios-arm64/Headers/{wgm_spoke.h,module.modulemap}
+#     ios-arm64/libhpk_spoke.a               aarch64-apple-ios staticlib, release (LTO, panic = abort)
+#     ios-arm64/Headers/{hpk_spoke.h,module.modulemap}
 #
 # Usage: ios/spoke-engine/build-ios.sh        (idempotent)
 # Needs: rustup target add aarch64-apple-ios; swiftly's Swift 6.4 toolchain (clang, llvm-ar,
@@ -33,8 +33,8 @@ sdk="$bundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
 ld64="$bundle/toolset/bin/ld64.lld"
 target=aarch64-apple-ios
 var=aarch64_apple_ios
-lib="$CARGO_TARGET_DIR/$target/release/libwgm_spoke.a"
-xcf="$ios/CWgmeshSpoke.xcframework"
+lib="$CARGO_TARGET_DIR/$target/release/libhpk_spoke.a"
+xcf="$ios/CHopakSpoke.xcframework"
 jobs="${JOBS:-4}"
 
 step() { printf '\n==> %s\n' "$*"; }
@@ -77,21 +77,21 @@ grep -qE "platform (ios|2)$" <<<"$headers" || grep -qE 'cmd LC_VERSION_MIN_IPHON
 # llvm-nm exits non-zero for archive members without symbols; read its output, not its status.
 syms="$(llvm-nm --defined-only --extern-only "$lib" 2>/dev/null || true)"
 # Every function the header declares must be exported, and nothing else may carry our prefixes.
-declared="$(grep -oE '\bwgm_[a-z_]+\(' "$crate/include/wgm_spoke.h" | tr -d '(' | sort -u)"
-[[ -n "$declared" ]] || die "no functions found in include/wgm_spoke.h"
+declared="$(grep -oE '\bhpk_[a-z_]+\(' "$crate/include/hpk_spoke.h" | tr -d '(' | sort -u)"
+[[ -n "$declared" ]] || die "no functions found in include/hpk_spoke.h"
 for fn in $declared; do
-    grep -qE " T _$fn\$" <<<"$syms" || die "_$fn is declared in wgm_spoke.h but not exported"
+    grep -qE " T _$fn\$" <<<"$syms" || die "_$fn is declared in hpk_spoke.h but not exported"
 done
-exported="$(grep -oE ' T _wgm_[a-z_]+$' <<<"$syms" | sed 's/ T _//' | sort -u)"
-[[ "$exported" == "$declared" ]] || die "exported wgm_ symbols differ from the header: $(diff <(echo "$declared") <(echo "$exported") | tr '\n' ' ')"
+exported="$(grep -oE ' T _hpk_[a-z_]+$' <<<"$syms" | sed 's/ T _//' | sort -u)"
+[[ "$exported" == "$declared" ]] || die "exported hpk_ symbols differ from the header: $(diff <(echo "$declared") <(echo "$exported") | tr '\n' ' ')"
 echo "exported: $(tr '\n' ' ' <<<"$exported")"
 echo "ring ChaCha20 symbols: $(grep -cE 'ring_core_.*chacha20' <<<"$syms" || true)"
 
 step "Assemble $xcf by hand"
 rm -rf "$xcf"
 mkdir -p "$xcf/ios-arm64/Headers"
-cp "$lib" "$xcf/ios-arm64/libwgm_spoke.a"
-cp "$crate/include/wgm_spoke.h" "$crate/include/module.modulemap" "$xcf/ios-arm64/Headers/"
+cp "$lib" "$xcf/ios-arm64/libhpk_spoke.a"
+cp "$crate/include/hpk_spoke.h" "$crate/include/module.modulemap" "$xcf/ios-arm64/Headers/"
 cat >"$xcf/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -101,13 +101,13 @@ cat >"$xcf/Info.plist" <<'PLIST'
 	<array>
 		<dict>
 			<key>BinaryPath</key>
-			<string>libwgm_spoke.a</string>
+			<string>libhpk_spoke.a</string>
 			<key>HeadersPath</key>
 			<string>Headers</string>
 			<key>LibraryIdentifier</key>
 			<string>ios-arm64</string>
 			<key>LibraryPath</key>
-			<string>libwgm_spoke.a</string>
+			<string>libhpk_spoke.a</string>
 			<key>SupportedArchitectures</key>
 			<array>
 				<string>arm64</string>
@@ -124,5 +124,5 @@ cat >"$xcf/Info.plist" <<'PLIST'
 </plist>
 PLIST
 find "$xcf" -type f | sort | sed "s|^$ios/||"
-ls -l "$xcf/ios-arm64/libwgm_spoke.a"
+ls -l "$xcf/ios-arm64/libhpk_spoke.a"
 echo "done"

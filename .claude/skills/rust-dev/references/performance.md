@@ -57,6 +57,6 @@ Per packet in the engine (transports, nesting wrapper, filter, TCP limit), per i
 - Every dependency adds compile time for every agent and bytes to the extension's static library. Prefer std, and
   use `default-features = false`. `portmapper` stays an off-by-default feature because of what it pulls in
   (section 12.3).
-- `wgmesh-proto` is under every crate: a change there rebuilds the workspace. Keep heavy generic code out of it.
+- `hopak-proto` is under every crate: a change there rebuilds the workspace. Keep heavy generic code out of it.
 - The release profile is `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` and `strip = "symbols"`, so release
   builds are slow. Use `cargo check` or the gate for compile-only loops.

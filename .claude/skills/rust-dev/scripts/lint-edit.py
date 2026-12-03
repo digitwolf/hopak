@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Instant check of newly written Rust against the wgmesh lint wall and conventions.
+"""Instant check of newly written Rust against the hopak lint wall and conventions.
 
 Two modes:
   * Claude Code PostToolUse hook (JSON on stdin, for Edit, Write and MultiEdit): checks only the text the edit
@@ -21,9 +21,9 @@ ERR, NOTE = "error", "note"
 
 ROOT = (Path(__file__).resolve().parent / "../../../..").resolve()
 # Crates that never open a socket, read a clock, start a thread or task, or draw randomness.
-SANS_IO = {"wgmesh-proto", "wgmesh-trust", "wgmesh-policy", "wgmesh-core"}
+SANS_IO = {"hopak-proto", "hopak-trust", "hopak-policy", "hopak-core"}
 # The only crates that may hold unsafe code: the C ABI, and the two Linux adapters where a system call needs it.
-UNSAFE_OK = {"wgmesh-ffi", "wgmesh-host", "wgmesh-kernel"}
+UNSAFE_OK = {"hopak-ffi", "hopak-host", "hopak-kernel"}
 PACKAGE = re.compile(r"/(crates|bin)/([a-z0-9][a-z0-9_-]*)/(?=src/|tests/|benches/|examples/|fuzz/|build\.rs$)")
 # Files Cargo compiles as a crate of their own. `tests/common/mod.rs` is a module, so it does not match.
 CRATE_ROOT = re.compile(r"/(?:src/(?:lib|main)\.rs|build\.rs|(?:src/bin|tests|benches|examples)/[^/]+(?:/main)?\.rs)$")
@@ -79,11 +79,11 @@ def sans_io_crate(p: str) -> bool:
 
 
 def not_composition_root(p: str) -> bool:
-    """A Tokio runtime is built by a binary's `main`, or by wgmesh-ffi for the iOS engine, and by nothing else."""
-    return non_test(p) and not is_binary(p) and package(p)[1] != "wgmesh-ffi"
+    """A Tokio runtime is built by a binary's `main`, or by hopak-ffi for the iOS engine, and by nothing else."""
+    return non_test(p) and not is_binary(p) and package(p)[1] != "hopak-ffi"
 
 
-SANS_IO_WHY = "this crate is sans-IO (wgmesh-proto, -trust, -policy and -core are)"
+SANS_IO_WHY = "this crate is sans-IO (hopak-proto, -trust, -policy and -core are)"
 # An expression followed by `[`: a name, a tuple field, a call or another index. `[..]` cannot panic.
 INDEX = r"(?:\b\w+|[)\]])\[(?!\.\.\])"
 
@@ -123,7 +123,7 @@ CHECKS = [
     # Domain newtypes and secrets.
     (NOTE, r"\bpub\s+(?:const\s+)?(?:async\s+)?fn\s+(?!\w*bytes)\w+[^{;]*\[u8;\s*32\](?!.*\bSelf\b)", "a bare `[u8; 32]` in a public signature: if it is a key, a PSK or an id, take its newtype (`WgPublicKey`, `WgSecretKey`, `Psk`, `NodeId`, `MeshId`, `KeyId`), so two of them cannot be swapped", lib_src, True),
     # Tokio.
-    (NOTE, r"\bRuntime::new\s*\(|\bBuilder::new_(multi_thread|current_thread)\s*\(|#\[tokio::main\b", "a Tokio runtime is built only by a composition root (a binary's `main`, or wgmesh-ffi for the iOS engine): a library takes a `Handle`, or is sans-IO and needs none", not_composition_root, False),
+    (NOTE, r"\bRuntime::new\s*\(|\bBuilder::new_(multi_thread|current_thread)\s*\(|#\[tokio::main\b", "a Tokio runtime is built only by a composition root (a binary's `main`, or hopak-ffi for the iOS engine): a library takes a `Handle`, or is sans-IO and needs none", not_composition_root, False),
     (NOTE, r"\bunbounded_channel\b", "bound every queue and write down what happens when it is full", None, False),
     (NOTE, r"\btokio::spawn\s*\(|\btokio::task::spawn\s*\(", "`tokio::spawn` needs a runtime context (it panics without one), and a dropped JoinHandle hides panics and outlives shutdown: spawn through a `JoinSet` or a `Handle`, and keep the handle", None, True),
     # Toolchain: the gate runs the current stable (1.100) and the minimum is 1.95. Clippy's incompatible_msrv
@@ -175,7 +175,7 @@ def unsafe_findings(path: str, full_text: str, first_line: int, last_line: int):
         code = STRING.sub('""', line)
         in_crate = name is not None and name not in UNSAFE_OK and "/src/" in path
         if in_crate and re.search(r"\bunsafe\s*(\{|impl\b|fn\b|extern\b)", code):
-            out.append((i, ERR, f"`unsafe` in {name}, which carries `#![forbid(unsafe_code)]`: only wgmesh-ffi, and wgmesh-host and wgmesh-kernel with a written reason, hold unsafe code"))
+            out.append((i, ERR, f"`unsafe` in {name}, which carries `#![forbid(unsafe_code)]`: only hopak-ffi, and hopak-host and hopak-kernel with a written reason, hold unsafe code"))
         if re.search(r"\bunsafe\s*(\{|impl\b)", code):
             window = lines[max(0, i - 4): i]
             j = i - 2  # the comment block directly above, however long

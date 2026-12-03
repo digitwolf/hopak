@@ -1,0 +1,995 @@
+//! The command line of `hopak` (DESIGN.md sections 4.6, 9, 11.1 and 15.5), with `clap`.
+//!
+//! Secrets never come from the argument list, where the sudo log and `/proc` would show them (section 3.4):
+//! the passphrase of the authority key is read from the terminal without echo, or, for tests only, from a
+//! file that `--passphrase-file` names.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use hopak_proto::{Roles, WgPublicKey};
+
+use crate::policy::PlanHash;
+
+/// A day in seconds.
+pub const DAY: u64 = 86_400;
+
+/// The words a user meets, and where to start: shown under `hopak --help`.
+const GLOSSARY: &str = "\
+Words:
+  member   a computer that runs hopak, such as the hub at home
+  device   a phone, tablet or laptop that connects through the hub with the WireGuard app
+  roster   the signed list of members and devices; each change makes a new version
+
+Tips:
+  Start with `sudo hopak dash`: it shows everything and runs the changes for you.
+  Add your phone with `sudo hopak admin device add my-phone` and scan the QR code in the WireGuard app.
+  `sudo hopak doctor` checks what this computer needs: firewall, forwarding, IPv6.";
+
+/// What `admin device add` prints under its help.
+const DEVICE_ADD_TIPS: &str = "\
+Tips:
+  In the WireGuard app: tap +, then \"Create from QR code\", and scan the code this prints.
+  Away from home, your router must forward this hub's UDP port (51820 unless changed) to it.
+  The QR code is shown once and holds the device's private key: don't photograph or send it.
+  Before it expires: `hopak admin device renew NAME`; nothing changes on the device.
+  With --exit --dns ADDRESS it also reaches the internet through this hub (IPv4 only), and the hub sees
+  that traffic; `sudo hopak doctor` checks what this computer needs for it.";
+
+/// The command line of hopak, the managed WireGuard mesh.
+#[derive(Debug, Parser)]
+#[command(name = "hopak", version, about, after_help = GLOSSARY)]
+pub struct Cli {
+    /// Where the commands find the agent, the coordinator and the authority key.
+    #[command(flatten)]
+    pub paths: Paths,
+    /// The command.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The sockets and directories, settable so that tests and the namespace rig need no real `/run` or
+/// `/var/lib` (DESIGN.md section 11.1).
+#[derive(Debug, Clone, Args)]
+pub struct Paths {
+    /// The local agent's socket.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        default_value = "/run/hopak/agent.sock"
+    )]
+    pub agent_socket: PathBuf,
+    /// The coordinator's admin socket.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        default_value = "/run/hopak-coord/admin.sock"
+    )]
+    pub coord_socket: PathBuf,
+    /// The directory of the sealed authority key and `last-signed`.
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        default_value = "/var/lib/hopak-admin"
+    )]
+    pub admin_dir: PathBuf,
+}
+
+/// The commands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Show this computer's view of the mesh: its members, its devices and the roster.
+    Status {
+        /// Print the agent's status document as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check this computer for what its roles need: kernel, forwarding, ufw, nft, IPv6, LAN address.
+    Doctor,
+    /// Print how long the agent's steps take, and its counts, in Prometheus' text format: for a node
+    /// exporter's textfile collector, or a look by hand (as root, like `status`). Nothing listens.
+    Metrics,
+    /// Apply what `doctor` finds missing, after confirmation: ufw rules and a `NetworkManager` drop-in.
+    Setup(SetupArgs),
+    /// Join a mesh with a join token from `hopak admin invite` (as root, on the new node).
+    Join(JoinArgs),
+    /// A dashboard on the terminal: this computer, the members and devices, the doctor's checks, and the
+    /// admin commands one key away, with tips (as root, like `status`).
+    Dash(DashArgs),
+    /// Change the mesh: everything that is signed with the authority key. Without a command, the
+    /// dashboard opens with its menu of these commands.
+    Admin(AdminArgs),
+}
+
+/// `admin`: one of its commands, or none for the dashboard with its menu open.
+#[derive(Debug, Args)]
+pub struct AdminArgs {
+    /// The command; none opens `hopak dash` with its menu open.
+    #[command(subcommand)]
+    pub command: Option<AdminCommand>,
+}
+
+/// `dash`.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct DashArgs {
+    /// Seconds between two questions to the agent.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = DashArgs::INTERVAL_S,
+        value_parser = clap::value_parser!(u64).range(1..=60)
+    )]
+    pub interval: u64,
+}
+
+impl DashArgs {
+    /// The seconds between two questions to the agent unless `--interval` says otherwise.
+    pub const INTERVAL_S: u64 = 2;
+}
+
+impl Default for DashArgs {
+    /// The options of `hopak dash` without any given, as `hopak admin` opens it.
+    fn default() -> Self {
+        Self {
+            interval: Self::INTERVAL_S,
+        }
+    }
+}
+
+/// What `setup` applies.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct SetupArgs {
+    /// The ufw rules the node's roles need.
+    #[arg(long)]
+    pub ufw: bool,
+    /// The `NetworkManager` drop-in that leaves the hpk interfaces unmanaged.
+    #[arg(long)]
+    pub nm: bool,
+    /// Apply without asking. Without it, `setup` needs a terminal to ask on.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// The admin commands (DESIGN.md section 4.6). Each signs one roster in this process, hands it to the local
+/// agent first and then to the coordinator, and reports each step.
+#[derive(Debug, Subcommand)]
+pub enum AdminCommand {
+    /// Create a mesh with this computer as its hub: the authority key, protected by a passphrase you choose,
+    /// and roster 1.
+    Init(InitArgs),
+    /// Invite a computer that runs hopak to join as a member: print its join token for `hopak join`, and
+    /// wait for it to be used.
+    Invite(InviteArgs),
+    /// Confirm a computer that used its join token, once its fingerprint matches the one `hopak join`
+    /// printed: it becomes a member.
+    Confirm(ConfirmArgs),
+    /// Change members' entries in the roster.
+    #[command(subcommand)]
+    Node(NodeCommand),
+    /// Phones, tablets and laptops that connect through this hub with the WireGuard app, each from a QR
+    /// code (`spoke` in DESIGN.md, and still accepted here).
+    #[command(subcommand, name = "device", alias = "spoke")]
+    Spoke(SpokeCommand),
+    /// Remove members, devices and invites, for good: they can't connect any more, and their node ids are
+    /// never issued again. Withdrawing an invite voids its token and frees its name.
+    Revoke(RevokeArgs),
+    /// The access policy in the roster: run its tests, show what a new text changes, sign it.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+}
+
+/// `admin init`.
+#[derive(Debug, Clone, Args)]
+pub struct InitArgs {
+    /// The hub's name in the mesh.
+    #[arg(long, value_name = "NAME")]
+    pub name: String,
+    /// Where devices reach the hub from outside: a DNS name or public IP address, `host[:port]`; the port
+    /// is that of hpk-gw0 (51820) unless given.
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub endpoint: String,
+    /// Read the passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// The options every signing command shares.
+#[derive(Debug, Clone, Args)]
+pub struct SignArgs {
+    /// Sign even though the base may be stale: the roster lists other agent nodes, and the local agent has
+    /// received no Head from any of them since it started, or one of them announced a roster the base is
+    /// not (DESIGN.md section 4.6).
+    #[arg(long)]
+    pub force: bool,
+    /// Read the passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin invite` (DESIGN.md sections 3.3 and 3.4).
+#[derive(Debug, Clone, Args)]
+pub struct InviteArgs {
+    /// The new node's name in the mesh.
+    pub name: String,
+    /// A tag the new node's member entry carries; repeat for several.
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// A role the new node's member entry carries (coordinator, relay, gateway or witness); repeat for
+    /// several.
+    #[arg(long = "role", value_name = "ROLE")]
+    pub roles: Vec<RoleName>,
+    /// How long the token can be redeemed: minutes (`15m`) or hours (`2h`), at most a day.
+    #[arg(long, value_name = "DURATION", default_value = "15m")]
+    pub expires: InviteExpiry,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin confirm` (DESIGN.md section 3.4).
+#[derive(Debug, Clone, Args)]
+pub struct ConfirmArgs {
+    /// The name of the invite.
+    pub name: String,
+    /// The enrolment fingerprint `hopak join` printed, with or without its spaces, in any case: confirm
+    /// without asking if the redemption shows it, refuse if not.
+    #[arg(long, value_name = "FINGERPRINT")]
+    pub fingerprint: Option<String>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `join` (DESIGN.md section 3.4). The token is read from `--token-file`, from standard input when that is
+/// no terminal, or from a prompt without echo; never from the argument list, where the sudo log and `/proc`
+/// would show it.
+#[derive(Debug, Clone, Args)]
+pub struct JoinArgs {
+    /// Read the token from this file; one line end at its end is ignored.
+    #[arg(long, value_name = "FILE")]
+    pub token_file: Option<PathBuf>,
+    /// Return once the agent has started the enrolment, without waiting for the confirmation.
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+/// One role by its name, for `--role`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleName(pub Roles);
+
+impl FromStr for RoleName {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let role = match text {
+            "coordinator" => Roles::COORDINATOR,
+            "relay" => Roles::RELAY,
+            "gateway" => Roles::GATEWAY,
+            "witness" => Roles::WITNESS,
+            _ => {
+                return Err(format!(
+                    "{text:?} is no role: coordinator, relay, gateway or witness"
+                ));
+            }
+        };
+        Ok(Self(role))
+    }
+}
+
+/// How long an invite can be redeemed, counted from the moment its roster is signed (DESIGN.md section
+/// 3.3): 15 minutes unless the owner says otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InviteExpiry(u64);
+
+impl InviteExpiry {
+    /// The shortest: a minute.
+    pub const MIN_S: u64 = 60;
+    /// The longest: a day, as long as the coordinator keeps an unconfirmed redemption (section 3.4).
+    pub const MAX_S: u64 = DAY;
+
+    /// The duration in seconds.
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+}
+
+impl FromStr for InviteExpiry {
+    type Err = String;
+
+    /// A whole number of minutes (`15m`) or hours (`2h`), from a minute to a day.
+    fn from_str(text: &str) -> Result<Self, String> {
+        let refused = || format!("{text:?} is no duration: write minutes as 15m or hours as 2h");
+        let (number, unit) = text
+            .split_at_checked(text.len().saturating_sub(1))
+            .ok_or_else(refused)?;
+        let unit_s = match unit {
+            "m" => 60,
+            "h" => 3600,
+            _ => return Err(refused()),
+        };
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) || number.starts_with('0') {
+            return Err(refused());
+        }
+        let secs = number
+            .parse::<u64>()
+            .ok()
+            .and_then(|number| number.checked_mul(unit_s))
+            .filter(|secs| (Self::MIN_S..=Self::MAX_S).contains(secs))
+            .ok_or_else(|| format!("{text:?} is outside a minute to a day"))?;
+        Ok(Self(secs))
+    }
+}
+
+/// `admin node` (DESIGN.md section 4.6).
+#[derive(Debug, Subcommand)]
+pub enum NodeCommand {
+    /// Change a member's entry: for now the address a gateway's devices reach it at. Only what is given
+    /// changes; nothing is signed when it holds that value already.
+    Set(NodeSetArgs),
+}
+
+/// `admin node set`: each option is one field of the member's entry, and at least one is given. Roles, tags
+/// and static endpoints are not here yet (DESIGN.md section 4.6).
+#[derive(Debug, Clone, Args)]
+#[command(group(ArgGroup::new("change").required(true).multiple(true)))]
+pub struct NodeSetArgs {
+    /// The member's name.
+    pub name: String,
+    /// Where the gateway's devices reach it from outside: `host[:port]`, by default on the port of its
+    /// hpk-gw0. The host is a DNS name, an IPv4 address or an IPv6 address, in brackets when a port follows.
+    /// Devices added from now on get it; devices added before keep the address they were given.
+    #[arg(
+        long = "device-endpoint",
+        alias = "spoke-endpoint",
+        value_name = "HOST[:PORT]",
+        group = "change"
+    )]
+    pub spoke_endpoint: Option<String>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin device` (`admin spoke`): the stock app spokes of DESIGN.md section 9, called devices where a
+/// user reads them (decision-log row 136).
+#[derive(Debug, Subcommand)]
+pub enum SpokeCommand {
+    /// Add a phone, tablet or laptop: its keys are made here, and its configuration is shown once, as a QR
+    /// code to scan in the WireGuard app.
+    #[command(after_help = DEVICE_ADD_TIPS)]
+    Add(SpokeAddArgs),
+    /// Let a device connect for longer. It keeps its keys, so nothing changes on the device.
+    Renew(SpokeRenewArgs),
+    /// Remove a device for good: it can't connect any more, and its node id is never issued again.
+    Rm(SpokeRmArgs),
+    /// List the devices and when they expire.
+    Ls,
+    /// Let a device reach the internet through its hub, IPv4 only (`on --dns ADDRESS`), or stop it (`off`).
+    /// No new QR code: this prints the two lines to change in the device's WireGuard app.
+    Exit(SpokeExitArgs),
+}
+
+/// `admin device add`.
+#[derive(Debug, Clone, Args)]
+pub struct SpokeAddArgs {
+    /// A name for the device, such as `my-phone`.
+    pub name: String,
+    /// The device's public key, if the app made the key pair; without it the pair is made here, and its
+    /// private half is shown once, in the configuration.
+    #[arg(long, value_name = "KEY")]
+    pub pubkey: Option<WgPublicKey>,
+    /// How long the device may connect: a number of days (`180d`) or hours (`12h`), or `never`.
+    #[arg(long, value_name = "DURATION", default_value = "180d")]
+    pub expires: Expiry,
+    /// This hub's LAN address, for a second configuration to use at home when the router cannot reach its
+    /// own public address from inside (no hairpin): `address[:port]`.
+    #[arg(long, value_name = "ADDR")]
+    pub lan_endpoint: Option<String>,
+    /// Let the device reach the internet through this hub too, IPv4 only: its configuration then sends
+    /// all its traffic into the tunnel. Needs --dns.
+    #[arg(long, requires = "dns")]
+    pub exit: bool,
+    /// With --exit: a resolver the device asks for names, an IPv4 address the hub forwards to, such as a
+    /// public DNS service's; not one on the home network, which the exit does not reach. Repeat for up to 4.
+    #[arg(long = "dns", value_name = "ADDRESS", value_parser = resolver, requires = "exit")]
+    pub dns: Vec<Ipv4Addr>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin device exit` (DESIGN.md section 9.1, decision-log row 138): the grant of one device, and nothing
+/// else in the roster.
+#[derive(Debug, Clone, Args)]
+pub struct SpokeExitArgs {
+    /// The device's name.
+    pub name: String,
+    /// `on` lets the device reach the internet through its hub; `off` ends that.
+    #[arg(value_enum)]
+    pub state: ExitState,
+    /// With `on`: a resolver the device asks for names, an IPv4 address the hub forwards to, such as a
+    /// public DNS service's. Repeat for up to 4. `off` takes none.
+    #[arg(
+        long = "dns",
+        value_name = "ADDRESS",
+        value_parser = resolver,
+        required_if_eq("state", "on")
+    )]
+    pub dns: Vec<Ipv4Addr>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// Whether a device may reach the internet through its hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExitState {
+    /// It may: everything it sends goes through the hub.
+    On,
+    /// It reaches the mesh alone.
+    Off,
+}
+
+/// One `--dns` address: an IPv4 address, since the internet exit carries IPv4 alone (DESIGN.md section
+/// 9.1). Whether the exit forwards to it is checked with the others, before the passphrase is asked for.
+fn resolver(text: &str) -> Result<Ipv4Addr, String> {
+    if let Ok(address) = text.parse::<Ipv4Addr>() {
+        return Ok(address);
+    }
+    if text.parse::<Ipv6Addr>().is_ok() {
+        return Err(format!(
+            "{text} is an IPv6 address: the internet exit carries IPv4 alone, so the resolver needs an IPv4 \
+             address"
+        ));
+    }
+    Err(format!("{text:?} is no IPv4 address"))
+}
+
+/// `admin device renew`.
+#[derive(Debug, Clone, Args)]
+pub struct SpokeRenewArgs {
+    /// The device's name.
+    pub name: String,
+    /// The new expiry, from now.
+    #[arg(long, value_name = "DURATION", default_value = "180d")]
+    pub expires: Expiry,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin device rm`.
+#[derive(Debug, Clone, Args)]
+pub struct SpokeRmArgs {
+    /// The device's name.
+    pub name: String,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin revoke`.
+#[derive(Debug, Clone, Args)]
+pub struct RevokeArgs {
+    /// The names of the members, devices and invites to remove.
+    #[arg(required = true)]
+    pub names: Vec<String>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin policy` (DESIGN.md sections 4.6 and 8.2). Each command verifies the roster in force under the
+/// authority key. `check` and `plan` sign nothing and hand nothing on: they use the public key kept beside
+/// the sealed key and ask for no passphrase, but once in an admin directory that keeps none yet; `apply`
+/// unseals the key to sign.
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Run the `[[test]]` cases of a policy text, or of the roster in force, against the current roster.
+    /// Exit status 1 when an entry fails or the text cannot be used.
+    Check(PolicyCheckArgs),
+    /// Show what a policy text changes: the reachability difference against the roster in force, the result
+    /// of its tests, and the plan hash that `apply` must be given.
+    Plan(PolicyPlanArgs),
+    /// Sign the roster in force with a new policy text and nothing else changed, if the plan hash still
+    /// matches and every test of the text holds.
+    Apply(PolicyApplyArgs),
+}
+
+/// `admin policy check`.
+#[derive(Debug, Clone, Args)]
+pub struct PolicyCheckArgs {
+    /// The policy text to check, against the roster in force; without it, the roster's own policy.
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    /// Read the passphrase from this file instead of the terminal, when it is asked for: once, in an admin
+    /// directory that keeps no public key yet. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin policy plan`.
+#[derive(Debug, Clone, Args)]
+pub struct PolicyPlanArgs {
+    /// The new policy text.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+    /// Read the passphrase from this file instead of the terminal, when it is asked for: once, in an admin
+    /// directory that keeps no public key yet. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin policy apply`.
+#[derive(Debug, Clone, Args)]
+pub struct PolicyApplyArgs {
+    /// The new policy text, as `plan` read it.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+    /// The plan hash that `hopak admin policy plan FILE` printed: nothing is signed unless the roster in
+    /// force and the text still give it.
+    #[arg(long, value_name = "HASH")]
+    pub plan: PlanHash,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// When a spoke lapses, counted from the moment its roster is signed (DESIGN.md section 9.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+    /// After this many seconds.
+    After(u64),
+    /// Never; `status` flags such a spoke.
+    Never,
+}
+
+impl FromStr for Expiry {
+    type Err = String;
+
+    /// `never`, or a whole number of days (`180d`) or hours (`12h`), at least one hour and at most ten
+    /// years.
+    fn from_str(text: &str) -> Result<Self, String> {
+        if text == "never" {
+            return Ok(Self::Never);
+        }
+        let refused = || format!("{text:?} is no duration: write days as 180d, hours as 12h, or never");
+        let (number, unit) = text
+            .split_at_checked(text.len().saturating_sub(1))
+            .ok_or_else(refused)?;
+        let unit_s = match unit {
+            "d" => DAY,
+            "h" => 3600,
+            _ => return Err(refused()),
+        };
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) || number.starts_with('0') {
+            return Err(refused());
+        }
+        let secs = number
+            .parse::<u64>()
+            .ok()
+            .and_then(|number| number.checked_mul(unit_s))
+            .filter(|secs| (3600..=3650 * DAY).contains(secs))
+            .ok_or_else(|| format!("{text:?} is outside one hour to ten years"))?;
+        Ok(Self::After(secs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("hopak").chain(args.iter().copied()))
+    }
+
+    /// The admin command of a command line that has one.
+    fn admin(command: Command) -> AdminCommand {
+        match command {
+            Command::Admin(AdminArgs { command: Some(admin) }) => admin,
+            other => panic!("no admin command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn admin_without_a_command_opens_the_dashboard_and_every_command_still_parses() {
+        let cli = parse(&["admin"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Admin(AdminArgs { command: None })),
+            "{:?}",
+            cli.command
+        );
+        let cli = parse(&["--agent-socket", "/tmp/a.sock", "admin"]).unwrap();
+        assert_eq!(cli.paths.agent_socket, PathBuf::from("/tmp/a.sock"));
+        let rm = admin(parse(&["admin", "device", "rm", "phone"]).unwrap().command);
+        assert!(matches!(rm, AdminCommand::Spoke(SpokeCommand::Rm(rm)) if rm.name == "phone"));
+        assert!(
+            parse(&["admin", "nothing"]).is_err(),
+            "an unknown command is still refused"
+        );
+        assert_eq!(DashArgs::default().interval, 2);
+        let Command::Dash(dash) = parse(&["dash"]).unwrap().command else {
+            panic!("dash");
+        };
+        assert_eq!(dash.interval, DashArgs::default().interval);
+    }
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    /// Decision-log row 136: the help says "device", and the word of DESIGN.md still works.
+    #[test]
+    fn devices_are_called_devices_and_the_old_words_still_parse() {
+        for word in ["device", "spoke"] {
+            let cli = parse(&["admin", word, "renew", "phone"]).unwrap();
+            assert!(
+                matches!(admin(cli.command), AdminCommand::Spoke(SpokeCommand::Renew(_))),
+                "{word}"
+            );
+        }
+        for option in ["--device-endpoint", "--spoke-endpoint"] {
+            let cli = parse(&["admin", "node", "set", "hub", option, "192.0.2.1:51820"]).unwrap();
+            let AdminCommand::Node(NodeCommand::Set(set)) = admin(cli.command) else {
+                panic!("node set");
+            };
+            assert_eq!(set.spoke_endpoint.as_deref(), Some("192.0.2.1:51820"), "{option}");
+        }
+        let mut cli = Cli::command();
+        let admin = cli.find_subcommand_mut("admin").unwrap();
+        let help = admin.render_help().to_string();
+        assert!(help.contains("  device "), "{help}");
+        assert!(!help.contains("spoke "), "{help}");
+        let set = admin
+            .find_subcommand_mut("node")
+            .and_then(|node| node.find_subcommand_mut("set"))
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(
+            set.contains("--device-endpoint") && !set.contains("--spoke-endpoint"),
+            "{set}"
+        );
+        let add = admin
+            .find_subcommand_mut("device")
+            .and_then(|device| device.find_subcommand_mut("add"))
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(add.contains("Create from QR code"), "{add}");
+    }
+
+    #[test]
+    fn durations_are_days_hours_or_never() {
+        assert_eq!("180d".parse(), Ok(Expiry::After(180 * DAY)));
+        assert_eq!("12h".parse(), Ok(Expiry::After(12 * 3600)));
+        assert_eq!("never".parse(), Ok(Expiry::Never));
+        for bad in ["", "d", "0d", "07d", "1m", "-1d", "1.5d", "3651d", "1 d", "Never"] {
+            assert!(bad.parse::<Expiry>().is_err(), "{bad:?}");
+        }
+        assert_eq!("1h".parse(), Ok(Expiry::After(3600)));
+        assert_eq!("3650d".parse(), Ok(Expiry::After(3650 * DAY)));
+    }
+
+    #[test]
+    fn invite_durations_are_minutes_or_hours_up_to_a_day() {
+        assert_eq!("15m".parse::<InviteExpiry>().map(InviteExpiry::secs), Ok(900));
+        assert_eq!("2h".parse::<InviteExpiry>().map(InviteExpiry::secs), Ok(7200));
+        assert_eq!("1m".parse::<InviteExpiry>().map(InviteExpiry::secs), Ok(60));
+        assert_eq!("24h".parse::<InviteExpiry>().map(InviteExpiry::secs), Ok(DAY));
+        for bad in [
+            "", "m", "0m", "015m", "25h", "1441m", "1d", "never", "15", "-1m", "1.5h",
+        ] {
+            assert!(bad.parse::<InviteExpiry>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn invite_confirm_and_join_take_their_options() {
+        let cli = parse(&[
+            "admin",
+            "invite",
+            "box2",
+            "--tag",
+            "server",
+            "--tag",
+            "lab",
+            "--role",
+            "relay",
+            "--expires",
+            "30m",
+        ])
+        .unwrap();
+        let AdminCommand::Invite(invite) = admin(cli.command) else {
+            panic!("invite");
+        };
+        assert_eq!(invite.name, "box2");
+        assert_eq!(invite.tags, ["server", "lab"]);
+        assert_eq!(invite.roles, [RoleName(Roles::RELAY)]);
+        assert_eq!(invite.expires.secs(), 1800);
+        let cli = parse(&["admin", "invite", "box2"]).unwrap();
+        let AdminCommand::Invite(invite) = admin(cli.command) else {
+            panic!("invite");
+        };
+        assert_eq!(invite.expires.secs(), 900, "15 minutes by default");
+        assert!(invite.tags.is_empty() && invite.roles.is_empty());
+        assert!(parse(&["admin", "invite", "box2", "--role", "king"]).is_err());
+
+        let cli = parse(&[
+            "admin",
+            "confirm",
+            "box2",
+            "--fingerprint",
+            "ABCD EFGH",
+            "--force",
+        ])
+        .unwrap();
+        let AdminCommand::Confirm(confirm) = admin(cli.command) else {
+            panic!("confirm");
+        };
+        assert_eq!(confirm.fingerprint.as_deref(), Some("ABCD EFGH"));
+        assert!(confirm.sign.force);
+
+        let cli = parse(&["join", "--token-file", "/tmp/t", "--no-wait"]).unwrap();
+        let Command::Join(join) = cli.command else {
+            panic!("join");
+        };
+        assert_eq!(join.token_file, Some(PathBuf::from("/tmp/t")));
+        assert!(join.no_wait);
+        // The token never comes from the argument list.
+        assert!(parse(&["join", "hpk1.AAAA"]).is_err());
+        assert!(parse(&["join", "--token", "hpk1.AAAA"]).is_err());
+    }
+
+    #[test]
+    fn spoke_add_takes_its_options_and_defaults() {
+        let cli = parse(&["admin", "spoke", "add", "phone-stock"]).unwrap();
+        let AdminCommand::Spoke(SpokeCommand::Add(add)) = admin(cli.command) else {
+            panic!("spoke add");
+        };
+        assert_eq!(add.name, "phone-stock");
+        assert_eq!(add.expires, Expiry::After(180 * DAY));
+        assert_eq!(add.pubkey, None);
+        assert_eq!(add.lan_endpoint, None);
+        assert!(!add.exit && add.dns.is_empty());
+        assert!(!add.sign.force);
+        assert_eq!(cli.paths.agent_socket, PathBuf::from("/run/hopak/agent.sock"));
+
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let cli = parse(&[
+            "--agent-socket",
+            "/tmp/a.sock",
+            "admin",
+            "spoke",
+            "add",
+            "tablet",
+            "--pubkey",
+            key,
+            "--expires",
+            "never",
+            "--lan-endpoint",
+            "192.0.2.10",
+            "--force",
+        ])
+        .unwrap();
+        let AdminCommand::Spoke(SpokeCommand::Add(add)) = admin(cli.command) else {
+            panic!("spoke add");
+        };
+        assert_eq!(add.pubkey.map(|key| key.to_string()).as_deref(), Some(key));
+        assert_eq!(add.expires, Expiry::Never);
+        assert_eq!(add.lan_endpoint.as_deref(), Some("192.0.2.10"));
+        assert!(add.sign.force);
+        assert_eq!(cli.paths.agent_socket, PathBuf::from("/tmp/a.sock"));
+    }
+
+    /// The internet exit (DESIGN.md section 9.1, decision-log row 138): `--exit` and `--dns` come together,
+    /// each `--dns` is an IPv4 address, and `device exit NAME on` wants one.
+    #[test]
+    fn the_exit_takes_its_resolvers_and_neither_option_comes_alone() {
+        let add = |extra: &[&str]| {
+            let args = [&["admin", "device", "add", "phone"], extra].concat();
+            parse(&args).map(|cli| match admin(cli.command) {
+                AdminCommand::Spoke(SpokeCommand::Add(add)) => add,
+                other => panic!("device add: {other:?}"),
+            })
+        };
+        let plain = add(&[]).unwrap();
+        assert!(!plain.exit && plain.dns.is_empty(), "{plain:?}");
+        let exit = add(&["--exit", "--dns", "198.51.100.53", "--dns", "192.0.2.53"]).unwrap();
+        assert!(exit.exit, "{exit:?}");
+        assert_eq!(
+            exit.dns,
+            [Ipv4Addr::new(198, 51, 100, 53), Ipv4Addr::new(192, 0, 2, 53)]
+        );
+        for alone in [&["--exit"][..], &["--dns", "198.51.100.53"]] {
+            let err = add(alone).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{alone:?}: {err}"
+            );
+        }
+        let err = add(&["--exit", "--dns", "2001:db8::53"]).unwrap_err().to_string();
+        assert!(err.contains("2001:db8::53 is an IPv6 address"), "{err}");
+        let err = add(&["--exit", "--dns", "resolver.example.net"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("\"resolver.example.net\" is no IPv4 address"),
+            "{err}"
+        );
+
+        for word in ["device", "spoke"] {
+            let cli = parse(&[
+                "admin",
+                word,
+                "exit",
+                "phone",
+                "on",
+                "--dns",
+                "192.0.2.53",
+                "--force",
+            ])
+            .unwrap();
+            let AdminCommand::Spoke(SpokeCommand::Exit(on)) = admin(cli.command) else {
+                panic!("{word} exit");
+            };
+            assert_eq!(on.name, "phone");
+            assert_eq!(on.state, ExitState::On);
+            assert_eq!(on.dns, [Ipv4Addr::new(192, 0, 2, 53)]);
+            assert!(on.sign.force);
+        }
+        let cli = parse(&["admin", "device", "exit", "phone", "off"]).unwrap();
+        let AdminCommand::Spoke(SpokeCommand::Exit(off)) = admin(cli.command) else {
+            panic!("device exit off");
+        };
+        assert_eq!(off.state, ExitState::Off);
+        assert!(off.dns.is_empty() && !off.sign.force, "{off:?}");
+        let err = parse(&["admin", "device", "exit", "phone", "on"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{err}"
+        );
+        for bad in [
+            &["admin", "device", "exit", "phone"][..],
+            &["admin", "device", "exit", "phone", "yes"],
+            &["admin", "device", "exit", "on", "--dns", "192.0.2.53"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        // clap cannot refuse an option for one value of another argument: `off --dns` parses, and the command
+        // refuses it before the passphrase is asked for (`admin::spoke_exit`).
+        let cli = parse(&["admin", "device", "exit", "phone", "off", "--dns", "192.0.2.53"]).unwrap();
+        assert!(matches!(
+            admin(cli.command),
+            AdminCommand::Spoke(SpokeCommand::Exit(_))
+        ));
+
+        let mut cli = Cli::command();
+        let device = cli
+            .find_subcommand_mut("admin")
+            .and_then(|admin| admin.find_subcommand_mut("device"))
+            .unwrap();
+        let help = device.render_help().to_string();
+        assert!(help.contains("  exit "), "{help}");
+        let add = device
+            .find_subcommand_mut("add")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(add.contains("--exit") && add.contains("--dns <ADDRESS>"), "{add}");
+        assert!(add.contains("With --exit --dns ADDRESS"), "{add}");
+    }
+
+    #[test]
+    fn policy_commands_take_a_file_and_apply_a_plan_hash() {
+        let cli = parse(&["admin", "policy", "check"]).unwrap();
+        let AdminCommand::Policy(PolicyCommand::Check(check)) = admin(cli.command) else {
+            panic!("policy check");
+        };
+        assert_eq!(check.file, None);
+        let cli = parse(&["admin", "policy", "plan", "policy.toml"]).unwrap();
+        let AdminCommand::Policy(PolicyCommand::Plan(plan)) = admin(cli.command) else {
+            panic!("policy plan");
+        };
+        assert_eq!(plan.file, PathBuf::from("policy.toml"));
+        assert!(parse(&["admin", "policy", "plan"]).is_err(), "plan wants a file");
+
+        let hash = "AB".repeat(32);
+        let cli = parse(&[
+            "admin",
+            "policy",
+            "apply",
+            "policy.toml",
+            "--plan",
+            &hash,
+            "--force",
+        ])
+        .unwrap();
+        let AdminCommand::Policy(PolicyCommand::Apply(apply)) = admin(cli.command) else {
+            panic!("policy apply");
+        };
+        assert_eq!(apply.plan.to_string(), hash);
+        assert!(apply.sign.force);
+        // A plan hash is required, and is 64 hexadecimal digits.
+        assert!(parse(&["admin", "policy", "apply", "policy.toml"]).is_err());
+        let short = "AB".repeat(31);
+        assert!(parse(&["admin", "policy", "apply", "policy.toml", "--plan", &short]).is_err());
+    }
+
+    #[test]
+    fn node_set_takes_a_name_and_at_least_one_change() {
+        let cli = parse(&[
+            "admin",
+            "node",
+            "set",
+            "hub",
+            "--spoke-endpoint",
+            "hub.example.org:51820",
+            "--force",
+        ])
+        .unwrap();
+        let AdminCommand::Node(NodeCommand::Set(set)) = admin(cli.command) else {
+            panic!("node set");
+        };
+        assert_eq!(set.name, "hub");
+        assert_eq!(set.spoke_endpoint.as_deref(), Some("hub.example.org:51820"));
+        assert!(set.sign.force);
+        // A change that changes nothing is a usage error, and so is a missing name or value.
+        assert!(parse(&["admin", "node", "set", "hub"]).is_err());
+        assert!(parse(&["admin", "node", "set", "--spoke-endpoint", "192.0.2.1"]).is_err());
+        assert!(parse(&["admin", "node", "set", "hub", "--spoke-endpoint"]).is_err());
+    }
+
+    #[test]
+    fn a_malformed_key_or_a_missing_name_is_refused() {
+        assert!(parse(&["admin", "spoke", "add", "x", "--pubkey", "not-a-key"]).is_err());
+        assert!(parse(&["admin", "spoke", "add"]).is_err());
+        assert!(parse(&["admin", "revoke"]).is_err());
+        assert!(parse(&["admin", "init", "--name", "hub"]).is_err());
+        let cli = parse(&["admin", "revoke", "phone", "phone-stock"]).unwrap();
+        let AdminCommand::Revoke(revoke) = admin(cli.command) else {
+            panic!("revoke");
+        };
+        assert_eq!(revoke.names, ["phone", "phone-stock"]);
+    }
+
+    /// Every argument id of a command and its subcommands, with the command's name.
+    fn arguments(command: &clap::Command) -> Vec<(String, String)> {
+        let own = command
+            .get_arguments()
+            .map(|arg| (command.get_name().to_owned(), arg.get_id().to_string()));
+        let nested = command.get_subcommands().flat_map(arguments);
+        own.chain(nested).collect()
+    }
+
+    #[test]
+    fn no_option_takes_a_passphrase_or_a_key_secret() {
+        let all = arguments(&Cli::command());
+        assert!(
+            all.iter().any(|(name, arg)| name == "add" && arg == "pubkey"),
+            "{all:?}"
+        );
+        for (name, arg) in &all {
+            let passphrase = arg.contains("passphrase") && !arg.ends_with("_file");
+            assert!(!passphrase, "{name}: {arg}");
+            assert!(!arg.contains("private") && !arg.contains("psk"), "{name}: {arg}");
+            let token = arg.contains("token") && arg != "token_file";
+            assert!(!token, "{name}: {arg}");
+        }
+        let help = Cli::command().render_long_help().to_string();
+        assert!(
+            !help.contains("passphrase-file"),
+            "the test-only option is hidden"
+        );
+    }
+}

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The dependency rule of the wgmesh workspace, checked on the crate graph (DESIGN.md section 12.1).
+"""The dependency rule of the hopak workspace, checked on the crate graph (DESIGN.md section 12.1).
 
 Every workspace package has a ring, 0 being the innermost. The rules, each checked on normal dependencies only
 (dev-dependencies and build-dependencies are not architecture; Cargo already forbids cycles):
 
-  1. A dependency on another wgmesh crate points to the same ring or to an inner one.
-  2. Inside ring 0 only two edges exist: wgmesh-trust -> wgmesh-proto and wgmesh-policy -> wgmesh-proto.
+  1. A dependency on another hopak crate points to the same ring or to an inner one.
+  2. Inside ring 0 only two edges exist: hopak-trust -> hopak-proto and hopak-policy -> hopak-proto.
   3. Rings 0 and 1 are sans-IO. They link no async runtime and no crate that opens sockets, starts threads or
      draws randomness from the operating system. Other framework crates are linked from the ring that owns them
      outwards (FRAMEWORKS), and some features have a lowest ring of their own (FEATURES).
@@ -29,18 +29,18 @@ from pathlib import Path
 
 RING = {
     # 0 kernel: wire formats, signed state, policy. Pure functions of their inputs.
-    "wgmesh-proto": 0, "wgmesh-trust": 0, "wgmesh-policy": 0,
+    "hopak-proto": 0, "hopak-trust": 0, "hopak-policy": 0,
     # 1 use cases and their ports: the sans-IO core.
-    "wgmesh-core": 1,
+    "hopak-core": 1,
     # 2 adapters that own a platform or a framework: netlink, the Linux host, the userspace engine.
-    "wgmesh-kernel": 2, "wgmesh-host": 2, "wgmesh-engine": 2,
+    "hopak-kernel": 2, "hopak-host": 2, "hopak-engine": 2,
     # 3 composition and delivery: the coordinator, the C ABI, the simulator and the binaries.
-    "wgmesh-coord": 3, "wgmesh-ffi": 3, "wgmesh-sim": 3, "wgmeshd": 3, "wgmesh": 3,
+    "hopak-coord": 3, "hopak-ffi": 3, "hopak-sim": 3, "hopakd": 3, "hopak": 3,
 }
 NAMES = {0: "pure kernel", 1: "sans-IO core", 2: "adapter", 3: "composition/delivery"}
 
 # Rings whose internal edges are listed one by one; in any other ring a same-ring dependency is allowed.
-SAME_RING = {0: {("wgmesh-trust", "wgmesh-proto"), ("wgmesh-policy", "wgmesh-proto")}}
+SAME_RING = {0: {("hopak-trust", "hopak-proto"), ("hopak-policy", "hopak-proto")}}
 
 # Lowest ring allowed to link each crate directly.
 FRAMEWORKS = {
@@ -62,8 +62,8 @@ FEATURES = {
     ("rand_core", "os_rng"): 2, ("rand_core", "getrandom"): 2,
 }
 # The engine and the C ABI are built for Apple targets, where the netlink crates do not build.
-APPLE = {"wgmesh-engine", "wgmesh-ffi"}
-LINUX_ONLY = {"wgmesh-kernel", "wgmesh-host", "netlink-packet-wireguard", "nl-wireguard", "rtnetlink"}
+APPLE = {"hopak-engine", "hopak-ffi"}
+LINUX_ONLY = {"hopak-kernel", "hopak-host", "netlink-packet-wireguard", "nl-wireguard", "rtnetlink"}
 
 # Rings whose crates are sans-IO, and what each one's clippy.toml must forbid: std is no dependency, so the
 # graph cannot show these calls. Key: the clippy.toml list that holds the paths.

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-wgmesh: a managed WireGuard mesh VPN in Rust that connects Linux and iOS devices. `DESIGN.md` is the source of
+Hopak: a managed WireGuard mesh VPN in Rust that connects Linux and iOS devices. `DESIGN.md` is the source of
 truth; `docs/architecture.md` is a short overview of it, with diagrams and pointers into its sections.
 
 Milestone 1 (DESIGN.md section 16.2) is written: a coordinator, a Linux agent that drives kernel WireGuard and the
@@ -27,8 +27,8 @@ section 13, which also lists where the documents and the code disagree. They go 
 - `designs/`: the four proposals and three judge critiques the design was merged from. Historical; do not edit.
 - `interim-star/`: shell scripts for a plain kernel-WireGuard star (hub plus stock-app spokes) that carries the phone until milestone 1.
 - `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`: the workspace, its lint wall and its licence policy.
-- `crates/`: the library crates: the four sans-IO crates, `wgmesh-kernel`, `wgmesh-host` and `wgmesh-coord`. `wgmesh-proto`, `wgmesh-trust` and `wgmesh-policy` each have a `fuzz/` package outside the workspace.
-- `bin/`: the agent `wgmeshd` (with a `fuzz/` package and its unit file) and the command line `wgmesh`.
+- `crates/`: the library crates: the four sans-IO crates, `hopak-kernel`, `hopak-host` and `hopak-coord`. `hopak-proto`, `hopak-trust` and `hopak-policy` each have a `fuzz/` package outside the workspace.
+- `bin/`: the agent `hopakd` (with a `fuzz/` package and its unit file) and the command line `hopak`.
 - `tests/m1-netns.sh`: milestone 1's exit criteria 1 to 4 inside `unshare -Urn`; not part of the gate.
 - `ios/`: the iOS app and packet-tunnel extension (see iOS below).
 - `spikes/s2-nested/`: spike S2's harness (Python standard library, in unprivileged namespaces). Findings in `RESULTS.md`, raw output in `results/`.
@@ -41,42 +41,42 @@ The rest of the planned workspace (the other crates, `tests/netns`) is described
 ## Architecture
 
 The crates form four rings (DESIGN.md section 12.1, `docs/architecture.md` section 11). A dependency on another
-wgmesh crate points to the same ring or an inner one; `check-layers.py` enforces this as a gate step.
+Hopak crate points to the same ring or an inner one; `check-layers.py` enforces this as a gate step.
 
 | Ring | Crates | Holds |
 |---|---|---|
-| 0, pure kernel | `wgmesh-proto`, `wgmesh-trust`, `wgmesh-policy` | wire schemas and bounded codecs; keys, signatures, sealed files and `TrustState`; the policy compiler. `trust` and `policy` depend on `proto` only. |
-| 1, sans-IO core | `wgmesh-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync` |
-| 2, adapters | `wgmesh-kernel`, `wgmesh-host` | kernel WireGuard over its own generic netlink socket; links, addresses, routes, nftables, doctor |
-| 3, composition | `wgmesh-coord`, `wgmeshd`, `wgmesh` | the coordinator, the agent, the command line |
+| 0, pure kernel | `hopak-proto`, `hopak-trust`, `hopak-policy` | wire schemas and bounded codecs; keys, signatures, sealed files and `TrustState`; the policy compiler. `trust` and `policy` depend on `proto` only. |
+| 1, sans-IO core | `hopak-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync` |
+| 2, adapters | `hopak-kernel`, `hopak-host` | kernel WireGuard over its own generic netlink socket; links, addresses, routes, nftables, doctor |
+| 3, composition | `hopak-coord`, `hopakd`, `hopak` | the coordinator, the agent, the command line |
 
 - Rings 0 and 1 are sans-IO: no runtime, clock, socket, file, thread or OS randomness. Time and seeds are parameters
   (`step(now, Event) -> Vec<Action>`) and output order is deterministic, so one core serves Linux, iOS and the
   planned simulator. Each of the four crates has its own `clippy.toml` that forbids std's clocks, sockets, files and
   threads. It replaces the root `clippy.toml`, so a change to `doc-valid-idents` there is repeated in all four (the
   gate fails when the copies differ).
-- Ports live in `wgmesh-core` and their implementations in the adapters, used as generics (`B: WgBackend`).
+- Ports live in `hopak-core` and their implementations in the adapters, used as generics (`B: WgBackend`).
 - A new workspace crate needs a ring in `RING` of `.claude/skills/rust-dev/scripts/check-layers.py`, an entry in
   `[workspace.dependencies]`, and its source files in the same change.
-- `wgmesh-coord` uses `proto` and `trust`, not `core`: it stores and distributes signed objects and holds no private
-  key. Its daemon is a bin target of that crate, with its unit in `crates/wgmesh-coord/systemd/`. `wgmesh` links
-  the agent crate `wgmeshd` as a library.
-- At run time `wgmesh admin` is the only process that loads the sealed authority key. It reaches the agent over
-  `agent.sock` and the coordinator over `admin.sock`. The agent (root, two capabilities) owns `wgm0` (the mesh),
-  `wgm-gw0` (stock-app spokes) and the `inet wgmesh` nftables table. The coordinator runs unprivileged, on Unix
+- `hopak-coord` uses `proto` and `trust`, not `core`: it stores and distributes signed objects and holds no private
+  key. Its daemon is a bin target of that crate, with its unit in `crates/hopak-coord/systemd/`. `hopak` links
+  the agent crate `hopakd` as a library.
+- At run time `hopak admin` is the only process that loads the sealed authority key. It reaches the agent over
+  `agent.sock` and the coordinator over `admin.sock`. The agent (root, two capabilities) owns `hpk0` (the mesh),
+  `hpk-gw0` (stock-app spokes) and the `inet hopak` nftables table. The coordinator runs unprivileged, on Unix
   sockets only. Signed objects are verified before they are decoded, and stored and forwarded as received.
-- `crates/wgmesh-proto/build.rs` generates the protobuf types from `crates/wgmesh-proto/proto/` with prost-build, so
+- `crates/hopak-proto/build.rs` generates the protobuf types from `crates/hopak-proto/proto/` with prost-build, so
   building needs `protoc`.
 - The gate does not build the `fuzz/` packages. Nightly, cargo-fuzz and Miri are not installed here (ISSUES #4), so
   no fuzz or Miri run has happened; say so rather than claim one.
 
 ## iOS
 
-`ios/` is a SwiftPM package: the UIKit app `WGMesh` (no SwiftUI: its macros need a macOS-only plugin), the
-packet-tunnel extension `WGMeshTunnel` and the shared `WGMeshShared`. `ios/rust-probe` is spike S4's Rust static
+`ios/` is a SwiftPM package: the UIKit app `Hopak` (no SwiftUI: its macros need a macOS-only plugin), the
+packet-tunnel extension `HopakTunnel` and the shared `HopakShared`. `ios/rust-probe` is spike S4's Rust static
 library, a Cargo project of its own outside the workspace and the gate; the engine's library replaces it in M4.
 
-- Build the probe with `ios/rust-probe/build-ios.sh` (aarch64-apple-ios, packed into the gitignored `ios/CWgmeshProbe.xcframework`), then the app with `ios/scripts/deploy.sh build --sign --ipa`. Without arguments `deploy.sh` also installs and launches it on the USB-connected iPhone.
+- Build the probe with `ios/rust-probe/build-ios.sh` (aarch64-apple-ios, packed into the gitignored `ios/CHopakProbe.xcframework`), then the app with `ios/scripts/deploy.sh build --sign --ipa`. Without arguments `deploy.sh` also installs and launches it on the USB-connected iPhone.
 - Always go through `deploy.sh`: it uses the patched xtool (the Network Extension entitlement) and a shim that forces SwiftPM's native build system. Stock xtool cannot sign this app.
 - xtool rewrites the bundle IDs and App Groups when it signs (`XTL-<team id>.…`). Code reads them at run time; never write the rewritten forms into this repository.
 
@@ -117,8 +117,8 @@ cargo check -p <crate>                                       # fast loop while e
 cargo test -p <crate> --test <file> <name>                   # one integration test file (tests/<file>.rs), filtered by name
 cargo test -p <crate> --lib <name>                           # unit tests, filtered by name
 python3 .claude/skills/rust-dev/scripts/lint-edit.py <files> # the lint wall's quick check on edited files (the rust-dev agent's hook)
-crates/wgmesh-kernel/tests/run-netns.sh [<test>]             # backend contract C1 to C5 on real kernel WireGuard, in unshare -Urn
-crates/wgmesh-host/netns-test.sh                             # the host adapter's tests, each in its own unshare -Urn
+crates/hopak-kernel/tests/run-netns.sh [<test>]              # backend contract C1 to C5 on real kernel WireGuard, in unshare -Urn
+crates/hopak-host/netns-test.sh                              # the host adapter's tests, each in its own unshare -Urn
 tests/m1-netns.sh                                            # M1 exit criteria 1 to 4 end to end; KEEP=1 keeps the work directory
 bash -n interim-star/setup-wg.sh interim-star/add-peer.sh    # syntax check after editing the scripts
 python3 tools/dashboard.py [--gate | --serve]                # writes the status page to target/dashboard/index.html

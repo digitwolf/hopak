@@ -38,11 +38,11 @@ hub_v6=$(grep '^AllowedIPs' "$rig_logs/phone.conf" | sed 's/.*, //; s#::/64#::1#
 on phone sh -c 'umask 077; cat >/root/phone.conf' <"$rig_logs/phone.conf"
 rm -f "$rig_logs/phone.conf"
 on phone stock-phone /root/phone.conf 51900 >"$rig_logs/phone.plan"
-on phone ip link set wgm0 up
+on phone ip link set hpk0 up
 while read -r what value; do
     case $what in
-        address) on phone ip addr add "$value" dev wgm0 </dev/null ;;
-        route) on phone ip route add "$value" dev wgm0 </dev/null ;;
+        address) on phone ip addr add "$value" dev hpk0 </dev/null ;;
+        route) on phone ip route add "$value" dev hpk0 </dev/null ;;
     esac
 done <"$rig_logs/phone.plan"
 
@@ -58,19 +58,19 @@ fi
 on phone ping -i 0.2 -c 40 -W 1 "$hub_v4" >"$rig_logs/ping2.out" 2>&1 &
 ping_pid=$!
 sleep 2
-kill9 hub wgmeshd
-kill9 hub wgmesh-coord
+kill9 hub hopakd
+kill9 hub hopak-coord
 wait "$ping_pid" || true
 loss=$(sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' "$rig_logs/ping2.out")
-if [ "$loss" = 0 ] && ! on hub pgrep -x wgmeshd >/dev/null; then
+if [ "$loss" = 0 ] && ! on hub pgrep -x hopakd >/dev/null; then
     pass "criterion 2a: kill -9 of agent and coordinator 2 s into a 40-packet ping: $(tail -n 2 "$rig_logs/ping2.out" | head -n 1)"
 else
     fail "criterion 2a: loss $loss% across kill -9: $(tail -n 2 "$rig_logs/ping2.out" | head -n 1)"
 fi
 
-on hub ip link del wgm0
-on hub ip link del wgm-gw0
-on hub nft delete table inet wgmesh
+on hub ip link del hpk0
+on hub ip link del hpk-gw0
+on hub nft delete table inet hopak
 if on phone ping -c 1 -W 1 "$hub_v4" >/dev/null 2>&1; then
     fail "criterion 2b: the spoke still reaches the hub with the devices deleted"
 fi
@@ -102,9 +102,9 @@ else
 fi
 
 # ----- criterion 4 -----
-kill9 hub wgmesh-coord
+kill9 hub hopak-coord
 serial=$(status_json hub | json 'd["roster"]["serial"]')
-on hub python3 - /var/lib/wgmesh-coord/coord.db <<'PY'
+on hub python3 - /var/lib/hopak-coord/coord.db <<'PY'
 import hashlib, sqlite3, sys, time
 def varint(n):
     out = b""
@@ -131,7 +131,7 @@ db.commit()
 print(f"      forged: roster row of serial {forged_serial} with spoke 'forged', the signature of serial {forged_serial - 1}")
 PY
 start_coord hub
-kill9 hub wgmeshd
+kill9 hub hopakd
 start_agent hub
 coord_connected() { status_json hub | json 'd["coordinator"]["connected"]' | grep -qx True; }
 wait_for 10 coord_connected || true
@@ -139,7 +139,7 @@ sleep 1
 note "control listener after the agent restart: $(status_json hub | json 'd["coordinator"].get("listener")')"
 agent_serial=$(status_json hub | json 'd["roster"]["serial"]')
 spokes=$(status_json hub | json '[s["name"] for s in d["spokes"]]')
-logged=$(on hub grep -c 'stored object rejected' /var/log/wgmesh-coord.log || true)
+logged=$(on hub grep -c 'stored object rejected' /var/log/hopak-coord.log || true)
 if [ "$logged" -ge 1 ] && [ "$agent_serial" = "$serial" ] && [ "$spokes" = "[]" ]; then
     pass "criterion 4: the forged row is logged ($logged line(s)); the agent stays at roster $serial with spokes $spokes"
 else
@@ -147,9 +147,9 @@ else
 fi
 
 # ----- the listener hand-over (DESIGN.md section 4.2, rows 104 and 112) -----
-# The coordinator runs as wgmesh-coord and the agent as root, so this is the check that the agent tells the
+# The coordinator runs as hopak-coord and the agent as root, so this is the check that the agent tells the
 # coordinator's listener (created by the agent, so of the agent's uid) from another holder's.
-kill9 hub wgmeshd
+kill9 hub hopakd
 start_agent hub
 listener_held() { status_json hub | json 'd["coordinator"].get("listener")' | grep -qx 'held by the coordinator'; }
 if wait_for 10 listener_held; then
@@ -158,6 +158,6 @@ else
     fail "hand-over: after an agent restart the listener reads: $(status_json hub | json 'd["coordinator"].get("listener")')"
 fi
 
-if on hub grep -q panicked /var/log/wgmeshd.log /var/log/wgmesh-coord.log 2>/dev/null; then fail "a daemon panicked"; fi
+if on hub grep -q panicked /var/log/hopakd.log /var/log/hopak-coord.log 2>/dev/null; then fail "a daemon panicked"; fi
 echo "$failures failure(s)"
 [ "$failures" = 0 ]

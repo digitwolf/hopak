@@ -4,7 +4,7 @@
 # tokio answers the row's second question: the idle footprint of the runtime the engine will use
 # (section 11.2: one multi-thread runtime with two workers).
 [package]
-name = "wgmesh-rust-probe"
+name = "hopak-rust-probe"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
@@ -12,7 +12,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [lib]
-name = "wgm_probe"
+name = "hpk_probe"
 path = "src/lib.rs"
 
 [dependencies]

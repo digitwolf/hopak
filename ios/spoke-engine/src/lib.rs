@@ -1,5 +1,5 @@
-//! Spoke mode for the wgmesh iOS app: the packet-tunnel extension runs WireGuard itself, with GotaTun, as a
-//! plain spoke of the hub's gateway interface `wgm-gw0`, from the same wg-quick text the hub prints for the
+//! Spoke mode for the hopak iOS app: the packet-tunnel extension runs WireGuard itself, with GotaTun, as a
+//! plain spoke of the hub's gateway interface `hpk-gw0`, from the same wg-quick text the hub prints for the
 //! stock WireGuard app (DESIGN.md sections 9.1, 9.4 and 11.2). Full mesh membership (M4) later reuses this
 //! engine.
 //!
@@ -7,7 +7,7 @@
 //! - [`summary`] gives Swift the public part (addresses, routes, MTU, endpoint) for the network settings.
 //! - [`engine`] runs one GotaTun device with one peer on the TUN descriptor, on one tokio runtime with two
 //!   workers, with sleep, wake, network-change and status operations.
-//! - [`ffi`] is the C ABI of `include/wgm_spoke.h`.
+//! - [`ffi`] is the C ABI of `include/hpk_spoke.h`.
 //! - [`tun`] and the private `udp` module are GotaTun's transports: the TUN descriptor (Linux TUN or iOS
 //!   utun framing) and one dual-stack UDP socket the engine owns.
 //!

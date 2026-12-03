@@ -4,13 +4,13 @@
 #
 # Each container holds NET_ADMIN inside its own user and network namespace, and nothing more: no
 # --privileged, no unmasked /proc. /proc/sys is read-only in a container, so the network sysctls a node needs
-# are set here, at start, in that node's own namespace; devices created later (wgm0, wgm-gw0) take the
+# are set here, at start, in that node's own namespace; devices created later (hpk0, hpk-gw0) take the
 # `default` values.
-name: wgmesh-rig
+name: hopak-rig
 
 x-node: &node
   build: .
-  image: wgmesh-rig-node
+  image: hopak-rig-node
   init: true
   command: ["sleep", "infinity"]
   cap_add: [NET_ADMIN]
@@ -18,10 +18,10 @@ x-node: &node
     net.ipv6.conf.all.disable_ipv6: 0
     net.ipv6.conf.default.disable_ipv6: 0
   volumes:
-    - ${WGMESH_BIN:?set by the driver script}/wgmeshd:/usr/bin/wgmeshd:ro
-    - ${WGMESH_BIN}/wgmesh:/usr/bin/wgmesh:ro
-    - ${WGMESH_BIN}/wgmesh-coord:/usr/bin/wgmesh-coord:ro
-    - ${WGMESH_BIN}/examples/stock-phone:/usr/bin/stock-phone:ro
+    - ${HOPAK_BIN:?set by the driver script}/hopakd:/usr/bin/hopakd:ro
+    - ${HOPAK_BIN}/hopak:/usr/bin/hopak:ro
+    - ${HOPAK_BIN}/hopak-coord:/usr/bin/hopak-coord:ro
+    - ${HOPAK_BIN}/examples/stock-phone:/usr/bin/stock-phone:ro
 
 networks:
   lan:
@@ -35,14 +35,14 @@ services:
     <<: *node
     hostname: hub
     # The hub is the gateway: its agent wants net.ipv4.conf.<if>.forwarding and
-    # net.ipv6.conf.<if>.force_forwarding at 1 on wgm0 and wgm-gw0 (DESIGN.md sections 6.7 and 9.2). It reads
+    # net.ipv6.conf.<if>.force_forwarding at 1 on hpk0 and hpk-gw0 (DESIGN.md sections 6.7 and 9.2). It reads
     # each flag first and writes only one that differs, and /proc/sys is read-only here, so the `default`
-    # values set at start give wgm0 and wgm-gw0, created later, the flags already: nothing to write. Only the
+    # values set at start give hpk0 and hpk-gw0, created later, the flags already: nothing to write. Only the
     # `default` flags: `all` and net.ipv4.ip_forward stay as they are. This map replaces the anchor's whole,
     # so it repeats the IPv6 lines. box2 and phone forward nothing and get no forwarding flag.
     # So case 2 of m2.sh shows that the hub forwards for its spoke with the flags preset and that the agent
     # leaves right values alone; it cannot show the agent writing a flag, which a read-only /proc/sys
-    # forbids. tests/m2-netns.sh, where /proc/sys is writable, and crates/wgmesh-host/netns-test.sh do.
+    # forbids. tests/m2-netns.sh, where /proc/sys is writable, and crates/hopak-host/netns-test.sh do.
     sysctls:
       net.ipv6.conf.all.disable_ipv6: 0
       net.ipv6.conf.default.disable_ipv6: 0

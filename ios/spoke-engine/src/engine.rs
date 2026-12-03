@@ -1,4 +1,4 @@
-//! The spoke engine: one GotaTun `Device` with one peer, the hub's gateway interface `wgm-gw0`, on the
+//! The spoke engine: one GotaTun `Device` with one peer, the hub's gateway interface `hpk-gw0`, on the
 //! extension's TUN descriptor (DESIGN.md sections 9.1, 9.4 and 11.2).
 //!
 //! # Threads and ownership
@@ -8,7 +8,7 @@
 //! takes commands from a bounded queue and watches the device for a fatal error. The public methods are
 //! called from the platform's threads, never from a runtime thread: they enqueue a command, and the few
 //! that must wait ([`Engine::sleep`], [`Engine::stop`], [`Engine::status`]) wait on a std channel with a
-//! timeout, so none can hang the caller (`wgm_sleep` and `wgm_stop` return within 2 s). Log lines go to a
+//! timeout, so none can hang the caller (`hpk_sleep` and `hpk_stop` return within 2 s). Log lines go to a
 //! queue that the logger thread drains ([`crate::logging`]), so no engine thread waits for the platform's
 //! log callback.
 //!
@@ -77,16 +77,16 @@ use crate::udp::{UdpCounters, UdpFactory, UdpSlot};
 
 /// The bound on [`Engine::start`]: building the device binds a socket and spawns tasks, nothing slower.
 /// With [`SHUTDOWN_TIMEOUT`] and the log drain ([`crate::logging::DRAIN_TIMEOUT`]), the 3 s bound of a
-/// failed `wgm_spoke_start`.
+/// failed `hpk_spoke_start`.
 const START_TIMEOUT: Duration = Duration::from_secs(2);
-/// The bound on [`Engine::sleep`] (DESIGN.md section 11.2: `wgm_sleep` returns within 2 s).
+/// The bound on [`Engine::sleep`] (DESIGN.md section 11.2: `hpk_sleep` returns within 2 s).
 const SLEEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long [`Engine::stop`] waits for the device to stop before it shuts the runtime down.
 const STOP_TIMEOUT: Duration = Duration::from_millis(1200);
 /// How long the control task gives GotaTun's own stop, inside [`STOP_TIMEOUT`].
 const DEVICE_STOP_TIMEOUT: Duration = Duration::from_millis(900);
 /// How long the runtime gets to drop its tasks. With [`STOP_TIMEOUT`] and the log drain
-/// ([`crate::logging::DRAIN_TIMEOUT`]), the 2 s bound of `wgm_spoke_stop`.
+/// ([`crate::logging::DRAIN_TIMEOUT`]), the 2 s bound of `hpk_spoke_stop`.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(300);
 /// A socket younger than this is not swapped on a network change; the swap waits until it is this old
 /// (see the module documentation). Long enough for a handshake over a slow cellular path.
@@ -122,7 +122,7 @@ pub enum EngineError {
     NotRunning,
 }
 
-/// The engine's state, as `wgm_spoke_status` reports it.
+/// The engine's state, as `hpk_spoke_status` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// Building the device.
@@ -159,7 +159,7 @@ pub enum NetChange {
     SuspendResume,
 }
 
-/// A snapshot of the engine for `wgm_spoke_status`. It holds no secret.
+/// A snapshot of the engine for `hpk_spoke_status`. It holds no secret.
 #[derive(Debug, Clone)]
 pub struct Status {
     /// The state.
@@ -348,7 +348,7 @@ impl Engine {
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("wgm-spoke")
+            .thread_name("hpk-spoke")
             .enable_io()
             .enable_time()
             .build()
@@ -599,7 +599,7 @@ async fn control(
     // Bounded so that a stuck GotaTun lock cannot keep `stop` waiting; the runtime shutdown that follows
     // drops whatever is left, including the TUN descriptor.
     let _ = tokio::time::timeout(DEVICE_STOP_TIMEOUT, device.stop()).await;
-    // Queued for the logger thread, which `wgm_spoke_stop` drains after the engine has stopped.
+    // Queued for the logger thread, which `hpk_spoke_stop` drains after the engine has stopped.
     log!(Info, "engine stopped");
     if let Some(done) = stopped {
         let _ = done.try_send(());

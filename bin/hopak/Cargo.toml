@@ -1,0 +1,52 @@
+[package]
+name = "hopak"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "hopak: the command line (admin init, invite, confirm, device, revoke and policy; join, status, metrics, doctor, setup, dash)"
+
+# The library holds the commands, so that the tests can run them against an agent and a coordinator of their
+# own; `main` parses the arguments and calls it.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "hopak"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+prost.workspace = true
+qrcode.workspace = true
+ratatui.workspace = true
+# `process`: keeping the commands that hold a secret out of core dumps (`runner::no_core_dumps`).
+rustix = { workspace = true, features = ["process"] }
+serde_json.workspace = true
+# The plan hash of `admin policy` (DESIGN.md section 8.2).
+sha2.workspace = true
+# `signal`: `dash` keeps the interrupt that ends a command it runs from ending the dashboard too.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
+hopak-core.workspace = true
+hopak-host.workspace = true
+hopak-policy.workspace = true
+hopak-proto.workspace = true
+hopak-trust.workspace = true
+hopakd.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# `pty`: a terminal for the test of the answer that was typed ahead.
+rustix = { workspace = true, features = ["pty"] }
+tempfile.workspace = true
+# `test-util`: the paused clock of the simulation (tests/sim.rs).
+tokio = { workspace = true, features = ["sync", "test-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+hopak-coord.workspace = true
+
+[lints]
+workspace = true

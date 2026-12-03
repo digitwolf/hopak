@@ -110,7 +110,7 @@ impl Logger {
         let thread = {
             let (queued, open, abandoned) = (Arc::clone(&queued), Arc::clone(&open), Arc::clone(&abandoned));
             std::thread::Builder::new()
-                .name("wgm-spoke-log".into())
+                .name("hpk-spoke-log".into())
                 .spawn(move || {
                     // Dropped when the thread ends, which disconnects `done`.
                     let _done = done_tx;

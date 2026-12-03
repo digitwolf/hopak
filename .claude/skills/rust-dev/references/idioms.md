@@ -1,4 +1,4 @@
-# Idiomatic modern Rust for wgmesh (edition 2024, MSRV 1.95)
+# Idiomatic modern Rust for Hopak (edition 2024, MSRV 1.95)
 
 ## Contents
 1. Modern features to prefer (with the version that stabilised them), and what waits for a bump past 1.95
@@ -14,7 +14,7 @@
 Everything up to Rust 1.95 is available. On 2026-11-27 every row of the first table compiled on the installed 1.95
 toolchain, and every row of the second compiled on 1.100.1 and failed on 1.95. With `rust-version` set, clippy's
 `incompatible_msrv` lint rejects std APIs that are newer than that, but not macros or syntax; `gate.sh --msrv`
-catches those. The wgmesh types in the examples (`NodeId`, `PeerOp`, `Netmap` and the rest) exist in the four
+catches those. The Hopak types in the examples (`NodeId`, `PeerOp`, `Netmap` and the rest) exist in the four
 inner crates; the examples are illustrations, and the code is the authority on their exact shape.
 
 ## 1. Modern features to prefer
@@ -76,7 +76,7 @@ so a bump is a task of its own, with a workspace gate run.
 | `String::from_utf8_lossy_owned(bytes)` | 1.99 | `String::from_utf8_lossy(&bytes).into_owned()` |
 | `Box::into_non_null` at the C ABI | 1.99 | `Box::into_raw`, which yields a `*mut T` |
 | `core::mem::DropGuard::new(state, \|s\| restore(s))`, defused with `DropGuard::dismiss(guard)` | 1.100 | a one-off guard struct with a `Drop` impl |
-| `s.trim_prefix("wgm1.")` | 1.100 | `s.strip_prefix("wgm1.").unwrap_or(s)` |
+| `s.trim_prefix("hpk1.")` | 1.100 | `s.strip_prefix("hpk1.").unwrap_or(s)` |
 | `flag.toggle()`, `Vec::from_fn(n, \|i\| …)` | 1.100 | `flag = !flag`, `(0..n).map(…).collect()` |
 
 - A `DropGuard`, like any destructor, runs on early returns and `?`, but not on a release panic (rule 1), so it
@@ -158,7 +158,7 @@ Cloning is fine for cheap handles (`Arc`, channel senders) and at genuine owners
 another task. A netmap is shared as `Arc<Netmap>` (section 12.2). Put `Arc::clone(&x)` where readers should see
 that it is only a refcount bump. A secret is not a cheap handle: every clone is another copy to wipe.
 
-Shared mutable state (`Arc<Mutex<T>>`, `Rc<RefCell<T>>`) is a design choice, not a default. wgmesh's defaults are:
+Shared mutable state (`Arc<Mutex<T>>`, `Rc<RefCell<T>>`) is a design choice, not a default. Hopak's defaults are:
 - A sans-IO state machine with one owner task that feeds it events (concurrency.md §3).
 - A `watch` channel, or an `Arc` swapped whole, for state that many read and one writes.
 - `&mut` passed down the call stack.
@@ -345,7 +345,7 @@ Each of these shows up in agent-written code. Check your diff for them:
 19. Magic numbers with no named const and unit. Keep `const MAX_DATAGRAM: usize = 512;` in one place, with the
     DESIGN.md section that sets it.
 20. Tests named `test1`, tests that only assert `is_ok()`, and no test for the error path.
-21. Dependencies that point outward: the core depending on `wgmesh-kernel` (or wiring it in through a default
+21. Dependencies that point outward: the core depending on `hopak-kernel` (or wiring it in through a default
     Cargo feature), acceptance rules in the coordinator or the C ABI, a port method with a stub default. See
     architecture.md.
 

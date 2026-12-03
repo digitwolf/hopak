@@ -1,0 +1,51 @@
+# Fuzz targets for hopak-host (DESIGN.md section 14): the reader of the uplinks' ownership record, a file in
+# the agent's state directory that anyone with write access there could have changed (section 9.2, row 138),
+# and the readers of the output of `ufw status` and `nft -j list chains`, which `hopak doctor` judges. Run
+# each with cargo-fuzz on a nightly toolchain:
+#
+#   cd crates/hopak-host && cargo +nightly fuzz run uplink_record -- -max_total_time=60
+#   cd crates/hopak-host && cargo +nightly fuzz run ufw_status -- -max_total_time=60
+#   cd crates/hopak-host && cargo +nightly fuzz run forward_chains -- -max_total_time=60
+#
+# The package is not a member of the workspace above it, so the gate and cargo-deny do not see it. Neither
+# nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
+[package]
+name = "hopak-host-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "hopak: fuzz targets for the readers of hopak-host: the uplink ownership record, ufw and nft"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# (MIT OR Apache-2.0) AND NCSA. The libFuzzer runtime and the fuzz_target macro.
+libfuzzer-sys = "0.4"
+hopak-host = { path = ".." }
+
+[[bin]]
+name = "uplink_record"
+path = "fuzz_targets/uplink_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ufw_status"
+path = "fuzz_targets/ufw_status.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forward_chains"
+path = "fuzz_targets/forward_chains.rs"
+test = false
+doc = false
+bench = false
+
+# An empty table: without it Cargo takes this package for a member of the workspace above and refuses it.
+[workspace]
