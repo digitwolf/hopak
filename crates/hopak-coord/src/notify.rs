@@ -80,7 +80,7 @@ mod tests {
     #[test]
     fn an_unset_variable_means_no_notifications_and_an_empty_one_is_an_error() {
         assert_eq!(Notifier::from_env(None).unwrap(), None);
-        assert!(Notifier::from_env(Some(OsStr::new(""))).is_err());
+        let _err = Notifier::from_env(Some(OsStr::new(""))).unwrap_err();
         assert_eq!(
             Notifier::from_env(Some(OsStr::new("@sd-notify"))).unwrap(),
             Some(Notifier::Abstract(b"sd-notify".to_vec()))

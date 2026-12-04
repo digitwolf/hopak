@@ -126,7 +126,7 @@ impl IfName {
         if name.starts_with("hpk") {
             return Err(IfNameError::Ours);
         }
-        let len = u8::try_from(raw.len()).map_err(|_| IfNameError::Length)?;
+        let len = u8::try_from(raw.len()).map_err(|_err| IfNameError::Length)?;
         let mut bytes = [0; IFNAME_MAX];
         bytes
             .get_mut(..raw.len())
@@ -401,7 +401,7 @@ impl UplinkRecord {
         if bytes.len() > Self::MAX_LEN {
             return Err(RecordError::TooLong);
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| RecordError::Text)?;
+        let text = std::str::from_utf8(bytes).map_err(|_err| RecordError::Text)?;
         let body = text.strip_suffix('\n').ok_or(RecordError::Unterminated)?;
         let mut lines = body.split('\n');
         let boot_id = lines.next().unwrap_or_default();
@@ -411,7 +411,7 @@ impl UplinkRecord {
         let mut flags = BTreeMap::new();
         for (line, text) in (2_usize..).zip(lines) {
             let (name, index) = text.split_once(' ').ok_or(RecordError::Line { line })?;
-            let name = IfName::new(name).map_err(|_| RecordError::Line { line })?;
+            let name = IfName::new(name).map_err(|_err| RecordError::Line { line })?;
             let index = parse_index(index).ok_or(RecordError::Line { line })?;
             if flags.insert(name, index).is_some() {
                 return Err(RecordError::Duplicate { line });
@@ -428,7 +428,7 @@ impl UplinkRecord {
         let mut text = format!("{}\n", self.boot_id);
         for (name, index) in &self.flags {
             // Writing to a String cannot fail.
-            let _ = writeln!(text, "{name} {index}");
+            let _infallible = writeln!(text, "{name} {index}");
         }
         text
     }

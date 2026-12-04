@@ -157,8 +157,8 @@ async fn ask(calls: &mpsc::Sender<LocalCall>, request: LocalRequest) -> LocalRep
         calls
             .send(LocalCall { request, reply })
             .await
-            .map_err(|_| "the agent is stopping")?;
-        answer.await.map_err(|_| "the agent dropped the request")
+            .map_err(|_closed| "the agent is stopping")?;
+        answer.await.map_err(|_dropped| "the agent dropped the request")
     };
     match tokio::time::timeout(QUEUE_TIMEOUT, asked).await {
         Ok(Ok(answer)) => answer,

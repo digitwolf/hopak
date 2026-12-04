@@ -118,7 +118,7 @@ impl CoordTask {
     }
 
     pub(crate) async fn stop(self) {
-        let _ = self.stop.send(());
+        let _ignored = self.stop.send(());
         self.task.await.unwrap().unwrap();
     }
 }
@@ -237,7 +237,7 @@ impl ControlCoord {
         }
         drop(ctx);
         // The owner ends once every handle is gone; a control session still winding down holds one.
-        let _ = tokio::time::timeout(Duration::from_secs(5), owner).await;
+        let _ignored = tokio::time::timeout(Duration::from_secs(5), owner).await;
     }
 
     /// Stops it as [`Self::stop`] does, and waits until its store is closed, however long that takes: for
@@ -353,7 +353,7 @@ impl Rig {
         let Msg::Hello(hello) = answer else {
             panic!("a hello is answered with a hello, not {answer:?}");
         };
-        hello.heads.map_or(0, |heads| heads.roster_serial)
+        hello.heads.map(|heads| heads.roster_serial).unwrap_or(0)
     }
 }
 

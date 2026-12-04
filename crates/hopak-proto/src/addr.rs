@@ -128,8 +128,8 @@ impl FromStr for Mesh4 {
         if prefix_len.len() != 2 || !prefix_len.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(AddressError::Syntax);
         }
-        let network = network.parse().map_err(|_| AddressError::Syntax)?;
-        let prefix_len = prefix_len.parse().map_err(|_| AddressError::Syntax)?;
+        let network = network.parse().map_err(|_syntax| AddressError::Syntax)?;
+        let prefix_len = prefix_len.parse().map_err(|_syntax| AddressError::Syntax)?;
         Self::new(network, prefix_len)
     }
 }

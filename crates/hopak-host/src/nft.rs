@@ -145,7 +145,7 @@ impl Nft {
         // On a time-out the future is dropped, and with it the child, which `kill_on_drop` kills.
         let output = tokio::time::timeout(NFT_TIMEOUT, work)
             .await
-            .map_err(|_| NftError::TimedOut { program: program() })??;
+            .map_err(|_elapsed| NftError::TimedOut { program: program() })??;
         if output.status.success() {
             return Ok(output);
         }
@@ -189,6 +189,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn a_missing_program_is_a_spawn_error() {
         let nft = Nft::new("/nonexistent/nft");
         let err = nft.list_table().await.unwrap_err();
@@ -196,6 +197,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn a_refusal_keeps_the_error_output() {
         // `false` reads nothing, prints nothing and fails: the shape of a refusal without a message.
         let nft = Nft::new("false");

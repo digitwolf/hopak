@@ -8,6 +8,8 @@ final class SettingsUIState: ObservableObject {
     @Published var confirmRemove = false
     @Published var reinstalling = false
     @Published var removing = false
+    @Published var quicPortText = "\(TunnelProtocolSettings.defaultQuicPort)"
+    @Published var quicPortError: String?
 }
 
 /// The profile (replace or remove it), Connect on demand, the VPN configuration it lives in, what this
@@ -26,6 +28,7 @@ struct SettingsView: View {
             if model.profile != nil {
                 onDemandSection
             }
+            tunnelProtocolSection
             configurationSection
             buildSection
             identifiersSection
@@ -37,6 +40,11 @@ struct SettingsView: View {
             ToolbarItem(placement: .topBarTrailing) { StatusPill() }
         }
         .sensoryFeedback(.success, trigger: model.reinstallCount)
+        .onAppear { ui.quicPortText = "\(model.tunnelSettings.quicPort)" }
+        .onChange(of: model.tunnelSettings.quicPort) { _, newPort in
+            ui.quicPortText = "\(newPort)"
+            ui.quicPortError = nil
+        }
         // Another profile (replaced, or removed and added again) starts with the field closed, so the old
         // hub's text can't be applied to it.
         .onChange(of: Self.profileIdentity(model.profile)) { _, _ in endpointEditor.close() }
@@ -214,6 +222,211 @@ struct SettingsView: View {
                 .accessibilityHint("Lets iOS start the tunnel by itself whenever a network is available. Turning it on connects now.")
         } footer: {
             Text("iOS connects by itself whenever this \(UIDevice.current.localizedModel) has a network, also after a restart once you have unlocked it. Turning this on connects now. Turning the VPN off in hopak turns this off too, so that off stays off.")
+        }
+    }
+
+    // MARK: Tunnel & Post-Quantum
+
+    private func updateSettings(_ mutate: @escaping @Sendable (inout TunnelProtocolSettings) -> Void) {
+        var next = model.tunnelSettings
+        mutate(&next)
+        let updated = next
+        Task { await model.setTunnelSettings(updated) }
+    }
+
+    private var tunnelProtocolSection: some View {
+        let settings = model.tunnelSettings
+        let backendBinding = Binding<String>(
+            get: { settings.backend },
+            set: { value in updateSettings { $0.backend = value } }
+        )
+        let protocolsBinding = Binding<String>(
+            get: { settings.protocols },
+            set: { value in updateSettings { $0.protocols = value } }
+        )
+        let certModeBinding = Binding<String>(
+            get: { settings.certMode },
+            set: { value in updateSettings { $0.certMode = value } }
+        )
+        let pqKemBinding = Binding<String>(
+            get: { settings.pqKem },
+            set: { value in updateSettings { $0.pqKem = value } }
+        )
+        let pqSigBinding = Binding<String>(
+            get: { settings.pqSig },
+            set: { value in updateSettings { $0.pqSig = value } }
+        )
+        let congestionBinding = Binding<String>(
+            get: { settings.congestion },
+            set: { value in updateSettings { $0.congestion = value } }
+        )
+        return Section {
+            Picker("Backend", selection: backendBinding) {
+                if settings.protocols != "quinn" {
+                    Text("WireGuard").tag("wireguard")
+                }
+                if settings.protocols != "wireguard" {
+                    Text("QUIC (PQC mTLS)").tag("quinn")
+                }
+            }
+            .disabled(model.isBusy)
+
+            Picker("Supported protocols", selection: protocolsBinding) {
+                Text("WireGuard & QUIC PQC").tag("both")
+                Text("WireGuard only").tag("wireguard")
+                Text("QUIC PQC only").tag("quinn")
+            }
+            .disabled(model.isBusy)
+
+            if settings.isQuinn {
+                HStack {
+                    Text("QUIC UDP port")
+                    Spacer()
+                    TextField("51823", text: $ui.quicPortText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .frame(maxWidth: 96)
+                        .disabled(model.isBusy)
+                        .onSubmit { applyQuicPort() }
+                    if ui.quicPortText != "\(settings.quicPort)" {
+                        Button("Save") { applyQuicPort() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(model.isBusy)
+                    }
+                }
+                if let portError = ui.quicPortError {
+                    Text(portError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+
+                Picker("Certificate mode", selection: certModeBinding) {
+                    Text("Self-issued (Roster SPKI)").tag("self-issued")
+                    Text("Owner Root CA (ML-DSA)").tag("owner-ca")
+                }
+                .disabled(model.isBusy)
+
+                Picker("Key exchange", selection: pqKemBinding) {
+                    Text("ML-KEM-1024 (CNSA 2.0)").tag("mlkem1024")
+                    Text("X25519 + ML-KEM-768").tag("x25519-mlkem768")
+                }
+                .disabled(model.isBusy)
+
+                Picker("Signatures", selection: pqSigBinding) {
+                    Text("ML-DSA-87 (CNSA 2.0)").tag("mldsa87")
+                    Text("ML-DSA-65").tag("mldsa65")
+                }
+                .disabled(model.isBusy)
+
+                Picker("Congestion control", selection: congestionBinding) {
+                    Text("Unconstrained (tunnel)").tag("unconstrained")
+                    Text("BBR").tag("bbr")
+                }
+                .disabled(model.isBusy)
+
+                if settings.certMode == "owner-ca" {
+                    ownerCaCertRows(settings)
+                }
+            }
+
+            if model.tunnelSettingsChangePending {
+                Label {
+                    Text("The running tunnel still uses the previous protocol settings. Reconnect to apply.")
+                } icon: {
+                    Image(systemName: "info.circle").foregroundStyle(.secondary)
+                }
+                .font(.footnote)
+                Button {
+                    Task { await model.reconnect() }
+                } label: {
+                    Label {
+                        Text("Reconnect now")
+                    } icon: {
+                        if model.reconnecting { ProgressView() } else { Image(systemName: "arrow.clockwise") }
+                    }
+                }
+                .disabled(model.isBusy)
+            }
+        } header: {
+            Text("Tunnel & Post-Quantum")
+        } footer: {
+            if settings.isQuinn {
+                Text(settings.certMode == "owner-ca"
+                     ? "Owner Root CA mode validates participant X.509 chains signed offline by the mesh owner’s ML-DSA Root CA (`hopak admin quic-ca`) over dedicated UDP port \(settings.quicPort)."
+                     : "Self-issued mode binds deterministic ML-DSA X.509 certificates to the signed roster’s SPKI commitments over dedicated UDP port \(settings.quicPort), separate from WireGuard.")
+            } else {
+                Text("Switch between classical WireGuard (GotaTun) and post-quantum QUIC (quinn + rustls CNSA 2.0 mTLS over a dedicated UDP socket).")
+            }
+        }
+    }
+
+    private func applyQuicPort() {
+        let trimmed = ui.quicPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = UInt16(trimmed), port > 0 else {
+            ui.quicPortError = "Enter a UDP port between 1 and 65535."
+            return
+        }
+        ui.quicPortError = nil
+        updateSettings { $0.quicPort = port }
+    }
+
+    @ViewBuilder
+    private func ownerCaCertRows(_ settings: TunnelProtocolSettings) -> some View {
+        let hasRoot = !(settings.ownerCaCertBase64 ?? "").isEmpty
+        let hasLeaf = !(settings.participantCertBase64 ?? "").isEmpty
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Owner Root CA cert")
+                Text(hasRoot ? "Configured (DER Base64)" : "Not set")
+                    .font(.footnote)
+                    .foregroundStyle(hasRoot ? .green : .orange)
+            }
+            Spacer()
+            Button("Paste") {
+                if let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    updateSettings { $0.ownerCaCertBase64 = text }
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(model.isBusy)
+            if hasRoot {
+                Button("Clear", role: .destructive) {
+                    updateSettings { $0.ownerCaCertBase64 = nil }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isBusy)
+            }
+        }
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Device participant cert")
+                Text(hasLeaf ? "Configured (DER Base64)" : "Not set")
+                    .font(.footnote)
+                    .foregroundStyle(hasLeaf ? .green : .orange)
+            }
+            Spacer()
+            Button("Paste") {
+                if let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    updateSettings { $0.participantCertBase64 = text }
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(model.isBusy)
+            if hasLeaf {
+                Button("Clear", role: .destructive) {
+                    updateSettings { $0.participantCertBase64 = nil }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isBusy)
+            }
         }
     }
 

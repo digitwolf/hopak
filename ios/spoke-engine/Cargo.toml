@@ -19,25 +19,38 @@ crate-type = ["staticlib", "rlib"]
 name = "spoke-smoke"
 path = "examples/spoke-smoke.rs"
 
+[features]
+default = ["backend-gotatun", "backend-quinn"]
+# Userspace WireGuard backend (GotaTun) — compatible with stock WireGuard gateways.
+backend-gotatun = ["dep:gotatun", "dep:ipnetwork", "dep:socket2"]
+# Post-quantum QUIC + rustls mTLS backend (CNSA 2.0 ML-KEM-1024 + ML-DSA-87, SelfIssued + OwnerCa).
+backend-quinn = ["dep:hopak-quinn"]
+
 [dependencies]
-# MIT OR Apache-2.0. Decodes the keys of the wg-quick text (padded standard base64, 44 characters).
+# MIT OR Apache-2.0. Decodes keys and optional Owner CA DER certificates (padded standard base64).
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 # MPL-2.0, used unmodified. The userspace WireGuard (DESIGN.md sections 5.1 and 12.3). Pinned: 0.10.3 is
 # the first release with the TAI64N fix needed beside kernel peers, and every bump reruns the interop rig.
 # Without the default features `ring` is the crypto backend; `device` brings the Device and tokio's net.
-gotatun = { version = "=0.10.3", default-features = false, features = ["device", "ring"] }
+gotatun = { version = "=0.10.3", default-features = false, features = ["device", "ring"], optional = true }
+# Workspace Ring 0/1 pure crates: tunnel setting enums, `WgBackend` types, and X25519 key derivation.
+hopak-core = { path = "../../crates/hopak-core" }
+hopak-proto = { path = "../../crates/hopak-proto" }
+hopak-trust = { path = "../../crates/hopak-trust" }
+# Workspace Ring 2 adapter: Post-quantum QUIC + rustls mTLS backend (optional, gated by `backend-quinn`).
+hopak-quinn = { path = "../../crates/hopak-quinn", optional = true }
 # MIT OR Apache-2.0. GotaTun's allowed-IP type, which GotaTun does not re-export.
-ipnetwork = { version = "0.21", default-features = false }
+ipnetwork = { version = "0.21", default-features = false, optional = true }
 # MIT OR Apache-2.0. fcntl on the TUN file descriptor, TUNSETIFF for the Linux test TUN, the utun scan.
 # Not on DESIGN.md section 12.3's list; GotaTun already depends on it.
 libc = { version = "0.2", default-features = false }
-# MIT OR Apache-2.0. The status and summary JSON that Swift reads (DESIGN.md section 11.2).
+# MIT OR Apache-2.0. The status, options, and summary JSON that Swift reads/writes (DESIGN.md section 11.2).
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. The dual-stack UDP socket (IPV6_V6ONLY off); GotaTun already depends on it.
-socket2 = { version = "0.6", default-features = false }
+socket2 = { version = "0.6", default-features = false, optional = true }
 # MIT OR Apache-2.0. Derives the error enums (DESIGN.md section 12.4).
 thiserror = { version = "2", default-features = false, features = ["std"] }
-# MIT. The one runtime with two workers that the engine and GotaTun share (DESIGN.md section 11.2). This
+# MIT. The one runtime with two workers that the engine and backends share (DESIGN.md section 11.2). This
 # crate is the composition root of the extension, so it may build the multi-thread runtime.
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 # MIT OR Apache-2.0. Wipes the private key and the preshared key on drop (DESIGN.md section 12.1).

@@ -22,15 +22,8 @@
 //! [`SimPeers::forge_head`] puts a `Head` of the test's own on the wire as if an agent sent it.
 //! [`SimPeers::hold`] delays every datagram to one host until [`SimPeers::release`], as `device add` needs.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::path::PathBuf;
@@ -342,7 +335,7 @@ async fn deliver(
         Ok(()) => {
             net.inner.trace.record(line);
             // A full queue loses the datagram, as the wire may.
-            let _ = receiver.inbox.try_send((datagram, at));
+            let _ignored = receiver.inbox.try_send((datagram, at));
         }
         Err(why) => net.inner.trace.record(format!("{line} (lost: {why})")),
     }
@@ -381,7 +374,7 @@ impl InBandSocket for SimSocket {
 
     fn send_to(&self, datagram: &[u8], to: SocketAddrV6) -> io::Result<()> {
         // A full queue loses the datagram, as the wire may.
-        let _ = self.outbox.try_send((datagram.to_vec(), to, false));
+        let _ignored = self.outbox.try_send((datagram.to_vec(), to, false));
         Ok(())
     }
 }
@@ -597,7 +590,7 @@ impl Relay {
                     .trace
                     .record(format!("{}: end of stream{lost}", self.label));
                 if path.is_ok() {
-                    let _ = to.shutdown().await;
+                    let _ignored = to.shutdown().await;
                 }
                 return to;
             }

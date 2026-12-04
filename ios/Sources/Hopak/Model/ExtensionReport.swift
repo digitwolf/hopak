@@ -36,7 +36,7 @@ struct ExtensionReport: Sendable {
 
     static func title(for id: String) -> String {
         switch id {
-        case "engine": "WireGuard engine"
+        case "engine": "Tunnel engine"
         case ExtensionCheck.keychain: "Keychain"
         case ExtensionCheck.group: "Shared container"
         case ExtensionCheck.settings: "Network settings"

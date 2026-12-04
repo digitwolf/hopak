@@ -2,11 +2,10 @@
 //! round trips under arbitrary chunking, hostile streams, both sides of the frame limit and of the object
 //! limit, and messages this version does not know; and the messages of the agent's local socket, which share
 //! the framing (section 13.6), under arbitrary bytes.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -248,7 +247,7 @@ fn the_object_limit_counts_all_three_lists_together() {
         freshness: vec![signed.clone(); 224],
         ..Default::default()
     };
-    assert!(decode_envelope(&wire::Envelope::from(Msg::Update(update.clone())).encode_to_vec()).is_ok());
+    let _ok = decode_envelope(&wire::Envelope::from(Msg::Update(update.clone())).encode_to_vec()).unwrap();
     update.freshness.push(signed);
     let envelope = wire::Envelope::from(Msg::Update(update));
     let error = FrameError::TooManyObjects { got: 1025 };
@@ -433,7 +432,7 @@ fn a_list_whose_message_runs_past_the_end_of_its_parent_is_counted_where_prost_r
         prost::encoding::DecodeContext::default(),
     );
     assert!(merged.is_err(), "{merged:?}");
-    let held = built.heads.map_or(0, |heads| heads.record_seqs.len());
+    let held = built.heads.map(|heads| heads.record_seqs.len()).unwrap_or(0);
     assert_eq!(held, frame::MAX_RECORD_HEADS + 1);
     assert_eq!(
         decode_envelope(&body),
@@ -498,7 +497,7 @@ fn online_nodes_are_counted_packed_unpacked_and_past_the_end_of_their_list() {
     let packed = delimited(0x0A, &[0x01].repeat(frame::MAX_ONLINE + 1));
     assert_eq!(decode_envelope(&in_update(&packed)), Err(error));
     let wide = delimited(0x0A, &[0x81, 0x01].repeat(frame::MAX_ONLINE));
-    assert!(decode_envelope(&in_update(&wide)).is_ok());
+    let _ok = decode_envelope(&in_update(&wide)).unwrap();
     // Unpacked: a key and a number for each id, then a stray byte that makes the frame malformed too.
     let unpacked = [0x08, 0x01].repeat(frame::MAX_ONLINE + 1);
     assert_eq!(
@@ -631,7 +630,7 @@ fn two_copies_of_one_signed_field_merged_past_the_limit_are_refused() {
         delimited(0x12, &second.encode_to_vec()),
     ]
     .concat();
-    assert!(decode_envelope(&delimited(0x22, &update)).is_ok());
+    let _ok = decode_envelope(&delimited(0x22, &update)).unwrap();
 }
 
 #[test]
@@ -652,22 +651,33 @@ fn an_envelope_without_a_known_message_is_reported_as_such() {
     assert_eq!(out, [9]);
 }
 
-/// The envelope as a receiver that predates the control listener reads it, cut to the one message this test
-/// needs: it knows no field 14.
-#[derive(Clone, PartialEq, Message)]
-struct OldEnvelope {
-    /// The message.
-    #[prost(oneof = "OldMsg", tags = "10")]
-    msg: Option<OldMsg>,
-}
+mod legacy_wire {
+    #![expect(
+        clippy::disallowed_methods,
+        reason = "prost::Message derive expands Option::map_or"
+    )]
 
-/// The messages of [`OldEnvelope`].
-#[derive(Clone, PartialEq, prost::Oneof)]
-enum OldMsg {
-    /// `Ping`.
-    #[prost(message, tag = "10")]
-    Ping(wire::Ping),
+    use hopak_proto::wire;
+    use prost::Message;
+
+    /// The envelope as a receiver that predates the control listener reads it, cut to the one message this
+    /// test needs: it knows no field 14.
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct OldEnvelope {
+        /// The message.
+        #[prost(oneof = "OldMsg", tags = "10")]
+        pub(super) msg: Option<OldMsg>,
+    }
+
+    /// The messages of [`OldEnvelope`].
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub(super) enum OldMsg {
+        /// `Ping`.
+        #[prost(message, tag = "10")]
+        Ping(wire::Ping),
+    }
 }
+use legacy_wire::{OldEnvelope, OldMsg};
 
 #[test]
 fn a_control_listener_is_a_frame_without_a_message_to_a_receiver_that_predates_it() -> TestResult {
@@ -704,7 +714,7 @@ fn an_unknown_field_beside_a_known_message_is_skipped() -> TestResult {
         panic!("a notice was sent");
     };
     assert_eq!(notice.code, 9);
-    assert!(hopak_proto::NoticeCode::try_from(notice.code).is_err());
+    let _err = hopak_proto::NoticeCode::try_from(notice.code).unwrap_err();
     Ok(())
 }
 

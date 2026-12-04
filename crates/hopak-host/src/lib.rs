@@ -90,8 +90,10 @@
 //!   byte for byte; the same uplinks give the same exit table text.
 //! - **No secrets.** Nothing here reads, holds or logs a key: the netmap's preshared keys are never
 //!   touched.
-//! - **Panic-free and unsafe-free.** Every function returns a value or a typed error. No call waits
-//!   without a time-out.
+//! - **Panic-free, with audited `ioctl` only for Linux TUN.** Every function returns a value or a typed
+//!   error, and no call waits without a time-out. Unsafe code is denied across the crate except in `tun`,
+//!   where Linux's `TUNSETIFF` and `SIOCSIFMTU` `ioctl` calls on `/dev/net/tun` have no safe wrapper in
+//!   `rustix`.
 //! - **The doctor and setup change nothing.** They read and return values; the binary runs the commands
 //!   after the user confirms.
 //! - **The flags wait on a blocking thread.** [`LinuxHost`] reads and writes them, and the uplinks'
@@ -99,16 +101,7 @@
 //!   [`LinuxHost::with_uplink_record`] reads the record when the host is built, before the runtime serves
 //!   anything.
 #![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
+#![deny(unsafe_code)]
 
 pub mod doctor;
 mod error;
@@ -121,6 +114,7 @@ mod probe;
 mod resolved;
 pub mod setup;
 mod state;
+mod tun;
 mod uplink;
 
 pub use doctor::{
@@ -142,6 +136,7 @@ pub use state::{
     BootstrapHost, DEFAULT_CONTROL_PORT, DEFAULT_SYNC_PORT, DEFAULT_WG_PORT, DNS_PORT, FilterParams,
     HostState, LinkState,
 };
+pub use tun::open_linux_tun;
 pub use uplink::{
     EXIT_TABLE, IfName, IfNameError, MAX_UPLINKS, RecordError, UplinkChange, UplinkFault, UplinkPlan,
     UplinkRecord, Uplinks, exit_table_text,

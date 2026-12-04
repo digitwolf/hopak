@@ -33,7 +33,8 @@ PLANNED = [
     ("hopak-policy", 0, "Policy parser, compiler, test runner, reachability diff"),
     ("hopak-core", 1, "Backend contract, netmap, differ; later path manager, control client, DNS"),
     ("hopak-kernel", 2, "Kernel WireGuard backend over netlink"),
-    ("hopak-host", 2, "Linux addresses, routes, nftables, sysctls, resolvectl"),
+    ("hopak-host", 2, "Linux addresses, routes, nftables, sysctls, resolvectl, TUN opener"),
+    ("hopak-quinn", 2, "Post-quantum QUIC + rustls mTLS backend (ML-KEM-1024, ML-DSA-87)"),
     ("hopak-engine", 2, "Userspace engine for iOS (GotaTun)"),
     ("hopak-coord", 3, "Coordinator and its binary"),
     ("hopak-ffi", 3, "C ABI for the iOS extension"),
@@ -432,7 +433,8 @@ def render(data: dict) -> str:
     out = [f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
            f"<title>hopak dashboard</title><style>{CSS}</style></head><body><main>",
-           "<nav class='tabs'><b>Status</b> · <a href='architecture.html'>Architecture overview</a></nav>",
+           "<nav class='tabs'><b>Status</b> · <a href='architecture.html'>Architecture overview</a> · "
+           "<a href='review.html'>Changes &amp; Proposal Review</a></nav>",
            "<h1>hopak project dashboard</h1>",
            f"<p class='sub'>Generated {e(data['generated'])} from the repository on branch "
            f"<code>{e(g['branch'])}</code>. Hand-kept status last updated {e(st.get('updated', '?'))} "
@@ -561,7 +563,7 @@ article table{margin:10px 0}.mermaid{background:#fff;border:1px solid var(--bord
 margin:12px 0;overflow-x:auto;text-align:center}
 article blockquote{border-left:3px solid var(--s1);margin:10px 0;padding:2px 12px;color:var(--text2)}
 </style></head><body><main>
-<nav class='tabs'><a href='index.html'>Status</a> · <b>Architecture overview</b></nav>
+<nav class='tabs'><a href='index.html'>Status</a> · <b>Architecture overview</b> · <a href='review.html'>Changes &amp; Proposal Review</a></nav>
 <p class='sub'>Rendered from <code>docs/architecture.md</code> (generated %(generated)s). Diagrams and Markdown are
 drawn in the browser with Mermaid and marked from a CDN, so this page needs internet access.</p>
 <article id='doc'><p class='muted'>Loading…</p></article>
@@ -612,9 +614,13 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8787)
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
+    from review_dashboard import render_review
+
+    data = collect(args.gate)
     page = OUT / "index.html"
-    page.write_text(render(collect(args.gate)), encoding="utf-8")
+    page.write_text(render(data), encoding="utf-8")
     (OUT / "architecture.html").write_text(render_architecture(), encoding="utf-8")
+    (OUT / "review.html").write_text(render_review(CSS, data["gate"]), encoding="utf-8")
     print(page)
     if args.serve:
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -623,10 +629,13 @@ def main() -> int:
 
             def do_GET(self):  # noqa: N802
                 # Rebuild on every load of the page, so a refresh shows the current state.
-                if self.path in ("/", "/index.html"):
+                clean_path = self.path.split("?", 1)[0]
+                if clean_path in ("/", "/index.html"):
                     page.write_text(render(collect(False)), encoding="utf-8")
-                elif self.path == "/architecture.html":
+                elif clean_path == "/architecture.html":
                     (OUT / "architecture.html").write_text(render_architecture(), encoding="utf-8")
+                elif clean_path == "/review.html":
+                    (OUT / "review.html").write_text(render_review(CSS, gate(False)), encoding="utf-8")
                 super().do_GET()
 
         with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as srv:

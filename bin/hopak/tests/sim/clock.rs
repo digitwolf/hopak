@@ -10,12 +10,6 @@
 //! (SQLite, a file sync) holds the clock still while it runs. A run with a timer kept due every millisecond
 //! gave the same trace as a run without one.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

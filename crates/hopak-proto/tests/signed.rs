@@ -1,10 +1,11 @@
 //! The codec of `Signed` and its four payloads: round trips, hostile bytes, both sides of every size limit,
 //! and what happens to fields and numbers this version does not know (DESIGN.md sections 13.1 and 13.2).
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -371,8 +372,8 @@ fn an_unknown_number_is_kept_as_it_arrived_and_fails_only_when_it_is_given_a_mea
     };
     let decoded = signed::decode(&signed::encode(&signed)?)?;
     assert_eq!((decoded.kind, decoded.alg), (9, 7));
-    assert!(SignedKind::try_from(decoded.kind).is_err());
-    assert!(hopak_proto::SigAlg::try_from(decoded.alg).is_err());
+    let _err = SignedKind::try_from(decoded.kind).unwrap_err();
+    let _err = hopak_proto::SigAlg::try_from(decoded.alg).unwrap_err();
 
     // The same for a roster's freshness mode and a member's role bits.
     let params = wire::Params {
@@ -391,8 +392,8 @@ fn an_unknown_number_is_kept_as_it_arrived_and_fails_only_when_it_is_given_a_mea
     let decoded: wire::Roster = signed::decode_payload(&signed::encode_payload(&roster)?)?;
     let mode = decoded.params.as_ref().map(|params| params.freshness_mode);
     assert_eq!(mode, Some(3));
-    assert!(hopak_proto::FreshnessMode::try_from(3).is_err());
-    assert!(hopak_proto::Roles::try_from(decoded.members[0].roles).is_err());
+    let _err = hopak_proto::FreshnessMode::try_from(3).unwrap_err();
+    let _err = hopak_proto::Roles::try_from(decoded.members[0].roles).unwrap_err();
     Ok(())
 }
 
@@ -400,9 +401,9 @@ fn an_unknown_number_is_kept_as_it_arrived_and_fails_only_when_it_is_given_a_mea
 fn large_hostile_inputs_decode_or_fail_without_a_panic() {
     for seed in 1..=8_u64 {
         let noise = common::noise(seed, MAX_SIGNED_LEN);
-        let _ = signed::decode(&noise);
-        let _ = signed::decode_payload::<wire::Roster>(&noise[..MAX_ROSTER_LEN]);
-        let _ = signed::decode_payload::<wire::NodeRecord>(&noise[..MAX_NODE_RECORD_LEN]);
+        let _ignored = signed::decode(&noise);
+        let _ignored = signed::decode_payload::<wire::Roster>(&noise[..MAX_ROSTER_LEN]);
+        let _ignored = signed::decode_payload::<wire::NodeRecord>(&noise[..MAX_NODE_RECORD_LEN]);
     }
     // The cheapest way to make a decoder build much from little: a roster of empty members, two bytes each.
     // It is a valid roster payload at the limit, and decoding it must simply work.

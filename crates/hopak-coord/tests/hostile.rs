@@ -1,11 +1,11 @@
 //! Hostile input on the TCP control stream (DESIGN.md sections 4.2 and 12.4), as property tests: arbitrary
 //! hellos and peer addresses never admit a stream that the roster and the source do not name, and arbitrary
 //! bytes before an `Auth` never open a session, never store anything and never end anything but the session.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

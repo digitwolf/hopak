@@ -7,11 +7,12 @@
 //! freshness modes with statements, and sometimes a second roster of the same serial. Every expiry lies on
 //! a grid of 100 s after [`T0`], and the clock on a grid of 50 s, so that a test can look at every moment
 //! at which anything could change.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_in_result,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -324,7 +325,12 @@ impl Draw {
                 continue;
             }
             let gateway = gateways[drawn.gateway.index(gateways.len())];
-            let mut entry = spoke(*id, &format!("s{id}"), gateway, drawn.lapses.map_or(0, slot));
+            let mut entry = spoke(
+                *id,
+                &format!("s{id}"),
+                gateway,
+                drawn.lapses.map(slot).unwrap_or(0),
+            );
             entry.tags = tags(drawn.tag);
             // The fixture entry commits to the first key of the spoke.
             let committed = if drawn.reissued { psk(*id + 0x40) } else { psk(*id) };
@@ -501,7 +507,7 @@ fn check_difference(
     // the new netmap fixes stands on the device afterwards. The comparison of the settings above cannot
     // see this, because a device that holds a netmap is taken to hold 0 for such a peer.
     let mut driven = ModelDevice::holding(old.device(device));
-    for peer in old.device(device).map_or(&[][..], Device::peers) {
+    for peer in old.device(device).map(Device::peers).unwrap_or(&[]) {
         if peer.keepalive() == Keepalive::ByPath {
             let by_path = PeerOp::SetKeepalive {
                 key: peer.key(),
@@ -511,7 +517,7 @@ fn check_difference(
         }
     }
     prop_assert_eq!(driven.apply_all(&ops), Ok(()), "{:?}", ops);
-    for peer in new.device(device).map_or(&[][..], Device::peers) {
+    for peer in new.device(device).map(Device::peers).unwrap_or(&[]) {
         if let Keepalive::Fixed { keepalive_s } = peer.keepalive() {
             let held = driven.peers.get(&peer.key()).map(|held| held.keepalive_s);
             prop_assert_eq!(held, Some(keepalive_s), "{:?} after {:?}", peer, ops);
@@ -632,8 +638,8 @@ proptest! {
             prop_assert_eq!(again.1, next);
             // A builder that has seen another roster and another time gives the same.
             let mut builder = NetmapBuilder::new(node(me));
-            let _ = builder.build(home(), &world.held, at(T0));
-            let _ = builder.build(&world.state, &world.held, at(now + 50));
+            let _ignored = builder.build(home(), &world.held, at(T0));
+            let _ignored = builder.build(&world.state, &world.held, at(now + 50));
             let kept = builder.build(&world.state, &world.held, at(now)).expect("as above");
             prop_assert_eq!(&kept.0, &netmap);
             prop_assert_eq!(kept.1, next);

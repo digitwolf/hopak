@@ -1,10 +1,10 @@
 //! The state as a whole (DESIGN.md sections 3.2 and 4.4): batches, saving and rebuilding, and what the
 //! stored objects are.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -273,7 +273,7 @@ fn an_envelope_in_the_wrong_list_of_a_batch_is_refused_for_its_kind() {
 #[test]
 fn a_batch_reports_the_alarms_its_objects_raised() {
     let mut state = started(&mesh_roster(1));
-    assert!(state.apply_record(own_record(BOX, T0)).is_ok());
+    let _ok = state.apply_record(own_record(BOX, T0)).expect("initial record");
     let mut conflicting = record_message(BOX, T0);
     conflicting.wg_port = 51_999;
     let report = state.apply_batch(Batch {
@@ -308,7 +308,7 @@ fn a_roster_that_was_outranked_may_have_cost_records_that_a_sync_brings_back() {
     // rebuilt, so it was not held out of force (DESIGN.md section 3.2).
     let start = || {
         let mut state = started(&roster(1, |message| message.authorities = authorities(&[0, 1])));
-        assert!(state.apply_record(own_record(BOX, T0)).is_ok());
+        let _ok = state.apply_record(own_record(BOX, T0)).expect("initial record");
         state
     };
     let without = roster(2, |message| {
@@ -329,11 +329,9 @@ fn a_roster_that_was_outranked_may_have_cost_records_that_a_sync_brings_back() {
     );
     let mut higher_first = start();
     take(&mut higher_first, authority(0), &with);
-    assert!(
-        higher_first
-            .apply_roster(signed_roster(authority(1), &without))
-            .is_err()
-    );
+    let _err = higher_first
+        .apply_roster(signed_roster(authority(1), &without))
+        .expect_err("outranked");
 
     let rosters = |state: &TrustState| -> Vec<wire::Signed> {
         state
@@ -350,7 +348,7 @@ fn a_roster_that_was_outranked_may_have_cost_records_that_a_sync_brings_back() {
         lower_first.peer_standing(node(NAS), node(BOX), at(T0)),
         PeerStanding::Dropped(PeerDrop::NoRecord)
     );
-    assert!(lower_first.apply_record(own_record(BOX, T0)).is_ok());
+    let _ok = lower_first.apply_record(own_record(BOX, T0)).expect("re-applied");
     assert_eq!(lower_first, higher_first);
 }
 

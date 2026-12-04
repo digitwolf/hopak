@@ -62,7 +62,7 @@ pub fn encode(batch: &Batch) -> Result<Vec<u8>, CacheError> {
     if len > MAX_CACHE_LEN {
         return Err(too_long);
     }
-    let content_len = u32::try_from(content.len()).map_err(|_| too_long)?;
+    let content_len = u32::try_from(content.len()).map_err(|_err| too_long)?;
     let mut bytes = Vec::with_capacity(len);
     bytes.extend_from_slice(MAGIC);
     bytes.push(VERSION);

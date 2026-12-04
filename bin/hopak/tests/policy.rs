@@ -1,11 +1,11 @@
 //! `hopak admin policy check`, `plan` and `apply` in process (DESIGN.md sections 4.6 and 8.2), against the
 //! real hub agent (its driver without kernel devices) and the real coordinator of the rig: the tests of a
 //! text and of the roster in force, the difference and the plan hash, the apply and what it refuses.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
+#![expect(
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -54,7 +54,7 @@ deny  = ["hub:tcp/22"]
 
 /// The policy of `init` with the test of [`NO_SSH`], which it fails: it lets the spokes reach SSH on the hub.
 fn failing() -> String {
-    let tests = &NO_SSH[NO_SSH.find("[[test]]").unwrap()..];
+    let tests = NO_SSH.get(NO_SSH.find("[[test]]").unwrap()..).unwrap();
     format!("{}\n{tests}", Policy::INIT)
 }
 

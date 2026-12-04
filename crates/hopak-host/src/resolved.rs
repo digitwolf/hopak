@@ -140,7 +140,7 @@ impl Resolvectl {
         // On a time-out the future is dropped, and with it the child, which `kill_on_drop` kills.
         let output = tokio::time::timeout(RESOLVECTL_TIMEOUT, child.wait_with_output())
             .await
-            .map_err(|_| ResolvectlError::TimedOut {
+            .map_err(|_elapsed| ResolvectlError::TimedOut {
                 program: program(),
                 command,
             })?

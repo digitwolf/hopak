@@ -113,7 +113,7 @@ fn usable_ed25519(key: &SigPublicKey) -> Result<ed25519_dalek::VerifyingKey, Key
     let key_id = key.key_id();
     // The library's error says only that the bytes are no point, which the variant says already.
     let verifying = ed25519_dalek::VerifyingKey::from_bytes(key.as_bytes())
-        .map_err(|_| KeyError::NotAPoint { key_id })?;
+        .map_err(|_curve| KeyError::NotAPoint { key_id })?;
     // The order is judged first, so that a point of small order is refused as one in every encoding.
     if verifying.is_weak() {
         return Err(KeyError::SmallOrder { key_id });
@@ -185,7 +185,7 @@ pub(crate) fn verify(
             // The library's error tells no more than that the signature was refused.
             verifying
                 .verify_strict(&input, &signature)
-                .map_err(|_| SignedError::Signature { kind, key_id })
+                .map_err(|_bad_sig| SignedError::Signature { kind, key_id })
         }
     }
 }

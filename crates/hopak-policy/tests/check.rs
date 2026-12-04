@@ -1,10 +1,10 @@
 //! The test runner of `policy check` (DESIGN.md section 8.2): which `[[test]]` entries hold, and what each
 //! failure names as the rule, or the absence of a rule, that decided it.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;

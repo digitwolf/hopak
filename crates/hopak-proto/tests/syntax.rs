@@ -1,10 +1,9 @@
 //! The text types of the validated model (DESIGN.md section 13.2): node names, tags, DNS names and
 //! endpoints, each of which has exactly one spelling.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;

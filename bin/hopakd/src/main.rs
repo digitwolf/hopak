@@ -1,21 +1,27 @@
-//! `hopakd`: the hopak agent daemon (DESIGN.md section 11.1).
+//! `hopakd`: the hopak agent daemon (DESIGN.md section 11.1, `designs/quinn-pqc-backend.md`).
 //!
-//! The binary is the composition root: it reads the command line and systemd's variables, installs the log
-//! subscriber (standard error, for journald), builds the one current-thread runtime, opens the kernel
-//! devices and the host adapter, binds the local socket and runs [`hopakd::Agent`] until SIGTERM or
-//! SIGINT. Stopping it leaves the interfaces up (section 11.1) and, with `--resolvectl`, takes the mesh's
-//! names back from systemd-resolved (section 7.4).
+//! The binary is the composition root: it reads the command line, `<state_dir>/settings`, and systemd's
+//! variables, installs the log subscriber (standard error, for journald), builds the one current-thread
+//! runtime, opens the tunnel devices (`KernelBackend` or `QuinnBackend` for `hpk0` and `hpk-gw0`) and the
+//! host adapter, binds the local socket and runs [`hopakd::Agent`] until SIGTERM or SIGINT. Stopping it
+//! leaves the interfaces up (section 11.1) and, with `--resolvectl`, takes the mesh's names back from
+//! systemd-resolved (section 7.4).
 #![forbid(unsafe_code)]
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
+use hopak_core::{BackendKind, CertMode, CongestionKind, PqKem, PqSig, SupportedProtocols};
 use hopak_host::{Nft, Resolvectl};
 use hopak_proto::chain;
 use hopakd::record::Ports;
-use hopakd::{Agent, AgentConfig, AgentError, AgentFiles, Devices, Notifier, StateDir, listen, notify};
+use hopakd::{
+    Agent, AgentConfig, AgentError, AgentFiles, Devices, Notifier, StateDir, TunnelOverrides, TunnelSettings,
+    listen, notify,
+};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tracing::Level;
@@ -25,7 +31,7 @@ const BLOCKING_THREADS: usize = 4;
 /// How long the accept loop gets to end once the driver has stopped.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-/// The hopak agent: kernel WireGuard devices, host state and the signed state of the mesh.
+/// The hopak agent: WireGuard / post-quantum QUIC devices, host state and the signed state of the mesh.
 #[derive(Debug, Parser)]
 #[command(name = "hopakd", version, about)]
 struct Args {
@@ -57,6 +63,44 @@ struct Args {
     /// The UDP port of hpk-gw0: 51820, or a development port beside the interim star (section 15.1).
     #[arg(long, value_name = "PORT", default_value_t = Ports::default().gw, value_parser = port())]
     gw_port: u16,
+    /// Dedicated UDP port of the post-quantum QUIC mesh backend (`hpk0`), separate from `--wg-port`
+    /// (default: 51822, or `quic_port` in `<state_dir>/settings`).
+    #[arg(long, value_name = "PORT", value_parser = port())]
+    quic_port: Option<u16>,
+    /// Dedicated UDP port of the post-quantum QUIC spoke gateway (`hpk-gw0`), separate from `--gw-port`
+    /// (default: 51823, or `gw_quic_port` in `<state_dir>/settings`).
+    #[arg(long, value_name = "PORT", value_parser = port())]
+    gw_quic_port: Option<u16>,
+    /// Mesh tunnel backend for `hpk0`: `kernel` (WireGuard) or `quinn` (PQC QUIC + rustls mTLS).
+    /// Overrides `backend` in `<state_dir>/settings`.
+    #[arg(long, value_name = "BACKEND")]
+    backend: Option<BackendKind>,
+    /// Spoke-gateway tunnel backend for `hpk-gw0`: `kernel` (WireGuard) or `quinn` (PQC QUIC for iOS spokes).
+    /// Overrides `gw_backend` in `<state_dir>/settings`.
+    #[arg(long, value_name = "BACKEND")]
+    gw_backend: Option<BackendKind>,
+    /// Tunnel protocols supported by this hub or device: `wireguard`, `quinn`, or `both`.
+    /// Overrides `protocols` in `<state_dir>/settings`.
+    #[arg(long, value_name = "PROTOCOLS")]
+    protocols: Option<SupportedProtocols>,
+    /// QUIC X.509 certificate mode: `self-issued` (Roster SPKI) or `owner-ca` (offline Owner Root CA).
+    #[arg(long, value_name = "MODE")]
+    cert_mode: Option<CertMode>,
+    /// Post-quantum TLS 1.3 KEM group for `--backend quinn`: `mlkem1024` (default) or `x25519-mlkem768`.
+    #[arg(long, value_name = "KEM")]
+    quic_kem: Option<PqKem>,
+    /// Post-quantum X.509 & TLS 1.3 signature algorithm for `--backend quinn`: `mldsa87` or `mldsa65`.
+    #[arg(long, value_name = "SIG")]
+    quic_sig: Option<PqSig>,
+    /// Outer QUIC congestion controller for `--backend quinn`: `unconstrained` or `bbr`.
+    #[arg(long, value_name = "CC")]
+    quic_congestion: Option<CongestionKind>,
+    /// Path to DER-encoded Owner Root CA certificate (required when `--cert-mode owner-ca`).
+    #[arg(long, value_name = "PATH")]
+    owner_ca_cert: Option<PathBuf>,
+    /// Path to DER-encoded participant certificate signed by Owner Root CA (`--cert-mode owner-ca`).
+    #[arg(long, value_name = "PATH")]
+    participant_cert: Option<PathBuf>,
     /// The uid the local socket serves: root's, 0. Only tests set another.
     #[arg(long, value_name = "UID", default_value_t = 0, hide = true)]
     cli_uid: u32,
@@ -81,16 +125,39 @@ fn main() -> ExitCode {
     };
     let state_dir = dir(&args.state_dir, "STATE_DIRECTORY", "/var/lib/hopak");
     let runtime_dir = dir(&args.runtime_dir, "RUNTIME_DIRECTORY", "/run/hopak");
+    let cli_tunnel = TunnelOverrides {
+        backend: args.backend,
+        gw_backend: args.gw_backend,
+        protocols: args.protocols,
+        quic_port: args.quic_port,
+        gw_quic_port: args.gw_quic_port,
+        cert_mode: args.cert_mode,
+        pq_kem: args.quic_kem,
+        pq_sig: args.quic_sig,
+        congestion: args.quic_congestion,
+        owner_ca_cert: args.owner_ca_cert,
+        participant_cert: args.participant_cert,
+    };
+    let state_handle = StateDir::new(&state_dir);
+    // Files and persistent settings are read before the runtime serves anything.
+    let tunnel = match TunnelSettings::resolve(&state_handle, &cli_tunnel) {
+        Ok(tunnel) => tunnel,
+        Err(error) => {
+            tracing::error!(error = %chain(&error), "invalid tunnel settings");
+            return ExitCode::FAILURE;
+        }
+    };
     let config = AgentConfig {
         state_dir,
         coord_socket: args.coord_socket.clone(),
         ports: Ports {
             wg: args.wg_port,
             gw: args.gw_port,
+            quic: tunnel.quic_port,
+            gw_quic: tunnel.gw_quic_port,
         },
     };
-    // The files are read before the runtime serves anything: this blocks, and nothing else runs yet.
-    let files = match AgentFiles::load(StateDir::new(&config.state_dir)) {
+    let files = match AgentFiles::load(state_handle) {
         Ok(files) => files,
         Err(error) => {
             tracing::error!(error = %chain(&error), "agent not started");
@@ -116,7 +183,8 @@ fn main() -> ExitCode {
         nft: Nft::new(args.nft),
         resolvectl,
     };
-    match runtime.block_on(run(files, config, socket, host, args.cli_uid)) {
+    let outcome = runtime.block_on(run(files, config, tunnel, socket, host, args.cli_uid));
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = %chain(&error), "agent stopped");
@@ -141,7 +209,7 @@ fn install_logging(level: Level) {
         .with_target(false)
         .try_init();
     if let Err(error) = installed {
-        eprintln!("hopakd: no log subscriber: {error}");
+        let _best_effort = writeln!(std::io::stderr(), "hopakd: no log subscriber: {error}");
     }
 }
 
@@ -156,12 +224,13 @@ struct Host {
 async fn run(
     files: AgentFiles,
     config: AgentConfig,
+    tunnel: TunnelSettings,
     socket: PathBuf,
     host: Host,
     cli_uid: u32,
 ) -> Result<(), AgentError> {
-    let devices = Devices::open(host.nft, &StateDir::new(&config.state_dir))?;
-    let mut agent = Agent::new(files, &config, Some(devices));
+    let devices = Devices::open_with(host.nft, &StateDir::new(&config.state_dir), &tunnel)?;
+    let mut agent = Agent::new(files, &config, Some(devices)).with_tunnel_settings(tunnel);
     if let Some(resolvectl) = host.resolvectl {
         agent = agent.with_resolvectl(resolvectl);
     }

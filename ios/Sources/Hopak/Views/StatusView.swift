@@ -71,6 +71,7 @@ private struct ConnectionCard: View {
             Text(Self.notConnectedText(model.status))
                 .foregroundStyle(.secondary)
         } else if model.reportIsCurrent, let engine = model.report?.engine {
+            protocolRow(engine)
             handshakeRow(engine)
             KeyValueRow("Received", Self.bytes(engine.rxBytes))
             KeyValueRow("Sent", Self.bytes(engine.txBytes))
@@ -103,6 +104,18 @@ private struct ConnectionCard: View {
         case .reasserting: "Reconnecting after a network change…"
         case .disconnecting: "Disconnecting…"
         default: "Connect to see the handshake and the traffic."
+        }
+    }
+
+    @ViewBuilder
+    private func protocolRow(_ engine: EngineStatus) -> some View {
+        if engine.backend == "quinn" {
+            let kem = engine.pqKem == "x25519-mlkem768" ? "X25519+ML-KEM-768" : "ML-KEM-1024"
+            let sig = engine.pqSig == "mldsa65" ? "ML-DSA-65" : "ML-DSA-87"
+            let mode = engine.certMode == "owner-ca" ? "Owner CA" : "Self-issued"
+            KeyValueRow("Protocol", "QUIC PQC", secondary: "\(kem) · \(sig) · \(mode)")
+        } else if engine.backend == "wireguard" {
+            KeyValueRow("Protocol", "WireGuard")
         }
     }
 

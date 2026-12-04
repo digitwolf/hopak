@@ -6,11 +6,10 @@
 //! Private, shared, loopback and other special addresses appear here as the subject of the rule. The
 //! examples that are forwarded come from the documentation ranges, apart from three addresses just outside
 //! the shared space and a private range, which stand for no host.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "workspace member integration test"
 )]
 
 use std::net::{IpAddr, Ipv4Addr};

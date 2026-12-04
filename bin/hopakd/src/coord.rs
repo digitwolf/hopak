@@ -157,7 +157,7 @@ impl CoordLink {
     pub(crate) async fn connect(path: &Path) -> Result<Self, LinkError> {
         let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
             .await
-            .map_err(|_| LinkError::TimedOut)?
+            .map_err(|_elapsed| LinkError::TimedOut)?
             .map_err(|source| LinkError::Connect { source })?;
         Ok(Self::from_stream(stream))
     }
@@ -209,7 +209,7 @@ impl CoordLink {
         };
         tokio::time::timeout(IO_TIMEOUT, write)
             .await
-            .map_err(|_| LinkError::TimedOut)?
+            .map_err(|_elapsed| LinkError::TimedOut)?
             .map_err(|source| LinkError::Stream { source })
     }
 
@@ -276,7 +276,7 @@ async fn send_with_fd(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> 
 /// of each record.
 pub(crate) fn heads(state: &TrustState) -> wire::Heads {
     wire::Heads {
-        roster_serial: state.serial().map_or(0, Serial::get),
+        roster_serial: state.serial().map(Serial::get).unwrap_or(0),
         roster_hash: state.hash().map(Vec::from).unwrap_or_default(),
         record_seqs: state
             .records()

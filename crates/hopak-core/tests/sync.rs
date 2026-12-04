@@ -1,10 +1,10 @@
 //! The record a driver keeps of one device (DESIGN.md sections 5.2 and 12.2, ISSUES #21): the lists it
 //! hands out while every `apply` succeeds, and how it brings a device back after one that failed.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -248,7 +248,7 @@ fn a_list_that_was_handed_out_and_not_reported_on_counts_as_failed() {
     let ops = sync.ops(&new, None).expect("the device is known");
     // The driver applied part of it and lost track of the outcome.
     device.fault = Some(Fault::After { applied: 1 });
-    let _ = now(device.apply(&ops));
+    let _ignored = now(device.apply(&ops));
     assert!(sync.ops(&new, None).is_none());
     let live = now(device.snapshot()).expect("the model reads");
     let ops = sync.ops(&new, Some(&live)).expect("a snapshot was given");

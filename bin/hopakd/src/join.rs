@@ -584,7 +584,7 @@ impl Enrolment {
     /// call while one runs; `None` when no deadline applies.
     pub(crate) fn deadline_check_at(&self) -> Option<WallTime> {
         let deadline = self.deadline()?;
-        Some(self.last_call.map_or(deadline, last_call_end))
+        Some(self.last_call.map(last_call_end).unwrap_or(deadline))
     }
 
     /// Whether the owner may have confirmed the join without the node hearing of it: the coordinator
@@ -871,7 +871,7 @@ mod tests {
     #[test]
     fn a_token_is_refused_when_lapsed_through_another_introducer_or_dialling_out() {
         let good = message(0x5E);
-        assert!(check_token(&text(&good), at(NOT_AFTER - 1)).is_ok());
+        let _ok = check_token(&text(&good), at(NOT_AFTER - 1)).unwrap();
         // `not_after` is the first second at which it no longer holds.
         let lapsed = check_token(&text(&good), at(NOT_AFTER)).unwrap_err();
         assert!(matches!(lapsed, JoinError::Lapsed { .. }), "{lapsed:?}");

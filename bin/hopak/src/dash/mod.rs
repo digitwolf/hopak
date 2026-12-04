@@ -143,7 +143,7 @@ pub fn run(runtime: Runtime, paths: &Paths, args: DashArgs, start: Start) -> any
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
         Err(error) => {
-            let _ = ratatui::try_restore();
+            let _best_effort = ratatui::try_restore();
             return Err(error).context("setting up the terminal");
         }
     };
@@ -240,7 +240,7 @@ fn event_loop(
             None => {}
             Some(Effect::Quit) => return Ok(()),
             Some(Effect::Refresh) => {
-                let _ = requests.try_send(Request::Refresh);
+                let _best_effort = requests.try_send(Request::Refresh);
             }
             Some(Effect::Doctor) => {
                 if requests.try_send(Request::Doctor).is_err() {
@@ -250,7 +250,7 @@ fn event_loop(
             Some(Effect::Run(command)) => {
                 let outcome = on_terminal(terminal, paths, &command)?;
                 app.on_finished(&command, &outcome);
-                let _ = requests.try_send(Request::Refresh);
+                let _best_effort = requests.try_send(Request::Refresh);
             }
         }
     }
@@ -325,7 +325,7 @@ fn on_terminal(
     stdout.flush().context("reporting the command")?;
     let mut answer = String::new();
     // An error to read standard input means there is no one to wait for.
-    let _ = io::stdin().read_line(&mut answer);
+    let _no_stdin = io::stdin().read_line(&mut answer);
     terminal::enable_raw_mode().context("entering raw mode")?;
     execute!(
         stdout,

@@ -1,10 +1,11 @@
 //! The secret types through the public interface: what they show of themselves, what they cannot be made
 //! to do, and what is derived from them.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -30,7 +31,6 @@ macro_rules! assert_not_impl {
             }
             impl<T: ?Sized> Ambiguous<()> for T {}
             $({
-                #[allow(dead_code, reason = "a marker that is only named, never built")]
                 struct Marker;
                 impl<T: ?Sized + $trait> Ambiguous<Marker> for T {}
             })+

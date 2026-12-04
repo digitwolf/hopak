@@ -263,7 +263,7 @@ impl Scene {
             let payload = encode_payload(record).expect("a record is short");
             let record = NodeRecord::from_payload(payload).expect("the fixture record is valid");
             // A record of a node that is no member in force is refused, as it would be on a node.
-            let _ = state.apply_record(identity(id).sign(&record));
+            let _ignored = state.apply_record(identity(id).sign(&record));
         }
         state
     }

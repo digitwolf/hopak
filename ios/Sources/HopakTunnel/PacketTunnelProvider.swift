@@ -53,6 +53,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         /// or the profile's own (`endpointOverridden` false).
         var endpoint: SpokeSummary.Endpoint?
         var endpointOverridden = false
+        var tunnelSettings = TunnelProtocolSettings.default
         var resolved: ResolvedEndpoint?
         var importedAt: Date?
         var keychain: ExtensionCheck?
@@ -124,10 +125,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return fail(done, TunnelFailure.invalidProfile.error(Self.noEndpoint))
         }
         // Read at every start, so a change saved in the app applies from the next connection on.
-        let (endpoint, overridden) = effectiveEndpoint(profile: profileEndpoint)
+        let configuration = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        let tunnelSettings = ExtensionProtocol.tunnelSettings(in: configuration)
+        let (endpoint, overridden) = effectiveEndpoint(profile: profileEndpoint, tunnelSettings: tunnelSettings)
         update {
             $0.endpoint = endpoint
             $0.endpointOverridden = overridden
+            $0.tunnelSettings = tunnelSettings
         }
 
         // 2. The endpoint's address. No path is known yet; AI_ADDRCONFIG still filters, since no utun holds
@@ -179,18 +183,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
 
         // 5. The engine. The profile text is wiped as soon as it returns (the `defer` above).
+        let tunnelSettings = current.tunnelSettings
+        let optionsJSON = tunnelSettings.optionsJSON()
         let sink = EngineLogSink { [weak self] line in self?.engineFailed(line) }
-        let rc = text.withCString { config in
+        let rc: Int32 = text.withCString { config in
             resolved.engineText.withCString { endpoint in
-                hpk_spoke_start(config, endpoint, fd, engineLogCallback, sink.retainedContext())
+                if let optionsJSON {
+                    return optionsJSON.withCString { options in
+                        hpk_spoke_start_with_options(
+                            config, endpoint, fd, options, engineLogCallback, sink.retainedContext()
+                        )
+                    }
+                }
+                return hpk_spoke_start(config, endpoint, fd, engineLogCallback, sink.retainedContext())
             }
         }
         guard rc == HPK_OK else {
-            let message = "The WireGuard engine couldn’t start: \(SpokeEngine.describe(rc))."
+            let message = "The tunnel engine couldn’t start: \(SpokeEngine.describe(rc))."
             return fail(done, TunnelFailure.engineStart.error(message))
         }
         update { $0.phase = .running }
-        Self.log.notice("engine started, utun fd \(fd), endpoint \(resolved.engineText, privacy: .public)")
+        Self.log.notice("engine started backend=\(tunnelSettings.backend, privacy: .public), utun fd \(fd), endpoint \(resolved.engineText, privacy: .public)")
         startMonitoring()
         done(nil)
     }
@@ -291,12 +304,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
-    /// The owner's endpoint from the configuration's `providerConfiguration`, else the profile's. A stored
-    /// value that is not "host:port" (the app never saves one) is logged and ignored.
-    private func effectiveEndpoint(profile: SpokeSummary.Endpoint) -> (SpokeSummary.Endpoint, overridden: Bool) {
+    /// The owner's endpoint from the configuration's `providerConfiguration`, else the profile's. When the
+    /// post-quantum QUIC backend (`quinn`) is active and no explicit override was set, routes to the
+    /// configured dedicated `quicPort` (default `51823`) instead of the profile's WireGuard port (`51820`)
+    /// so WireGuard and QUIC never share a UDP socket.
+    private func effectiveEndpoint(
+        profile: SpokeSummary.Endpoint,
+        tunnelSettings: TunnelProtocolSettings
+    ) -> (SpokeSummary.Endpoint, overridden: Bool) {
         let configuration = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         switch ExtensionProtocol.endpointOverride(in: configuration) {
         case .none:
+            if tunnelSettings.isQuinn && profile.port != tunnelSettings.quicPort {
+                let quicEndpoint = SpokeSummary.Endpoint(
+                    host: profile.host, port: tunnelSettings.quicPort, isIP: profile.isIP
+                )
+                Self.log.notice("QUIC backend using dedicated port \(quicEndpoint.text, privacy: .public) in place of WireGuard port \(profile.port)")
+                return (quicEndpoint, false)
+            }
             return (profile, false)
         case .valid(let host, let port):
             let chosen = SpokeSummary.Endpoint(host: host, port: port, isIP: IPText.isIP(host))

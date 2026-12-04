@@ -16,6 +16,11 @@ path = "src/lib.rs"
 name = "hopak"
 path = "src/main.rs"
 
+[features]
+default = ["backend-kernel", "backend-quinn"]
+backend-kernel = ["hopakd/backend-kernel"]
+backend-quinn = ["hopakd/backend-quinn", "dep:hopak-quinn"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -34,6 +39,7 @@ hopak-core.workspace = true
 hopak-host.workspace = true
 hopak-policy.workspace = true
 hopak-proto.workspace = true
+hopak-quinn = { workspace = true, optional = true }
 hopak-trust.workspace = true
 hopakd.workspace = true
 zeroize.workspace = true

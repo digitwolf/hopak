@@ -3,11 +3,12 @@
 //! a test gives. What `status` shows of the exit spokes and their uplinks, that a gateway without an exit
 //! spoke reads none, that the uplinks are taken again at each build, and that the forwarding lists stay
 //! those of a gateway without the exit.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

@@ -4,8 +4,6 @@
 //! Each call opens its own `rtnetlink` connection and drives it beside the request, so the library spawns
 //! no task. Link messages carry no secret.
 
-use std::future::Future;
-
 use rtnetlink::{Handle, LinkUnspec, LinkWireguard};
 
 use crate::error::{EEXIST, KernelError, Request};

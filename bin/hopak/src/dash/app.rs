@@ -90,7 +90,7 @@ impl Run {
             line.push(' ');
             if arg.is_empty() || arg.contains(char::is_whitespace) {
                 // Writing to a `String` does not fail.
-                let _ = write!(line, "{arg:?}");
+                let _infallible = write!(line, "{arg:?}");
             } else {
                 line.push_str(arg);
             }

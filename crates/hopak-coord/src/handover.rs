@@ -250,7 +250,7 @@ pub fn judge(facts: &ListenerFacts, expected: Expected) -> Result<(), ListenerRe
     if !facts.listening {
         return Err(ListenerRefusal::NotListening);
     }
-    let found = facts.local.map_or(0, |local| local.port());
+    let found = facts.local.map(|local| local.port()).unwrap_or(0);
     if found != expected.port {
         return Err(ListenerRefusal::Port {
             expected: expected.port,
@@ -288,7 +288,7 @@ impl ListenerSlot {
 
     /// Whether the slot was given a listener, or can no longer take one.
     pub fn is_taken(&self) -> bool {
-        self.accept.lock().map_or(true, |slot| slot.is_none())
+        self.accept.lock().map(|slot| slot.is_none()).unwrap_or(true)
     }
 
     /// Gives the slot its listener. The first call takes the slot; a later one is refused, and the listener
@@ -298,7 +298,9 @@ impl ListenerSlot {
         let Some(sender) = sender else {
             return Err(ListenerRefusal::Held);
         };
-        sender.send(listener).map_err(|_| ListenerRefusal::NotServing)
+        sender
+            .send(listener)
+            .map_err(|_closed| ListenerRefusal::NotServing)
     }
 }
 

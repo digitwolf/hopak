@@ -29,9 +29,11 @@
 #define HPK_ERR_INVALID_FD       -7  /* negative, or cannot be duplicated or used */
 #define HPK_ERR_NO_PRIVATE_KEY   -8  /* the text has no PrivateKey (a key made in the app) */
 #define HPK_ERR_RUNTIME          -9  /* the runtime could not be built */
-#define HPK_ERR_DEVICE_START    -10  /* GotaTun could not start (the UDP socket could not be bound, ...) */
-#define HPK_ERR_TIMEOUT         -11
-#define HPK_ERR_BUSY            -12  /* the engine's command queue is full */
+#define HPK_ERR_DEVICE_START         -10  /* backend device could not start (UDP bind, TLS config, ...) */
+#define HPK_ERR_TIMEOUT              -11
+#define HPK_ERR_BUSY                 -12  /* the engine's command queue is full */
+#define HPK_ERR_INVALID_OPTIONS      -13  /* options_json failed to parse or violated constraints */
+#define HPK_ERR_BACKEND_UNAVAILABLE  -14  /* requested backend is not compiled into this binary */
 
 /* Log levels passed to hpk_log_fn. HPK_LOG_FATAL is an event, not a severity: the engine stopped carrying
    traffic on its own (a TUN or UDP failure), and the extension should end the tunnel with
@@ -52,7 +54,7 @@
    returns anyway and no further call starts, but `ctx` must stay valid until that call has returned. */
 typedef void (*hpk_log_fn)(void *ctx, int32_t level, const char *line);
 
-/* Starts the engine.
+/* Starts the engine with default options (the compiled default backend).
    config:   the wg-quick text of the spoke, with PrivateKey; at most 4096 bytes.
    endpoint: the gateway's resolved address, "a.b.c.d:port" or "[v6]:port" (a NAT64-synthesised address
              is fine). NULL waits for the peer to dial, which only tests use.
@@ -62,6 +64,18 @@ typedef void (*hpk_log_fn)(void *ctx, int32_t level, const char *line);
              hpk_log_fn for a callback that does not return).
    Returns HPK_OK once the device runs, or a negative code; within 3 s, after any stop in progress. */
 int32_t hpk_spoke_start(const char *config, const char *endpoint, int32_t tun_fd, hpk_log_fn log, void *ctx);
+
+/* Starts the engine with explicit JSON tunnel options (selecting between GotaTun WireGuard and
+   hopak-quinn post-quantum QUIC, CNSA 2.0 SelfIssued or OwnerCa).
+   options_json: optional NUL-terminated UTF-8 JSON object (at most 128 KiB), or NULL for defaults.
+                 Keys (all optional): "backend" ("wireguard"|"quinn"), "protocols" ("wireguard"|"quinn"|"both"),
+                 "quic_port" (1..65535), "cert_mode" ("self-issued"|"owner-ca"),
+                 "pq_kem" ("mlkem1024"|"x25519-mlkem768"), "pq_sig" ("mldsa87"|"mldsa65"),
+                 "congestion" ("unconstrained"|"bbr"), "owner_ca_cert_base64", "participant_cert_base64".
+   Returns HPK_OK once the device runs, HPK_ERR_INVALID_OPTIONS, HPK_ERR_BACKEND_UNAVAILABLE, or another
+   negative code; within 3 s, after any stop in progress. */
+int32_t hpk_spoke_start_with_options(const char *config, const char *endpoint, int32_t tun_fd,
+                                     const char *options_json, hpk_log_fn log, void *ctx);
 
 /* Points the engine at a new resolved gateway address ("a.b.c.d:port" or "[v6]:port"), keeping the
    session, and sends a keepalive so the gateway roams. Returns HPK_OK once queued, or a negative code. */
@@ -84,12 +98,16 @@ void hpk_spoke_wake(void);
 /* The status as JSON, for handleAppMessage. Free with hpk_free; NULL only if allocation failed.
    {"state": "starting"|"running"|"suspended"|"failed"|"stopped",
     "handshake_age_s": seconds since the session was established, or null without one,
-    "rx_bytes": decrypted bytes and handshakes received, "tx_bytes": WireGuard bytes sent (keepalives too),
+    "rx_bytes": decrypted bytes and handshakes received, "tx_bytes": tunnel bytes sent,
     "endpoint": "a.b.c.d:port" or "[v6]:port" or null,
     "last_error": text or null, cleared when the engine runs again after the error,
     "local_port": UDP port or null, "peer_public_key": base64,
+    "backend": "wireguard"|"quinn", "compiled_backends": "wireguard"|"quinn"|"both",
+    "cert_mode": "self-issued"|"owner-ca"|null, "pq_kem": "mlkem1024"|"x25519-mlkem768"|null,
+    "pq_sig": "mldsa87"|"mldsa65"|null,
     "drops": {"tun_write", "udp_send", "udp_recv_invalid"}, "errors": {"tun", "tun_malformed", "udp"}}
-   With state "stopped", or "starting" while hpk_spoke_start runs, only the first six keys are present.
+   With state "stopped", or "starting" while hpk_spoke_start runs, only the first six keys plus
+   "compiled_backends" are present.
    "failed": the engine has stopped carrying traffic, closed its socket and sends nothing; stop it.
    An idle healthy session shows ages up to 180 s, so an old age alone does not mean the tunnel is down. */
 char *hpk_spoke_status(void);

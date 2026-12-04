@@ -1,11 +1,11 @@
 //! Reachability and its difference between two rosters, which `policy plan` prints (DESIGN.md section
 //! 8.2): what a new policy text, a new entry, a removed entry and a changed tag open and close, in what
 //! order, and how it is written for the terminal.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;

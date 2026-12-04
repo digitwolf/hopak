@@ -3,11 +3,12 @@
 //!
 //! Argon2id at the floor takes 64 MiB and about a second in a test build, so the tests that reach it are
 //! few and share one sealed file. Everything else is judged from the header, before any key is derived.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;

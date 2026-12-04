@@ -324,7 +324,10 @@ impl Store {
 
     /// The rosters an enrolment stream may be sent, in the order they were taken.
     pub(crate) fn history(&self) -> &[Listed] {
-        self.mesh.as_ref().map_or(&[], |mesh| mesh.history.as_slice())
+        self.mesh
+            .as_ref()
+            .map(|mesh| mesh.history.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Whether [`Self::sweep`] has work at `now`: a redemption read back and not yet settled, one whose
@@ -1233,7 +1236,7 @@ fn hex_text(bytes: &[u8]) -> String {
         .iter()
         .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
             use std::fmt::Write as _;
-            let _ = write!(text, "{byte:02X}");
+            let _infallible = write!(text, "{byte:02X}");
             text
         })
 }

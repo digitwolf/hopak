@@ -9,17 +9,18 @@
 //! outbound, also in the middle of a write; a roster that arrives again changes neither its origin nor the
 //! log; streams and datagrams from anything but a member are counted and dropped; the 60 s cadence; and an
 //! agent given no transport binds nothing.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
 
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::net::SocketAddrV6;
 use std::path::Path;
@@ -530,7 +531,7 @@ async fn serve_lies(mut listener: WireListener, serial: u64, served: mpsc::Sende
             let answer = vec![hub_hello(serial), Msg::Update(wire::Update::default())];
             write_messages(&mut stream, answer).await;
             let mut rest = Vec::new();
-            let _ = stream.read_to_end(&mut rest).await;
+            let _ignored = stream.read_to_end(&mut rest).await;
         });
     }
 }
@@ -682,7 +683,7 @@ async fn a_head_is_fetched_within_a_minute_of_the_peers_sync_port_serving_after_
         });
         write_messages(&mut stream, vec![hub_hello(2), update]).await;
         let mut rest = Vec::new();
-        let _ = stream.read_to_end(&mut rest).await;
+        let _ignored = stream.read_to_end(&mut rest).await;
     });
     boxed
         .status_within(Duration::from_secs(61), |s| s["roster"]["serial"] == 2)
@@ -721,7 +722,7 @@ async fn forged_rosters_from_a_peer_are_refused_counted_and_the_stream_is_cut_at
     }
     write_messages(&mut stream, answer).await;
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest).await;
+    let _ignored = stream.read_to_end(&mut rest).await;
     let status = boxed
         .status_within(Duration::from_secs(1), |s| {
             peer(s, HUB)["last_sync_at"].is_number()
@@ -877,7 +878,7 @@ async fn a_peer_that_sends_copies_of_what_the_agent_holds_is_cut_off_past_1024_e
     write_messages(&mut stream, vec![copies(MAX_UPDATE_OBJECTS)]).await;
     write_messages(&mut stream, vec![copies(MAX_UPDATE_OBJECTS)]).await;
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest).await;
+    let _ignored = stream.read_to_end(&mut rest).await;
     assert!(sent.elapsed() < Duration::from_secs(1), "{:?}", sent.elapsed());
     let status = boxed
         .status_within(Duration::from_secs(1), |s| peer(s, HUB)["last_sync_dir"] == "in")
@@ -896,7 +897,7 @@ async fn a_peer_that_sends_copies_of_what_the_agent_holds_is_cut_off_past_1024_e
     let answer = vec![hub_hello(2), copies(MAX_UPDATE_OBJECTS), copies(1)];
     write_messages(&mut stream, answer).await;
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest).await;
+    let _ignored = stream.read_to_end(&mut rest).await;
     let status = boxed
         .status_within(Duration::from_secs(1), |s| peer(s, HUB)["last_sync_dir"] == "out")
         .await;
@@ -959,7 +960,7 @@ async fn a_peer_that_signs_its_own_record_again_and_again_is_cut_off_at_16_repea
     updates.extend((1..=40).map(|k| records_of(HUB, [T0 + k])));
     write_messages(&mut stream, updates).await;
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest).await;
+    let _ignored = stream.read_to_end(&mut rest).await;
     assert_eq!(hub_session(&boxed, "in").await, (cut.clone(), json!(20 + 17)));
 
     // Inbound, by `PublishRecord`, in a session of its own.
@@ -971,7 +972,7 @@ async fn a_peer_that_signs_its_own_record_again_and_again_is_cut_off_at_16_repea
     });
     write_messages(&mut stream, publishes.collect()).await;
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest).await;
+    let _ignored = stream.read_to_end(&mut rest).await;
     assert_eq!(hub_session(&boxed, "in").await, (cut.clone(), json!(17)));
 
     // Inbound, the hub's statements about the roster in force, one `Update` each: the hub is a witness.
@@ -998,7 +999,7 @@ async fn a_peer_that_signs_its_own_record_again_and_again_is_cut_off_at_16_repea
     });
     write_messages(&mut stream, statements.collect()).await;
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest).await;
+    let _ignored = stream.read_to_end(&mut rest).await;
     assert_eq!(hub_session(&boxed, "in").await, (cut.clone(), json!(0)));
     let status = boxed.status().await;
     assert_eq!(status["refused"], 0, "{status}");
@@ -1012,7 +1013,7 @@ async fn a_peer_that_signs_its_own_record_again_and_again_is_cut_off_at_16_repea
     answer.extend((201..=240).map(|k| records_of(HUB, [T0 + k])));
     write_messages(&mut stream, answer).await;
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest).await;
+    let _ignored = stream.read_to_end(&mut rest).await;
     assert_eq!(hub_session(&boxed, "out").await, (cut, json!(17)));
     let status = boxed.status().await;
     assert_eq!(status["refused"], 0, "{status}");
@@ -1164,7 +1165,7 @@ async fn an_outbound_session_whose_write_runs_at_its_limit_is_cut_30_s_after_it_
             }
         }
         let pong = frame_of(Msg::Pong(wire::Pong {}));
-        let _ = stream.write_all(&pings(256 * 1024 / pong.len() + 1000)).await;
+        let _ignored = stream.write_all(&pings(256 * 1024 / pong.len() + 1000)).await;
         stream
     });
     let status = boxed
@@ -1216,7 +1217,7 @@ async fn a_roster_that_arrives_again_from_another_origin_changes_neither_its_ori
     write_messages(&mut stream, vec![again]).await;
     stream.shutdown().await.unwrap();
     let mut rest = Vec::new();
-    let _ = stream.read_to_end(&mut rest).await;
+    let _ignored = stream.read_to_end(&mut rest).await;
     let status = boxed
         .status_within(Duration::from_secs(1), |s| {
             peer(s, HUB)["last_sync_at"].is_number()

@@ -1,0 +1,710 @@
+//! [`QuinnBackend`]: the `hopak_core::WgBackend` implementation over QUIC (`quinn` + `rustls` PQC mTLS).
+
+mod config;
+mod dataplane;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use bytes::Bytes;
+use hopak_core::{BackendCaps, DeviceId, DeviceSpec, IpNet, PeerOp, PeerStats, WgBackend, WgError};
+use hopak_proto::WgPublicKey;
+use quinn::{Endpoint, VarInt};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::backend::config::{build_endpoint_config, build_quic_configs};
+use crate::backend::dataplane::{
+    PeerRuntime, SharedPipeline, ensure_connecting, rearm_keepalive, spawn_accept_loop, spawn_egress_loop,
+};
+use crate::certs::build_node_cert;
+use crate::error::QuinnError;
+use crate::mux::{PeerMuxSocket, PeerMuxState, bind_udp_socket};
+use crate::settings::{QuicSpkiCommit, QuinnSettings};
+use crate::tun::{
+    EgressSource, PacketSink, PacketTap, TunEndpoint, TunOpener, memory_pair, open_fd_endpoint,
+};
+use crate::verify::AuthorizedPeers;
+
+/// Minimum device MTU accepted by `QuinnBackend` (`DESIGN.md` section 5.6).
+const MIN_MTU: u16 = 1280;
+
+/// Preserved peer entry carried across a local key rotation or reconfigure (`DESIGN.md` section 5.2).
+struct PreservedPeer {
+    key: WgPublicKey,
+    allowed_ips: Vec<IpNet>,
+    keepalive_s: u16,
+    endpoint: Option<SocketAddr>,
+}
+
+/// Opened TUN or in-memory packet pipes for an [`ActiveDevice`].
+struct TunSetup {
+    sink: PacketSink,
+    egress: EgressSource,
+}
+
+/// Shared inner state coordinated between `QuinnBackend`, the accept loop, and packet forwarders.
+struct ActiveDevice {
+    listen_port: u16,
+    mtu: u16,
+    local_udp_addr: SocketAddr,
+    spki_commit: QuicSpkiCommit,
+    authorized: Arc<RwLock<AuthorizedPeers>>,
+    pipeline: SharedPipeline,
+    accept_task: JoinHandle<()>,
+    egress_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for ActiveDevice {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+        if let Some(handle) = self.egress_task.take() {
+            handle.abort();
+        }
+        self.pipeline
+            .endpoint
+            .close(VarInt::from_u32(0), b"device closed");
+    }
+}
+
+/// Post-quantum QUIC + `rustls` mTLS tunnel backend implementing [`hopak_core::WgBackend`].
+pub struct QuinnBackend {
+    runtime: Handle,
+    device: DeviceId,
+    settings: QuinnSettings,
+    tun_opener: Option<TunOpener>,
+    pending_memory_tun: Option<TunEndpoint>,
+    pinned_spkis: BTreeMap<WgPublicKey, QuicSpkiCommit>,
+    active: Option<ActiveDevice>,
+}
+
+impl fmt::Debug for QuinnBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuinnBackend")
+            .field("device", &self.device)
+            .field("settings", &self.settings)
+            .field("configured", &self.active.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl QuinnBackend {
+    /// Opens a `QuinnBackend` for `device` with `settings` and an optional platform TUN opener.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::NoRuntime`] if called outside an active Tokio runtime.
+    pub fn open(
+        device: DeviceId,
+        settings: QuinnSettings,
+        tun_opener: Option<TunOpener>,
+    ) -> Result<Self, QuinnError> {
+        let runtime = Handle::try_current().map_err(|_err| QuinnError::NoRuntime)?;
+        Ok(Self {
+            runtime,
+            device,
+            settings,
+            tun_opener,
+            pending_memory_tun: None,
+            pinned_spkis: BTreeMap::new(),
+            active: None,
+        })
+    }
+
+    /// Opens an in-memory `QuinnBackend` paired with a [`PacketTap`] so tests and benchmarks can drive
+    /// real UDP + PQC mTLS tunnels without root or `/dev/net/tun`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::NoRuntime`] if called outside an active Tokio runtime.
+    pub fn open_in_memory(
+        device: DeviceId,
+        settings: QuinnSettings,
+    ) -> Result<(Self, PacketTap), QuinnError> {
+        let runtime = Handle::try_current().map_err(|_err| QuinnError::NoRuntime)?;
+        let (tap, endpoint) = memory_pair();
+        Ok((
+            Self {
+                runtime,
+                device,
+                settings,
+                tun_opener: None,
+                pending_memory_tun: Some(endpoint),
+                pinned_spkis: BTreeMap::new(),
+                active: None,
+            },
+            tap,
+        ))
+    }
+
+    /// Returns the active settings of this backend.
+    pub const fn settings(&self) -> &QuinnSettings {
+        &self.settings
+    }
+
+    /// Returns the bound local UDP `SocketAddr` once [`WgBackend::configure`] has succeeded.
+    pub fn local_udp_addr(&self) -> Option<SocketAddr> {
+        self.active.as_ref().map(|dev| dev.local_udp_addr)
+    }
+
+    /// Returns this node's deterministic X.509 `SubjectPublicKeyInfo` commitment once configured.
+    pub fn local_spki_commit(&self) -> Option<QuicSpkiCommit> {
+        self.active.as_ref().map(|dev| dev.spki_commit)
+    }
+
+    /// Explicitly pins `peer`'s expected `ML-DSA` SPKI commitment (`CertMode::SelfIssued` Roster pin).
+    pub fn pin_peer_spki(&mut self, peer: WgPublicKey, commit: QuicSpkiCommit) {
+        self.pinned_spkis.insert(peer, commit);
+        if let Some(active) = &self.active {
+            let mut auth = active
+                .authorized
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            auth.upsert(peer, Some(commit));
+        }
+    }
+
+    /// Hitlessly binds a fresh UDP socket (port `0`) and swaps it into the live QUIC endpoint
+    /// without dropping active sessions (for mobile network path changes, `DESIGN.md` section 6.8).
+    /// Sends a keepalive datagram to every connected peer so the remote side roams to the new source
+    /// port immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::Socket`] if binding or rebinding fails, or [`QuinnError::Tun`] if the
+    /// device has not been configured yet.
+    pub fn rebind_udp(&mut self) -> Result<SocketAddr, QuinnError> {
+        let Some(active) = &mut self.active else {
+            return Err(QuinnError::Tun {
+                ifname: self.device.interface(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "device not configured yet",
+                )),
+            });
+        };
+        let bind_addr = SocketAddr::new(self.settings.bind_ip, 0);
+        let udp = bind_udp_socket(bind_addr).map_err(|source| QuinnError::Socket {
+            addr: bind_addr,
+            source: Box::new(source),
+        })?;
+        let local_udp_addr = udp.local_addr().map_err(|source| QuinnError::Socket {
+            addr: bind_addr,
+            source: Box::new(source),
+        })?;
+        let mux_socket = Arc::new(PeerMuxSocket::new(
+            Arc::new(udp),
+            local_udp_addr,
+            Arc::clone(&active.pipeline.mux),
+        ));
+        active
+            .pipeline
+            .endpoint
+            .rebind_abstract(mux_socket)
+            .map_err(|source| QuinnError::Socket {
+                addr: local_udp_addr,
+                source: Box::new(source),
+            })?;
+        active.local_udp_addr = local_udp_addr;
+
+        // Nudge every peer so the hub learns the new NAT port immediately instead of waiting for
+        // the next 25 s keepalive tick.
+        let mut peers = active
+            .pipeline
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let to_connect: Vec<WgPublicKey> = peers
+            .iter()
+            .filter_map(|(key, peer)| {
+                if let Some(conn) = &peer.connection {
+                    let _unreliable = conn.send_datagram(Bytes::new());
+                    None
+                } else if peer.keepalive_s > 0 {
+                    Some(*key)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in to_connect {
+            ensure_connecting(&active.pipeline, key, &mut peers);
+        }
+        Ok(local_udp_addr)
+    }
+
+    /// Subscribes to a level-triggered watch channel that transitions to `true` if the active OS
+    /// TUN egress reader exits unexpectedly (EOF or fatal descriptor error).
+    pub fn subscribe_egress_closed(&self) -> Option<watch::Receiver<bool>> {
+        self.active
+            .as_ref()
+            .map(|dev| dev.pipeline.egress_closed.subscribe())
+    }
+
+    /// Deterministically closes the active QUIC endpoint, aborts background accept/egress tasks,
+    /// and awaits their exit so the UDP socket and TUN file descriptor are closed before returning.
+    pub async fn close(&mut self) {
+        let Some(mut old) = self.active.take() else {
+            return;
+        };
+        {
+            let mut peers_guard = old
+                .pipeline
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for peer in peers_guard.values_mut() {
+                peer.close_session(b"device closed");
+            }
+        }
+        let old_egress = old.egress_task.take();
+        old.accept_task.abort();
+        drop(old);
+        if let Some(handle) = old_egress {
+            handle.abort();
+            let _cancelled = handle.await;
+        }
+    }
+
+    async fn configure_device(&mut self, spec: &DeviceSpec) -> Result<(), QuinnError> {
+        if spec.device != self.device {
+            return Err(QuinnError::WrongDevice {
+                backend: self.device,
+                spec: spec.device,
+            });
+        }
+        if spec.mtu < MIN_MTU {
+            return Err(QuinnError::Mtu {
+                got: spec.mtu,
+                min: MIN_MTU,
+            });
+        }
+        let pub_key = spec.private_key.public_key();
+        if let Some(active) = &self.active
+            && active.pipeline.local_key == pub_key
+            && active.listen_port == spec.listen_port
+            && active.mtu == spec.mtu
+        {
+            return Ok(());
+        }
+
+        let preserved = self.take_preserved_peers().await;
+        let bundle = build_node_cert(&spec.private_key, &self.settings)?;
+        let authorized = self.init_authorized_peers();
+        let (client_cfg, server_cfg) =
+            build_quic_configs(&bundle, &self.settings, Arc::clone(&authorized), spec.mtu)?;
+
+        let bind_addr = SocketAddr::new(self.settings.bind_ip, spec.listen_port);
+        let udp = bind_udp_socket(bind_addr).map_err(|source| QuinnError::Socket {
+            addr: bind_addr,
+            source: Box::new(source),
+        })?;
+        let local_udp_addr = udp.local_addr().map_err(|source| QuinnError::Socket {
+            addr: bind_addr,
+            source: Box::new(source),
+        })?;
+
+        let mux = Arc::new(Mutex::new(PeerMuxState::new(&spec.private_key)));
+        let mux_socket = Arc::new(PeerMuxSocket::new(
+            Arc::new(udp),
+            local_udp_addr,
+            Arc::clone(&mux),
+        ));
+        let endpoint_cfg = build_endpoint_config()?;
+        let runtime = quinn::default_runtime().ok_or(QuinnError::NoRuntime)?;
+        let mut endpoint =
+            Endpoint::new_with_abstract_socket(endpoint_cfg, Some(server_cfg), mux_socket, runtime).map_err(
+                |source| QuinnError::Tls {
+                    source: Box::new(source),
+                },
+            )?;
+        endpoint.set_default_client_config(client_cfg);
+
+        let tun = self.setup_tun_io(spec.mtu)?;
+        let peers = self.restore_preserved_peers(preserved, &authorized, &mux);
+        let pipeline = SharedPipeline {
+            runtime: self.runtime.clone(),
+            endpoint,
+            local_key: pub_key,
+            peers,
+            mux,
+            sink: tun.sink,
+            route_gen: Arc::new(AtomicU64::new(1)),
+            egress_closed: watch::channel(false).0,
+        };
+        let accept_task = spawn_accept_loop(pipeline.clone());
+        let egress_task = Some(spawn_egress_loop(pipeline.clone(), tun.egress));
+
+        tracing::info!(
+            device = self.device.interface(),
+            udp = %local_udp_addr,
+            mtu = spec.mtu,
+            cert_mode = %self.settings.cert_mode,
+            kem = %self.settings.pq_kem,
+            sig = %self.settings.pq_sig,
+            congestion = %self.settings.congestion,
+            "configured QUIC PQC mTLS tunnel device"
+        );
+
+        self.active = Some(ActiveDevice {
+            listen_port: spec.listen_port,
+            mtu: spec.mtu,
+            local_udp_addr,
+            spki_commit: bundle.spki_commit,
+            authorized,
+            pipeline,
+            accept_task,
+            egress_task,
+        });
+        Ok(())
+    }
+
+    async fn take_preserved_peers(&mut self) -> Vec<PreservedPeer> {
+        let Some(mut old) = self.active.take() else {
+            return Vec::new();
+        };
+        let preserved = {
+            let mux_guard = old
+                .pipeline
+                .mux
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut peers_guard = old
+                .pipeline
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            peers_guard
+                .values_mut()
+                .map(|p| {
+                    p.close_session(b"rekey");
+                    PreservedPeer {
+                        key: p.key,
+                        allowed_ips: p.allowed_ips.clone(),
+                        keepalive_s: p.keepalive_s,
+                        endpoint: mux_guard.endpoint_of(&p.key),
+                    }
+                })
+                .collect()
+        };
+        // Wait for the old egress task (which holds the TUN `PipeReceiver` fd) to finish dropping its
+        // `OwnedFd` before reopening the same Linux TUN interface name on rekey / port / MTU change.
+        let old_egress = old.egress_task.take();
+        drop(old);
+        if let Some(handle) = old_egress {
+            handle.abort();
+            let _cancelled = handle.await;
+        }
+        preserved
+    }
+
+    fn init_authorized_peers(&self) -> Arc<RwLock<AuthorizedPeers>> {
+        let mut auth = AuthorizedPeers::default();
+        for (key, commit) in &self.pinned_spkis {
+            auth.upsert(*key, Some(*commit));
+        }
+        Arc::new(RwLock::new(auth))
+    }
+
+    fn restore_preserved_peers(
+        &self,
+        preserved: Vec<PreservedPeer>,
+        authorized: &Arc<RwLock<AuthorizedPeers>>,
+        mux: &Arc<Mutex<PeerMuxState>>,
+    ) -> Arc<Mutex<BTreeMap<WgPublicKey, PeerRuntime>>> {
+        let mut map = BTreeMap::new();
+        for entry in preserved {
+            authorized
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upsert(entry.key, self.pinned_spkis.get(&entry.key).copied());
+            mux.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upsert(entry.key, entry.endpoint);
+            map.insert(
+                entry.key,
+                PeerRuntime::new(entry.key, entry.allowed_ips, entry.keepalive_s),
+            );
+        }
+        Arc::new(Mutex::new(map))
+    }
+
+    fn setup_tun_io(&mut self, mtu: u16) -> Result<TunSetup, QuinnError> {
+        if let Some(mem) = self.pending_memory_tun.take() {
+            return Ok(wrap_tun_endpoint(mem));
+        }
+        if let Some(opener) = &self.tun_opener {
+            let ifname = self.device.interface();
+            let (owned_fd, framing) = opener(ifname, mtu).map_err(|source| QuinnError::Tun {
+                ifname,
+                source: Box::new(source),
+            })?;
+            let endpoint = open_fd_endpoint(owned_fd, framing).map_err(|source| QuinnError::Tun {
+                ifname,
+                source: Box::new(source),
+            })?;
+            return Ok(wrap_tun_endpoint(endpoint));
+        }
+        Ok(TunSetup {
+            sink: PacketSink::None,
+            egress: EgressSource::None,
+        })
+    }
+
+    fn apply_ops(&mut self, ops: &[PeerOp]) -> Result<(), QuinnError> {
+        let Some(active) = &self.active else {
+            return Err(QuinnError::Tun {
+                ifname: self.device.interface(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "device not configured yet",
+                )),
+            });
+        };
+        for op in ops {
+            apply_single_op(active, &self.pinned_spkis, op);
+        }
+        Ok(())
+    }
+
+    fn read_snapshot(&self) -> Result<Vec<PeerStats>, QuinnError> {
+        let Some(active) = &self.active else {
+            return Err(QuinnError::Tun {
+                ifname: self.device.interface(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "device not configured yet",
+                )),
+            });
+        };
+        let now = Instant::now();
+        let peers = active
+            .pipeline
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mux = active
+            .pipeline
+            .mux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut stats = Vec::with_capacity(peers.len());
+        for (key, peer) in peers.iter() {
+            let endpoint = if peer.connection.is_some() {
+                mux.confirm_authenticated_rx(*key)
+            } else {
+                mux.endpoint_of(key)
+            };
+            stats.push(PeerStats {
+                key: *key,
+                endpoint,
+                handshake_age: peer.handshake_at.map(|at| now.saturating_duration_since(at)),
+                rx_bytes: peer.rx_bytes.load(Ordering::Relaxed),
+                tx_bytes: peer.tx_bytes.load(Ordering::Relaxed),
+            });
+        }
+        Ok(stats)
+    }
+}
+
+fn wrap_tun_endpoint(endpoint: TunEndpoint) -> TunSetup {
+    match endpoint {
+        TunEndpoint::Memory {
+            rx_outbound,
+            tx_inbound,
+        } => TunSetup {
+            sink: PacketSink::Memory(tx_inbound),
+            egress: EgressSource::Memory(rx_outbound),
+        },
+        TunEndpoint::Fd {
+            reader,
+            writer,
+            framing,
+        } => TunSetup {
+            sink: PacketSink::Fd { writer, framing },
+            egress: EgressSource::Fd { reader, framing },
+        },
+    }
+}
+
+fn apply_single_op(active: &ActiveDevice, pinned_spkis: &BTreeMap<WgPublicKey, QuicSpkiCommit>, op: &PeerOp) {
+    let pipe = &active.pipeline;
+    match op {
+        PeerOp::Upsert {
+            key,
+            psk: _psk,
+            allowed_ips,
+            keepalive_s,
+            initial_endpoint,
+        } => {
+            upsert_peer(
+                active,
+                pinned_spkis,
+                *key,
+                allowed_ips,
+                *keepalive_s,
+                *initial_endpoint,
+            );
+        }
+        PeerOp::SetKeepalive { key, keepalive_s } => {
+            set_peer_keepalive(pipe, *key, *keepalive_s);
+        }
+        PeerOp::SetEndpoint { key, endpoint } => {
+            let mut peers = pipe
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(peer) = peers.get(key) {
+                pipe.mux
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_endpoint(*key, *endpoint);
+                if let Some(conn) = &peer.connection {
+                    // Send a 0-byte keepalive datagram immediately so the remote peer roams onto
+                    // our new path without waiting for the next 25 s keepalive tick.
+                    let _unreliable = conn.send_datagram(Bytes::new());
+                } else if peer.keepalive_s > 0 {
+                    ensure_connecting(pipe, *key, &mut peers);
+                }
+            }
+        }
+        PeerOp::SetEndpointIf {
+            key,
+            expect,
+            endpoint,
+        } => {
+            let exists = pipe
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(key);
+            if exists {
+                pipe.mux
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_endpoint_if(*key, *expect, *endpoint);
+            }
+        }
+        PeerOp::Remove { key } => {
+            active
+                .authorized
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
+            pipe.mux
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
+            if let Some(mut removed) = pipe
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key)
+            {
+                removed.close_session(b"removed");
+                pipe.bump_route_gen();
+                tracing::info!(peer = %key, "removed QUIC peer and closed session");
+            }
+        }
+    }
+}
+
+fn upsert_peer(
+    active: &ActiveDevice,
+    pinned_spkis: &BTreeMap<WgPublicKey, QuicSpkiCommit>,
+    key: WgPublicKey,
+    allowed_ips: &[IpNet],
+    keepalive_s: u16,
+    initial_endpoint: Option<SocketAddr>,
+) {
+    let pipe = &active.pipeline;
+    active
+        .authorized
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upsert(key, pinned_spkis.get(&key).copied());
+    pipe.mux
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upsert(key, initial_endpoint);
+
+    let mut peers = pipe
+        .peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let trigger_handshake = if let Some(existing) = peers.get_mut(&key) {
+        let was_zero = existing.keepalive_s == 0;
+        existing.update_allowed_ips(allowed_ips);
+        existing.keepalive_s = keepalive_s;
+        rearm_keepalive(&pipe.runtime, existing);
+        was_zero && keepalive_s > 0 && existing.connection.is_none()
+    } else {
+        let runtime = PeerRuntime::new(key, allowed_ips.to_vec(), keepalive_s);
+        let start_now = keepalive_s > 0 && initial_endpoint.is_some();
+        peers.insert(key, runtime);
+        start_now
+    };
+    pipe.bump_route_gen();
+    if trigger_handshake {
+        ensure_connecting(pipe, key, &mut peers);
+    }
+}
+
+fn set_peer_keepalive(pipe: &SharedPipeline, key: WgPublicKey, keepalive_s: u16) {
+    let mut peers = pipe
+        .peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let trigger_now = if let Some(peer) = peers.get_mut(&key) {
+        let was_zero = peer.keepalive_s == 0;
+        peer.keepalive_s = keepalive_s;
+        rearm_keepalive(&pipe.runtime, peer);
+        if was_zero && keepalive_s > 0 {
+            if let Some(conn) = &peer.connection {
+                let _unreliable = conn.send_datagram(Bytes::new());
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if trigger_now {
+        ensure_connecting(pipe, key, &mut peers);
+    }
+}
+
+impl WgBackend for QuinnBackend {
+    fn caps(&self) -> BackendCaps {
+        BackendCaps {
+            survives_agent_restart: false,
+            poll_only: true,
+        }
+    }
+
+    async fn configure(&mut self, dev: &DeviceSpec) -> Result<(), WgError> {
+        self.configure_device(dev).await.map_err(WgError::from)
+    }
+
+    fn apply(&mut self, ops: &[PeerOp]) -> impl Future<Output = Result<(), WgError>> {
+        std::future::ready(self.apply_ops(ops).map_err(WgError::from))
+    }
+
+    fn snapshot(&mut self) -> impl Future<Output = Result<Vec<PeerStats>, WgError>> {
+        std::future::ready(self.read_snapshot().map_err(WgError::from))
+    }
+}
+
+const _: fn() = || {
+    fn sendable<T: Send>() {}
+    sendable::<QuinnBackend>();
+};

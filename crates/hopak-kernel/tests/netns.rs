@@ -6,14 +6,12 @@
 //! that holds no interface but loopback and these two, so it can never touch the host's interfaces. The tests
 //! share the two interface names, so they run one at a time.
 #![cfg(target_os = "linux")]
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
-use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
@@ -72,7 +70,7 @@ fn netns<F: Future<Output = ()>>(test: F) {
     refuse_outside_a_private_namespace();
     for device in [DeviceId::Mesh, DeviceId::Gateway] {
         // Absent on the first test; the outcome does not matter.
-        let _ = Command::new("ip")
+        let _ignored = Command::new("ip")
             .args(["link", "del", device.interface()])
             .output();
     }

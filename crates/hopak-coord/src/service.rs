@@ -397,10 +397,13 @@ impl StoreOwner {
             let wait = if store.sweep_due(now) {
                 sweep_after.saturating_duration_since(tokio::time::Instant::now())
             } else {
-                store.next_drop().map_or(SWEEP_INTERVAL, |at| {
-                    let secs = at.as_secs().saturating_sub(now.as_secs());
-                    Duration::from_secs(secs).min(SWEEP_INTERVAL)
-                })
+                store
+                    .next_drop()
+                    .map(|at| {
+                        let secs = at.as_secs().saturating_sub(now.as_secs());
+                        Duration::from_secs(secs).min(SWEEP_INTERVAL)
+                    })
+                    .unwrap_or(SWEEP_INTERVAL)
             };
             // The queue is looked at on every turn, also when a sweep is due: a request that waits is taken
             // first.

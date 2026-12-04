@@ -40,7 +40,6 @@
 //! per stream: a member that opens a new stream starts afresh (ISSUES #76).
 
 use std::collections::BTreeSet;
-use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -505,7 +504,8 @@ async fn server_session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         let wake = server
             .next_deadline()
             .and_then(|at| channel.origin.checked_add(at.since_origin()))
-            .map_or(limit, |at| at.min(limit));
+            .map(|at| at.min(limit))
+            .unwrap_or(limit);
         let Stream { io, buffer, .. } = &mut stream;
         let input = next_input(io, buffer, &mut channel.state, wake).await;
         let now = Instant::now();
@@ -569,7 +569,7 @@ async fn server_outputs<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 if !channel.tell(SyncEvent::Record { key, record, reply }).await {
                     return Err(stopped());
                 }
-                let (published, taken) = verdict.await.map_err(|_| stopped())?;
+                let (published, taken) = verdict.await.map_err(|_closed| stopped())?;
                 stream.judge(1, taken).map_err(Some)?;
                 queue.extend(server.published(published));
                 changed = true;
@@ -635,7 +635,7 @@ mod tests {
             records: 10_000,
             ..Taken::default()
         };
-        assert!(stream.judge(10_000, firsts).is_ok());
+        stream.judge(10_000, firsts).unwrap();
         let repeat = Taken {
             changed: true,
             records: 1,
@@ -643,7 +643,7 @@ mod tests {
             ..Taken::default()
         };
         for _ in 1..MAX_REPEATS {
-            assert!(stream.judge(1, repeat).is_ok());
+            stream.judge(1, repeat).unwrap();
         }
         let Err(SyncError::Repeats { count }) = stream.judge(1, repeat) else {
             panic!("closed at the sixteenth repeat");

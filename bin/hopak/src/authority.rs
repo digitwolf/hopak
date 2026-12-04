@@ -52,7 +52,7 @@ pub enum PassphraseSource {
 impl PassphraseSource {
     /// The file if one is named, else the terminal.
     pub fn from_option(file: Option<PathBuf>) -> Self {
-        file.map_or(Self::Terminal, Self::File)
+        file.map(Self::File).unwrap_or(Self::Terminal)
     }
 
     /// Reads the passphrase. With `confirm`, the terminal asks twice and the two must match.
@@ -107,7 +107,7 @@ pub(crate) fn read_terminal(prompt: &str, max: usize) -> anyhow::Result<Zeroizin
         Ok(read_line(&mut &tty, max)?)
     })();
     let restored = rustix::termios::tcsetattr(&tty, rustix::termios::OptionalActions::Now, &before);
-    let _ = writer.write_all(b"\n");
+    let _best_effort = writer.write_all(b"\n");
     restored.context("turning the terminal's echo back on")?;
     read
 }
@@ -469,7 +469,7 @@ mod tests {
         let err = admin.signed_roster().unwrap_err();
         assert!(format!("{err:#}").contains("longer than"), "{err:#}");
         fs::write(admin.last_signed_path(), "serial x\n").unwrap();
-        assert!(admin.last_signed().is_err());
+        let _err = admin.last_signed().unwrap_err();
 
         let file = dir.path().join("pass");
         fs::write(&file, "secret words\nignored\n").unwrap();
@@ -478,7 +478,7 @@ mod tests {
         let admin = AdminDir::new(dir.path().join("a"));
         admin.create_key(&key, &source.read("", false).unwrap()).unwrap();
         let same = Passphrase::from_bytes(b"secret words".to_vec());
-        assert!(admin.open_key(&same).is_ok());
+        let _key = admin.open_key(&same).unwrap();
         fs::write(&file, "\n").unwrap();
         assert!(source.read("", false).is_err(), "an empty passphrase is refused");
     }

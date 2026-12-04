@@ -256,7 +256,7 @@ pub fn seal(
     let tag = cipher(&key)
         .encrypt_inout_detached(&XNonce::from(nonce), &sealed, body.as_mut_slice().into())
         // The cipher refuses only what is too long for it, which is far more than the length field holds.
-        .map_err(|_| too_long)?;
+        .map_err(|_overflow| too_long)?;
     sealed.extend_from_slice(&body);
     sealed.extend_from_slice(&tag);
     Ok(sealed)
@@ -292,7 +292,7 @@ pub fn open(passphrase: &Passphrase, sealed: &[u8]) -> Result<Unsealed, SealErro
             content.0.as_mut_slice().into(),
             &(*file.tag).into(),
         )
-        .map_err(|_| SealError::WrongPassphrase)?;
+        .map_err(|_aead| SealError::WrongPassphrase)?;
     Ok(content)
 }
 

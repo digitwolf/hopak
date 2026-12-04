@@ -685,14 +685,16 @@ impl PathManager {
         let heard = |after: Duration| {
             relay
                 .heard
-                .map_or(Mono::ZERO, |heard| heard.saturating_add(after))
+                .map(|heard| heard.saturating_add(after))
+                .unwrap_or(Mono::ZERO)
         };
         let quiet = in_use.then(|| heard(RELAY_QUIET));
         let lapsed = needed.then(|| heard(RELAY_LIVE));
         let due = quiet.into_iter().chain(lapsed).min()?;
         let again = relay
             .probed
-            .map_or(Mono::ZERO, |at| at.saturating_add(PROBE_WAIT));
+            .map(|at| at.saturating_add(PROBE_WAIT))
+            .unwrap_or(Mono::ZERO);
         Some(due.max(again))
     }
 

@@ -2,11 +2,11 @@
 //! (its driver without kernel devices) and a real coordinator, on sockets in a temporary directory. `init`,
 //! `spoke add` (also with the internet exit of decision-log row 138), `renew`, `rm`, `revoke`, `node set`
 //! and `device exit`; the agent first, then the coordinator; what each refusal stops.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
+#![expect(
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -1091,6 +1091,7 @@ async fn a_spoke_endpoint_without_a_port_takes_the_port_of_hpk_gw0_from_the_reco
     let ports = Ports {
         wg: 51_821,
         gw: 51_999,
+        ..Ports::default()
     };
     let agent = AgentTask::start_on(rig.path(), None, ports).await;
     rig.init().await;

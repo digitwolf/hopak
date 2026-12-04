@@ -1,0 +1,549 @@
+//! Persistent and CLI-overridable tunnel backend, protocol support, and PQC certificate settings
+//! (`designs/quinn-pqc-backend.md`).
+//!
+//! When `<state_dir>/settings` exists, [`TunnelSettings::resolve`] reads the chosen active backend
+//! (`kernel` or `quinn`), supported communication protocols (`wireguard`, `quinn`, or `both`), dedicated
+//! QUIC UDP port (`quic_port`, default `51822`), certificate mode (`self-issued` or `owner-ca`),
+//! post-quantum KEM/signature algorithms, and optional DER certificate paths before the Tokio runtime
+//! starts. Command-line flags on `hopakd` override individual fields on top of the file.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use hopak_core::{
+    BackendKind, CertMode, CongestionKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT, PqKem, PqSig,
+    SupportedProtocols, TunnelSettingError,
+};
+
+use crate::error::StateError;
+use crate::files::{self, Bounded};
+use crate::state::StateDir;
+
+/// File name inside `<state_dir>` holding persistent tunnel settings.
+pub const SETTINGS_FILE: &str = "settings";
+/// Maximum size of `<state_dir>/settings` in bytes.
+const MAX_SETTINGS_LEN: usize = 16 * 1024;
+/// Maximum size of an X.509 DER certificate file (`ML-DSA-87` certs are ~7.5 KiB; 32 KiB bounds
+/// hostile input).
+const MAX_CERT_DER_LEN: usize = 32 * 1024;
+
+/// Returns the tunnel backend protocols compiled into this binary via Cargo features
+/// (`backend-kernel` and/or `backend-quinn`).
+pub const fn compiled_backends() -> SupportedProtocols {
+    match (cfg!(feature = "backend-kernel"), cfg!(feature = "backend-quinn")) {
+        (true, false) => SupportedProtocols::WireGuard,
+        (false, true) => SupportedProtocols::Quinn,
+        // `(false, false)` is rejected at compile time in `lib.rs`.
+        (true, true) | (false, false) => SupportedProtocols::Both,
+    }
+}
+
+/// Returns the default active mesh tunnel backend for this binary's compiled feature set.
+pub const fn default_backend() -> BackendKind {
+    if cfg!(feature = "backend-kernel") {
+        BackendKind::Kernel
+    } else {
+        BackendKind::Quinn
+    }
+}
+
+/// Active tunnel backend, protocol-support declaration, dedicated QUIC UDP port, and post-quantum
+/// certificate settings for `hpk0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelSettings {
+    /// Which tunnel adapter drives `hpk0` (`kernel` or `quinn`).
+    pub backend: BackendKind,
+    /// Which tunnel adapter drives `hpk-gw0` spoke gateway (`kernel` or `quinn`).
+    pub gw_backend: BackendKind,
+    /// Which tunnel protocols this hub or device declares it supports (`wireguard`, `quinn`, or `both`).
+    pub protocols: SupportedProtocols,
+    /// Dedicated UDP port bound by `QuinnBackend` on `hpk0` (`51822` by default, separate from `wg_port = 51821`).
+    pub quic_port: u16,
+    /// Dedicated UDP port bound by `QuinnBackend` on `hpk-gw0` (`51823` by default, separate from `gw_port = 51820`).
+    pub gw_quic_port: u16,
+    /// Participant X.509 certificate mode (`self-issued` or `owner-ca`).
+    pub cert_mode: CertMode,
+    /// Post-quantum TLS 1.3 key-exchange group (`mlkem1024` or `x25519-mlkem768`).
+    pub pq_kem: PqKem,
+    /// Post-quantum X.509 & TLS 1.3 signature algorithm (`mldsa87` or `mldsa65`).
+    pub pq_sig: PqSig,
+    /// Outer QUIC congestion controller (`unconstrained` or `bbr`).
+    pub congestion: CongestionKind,
+    /// DER-encoded Owner Root CA certificate (`owner-ca` mode).
+    pub owner_ca_cert_der: Option<Vec<u8>>,
+    /// DER-encoded participant leaf certificate signed by the Owner Root CA (`owner-ca` mode).
+    pub participant_cert_der: Option<Vec<u8>>,
+}
+
+impl Default for TunnelSettings {
+    fn default() -> Self {
+        Self {
+            backend: default_backend(),
+            gw_backend: default_backend(),
+            protocols: compiled_backends(),
+            quic_port: DEFAULT_QUIC_PORT,
+            gw_quic_port: DEFAULT_GW_QUIC_PORT,
+            cert_mode: CertMode::SelfIssued,
+            pq_kem: PqKem::MlKem1024,
+            pq_sig: PqSig::MlDsa87,
+            congestion: CongestionKind::Unconstrained,
+            owner_ca_cert_der: None,
+            participant_cert_der: None,
+        }
+    }
+}
+
+/// Optional overrides supplied from the command line or a settings file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelOverrides {
+    /// Override for the active mesh tunnel backend (`hpk0`).
+    pub backend: Option<BackendKind>,
+    /// Override for the active spoke-gateway tunnel backend (`hpk-gw0`).
+    pub gw_backend: Option<BackendKind>,
+    /// Override for the supported protocols (`wireguard`, `quinn`, or `both`).
+    pub protocols: Option<SupportedProtocols>,
+    /// Override for the dedicated mesh QUIC UDP port (`1..=65535`).
+    pub quic_port: Option<u16>,
+    /// Override for the dedicated spoke-gateway QUIC UDP port (`1..=65535`).
+    pub gw_quic_port: Option<u16>,
+    /// Override for the X.509 certificate mode (`self-issued` or `owner-ca`).
+    pub cert_mode: Option<CertMode>,
+    /// Override for the TLS 1.3 post-quantum KEM group.
+    pub pq_kem: Option<PqKem>,
+    /// Override for the X.509 and TLS 1.3 `ML-DSA` signature algorithm.
+    pub pq_sig: Option<PqSig>,
+    /// Override for the outer QUIC congestion controller.
+    pub congestion: Option<CongestionKind>,
+    /// Path to the DER-encoded Owner Root CA certificate (`owner-ca` mode).
+    pub owner_ca_cert: Option<PathBuf>,
+    /// Path to this node's DER-encoded participant certificate (`owner-ca` mode).
+    pub participant_cert: Option<PathBuf>,
+}
+
+impl TunnelSettings {
+    /// Returns `true` if Owner Root CA + participant DER material has been loaded.
+    pub const fn owner_ca_configured(&self) -> bool {
+        self.owner_ca_cert_der.is_some() && self.participant_cert_der.is_some()
+    }
+
+    /// Converts into [`hopak_quinn::QuinnSettings`] when compiled with `backend-quinn`.
+    #[cfg(feature = "backend-quinn")]
+    pub fn to_quinn_settings(&self) -> hopak_quinn::QuinnSettings {
+        let owner_ca = match (&self.owner_ca_cert_der, &self.participant_cert_der) {
+            (Some(root), Some(leaf)) => Some(hopak_quinn::OwnerCaMaterial {
+                root_ca_cert_der: root.clone(),
+                participant_cert_der: leaf.clone(),
+            }),
+            _ => None,
+        };
+        hopak_quinn::QuinnSettings {
+            cert_mode: self.cert_mode,
+            pq_kem: self.pq_kem,
+            pq_sig: self.pq_sig,
+            congestion: self.congestion,
+            owner_ca,
+            ..hopak_quinn::QuinnSettings::default()
+        }
+    }
+
+    /// Reads `<state_dir>/settings` if present, applies `cli` overrides, validates against this binary's
+    /// compiled backend features and protocol declarations, and loads DER certificate files when
+    /// [`CertMode::OwnerCa`] is selected with [`BackendKind::Quinn`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] if the settings file or certificate files cannot be read or fail validation.
+    pub fn resolve(dir: &StateDir, cli: &TunnelOverrides) -> Result<Self, StateError> {
+        let settings_path = dir.root().join(SETTINGS_FILE);
+        let from_disk = load_overrides_file(&settings_path)?;
+        let merged = merge_overrides(from_disk, cli);
+
+        let mut out = Self::default();
+        apply_merged_overrides(&mut out, &merged, &settings_path)?;
+        validate_backends_and_protocols(&out, &settings_path)?;
+        load_owner_ca_material(&mut out, &merged, &settings_path)?;
+        Ok(out)
+    }
+
+    /// Formats a persistent `<state_dir>/settings` file for `self` and optional `OwnerCa` certificate paths.
+    pub fn to_text(&self, cert_paths: Option<(&Path, &Path)>) -> String {
+        let mut text = String::new();
+        let _infallible = writeln!(text, "# hopak tunnel settings");
+        let _infallible = writeln!(text, "backend = {}", self.backend);
+        let _infallible = writeln!(text, "gw_backend = {}", self.gw_backend);
+        let _infallible = writeln!(text, "protocols = {}", self.protocols);
+        let _infallible = writeln!(text, "quic_port = {}", self.quic_port);
+        let _infallible = writeln!(text, "gw_quic_port = {}", self.gw_quic_port);
+        let _infallible = writeln!(text, "cert_mode = {}", self.cert_mode);
+        let _infallible = writeln!(text, "pq_kem = {}", self.pq_kem);
+        let _infallible = writeln!(text, "pq_sig = {}", self.pq_sig);
+        let _infallible = writeln!(text, "congestion = {}", self.congestion);
+        if let Some((ca, leaf)) = cert_paths {
+            let _infallible = writeln!(text, "owner_ca_cert = {}", ca.display());
+            let _infallible = writeln!(text, "participant_cert = {}", leaf.display());
+        }
+        text
+    }
+
+    /// Crash-consistently writes `<state_dir>/settings` with mode `0600`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError::Io`] if writing, syncing, or renaming fails.
+    pub fn store(&self, dir: &StateDir, cert_paths: Option<(&Path, &Path)>) -> Result<(), StateError> {
+        let path = dir.root().join(SETTINGS_FILE);
+        let rendered = self.to_text(cert_paths);
+        files::write_atomic(&path, rendered.as_bytes()).map_err(|source| StateError::Io {
+            action: "writing",
+            path,
+            source,
+        })
+    }
+}
+
+fn merge_overrides(base: TunnelOverrides, high: &TunnelOverrides) -> TunnelOverrides {
+    TunnelOverrides {
+        backend: high.backend.or(base.backend),
+        gw_backend: high.gw_backend.or(base.gw_backend),
+        protocols: high.protocols.or(base.protocols),
+        quic_port: high.quic_port.or(base.quic_port),
+        gw_quic_port: high.gw_quic_port.or(base.gw_quic_port),
+        cert_mode: high.cert_mode.or(base.cert_mode),
+        pq_kem: high.pq_kem.or(base.pq_kem),
+        pq_sig: high.pq_sig.or(base.pq_sig),
+        congestion: high.congestion.or(base.congestion),
+        owner_ca_cert: high.owner_ca_cert.clone().or(base.owner_ca_cert),
+        participant_cert: high.participant_cert.clone().or(base.participant_cert),
+    }
+}
+
+fn apply_merged_overrides(
+    out: &mut TunnelSettings,
+    merged: &TunnelOverrides,
+    settings_path: &Path,
+) -> Result<(), StateError> {
+    if let Some(backend) = merged.backend {
+        out.backend = backend;
+    }
+    if let Some(gw_backend) = merged.gw_backend {
+        out.gw_backend = gw_backend;
+    } else if let Some(protocols) = merged.protocols
+        && !protocols.supports(out.gw_backend)
+    {
+        out.gw_backend = out.backend;
+    }
+    if let Some(protocols) = merged.protocols {
+        out.protocols = protocols;
+    }
+    if let Some(quic_port) = merged.quic_port {
+        if quic_port == 0 {
+            return Err(StateError::SettingsSyntax {
+                path: settings_path.to_owned(),
+                line: 0,
+                detail: "quic_port must be between 1 and 65535".to_owned(),
+            });
+        }
+        out.quic_port = quic_port;
+    }
+    if let Some(gw_quic_port) = merged.gw_quic_port {
+        if gw_quic_port == 0 {
+            return Err(StateError::SettingsSyntax {
+                path: settings_path.to_owned(),
+                line: 0,
+                detail: "gw_quic_port must be between 1 and 65535".to_owned(),
+            });
+        }
+        out.gw_quic_port = gw_quic_port;
+    }
+    if let Some(mode) = merged.cert_mode {
+        out.cert_mode = mode;
+    }
+    if let Some(kem) = merged.pq_kem {
+        out.pq_kem = kem;
+    }
+    if let Some(sig) = merged.pq_sig {
+        out.pq_sig = sig;
+    }
+    if let Some(cc) = merged.congestion {
+        out.congestion = cc;
+    }
+    Ok(())
+}
+
+fn validate_backends_and_protocols(out: &TunnelSettings, settings_path: &Path) -> Result<(), StateError> {
+    let compiled = compiled_backends();
+    if !compiled.supports(out.backend) {
+        return Err(StateError::SettingsSyntax {
+            path: settings_path.to_owned(),
+            line: 0,
+            detail: format!(
+                "backend `{}` is not compiled into this binary (compiled: `{compiled}`)",
+                out.backend
+            ),
+        });
+    }
+    if !compiled.supports(out.gw_backend) {
+        return Err(StateError::SettingsSyntax {
+            path: settings_path.to_owned(),
+            line: 0,
+            detail: format!(
+                "gw_backend `{}` is not compiled into this binary (compiled: `{compiled}`)",
+                out.gw_backend
+            ),
+        });
+    }
+    if !compiled.contains_all(out.protocols) {
+        return Err(StateError::SettingsSyntax {
+            path: settings_path.to_owned(),
+            line: 0,
+            detail: format!(
+                "protocols `{}` requires a backend not compiled into this binary (compiled: `{compiled}`)",
+                out.protocols
+            ),
+        });
+    }
+    if !out.protocols.supports(out.backend) {
+        return Err(StateError::SettingsSyntax {
+            path: settings_path.to_owned(),
+            line: 0,
+            detail: format!(
+                "active backend `{}` is excluded by `protocols = {}`",
+                out.backend, out.protocols
+            ),
+        });
+    }
+    if !out.protocols.supports(out.gw_backend) {
+        return Err(StateError::SettingsSyntax {
+            path: settings_path.to_owned(),
+            line: 0,
+            detail: format!(
+                "active gw_backend `{}` is excluded by `protocols = {}`",
+                out.gw_backend, out.protocols
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn load_owner_ca_material(
+    out: &mut TunnelSettings,
+    merged: &TunnelOverrides,
+    settings_path: &Path,
+) -> Result<(), StateError> {
+    let uses_quinn = out.backend == BackendKind::Quinn || out.gw_backend == BackendKind::Quinn;
+    if merged.owner_ca_cert.is_some() || merged.participant_cert.is_some() {
+        let (Some(ca_path), Some(leaf_path)) = (&merged.owner_ca_cert, &merged.participant_cert) else {
+            return Err(StateError::SettingsSyntax {
+                path: settings_path.to_owned(),
+                line: 0,
+                detail: "both owner_ca_cert and participant_cert must be set together".to_owned(),
+            });
+        };
+        out.owner_ca_cert_der = Some(read_cert_der(ca_path)?);
+        out.participant_cert_der = Some(read_cert_der(leaf_path)?);
+    } else if uses_quinn && out.cert_mode == CertMode::OwnerCa {
+        return Err(StateError::SettingsSyntax {
+            path: settings_path.to_owned(),
+            line: 0,
+            detail: "owner-CA mode requires root CA and participant certificate material".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn load_overrides_file(path: &Path) -> Result<TunnelOverrides, StateError> {
+    let content = match files::read_bounded(path, MAX_SETTINGS_LEN).map_err(|source| StateError::Io {
+        action: "reading",
+        path: path.to_owned(),
+        source,
+    })? {
+        None => return Ok(TunnelOverrides::default()),
+        Some(Bounded::TooLong(_)) => {
+            return Err(StateError::SettingsSyntax {
+                path: path.to_owned(),
+                line: 1,
+                detail: "settings file exceeds 16 KiB limit".to_owned(),
+            });
+        }
+        Some(Bounded::Read(bytes)) => bytes,
+    };
+    let text = std::str::from_utf8(&content).map_err(|_err| StateError::SettingsSyntax {
+        path: path.to_owned(),
+        line: 1,
+        detail: "settings file is not valid UTF-8".to_owned(),
+    })?;
+    parse_overrides_text(path, text)
+}
+
+fn parse_overrides_text(path: &Path, text: &str) -> Result<TunnelOverrides, StateError> {
+    let mut out = TunnelOverrides::default();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            return Err(StateError::SettingsSyntax {
+                path: path.to_owned(),
+                line: line_no,
+                detail: "expected `key = value`".to_owned(),
+            });
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim().trim_matches('"');
+        let bad = |err: TunnelSettingError| StateError::SettingsSyntax {
+            path: path.to_owned(),
+            line: line_no,
+            detail: err.to_string(),
+        };
+        match key {
+            "backend" => out.backend = Some(val.parse().map_err(bad)?),
+            "gw_backend" => out.gw_backend = Some(val.parse().map_err(bad)?),
+            "protocols" => out.protocols = Some(val.parse().map_err(bad)?),
+            "quic_port" => {
+                let port: u16 = val.parse().map_err(|_err| StateError::SettingsSyntax {
+                    path: path.to_owned(),
+                    line: line_no,
+                    detail: format!("invalid quic_port `{val}`"),
+                })?;
+                out.quic_port = Some(port);
+            }
+            "gw_quic_port" => {
+                let port: u16 = val.parse().map_err(|_err| StateError::SettingsSyntax {
+                    path: path.to_owned(),
+                    line: line_no,
+                    detail: format!("invalid gw_quic_port `{val}`"),
+                })?;
+                out.gw_quic_port = Some(port);
+            }
+            "cert_mode" => out.cert_mode = Some(val.parse().map_err(bad)?),
+            "pq_kem" => out.pq_kem = Some(val.parse().map_err(bad)?),
+            "pq_sig" => out.pq_sig = Some(val.parse().map_err(bad)?),
+            "congestion" => out.congestion = Some(val.parse().map_err(bad)?),
+            "owner_ca_cert" => out.owner_ca_cert = Some(PathBuf::from(val)),
+            "participant_cert" => out.participant_cert = Some(PathBuf::from(val)),
+            other => {
+                return Err(StateError::SettingsSyntax {
+                    path: path.to_owned(),
+                    line: line_no,
+                    detail: format!("unknown setting key `{other}`"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_cert_der(path: &Path) -> Result<Vec<u8>, StateError> {
+    match files::read_bounded(path, MAX_CERT_DER_LEN).map_err(|source| StateError::Io {
+        action: "reading",
+        path: path.to_owned(),
+        source,
+    })? {
+        None => Err(StateError::Io {
+            action: "reading",
+            path: path.to_owned(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "certificate DER file not found"),
+        }),
+        Some(Bounded::TooLong(_)) => Err(StateError::SettingsSyntax {
+            path: path.to_owned(),
+            line: 0,
+            detail: "certificate DER exceeds 32 KiB limit".to_owned(),
+        }),
+        Some(Bounded::Read(bytes)) if bytes.is_empty() => Err(StateError::SettingsSyntax {
+            path: path.to_owned(),
+            line: 0,
+            detail: "certificate DER file is empty".to_owned(),
+        }),
+        Some(Bounded::Read(bytes)) => Ok(bytes.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_cli_precedence() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = StateDir::new(tmp.path());
+        dir.ensure().expect("ensure dir");
+
+        // Default matches this build's compiled features.
+        let def = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).expect("default");
+        assert_eq!(def.backend, default_backend());
+        assert_eq!(def.protocols, compiled_backends());
+        assert_eq!(def.quic_port, DEFAULT_QUIC_PORT);
+        assert_eq!(def.cert_mode, CertMode::SelfIssued);
+
+        #[cfg(feature = "backend-quinn")]
+        {
+            let custom = TunnelSettings {
+                backend: BackendKind::Quinn,
+                gw_backend: BackendKind::Quinn,
+                protocols: compiled_backends(),
+                quic_port: 51_833,
+                gw_quic_port: 51_834,
+                cert_mode: CertMode::SelfIssued,
+                pq_kem: PqKem::MlKem1024,
+                pq_sig: PqSig::MlDsa65,
+                congestion: CongestionKind::Bbr,
+                owner_ca_cert_der: None,
+                participant_cert_der: None,
+            };
+            custom.store(&dir, None).expect("store");
+
+            let loaded = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).expect("load stored");
+            assert_eq!(loaded, custom);
+
+            // `owner-ca` on `quinn` without cert paths fails cleanly.
+            let missing_ca = TunnelOverrides {
+                backend: Some(BackendKind::Quinn),
+                cert_mode: Some(CertMode::OwnerCa),
+                ..TunnelOverrides::default()
+            };
+            let _err = TunnelSettings::resolve(&dir, &missing_ca).unwrap_err();
+        }
+
+        #[cfg(all(feature = "backend-kernel", feature = "backend-quinn"))]
+        {
+            // CLI override wins over on-disk value.
+            let cli = TunnelOverrides {
+                backend: Some(BackendKind::Kernel),
+                protocols: Some(SupportedProtocols::Both),
+                ..TunnelOverrides::default()
+            };
+            let overridden = TunnelSettings::resolve(&dir, &cli).expect("cli override");
+            assert_eq!(overridden.backend, BackendKind::Kernel);
+            assert_eq!(overridden.protocols, SupportedProtocols::Both);
+            assert_eq!(overridden.pq_kem, PqKem::MlKem1024);
+
+            // Reject incompatible `protocols` vs `backend`.
+            let conflict = TunnelOverrides {
+                backend: Some(BackendKind::Quinn),
+                protocols: Some(SupportedProtocols::WireGuard),
+                ..TunnelOverrides::default()
+            };
+            let _err = TunnelSettings::resolve(&dir, &conflict).unwrap_err();
+        }
+
+        #[cfg(not(feature = "backend-quinn"))]
+        {
+            let disabled = TunnelOverrides {
+                backend: Some(BackendKind::Quinn),
+                ..TunnelOverrides::default()
+            };
+            let _err = TunnelSettings::resolve(&dir, &disabled).unwrap_err();
+        }
+
+        #[cfg(not(feature = "backend-kernel"))]
+        {
+            let disabled = TunnelOverrides {
+                backend: Some(BackendKind::Kernel),
+                ..TunnelOverrides::default()
+            };
+            let _err = TunnelSettings::resolve(&dir, &disabled).unwrap_err();
+        }
+    }
+}

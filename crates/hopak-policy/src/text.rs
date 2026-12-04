@@ -417,12 +417,14 @@ impl<'t> Lines<'t> {
         let start = line
             .checked_sub(1)
             .and_then(|index| self.starts.get(index))
-            .map_or(0, |&start| start);
+            .copied()
+            .unwrap_or(0);
         // An offset inside a character has no slice before it; the bytes are counted then.
         let before = self
             .text
             .get(start..offset)
-            .map_or(offset.saturating_sub(start), |before| before.chars().count());
+            .map(|before| before.chars().count())
+            .unwrap_or_else(|| offset.saturating_sub(start));
         Position {
             line,
             column: before + 1,

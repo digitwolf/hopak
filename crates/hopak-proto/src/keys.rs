@@ -85,7 +85,7 @@ impl TryFrom<&[u8]> for SigPublicKey {
         let alg = SigAlg::try_from(u32::from(type_byte))?;
         match alg {
             SigAlg::Ed25519 => {
-                let key = <[u8; 32]>::try_from(key).map_err(|_| wrong_length(1 + alg.key_len()))?;
+                let key = <[u8; 32]>::try_from(key).map_err(|_len| wrong_length(1 + alg.key_len()))?;
                 Ok(Self { alg, key })
             }
         }

@@ -1,10 +1,11 @@
 //! The policy text (DESIGN.md section 8.1): what parses, what each form means as a value, and what every
 //! kind of fault is reported as, with its line and its key.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -433,7 +434,7 @@ fn a_text_over_the_limit_is_refused_before_it_is_parsed() {
     let mut text = String::from("version = 1\n#");
     text.push_str(&"x".repeat(Policy::MAX_LEN - text.len()));
     assert_eq!(text.len(), Policy::MAX_LEN);
-    assert!(Policy::parse(&text).is_ok());
+    let _ok = Policy::parse(&text).expect("at MAX_LEN parses");
 }
 
 // What does not parse: the language ----------------------------------------------------------------------
@@ -471,8 +472,8 @@ fn the_version_is_required_and_must_be_the_integer_1() {
     );
     assert_eq!(invalid("[version]\n"), (1, Place::Top, wrong(ValueKind::Table)));
     // Other spellings of the number one are the number one.
-    assert!(Policy::parse("version = +1").is_ok());
-    assert!(Policy::parse("version = 0x1").is_ok());
+    let _ok = Policy::parse("version = +1").expect("+1 parses");
+    let _ok = Policy::parse("version = 0x1").expect("0x1 parses");
 }
 
 #[test]

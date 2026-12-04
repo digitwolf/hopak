@@ -13,12 +13,12 @@
 //! `DNS` line, which the app would ask for names and the rigs leave alone. It is test code: the keys it reads
 //! come from a configuration made for the test, and it runs only inside a private network namespace.
 #![forbid(unsafe_code)]
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing,
     clippy::print_stdout,
+    clippy::disallowed_macros,
     reason = "a test helper, run by a test script"
 )]
 

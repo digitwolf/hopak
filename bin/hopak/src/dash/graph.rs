@@ -542,7 +542,7 @@ impl Graph {
         }
         let mut words = roles.join(", ");
         if node.devices > 0 {
-            let _ = write!(words, "; {} device(s) connect through it", node.devices);
+            let _infallible = write!(words, "; {} device(s) connect through it", node.devices);
         }
         match (words.is_empty(), node.hub) {
             (true, _) => "-".to_owned(),

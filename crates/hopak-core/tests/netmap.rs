@@ -3,11 +3,11 @@
 //!
 //! The fixture mesh has the IPv4 prefix of the design's examples, `100.80.7.0/24`, and the ULA prefix that
 //! follows from its mesh id, `fd63:dcd:2966::/48`, where the design writes `fd5e:1c2b:3a49::/48`.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;

@@ -5,17 +5,18 @@
 //! --mount-proc`: an unprivileged user namespace whose root owns a new network namespace, mount namespace
 //! and `/proc`, and nothing of the host's. No test needs root or `sudo`, and none can change the host's
 //! interfaces, routes, sysctls, mounts or ruleset.
-#![allow(
-    clippy::unwrap_used,
+#![cfg(not(miri))]
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
 
 use std::collections::BTreeSet;
-use std::future::Future;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -478,12 +479,7 @@ fn a_changed_mesh_mtu_replaces_the_app_routes_in_place() {
         let task = tokio::spawn(connection);
         host.apply(&hub_state()).await.unwrap();
         let changed = host.apply(&wider).await.unwrap();
-        let replaced: Vec<String> = changed
-            .routes
-            .iter()
-            .map(|change| format!("{change:?}"))
-            .collect();
-        assert_eq!(replaced.len(), 2, "{changed:?}");
+        assert_eq!(changed.routes.len(), 2, "{changed:?}");
         assert!(
             changed
                 .routes
@@ -645,8 +641,8 @@ impl Children {
 impl Drop for Children {
     fn drop(&mut self) {
         for child in &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _best_effort = child.kill();
+            let _best_effort = child.wait();
         }
     }
 }

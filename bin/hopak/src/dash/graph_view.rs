@@ -243,7 +243,11 @@ fn row_width(graph: &Graph, nodes: &[usize], box_width: i32) -> i32 {
         .iter()
         .map(|index| span(graph, *index, box_width))
         .fold(None, |total: Option<i32>, span| {
-            Some(total.map_or(span, |total| total.saturating_add(GAP).saturating_add(span)))
+            Some(
+                total
+                    .map(|total| total.saturating_add(GAP).saturating_add(span))
+                    .unwrap_or(span),
+            )
         })
         .unwrap_or(0)
 }
@@ -284,7 +288,8 @@ fn layers(graph: &Graph) -> usize {
         .iter()
         .map(|node| node.layer)
         .max()
-        .map_or(0, |layer| layer + 1)
+        .map(|layer| layer + 1)
+        .unwrap_or(0)
 }
 
 /// Whether detailed boxes fit in `area`: every layer in its height, and the widest row, or at least three
@@ -295,7 +300,8 @@ pub(crate) fn fits_detailed(graph: &Graph, area: Rect) -> bool {
     let total = graph
         .nodes
         .first()
-        .map_or(0, |root| row_width(graph, &root.children, box_width));
+        .map(|root| row_width(graph, &root.children, box_width))
+        .unwrap_or(0);
     let columns = i32::from(area.width);
     let three = box_width.saturating_mul(3).saturating_add(2 * GAP + 2 * MARGIN);
     rows(layers, area.height, true, 0).count == layers && (total <= columns || three <= columns)
@@ -322,7 +328,7 @@ impl Scene {
     /// compact.
     pub(crate) fn new(graph: &Graph, selected: usize, area: Rect, detailed: bool) -> Self {
         let count = graph.nodes.len();
-        let focus = graph.node(selected).map_or(0, |node| node.layer);
+        let focus = graph.node(selected).map(|node| node.layer).unwrap_or(0);
         let rows = rows(layers(graph), area.height, detailed, focus);
         let box_width = box_width(graph, detailed);
         let mut xs = vec![None; count];
@@ -365,7 +371,8 @@ impl Scene {
                 .copied()
                 .flatten()
                 .or(first)
-                .map_or(0, |x| x.saturating_add(box_width / 2));
+                .map(|x| x.saturating_add(box_width / 2))
+                .unwrap_or(0);
             let offset = focus.saturating_sub(shown / 2).max(0).min(total - shown);
             let start = left.saturating_add(margin);
             ((start, start.saturating_add(shown)), start.saturating_sub(offset))
@@ -444,7 +451,7 @@ impl Scene {
                 true,
             );
         }
-        let x = virtual_x.map_or(self.view.0, |x| shift.saturating_add(x));
+        let x = virtual_x.map(|x| shift.saturating_add(x)).unwrap_or(self.view.0);
         if x < self.view.0 {
             (self.view.0.saturating_sub(1), false)
         } else if x.saturating_add(box_width) > self.view.1 {
@@ -857,8 +864,6 @@ pub(crate) fn legend(columns: u16) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-
-    use ratatui::buffer::Buffer;
 
     use super::*;
     use crate::dash::graph::tests::wider_hub;

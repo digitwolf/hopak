@@ -69,8 +69,9 @@ impl NodeFacts {
             .as_u64()
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or(51_820);
-        let wg_port = node["wg_port"]
+        let wg_port = node["mesh_port"]
             .as_u64()
+            .or_else(|| node["wg_port"].as_u64())
             .and_then(|port| u16::try_from(port).ok())
             .filter(|_| node["initialised"] == Value::Bool(true));
         let forwarding = &status["forwarding"];
@@ -138,7 +139,7 @@ fn agent_exit(exit: &Value) -> AgentExit {
     });
     let flags = &exit["flags"];
     AgentExit {
-        spokes: exit["spokes"].as_array().map_or(0, Vec::len),
+        spokes: exit["spokes"].as_array().map(Vec::len).unwrap_or(0),
         uplinks,
         owned: interfaces(&flags["owned"]),
         found_on: interfaces(&flags["found_on"]),

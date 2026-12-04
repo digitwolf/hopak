@@ -183,8 +183,6 @@ const fn sextet(symbol: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt;
-
     use proptest::prelude::*;
 
     use super::*;

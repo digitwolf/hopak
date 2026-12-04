@@ -45,7 +45,7 @@ impl TryFrom<&[u8]> for HelloNonce {
 
     /// Converts from the wire form, which has no fixed length.
     fn try_from(wire: &[u8]) -> Result<Self, ValueError> {
-        wire.try_into().map(Self).map_err(|_| ValueError::Length {
+        wire.try_into().map(Self).map_err(|_len| ValueError::Length {
             what: "hello nonce",
             expected: Self::LEN,
             got: wire.len(),

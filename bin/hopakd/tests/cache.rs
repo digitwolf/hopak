@@ -1,10 +1,10 @@
 //! The offline cache (DESIGN.md section 4.4): its format, its generations, and the rebuild of the state by
 //! verifying every stored object again.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -68,7 +68,7 @@ fn each_fault_of_a_generation_has_its_own_error_in_the_order_of_the_checks() {
     longer.push(0);
     assert!(matches!(decode(&longer), CacheError::Length { .. }));
     assert!(matches!(decode(&bytes[..20]), CacheError::Length { .. }));
-    let mut flipped = bytes.clone();
+    let mut flipped = bytes;
     let last = flipped.len() - 1;
     flipped[last] ^= 0x01;
     assert!(matches!(decode(&flipped), CacheError::Checksum { .. }));
@@ -212,7 +212,7 @@ fn a_file_over_the_limit_is_refused_before_it_is_read() {
 proptest! {
     #[test]
     fn any_bytes_decode_or_fail_without_a_panic(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
-        let _ = cache::decode(&bytes, &path());
+        let _ignored = cache::decode(&bytes, &path());
     }
 
     #[test]

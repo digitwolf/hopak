@@ -95,7 +95,7 @@ library, a Cargo project of its own outside the workspace and the gate; the engi
 
 - R1: iOS and Linux devices in one mesh. Other platforms do not shape version one.
 - R2: the stock WireGuard iOS app can connect for testing, as a spoke of a gateway node.
-- R3: WireGuard data plane; Rust for coordinator, agent and shared core.
+- R3: Rust for coordinator, agent and shared core. WireGuard is the default data plane and is required only on a gateway's spoke interface (R2); a QUIC backend may carry the mesh once spikes S7 to S10 pass (DESIGN.md row 143).
 - R4: personal deployment first (one owner, a home Linux hub), buildable by one developer, able to grow into a managed service.
 
 ## Rules

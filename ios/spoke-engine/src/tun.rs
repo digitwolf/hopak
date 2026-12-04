@@ -24,15 +24,25 @@
     reason = "fcntl, ioctl and getpeername on file descriptors; each block has a SAFETY note"
 )]
 
+#[cfg(any(feature = "backend-gotatun", target_os = "linux"))]
 use std::fs::File;
-use std::io::{self, IoSlice, Read as _, Write as _};
+use std::io;
+#[cfg(feature = "backend-gotatun")]
+use std::io::{IoSlice, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
+#[cfg(feature = "backend-gotatun")]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(feature = "backend-gotatun")]
+use std::sync::atomic::Ordering;
 
+#[cfg(feature = "backend-gotatun")]
 use gotatun::packet::{Ip, Packet, PacketBufPool};
+#[cfg(feature = "backend-gotatun")]
 use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
+#[cfg(feature = "backend-gotatun")]
 use tokio::io::Interest;
+#[cfg(feature = "backend-gotatun")]
 use tokio::io::unix::AsyncFd;
 
 /// Darwin's `AF_INET`, as the utun header carries it.
@@ -41,9 +51,11 @@ pub const DARWIN_AF_INET: u8 = 2;
 pub const DARWIN_AF_INET6: u8 = 30;
 
 /// At most this many packets are read per wake-up of the reader.
+#[cfg(feature = "backend-gotatun")]
 const MAX_BATCH: usize = 64;
 
 /// The reader's buffer: the MTU is at most 1420 (DESIGN.md section 5.6), plus the 4-byte utun header.
+#[cfg(feature = "backend-gotatun")]
 const READ_BUFFER: usize = 4096;
 
 /// How packets are framed on the descriptor.
@@ -98,11 +110,13 @@ pub struct TunCounters {
     pub write_errors: AtomicU64,
 }
 
+#[cfg(feature = "backend-gotatun")]
 fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Whether an I/O error means the descriptor is gone for good.
+#[cfg(feature = "backend-gotatun")]
 fn is_dead(err: &io::Error) -> bool {
     let Some(code) = err.raw_os_error() else {
         return false;
@@ -123,6 +137,7 @@ fn is_dead(err: &io::Error) -> bool {
     .contains(&code)
 }
 
+#[cfg(feature = "backend-gotatun")]
 fn gone(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, what)
 }
@@ -145,6 +160,7 @@ pub fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
 }
 
 /// The descriptor, shared by the reader and the writer.
+#[cfg(feature = "backend-gotatun")]
 #[derive(Debug)]
 struct Tun {
     fd: AsyncFd<File>,
@@ -154,6 +170,7 @@ struct Tun {
 
 /// Creates the reader and the writer over `fd`, which must already be non-blocking. Must run inside the
 /// engine's runtime, where the descriptor is registered with the reactor.
+#[cfg(feature = "backend-gotatun")]
 pub(crate) fn transports(
     fd: OwnedFd,
     framing: Framing,
@@ -183,6 +200,7 @@ pub(crate) fn transports(
 }
 
 /// GotaTun's `IpRecv`: packets the system routes into the tunnel.
+#[cfg(feature = "backend-gotatun")]
 pub(crate) struct TunReader {
     tun: Arc<Tun>,
     mtu: u16,
@@ -191,6 +209,7 @@ pub(crate) struct TunReader {
     buffer: Box<[u8]>,
 }
 
+#[cfg(feature = "backend-gotatun")]
 impl std::fmt::Debug for TunReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TunReader")
@@ -201,6 +220,7 @@ impl std::fmt::Debug for TunReader {
 }
 
 /// Turns one read into an IP packet of its own size, or `None` for a packet to skip.
+#[cfg(feature = "backend-gotatun")]
 fn frame_in(read: &[u8], framing: Framing) -> Option<Packet<Ip>> {
     let ip = match framing {
         Framing::Plain => read,
@@ -212,6 +232,7 @@ fn frame_in(read: &[u8], framing: Framing) -> Option<Packet<Ip>> {
     Packet::copy_from(ip).try_into_ip().ok()
 }
 
+#[cfg(feature = "backend-gotatun")]
 impl IpRecv for TunReader {
     /// Ignores GotaTun's pool: a pooled buffer is 4 KiB whatever the packet's size.
     async fn recv<'a>(
@@ -262,11 +283,13 @@ impl IpRecv for TunReader {
 }
 
 /// GotaTun's `IpSend`: decrypted packets for the system.
+#[cfg(feature = "backend-gotatun")]
 #[derive(Debug)]
 pub(crate) struct TunWriter {
     tun: Arc<Tun>,
 }
 
+#[cfg(feature = "backend-gotatun")]
 impl IpSend for TunWriter {
     fn send(&mut self, packet: Packet<Ip>) -> impl Future<Output = io::Result<()>> + Send {
         // GotaTun's trait returns a future; the write itself never waits.
@@ -274,6 +297,7 @@ impl IpSend for TunWriter {
     }
 }
 
+#[cfg(feature = "backend-gotatun")]
 impl TunWriter {
     fn write_now(&self, packet: Packet<Ip>) -> io::Result<()> {
         let packet = packet.into_bytes();
@@ -414,7 +438,9 @@ pub fn find_utun_fd() -> Option<std::os::fd::RawFd> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "backend-gotatun")]
     use std::os::unix::net::UnixDatagram;
+    #[cfg(feature = "backend-gotatun")]
     use std::time::Duration;
 
     use super::*;
@@ -443,6 +469,7 @@ mod tests {
         assert!(is_ip_packet(&ipv6(40)) && !is_ip_packet(&ipv6(40)[..39]));
     }
 
+    #[cfg(feature = "backend-gotatun")]
     async fn roundtrip(framing: Framing) {
         let (engine_end, test_end) = UnixDatagram::pair().unwrap();
         let fd = OwnedFd::from(engine_end);
@@ -492,16 +519,19 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "backend-gotatun")]
     #[tokio::test]
     async fn plain_framing_roundtrip() {
         roundtrip(Framing::Plain).await;
     }
 
+    #[cfg(feature = "backend-gotatun")]
     #[tokio::test]
     async fn utun_framing_roundtrip() {
         roundtrip(Framing::Utun).await;
     }
 
+    #[cfg(feature = "backend-gotatun")]
     #[tokio::test]
     async fn a_full_socket_drops_instead_of_waiting() {
         let (engine_end, _test_end) = UnixDatagram::pair().unwrap();

@@ -43,8 +43,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::config::{self, MAX_CONFIG_LEN};
-use crate::engine::{Engine, EngineError, State, Status};
+use crate::engine::{Engine, EngineError, NetChange, State, Status};
 use crate::logging::{self, Level};
+use crate::options::{MAX_OPTIONS_JSON_LEN, OptionsError, TunnelOptions};
 use crate::summary;
 use crate::tun::Framing;
 
@@ -78,12 +79,16 @@ pub enum Code {
     MissingPrivateKey = -8,
     /// The runtime could not be built.
     Runtime = -9,
-    /// GotaTun could not start the device (the UDP socket could not be bound, for example).
+    /// The backend device could not start (the UDP socket could not be bound, TLS config failed, etc.).
     DeviceStart = -10,
     /// The engine did not answer in time.
     Timeout = -11,
     /// The engine's command queue is full.
     Busy = -12,
+    /// The JSON tunnel options failed to parse or failed validation.
+    InvalidOptions = -13,
+    /// The requested tunnel backend was not compiled into this binary.
+    BackendUnavailable = -14,
 }
 
 impl Code {
@@ -92,7 +97,13 @@ impl Code {
             EngineError::MissingPrivateKey => Code::MissingPrivateKey,
             EngineError::Tun(_) => Code::InvalidFd,
             EngineError::Runtime(_) => Code::Runtime,
+            #[cfg(feature = "backend-gotatun")]
             EngineError::Device(_) => Code::DeviceStart,
+            #[cfg(feature = "backend-quinn")]
+            EngineError::Quinn(_) | EngineError::Backend(_) => Code::DeviceStart,
+            EngineError::Options(OptionsError::BackendUnavailable { .. })
+            | EngineError::BackendUnavailable(_) => Code::BackendUnavailable,
+            EngineError::Options(_) => Code::InvalidOptions,
             EngineError::Timeout => Code::Timeout,
             EngineError::Busy => Code::Busy,
             EngineError::NotRunning => Code::NotRunning,
@@ -175,7 +186,7 @@ fn to_c_string(text: String) -> *mut c_char {
     CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
-/// Starts the engine.
+/// Starts the engine with default options.
 ///
 /// - `config`: the wg-quick text of the spoke, at most 4096 bytes, with `PrivateKey`.
 /// - `endpoint`: the gateway's resolved address, `a.b.c.d:port` or `[v6]:port`; NULL waits for the peer to
@@ -187,14 +198,45 @@ fn to_c_string(text: String) -> *mut c_char {
 ///
 /// # Safety
 ///
-/// `config` and `endpoint` are NULL or NUL-terminated strings valid for the call. `tun_fd` is an open
-/// descriptor for the call's duration. `log` with `ctx` may be called from any thread until
-/// `hpk_spoke_stop` returns.
+/// - `config` and `endpoint` must each be NULL or point to a NUL-terminated byte string that stays
+///   valid for reads and unmutated for the entire call.
+/// - Any non-negative `tun_fd` must be an open file descriptor that remains open for the entire call
+///   (negative values are safely rejected with `HPK_ERR_INVALID_FD`).
+/// - If `log` is `Some`, `log` with `ctx` must be safe to call from the library's logger thread (one
+///   call at a time, without calling back into this library) until `hpk_spoke_stop` (or a failed
+///   start) returns and any abandoned callback finishes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hpk_spoke_start(
     config: *const c_char,
     endpoint: *const c_char,
     tun_fd: i32,
+    log: Option<LogFn>,
+    ctx: *mut c_void,
+) -> i32 {
+    // SAFETY: identical preconditions as `hpk_spoke_start_with_options` with NULL `options_json`.
+    unsafe { hpk_spoke_start_with_options(config, endpoint, tun_fd, std::ptr::null(), log, ctx) }
+}
+
+/// Starts the engine with optional JSON tunnel options selecting between GotaTun WireGuard and
+/// `hopak-quinn` post-quantum QUIC (`SelfIssued` or `OwnerCa`, CNSA 2.0).
+///
+/// - `options_json`: NULL for defaults, or a NUL-terminated UTF-8 JSON object (at most 128 KiB).
+///
+/// # Safety
+///
+/// - `config`, `endpoint`, and `options_json` must each be NULL or point to a NUL-terminated byte
+///   string that stays valid for reads and unmutated for the entire call.
+/// - Any non-negative `tun_fd` must be an open file descriptor that remains open for the entire call
+///   (negative values are safely rejected with `HPK_ERR_INVALID_FD`).
+/// - If `log` is `Some`, `log` with `ctx` must be safe to call from the library's logger thread (one
+///   call at a time, without calling back into this library) until `hpk_spoke_stop` (or a failed
+///   start) returns and any abandoned callback finishes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hpk_spoke_start_with_options(
+    config: *const c_char,
+    endpoint: *const c_char,
+    tun_fd: i32,
+    options_json: *const c_char,
     log: Option<LogFn>,
     ctx: *mut c_void,
 ) -> i32 {
@@ -217,6 +259,21 @@ pub unsafe extern "C" fn hpk_spoke_start(
             Err(code) => return code as i32,
         }
     };
+    let options = if options_json.is_null() {
+        TunnelOptions::default()
+    } else {
+        // SAFETY: the caller's contract for `options_json`.
+        let raw_opts = match unsafe { borrow_str(options_json, MAX_OPTIONS_JSON_LEN) } {
+            Ok(raw) => raw,
+            Err(Code::InvalidString) => return Code::InvalidOptions as i32,
+            Err(code) => return code as i32,
+        };
+        match TunnelOptions::from_json(raw_opts) {
+            Ok(opts) => opts,
+            Err(OptionsError::BackendUnavailable { .. }) => return Code::BackendUnavailable as i32,
+            Err(_) => return Code::InvalidOptions as i32,
+        }
+    };
     let Ok(parsed) = config::parse(text) else {
         return Code::InvalidConfig as i32;
     };
@@ -234,7 +291,14 @@ pub unsafe extern "C" fn hpk_spoke_start(
         logging::set_sink(Some(Box::new(move |level, line| swift.call(level, line))));
     }
     STARTING.store(true, Ordering::Relaxed);
-    let started = Engine::start(&parsed, endpoint, owned, Framing::native());
+    let started = Engine::start_with_options(
+        &parsed,
+        endpoint,
+        owned,
+        Framing::native(),
+        NetChange::SwapSocket,
+        options,
+    );
     let code = match started {
         Ok(started) => {
             *ENGINE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(started));
@@ -445,6 +509,43 @@ mod tests {
         // SAFETY: a literal with a terminator, or NULL.
         let rc = unsafe { hpk_spoke_start(c"[Interface]\n".as_ptr(), std::ptr::null(), 0, None, null) };
         assert_eq!(rc, Code::InvalidConfig as i32);
+        // SAFETY: literals with a terminator, or NULL; negative fd is safely rejected.
+        let rc = unsafe {
+            hpk_spoke_start_with_options(
+                c"[Interface]\n".as_ptr(),
+                std::ptr::null(),
+                -1,
+                c"{not json".as_ptr(),
+                None,
+                null,
+            )
+        };
+        assert_eq!(rc, Code::InvalidOptions as i32);
+        // SAFETY: literal with invalid UTF-8 bytes and a NUL terminator.
+        let rc = unsafe {
+            hpk_spoke_start_with_options(
+                c"[Interface]\n".as_ptr(),
+                std::ptr::null(),
+                -1,
+                c"\xff".as_ptr(),
+                None,
+                null,
+            )
+        };
+        assert_eq!(rc, Code::InvalidOptions as i32);
+        let valid_cfg = c"[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 100.80.7.20/32\n[Peer]\nPublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nAllowedIPs = 100.80.7.0/24\n";
+        // SAFETY: valid NUL-terminated strings; negative fd is safely rejected before borrowing fd.
+        let rc = unsafe {
+            hpk_spoke_start_with_options(
+                valid_cfg.as_ptr(),
+                std::ptr::null(),
+                -1,
+                c"{}".as_ptr(),
+                None,
+                null,
+            )
+        };
+        assert_eq!(rc, Code::InvalidFd as i32);
         // SAFETY: NULL.
         unsafe { hpk_free(std::ptr::null_mut()) };
         hpk_spoke_net_changed();

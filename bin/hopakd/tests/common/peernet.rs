@@ -7,7 +7,6 @@
 //! WireGuard and the filter are not modelled: whoever binds an address speaks from it.
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::io;
 use std::net::SocketAddrV6;
 use std::sync::{Arc, Mutex};
@@ -91,7 +90,7 @@ impl InBandSocket for WireSocket {
         let peer = self.wire.with(|registry| registry.sockets.get(&to).cloned());
         if let Some(peer) = peer {
             // A full queue loses the datagram, as the wire may.
-            let _ = peer.try_send((datagram.to_vec(), self.at));
+            let _ignored = peer.try_send((datagram.to_vec(), self.at));
         }
         Ok(())
     }

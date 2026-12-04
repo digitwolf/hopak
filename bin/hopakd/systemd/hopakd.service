@@ -41,6 +41,9 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+# Expose /dev/net/tun inside the private /dev mount when `hopakd --backend quinn` drives `hpk0` in userspace.
+BindPaths=-/dev/net/tun
+DeviceAllow=/dev/net/tun rw
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes

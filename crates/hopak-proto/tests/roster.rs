@@ -1,11 +1,13 @@
 //! The validated roster (DESIGN.md sections 3.2 and 13.2): one valid roster as the base case, one rejected
 //! roster for every validation rule with the exact error, both sides of every bound, the lookups, and
 //! properties over arbitrary and over generated valid rosters.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_in_result,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -1785,7 +1787,7 @@ fn the_address_plan_of_a_roster_gives_every_entry_its_addresses() -> TestResult 
         assert!(plan.contains(v4.into()) && plan.contains(v6.into()), "{id}");
     }
     for relay in roster.members_with(Roles::RELAY) {
-        assert!(plan.ula().transport_prefix(relay.node_id()).is_ok());
+        let _ok = plan.ula().transport_prefix(relay.node_id())?;
     }
     assert_eq!(plan.mesh4().app(node(20))?.to_string(), "100.80.7.20");
     Ok(())
@@ -1998,7 +2000,10 @@ fn check_spokes_and_invites(roster: &Roster, wire: &wire::Roster) -> Result<(), 
         prop_assert_eq!(u32::from(spoke.gateway()), message.gateway);
         prop_assert_eq!(&tag_texts(spoke.tags()), &message.tags);
         prop_assert_eq!(&Vec::from(spoke.psk_commit()), &message.psk_commit);
-        prop_assert_eq!(spoke.not_after().map_or(0, WallTime::as_secs), message.not_after);
+        prop_assert_eq!(
+            spoke.not_after().map(WallTime::as_secs).unwrap_or(0),
+            message.not_after
+        );
         prop_assert_eq!(spoke.renewals(), message.renewals);
         prop_assert_eq!(spoke.exit(), message.exit);
         let gateway = roster
@@ -2342,7 +2347,7 @@ proptest! {
         let mut payload = base_roster().encode_to_vec();
         let len = payload.len();
         payload[position.index(len)] = byte;
-        payload.truncate(cut.map_or(len, |cut| cut.index(len)));
+        payload.truncate(cut.map(|cut| cut.index(len)).unwrap_or(len));
         let result = Roster::from_payload(payload.clone());
         check_format_first(&payload, &result)?;
         if let Ok(roster) = result {

@@ -2,12 +2,11 @@
 //! agent times what the admin commands make it do, and the command line prints it in Prometheus' text
 //! format. The rig drives no kernel device, so the steps of an apply are measured in the namespace rig
 //! (`tests/m1-netns.sh`) instead.
-
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
+#![expect(
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

@@ -47,15 +47,6 @@
 //!   passes for a join token or a fingerprint.
 //! - **The host is changed only after a yes**: `setup` prints the exact commands first.
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
 
 pub mod admin;
 pub mod args;
@@ -68,6 +59,8 @@ pub mod enrol;
 pub mod join;
 pub mod metrics;
 pub mod policy;
+#[cfg(feature = "backend-quinn")]
+pub mod quic_ca;
 pub mod roster;
 pub mod runner;
 pub mod status;

@@ -93,7 +93,10 @@ final class TunnelModel: ObservableObject {
     /// The endpoint the owner set in place of the profile's ("home.example.net:51820"), saved next to the
     /// profile in the configuration (`ExtensionProtocol.endpointOverrideKey`); nil when the profile's applies.
     @Published private(set) var endpointOverride: String?
-    /// A reconnect the owner asked for, to apply a changed endpoint, is in flight.
+    /// Active tunnel protocol & post-quantum settings (`ExtensionProtocol.tunnelSettingsKey`), saved in
+    /// `providerConfiguration` so both manual and on-demand starts use them.
+    @Published private(set) var tunnelSettings: TunnelProtocolSettings = TunnelModel.loadDefaultsTunnelSettings()
+    /// A reconnect the owner asked for, to apply a changed endpoint or protocol setting, is in flight.
     @Published private(set) var reconnecting = false
     /// The configuration's `isOnDemandEnabled`.
     @Published private(set) var onDemandEnabled = false
@@ -144,6 +147,9 @@ final class TunnelModel: ObservableObject {
     /// The endpoint override saved before the first change during the connection that started at `date`:
     /// the one that connection uses, for `endpointChangePending` while no current report says so.
     private var connectionEndpoint: (date: Date, override: String?)?
+    /// The tunnel protocol settings saved before the first change during the connection started at `date`.
+    private var connectionTunnelSettings: (date: Date, settings: TunnelProtocolSettings)?
+    private static let defaultsTunnelSettingsKey = "hopak.tunnelSettings.v1"
     private let log = Logger(subsystem: Identifiers.logSubsystem, category: "app")
 
     init(launch: LaunchFacts) {
@@ -215,6 +221,21 @@ final class TunnelModel: ObservableObject {
         return baseline.override != endpointOverride
     }
 
+    /// True when the tunnel is connected and protocol/PQC settings were changed since it started.
+    var tunnelSettingsChangePending: Bool {
+        guard status == .connected, profile != nil else { return false }
+        if reportIsCurrent, let engine = report?.engine, let runningBackend = engine.backend {
+            if runningBackend != tunnelSettings.backend { return true }
+            if tunnelSettings.isQuinn {
+                if let cm = engine.certMode, cm != tunnelSettings.certMode { return true }
+                if let kem = engine.pqKem, kem != tunnelSettings.pqKem { return true }
+                if let sig = engine.pqSig, sig != tunnelSettings.pqSig { return true }
+            }
+        }
+        guard let baseline = connectionTunnelSettings, baseline.date == connectedDate else { return false }
+        return baseline.settings != tunnelSettings
+    }
+
     /// The plain-text diagnostics report, built when it is shared.
     func reportText() -> String {
         ReportText.make(self)
@@ -249,6 +270,11 @@ final class TunnelModel: ObservableObject {
             setup = manager == nil ? .missing : .installed
             profile = manager.flatMap(Self.savedProfile)
             endpointOverride = profile == nil ? nil : manager.flatMap(Self.savedOverride)
+            if let manager, let saved = Self.savedTunnelSettings(of: manager) {
+                tunnelSettings = saved
+            } else {
+                tunnelSettings = Self.loadDefaultsTunnelSettings()
+            }
         case .failure(let error):
             setup = .failed(error.localizedDescription)
         }
@@ -610,6 +636,62 @@ final class TunnelModel: ObservableObject {
         return saved
     }
 
+    /// Persists updated tunnel protocol & post-quantum settings into `providerConfiguration` (when a VPN
+    /// configuration exists) and `UserDefaults` (so preferences chosen before importing a profile apply
+    /// automatically at import). A running tunnel keeps its active backend until reconnected.
+    @discardableResult
+    func setTunnelSettings(_ next: TunnelProtocolSettings) async -> Bool {
+        var normalized = next
+        if normalized.protocols == "wireguard" && normalized.backend == "quinn" {
+            normalized.backend = "wireguard"
+        } else if normalized.protocols == "quinn" && normalized.backend == "wireguard" {
+            normalized.backend = "quinn"
+        }
+        if normalized == tunnelSettings { return true }
+
+        Self.saveDefaultsTunnelSettings(normalized)
+        guard let manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
+            tunnelSettings = normalized
+            return true
+        }
+        if status == .connected, let since = connectedDate, connectionTunnelSettings?.date != since {
+            connectionTunnelSettings = (since, tunnelSettings)
+        }
+        beginOperation()
+        defer { endOperation() }
+        let wasOn = status.isOn
+        let previousAttempt = attempt
+        if wasOn {
+            stopRequested = true
+            attempt = .none
+        }
+        let oldConfiguration = proto.providerConfiguration
+        var configuration = oldConfiguration ?? [:]
+        if let data = try? JSONEncoder().encode(normalized) {
+            configuration[ExtensionProtocol.tunnelSettingsKey] = data
+        }
+        proto.providerConfiguration = configuration
+        manager.protocolConfiguration = proto
+        var saved = false
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            tunnelSettings = normalized
+            saved = true
+        } catch {
+            proto.providerConfiguration = oldConfiguration
+            manager.protocolConfiguration = proto
+            try? await manager.loadFromPreferences()
+            alert = AppAlert(title: "Couldn’t save tunnel settings", message: Self.message(for: error))
+        }
+        refreshStatus()
+        if wasOn && status.isOn {
+            stopRequested = false
+            attempt = status == .connected ? .up : previousAttempt
+        }
+        return saved
+    }
+
     /// Stops the tunnel and starts it again without options, so the extension reads the stored profile and
     /// the saved endpoint. On-demand goes off for the stop, so iOS doesn't start the tunnel first, and comes
     /// back on once the tunnel is up.
@@ -876,7 +958,12 @@ final class TunnelModel: ObservableObject {
             if let endpointOverride {
                 configuration[ExtensionProtocol.endpointOverrideKey] = endpointOverride
             }
+            if let settingsData = try? JSONEncoder().encode(tunnelSettings) {
+                configuration[ExtensionProtocol.tunnelSettingsKey] = settingsData
+            }
             proto.providerConfiguration = configuration
+        } else if let settingsData = try? JSONEncoder().encode(tunnelSettings) {
+            proto.providerConfiguration = [ExtensionProtocol.tunnelSettingsKey: settingsData]
         }
         m.protocolConfiguration = proto
         m.localizedDescription = "hopak"
@@ -926,6 +1013,28 @@ final class TunnelModel: ObservableObject {
         let configuration = (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         guard case .valid(let host, let port) = ExtensionProtocol.endpointOverride(in: configuration) else { return nil }
         return IPText.endpointText(host: host, port: port)
+    }
+
+    private static func savedTunnelSettings(of m: NETunnelProviderManager) -> TunnelProtocolSettings? {
+        guard let proto = m.protocolConfiguration as? NETunnelProviderProtocol,
+              let data = proto.providerConfiguration?[ExtensionProtocol.tunnelSettingsKey] as? Data else {
+            return nil
+        }
+        return try? JSONDecoder().decode(TunnelProtocolSettings.self, from: data)
+    }
+
+    private static func loadDefaultsTunnelSettings() -> TunnelProtocolSettings {
+        guard let data = UserDefaults.standard.data(forKey: defaultsTunnelSettingsKey),
+              let decoded = try? JSONDecoder().decode(TunnelProtocolSettings.self, from: data) else {
+            return .default
+        }
+        return decoded
+    }
+
+    private static func saveDefaultsTunnelSettings(_ settings: TunnelProtocolSettings) {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: defaultsTunnelSettingsKey)
+        }
     }
 
     /// Starts the tunnel, repairing a stale or disabled configuration once. `options` carries a new

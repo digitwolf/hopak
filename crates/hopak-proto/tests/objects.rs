@@ -1,11 +1,12 @@
 //! The validated node record, redemption and freshness statement (DESIGN.md sections 3.2, 10.3 and 13.2):
 //! one valid object of each kind as the base case, one rejected object for every rule with the exact error,
 //! both sides of every bound, and properties over arbitrary messages and bytes.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -119,13 +120,13 @@ fn the_base_objects_are_the_committed_fuzz_seeds_which_protoc_wrote() -> TestRes
     // file of the same name under `tests/vectors/`.
     let record = include_bytes!("../fuzz/corpus/model/node-record");
     assert_eq!(signed::encode_payload(&base_record())?, record);
-    assert!(NodeRecord::from_payload(record.to_vec()).is_ok());
+    let _ok = NodeRecord::from_payload(record.to_vec())?;
     let redemption = include_bytes!("../fuzz/corpus/model/redemption");
     assert_eq!(signed::encode_payload(&base_redemption())?, redemption);
-    assert!(Redemption::from_payload(redemption.to_vec()).is_ok());
+    let _ok = Redemption::from_payload(redemption.to_vec())?;
     let freshness = include_bytes!("../fuzz/corpus/model/freshness");
     assert_eq!(signed::encode_payload(&base_freshness())?, freshness);
-    assert!(FreshnessStmt::from_payload(freshness.to_vec()).is_ok());
+    let _ok = FreshnessStmt::from_payload(freshness.to_vec())?;
     Ok(())
 }
 
@@ -633,7 +634,7 @@ fn check_record(record: &NodeRecord, wire: &wire::NodeRecord) -> Result<(), Test
         wire.gw_pub.clone()
     );
     prop_assert_eq!(
-        gateway.map_or(0, |gateway| u32::from(gateway.port())),
+        gateway.map(|gateway| u32::from(gateway.port())).unwrap_or(0),
         wire.gw_port
     );
     prop_assert_eq!(record.cap(), wire.cap);
@@ -785,7 +786,7 @@ proptest! {
         let mut payload = base_record().encode_to_vec();
         let len = payload.len();
         payload[position.index(len)] = byte;
-        payload.truncate(cut.map_or(len, |cut| cut.index(len)));
+        payload.truncate(cut.map(|cut| cut.index(len)).unwrap_or(len));
         if let Ok(record) = NodeRecord::from_payload(payload.clone()) {
             prop_assert_eq!(record.payload(), payload.as_slice());
             prop_assert!(record.not_after() > record.issued_at());

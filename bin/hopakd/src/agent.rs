@@ -82,6 +82,7 @@ use crate::record::{self, EndpointPace, Ports};
 use crate::state::{JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir};
 use crate::status::{self, UplinkScan};
 use crate::text;
+use crate::tunnel::TunnelSettings;
 use crate::upstream::{self, Upstream};
 
 pub(crate) use self::dns::{BindFault, LinkDns};
@@ -449,6 +450,8 @@ pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers> {
     metrics: Metrics,
     /// The DNS responder and what systemd-resolved was told (DESIGN.md section 7.4).
     dns: DnsState,
+    /// Active tunnel backend and post-quantum certificate settings reported in `status`.
+    tunnel: TunnelSettings,
 }
 
 /// Where a signed object came from, for the log, the refusal counters and `status` (decision-log row 131).
@@ -692,10 +695,32 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             peers: PeerState::new(peers, mode, now),
             metrics: Metrics::new(Instant::now()),
             dns: DnsState::new(),
+            tunnel: TunnelSettings::default(),
         };
         agent.publishing = agent.publishes();
         agent.follow_upstream();
         agent
+    }
+
+    /// Records the active [`TunnelSettings`] (`kernel` vs. `quinn`, supported protocols, dedicated
+    /// `quic_port`, `self-issued` vs. `owner-ca`) so `hpk0`, `NodeRecord`, `inet hopak`, and `status`
+    /// stay aligned.
+    #[must_use]
+    pub fn with_tunnel_settings(mut self, tunnel: TunnelSettings) -> Self {
+        self.ports.quic = tunnel.quic_port;
+        self.ports.gw_quic = tunnel.gw_quic_port;
+        self.tunnel = tunnel;
+        self
+    }
+
+    /// Returns the active UDP port bound by `hpk0` (`ports.wg` for WireGuard, `ports.quic` for QUIC).
+    const fn active_mesh_port(&self) -> u16 {
+        self.ports.mesh_port(self.tunnel.backend)
+    }
+
+    /// Returns [`Ports`] with `wg` set to [`Self::active_mesh_port`] for `NodeRecord` signing.
+    const fn advertised_ports(&self) -> Ports {
+        self.ports.advertised(self.tunnel.backend)
     }
 
     /// Takes the host's interface addresses from the caller, in place of the host adapter's: a relay, a
@@ -830,7 +855,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             let event = tokio::select! {
                 biased;
                 _ = stop.changed() => Event::Stop,
-                call = calls.recv() => call.map_or(Event::Stop, Event::Call),
+                call = calls.recv() => call.map(Event::Call).unwrap_or(Event::Stop),
                 msg = next_msg(&mut self.coord.link) => Event::Link(msg),
                 event = self.control.next_event() => Event::Control(event),
                 event = self.peers.next_event() => Event::Peer(event),
@@ -874,7 +899,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             .coord
             .status_wait
             .as_ref()
-            .map_or(self.rebuild_at, |wait| wait.until);
+            .map(|wait| wait.until)
+            .unwrap_or(self.rebuild_at);
         let peers = self.peers_wake().unwrap_or(self.rebuild_at);
         let prepared = self.prepared.next_wake().unwrap_or(self.rebuild_at);
         self.rebuild_at
@@ -1311,7 +1337,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             .state
             .as_ref()
             .and_then(TrustState::serial)
-            .map_or(0, Serial::get);
+            .map(Serial::get)
+            .unwrap_or(0);
         let (from, via) = (origin.source(), origin.via());
         if let Some(node) = origin.node() {
             tracing::info!(serial, from, via, %node, "roster applied");
@@ -1377,7 +1404,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             }
         }
         let held = state.record(anchor.node).map(Verified::object);
-        if !record::needs_new(held, &self.keys, self.ports, &wanted, pace, now) {
+        let advertised = self.ports.advertised(self.tunnel.backend);
+        if !record::needs_new(held, &self.keys, advertised, &wanted, pace, now) {
             return changed;
         }
         let last = held.map(NodeRecord::seq);
@@ -1386,7 +1414,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             &self.keys,
             anchor.mesh,
             anchor.node,
-            self.ports,
+            advertised,
             &local,
             last,
             now,
@@ -1457,7 +1485,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             },
             (None, None) => return,
         };
-        let endpoints = endpoints::local_endpoints(plan, &found, self.ports.wg);
+        let endpoints = endpoints::local_endpoints(plan, &found, self.active_mesh_port());
         if self.seen.as_ref().is_none_or(|seen| seen.endpoints != endpoints) {
             self.seen = Some(Seen {
                 endpoints,
@@ -1550,7 +1578,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let resets = self
             .devices
             .as_ref()
-            .map_or(0, |devices| devices.forwarding().resets());
+            .map(|devices| devices.forwarding().resets())
+            .unwrap_or(0);
         let now = self.wall();
         self.resets.note(resets, now);
     }
@@ -1583,9 +1612,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 }
                 let netmap = Arc::new(netmap);
                 self.netmap = Some(Arc::clone(&netmap));
-                let params = state
-                    .roster()
-                    .map(|roster| FilterParams::new(roster.object().params(), self.ports.wg));
+                let params = state.roster().map(|roster| {
+                    let base = FilterParams::new(roster.object().params(), self.ports.wg);
+                    if self.tunnel.protocols.supports_quinn() {
+                        base.with_quic_port(self.ports.quic)
+                    } else {
+                        base
+                    }
+                });
                 let uplinks = self.read_uplinks(&netmap).await;
                 let beside = Beside {
                     bootstrap: bootstrap.as_ref(),
@@ -1763,7 +1797,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         };
         self.hpk0 = Hpk0::Unknown;
         match devices
-            .retire_bootstrap(&self.keys.mesh, self.ports.wg, mtu)
+            .retire_bootstrap(&self.keys.mesh, self.ports.mesh_port(self.tunnel.backend), mtu)
             .await
         {
             Ok(applied) => {
@@ -1877,7 +1911,10 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let Some(devices) = self.devices.as_mut() else {
             return;
         };
-        match devices.bootstrap(plan, key, self.ports.wg).await {
+        match devices
+            .bootstrap(plan, key, self.ports.mesh_port(self.tunnel.backend))
+            .await
+        {
             Ok(applied) => {
                 let held = Hpk0::Bootstrap { key: public };
                 let switched = self.hpk0 != held;
@@ -2033,7 +2070,15 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             (None, Some(signed)) => signed.clone(),
             (None, None) => {
                 // No roster gives the node roles yet, so the first record publishes no local endpoints.
-                match record::sign(&self.keys, wanted.mesh, wanted.node, self.ports, &[], None, now) {
+                match record::sign(
+                    &self.keys,
+                    wanted.mesh,
+                    wanted.node,
+                    self.advertised_ports(),
+                    &[],
+                    None,
+                    now,
+                ) {
                     Ok(signed) => {
                         let signed = signed.into_wire();
                         self.own_record = Some(signed.clone());
@@ -2098,7 +2143,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self.metrics.since(Step::Take, started);
         match applied {
             Ok(applied) => {
-                let serial = state.serial().map_or(0, Serial::get);
+                let serial = state.serial().map(Serial::get).unwrap_or(0);
                 if applied.is_changed() {
                     self.metrics.add(Count::ObjectsTaken, 1);
                     if (state.serial(), state.hash()) != before {
@@ -2135,7 +2180,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 let code = matches!(rejection, RosterRejection::UpgradeRequired { .. })
                     .then_some(NoticeCode::UpgradeRequired);
                 wire::LocalReply::from(Reply::Notice(wire::Notice {
-                    code: code.map_or(0, u32::from),
+                    code: code.map(u32::from).unwrap_or(0),
                     retry_after_s: 0,
                     text: chain(&rejection).to_string(),
                 }))
@@ -2214,7 +2259,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let state = |state, node: Option<NodeId>, serial: u64, expires: u64, text: String| {
             wire::LocalReply::from(Reply::SpokePendingState(wire::SpokePendingState {
                 state,
-                node_id: node.map_or(0, u32::from),
+                node_id: node.map(u32::from).unwrap_or(0),
                 serial,
                 expires_in_s: expires,
                 text,
@@ -2314,6 +2359,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             now: self.wall(),
             metrics: &self.metrics,
             dns: self.dns_view(),
+            tunnel: &self.tunnel,
         };
         let json = status::render(&view).to_string();
         self.metrics.since(Step::Status, started);

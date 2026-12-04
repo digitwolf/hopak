@@ -480,7 +480,10 @@ impl TrustState {
     /// rosters of one serial contradict each other, those that all of them list. Empty before the first
     /// roster, and empty when such rosters share no authority, in which case no successor is accepted.
     pub fn authorities(&self) -> &[SigPublicKey] {
-        self.head.as_ref().map_or(&[], |head| &head.view.authorities)
+        self.head
+            .as_ref()
+            .map(|head| head.view.authorities.as_slice())
+            .unwrap_or(&[])
     }
 
     /// The node ids of [`Self::roster`] that are not in force: members, spokes and invites that another
@@ -489,7 +492,8 @@ impl TrustState {
     pub fn withheld(&self) -> &BTreeSet<NodeId> {
         self.head
             .as_ref()
-            .map_or(&NOTHING_WITHHELD, |head| &head.view.withheld)
+            .map(|head| &head.view.withheld)
+            .unwrap_or(&NOTHING_WITHHELD)
     }
 
     /// The alarm that stands while the node holds more than one roster at its serial. The next serial

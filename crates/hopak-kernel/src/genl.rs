@@ -566,9 +566,9 @@ mod tests {
             let (outcome, _, _) = read(&damaged, Answer::Dump);
             assert!(outcome.is_err(), "cut at {cut}: {outcome:?}");
         }
-        let mut lying = whole.clone();
+        let mut lying = whole;
         lying[0] = 8;
-        assert!(read(&lying, Answer::Dump).0.is_err());
+        let _err = read(&lying, Answer::Dump).0.unwrap_err();
     }
 
     #[test]

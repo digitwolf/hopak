@@ -41,11 +41,13 @@
 //! coordinator serves the newcomer only once the hub's agent has connected to it, which stands for the
 //! hand-over of the control listener (row 104): the hand-over itself is not played here
 //! (`bin/hopakd/tests/handover.rs` covers it).
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -69,7 +71,6 @@ mod trace;
 #[path = "sim/world.rs"]
 mod world;
 
-use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 use std::time::Duration;
 

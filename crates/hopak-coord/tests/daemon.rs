@@ -1,11 +1,13 @@
 //! The whole daemon on sockets in a temporary directory (DESIGN.md sections 4.2, 4.5, 11.1 and 15.1):
 //! readiness, socket modes, the peer check of the agent socket, a roster submitted on the admin socket and
 //! pushed to the agent, the control listener the agent hands over, and a clean stop.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -320,11 +322,9 @@ async fn the_daemon_keeps_the_agents_control_listener_across_reconnects_and_serv
     stop.send(()).unwrap();
     running.await??;
     // The listener went with the daemon.
-    assert!(
-        tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port))
-            .await
-            .is_err()
-    );
+    let _err = tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port))
+        .await
+        .expect_err("listener closed");
     Ok(())
 }
 

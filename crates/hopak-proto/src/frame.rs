@@ -195,7 +195,7 @@ pub fn decode_envelope(body: &[u8]) -> Result<Msg, FrameError> {
     }
     census(body).check()?;
     // The cause is dropped on purpose: frame errors are plain data, counted per stream.
-    let envelope = Envelope::decode(body).map_err(|_| FrameError::Malformed)?;
+    let envelope = Envelope::decode(body).map_err(|_prost| FrameError::Malformed)?;
     let msg = envelope.msg.ok_or(FrameError::NoMessage)?;
     signed_within_limit(&msg)?;
     Ok(msg)
@@ -222,11 +222,11 @@ pub fn encode(envelope: &Envelope, out: &mut Vec<u8>) -> Result<(), FrameError> 
     if len > MAX_FRAME_LEN {
         return Err(too_long);
     }
-    let prefix = u32::try_from(len).map_err(|_| too_long)?;
+    let prefix = u32::try_from(len).map_err(|_overflow| too_long)?;
     out.reserve(FRAME_HEADER_LEN.saturating_add(len));
     out.extend_from_slice(&prefix.to_be_bytes());
     // A `Vec` grows as needed, so prost's only encoding error, a buffer that is too small, cannot occur.
-    envelope.encode(out).map_err(|_| too_long)
+    envelope.encode(out).map_err(|_oom| too_long)
 }
 
 /// Fails if a `Signed` of the message encodes to more than [`MAX_SIGNED_LEN`] bytes.
@@ -274,7 +274,8 @@ struct Census {
 impl Census {
     /// The census of a decoded message, as the encoder sees it.
     fn of(msg: &Msg) -> Self {
-        let heads = |heads: &Option<wire::Heads>| heads.as_ref().map_or(0, |heads| heads.record_seqs.len());
+        let heads =
+            |heads: &Option<wire::Heads>| heads.as_ref().map(|heads| heads.record_seqs.len()).unwrap_or(0);
         match msg {
             Msg::Hello(hello) => Self {
                 record_heads: heads(&hello.heads),
@@ -292,7 +293,8 @@ impl Census {
                 online: update
                     .presence
                     .as_ref()
-                    .map_or(0, |presence| presence.online.len()),
+                    .map(|presence| presence.online.len())
+                    .unwrap_or(0),
                 ..Self::default()
             },
             Msg::Auth(_)
@@ -360,7 +362,7 @@ impl Census {
                 presence.fields(|number, value| {
                     if number == field::PRESENCE_ONLINE {
                         // A packed list, or a single entry with its own key.
-                        let ids = value.map_or(1, Span::packed_varints);
+                        let ids = value.map(Span::packed_varints).unwrap_or(1);
                         self.online = self.online.saturating_add(ids);
                     }
                 });
@@ -476,7 +478,6 @@ mod tests {
     use prost::encoding::{encode_key, encode_varint};
 
     use super::*;
-    use crate::wire;
 
     /// The objects of the `Update` messages of an encoded envelope.
     fn update_objects(envelope: &[u8]) -> usize {
@@ -758,14 +759,14 @@ mod tests {
             let merged = envelope.merge(&body[..]);
             let census = census(&body);
             let heads = |heads: &Option<wire::Heads>| {
-                heads.as_ref().map_or(0, |heads| heads.record_seqs.len())
+                heads.as_ref().map(|heads| heads.record_seqs.len()).unwrap_or(0)
             };
             let (record_heads, online, objects, longest) = match &envelope.msg {
                 Some(Msg::Hello(hello)) => (heads(&hello.heads), 0, 0, 0),
                 Some(Msg::Challenge(challenge)) => (heads(&challenge.heads), 0, 0, 0),
                 Some(Msg::Update(update)) => (
                     0,
-                    update.presence.as_ref().map_or(0, |presence| presence.online.len()),
+                    update.presence.as_ref().map(|presence| presence.online.len()).unwrap_or(0),
                     listed(update),
                     update.records.iter().map(Message::encoded_len).max().unwrap_or(0),
                 ),

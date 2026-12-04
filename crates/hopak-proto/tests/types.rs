@@ -1,10 +1,9 @@
 //! The shared newtypes, the wire enums and the address plan through the public API: conversions from and to
 //! the wire form, both sides of every bound, and the text forms.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -577,8 +576,8 @@ fn a_mesh_prefix_is_a_slash_16_to_slash_24_inside_the_shared_address_space() {
         "100.80.7.0/99".parse::<Mesh4>(),
         Err(AddressError::PrefixLen { got: 99 })
     );
-    assert!("100.64.0.0/16".parse::<Mesh4>().is_ok());
-    assert!("100.80.7.0/24".parse::<Mesh4>().is_ok());
+    let _ok = "100.64.0.0/16".parse::<Mesh4>().expect("valid /16");
+    let _ok = "100.80.7.0/24".parse::<Mesh4>().expect("valid /24");
 
     let odd = Ipv4Addr::new(100, 80, 7, 1);
     assert_eq!(
@@ -620,8 +619,8 @@ fn a_mesh_prefix_is_a_slash_16_to_slash_24_inside_the_shared_address_space() {
             "{network}"
         );
     }
-    assert!(Mesh4::new(Ipv4Addr::new(100, 64, 0, 0), 24).is_ok());
-    assert!(Mesh4::new(Ipv4Addr::new(100, 127, 255, 0), 24).is_ok());
+    let _ok = Mesh4::new(Ipv4Addr::new(100, 64, 0, 0), 24).expect("lower bound");
+    let _ok = Mesh4::new(Ipv4Addr::new(100, 127, 255, 0), 24).expect("upper bound");
 }
 
 #[test]

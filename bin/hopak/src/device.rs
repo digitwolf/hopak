@@ -22,7 +22,6 @@
 //! verified; the command reads it as root on root's socket and decodes it without verifying it again, since
 //! this host holds no authority key to verify it with.
 
-use std::future::Future;
 use std::io::Write;
 use std::time::Duration;
 
@@ -253,7 +252,7 @@ fn print_installed(
         out,
         "\ndevice {:?}: node {node}, {v4} and {v6}, {}, connects through {}",
         spoke.name().as_str(),
-        admin::expiry_text(spoke.not_after().map_or(0, hopak_proto::WallTime::as_secs)),
+        admin::expiry_text(spoke.not_after().map(hopak_proto::WallTime::as_secs).unwrap_or(0),),
         installed.gateway.name
     )?;
     if spoke.name().as_str() != asked {

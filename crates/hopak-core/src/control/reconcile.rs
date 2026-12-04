@@ -47,7 +47,7 @@ pub fn heads(state: &TrustState) -> wire::Heads {
 /// else (DESIGN.md section 4.2).
 pub(crate) fn roster_heads(state: &TrustState) -> wire::Heads {
     wire::Heads {
-        roster_serial: state.serial().map_or(0, Serial::get),
+        roster_serial: state.serial().map(Serial::get).unwrap_or(0),
         roster_hash: state.hash().map(Vec::from).unwrap_or_default(),
         record_seqs: Vec::new(),
     }

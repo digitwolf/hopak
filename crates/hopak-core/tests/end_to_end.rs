@@ -10,11 +10,12 @@
 //! that no authority signed.
 //!
 //! Every key and preshared key here is test data made from a constant seed. None ever configured a device.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;

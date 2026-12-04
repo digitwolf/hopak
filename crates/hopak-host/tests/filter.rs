@@ -4,11 +4,13 @@
 //!
 //! A snapshot is a file under `tests/snapshots`. When the text changes on purpose, run the tests with
 //! `HOPAK_BLESS=1` to rewrite the files, and review the difference like code.
-#![allow(
-    clippy::unwrap_used,
+#![cfg(not(miri))]
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -269,7 +271,7 @@ fn transport_addresses_take_nested_wireguard_on_the_mesh_device_alone() {
     for rule in [
         format!(
             "ip6 daddr != {{ fd63:dcd:2966::3, {} }} drop",
-            &transports[2..transports.len() - 2]
+            transports.get(2..transports.len() - 2).unwrap()
         ),
         format!("ip6 daddr {transports} iifname != \"hpk0\" drop"),
         format!("ip6 daddr {transports} meta l4proto != udp drop"),
@@ -794,7 +796,12 @@ fn without_exit(text: &str, v4: &str, v6: &str) -> String {
     for (name, line) in &lines[..lines.len() - 1] {
         // The input chain holds the same mesh-source drops: each line is taken out of its own chain.
         let start = stripped.find(&format!("\tchain {name} {{\n")).unwrap();
-        let at = start + stripped[start..].find(&format!("\n\t\t{line}\n")).unwrap();
+        let at = start
+            + stripped
+                .get(start..)
+                .unwrap()
+                .find(&format!("\n\t\t{line}\n"))
+                .unwrap();
         stripped.replace_range(at..at + line.len() + 3, "");
     }
     stripped
@@ -1107,4 +1114,26 @@ fn the_exit_lines_are_written_as_nft_listed_them() {
         .filter(|rule| *rule != ipv6_source)
         .collect();
     assert_eq!(listed, LISTED_IN_THE_SPIKE, "{text}");
+}
+
+#[test]
+fn separate_quic_port_extends_nested_tunnel_dport_set_without_touching_default() {
+    let scene = Scene::home();
+    let netmap = scene.netmap(BOX, &[], T0 + 60);
+    let wg_only = HostState::from_netmap(&netmap, FilterParams::default())
+        .filter()
+        .as_str()
+        .to_owned();
+    let dual = HostState::from_netmap(&netmap, FilterParams::default().with_quic_port(51_822))
+        .filter()
+        .as_str()
+        .to_owned();
+    assert!(wg_only.contains("udp dport 51821 accept"), "{wg_only}");
+    assert!(!wg_only.contains("51822"), "{wg_only}");
+    assert!(dual.contains("udp dport { 51821, 51822 } accept"), "{dual}");
+    assert!(dual.contains("udp dport != { 51821, 51822 } drop"), "{dual}");
+    assert!(
+        dual.contains("ip6 saddr @pinned udp dport { 51821, 51822 } drop"),
+        "{dual}"
+    );
 }

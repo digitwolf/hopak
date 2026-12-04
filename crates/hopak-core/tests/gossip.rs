@@ -1,11 +1,12 @@
 //! Roster gossip (DESIGN.md sections 4.3, 4.6 and 10.3, decision-log row 129) with time as a value: when a
 //! `Head` goes out and to whom, when a received one makes the node sync, and the bounds a peer that claims
 //! what it cannot deliver meets.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -46,7 +47,7 @@ fn state_at(serial: u64) -> TrustState {
 
 /// Applies the rosters after the state's serial up to `serial`.
 fn advance(state: &mut TrustState, serial: u64) {
-    let from = state.serial().map_or(1, Serial::get) + 1;
+    let from = state.serial().map(Serial::get).unwrap_or(1) + 1;
     for next in from..=serial {
         let roster = common::authority().sign(&validated(&scene_at(next).roster));
         state.apply_roster(roster).expect("the next roster");
@@ -734,7 +735,7 @@ fn event() -> impl Strategy<Value = Event> {
             other_hash
         }),
         Just(Event::Gained),
-        (peer.clone(), any::<bool>()).prop_map(|(id, opened)| Event::SyncEnded(id, opened)),
+        (peer, any::<bool>()).prop_map(|(id, opened)| Event::SyncEnded(id, opened)),
         Just(Event::Tick),
     ]
 }
@@ -784,7 +785,7 @@ proptest! {
                     gossip.step(now, GossipIn::InBand { from: node(from), msg: &msg }, &state)
                 }
                 Event::Gained => {
-                    let next = state.serial().map_or(1, Serial::get) + 1;
+                    let next = state.serial().map(Serial::get).unwrap_or(1) + 1;
                     if next <= 5 {
                         advance(&mut state, next);
                     }

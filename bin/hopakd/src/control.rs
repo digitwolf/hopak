@@ -80,7 +80,6 @@
 //! ```
 
 use std::fmt;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
@@ -470,7 +469,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ControlLink<S> {
         };
         tokio::time::timeout(WRITE_TIMEOUT, write)
             .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            .map_err(|_elapsed| io::Error::from(io::ErrorKind::TimedOut))?
     }
 
     /// Whether a session is established, and since when.
@@ -518,10 +517,6 @@ pub(crate) fn jitter(random: &Random) -> Jitter {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv6Addr;
-
-    use hopak_proto::NodeId;
-
     use super::*;
 
     #[test]

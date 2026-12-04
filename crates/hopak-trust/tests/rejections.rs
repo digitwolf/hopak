@@ -1,10 +1,10 @@
 //! What the refusals of the state say: the message of every variant, which is what reaches the log and the
 //! audit table, and the cause each one keeps.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -405,9 +405,7 @@ fn a_refusal_keeps_the_whole_chain_down_to_the_rule_that_was_broken() {
         ]
     );
     // The roster that would have been next is still taken.
-    assert!(
-        state
-            .apply_roster(signed_roster(authority(0), &mesh_roster(2)))
-            .is_ok()
-    );
+    let _ok = state
+        .apply_roster(signed_roster(authority(0), &mesh_roster(2)))
+        .expect("serial 2 accepted");
 }

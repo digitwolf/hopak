@@ -1,0 +1,26 @@
+[package]
+name = "s7-quinn-vs-wg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Spike S7: head-to-head benchmark of PQC QuinnBackend (SelfIssued & OwnerCa) vs WireGuard (GotaTun)"
+
+[dependencies]
+bytes = { version = "1", default-features = false, features = ["std"] }
+gotatun = { version = "=0.10.3", default-features = false, features = ["ring"] }
+hopak-core = { path = "../../crates/hopak-core" }
+hopak-proto = { path = "../../crates/hopak-proto" }
+hopak-quinn = { path = "../../crates/hopak-quinn" }
+hopak-trust = { path = "../../crates/hopak-trust" }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1.54", default-features = false, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

@@ -1,0 +1,31 @@
+[package]
+name = "hopak-quinn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "hopak: the post-quantum QUIC + rustls mTLS tunnel backend (`WgBackend` adapter)"
+
+[dependencies]
+aws-lc-rs.workspace = true
+bytes.workspace = true
+hkdf.workspace = true
+hopak-core.workspace = true
+hopak-proto.workspace = true
+hopak-trust.workspace = true
+quinn.workspace = true
+quinn-proto.workspace = true
+rustix.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

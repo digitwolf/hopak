@@ -35,6 +35,11 @@
 //! [`FreshnessStmt`]: crate::FreshnessStmt
 //! [`JoinToken`]: crate::JoinToken
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "prost-build and #[derive(::prost::Message)] generate Option::map_or calls"
+)]
+
 use std::fmt;
 
 use zeroize::Zeroize;

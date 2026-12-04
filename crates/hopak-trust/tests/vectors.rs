@@ -8,11 +8,12 @@
 //! code with the crate: Python's `hashlib` and `hmac`, the OpenSSL command line for Ed25519, X25519 and
 //! Argon2id, and an XChaCha20-Poly1305 written from RFC 8439 and checked against that RFC's vector. Each
 //! value below is therefore computed twice, there and by the crate. Every key and passphrase is test data.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;

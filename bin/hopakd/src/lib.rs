@@ -73,15 +73,11 @@
 //!   off `hpk0`. A text a peer sent is kept cut short and cleaned ([`text`]).
 //! - **Panic-free and unsafe-free.**
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
+
+#[cfg(not(any(feature = "backend-kernel", feature = "backend-quinn")))]
+compile_error!(
+    "hopakd requires at least one tunnel backend feature: `backend-kernel` and/or `backend-quinn`"
+);
 
 mod agent;
 mod coord;
@@ -96,6 +92,7 @@ mod prepare;
 mod psk;
 mod state;
 mod status;
+mod tunnel;
 mod upstream;
 
 pub mod cache;
@@ -126,3 +123,4 @@ pub use prepare::{
 pub use psk::PskStore;
 pub use state::{JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir, random};
 pub use status::EXPIRY_WARNING_DAYS;
+pub use tunnel::{SETTINGS_FILE, TunnelOverrides, TunnelSettings, compiled_backends, default_backend};

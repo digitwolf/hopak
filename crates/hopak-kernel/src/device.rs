@@ -125,7 +125,7 @@ fn prefix_of(allowed: &WireguardAllowedIp) -> Result<IpNet, &'static str> {
     if family.is_some_and(|family| family != expected) {
         return Err("holds an allowed address whose family does not match its address");
     }
-    IpNet::new(addr, len).map_err(|_| "holds an allowed address that is no prefix")
+    IpNet::new(addr, len).map_err(|_err| "holds an allowed address that is no prefix")
 }
 
 /// The allowed addresses to add to a peer and to take from it.
@@ -268,7 +268,7 @@ mod tests {
             WireguardPeerAttribute::PublicKey([1; 32]),
             WireguardPeerAttribute::AllowedIps(vec![mismatch]),
         ]);
-        assert!(DeviceState::from_dump(&[dump_message(vec![peer])]).is_err());
+        let _err = DeviceState::from_dump(&[dump_message(vec![peer])]).unwrap_err();
     }
 
     #[test]

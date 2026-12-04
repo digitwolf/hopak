@@ -6,10 +6,13 @@ use std::io;
 use std::path::PathBuf;
 
 use hopak_core::control::{CloseReason, ServerClose};
-use hopak_core::{DeviceId, WgError};
+use hopak_core::{BackendKind, DeviceId, WgError};
 use hopak_host::HostError;
+#[cfg(feature = "backend-kernel")]
 use hopak_kernel::KernelError;
 use hopak_proto::{FrameError, MeshId, NodeId, TokenError, WallTime};
+#[cfg(feature = "backend-quinn")]
+use hopak_quinn::QuinnError;
 use hopak_trust::KeyError;
 
 /// Why a file of the state directory could not be read or written: a key, the anchor, a spoke's key.
@@ -65,6 +68,16 @@ pub enum StateError {
     TwoAnchors {
         /// The state directory.
         dir: PathBuf,
+    },
+    /// The `settings` file in the state directory has invalid syntax or an invalid certificate file.
+    #[error("settings file {path}: line {line} ({detail})")]
+    SettingsSyntax {
+        /// The file at fault.
+        path: PathBuf,
+        /// The 1-based line number (0 for binary DER certificate files).
+        line: usize,
+        /// Why the entry was rejected.
+        detail: String,
     },
 }
 
@@ -395,8 +408,19 @@ pub enum AgentError {
         source: io::Error,
     },
     /// A WireGuard device could not be opened.
+    #[cfg(feature = "backend-kernel")]
     #[error("opening a WireGuard device")]
     Kernel(#[from] KernelError),
+    /// A QUIC tunnel device (`hopak-quinn`) could not be opened or configured.
+    #[cfg(feature = "backend-quinn")]
+    #[error("opening a QUIC tunnel device")]
+    Quinn(#[from] QuinnError),
+    /// The configured tunnel backend was not compiled into this binary.
+    #[error("tunnel backend `{backend}` is not compiled into this build")]
+    BackendUnavailable {
+        /// The requested backend excluded at compile time.
+        backend: BackendKind,
+    },
     /// The host adapter could not be opened.
     #[error("opening the host adapter")]
     Host(#[from] HostError),

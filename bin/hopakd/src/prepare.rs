@@ -155,7 +155,7 @@ pub fn read_prepare(
     request: &wire::SpokePrepare,
 ) -> Result<(NodeName, WgPublicKey, Psk), PrepareRefusal> {
     let key = public_key(&request.wg_pub)?;
-    let psk = Psk::try_from(request.psk.as_slice()).map_err(|_| PrepareRefusal::Length {
+    let psk = Psk::try_from(request.psk.as_slice()).map_err(|_err| PrepareRefusal::Length {
         what: "a preshared key",
         len: request.psk.len(),
     })?;
@@ -173,7 +173,7 @@ pub fn read_pending(request: &wire::SpokePending) -> Result<WgPublicKey, Prepare
 }
 
 fn public_key(bytes: &[u8]) -> Result<WgPublicKey, PrepareRefusal> {
-    WgPublicKey::try_from(bytes).map_err(|_| PrepareRefusal::Length {
+    WgPublicKey::try_from(bytes).map_err(|_err| PrepareRefusal::Length {
         what: "a public key",
         len: bytes.len(),
     })
@@ -214,7 +214,7 @@ pub fn check_roster(
             serial,
         });
     }
-    let name: NodeName = name.parse().map_err(|_| PrepareRefusal::BadName {
+    let name: NodeName = name.parse().map_err(|_err| PrepareRefusal::BadName {
         name: crate::text::shown(name),
     })?;
     let taken = roster.member_by_name(name.as_str()).is_some()
@@ -465,7 +465,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use hopak_proto::signed::encode_payload;
-    use hopak_proto::{MeshId, Roster, wire};
+    use hopak_proto::{MeshId, Roster};
     use hopak_trust::{Anchor, AuthoritySecretKey, IdentitySecretKey, WgSecretKey};
     use proptest::prelude::*;
 
@@ -673,11 +673,9 @@ mod tests {
         // A cancelled device frees its place, its name and its key.
         assert_eq!(prepared.cancel(device(0x31)), Some(name("d1")));
         assert_eq!(prepared.cancel(device(0x31)), None);
-        assert!(
-            prepared
-                .prepare(t0, WallTime::from(T0), name("d1"), device(0x31), psk(9))
-                .is_ok()
-        );
+        prepared
+            .prepare(t0, WallTime::from(T0), name("d1"), device(0x31), psk(9))
+            .unwrap();
     }
 
     #[test]
@@ -982,7 +980,7 @@ mod tests {
                 match op {
                     Op::Prepare(key, which) => {
                         let (name, key, psk) = (name(&format!("d{which}")), device(0x40 + key), psk(key));
-                        let _ = prepared.prepare(now, wall, name, key, psk);
+                        drop(prepared.prepare(now, wall, name, key, psk));
                     }
                     Op::Look(key) => {
                         let first = prepared.look(now, device(0x40 + key));

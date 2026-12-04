@@ -12,6 +12,7 @@ description = "hopak: Linux host adapter (addresses, routes, the nftables filter
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util.workspace = true
 rtnetlink.workspace = true
+rustix.workspace = true
 # The doctor reads the ruleset's chains as `nft -j list chains` prints them (DESIGN.md section 9.2, row 138).
 serde_json.workspace = true
 thiserror.workspace = true

@@ -38,6 +38,33 @@ pub async fn fetch(agent_socket: &Path) -> anyhow::Result<Value> {
 /// An answer of the coordinator older than this many seconds is shown with its age.
 const STALE_HEADS_S: u64 = 5;
 
+fn tunnel(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
+    let Some(tun) = status.get("tunnel") else {
+        return Ok(());
+    };
+    if tun.get("backend").and_then(Value::as_str) != Some("quinn") {
+        return Ok(());
+    }
+    let field = |k: &str| tun.get(k).map_or_else(|| "-".to_owned(), text);
+    let extra_port = tun
+        .get("quic_port")
+        .and_then(Value::as_u64)
+        .map_or_else(String::new, |p| format!(", quic-port {p}"));
+    let extra_proto = tun
+        .get("protocols")
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |p| format!(", protocols {}", printable(p)));
+    writeln!(
+        out,
+        "tunnel: quinn (cert-mode {}, kem {}, sig {}, cc {}{extra_port}{extra_proto})",
+        field("cert_mode"),
+        field("pq_kem"),
+        field("pq_sig"),
+        field("congestion"),
+    )?;
+    Ok(())
+}
+
 /// A field's text, escaped, or `-`.
 fn text(value: &Value) -> String {
     match value {
@@ -106,6 +133,7 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     forwarding(&status["forwarding"], now, out)?;
     exit(&status["exit"], out)?;
     mesh_names(&status["dns"], out)?;
+    tunnel(status, out)?;
     for device in status["devices"].as_array().into_iter().flatten() {
         let peers = device["peers"].as_array();
         writeln!(
@@ -284,7 +312,7 @@ fn gossip(gossip: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<()> 
 /// roles, which are on while its table is in force and off while it is not, how often it found them reset,
 /// a refusal and the faults. Nothing for a node that wants none and holds none.
 fn forwarding(forwarding: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<()> {
-    let count = |key: &str| forwarding[key].as_array().map_or(0, Vec::len);
+    let count = |key: &str| forwarding[key].as_array().map(Vec::len).unwrap_or(0);
     let (wanted, kept) = (count("wanted"), count("kept"));
     let resets = forwarding["resets"].as_u64().unwrap_or(0);
     if wanted == 0 && kept == 0 && forwarding["refused"].is_null() && count("faults") == 0 {
@@ -318,7 +346,7 @@ fn forwarding(forwarding: &Value, now: u64, out: &mut impl Write) -> anyhow::Res
 /// has the exit here and the agent owns no flag, keeps no exit table and reports no fault, which is every
 /// node without an exit and every agent from before it.
 fn exit(exit: &Value, out: &mut impl Write) -> anyhow::Result<()> {
-    let devices = exit["spokes"].as_array().map_or(0, Vec::len);
+    let devices = exit["spokes"].as_array().map(Vec::len).unwrap_or(0);
     let flags = &exit["flags"];
     let owned = names(&flags["owned"]);
     let faults = names(&flags["faults"]);
@@ -576,7 +604,7 @@ fn cache_line(cache: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<(
 /// key is here and its peer installed, and what to do when its key is missing. The devices prepared here and
 /// waiting for the authority machine follow (section 9.1, shape 2).
 pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
-    let spokes = status["spokes"].as_array().map_or(&[][..], Vec::as_slice);
+    let spokes = status["spokes"].as_array().map(Vec::as_slice).unwrap_or(&[][..]);
     if spokes.is_empty() {
         writeln!(
             out,
@@ -643,7 +671,8 @@ pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
 fn prepared(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     let waiting: Vec<&Value> = status["prepared"]
         .as_array()
-        .map_or(&[][..], Vec::as_slice)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
         .iter()
         .filter(|device| device["state"] == "waiting")
         .collect();
@@ -1292,7 +1321,7 @@ mod tests {
                 "  table inet hopak-exit: not needed: the agent owns no uplink flag",
             ]
         );
-        failed["uplinks"] = eth0.clone();
+        failed["uplinks"] = eth0;
         assert_eq!(
             exit_lines(&failed)[..2],
             [
@@ -1377,6 +1406,31 @@ mod tests {
             ),
             "{}",
             rendered(&hub(&fault, &no, &no))
+        );
+    }
+
+    #[test]
+    fn quinn_tunnel_settings_are_shown_while_kernel_backend_stays_silent() {
+        let mut doc = serde_json::json!({
+            "tunnel": {
+                "backend": "kernel",
+                "cert_mode": "self-issued",
+                "pq_kem": "x25519-mlkem768",
+                "pq_sig": "mldsa87",
+                "congestion": "unconstrained",
+            }
+        });
+        let mut buf = Vec::new();
+        tunnel(&doc, &mut buf).unwrap();
+        assert_eq!(buf.as_slice(), b"");
+
+        doc["tunnel"]["backend"] = serde_json::json!("quinn");
+        doc["tunnel"]["cert_mode"] = serde_json::json!("owner-ca");
+        doc["tunnel"]["pq_kem"] = serde_json::json!("mlkem1024");
+        tunnel(&doc, &mut buf).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "tunnel: quinn (cert-mode owner-ca, kem mlkem1024, sig mldsa87, cc unconstrained)\n"
         );
     }
 }

@@ -160,7 +160,7 @@ pub async fn join(
         let buffer = read_token(args.token_file.as_deref(), runner)?;
         // The error says nothing of what the bytes were.
         let text = std::str::from_utf8(&buffer)
-            .map_err(|_| anyhow!("the token is no text: a join token is hpk1. and base64url"))?;
+            .map_err(|_err| anyhow!("the token is no text: a join token is hpk1. and base64url"))?;
         let token: JoinToken = text.parse().context("the token cannot be used")?;
         let mut agent = LocalClient::connect(&paths.agent_socket)
             .await
@@ -282,10 +282,10 @@ impl Seen {
             let mut line = format!("enrolment: {}", printable(state));
             // Writing to a `String` does not fail.
             if let Some(key) = field("key_in_use") {
-                let _ = write!(line, ", key in use: {}", printable(key));
+                let _infallible = write!(line, ", key in use: {}", printable(key));
             }
             if let Some(error) = field("last_error") {
-                let _ = write!(line, ", last error: {}", printable(error));
+                let _infallible = write!(line, ", last error: {}", printable(error));
             }
             return Ok(Self {
                 stage: Stage::Enrolment(state.to_owned()),
@@ -446,8 +446,8 @@ mod tests {
         let stalled = Seen::of(&node(Value::Null, 2), joining).unwrap();
         assert_eq!(stalled.stage, Stage::Stalled);
         assert!(!stalled.stage.member() && stalled.stage.ends_at_the_lapse());
-        assert!(Seen::of(&node(serde_json::json!("box7"), 7), joining).is_err());
-        assert!(Seen::of(&serde_json::json!({ "enrolment": null }), joining).is_err());
+        let _err = Seen::of(&node(serde_json::json!("box7"), 7), joining).unwrap_err();
+        let _err = Seen::of(&serde_json::json!({ "enrolment": null }), joining).unwrap_err();
         // The lapse is the first second at which the invite no longer holds.
         assert!(!joining.lapsed(WallTime::from(1_800_000_899)));
         assert!(joining.lapsed(WallTime::from(1_800_000_900)));

@@ -112,9 +112,11 @@ enum SpokeEngine {
         case HPK_ERR_INVALID_FD: "the tunnel descriptor cannot be used"
         case HPK_ERR_NO_PRIVATE_KEY: "the profile has no private key"
         case HPK_ERR_RUNTIME: "its runtime could not be built"
-        case HPK_ERR_DEVICE_START: "WireGuard could not start, for example its UDP socket could not be bound"
+        case HPK_ERR_DEVICE_START: "the tunnel backend could not start, for example its UDP socket could not be bound"
         case HPK_ERR_TIMEOUT: "it timed out"
         case HPK_ERR_BUSY: "it is busy"
+        case HPK_ERR_INVALID_OPTIONS: "the tunnel protocol options are invalid (check Owner CA certificates in Settings)"
+        case HPK_ERR_BACKEND_UNAVAILABLE: "the selected tunnel backend was not compiled into this build"
         default: "error \(code)"
         }
     }

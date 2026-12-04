@@ -1,11 +1,12 @@
 //! Redemptions in the store and on the local sockets (DESIGN.md sections 3.4, 4.5 and 4.6): the first valid
 //! one per invite, a repeat and a rival, the confirmation that stores the first record, the 24 hours, a void
 //! one, rows that no longer verify, and the admin socket's `Enrol` for every redemption held.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

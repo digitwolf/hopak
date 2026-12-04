@@ -137,7 +137,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, env: &Environment) -> Res
             }
             Some("--agent-uid") if !init => {
                 let uid = text("--agent-uid", value("--agent-uid")?)?;
-                agent_uid = uid.parse().map_err(|_| UsageError::Value {
+                agent_uid = uid.parse().map_err(|_syntax| UsageError::Value {
                     option: "--agent-uid",
                     value: uid,
                     why: "not a uid",

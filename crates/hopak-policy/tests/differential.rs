@@ -5,11 +5,10 @@
 //! Every enforcement point must agree with the reference for every pair and every probe: the destination
 //! filter of a node, and the forward rules of each gateway a flow passes. The peer sets, the relay pairs,
 //! the reachability, its difference and the test runner are checked against the same reference.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "workspace member integration test"
 )]
 
 mod common;

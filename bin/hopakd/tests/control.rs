@@ -4,18 +4,18 @@
 //! after a close, what `status` shows of it all, when a relay signs its local endpoints again, an upgraded
 //! agent's record, a server that never stops sending, and the forwarding flags the status names for a
 //! gateway.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
 
 use std::collections::VecDeque;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddrV6};
 use std::path::Path;
@@ -214,7 +214,7 @@ impl Connector for Duplex {
             to_test
                 .send((target, server))
                 .await
-                .map_err(|_| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+                .map_err(|_closed| io::Error::from(io::ErrorKind::ConnectionRefused))?;
             if hang {
                 std::future::pending::<()>().await;
             }

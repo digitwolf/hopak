@@ -1,10 +1,11 @@
 //! No secret of a spoke reaches the log of the agent, the coordinator or the CLI, not even as a fingerprint.
 //! A file of its own: the subscriber is the process's global one, so no other test's thread can race it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
+#![expect(
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

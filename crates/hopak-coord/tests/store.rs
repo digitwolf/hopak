@@ -1,10 +1,12 @@
 //! The coordinator's store on a temporary database (DESIGN.md section 4.5): schema and migration, what is
 //! stored and refused, the compare-and-swap on the roster serial, and rows forged into the database.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
+    clippy::unwrap_in_result,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

@@ -1,10 +1,9 @@
 //! The in-band datagram codec (DESIGN.md sections 6.3 and 13.4): byte-exact vectors, round trips, hostile
 //! datagrams, the header rules, the 512-byte limit and the field rules.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -451,8 +450,8 @@ fn an_address_is_4_or_16_bytes_and_never_ipv4_mapped() {
             "{got} bytes"
         );
     }
-    assert!(inband::decode(&offer_with(vec![1; 4], 51_821)).is_ok());
-    assert!(inband::decode(&offer_with(vec![1; 16], 51_821)).is_ok());
+    let _ok = inband::decode(&offer_with(vec![1; 4], 51_821)).unwrap();
+    let _ok = inband::decode(&offer_with(vec![1; 16], 51_821)).unwrap();
 
     let mapped = "::ffff:192.0.2.1"
         .parse::<std::net::Ipv6Addr>()
@@ -506,7 +505,7 @@ fn a_port_fits_16_bits() {
             },
         )
     };
-    assert!(inband::decode(&offer_with(65_535)).is_ok());
+    let _ok = inband::decode(&offer_with(65_535)).unwrap();
     assert_eq!(
         inband::decode(&offer_with(65_536)),
         Err(InBandError::Port { got: 65_536 })
@@ -521,7 +520,7 @@ fn a_port_fits_16_bits() {
         Err(InBandError::Port { got: u32::MAX })
     );
     // Port 0 fits; dropping it is the sanitiser's rule, not the codec's.
-    assert!(inband::decode(&offer_with(0)).is_ok());
+    let _ok = inband::decode(&offer_with(0)).unwrap();
     assert_eq!(
         InBandError::Port { got: 65_536 }.to_string(),
         "port 65536 is above 65535"

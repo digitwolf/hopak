@@ -255,7 +255,7 @@ mod tests {
     }
 
     mod properties {
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use std::net::{Ipv4Addr, Ipv6Addr};
 
         use proptest::prelude::*;
 
@@ -293,6 +293,12 @@ mod tests {
         }
 
         proptest! {
+            #![proptest_config(proptest::test_runner::Config {
+                failure_persistence: None,
+                cases: if cfg!(miri) { 8 } else { 256 },
+                ..proptest::test_runner::Config::default()
+            })]
+
             #[test]
             fn the_address_plan_reaches_the_wanted_set_without_breaking_the_kernels_rule(
                 live in proptest::collection::vec(address(), 0..6),

@@ -111,7 +111,7 @@ impl DynPath {
             (Mode::Relayed, Some(via)) => PathState::Relayed { via },
             (Mode::Probing, Some(via)) => PathState::Probing {
                 via,
-                round: self.round.as_ref().map_or(0, |round| round.id),
+                round: self.round.as_ref().map(|round| round.id).unwrap_or(0),
             },
             (Mode::Direct, _) => PathState::Direct,
             (Mode::Suspect, _) => PathState::Suspect,
@@ -404,7 +404,7 @@ impl DynPath {
         if cached.is_empty() {
             return;
         }
-        let index = self.rotate.map_or(0, |r| (r.index + 1) % cached.len());
+        let index = self.rotate.map(|r| (r.index + 1) % cached.len()).unwrap_or(0);
         if let Some(candidate) = cached.get(index).copied() {
             base.set_endpoint(ctx, candidate);
             base.seen.endpoint = Some(candidate);

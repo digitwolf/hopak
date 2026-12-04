@@ -358,7 +358,7 @@ mod tests {
         );
         let mut pipe = Scripted::piped(b"hpk1.x\n".to_vec());
         assert!(!pipe.is_terminal());
-        assert!(pipe.read_hidden("token: ", 100).is_err());
+        let _err = pipe.read_hidden("token: ", 100).unwrap_err();
         assert_eq!(pipe.read_to_end(100).unwrap().as_slice(), b"hpk1.x\n");
     }
 

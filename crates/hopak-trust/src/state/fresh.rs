@@ -172,7 +172,7 @@ impl TrustState {
             .and_then(|quorum| quorum.checked_sub(1));
         let vouched = nth.and_then(|nth| times.get(nth)).copied();
         let issued_at = roster.issued_at();
-        let as_of = vouched.map_or(issued_at, |time| time.max(issued_at));
+        let as_of = vouched.map(|time| time.max(issued_at)).unwrap_or(issued_at);
         let limit = u64::from(params.freshness_ttl_s());
         let age = now.secs_since(as_of).unwrap_or(0);
         let verdict = match (age <= limit, mode) {

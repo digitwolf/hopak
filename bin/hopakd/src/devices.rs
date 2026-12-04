@@ -38,10 +38,17 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use hopak_core::{DeviceId, DeviceSpec, DeviceSync, Netmap, PeerOp, PeerStats, WgBackend, WgError};
+use hopak_core::{
+    BackendCaps, BackendKind, DeviceId, DeviceSpec, DeviceSync, Netmap, PeerOp, PeerStats, WgBackend, WgError,
+};
+#[cfg(feature = "backend-quinn")]
+use hopak_host::open_linux_tun;
 use hopak_host::{FilterParams, Forwarding, HostError, HostState, IfName, LinuxHost, Nft, Uplinks};
+#[cfg(feature = "backend-kernel")]
 use hopak_kernel::KernelBackend;
 use hopak_proto::{AddressPlan, WgPublicKey};
+#[cfg(feature = "backend-quinn")]
+use hopak_quinn::{Framing, QuinnBackend, TunOpener};
 use hopak_trust::WgSecretKey;
 
 use crate::endpoints;
@@ -51,6 +58,7 @@ use crate::join::{Bootstrap, BootstrapPeer};
 use crate::peers::interface_index;
 use crate::record::Ports;
 use crate::state::{NodeKeys, StateDir};
+use crate::tunnel::TunnelSettings;
 
 /// What the agent set on a device, and the device it set it on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,10 +124,127 @@ impl Configured {
     }
 }
 
-/// One WireGuard device, its backend and what the driver knows of it.
+/// Side-by-side adapter driving `hpk0` via either in-kernel WireGuard or userspace PQC QUIC (`hopak-quinn`).
 #[derive(Debug)]
-struct Slot {
-    backend: KernelBackend,
+enum MeshBackend {
+    #[cfg(feature = "backend-kernel")]
+    Kernel(KernelBackend),
+    #[cfg(feature = "backend-quinn")]
+    Quinn(Box<QuinnBackend>),
+}
+
+impl MeshBackend {
+    const fn kind(&self) -> BackendKind {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => BackendKind::Kernel,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(_) => BackendKind::Quinn,
+        }
+    }
+}
+
+impl WgBackend for MeshBackend {
+    fn caps(&self) -> BackendCaps {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(inner) => inner.caps(),
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.caps(),
+        }
+    }
+
+    async fn configure(&mut self, dev: &DeviceSpec) -> Result<(), WgError> {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(inner) => inner.configure(dev).await,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.configure(dev).await,
+        }
+    }
+
+    async fn apply(&mut self, ops: &[PeerOp]) -> Result<(), WgError> {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(inner) => inner.apply(ops).await,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.apply(ops).await,
+        }
+    }
+
+    async fn snapshot(&mut self) -> Result<Vec<PeerStats>, WgError> {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(inner) => inner.snapshot().await,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.snapshot().await,
+        }
+    }
+}
+
+/// Side-by-side adapter driving `hpk-gw0` spoke gateway via either in-kernel WireGuard (compatible
+/// with stock WireGuard apps) or userspace PQC QUIC (`hopak-quinn`, compatible with iOS PQC spokes).
+#[derive(Debug)]
+enum GatewayBackend {
+    #[cfg(feature = "backend-kernel")]
+    Kernel(KernelBackend),
+    #[cfg(feature = "backend-quinn")]
+    Quinn(Box<QuinnBackend>),
+}
+
+impl GatewayBackend {
+    const fn kind(&self) -> BackendKind {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => BackendKind::Kernel,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(_) => BackendKind::Quinn,
+        }
+    }
+}
+
+impl WgBackend for GatewayBackend {
+    fn caps(&self) -> BackendCaps {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(inner) => inner.caps(),
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.caps(),
+        }
+    }
+
+    async fn configure(&mut self, dev: &DeviceSpec) -> Result<(), WgError> {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(inner) => inner.configure(dev).await,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.configure(dev).await,
+        }
+    }
+
+    async fn apply(&mut self, ops: &[PeerOp]) -> Result<(), WgError> {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(inner) => inner.apply(ops).await,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.apply(ops).await,
+        }
+    }
+
+    async fn snapshot(&mut self) -> Result<Vec<PeerStats>, WgError> {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(inner) => inner.snapshot().await,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.snapshot().await,
+        }
+    }
+}
+
+/// One tunnel device, its backend and what the driver knows of it.
+#[derive(Debug)]
+struct Slot<B> {
+    backend: B,
     sync: DeviceSync,
     /// What the device was configured with, once it was.
     configured: Option<Configured>,
@@ -130,15 +255,15 @@ struct Slot {
     kept: Option<WgPublicKey>,
 }
 
-impl Slot {
-    fn open(device: DeviceId) -> Result<Self, AgentError> {
-        Ok(Self {
-            backend: KernelBackend::open(device)?,
+impl<B: WgBackend> Slot<B> {
+    fn new(device: DeviceId, backend: B) -> Self {
+        Self {
+            backend,
             sync: DeviceSync::new(device),
             configured: None,
             live: Vec::new(),
             kept: None,
-        })
+        }
     }
 
     /// Brings the device to `netmap`: configured, then given the list of its `DeviceSync`, and on `hpk0`
@@ -156,8 +281,11 @@ impl Slot {
         port: u16,
         snapshot: bool,
         keep: Option<&BootstrapPeer>,
+        quic_port_remap: Option<(u16, u16)>,
     ) -> Result<usize, WgError> {
-        let applied = self.try_apply(netmap, key, port, snapshot, keep).await;
+        let applied = self
+            .try_apply(netmap, key, port, snapshot, keep, quic_port_remap)
+            .await;
         if applied.is_err() {
             self.configured = None;
             self.kept = None;
@@ -224,6 +352,7 @@ impl Slot {
         port: u16,
         snapshot: bool,
         keep: Option<&BootstrapPeer>,
+        quic_port_remap: Option<(u16, u16)>,
     ) -> Result<usize, WgError> {
         let device = self.sync.device();
         let Some(spec) = netmap.device(device) else {
@@ -247,6 +376,9 @@ impl Slot {
         };
         if device == DeviceId::Mesh {
             endpoints::fill_first_endpoints(netmap, &mut ops);
+            if let Some((wg_port, quic_port)) = quic_port_remap {
+                remap_initial_endpoint_port(&mut ops, wg_port, quic_port);
+            }
         }
         let kept = if device == DeviceId::Mesh {
             let live = read.then_some(self.live.as_slice());
@@ -262,7 +394,7 @@ impl Slot {
         }
         self.kept = kept;
         let written = if device == DeviceId::Mesh {
-            self.write_first_endpoints(netmap).await?
+            self.write_first_endpoints(netmap, quic_port_remap).await?
         } else {
             0
         };
@@ -274,12 +406,19 @@ impl Slot {
     /// the endpoint of a peer that exists. The device is read again first, so that the decision is not
     /// taken on an old snapshot, but only when the last one leaves a member in doubt; an endpoint the
     /// device shows is never replaced. The `DeviceSync` is not told: it leaves endpoints to others.
-    async fn write_first_endpoints(&mut self, netmap: &Netmap) -> Result<usize, WgError> {
+    async fn write_first_endpoints(
+        &mut self,
+        netmap: &Netmap,
+        quic_port_remap: Option<(u16, u16)>,
+    ) -> Result<usize, WgError> {
         if !endpoints::may_lack_endpoint(netmap, &self.live) {
             return Ok(0);
         }
         self.live = self.backend.snapshot().await?;
-        let writes = endpoints::first_endpoint_writes(netmap, &self.live);
+        let mut writes = endpoints::first_endpoint_writes(netmap, &self.live);
+        if let Some((wg_port, quic_port)) = quic_port_remap {
+            remap_initial_endpoint_port(&mut writes, wg_port, quic_port);
+        }
         if writes.is_empty() {
             return Ok(0);
         }
@@ -359,6 +498,33 @@ impl Slot {
             return Ok(0);
         }
         self.backend.apply(&ops).await.map(|()| ops.len())
+    }
+}
+
+/// When `hpk0` runs `QuinnBackend` on a dedicated `quic_port` separate from `wg_port`, remaps initial
+/// peer endpoints still carrying the default WireGuard `wg_port` (e.g. from cached WireGuard records or
+/// static roster entries) to `quic_port` so peers switching protocols reach the QUIC UDP socket immediately.
+fn remap_initial_endpoint_port(ops: &mut [PeerOp], wg_port: u16, quic_port: u16) {
+    if wg_port == quic_port {
+        return;
+    }
+    for op in ops {
+        match op {
+            PeerOp::Upsert {
+                initial_endpoint: Some(ep),
+                ..
+            }
+            | PeerOp::SetEndpoint { endpoint: ep, .. }
+                if ep.port() == wg_port =>
+            {
+                ep.set_port(quic_port);
+            }
+            PeerOp::Upsert { .. }
+            | PeerOp::SetKeepalive { .. }
+            | PeerOp::SetEndpoint { .. }
+            | PeerOp::SetEndpointIf { .. }
+            | PeerOp::Remove { .. } => {}
+        }
     }
 }
 
@@ -462,11 +628,11 @@ pub struct Took {
     pub host: Option<std::time::Duration>,
 }
 
-/// The kernel devices and the host adapter.
+/// The tunnel devices (`hpk0` on `MeshBackend`, `hpk-gw0` on `GatewayBackend`) and the host adapter.
 #[derive(Debug)]
 pub struct Devices {
-    mesh: Slot,
-    gateway: Slot,
+    mesh: Slot<MeshBackend>,
+    gateway: Slot<GatewayBackend>,
     host: LinuxHost,
     /// How long the steps of the last apply took (decision-log row 137).
     took: Took,
@@ -489,11 +655,77 @@ impl Devices {
     /// read blocks, for a file of at most 4 KiB, before the agent serves anything, as the agent's other
     /// files are read; a record that cannot be read owns nothing and is a fault in `status`.
     pub fn open(nft: Nft, dir: &StateDir) -> Result<Self, AgentError> {
+        Self::open_with(nft, dir, &TunnelSettings::default())
+    }
+
+    /// Opens both backends and the host adapter according to `tunnel`: `hpk0` uses `KernelBackend` or
+    /// `QuinnBackend` (subject to compile-time features), while `hpk-gw0` uses `KernelBackend` when
+    /// `backend-kernel` is compiled in (`DESIGN.md` section 9).
+    pub fn open_with(nft: Nft, dir: &StateDir, tunnel: &TunnelSettings) -> Result<Self, AgentError> {
         let (host, connection) = LinuxHost::connect(nft)?;
         let host = host.with_uplink_record(dir.root().join(UPLINK_RECORD));
+        let mesh_backend = match tunnel.backend {
+            BackendKind::Kernel => {
+                #[cfg(feature = "backend-kernel")]
+                {
+                    MeshBackend::Kernel(KernelBackend::open(DeviceId::Mesh)?)
+                }
+                #[cfg(not(feature = "backend-kernel"))]
+                {
+                    return Err(AgentError::BackendUnavailable {
+                        backend: BackendKind::Kernel,
+                    });
+                }
+            }
+            BackendKind::Quinn => {
+                #[cfg(feature = "backend-quinn")]
+                {
+                    let opener: TunOpener =
+                        Arc::new(|ifname, mtu| open_linux_tun(ifname, mtu).map(|fd| (fd, Framing::Plain)));
+                    let quinn = QuinnBackend::open(DeviceId::Mesh, tunnel.to_quinn_settings(), Some(opener))?;
+                    MeshBackend::Quinn(Box::new(quinn))
+                }
+                #[cfg(not(feature = "backend-quinn"))]
+                {
+                    return Err(AgentError::BackendUnavailable {
+                        backend: BackendKind::Quinn,
+                    });
+                }
+            }
+        };
+        let gateway_backend = match tunnel.gw_backend {
+            BackendKind::Kernel => {
+                #[cfg(feature = "backend-kernel")]
+                {
+                    GatewayBackend::Kernel(KernelBackend::open(DeviceId::Gateway)?)
+                }
+                #[cfg(not(feature = "backend-kernel"))]
+                {
+                    return Err(AgentError::BackendUnavailable {
+                        backend: BackendKind::Kernel,
+                    });
+                }
+            }
+            BackendKind::Quinn => {
+                #[cfg(feature = "backend-quinn")]
+                {
+                    let opener: TunOpener =
+                        Arc::new(|ifname, mtu| open_linux_tun(ifname, mtu).map(|fd| (fd, Framing::Plain)));
+                    let quinn =
+                        QuinnBackend::open(DeviceId::Gateway, tunnel.to_quinn_settings(), Some(opener))?;
+                    GatewayBackend::Quinn(Box::new(quinn))
+                }
+                #[cfg(not(feature = "backend-quinn"))]
+                {
+                    return Err(AgentError::BackendUnavailable {
+                        backend: BackendKind::Quinn,
+                    });
+                }
+            }
+        };
         Ok(Self {
-            mesh: Slot::open(DeviceId::Mesh)?,
-            gateway: Slot::open(DeviceId::Gateway)?,
+            mesh: Slot::new(DeviceId::Mesh, mesh_backend),
+            gateway: Slot::new(DeviceId::Gateway, gateway_backend),
             host,
             took: Took::default(),
             connection: tokio::spawn(connection),
@@ -542,21 +774,27 @@ impl Devices {
         let mut applied = Applied::default();
         self.took = Took::default();
         let started = tokio::time::Instant::now();
+        let mesh_kind = self.mesh.backend.kind();
+        let mesh_port = ports.mesh_port(mesh_kind);
+        let quic_port_remap =
+            (mesh_kind == BackendKind::Quinn && ports.wg != ports.quic).then_some((ports.wg, ports.quic));
         let mesh = self
             .mesh
             .apply(
                 netmap,
                 &keys.mesh,
-                ports.wg,
+                mesh_port,
                 snapshot,
                 keep.map(|plan| &plan.peer),
+                quic_port_remap,
             )
             .await;
         let between = tokio::time::Instant::now();
         self.took.mesh = Some(between.saturating_duration_since(started));
+        let gw_port = ports.gateway_port(self.gateway.backend.kind());
         let gateway = self
             .gateway
-            .apply(netmap, &keys.gateway, ports.gw, snapshot, None)
+            .apply(netmap, &keys.gateway, gw_port, snapshot, None, None)
             .await;
         let host_started = tokio::time::Instant::now();
         self.took.gateway = Some(host_started.saturating_duration_since(between));
@@ -717,17 +955,16 @@ impl Devices {
 
     /// Fresh snapshots of both devices, for `status`: `hpk0`'s, then `hpk-gw0`'s.
     pub async fn snapshots(&mut self) -> crate::status::Snapshots {
-        let read = async |slot: &mut Slot| match slot.backend.snapshot().await {
-            Ok(live) => {
-                slot.live.clone_from(&live);
-                Ok(live)
-            }
-            Err(error) => Err(error),
-        };
-        let mesh = read(&mut self.mesh).await;
-        let gateway = read(&mut self.gateway).await;
+        let mesh = snapshot_slot(&mut self.mesh).await;
+        let gateway = snapshot_slot(&mut self.gateway).await;
         [(DeviceId::Mesh, mesh), (DeviceId::Gateway, gateway)]
     }
+}
+
+async fn snapshot_slot<B: WgBackend>(slot: &mut Slot<B>) -> Result<Vec<PeerStats>, WgError> {
+    let live = slot.backend.snapshot().await?;
+    slot.live.clone_from(&live);
+    Ok(live)
 }
 
 #[cfg(test)]
@@ -1263,12 +1500,14 @@ pub(crate) mod tests {
         }
 
         /// The interface index of `name`, from `ip`, which asks this namespace's kernel.
+        #[cfg(feature = "backend-kernel")]
         fn link_index(name: &str) -> u32 {
             let line = sh(&["ip", "-o", "link", "show", name]);
             line.split(':').next().unwrap().trim().parse().unwrap()
         }
 
         /// The MTU of `hpk0`.
+        #[cfg(feature = "backend-kernel")]
         fn hpk0_mtu() -> u32 {
             let line = sh(&["ip", "-o", "link", "show", "hpk0"]);
             let mut words = line.split_whitespace();
@@ -1278,6 +1517,7 @@ pub(crate) mod tests {
 
         /// Whether the kernel's table of IPv4 UDP sockets lists one on `port`: a WireGuard device's, while
         /// it is up.
+        #[cfg(feature = "backend-kernel")]
         fn udp_port_bound(port: u16) -> bool {
             std::fs::read_to_string("/proc/net/udp")
                 .unwrap()
@@ -1291,6 +1531,7 @@ pub(crate) mod tests {
         /// socket is bound to `port`, and whether `hub`, which plays the hub on `hpk-gw0`, completes a
         /// handshake with `hpk0`'s key `box_key` at `127.0.0.1:port` within 10 s. The hub's peer for the box
         /// is made anew each time, so a session with an earlier `hpk0` does not count.
+        #[cfg(feature = "backend-kernel")]
         async fn held(hub: &mut KernelBackend, box_key: WgPublicKey, port: u16) -> (u32, bool, bool) {
             hub.apply(&[PeerOp::Remove { key: box_key }]).await.unwrap();
             let upsert = PeerOp::Upsert {
@@ -1325,6 +1566,7 @@ pub(crate) mod tests {
         /// first apply created the link, so its index was not read before the requests) and after (the
         /// index check of decision-log row 135). The test plays the hub on `hpk-gw0` with the key the netmap
         /// gives the hub, so WireGuard itself checks `hpk0`'s key and port by a handshake over loopback.
+        #[cfg(feature = "backend-kernel")]
         #[test]
         #[ignore = "changes a network namespace: run by bin/hopakd/netns-test.sh"]
         fn a_hpk0_made_again_between_two_applies_is_given_its_key_port_mtu_and_peers_again() {

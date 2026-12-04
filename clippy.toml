@@ -4,3 +4,21 @@
 # The four sans-IO crates carry a clippy.toml of their own, which replaces this file for them: repeat every
 # change to doc-valid-idents there (check-layers.py fails the gate when the copies differ).
 doc-valid-idents = ["WireGuard", "GotaTun", ".."]
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+await-holding-invalid-types = [
+    "tracing::span::Entered",
+    "tracing::span::EnteredSpan",
+]
+
+disallowed-methods = [
+    { path = "std::option::Option::map_or", reason = "prefer `map(..).unwrap_or(..)` for legibility" },
+]
+
+disallowed-macros = [
+    { path = "std::println", reason = "use structured tracing events in production code", replacement = "tracing::info" },
+]

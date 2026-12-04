@@ -1,10 +1,11 @@
 //! The hello signature of a control stream through the public interface (DESIGN.md section 4.2): what
 //! verifies, and that every value the signature covers is bound.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;

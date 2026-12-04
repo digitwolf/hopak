@@ -11,12 +11,6 @@
 //! or of a handshake retransmission is on the path too, the commands' shapes still agree, in order, without
 //! their times.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
 use std::cell::RefCell;
 use std::fmt::{self, Write as _};
@@ -167,7 +161,7 @@ fn observer(what: &str) -> &str {
 /// The trace as text, one event a line.
 pub(crate) fn render(events: &[Event]) -> String {
     events.iter().fold(String::new(), |mut text, event| {
-        let _ = writeln!(text, "{event}");
+        let _infallible = writeln!(text, "{event}");
         text
     })
 }
@@ -175,7 +169,7 @@ pub(crate) fn render(events: &[Event]) -> String {
 /// The shapes of the trace as text, one event a line, with their times.
 pub(crate) fn render_shape(events: &[Event]) -> String {
     events.iter().fold(String::new(), |mut text, event| {
-        let _ = writeln!(
+        let _infallible = writeln!(
             text,
             "{:>6}.{:03} s  {}",
             event.at_ms / 1000,
@@ -193,7 +187,7 @@ pub(crate) fn render_commands(events: &[Event]) -> String {
         .iter()
         .filter(|event| event.command)
         .fold(String::new(), |mut text, event| {
-            let _ = writeln!(text, "{}", event.shape);
+            let _infallible = writeln!(text, "{}", event.shape);
             text
         })
 }
@@ -235,7 +229,7 @@ impl Output {
             .lines
             .iter()
             .fold(String::new(), |mut text, (_, line)| {
-                let _ = writeln!(text, "{line}");
+                let _infallible = writeln!(text, "{line}");
                 text
             })
     }

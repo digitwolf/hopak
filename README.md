@@ -165,7 +165,8 @@ namespace tests:
 - Where the design was silent, the engineers chose: the decision-log rows from 32 on (section 18) record each
   choice; rows 89 to 91 are the owner's. `ISSUES.md` lists what is open across crates.
 
-The design marks its own unproven points as spikes S1 to S6 (section 16.1), each with a pass criterion and a
+The design marks its own unproven points as spikes S1 to S10 (section 16.1; S7 to S10 weigh a QUIC backend
+against kernel WireGuard, row 143), each with a pass criterion and a
 worked-out fallback. The two that matter most:
 
 - **S2:** WireGuard nested inside WireGuard through a kernel relay, and the pinned path-upgrade exchange

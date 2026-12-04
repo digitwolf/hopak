@@ -183,6 +183,21 @@ struct DiagnosticsView: View {
     private func engineSection(_ engine: EngineStatus) -> some View {
         Section {
             KeyValueRow("State", Self.stateName(engine.state))
+            if let backend = engine.backend {
+                KeyValueRow("Backend", backend == "quinn" ? "QUIC (PQC mTLS)" : "WireGuard (GotaTun)")
+            }
+            if let compiled = engine.compiledBackends {
+                KeyValueRow("Compiled backends", compiled)
+            }
+            if let certMode = engine.certMode {
+                KeyValueRow("Certificate mode", certMode)
+            }
+            if let kem = engine.pqKem {
+                KeyValueRow("Key exchange", kem)
+            }
+            if let sig = engine.pqSig {
+                KeyValueRow("Signatures", sig)
+            }
             if let error = engine.lastError {
                 KeyValueRow("Last error", error, stacked: true)
             }
@@ -200,7 +215,7 @@ struct DiagnosticsView: View {
                 KeyValueRow("UDP errors", "\(errors.udp)")
             }
         } header: {
-            Text("WireGuard engine")
+            Text("Tunnel engine")
         } footer: {
             Text(model.reportIsCurrent
                 ? "Counted since the tunnel started. A few dropped or invalid datagrams are normal on a changing network."

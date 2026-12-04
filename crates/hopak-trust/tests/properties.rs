@@ -4,11 +4,11 @@
 //! The objects are drawn from a small mesh: three authority keys, four members, one spare WireGuard key
 //! that several nodes may claim. Rosters are made relative to the state they will meet (the serial before
 //! it, the same one, the next one, one 2^32 ahead, one further), so that most of them fall near a rule.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -185,7 +185,7 @@ fn spare_key() -> Vec<u8> {
 
 /// The roster message a [`RosterOp`] stands for when it meets `state`.
 fn roster_message(state: &TrustState, op: &RosterOp) -> wire::Roster {
-    let held = state.serial().map_or(0, Serial::get);
+    let held = state.serial().map(Serial::get).unwrap_or(0);
     let serial = match op.step {
         Step::Back => held.saturating_sub(1).max(1),
         Step::Same => held.max(1),
@@ -242,7 +242,7 @@ fn build(state: &TrustState, op: &Op) -> Object {
             Object::Record(signed_record(identity(op.signer), &message).into_wire())
         }
         Op::Statement(op) => {
-            let serial = state.serial().map_or(1, Serial::get);
+            let serial = state.serial().map(Serial::get).unwrap_or(1);
             let held: Vec<RosterHash> = state
                 .rosters_since(Serial::from(serial))
                 .map(|roster| roster_hash(roster.object()))

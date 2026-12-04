@@ -15,7 +15,7 @@ pub fn hex(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
         // Writing to a `String` cannot fail.
-        let _ = write!(text, "{byte:02X}");
+        let _infallible = write!(text, "{byte:02X}");
     }
     text
 }

@@ -1,0 +1,25 @@
+{
+  "rust-post-edit": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./skills/rust-engineering/scripts/agy-post-edit-rust.sh",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  },
+  "rust-session-invariants": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./skills/rust-engineering/scripts/agy-session-start.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}

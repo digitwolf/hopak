@@ -44,7 +44,6 @@
 //!   control stream is sent a redemption.
 
 use std::collections::BTreeSet;
-use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -641,7 +640,7 @@ pub(crate) fn ends_session(error: &ServiceError) -> bool {
 /// A `Notice`. Code `None` is 0: the text says what was wrong with the client's object.
 pub(crate) fn notice(code: Option<NoticeCode>, retry_after_s: u32, text: &str) -> Msg {
     Msg::Notice(wire::Notice {
-        code: code.map_or(0, u32::from),
+        code: code.map(u32::from).unwrap_or(0),
         retry_after_s,
         text: text.to_owned(),
     })

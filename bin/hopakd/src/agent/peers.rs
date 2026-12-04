@@ -496,7 +496,11 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             .gossip
             .next_deadline()
             .and_then(|at| self.origin.checked_add(at.since_origin()));
-        Some(gossip.map_or(self.peers.live_at, |at| at.min(self.peers.live_at)))
+        Some(
+            gossip
+                .map(|at| at.min(self.peers.live_at))
+                .unwrap_or(self.peers.live_at),
+        )
     }
 
     /// What is due at `now`: a liveness read, and the gossip's periodic heads and waiting syncs.
@@ -755,7 +759,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 tracing::debug!(peer = %key.peer, dir = key.dir.as_str(), "sync session established");
             }
             SyncEvent::Batch { key, batch, reply } => {
-                let logged = self.current(key).map_or(0, |running| running.refused);
+                let logged = self.current(key).map(|running| running.refused).unwrap_or(0);
                 let origin = Origin::Peer { node: key.peer };
                 let (taken, signers) = self.take_signed(batch, origin, logged).await;
                 let taken = self.count(key, taken, signers);
@@ -764,7 +768,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 }
             }
             SyncEvent::Record { key, record, reply } => {
-                let logged = self.current(key).map_or(0, |running| running.refused);
+                let logged = self.current(key).map(|running| running.refused).unwrap_or(0);
                 let (published, taken, signer) = self.take_peer_record(record, key.peer, logged).await;
                 let taken = self.count(key, taken, signer);
                 if reply.send((published, taken)).is_err() {
@@ -969,7 +973,6 @@ fn running(id: u64, task: JoinHandle<()>) -> Running {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use hopak_proto::{MeshId, RecordSeq, Roles};

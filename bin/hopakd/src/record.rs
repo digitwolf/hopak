@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use hopak_core::{BackendKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT};
 use hopak_proto::signed::encode_payload;
 use hopak_proto::{MeshId, NodeId, NodeRecord, RecordSeq, ValidationError, WallTime, wire};
 use hopak_trust::Signed;
@@ -25,21 +26,58 @@ pub const RESIGN_AFTER_S: u64 = 7 * 86_400;
 /// at boot withdraws nothing it does not confirm a minute later.
 pub const ENDPOINTS_SETTLE_S: u64 = 60;
 
-/// The UDP ports of the node's two devices.
+/// The UDP ports of the node's mesh, spoke-gateway, and post-quantum QUIC devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ports {
-    /// The port of `hpk0`.
+    /// The WireGuard UDP port of `hpk0` (`51821` by default).
     pub wg: u16,
-    /// The port of `hpk-gw0`.
+    /// The WireGuard UDP port of `hpk-gw0` (`51820` by default).
     pub gw: u16,
+    /// The dedicated post-quantum QUIC UDP port of `hpk0` (`51822` by default), kept separate from
+    /// [`Self::wg`] so WireGuard and QUIC never share a socket.
+    pub quic: u16,
+    /// The dedicated post-quantum QUIC UDP port of `hpk-gw0` (`51823` by default), kept separate from
+    /// [`Self::gw`] so WireGuard spokes and PQC QUIC spokes never share a socket.
+    pub gw_quic: u16,
+}
+
+impl Ports {
+    /// Returns the UDP port bound by `hpk0` for `backend`.
+    pub const fn mesh_port(self, backend: BackendKind) -> u16 {
+        match backend {
+            BackendKind::Kernel => self.wg,
+            BackendKind::Quinn => self.quic,
+        }
+    }
+
+    /// Returns the UDP port bound by `hpk-gw0` for `backend`.
+    pub const fn gateway_port(self, backend: BackendKind) -> u16 {
+        match backend {
+            BackendKind::Kernel => self.gw,
+            BackendKind::Quinn => self.gw_quic,
+        }
+    }
+
+    /// Returns a [`Ports`] whose `wg` slot carries the active mesh port advertised in `NodeRecord`.
+    #[must_use]
+    pub const fn advertised(self, backend: BackendKind) -> Self {
+        Self {
+            wg: self.mesh_port(backend),
+            gw: self.gw,
+            quic: self.quic,
+            gw_quic: self.gw_quic,
+        }
+    }
 }
 
 impl Default for Ports {
-    /// 51821 and 51820, the defaults of DESIGN.md section 13.2.
+    /// `51821` (`wg`), `51820` (`gw`), `51822` (`quic`), and `51823` (`gw_quic`).
     fn default() -> Self {
         Self {
             wg: 51_821,
             gw: 51_820,
+            quic: DEFAULT_QUIC_PORT,
+            gw_quic: DEFAULT_GW_QUIC_PORT,
         }
     }
 }
@@ -65,7 +103,7 @@ pub fn sign(
     now: WallTime,
 ) -> Result<Signed<NodeRecord>, ValidationError> {
     let issued_at = now.as_secs();
-    let after_last = last.map_or(0, |last| last.get().saturating_add(1));
+    let after_last = last.map(|last| last.get().saturating_add(1)).unwrap_or(0);
     let message = wire::NodeRecord {
         mesh_id: mesh.into(),
         node_id: node.into(),
@@ -247,6 +285,7 @@ mod tests {
         let moved = Ports {
             wg: 51_821,
             gw: 40_000,
+            ..Ports::default()
         };
         assert!(needs_new(Some(&held), &keys(), moved, none, pace, at(T0)));
         let mut other = keys();

@@ -4,12 +4,6 @@
 //! route it could read, its log kept apart from every other agent's, and the watch the trace keeps on the
 //! newcomer's status.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
 use std::io;
 use std::net::IpAddr;

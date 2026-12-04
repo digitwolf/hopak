@@ -327,7 +327,7 @@ impl Presence {
         let entry = Entry { id, member, evict };
         if let Some(before) = registry.streams.insert(node, entry) {
             // The stream before may have ended already; then nobody hears this.
-            let _ = before.evict.send(());
+            let _closed = before.evict.send(());
         }
         self.publish(&registry);
         drop(registry);
@@ -529,8 +529,8 @@ pub fn admit(
     if hello.mesh_id.as_slice() != state.mesh_id().as_bytes() {
         return Err(Refusal::OtherMesh);
     }
-    let node = NodeId::try_from(hello.node_id).map_err(|_| Refusal::NodeId { got: hello.node_id })?;
-    let nonce_c = HelloNonce::try_from(hello.nonce_c.as_slice()).map_err(|_| Refusal::Nonce {
+    let node = NodeId::try_from(hello.node_id).map_err(|_range| Refusal::NodeId { got: hello.node_id })?;
+    let nonce_c = HelloNonce::try_from(hello.nonce_c.as_slice()).map_err(|_len| Refusal::Nonce {
         got: hello.nonce_c.len(),
     })?;
     let roster = state.roster().ok_or(Refusal::NoRoster)?;

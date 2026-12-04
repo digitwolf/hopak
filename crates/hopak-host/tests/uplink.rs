@@ -4,11 +4,12 @@
 //! the tracker in the order `LinuxHost::apply` does, with the exit table's load as a value. Nothing here
 //! reads or writes the host's own `/proc/sys`; the namespace tests (`tests/netns.rs`) do the same against
 //! a real kernel.
-#![allow(
-    clippy::unwrap_used,
+#![cfg(not(miri))]
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

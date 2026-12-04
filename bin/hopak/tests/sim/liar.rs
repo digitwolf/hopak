@@ -14,12 +14,6 @@
 //!   `PublishRecord` and every other frame pass as they are, so the hub's status, which waits for the
 //!   coordinator's answer to a `Hello`, is never held up. The real coordinator thus never holds the roster.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -186,7 +180,7 @@ async fn pass(
         loop {
             let read = from_agent.read(&mut buffer).await.unwrap_or(0);
             if read == 0 {
-                let _ = to_coordinator.shutdown().await;
+                let _ignored = to_coordinator.shutdown().await;
                 return;
             }
             let mut input = &buffer[..read];
@@ -210,7 +204,7 @@ async fn pass(
                 read = from_coordinator.read(&mut buffer) => {
                     let read = read.unwrap_or(0);
                     if read == 0 {
-                        let _ = to_agent.shutdown().await;
+                        let _ignored = to_agent.shutdown().await;
                         return;
                     }
                     let mut input = &buffer[..read];
@@ -224,7 +218,7 @@ async fn pass(
                     let mut decoder = FrameDecoder::new();
                     let mut input = frame.as_slice();
                     let what = match decoder.next_frame(&mut input) {
-                        Ok(Some(body)) => decode_envelope(&body).map_or("undecodable", |msg| name(&msg)),
+                        Ok(Some(body)) => decode_envelope(&body).map(|msg| name(&msg)).unwrap_or("undecodable"),
                         _ => "part of a frame",
                     };
                     trace.record(format!("coord -> hub: {what} (forged)"));
@@ -275,7 +269,7 @@ async fn pass_admin(owner: UnixStream, coordinator: UnixStream, withhold: Withho
         loop {
             let read = from_owner.read(&mut buffer).await.unwrap_or(0);
             if read == 0 {
-                let _ = to_coordinator.shutdown().await;
+                let _ignored = to_coordinator.shutdown().await;
                 return;
             }
             let mut input = &buffer[..read];
@@ -315,7 +309,7 @@ async fn pass_admin(owner: UnixStream, coordinator: UnixStream, withhold: Withho
                 read = from_coordinator.read(&mut buffer) => {
                     let read = read.unwrap_or(0);
                     if read == 0 {
-                        let _ = to_owner.shutdown().await;
+                        let _ignored = to_owner.shutdown().await;
                         return;
                     }
                     let mut input = &buffer[..read];

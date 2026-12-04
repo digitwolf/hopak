@@ -6,11 +6,13 @@
 //! The descriptor counts are of the whole process, so the tests of this file take one lock and run one at a
 //! time. The source check of a control stream is tested on the session function with made-up addresses
 //! (`tests/control.rs`); here a stream from `[::1]` reaches the session and is refused for its source.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

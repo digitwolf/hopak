@@ -16,11 +16,17 @@ path = "src/lib.rs"
 name = "hopakd"
 path = "src/main.rs"
 
+[features]
+default = ["backend-kernel", "backend-quinn"]
+backend-kernel = ["dep:hopak-kernel"]
+backend-quinn = ["dep:hopak-quinn"]
+
 # A stand-in for the stock WireGuard app in the namespace test of milestone 1 (tests/m1-netns.sh): it
 # configures a plain kernel WireGuard device from the text `hopak admin spoke add` prints.
 [[example]]
 name = "stock-phone"
 path = "examples/stock-phone.rs"
+required-features = ["backend-kernel"]
 
 [dependencies]
 clap.workspace = true
@@ -36,8 +42,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 hopak-core.workspace = true
 hopak-host.workspace = true
-hopak-kernel.workspace = true
+hopak-kernel = { workspace = true, optional = true }
 hopak-proto.workspace = true
+hopak-quinn = { workspace = true, optional = true }
 hopak-trust.workspace = true
 zeroize.workspace = true
 

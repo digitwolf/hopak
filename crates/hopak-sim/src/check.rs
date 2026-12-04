@@ -274,11 +274,19 @@ impl Judge<'_> {
 fn deliveries(world: &World) -> String {
     let mut out = String::new();
     for flow in &world.flows {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write on String is infallible"
+        )]
         let _ = write!(out, "n{}->n{}:", flow.from, flow.to);
         for tens in 0..12_u64 {
             let from = Mono::from_millis(tens * 10_000);
             match flow.delivered(from, from.saturating_add(Duration::from_secs(10))) {
                 Some(share) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "fmt::Write on String is infallible"
+                    )]
                     let _ = write!(out, " {share:.2}");
                 }
                 None => out.push_str(" -"),

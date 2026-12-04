@@ -3,11 +3,12 @@
 //! fingerprint in the form the rigs search for, the exit at membership, at a failure, at a lapse and at a
 //! `Notice`, and the token read from a file, from standard input and from a prompt, never from the
 //! arguments.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 use std::path::{Path, PathBuf};

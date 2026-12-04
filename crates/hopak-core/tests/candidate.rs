@@ -3,11 +3,11 @@
 //!
 //! The private ranges of RFC 1918 appear here as the subject of a rule; everywhere else the tests use the
 //! documentation ranges, the shared space and ULA space.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;

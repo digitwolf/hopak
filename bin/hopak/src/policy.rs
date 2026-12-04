@@ -555,9 +555,9 @@ deny  = ["hub:tcp/22"]
         assert_eq!(text.parse::<PlanHash>(), Ok(hash));
         assert_eq!(text.to_lowercase().parse::<PlanHash>(), Ok(hash));
         let too_long = format!("{text}00");
-        let not_hex = format!("{}G", &text[..63]);
+        let not_hex = format!("{}G", text.get(..63).unwrap());
         let spaces = " ".repeat(64);
-        for bad in ["", "00", &text[..62], &too_long, &not_hex, &spaces] {
+        for bad in ["", "00", text.get(..62).unwrap(), &too_long, &not_hex, &spaces] {
             assert!(bad.parse::<PlanHash>().is_err(), "{bad:?}");
         }
     }
@@ -663,7 +663,9 @@ deny  = ["hub:tcp/22"]
         );
 
         // The same tests against the policy of `init`, which lets the spokes reach SSH on the hub.
-        let tests = &NO_SSH_TO_HUB[NO_SSH_TO_HUB.find("[[test]]").unwrap()..];
+        let tests = NO_SSH_TO_HUB
+            .get(NO_SSH_TO_HUB.find("[[test]]").unwrap()..)
+            .unwrap();
         let failing = format!("{}\n{tests}", Policy::INIT);
         let mut out = Vec::new();
         let error = run_tests(

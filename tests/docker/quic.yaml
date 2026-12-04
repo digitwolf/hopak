@@ -1,0 +1,54 @@
+# Docker lab for head-to-head Kernel WireGuard (UDP 51821) vs. Post-Quantum QUIC mTLS (hopak-quinn,
+# UDP 51822, SelfIssued + OwnerCa CNSA 2.0) and dual-protocol hub verification.
+#
+# Uses rootless Docker with NET_ADMIN + /dev/net/tun only (no --privileged, no host changes).
+name: hopak-quic-lab
+
+x-node: &node
+  build: .
+  image: hopak-rig-node
+  init: true
+  command: ["sleep", "infinity"]
+  cap_add: [NET_ADMIN]
+  devices:
+    - /dev/net/tun:/dev/net/tun
+  sysctls:
+    net.ipv6.conf.all.disable_ipv6: 0
+    net.ipv6.conf.default.disable_ipv6: 0
+  volumes:
+    - ${HOPAK_BIN:?set by the driver script}/hopakd:/usr/bin/hopakd:ro
+    - ${HOPAK_BIN}/hopak:/usr/bin/hopak:ro
+    - ${HOPAK_BIN}/hopak-coord:/usr/bin/hopak-coord:ro
+    - ${HOPAK_BIN}/examples/stock-phone:/usr/bin/stock-phone:ro
+
+networks:
+  lan:
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.0.2.0/24
+
+services:
+  hub:
+    <<: *node
+    hostname: hub
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+      net.ipv6.conf.default.disable_ipv6: 0
+      net.ipv4.conf.default.forwarding: 1
+      net.ipv6.conf.default.force_forwarding: 1
+    networks:
+      lan:
+        ipv4_address: 192.0.2.10
+  box2:
+    <<: *node
+    hostname: box2
+    networks:
+      lan:
+        ipv4_address: 192.0.2.20
+  phone:
+    <<: *node
+    hostname: phone
+    networks:
+      lan:
+        ipv4_address: 192.0.2.30

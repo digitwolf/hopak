@@ -346,6 +346,10 @@ impl World {
 
     fn script(&mut self, script: Script) {
         let now = self.now;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write on String is infallible"
+        )]
         let _ = writeln!(self.trace, "{now} script {script:?}");
         match script {
             Script::Cut(a, b) => {
@@ -413,6 +417,10 @@ impl World {
             return;
         };
         node.dev.set_now(now);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write on String is infallible"
+        )]
         let _ = writeln!(self.trace, "{now} n{id} {}", describe(action));
         match action {
             Action::SetEndpoint { peer, endpoint, .. } | Action::SetEndpointIf { peer, endpoint, .. } => {
@@ -564,6 +572,10 @@ impl World {
         };
         for (peer, state) in node.pm.states() {
             if node.states.insert(peer, state) != Some(state) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write on String is infallible"
+                )]
                 let _ = writeln!(self.trace, "{now} n{id} state n{peer} {state:?}");
             }
         }

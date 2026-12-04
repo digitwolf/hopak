@@ -1,10 +1,10 @@
 //! The spokes' preshared keys on a gateway (DESIGN.md sections 3.1, 9.1 and 9.2): the store, and the rule
 //! that a key is kept only when it matches a verified commitment.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -66,7 +66,7 @@ fn only_the_key_a_verified_entry_of_this_gateway_commits_to_is_admitted() {
     };
     let (state, _) = TrustState::restore(mesh(), anchor, batch(2));
     let now = WallTime::from(common::T0 + 60);
-    assert!(state.admit_spoke(node(HUB), node(PHONE), &psk(), now).is_ok());
+    let _ok = state.admit_spoke(node(HUB), node(PHONE), &psk(), now).unwrap();
     let other = Psk::from_bytes(&[0xE1; 32]);
     assert!(matches!(
         state.admit_spoke(node(HUB), node(PHONE), &other, now),

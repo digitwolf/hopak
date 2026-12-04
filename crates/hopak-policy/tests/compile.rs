@@ -2,11 +2,12 @@
 //! The peer set, the destination filter, a gateway's rules for its spokes and a relay's pairs are each
 //! spelt out for one policy and then varied: default deny, every selector, the `infra` tag, names the
 //! roster lacks.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_in_result,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -574,7 +575,8 @@ fn a_text_filled_to_the_limit_with_rules_and_ports_compiles_into_one_set_for_eac
     assert_eq!(reach.flows().count(), 7 * 6);
     // Against the same policy without its last rule, the difference is that rule's port for every pair.
     let cut = text.rfind("[[allow]]").expect("the text has rules");
-    let shorter = Reachability::of(&Mesh::home().roster(&text[..cut])).expect("the policy compiles");
+    let shorter = Reachability::of(&Mesh::home().roster(text.get(..cut).expect("char boundary")))
+        .expect("the policy compiles");
     let difference = shorter.diff(&reach);
     assert_eq!(difference.closed(), []);
     assert_eq!(difference.opened().len(), 7 * 6);
@@ -985,7 +987,7 @@ fn of_several_names_the_roster_does_not_hold_the_first_in_the_order_of_the_table
         names[position] = "nas";
     }
     let roster = Mesh::home().roster(&text(&names));
-    assert!(compile(&roster, id(HUB)).is_ok());
+    let _ok = compile(&roster, id(HUB)).expect("valid names compile");
 }
 
 #[test]

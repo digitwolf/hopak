@@ -604,7 +604,7 @@ impl DynPath {
             txids: vec![txid],
             until,
         });
-        base.pin.until = Some(base.pin.until.map_or(until, |known| known.max(until)));
+        base.pin.until = Some(base.pin.until.map(|known| known.max(until)).unwrap_or(until));
         // An attempt in progress stops: this side keeps its endpoint until its pin ends.
         if let Some(Attempt::Settle { .. } | Attempt::Hold { .. }) = self.attempt.take() {
             base.pin.hold = false;
@@ -647,7 +647,7 @@ impl DynPath {
             base.set_endpoint_if(ctx, handle, candidate);
         }
         let until = ctx.now.saturating_add(t_pin);
-        base.pin.until = Some(base.pin.until.map_or(until, |known| known.max(until)));
+        base.pin.until = Some(base.pin.until.map(|known| known.max(until)).unwrap_or(until));
         self.direct(base, ctx);
         base.send(ctx, InBand::CommitAck { txid });
     }

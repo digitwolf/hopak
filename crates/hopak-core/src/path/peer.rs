@@ -495,8 +495,8 @@ impl PeerPath {
     /// The `T_PIN` this side uses with the peer: twice the round trip through the relay, from 300 ms to
     /// 1 s, and 1 s while none was measured.
     pub(super) fn t_pin(base: &Base) -> Duration {
-        base.relay_rtt.map_or(super::T_PIN_MAX, |rtt| {
-            rtt.saturating_mul(2).clamp(super::T_PIN_MIN, super::T_PIN_MAX)
-        })
+        base.relay_rtt
+            .map(|rtt| rtt.saturating_mul(2).clamp(super::T_PIN_MIN, super::T_PIN_MAX))
+            .unwrap_or(super::T_PIN_MAX)
     }
 }

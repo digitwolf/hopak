@@ -7,18 +7,18 @@
 //! a long notice, a join file that cannot be written, and the status the command line waits on. An agent
 //! without devices against a coordinator played by hand over `tokio::io::duplex`, on paused time with a
 //! wall clock that follows it, or that the test steps.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
 
 use std::collections::VecDeque;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::net::SocketAddrV6;
 use std::os::unix::fs::PermissionsExt;
@@ -241,7 +241,7 @@ impl Connector for Duplex {
             to_test
                 .send((target, server))
                 .await
-                .map_err(|_| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+                .map_err(|_closed| io::Error::from(io::ErrorKind::ConnectionRefused))?;
             Ok(client)
         }
     }
@@ -784,8 +784,8 @@ async fn local_join_is_refused_when_lapsed_malformed_relayed_dialling_out_or_ini
     assert!(!text.contains("token at all"), "{text}");
     // A token whose bytes are cut short.
     let cut = token();
-    let text = refused(agent.join(&cut[..cut.len() - 8]).await);
-    assert!(!text.contains(&cut[5..20]), "{text}");
+    let text = refused(agent.join(cut.get(..cut.len() - 8).unwrap()).await);
+    assert!(!text.contains(cut.get(5..20).unwrap()), "{text}");
 
     let mut lapsed = token_message(SEED);
     lapsed.not_after = T0;

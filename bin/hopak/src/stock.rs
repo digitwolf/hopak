@@ -136,23 +136,23 @@ pub fn render(config: &StockConfig<'_>) -> Zeroizing<String> {
         text.push('\n');
     }
     // Writing to a `String` cannot fail.
-    let _ = writeln!(text, "Address = {}/32, {}/128", config.v4, config.v6);
+    let _infallible = writeln!(text, "Address = {}/32, {}/128", config.v4, config.v6);
     if let Some(resolvers) = config.exit {
-        let _ = writeln!(text, "DNS = {resolvers}");
+        let _infallible = writeln!(text, "DNS = {resolvers}");
     }
-    let _ = writeln!(text, "MTU = {}", config.mtu);
+    let _infallible = writeln!(text, "MTU = {}", config.mtu);
     text.push_str("\n[Peer]\n");
-    let _ = writeln!(text, "PublicKey = {}", config.gateway_key);
+    let _infallible = writeln!(text, "PublicKey = {}", config.gateway_key);
     text.push_str("PresharedKey = ");
     text.push_str(&key(config.psk.expose_bytes()));
     text.push('\n');
-    let _ = writeln!(text, "Endpoint = {}", config.endpoint);
-    let _ = writeln!(
+    let _infallible = writeln!(text, "Endpoint = {}", config.endpoint);
+    let _infallible = writeln!(
         text,
         "AllowedIPs = {}",
         allowed_ips(config.plan, config.exit.is_some())
     );
-    let _ = writeln!(text, "PersistentKeepalive = {KEEPALIVE_S}");
+    let _infallible = writeln!(text, "PersistentKeepalive = {KEEPALIVE_S}");
     text
 }
 

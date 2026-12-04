@@ -487,13 +487,13 @@ fn roster_card(status: &Value, now: u64) -> Vec<Field> {
     } else {
         let mut line = text(&from["source"]);
         if let Some(node) = from["node_id"].as_u64() {
-            let _ = write!(line, " node {node}");
+            let _infallible = write!(line, " node {node}");
         }
         if let Some(via) = from["via"].as_str() {
-            let _ = write!(line, " over {}", printable(via));
+            let _infallible = write!(line, " over {}", printable(via));
         }
         if from["at"].is_u64() {
-            let _ = write!(line, ", {}", ago(&from["at"], now));
+            let _infallible = write!(line, ", {}", ago(&from["at"], now));
         }
         line
     };

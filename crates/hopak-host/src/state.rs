@@ -29,7 +29,8 @@ const TCP6_HEADERS: u16 = 60;
 
 /// The ports of the implicit infrastructure rules (DESIGN.md sections 8.1 and 8.3) that the netmap does not
 /// carry: the roster's control and sync ports, and the UDP port of this node's own mesh device from its
-/// node record. The in-band port is fixed by the wire format ([`inband::PORT`]) and the DNS port is 53.
+/// node record (plus an optional dedicated QUIC UDP port when PQC QUIC runs on a separate socket). The
+/// in-band port is fixed by the wire format ([`inband::PORT`]) and the DNS port is 53.
 ///
 /// The driver reads them from the same `TrustState` it built the netmap from (ISSUES #23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +38,7 @@ pub struct FilterParams {
     control: u16,
     sync: u16,
     wg: u16,
+    quic: Option<u16>,
 }
 
 impl FilterParams {
@@ -51,7 +53,15 @@ impl FilterParams {
             control: control_port,
             sync: sync_port,
             wg: wg_port,
+            quic: None,
         }
+    }
+
+    /// Adds a dedicated UDP port for nested/relayed post-quantum QUIC traffic beside [`Self::wg_port`].
+    #[must_use]
+    pub const fn with_quic_port(mut self, quic_port: u16) -> Self {
+        self.quic = Some(quic_port);
+        self
     }
 
     /// The TCP port of the coordinator's control listener.
@@ -70,6 +80,12 @@ impl FilterParams {
     #[inline]
     pub const fn wg_port(self) -> u16 {
         self.wg
+    }
+
+    /// The optional dedicated UDP port on which nested post-quantum QUIC arrives.
+    #[inline]
+    pub const fn quic_port(self) -> Option<u16> {
+        self.quic
     }
 
     /// The UDP port of the in-band channel between agents (DESIGN.md section 13.4).
@@ -348,8 +364,8 @@ impl BootstrapHost {
             ula,
             me,
             coordinator,
-            mtu: params.map_or(Params::MIN_MTU, Params::mtu),
-            control_port: params.map_or(DEFAULT_CONTROL_PORT, Params::control_port),
+            mtu: params.map(Params::mtu).unwrap_or(Params::MIN_MTU),
+            control_port: params.map(Params::control_port).unwrap_or(DEFAULT_CONTROL_PORT),
         }
     }
 

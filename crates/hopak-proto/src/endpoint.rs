@@ -101,7 +101,7 @@ pub(crate) fn socket_addr(text: &str) -> Result<SocketAddr, SyntaxError> {
 
 /// Reads the text between the brackets of an IPv6 endpoint.
 fn ipv6(text: &str) -> Result<Ipv6Addr, SyntaxError> {
-    let address: Ipv6Addr = text.parse().map_err(|_| SyntaxError::Address)?;
+    let address: Ipv6Addr = text.parse().map_err(|_syntax| SyntaxError::Address)?;
     // The parser also takes upper case, leading zeros and uncompressed runs of zeros.
     if address.to_ipv4_mapped().is_some() || address.to_string() != text {
         return Err(SyntaxError::Address);
@@ -115,7 +115,7 @@ fn unbracketed_host(text: &str) -> Result<Host, SyntaxError> {
         Ok(name) => Ok(Host::Name(name)),
         // What ends in a number is an IPv4 address or nothing; see `DnsName`.
         Err(SyntaxError::NumericLabel) => {
-            let address: Ipv4Addr = text.parse().map_err(|_| SyntaxError::Address)?;
+            let address: Ipv4Addr = text.parse().map_err(|_syntax| SyntaxError::Address)?;
             if address.to_string() == text {
                 Ok(Host::Ip(IpAddr::V4(address)))
             } else {

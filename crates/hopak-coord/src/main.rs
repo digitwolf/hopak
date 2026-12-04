@@ -4,11 +4,8 @@
 //! subscriber (standard error, for journald), builds the runtime and runs [`hopak_coord::daemon::run`]
 //! until SIGTERM or SIGINT. Everything else is in the library.
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::print_stdout,
-    reason = "--help and --version print to standard output"
-)]
 
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -31,17 +28,18 @@ fn main() -> ExitCode {
     let command = match config::parse(std::env::args_os().skip(1), &env) {
         Ok(command) => command,
         Err(error) => {
-            eprintln!("hopak-coord: {error}\n{}", config::USAGE);
+            let _best_effort = writeln!(std::io::stderr(), "hopak-coord: {error}\n{}", config::USAGE);
             return ExitCode::from(2);
         }
     };
     match command {
         Command::Help => {
-            print!("{}", config::USAGE);
+            let _best_effort = write!(std::io::stdout(), "{}", config::USAGE);
             ExitCode::SUCCESS
         }
         Command::Version => {
-            println!(
+            let _best_effort = writeln!(
+                std::io::stdout(),
                 "hopak-coord {} (database schema {})",
                 env!("CARGO_PKG_VERSION"),
                 hopak_coord::SCHEMA_VERSION
@@ -75,7 +73,7 @@ fn install_logging(level: LogLevel) {
         .with_target(false)
         .try_init();
     if let Err(error) = installed {
-        eprintln!("hopak-coord: no log subscriber: {error}");
+        let _best_effort = writeln!(std::io::stderr(), "hopak-coord: no log subscriber: {error}");
     }
 }
 

@@ -2,11 +2,11 @@
 //! shows of their status, the command lines its keys make run by the `hopak` binary and change the
 //! roster, and the binary itself on a pseudo-terminal, which it draws, answers keys on and gives back. The
 //! Graph tab and the actions of Enter are drawn from status documents of the tests' own.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
+#![expect(
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

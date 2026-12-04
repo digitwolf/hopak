@@ -1,10 +1,10 @@
 //! The netmap differ through the public interface (DESIGN.md sections 5.2 and 12.2): what it emits for
 //! each kind of change, in which order, and what a model device holds after applying it.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -174,7 +174,7 @@ fn every_peer_of_a_first_netmap_is_created_with_its_first_static_address() {
         ModelDevice::holding(Some(netmap.mesh())).settings()
     );
     assert_eq!(
-        model.endpoints().into_values().collect::<Vec<_>>().len(),
+        model.endpoints().into_values().count(),
         3,
         "the three static peers have an endpoint"
     );
@@ -467,9 +467,9 @@ fn two_gateways_that_swap_spokes_shrink_before_either_grows() {
     // Both entries are first cut to what they keep, then given what they gain; within each half the
     // order is that of the keys.
     let expected = if mesh_key(HUB) < mesh_key(GW2) {
-        [hub_kept, gw2_kept, hub_final.clone(), gw2_final.clone()]
+        [hub_kept, gw2_kept, hub_final, gw2_final]
     } else {
-        [gw2_kept, hub_kept, gw2_final.clone(), hub_final.clone()]
+        [gw2_kept, hub_kept, gw2_final, hub_final]
     };
     assert_eq!(all_seen(&ops), expected);
     applied(DeviceId::Mesh, &old, &new);
@@ -837,7 +837,7 @@ fn a_set_operation_creates_no_peer<B: WgBackend>(backend: &mut B) -> Result<(), 
         },
     ];
     for op in &ops {
-        let _ = now(backend.apply(std::slice::from_ref(op)));
+        let _ignored = now(backend.apply(std::slice::from_ref(op)));
     }
     let stats = now(backend.snapshot())?;
     if stats.iter().any(|peer| peer.key == key) {

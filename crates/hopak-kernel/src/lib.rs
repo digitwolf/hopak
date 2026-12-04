@@ -66,15 +66,6 @@
 //! ```
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
 
 mod backend;
 mod device;

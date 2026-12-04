@@ -22,6 +22,7 @@ use crate::prepare::PreparedView;
 use crate::record::Ports;
 use crate::state::NodeKeys;
 use crate::text::hex;
+use crate::tunnel::{TunnelSettings, compiled_backends};
 
 /// A day in seconds.
 const DAY: u64 = 86_400;
@@ -89,6 +90,8 @@ pub(crate) struct View<'a> {
     pub(crate) metrics: &'a Metrics,
     /// Mesh DNS.
     pub(crate) dns: DnsView<'a>,
+    /// The active mesh tunnel backend and PQC certificate mode.
+    pub(crate) tunnel: &'a TunnelSettings,
 }
 
 /// What the status shows of the forwarding flags (DESIGN.md sections 6.7 and 9.2).
@@ -384,6 +387,8 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "gateway_key": view.keys.gateway.public_key().to_string(),
             "wg_port": view.ports.wg,
             "gw_port": view.ports.gw,
+            "quic_port": view.ports.quic,
+            "mesh_port": view.ports.mesh_port(view.tunnel.backend),
             "spoke_endpoint": member.and_then(|member| member.spoke_endpoint()).map(ToString::to_string),
         },
         "roster": roster.map(|roster| json!({
@@ -434,6 +439,18 @@ pub(crate) fn render(view: &View<'_>) -> Value {
         "gossip": gossip(view),
         "dns": dns(&view.dns),
         "upgrade_required": state.map(|state| state.upgrade_required().map(|alarm| format!("{alarm:?}")).collect::<Vec<_>>()),
+        "tunnel": {
+            "backend": view.tunnel.backend.as_str(),
+            "protocols": view.tunnel.protocols.as_str(),
+            "compiled_backends": compiled_backends().as_str(),
+            "wg_port": view.ports.wg,
+            "quic_port": view.ports.quic,
+            "cert_mode": view.tunnel.cert_mode.as_str(),
+            "pq_kem": view.tunnel.pq_kem.as_str(),
+            "pq_sig": view.tunnel.pq_sig.as_str(),
+            "congestion": view.tunnel.congestion.as_str(),
+            "owner_ca_configured": view.tunnel.owner_ca_configured(),
+        },
         "metrics": view.metrics.to_json(),
         "now": view.now.as_secs(),
     })
@@ -466,8 +483,8 @@ fn gossip(view: &View<'_>) -> Value {
                 "claim": peer.claim.map(Serial::get),
                 "syncing": peer.syncing,
                 "sync_failures": peer.failures,
-                "syncs_out": log.map_or(0, |log| log.syncs_out),
-                "syncs_in": log.map_or(0, |log| log.syncs_in),
+                "syncs_out": log.map(|log| log.syncs_out).unwrap_or(0),
+                "syncs_in": log.map(|log| log.syncs_in).unwrap_or(0),
                 "last_sync_at": last.map(|last| last.at.as_secs()),
                 "last_sync_dir": last.map(|last| last.dir),
                 "last_sync_rosters": last.map(|last| last.rosters),
@@ -663,7 +680,7 @@ fn forwarding(view: &View<'_>) -> Value {
         "faults": host.map_or_else(Vec::new, |host| {
             host.faults().map(|fault| chain(fault).to_string()).collect()
         }),
-        "resets": host.map_or(0, Forwarding::resets),
+        "resets": host.map(Forwarding::resets).unwrap_or(0),
         "last_reset_at": view.forwarding.last_reset_at.map(WallTime::as_secs),
     })
 }
@@ -902,7 +919,7 @@ mod tests {
         assert_eq!(again.names.as_ref(), Some(&eth0));
         assert_eq!(again.error.as_deref(), Some("netlink again"));
         assert_eq!(UplinkScan::failed(None, "netlink".to_owned()).names, None);
-        let given = UplinkScan::given(eth0.clone());
+        let given = UplinkScan::given(eth0);
         assert_eq!(UplinkScan::failed(Some(&given), "netlink".to_owned()).names, None);
         assert_eq!(
             UplinkScan::read(Vec::new()).names,

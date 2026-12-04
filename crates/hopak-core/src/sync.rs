@@ -197,7 +197,7 @@ impl DeviceSync {
 /// Whether a snapshot shows a device that is not the one `old` describes, in a way a removal does not
 /// mend: a peer of `old` is missing, or a peer that `new` holds and `old` does not exists.
 fn diverged(old: Option<&Device>, new: Option<&Device>, live: &[PeerStats]) -> bool {
-    let old_peers = old.map_or(&[][..], Device::peers);
+    let old_peers = old.map(Device::peers).unwrap_or(&[]);
     let present: BTreeSet<WgPublicKey> = live.iter().map(|stats| stats.key).collect();
     let lost = old_peers.iter().any(|peer| !present.contains(&peer.key()));
     let in_old = |key: &WgPublicKey| old.is_some_and(|device| device.peer(key).is_some());
@@ -208,7 +208,7 @@ fn diverged(old: Option<&Device>, new: Option<&Device>, live: &[PeerStats]) -> b
 
 /// Every address each peer of a device that holds `device` holds.
 fn possible_of(device: Option<&Device>) -> Possible {
-    let peers = device.map_or(&[][..], Device::peers).iter();
+    let peers = device.map(Device::peers).unwrap_or(&[]).iter();
     let possible = peers.map(|peer| (peer.key(), peer.allowed_ips().iter().copied().collect()));
     possible.collect()
 }

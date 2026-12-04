@@ -197,9 +197,8 @@ pub(crate) fn join_target(
     let host = anchor.coordinator;
     let port = state
         .and_then(TrustState::roster)
-        .map_or(DEFAULT_CONTROL_PORT, |roster| {
-            roster.object().params().control_port()
-        });
+        .map(|roster| roster.object().params().control_port())
+        .unwrap_or(DEFAULT_CONTROL_PORT);
     let ula = Ula::from_mesh_id(&anchor.mesh);
     let destination = SocketAddrV6::new(ula.app(host), port, 0, 0);
     let (device_key, auth) = match key {
@@ -215,7 +214,8 @@ pub(crate) fn join_target(
         KeyInUse::Mesh => {
             let host_key = state
                 .and_then(|state| state.record(host))
-                .map_or(token_key, |record| record.object().wg_key());
+                .map(|record| record.object().wg_key())
+                .unwrap_or(token_key);
             let auth = AuthParams {
                 coordinator: host,
                 binding: ChannelBinding::from_wg_keys(&host_key, &mesh_key),

@@ -1,9 +1,9 @@
 //! The checks of `hopak doctor` and the commands of `hopak setup --ufw --nm`, judged on chosen inputs.
-#![allow(
+#![cfg(not(miri))]
+#![expect(
+    clippy::indexing_slicing,
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 use std::collections::BTreeMap;
@@ -609,7 +609,7 @@ fn the_worst_status_sums_the_findings_up() {
 /// A `/proc` of the test's own, under the target directory.
 fn fake_proc(name: &str, files: &[(&str, &str)]) -> Proc {
     let root: PathBuf = [env!("CARGO_TARGET_TMPDIR"), name].iter().collect();
-    let _ = std::fs::remove_dir_all(&root);
+    let _ignored = std::fs::remove_dir_all(&root);
     for (path, contents) in files {
         let file = root.join(path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();

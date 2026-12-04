@@ -1,11 +1,11 @@
 //! The control client (DESIGN.md sections 4.2, 4.3 and 13.3) against a server written by hand in this file
 //! from the same wire types: the handshake of each form, reconciliation both ways, the enrolment form's
 //! restrictions, the frame limits, the timers with time as a value, and hostile bytes.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -279,7 +279,7 @@ impl Server {
     /// The heads of the server's state, counted here rather than by the client's code.
     fn heads(&self) -> wire::Heads {
         wire::Heads {
-            roster_serial: self.state.serial().map_or(0, Serial::get),
+            roster_serial: self.state.serial().map(Serial::get).unwrap_or(0),
             roster_hash: self.state.hash().map(Vec::from).unwrap_or_default(),
             record_seqs: self
                 .state
@@ -545,7 +545,7 @@ fn what_the_server_pushes_is_not_sent_back_and_a_local_change_goes_out_once() {
 
     // The box re-signs its record: it goes out once, as `PublishRecord`.
     let resigned = identity(BOX).sign(&record_with_seq(BOX, T0 + 7));
-    assert!(driver.state.apply_record(resigned).is_ok());
+    let _ok = driver.state.apply_record(resigned).expect("resigned record");
     driver.step(ControlIn::StateChanged);
     assert_eq!(kinds(&driver.to_server), [MessageKind::PublishRecord]);
     driver.to_server.clear();
@@ -559,7 +559,7 @@ fn a_roster_the_server_lacks_goes_out_in_an_update_in_rising_order() {
     let mut client_state = scene_at(1).state();
     for serial in [2, 3] {
         let roster = authority().sign(&validated(&scene_at(serial).roster));
-        assert!(client_state.apply_roster(roster).is_ok());
+        let _ok = client_state.apply_roster(roster).expect("next roster");
     }
     let mut driver = Driver::new(member_config(), client_state, HelloKey::Identity(identity(BOX)));
     driver.converse(&mut server);
@@ -728,7 +728,7 @@ fn an_enrolment_stream_takes_rosters_only_and_sends_one_enrol() {
 
     // The state changes, and still nothing but the enrolment goes out.
     let resigned = identity(BOX).sign(&record_with_seq(BOX, T0 + 9));
-    let _ = driver.state.apply_record(resigned);
+    let _ignored = driver.state.apply_record(resigned);
     driver.step(ControlIn::StateChanged);
     assert_eq!(driver.to_server, []);
     let (redemption, record) = enrolment_objects();
@@ -1116,11 +1116,9 @@ fn a_control_listener_from_a_server_ends_the_handshake_and_is_skipped_once_estab
 fn the_serial_the_server_holds_rises_with_the_rosters_that_go_either_way() {
     // The client holds rosters 1 and 2; the server's heads name roster 1.
     let mut state = scene_at(1).state();
-    assert!(
-        state
-            .apply_roster(authority().sign(&validated(&scene_at(2).roster)))
-            .is_ok()
-    );
+    let _ok = state
+        .apply_roster(authority().sign(&validated(&scene_at(2).roster)))
+        .expect("serial 2");
     let (mut client, _) = ControlClient::new(member_config(), HelloNonce::from_bytes(NONCE_C), ms(0), &state);
     assert_eq!(client.server_serial(), None, "no heads before the challenge");
     let heads = wire::Heads {
@@ -1155,11 +1153,9 @@ fn the_serial_the_server_holds_rises_with_the_rosters_that_go_either_way() {
     // applied the roster and said so.
     let mut server = scene_at(1).state();
     for serial in [2, 3] {
-        assert!(
-            server
-                .apply_roster(authority().sign(&validated(&scene_at(serial).roster)))
-                .is_ok()
-        );
+        let _ok = server
+            .apply_roster(authority().sign(&validated(&scene_at(serial).roster)))
+            .expect("next roster");
     }
     let push = framed(Msg::Update(wire::Update {
         roster_path: server
@@ -1196,12 +1192,10 @@ fn the_serial_the_server_holds_stays_at_its_heads_on_an_enrolment_stream() {
 
     // The coordinator pushes roster 2. The newcomer applies it, but its stream sends nothing back and keeps
     // no memory of what arrived, so what it believes the server holds stays at the server's heads.
-    assert!(
-        server
-            .state
-            .apply_roster(authority().sign(&validated(&scene_at(2).roster)))
-            .is_ok()
-    );
+    let _ok = server
+        .state
+        .apply_roster(authority().sign(&validated(&scene_at(2).roster)))
+        .expect("serial 2");
     let push = framed(Msg::Update(wire::Update {
         roster_path: server
             .state

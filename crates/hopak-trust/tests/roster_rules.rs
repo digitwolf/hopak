@@ -1,10 +1,10 @@
 //! Roster acceptance through the public interface (DESIGN.md section 3.2, "Roster rules"): the first
 //! roster, succession, rank, the path, two rosters with one serial, rollback and an unknown format.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;

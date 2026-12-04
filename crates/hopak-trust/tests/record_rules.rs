@@ -1,10 +1,10 @@
 //! Node record acceptance through the public interface (DESIGN.md section 3.2, "Node record rules"): the
 //! signer, the sequence number, claims to WireGuard keys, `min_record_seq`, and what expiry does.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;

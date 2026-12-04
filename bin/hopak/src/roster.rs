@@ -175,7 +175,8 @@ pub fn next_node_id(roster: &Roster) -> anyhow::Result<NodeId> {
         .chain(roster.invites().iter().map(hopak_proto::Invite::node_id))
         .chain(roster.tombstones().iter().copied())
         .max()
-        .map_or(0, u16::from);
+        .map(u16::from)
+        .unwrap_or(0);
     let next = used
         .checked_add(1)
         .and_then(NodeId::new)
@@ -452,7 +453,7 @@ mod tests {
     fn a_base_another_authority_signed_is_no_base() {
         let mut signed = first(&[]);
         signed.sig[0] ^= 1;
-        assert!(base(signed).is_err());
+        let _err = base(signed).unwrap_err();
     }
 
     #[test]

@@ -36,6 +36,12 @@ enum ReportText {
         let config = model.appChecks.first { $0.id == "app.config" }?.detail ?? "–"
         lines.append(pad("Configuration") + config)
         lines.append(pad("On demand") + (model.onDemandEnabled ? "on" : "off"))
+        let ts = model.tunnelSettings
+        var protoSummary = "\(ts.backend) (protocols: \(ts.protocols))"
+        if ts.isQuinn {
+            protoSummary += ", quic_port \(ts.quicPort), \(ts.certMode), \(ts.pqKem)/\(ts.pqSig), \(ts.congestion)"
+        }
+        lines.append(pad("Tunnel") + protoSummary)
         lines.append("")
 
         lines.append("Profile")
@@ -99,8 +105,20 @@ enum ReportText {
         lines.append("")
 
         if let engine = report?.engine {
-            lines.append("WireGuard engine")
+            lines.append("Tunnel engine")
             lines.append(pad("State") + engine.state.rawValue)
+            if let backend = engine.backend {
+                lines.append(pad("Backend") + backend)
+            }
+            if let compiled = engine.compiledBackends {
+                lines.append(pad("Compiled") + compiled)
+            }
+            if let certMode = engine.certMode {
+                lines.append(pad("Cert mode") + certMode)
+            }
+            if let kem = engine.pqKem, let sig = engine.pqSig {
+                lines.append(pad("Post-quantum") + "\(kem) / \(sig)")
+            }
             lines.append(pad("Handshake") + (engine.handshakeAgeSeconds.map { "\($0) s ago" } ?? "none"))
             lines.append(pad("Received") + "\(engine.rxBytes) bytes")
             lines.append(pad("Sent") + "\(engine.txBytes) bytes")

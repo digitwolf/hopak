@@ -288,7 +288,8 @@ fn draw_keys(frame: &mut Frame<'_>, app: &App, area: Rect) {
     };
     let width = notice
         .as_ref()
-        .map_or(0, |notice| clamp(notice.width()).min(area.width / 2));
+        .map(|notice| clamp(notice.width()).min(area.width / 2))
+        .unwrap_or(0);
     let [hints, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(width)]).areas(area);
     frame.render_widget(Paragraph::new(Line::from(spans)), hints);
     if let Some(notice) = notice {

@@ -2,12 +2,6 @@
 //! does not move what another draws, and one per incarnation of a host, so that a restarted agent or
 //! coordinator does not draw its earlier nonces again (DESIGN.md sections 12.2 and 14).
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

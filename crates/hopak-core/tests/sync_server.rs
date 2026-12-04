@@ -1,11 +1,12 @@
 //! The sync server (DESIGN.md sections 4.3 and 13.3) against the control client of the unauthenticated
 //! form, the two passing frames in memory: convergence both ways, the first answer, records and their
 //! answers, the handshake's rules and timers with time as a value, the frame limits, and hostile bytes.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

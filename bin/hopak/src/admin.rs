@@ -2103,7 +2103,7 @@ mod tests {
             assert_eq!(heads.stale(&base, hub), None, "{head:?}");
         }
         // A newer serial, or another roster of the base's serial: stale, with the node and the serial.
-        let newer = PeerHeads::from_status(&gossip(&[(2, true, Some((5, same.clone())))]));
+        let newer = PeerHeads::from_status(&gossip(&[(2, true, Some((5, same)))]));
         let stale = newer.stale(&base, hub).unwrap();
         assert_eq!(
             stale,

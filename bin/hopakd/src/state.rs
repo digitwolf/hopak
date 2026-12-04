@@ -338,7 +338,7 @@ impl LocalAnchor {
             Some(Bounded::TooLong(_)) => return Err(StateError::AnchorSyntax { path, line: 1 }),
             Some(Bounded::Read(content)) => content,
         };
-        let text = std::str::from_utf8(&content).map_err(|_| StateError::AnchorSyntax {
+        let text = std::str::from_utf8(&content).map_err(|_err| StateError::AnchorSyntax {
             path: path.clone(),
             line: 1,
         })?;
@@ -562,7 +562,7 @@ impl JoinAnchor {
             Some(Bounded::TooLong(_)) => return Err(StateError::JoinSyntax { path, line: 1 }),
             Some(Bounded::Read(content)) => content,
         };
-        let text = std::str::from_utf8(&content).map_err(|_| StateError::JoinSyntax {
+        let text = std::str::from_utf8(&content).map_err(|_err| StateError::JoinSyntax {
             path: path.clone(),
             line: 1,
         })?;
@@ -634,13 +634,13 @@ impl JoinAnchor {
         };
         let bytes =
             |number: usize, key: &str| value(number, key).and_then(|text| parse_hex(text).ok_or(number));
-        let mesh = MeshId::try_from(bytes(2, "mesh")?.as_slice()).map_err(|_| 2_usize)?;
+        let mesh = MeshId::try_from(bytes(2, "mesh")?.as_slice()).map_err(|_err| 2_usize)?;
         let node = node_id(value(3, "node")?).ok_or(3_usize)?;
-        let signer = SigPublicKey::try_from(bytes(4, "signer")?.as_slice()).map_err(|_| 4_usize)?;
+        let signer = SigPublicKey::try_from(bytes(4, "signer")?.as_slice()).map_err(|_err| 4_usize)?;
         let serial = decimal(value(5, "serial")?)
             .filter(|serial| *serial > 0)
             .ok_or(5_usize)?;
-        let hash = RosterHash::try_from(bytes(6, "hash")?.as_slice()).map_err(|_| 6_usize)?;
+        let hash = RosterHash::try_from(bytes(6, "hash")?.as_slice()).map_err(|_err| 6_usize)?;
         let (id, key) = value(7, "coordinator")?.split_once(' ').ok_or(7_usize)?;
         let coordinator = node_id(id).ok_or(7_usize)?;
         let coordinator_key = parse_hex(key)
@@ -859,7 +859,7 @@ mod tests {
         ] {
             let anchor = join_anchor(progress);
             anchor.store(&state).unwrap();
-            assert_eq!(JoinAnchor::load(&state).unwrap(), Some(anchor.clone()));
+            assert_eq!(JoinAnchor::load(&state).unwrap(), Some(anchor));
             let mode = std::fs::metadata(state.join()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }

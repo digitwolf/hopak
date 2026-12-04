@@ -1,10 +1,10 @@
 //! Freshness through the public interface (DESIGN.md section 10.3): which statements count, the age rule,
 //! the quorum, and the verdict in each mode.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -285,7 +285,7 @@ fn a_quorum_of_two_needs_statements_of_two_distinct_witnesses() {
 fn in_the_warn_mode_a_stale_node_keeps_its_peers() {
     let mut state = started(&mesh_roster(1));
     for id in [HUB, BOX, VPS, NAS] {
-        assert!(state.apply_record(own_record(id, T0)).is_ok());
+        let _ok = state.apply_record(own_record(id, T0)).expect("valid");
     }
     let now = T0 + TTL + 1;
     assert_eq!(verdict(&state, now), FreshnessVerdict::Stale);
@@ -301,7 +301,7 @@ fn in_the_warn_mode_a_stale_node_keeps_its_peers() {
 fn enforcing() -> TrustState {
     let mut state = started(&roster(1, 2, 2));
     for id in [HUB, BOX, VPS, NAS] {
-        assert!(state.apply_record(own_record(id, T0)).is_ok());
+        let _ok = state.apply_record(own_record(id, T0)).expect("valid");
     }
     state
 }
@@ -366,7 +366,7 @@ fn a_coordinator_host_that_is_no_relay_stays_when_a_node_is_cut_down() {
     ];
     let mut state = started(&message);
     for id in [HUB, BOX, VPS, NAS] {
-        assert!(state.apply_record(own_record(id, T0)).is_ok());
+        let _ok = state.apply_record(own_record(id, T0)).expect("valid");
     }
     let now = T0 + TTL + 1;
     assert_eq!(verdict(&state, now), FreshnessVerdict::CutDown);
@@ -431,12 +431,12 @@ fn a_cut_down_gateway_keeps_its_spokes_until_their_not_after() {
     }];
     let state = started(&message);
     assert_eq!(verdict(&state, lapses - 1), FreshnessVerdict::CutDown);
-    assert!(
-        state
-            .admit_spoke(node(HUB), node(20), &psk, at(lapses - 1))
-            .is_ok()
-    );
-    assert!(state.admit_spoke(node(HUB), node(20), &psk, at(lapses)).is_err());
+    let _ok = state
+        .admit_spoke(node(HUB), node(20), &psk, at(lapses - 1))
+        .expect("before lapse");
+    let _err = state
+        .admit_spoke(node(HUB), node(20), &psk, at(lapses))
+        .expect_err("at lapse");
 }
 
 #[test]

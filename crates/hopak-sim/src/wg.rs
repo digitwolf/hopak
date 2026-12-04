@@ -23,7 +23,7 @@
 //! one whose data went unanswered for 15 s.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::future::{Future, ready};
+use std::future::ready;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 

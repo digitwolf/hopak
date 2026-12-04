@@ -520,7 +520,10 @@ impl UfwLine {
     /// named like an action word, in the `To` column before the action, would be taken for it. Every other
     /// line, such as the header and what `ufw status verbose` adds, reads as `None`.
     fn parse(line: &str) -> Option<Self> {
-        let line = line.split_once(" # ").map_or(line, |(rule, _comment)| rule);
+        let line = line
+            .split_once(" # ")
+            .map(|(rule, _comment)| rule)
+            .unwrap_or(line);
         let words: Vec<&str> = line.split_ascii_whitespace().collect();
         let (at, action) = words
             .iter()
@@ -1081,7 +1084,7 @@ impl ForwardChains {
     /// Output that is not JSON or has no `nftables` list, and a chain without a family, a table or a name,
     /// read as [`Self::Unparsable`].
     pub fn parse(json: &str) -> Self {
-        Self::chains(json).map_or(Self::Unparsable, Self::Listed)
+        Self::chains(json).map(Self::Listed).unwrap_or(Self::Unparsable)
     }
 
     fn chains(json: &str) -> Option<Vec<ForwardChain>> {

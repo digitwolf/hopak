@@ -258,7 +258,7 @@ impl<'a> Build<'a> {
     /// Records that something in the netmap changes at `time`.
     fn note(&mut self, time: WallTime) {
         if time > self.now {
-            self.soonest = Some(self.soonest.map_or(time, |soonest| soonest.min(time)));
+            self.soonest = Some(self.soonest.map(|soonest| soonest.min(time)).unwrap_or(time));
         }
     }
 
@@ -300,7 +300,7 @@ impl<'a> Build<'a> {
         let mut relays = Vec::new();
         for held in &held {
             let node = held.member.node_id();
-            let carried = spokes.carried.get(&node).map_or(&[][..], Vec::as_slice);
+            let carried = spokes.carried.get(&node).map(Vec::as_slice).unwrap_or(&[]);
             let peer = self.member_peer(held, carried)?;
             if held.member.roles().contains(Roles::RELAY) {
                 relays.push(Relay {

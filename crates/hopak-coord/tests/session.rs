@@ -1,11 +1,13 @@
 //! The framed protocol of the admin and agent sockets, end to end over a socket pair (DESIGN.md sections
 //! 4.3, 4.6 and 13.3): fetch and subscription, submissions and their answers, and what a client cannot do
 //! to its session.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

@@ -171,7 +171,7 @@ impl Snapshot {
     /// roster sends serial 0 and an empty hash.
     pub fn heads(&self) -> wire::Heads {
         wire::Heads {
-            roster_serial: self.serial.map_or(0, Serial::get),
+            roster_serial: self.serial.map(Serial::get).unwrap_or(0),
             roster_hash: self.hash.map(Vec::from).unwrap_or_default(),
             record_seqs: self
                 .records

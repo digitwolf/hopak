@@ -24,13 +24,23 @@
     )
 )]
 
+#[cfg(not(any(feature = "backend-gotatun", feature = "backend-quinn")))]
+compile_error!(
+    "hopak-spoke-engine requires at least one tunnel backend feature (`backend-gotatun` and/or `backend-quinn`)"
+);
+
 pub mod config;
 pub mod engine;
 pub mod ffi;
 pub mod logging;
+pub mod options;
+#[cfg(feature = "backend-quinn")]
+mod quinn_driver;
 pub mod summary;
 pub mod tun;
+#[cfg(feature = "backend-gotatun")]
 mod udp;
 
 pub use engine::{Engine, EngineError, NetChange, State, Status};
+pub use options::{OptionsError, SpokeBackend, TunnelOptions, compiled_protocols, default_backend};
 pub use tun::Framing;

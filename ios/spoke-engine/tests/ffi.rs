@@ -22,14 +22,17 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use serde_json::Value;
 use hpk_spoke::config;
 use hpk_spoke::ffi::{
     hpk_free, hpk_spoke_net_changed, hpk_spoke_set_endpoint, hpk_spoke_sleep, hpk_spoke_start,
-    hpk_spoke_status, hpk_spoke_stop, hpk_spoke_summary, hpk_spoke_wake,
+    hpk_spoke_start_with_options, hpk_spoke_status, hpk_spoke_stop, hpk_spoke_summary, hpk_spoke_wake,
 };
 use hpk_spoke::{Engine, Framing, summary};
+use serde_json::Value;
 use zeroize::Zeroizing;
+
+/// Serializes C ABI integration tests sharing the process-wide `ENGINE` slot.
+static ABI_LOCK: Mutex<()> = Mutex::new(());
 
 static LINES: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
 static AFTER_STOP: Mutex<bool> = Mutex::new(false);
@@ -112,6 +115,7 @@ fn wait_for(what: &str, done: impl Fn(&Value) -> bool) -> Value {
     reason = "one end-to-end scenario, read top to bottom"
 )]
 fn the_c_abi_runs_a_spoke() {
+    let _serial = ABI_LOCK.lock().unwrap();
     let spoke_key = random_key();
     let hub_key = random_key();
     let psk = random_key();
@@ -350,4 +354,225 @@ fn the_summary_of_an_exit_profile_through_the_c_abi() {
         refused["error"],
         "line 9: AllowedIPs 0.0.0.0/0 and ::/0 need a DNS line in [Interface]"
     );
+}
+
+#[test]
+fn start_with_options_checks_compiled_backends_and_json() {
+    let _serial = ABI_LOCK.lock().unwrap();
+    let key = random_key();
+    let cfg = Zeroizing::new(format!(
+        "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32\n[Peer]\n\
+         PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nAllowedIPs = 100.80.7.0/24\n",
+        key.as_str()
+    ));
+    let c_cfg = Zeroizing::new(CString::new(cfg.as_str()).unwrap().into_bytes_with_nul());
+    let (fd_end, _fd_peer) = UnixDatagram::pair().unwrap();
+
+    let bad_opts = CString::new(r#"{"backend": "nope"}"#).unwrap();
+    // SAFETY: NUL-terminated strings and an open descriptor valid for the call.
+    let bad_rc = unsafe {
+        hpk_spoke_start_with_options(
+            c_cfg.as_ptr().cast(),
+            std::ptr::null(),
+            fd_end.as_raw_fd(),
+            bad_opts.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(bad_rc, -13, "invalid options return HPK_ERR_INVALID_OPTIONS");
+
+    #[cfg(not(feature = "backend-quinn"))]
+    {
+        let quinn_opts = CString::new(r#"{"backend": "quinn"}"#).unwrap();
+        // SAFETY: NUL-terminated strings and an open descriptor valid for the call.
+        let rc = unsafe {
+            hpk_spoke_start_with_options(
+                c_cfg.as_ptr().cast(),
+                std::ptr::null(),
+                fd_end.as_raw_fd(),
+                quinn_opts.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(
+            rc, -14,
+            "missing backend-quinn returns HPK_ERR_BACKEND_UNAVAILABLE"
+        );
+    }
+
+    #[cfg(not(feature = "backend-gotatun"))]
+    {
+        let wg_opts = CString::new(r#"{"backend": "wireguard"}"#).unwrap();
+        // SAFETY: NUL-terminated strings and an open descriptor valid for the call.
+        let rc = unsafe {
+            hpk_spoke_start_with_options(
+                c_cfg.as_ptr().cast(),
+                std::ptr::null(),
+                fd_end.as_raw_fd(),
+                wg_opts.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(
+            rc, -14,
+            "missing backend-gotatun returns HPK_ERR_BACKEND_UNAVAILABLE"
+        );
+    }
+}
+
+#[cfg(feature = "backend-quinn")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end OwnerCa C ABI scenario, read top to bottom"
+)]
+fn the_c_abi_runs_a_quinn_pqc_spoke_with_options() {
+    use hopak_proto::WgPublicKey;
+    use hopak_quinn::{CaSecretSeed, OwnerCaSigner, derive_participant_spki};
+    use hopak_trust::WgSecretKey;
+    use hpk_spoke::options::{CertMode, PqKem, PqSig};
+    use hpk_spoke::{NetChange, SpokeBackend, TunnelOptions};
+
+    let _serial = ABI_LOCK.lock().unwrap();
+    let spoke_key = random_key();
+    let hub_key = random_key();
+    let public = |key: &str| {
+        let text = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.1/32\n[Peer]\n\
+             PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nAllowedIPs = 100.80.7.0/24\n"
+        );
+        summary::public_key_of(&config::parse(&text).unwrap())
+            .unwrap()
+            .to_string()
+    };
+    let hub_text = Zeroizing::new(format!(
+        "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.1/32\n[Peer]\nPublicKey = {}\n\
+         AllowedIPs = 100.80.7.20/32\n",
+        hub_key.as_str(),
+        public(&spoke_key),
+    ));
+    let hub_cfg = config::parse(&hub_text).unwrap();
+
+    // Invalid options JSON returns HPK_ERR_INVALID_OPTIONS (-13).
+    let (bad_end, _bad_tun) = UnixDatagram::pair().unwrap();
+    let c_bad_cfg = Zeroizing::new(CString::new(hub_text.as_str()).unwrap().into_bytes_with_nul());
+    let bad_opts = CString::new(r#"{"backend": "nope"}"#).unwrap();
+    // SAFETY: NUL-terminated strings and an open descriptor valid for the call.
+    let bad_rc = unsafe {
+        hpk_spoke_start_with_options(
+            c_bad_cfg.as_ptr().cast(),
+            std::ptr::null(),
+            bad_end.as_raw_fd(),
+            bad_opts.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(bad_rc, -13);
+
+    // OwnerCa CNSA 2.0 end-to-end through `hpk_spoke_start_with_options`.
+    let ca = OwnerCaSigner::new(CaSecretSeed::from_bytes(&[0x77; 32]), PqSig::MlDsa87);
+    let ca_cert = ca.root_ca_cert_der().unwrap();
+    let spoke_cfg_tmp = config::parse(&format!(
+        "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32\n[Peer]\nPublicKey = {}\nAllowedIPs = 100.80.7.0/24\n",
+        spoke_key.as_str(),
+        public(&hub_key)
+    ))
+    .unwrap();
+    let hub_sk = WgSecretKey::from_bytes(hub_cfg.private_key().unwrap().expose());
+    let spoke_sk = WgSecretKey::from_bytes(spoke_cfg_tmp.private_key().unwrap().expose());
+    let hub_leaf = ca
+        .issue_participant_cert(
+            WgPublicKey::from_bytes(*hub_sk.public_key().as_bytes()),
+            &derive_participant_spki(&hub_sk, PqSig::MlDsa87).unwrap(),
+        )
+        .unwrap();
+    let spoke_leaf = ca
+        .issue_participant_cert(
+            WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
+            &derive_participant_spki(&spoke_sk, PqSig::MlDsa87).unwrap(),
+        )
+        .unwrap();
+
+    let hub_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(ca_cert.as_ref().to_vec()),
+        participant_cert_der: Some(hub_leaf.as_ref().to_vec()),
+        ..TunnelOptions::default()
+    };
+    let (hub_end, hub_tun) = UnixDatagram::pair().unwrap();
+    hub_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let hub = Engine::start_with_options(
+        &hub_cfg,
+        None,
+        OwnedFd::from(hub_end),
+        Framing::Plain,
+        NetChange::SwapSocket,
+        hub_opts,
+    )
+    .unwrap();
+    let hub_port = hub.status().local_port.unwrap();
+    let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, hub_port));
+
+    let spoke_text = Zeroizing::new(format!(
+        "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32\nMTU = 1280\n\n[Peer]\nPublicKey = {}\n\
+         Endpoint = {endpoint}\nAllowedIPs = 100.80.7.0/24\nPersistentKeepalive = 25\n",
+        spoke_key.as_str(),
+        public(&hub_key),
+    ));
+    let c_config = Zeroizing::new(CString::new(spoke_text.as_str()).unwrap().into_bytes_with_nul());
+    let c_endpoint = CString::new(endpoint.to_string()).unwrap();
+    let options_json = serde_json::json!({
+        "backend": "quinn",
+        "cert_mode": "owner-ca",
+        "pq_kem": "mlkem1024",
+        "pq_sig": "mldsa87",
+        "owner_ca_cert_base64": STANDARD.encode(ca_cert.as_ref()),
+        "participant_cert_base64": STANDARD.encode(spoke_leaf.as_ref()),
+    })
+    .to_string();
+    let c_options = CString::new(options_json).unwrap();
+    let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
+    spoke_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    // SAFETY: NUL-terminated strings and an open descriptor valid for the call.
+    let rc = unsafe {
+        hpk_spoke_start_with_options(
+            c_config.as_ptr().cast(),
+            c_endpoint.as_ptr(),
+            spoke_end.as_raw_fd(),
+            c_options.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0);
+    drop(spoke_end);
+
+    let running = wait_for("QUIC C ABI handshake", |s| s["handshake_age_s"].is_u64());
+    assert_eq!(running["backend"], "quinn");
+    assert_eq!(running["cert_mode"], "owner-ca");
+    assert_eq!(running["pq_kem"], "mlkem1024");
+    assert_eq!(running["pq_sig"], "mldsa87");
+
+    let mut packet = vec![0_u8; 28];
+    packet[0] = 0x45;
+    packet[3] = 28;
+    packet[8] = 64;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&[100, 80, 7, 20]);
+    packet[16..20].copy_from_slice(&[100, 80, 7, 1]);
+    spoke_tun.send(&packet).unwrap();
+    let mut buf = [0_u8; 2048];
+    let n = hub_tun.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], packet.as_slice());
+
+    hpk_spoke_stop();
+    hub.stop();
 }

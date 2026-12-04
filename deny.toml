@@ -3,6 +3,14 @@
 
 [graph]
 all-features = true
+# Hopak's Linux and Apple targets (DESIGN.md section 11); excludes wasm/Windows targets that
+# upstream crates declare behind cfg gates.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-ios",
+    "aarch64-apple-darwin",
+]
 
 [licenses]
 # The workspace's own crates are unpublished; only what they link is checked.

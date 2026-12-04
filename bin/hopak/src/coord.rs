@@ -31,7 +31,7 @@ impl CoordClient {
     pub async fn connect(path: &Path) -> anyhow::Result<Self> {
         let stream = tokio::time::timeout(TIMEOUT, UnixStream::connect(path))
             .await
-            .map_err(|_| anyhow::anyhow!("no connection within {} s", TIMEOUT.as_secs()))?
+            .map_err(|_elapsed| anyhow::anyhow!("no connection within {} s", TIMEOUT.as_secs()))?
             .with_context(|| format!("connecting to {}", path.display()))?;
         Ok(Self {
             stream,
@@ -46,7 +46,9 @@ impl CoordClient {
         self.send(msg).await?;
         tokio::time::timeout(TIMEOUT, self.receive())
             .await
-            .map_err(|_| anyhow::anyhow!("no answer from the coordinator within {} s", TIMEOUT.as_secs()))?
+            .map_err(|_elapsed| {
+                anyhow::anyhow!("no answer from the coordinator within {} s", TIMEOUT.as_secs())
+            })?
     }
 
     /// Sends one message, under [`TIMEOUT`].

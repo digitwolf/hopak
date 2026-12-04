@@ -365,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn a_flag_that_does_not_exist_is_missing() {
         let proc = Proc::new("/nonexistent");
         assert_eq!(proc.flag("net.ipv4.ip_forward").unwrap(), Flag::Missing);
@@ -372,6 +373,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn an_uplinks_flag_is_one_path_component_so_a_vlan_name_keeps_its_dot() {
         let proc = Proc::new("/nonexistent");
         let vlan = IfName::new("eth0.100").unwrap();
@@ -385,6 +387,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn ufws_forward_policy_is_the_last_line_that_sets_it() {
         let read = UfwForwardPolicy::from_defaults;
         assert_eq!(
@@ -422,12 +425,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn a_missing_ufw_is_not_installed() {
         let status = read_ufw_status(Path::new("/nonexistent/ufw")).await.unwrap();
         assert_eq!(status, UfwStatus::NotInstalled);
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn a_ufw_that_refuses_is_unreadable() {
         // `false` stands for ufw run without root, which prints its refusal and fails.
         let status = read_ufw_status(Path::new("false")).await.unwrap();

@@ -1,0 +1,453 @@
+//! `PeerMuxSocket`: custom `quinn::AsyncUdpSocket` providing WireGuard-equivalent symmetric P2P
+//! roaming (`C1`), hitless `SetEndpoint` (`C2`), MAC-validated QUIC connection IDs, hardware
+//! AES-256-GMAC port stealth (`DESIGN.md` section 5.8), zero-copy scatter-gather `sendmsg`/`sendmmsg`
+//! and `recvmsg`, and single-lock batched `poll_recv`.
+
+pub(crate) mod cid;
+pub(crate) mod state;
+pub(crate) mod stealth;
+
+use std::fmt;
+use std::io::{self, IoSlice, IoSliceMut};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, UdpPoller};
+use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionbio};
+#[cfg(target_os = "linux")]
+use rustix::net::addr::SocketAddrArg as _;
+use rustix::net::{
+    AddressFamily, RecvAncillaryBuffer, RecvFlags, SendAncillaryBuffer, SendFlags, SocketAddrAny,
+    SocketAddrV4, SocketAddrV6 as RustixV6, SocketType, bind as rustix_bind, recvmsg, sendmsg_addr,
+    socket as rustix_socket, sockopt,
+};
+#[cfg(target_os = "linux")]
+use rustix::net::{MMsgHdr, sendmmsg};
+use tokio::io::Interest;
+use tokio::net::UdpSocket;
+
+pub(crate) use cid::MacCidGenerator;
+pub(crate) use state::PeerMuxState;
+pub use stealth::WIRE_HEADER_LEN;
+
+/// Maximum outer UDP datagram buffered on the wire.
+pub(crate) const MAX_UDP_DATAGRAM: usize = 2048;
+/// Maximum QUIC segments batched into one `sendmmsg` syscall on Linux.
+#[cfg(target_os = "linux")]
+const MAX_TX_SEGMENTS: usize = 16;
+#[cfg(not(target_os = "linux"))]
+const MAX_TX_SEGMENTS: usize = 1;
+/// Maximum inbound datagrams drained before authenticating under a single `PeerMuxState` lock.
+const MAX_RX_BATCH: usize = 32;
+/// Requested OS UDP socket send/receive buffer size (`4 MiB` on Linux/servers to prevent bursts
+/// from dropping in kernel `sk_rmem_alloc`; `512 KiB` on Apple mobile extensions to respect the
+/// `NEPacketTunnelProvider` 50 MiB footprint budget and Darwin `maxsockbuf`).
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
+const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+const UDP_SOCKET_BUF_BYTES: usize = 512 * 1024;
+
+/// Binds a non-blocking, close-on-exec UDP socket on `bind_addr`. When `bind_addr` is `[::]`
+/// (`Ipv6Addr::UNSPECIFIED`), explicitly disables `IPV6_V6ONLY` so both IPv4 and IPv6 peers work
+/// over a single socket on Linux, macOS, and iOS.
+pub(crate) fn bind_udp_socket(bind_addr: SocketAddr) -> io::Result<UdpSocket> {
+    let family = match bind_addr {
+        SocketAddr::V4(_) => AddressFamily::INET,
+        SocketAddr::V6(_) => AddressFamily::INET6,
+    };
+    let fd = rustix_socket(family, SocketType::DGRAM, None).map_err(io::Error::from)?;
+    fcntl_setfd(&fd, FdFlags::CLOEXEC).map_err(io::Error::from)?;
+    ioctl_fionbio(&fd, true).map_err(io::Error::from)?;
+    if let SocketAddr::V6(v6) = bind_addr
+        && v6.ip().is_unspecified()
+        && let Err(err) = sockopt::set_ipv6_v6only(&fd, false)
+    {
+        tracing::warn!(%bind_addr, error = %err, "failed to disable IPV6_V6ONLY on dual-stack QUIC socket");
+    }
+    match bind_addr {
+        SocketAddr::V4(v4) => {
+            let addr = SocketAddrV4::new(*v4.ip(), v4.port());
+            rustix_bind(&fd, &addr).map_err(io::Error::from)?;
+        }
+        SocketAddr::V6(v6) => {
+            let addr = RustixV6::new(*v6.ip(), v6.port(), v6.flowinfo(), v6.scope_id());
+            rustix_bind(&fd, &addr).map_err(io::Error::from)?;
+        }
+    }
+    let std_udp = std::net::UdpSocket::from(fd);
+    let udp = UdpSocket::from_std(std_udp)?;
+    tune_udp_socket(&udp);
+    Ok(udp)
+}
+
+/// Best-effort raises `SO_RCVBUF` and `SO_SNDBUF` on the tunnel UDP socket.
+pub(crate) fn tune_udp_socket(udp: &UdpSocket) {
+    let _best_effort = sockopt::set_socket_recv_buffer_size(udp, UDP_SOCKET_BUF_BYTES);
+    let _best_effort = sockopt::set_socket_send_buffer_size(udp, UDP_SOCKET_BUF_BYTES);
+}
+
+fn to_std_addr(any: SocketAddrAny) -> Option<SocketAddr> {
+    let mut addr = SocketAddr::try_from(any).ok()?;
+    // Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) back to plain IPv4 so snapshots and
+    // `SetEndpointIf` compare cleanly (`DESIGN.md` section 5.3).
+    if let SocketAddr::V6(v6) = addr
+        && let Some(v4) = v6.ip().to_ipv4_mapped()
+    {
+        addr = SocketAddr::from((v4, v6.port()));
+    }
+    Some(addr)
+}
+
+#[cfg(target_os = "linux")]
+fn to_rustix_any(dest: SocketAddr) -> SocketAddrAny {
+    match dest {
+        SocketAddr::V4(v4) => SocketAddrV4::new(*v4.ip(), v4.port()).as_any(),
+        SocketAddr::V6(v6) => RustixV6::new(*v6.ip(), v6.port(), v6.flowinfo(), v6.scope_id()).as_any(),
+    }
+}
+
+/// Custom `quinn::AsyncUdpSocket` multiplexing all peers over a single OS UDP socket.
+pub(crate) struct PeerMuxSocket {
+    udp: Arc<UdpSocket>,
+    is_v6: bool,
+    local_port: u16,
+    state: Arc<Mutex<PeerMuxState>>,
+}
+
+impl fmt::Debug for PeerMuxSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerMuxSocket")
+            .field("local_port", &self.local_port)
+            .field("is_v6", &self.is_v6)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerMuxSocket {
+    pub(crate) fn new(udp: Arc<UdpSocket>, local_addr: SocketAddr, state: Arc<Mutex<PeerMuxState>>) -> Self {
+        Self {
+            udp,
+            is_v6: local_addr.is_ipv6(),
+            local_port: local_addr.port(),
+            state,
+        }
+    }
+
+    fn map_dest(&self, dest: SocketAddr) -> SocketAddr {
+        if self.is_v6
+            && let SocketAddr::V4(v4) = dest
+        {
+            return SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0));
+        }
+        dest
+    }
+
+    fn send_single(
+        &self,
+        dest: SocketAddr,
+        header: &[u8; WIRE_HEADER_LEN],
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let iov = [IoSlice::new(header), IoSlice::new(payload)];
+        let send_result = self.udp.try_io(Interest::WRITABLE, || {
+            let mut ancillary = SendAncillaryBuffer::default();
+            let sent = match dest {
+                SocketAddr::V4(v4) => {
+                    let addr = SocketAddrV4::new(*v4.ip(), v4.port());
+                    sendmsg_addr(&*self.udp, &addr, &iov, &mut ancillary, SendFlags::empty())
+                }
+                SocketAddr::V6(v6) => {
+                    let addr = RustixV6::new(*v6.ip(), v6.port(), v6.flowinfo(), v6.scope_id());
+                    sendmsg_addr(&*self.udp, &addr, &iov, &mut ancillary, SendFlags::empty())
+                }
+            };
+            sent.map_err(io::Error::from)
+        });
+
+        match send_result {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(err),
+            // Transient network-unreachable / host-unreachable errors on a dead candidate must not kill
+            // Quinn's endpoint driver task; PathManager probes detect dead paths.
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_segments(
+        &self,
+        dest: SocketAddr,
+        cipher: &stealth::PeerStealthCipher,
+        base_seq: u64,
+        contents: &[u8],
+        stride: usize,
+    ) -> io::Result<()> {
+        let mut headers = [[0_u8; WIRE_HEADER_LEN]; MAX_TX_SEGMENTS];
+        let mut payloads: [&[u8]; MAX_TX_SEGMENTS] = [&[]; MAX_TX_SEGMENTS];
+        let mut count = 0_usize;
+
+        for chunk in contents.chunks(stride).take(MAX_TX_SEGMENTS) {
+            if WIRE_HEADER_LEN.saturating_add(chunk.len()) > MAX_UDP_DATAGRAM {
+                continue;
+            }
+            let seq = base_seq.saturating_add(u64::try_from(count).unwrap_or(0));
+            if let (Some(hdr_slot), Some(pay_slot)) = (headers.get_mut(count), payloads.get_mut(count)) {
+                *hdr_slot = cipher.seal_header(seq, chunk);
+                *pay_slot = chunk;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        if count == 1 {
+            if let (Some(hdr), Some(pay)) = (headers.first(), payloads.first()) {
+                return self.send_single(dest, hdr, pay);
+            }
+            return Ok(());
+        }
+
+        let addr_any = to_rustix_any(dest);
+        let mut iovs: [[IoSlice<'_>; 2]; MAX_TX_SEGMENTS] = std::array::from_fn(|i| {
+            let hdr = headers
+                .get(i)
+                .map(<[u8; WIRE_HEADER_LEN]>::as_slice)
+                .unwrap_or(&[]);
+            let pay = payloads.get(i).copied().unwrap_or(&[]);
+            [IoSlice::new(hdr), IoSlice::new(pay)]
+        });
+        let mut controls: [SendAncillaryBuffer<'_, '_, '_>; MAX_TX_SEGMENTS] =
+            std::array::from_fn(|_| SendAncillaryBuffer::default());
+        let mut msgs: Vec<MMsgHdr<'_>> = Vec::with_capacity(count);
+        for (iov, ctrl) in iovs.iter_mut().zip(controls.iter_mut()).take(count) {
+            msgs.push(MMsgHdr::new_with_addr(&addr_any, iov, ctrl));
+        }
+
+        let send_result = self.udp.try_io(Interest::WRITABLE, || {
+            sendmmsg(&*self.udp, &mut msgs, SendFlags::empty()).map_err(io::Error::from)
+        });
+        match send_result {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(err),
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Reusable write-readiness poller for [`PeerMuxSocket`].
+struct MuxUdpPoller {
+    udp: Arc<UdpSocket>,
+    fut: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
+}
+
+impl fmt::Debug for MuxUdpPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MuxUdpPoller").finish_non_exhaustive()
+    }
+}
+
+impl UdpPoller for MuxUdpPoller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.fut.is_none() {
+            let udp = Arc::clone(&self.udp);
+            self.fut = Some(Box::pin(async move { udp.writable().await }));
+        }
+        let Some(fut) = self.fut.as_mut() else {
+            return Poll::Pending;
+        };
+        let result = fut.as_mut().poll(cx);
+        if result.is_ready() {
+            self.fut = None;
+        }
+        result
+    }
+}
+
+/// Metadata collected for one raw UDP datagram prior to single-lock batch authentication.
+#[derive(Clone, Copy)]
+struct RawRxPacket {
+    header: [u8; WIRE_HEADER_LEN],
+    src_addr: SocketAddr,
+    payload_len: usize,
+}
+
+impl RawRxPacket {
+    const EMPTY: Self = Self {
+        header: [0_u8; WIRE_HEADER_LEN],
+        src_addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        payload_len: 0,
+    };
+}
+
+impl AsyncUdpSocket for PeerMuxSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(MuxUdpPoller {
+            udp: Arc::clone(&self.udp),
+            fut: None,
+        })
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        MAX_TX_SEGMENTS
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let contents = transmit.contents;
+        let seg_count = transmit
+            .segment_size
+            .filter(|&stride| stride > 0 && contents.len() > stride)
+            .map(|stride| contents.len().div_ceil(stride).min(MAX_TX_SEGMENTS))
+            .unwrap_or(1_usize);
+
+        let is_long_header = contents.first().is_some_and(|b| (b & 0x80) != 0);
+        let prepared = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.prepare_outbound(
+                transmit.destination,
+                is_long_header,
+                u64::try_from(seg_count).unwrap_or(1),
+            )
+        };
+        let Some((raw_dest, cipher, base_seq)) = prepared else {
+            // Drop silently when the peer has no endpoint yet (matches WireGuard staged behavior).
+            return Ok(());
+        };
+        let dest = self.map_dest(raw_dest);
+
+        #[cfg(target_os = "linux")]
+        if let Some(stride) = transmit.segment_size.filter(|&s| s > 0 && contents.len() > s) {
+            return self.send_segments(dest, &cipher, base_seq, contents, stride);
+        }
+
+        if WIRE_HEADER_LEN.saturating_add(contents.len()) > MAX_UDP_DATAGRAM {
+            return Ok(());
+        }
+        let header = cipher.seal_header(base_seq, contents);
+        self.send_single(dest, &header, contents)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let capacity = bufs.len().min(meta.len()).min(MAX_RX_BATCH);
+        if capacity == 0 {
+            return Poll::Ready(Ok(0));
+        }
+
+        loop {
+            ready!(self.udp.poll_recv_ready(cx))?;
+            let mut raw_packets = [RawRxPacket::EMPTY; MAX_RX_BATCH];
+            let mut raw_count = 0_usize;
+
+            while raw_count < capacity {
+                let Some(out_buf) = bufs.get_mut(raw_count) else {
+                    break;
+                };
+                let mut header = [0_u8; WIRE_HEADER_LEN];
+                let recv_res = self.udp.try_io(Interest::READABLE, || {
+                    let mut iov = [IoSliceMut::new(&mut header), IoSliceMut::new(out_buf)];
+                    let mut control = RecvAncillaryBuffer::default();
+                    recvmsg(&*self.udp, &mut iov, &mut control, RecvFlags::empty()).map_err(io::Error::from)
+                });
+                let msg = match recv_res {
+                    Ok(msg) => msg,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        if raw_count > 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                if msg.bytes <= WIRE_HEADER_LEN {
+                    continue;
+                }
+                let Some(src_addr) = msg.address.and_then(to_std_addr) else {
+                    continue;
+                };
+                let payload_len = msg.bytes - WIRE_HEADER_LEN;
+                if payload_len > out_buf.len() {
+                    continue;
+                }
+                if let Some(slot) = raw_packets.get_mut(raw_count) {
+                    *slot = RawRxPacket {
+                        header,
+                        src_addr,
+                        payload_len,
+                    };
+                    raw_count += 1;
+                }
+            }
+
+            if raw_count == 0 {
+                continue;
+            }
+
+            // Authenticate the entire drained batch under one short `PeerMuxState` lock.
+            let mut accepted = 0_usize;
+            {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (src_idx, raw) in raw_packets.iter().take(raw_count).enumerate() {
+                    let virtual_src = {
+                        let Some(quic_payload) = bufs.get(src_idx).and_then(|b| b.get(..raw.payload_len))
+                        else {
+                            continue;
+                        };
+                        let Some(vaddr) = guard.authenticate_inbound(raw.src_addr, &raw.header, quic_payload)
+                        else {
+                            // Cryptographically silent drop: scanners, roster readers, and replays get zero reply.
+                            continue;
+                        };
+                        vaddr
+                    };
+                    if src_idx != accepted
+                        && let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([accepted, src_idx])
+                        && let (Some(dst), Some(src)) =
+                            (dst_buf.get_mut(..raw.payload_len), src_buf.get(..raw.payload_len))
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    if let Some(out_meta) = meta.get_mut(accepted) {
+                        *out_meta = RecvMeta {
+                            addr: virtual_src,
+                            len: raw.payload_len,
+                            stride: raw.payload_len,
+                            ecn: None,
+                            dst_ip: None,
+                        };
+                        accepted += 1;
+                    }
+                }
+            }
+
+            if accepted > 0 {
+                return Poll::Ready(Ok(accepted));
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        // Always present an IPv6 virtual address to `quinn::Endpoint` so `[fd00:4850:4b00::slot]:1`
+        // virtual peer addresses work identically whether the physical socket bound IPv4 or IPv6.
+        Ok(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            self.local_port,
+            0,
+            0,
+        )))
+    }
+
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}

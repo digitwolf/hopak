@@ -1,10 +1,10 @@
 //! The types of the backend contract through the public interface (DESIGN.md section 5.2): what they say,
 //! and what they keep to themselves.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;

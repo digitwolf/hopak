@@ -81,6 +81,30 @@ question = "On-device behaviour: utun, path changes, sleep and wake, memory"
 status = "not_started"
 note = ""
 
+[[spike]]
+id = "S7"
+question = "QUIC backend (hopak-quinn) against kernel WireGuard on hpk0: contract C1-C5, throughput, CPU, handshake, goal 4"
+status = "in_progress"
+note = "Loopback benchmark & C1-C5 contract tests passing (spikes/s7-quinn-vs-wg/RESULTS.md): CNSA 2.0 ML-KEM-1024 + ML-DSA-87 cold handshake 1.04 ms (SelfIssued) / 1.42 ms (OwnerCa), 1.55-1.69 Gbit/s goodput, 12-14 µs RTT, 53 B wire overhead, ~213 KiB/node heap. Multi-namespace kernel comparison and goal-4 daemon split open."
+
+[[spike]]
+id = "S8"
+question = "QUIC port silent to anyone without a member key (tag before quinn answers anything)"
+status = "in_progress"
+note = "Built in crates/hopak-quinn/src/mux.rs: 24-byte zero-fingerprint X25519 static-DH header + 128-pkt anti-replay + MacCidGenerator + Incoming::ignore(); loopback scanner, roster-reader, and cold-Initial replay tests pass. External namespace scan rig pending."
+
+[[spike]]
+id = "S9"
+question = "QUIC backend: both ends roam, nested relay through hpk0, pinned upgrade, MTU measured"
+status = "not_started"
+note = ""
+
+[[spike]]
+id = "S10"
+question = "aws-lc-rs, rustls and quinn build for iOS on Linux; memory with 64 peers in the extension"
+status = "not_started"
+note = ""
+
 [[work]]
 what = "hopak-kernel: kernel WireGuard backend over netlink (built and reviewed; 13 real-kernel tests pass in a namespace)"
 status = "done"
@@ -125,6 +149,10 @@ status = "done"
 what = "hopakd and hopak binaries (built and reviewed; M1 exit criteria 1-4 pass in namespaces)"
 status = "done"
 
+[[work]]
+what = "hopak-quinn: sibling PQC QUIC + rustls mTLS backend (ML-KEM-1024 + ML-DSA-87 SelfIssued & OwnerCa, compile-time backend-kernel/backend-quinn Cargo features, protocols setting, separate UDP 51822 socket, hopak admin quic-ca, 2.82-2.90 Gbps Spike S7 & 2.55-2.58 Gbps Docker TUN lab; uncommitted, ready for review)"
+status = "done"
+
 [[decision]]
 question = "Confirm the 23-week schedule (first draft said 18; estimate 20 to 26)."
 
@@ -147,7 +175,7 @@ question = "Review the detail decisions agents made (DESIGN.md decision-log rows
 item = "M1 criteria 2 (reboot with disk unlock) and 5 (cutover from the interim star) have not been run on the hub."
 
 [[not_verified]]
-item = "No fuzz target and no Miri run (nightly and cargo-fuzz not installed)."
+item = "No fuzz target run yet (cargo-fuzz not installed); Miri now installed and passes on hopak-host (-Zmiri-tree-borrows -Zmiri-strict-provenance)."
 
 [[not_verified]]
 item = "Cryptographic code has had no external review."

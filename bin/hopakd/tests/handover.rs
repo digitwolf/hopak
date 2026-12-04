@@ -3,11 +3,12 @@
 //! played by hand on its agent socket. The listener with its frame, the coordinator's `Ack` and `Notice`, a
 //! port the coordinator still holds, a new listener at the stream after the coordinator restarted, and a
 //! `Notice` that answers an earlier request.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;

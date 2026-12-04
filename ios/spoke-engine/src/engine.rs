@@ -57,22 +57,40 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
+#[cfg(feature = "backend-gotatun")]
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "backend-gotatun")]
 use gotatun::device::{Device, DeviceTransports, Peer};
+#[cfg(feature = "backend-gotatun")]
 use gotatun::x25519;
+#[cfg(feature = "backend-quinn")]
+use hopak_core::IpNet;
+#[cfg(feature = "backend-quinn")]
+use hopak_proto::WgPublicKey;
+#[cfg(feature = "backend-quinn")]
+use hopak_trust::WgSecretKey;
+#[cfg(feature = "backend-gotatun")]
 use ipnetwork::IpNetwork;
 use serde_json::json;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
+#[cfg(feature = "backend-gotatun")]
 use zeroize::Zeroize as _;
 
 use crate::config::{PublicKey, SpokeConfig, canonical_ip};
+#[cfg(feature = "backend-gotatun")]
 use crate::logging::log;
-use crate::tun::{self, Framing, TunCounters, TunReader, TunWriter};
+use crate::options::{CertMode, OptionsError, PqKem, PqSig, SpokeBackend, TunnelOptions, compiled_protocols};
+#[cfg(feature = "backend-quinn")]
+use crate::quinn_driver::{QuinnSetup, control_quinn};
+use crate::tun::{self, Framing};
+#[cfg(feature = "backend-gotatun")]
+use crate::tun::{TunCounters, TunReader, TunWriter};
+#[cfg(feature = "backend-gotatun")]
 use crate::udp::{UdpCounters, UdpFactory, UdpSlot};
 
 /// The bound on [`Engine::start`]: building the device binds a socket and spawns tasks, nothing slower.
@@ -83,14 +101,14 @@ const START_TIMEOUT: Duration = Duration::from_secs(2);
 const SLEEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long [`Engine::stop`] waits for the device to stop before it shuts the runtime down.
 const STOP_TIMEOUT: Duration = Duration::from_millis(1200);
-/// How long the control task gives GotaTun's own stop, inside [`STOP_TIMEOUT`].
-const DEVICE_STOP_TIMEOUT: Duration = Duration::from_millis(900);
+/// How long the control task gives the active backend's own stop, inside [`STOP_TIMEOUT`].
+pub(crate) const DEVICE_STOP_TIMEOUT: Duration = Duration::from_millis(900);
 /// How long the runtime gets to drop its tasks. With [`STOP_TIMEOUT`] and the log drain
 /// ([`crate::logging::DRAIN_TIMEOUT`]), the 2 s bound of `hpk_spoke_stop`.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(300);
 /// A socket younger than this is not swapped on a network change; the swap waits until it is this old
 /// (see the module documentation). Long enough for a handshake over a slow cellular path.
-const SWAP_HOLD: Duration = Duration::from_secs(1);
+pub(crate) const SWAP_HOLD: Duration = Duration::from_secs(1);
 /// How long [`Engine::status`] waits for fresh numbers before it returns the last ones.
 const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 /// Commands waiting for the control task; more is a caller bug, refused with [`EngineError::Busy`].
@@ -109,8 +127,23 @@ pub enum EngineError {
     #[error("the runtime cannot be built")]
     Runtime(#[source] io::Error),
     /// GotaTun refused to build the device (for example the UDP socket could not be bound).
+    #[cfg(feature = "backend-gotatun")]
     #[error("the WireGuard device cannot be started")]
     Device(#[source] gotatun::device::Error),
+    /// `hopak-quinn` refused to open or configure the post-quantum QUIC device.
+    #[cfg(feature = "backend-quinn")]
+    #[error("the post-quantum QUIC device cannot be started")]
+    Quinn(#[source] Box<hopak_quinn::QuinnError>),
+    /// A backend `WgBackend` operation failed during startup.
+    #[cfg(feature = "backend-quinn")]
+    #[error("the tunnel backend failed to configure")]
+    Backend(#[source] hopak_core::WgError),
+    /// The supplied tunnel options were invalid.
+    #[error("invalid tunnel options: {0}")]
+    Options(#[from] OptionsError),
+    /// The requested backend was not compiled into this binary.
+    #[error("tunnel backend `{0}` is not compiled into this library")]
+    BackendUnavailable(SpokeBackend),
     /// The engine did not answer in time.
     #[error("the engine did not answer in time")]
     Timeout,
@@ -181,6 +214,14 @@ pub struct Status {
     pub last_error: Option<String>,
     /// The gateway's public key.
     pub peer_public_key: PublicKey,
+    /// Active tunnel backend (`wireguard` or `quinn`).
+    pub backend: SpokeBackend,
+    /// Active X.509 certificate mode when `backend` is `quinn`.
+    pub cert_mode: Option<CertMode>,
+    /// Active post-quantum TLS 1.3 KEM group when `backend` is `quinn`.
+    pub pq_kem: Option<PqKem>,
+    /// Active post-quantum signature algorithm when `backend` is `quinn`.
+    pub pq_sig: Option<PqSig>,
     /// When the numbers were read.
     pub at: Instant,
     /// Packets dropped because the TUN write would have blocked.
@@ -209,6 +250,11 @@ impl Status {
             "last_error": self.last_error,
             "local_port": self.local_port,
             "peer_public_key": self.peer_public_key.to_string(),
+            "backend": self.backend.as_str(),
+            "compiled_backends": compiled_protocols().as_str(),
+            "cert_mode": self.cert_mode.map(CertMode::as_str),
+            "pq_kem": self.pq_kem.map(PqKem::as_str),
+            "pq_sig": self.pq_sig.map(PqSig::as_str),
             "drops": {
                 "tun_write": self.tun_write_dropped,
                 "udp_send": self.udp_send_dropped,
@@ -233,13 +279,14 @@ impl Status {
             "tx_bytes": 0,
             "endpoint": null,
             "last_error": null,
+            "compiled_backends": compiled_protocols().as_str(),
         })
         .to_string()
     }
 }
 
 /// What the control task is asked to do.
-enum Command {
+pub(crate) enum Command {
     SetEndpoint(SocketAddr),
     NetChanged,
     Sleep(SyncSender<()>),
@@ -250,22 +297,25 @@ enum Command {
 
 /// State the control task shares with the callers' threads.
 #[derive(Debug)]
-struct Shared {
-    tun: Arc<TunCounters>,
-    udp: Arc<UdpCounters>,
+pub(crate) struct Shared {
+    #[cfg(feature = "backend-gotatun")]
+    pub(crate) tun: Arc<TunCounters>,
+    #[cfg(feature = "backend-gotatun")]
+    pub(crate) udp: Arc<UdpCounters>,
     /// The UDP socket's slot; only the control task and the device change it.
-    slot: Arc<UdpSlot>,
-    peer: PublicKey,
+    #[cfg(feature = "backend-gotatun")]
+    pub(crate) slot: Arc<UdpSlot>,
+    pub(crate) peer: PublicKey,
     /// The last status the control task produced; returned when it does not answer in time.
-    last: Mutex<Status>,
+    pub(crate) last: Mutex<Status>,
 }
 
 impl Shared {
-    fn last(&self) -> Status {
+    pub(crate) fn last(&self) -> Status {
         self.last.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    fn update(&self, f: impl FnOnce(&mut Status)) {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Status)) {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut last);
         last.at = Instant::now();
@@ -288,9 +338,11 @@ impl fmt::Debug for Engine {
     }
 }
 
+#[cfg(feature = "backend-gotatun")]
 type Transports = (UdpFactory, TunWriter, TunReader);
 
-/// Everything the control task needs to build the device.
+/// Everything the control task needs to build the GotaTun device.
+#[cfg(feature = "backend-gotatun")]
 struct Setup {
     secret: x25519::StaticSecret,
     peer: Peer,
@@ -302,8 +354,14 @@ struct Setup {
     net_change: NetChange,
 }
 
+#[cfg(feature = "backend-gotatun")]
 fn network(cidr: crate::config::Cidr) -> Option<IpNetwork> {
     IpNetwork::new(cidr.addr(), cidr.prefix()).ok()
+}
+
+#[cfg(feature = "backend-quinn")]
+fn core_ip_net(cidr: crate::config::Cidr) -> Option<IpNet> {
+    IpNet::new(cidr.addr(), cidr.prefix()).ok()
 }
 
 impl Engine {
@@ -328,22 +386,29 @@ impl Engine {
         framing: Framing,
         net_change: NetChange,
     ) -> Result<Engine, EngineError> {
+        Engine::start_with_options(
+            config,
+            endpoint,
+            tun_fd,
+            framing,
+            net_change,
+            TunnelOptions::default(),
+        )
+    }
+
+    /// [`Engine::start_with`] plus explicit [`TunnelOptions`] selecting between GotaTun WireGuard and
+    /// `hopak-quinn` post-quantum QUIC (`SelfIssued` or `OwnerCa`, CNSA 2.0).
+    pub fn start_with_options(
+        config: &SpokeConfig,
+        endpoint: Option<SocketAddr>,
+        tun_fd: OwnedFd,
+        framing: Framing,
+        net_change: NetChange,
+        options: TunnelOptions,
+    ) -> Result<Engine, EngineError> {
+        options.validate()?;
         let private = config.private_key().ok_or(EngineError::MissingPrivateKey)?;
-        // `from` takes the array by value; that stack copy is one that GotaTun's API leaves unwiped.
-        let secret = x25519::StaticSecret::from(*private.expose());
-        let peer_key = x25519::PublicKey::from(*config.peer_public_key().as_bytes());
-        let mut peer =
-            Peer::new(peer_key).with_allowed_ips(config.allowed_ips().iter().copied().filter_map(network));
-        if let Some(psk) = config.preshared_key() {
-            // The same for the preshared key: the by-value temporary is not wiped, and GotaTun keeps the
-            // key in a plain array of its `Peer` (see the module documentation).
-            peer = peer.with_preshared_key(*psk.expose());
-        }
-        if let Some(endpoint) = endpoint {
-            peer = peer.with_endpoint(SocketAddr::new(canonical_ip(endpoint.ip()), endpoint.port()));
-        }
-        // `Peer` is non-exhaustive and has no keepalive setter.
-        peer.keepalive = config.persistent_keepalive();
+        let canonical_endpoint = endpoint.map(|ep| SocketAddr::new(canonical_ip(ep.ip()), ep.port()));
         tun::set_nonblocking(&tun_fd).map_err(EngineError::Tun)?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -354,10 +419,22 @@ impl Engine {
             .build()
             .map_err(EngineError::Runtime)?;
 
+        let (cert_mode, pq_kem, pq_sig) = match options.backend {
+            SpokeBackend::WireGuard => (None, None, None),
+            SpokeBackend::Quinn => (
+                Some(options.cert_mode),
+                Some(options.pq_kem),
+                Some(options.pq_sig),
+            ),
+        };
+        #[cfg(feature = "backend-gotatun")]
         let udp = Arc::new(UdpCounters::default());
         let shared = Arc::new(Shared {
+            #[cfg(feature = "backend-gotatun")]
             tun: Arc::new(TunCounters::default()),
+            #[cfg(feature = "backend-gotatun")]
             slot: UdpSlot::new(Arc::clone(&udp)),
+            #[cfg(feature = "backend-gotatun")]
             udp,
             peer: config.peer_public_key(),
             last: Mutex::new(Status {
@@ -365,10 +442,14 @@ impl Engine {
                 handshake_age_s: None,
                 rx_bytes: 0,
                 tx_bytes: 0,
-                endpoint,
+                endpoint: canonical_endpoint,
                 local_port: None,
                 last_error: None,
                 peer_public_key: config.peer_public_key(),
+                backend: options.backend,
+                cert_mode,
+                pq_kem,
+                pq_sig,
                 at: Instant::now(),
                 tun_write_dropped: 0,
                 tun_errors: 0,
@@ -378,19 +459,26 @@ impl Engine {
                 udp_errors: 0,
             }),
         });
-        let setup = Setup {
-            secret,
-            peer,
-            peer_key,
-            keepalive: config.persistent_keepalive(),
-            tun_fd,
-            framing,
-            mtu: config.mtu(),
-            net_change,
-        };
+
         let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
         let (ready_tx, ready_rx) = sync_channel(1);
-        runtime.spawn(control(setup, Arc::clone(&shared), queue, ready_tx));
+        let launch = BackendLaunch {
+            config,
+            private,
+            canonical_endpoint,
+            tun_fd,
+            framing,
+            net_change,
+            options,
+            shared: Arc::clone(&shared),
+            queue,
+            ready_tx,
+        };
+        if let Err(err) = spawn_backend(&runtime, launch) {
+            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            return Err(err);
+        }
+
         let started = match ready_rx.recv_timeout(START_TIMEOUT) {
             Ok(result) => result,
             Err(_) => Err(EngineError::Timeout),
@@ -482,18 +570,136 @@ impl Drop for Engine {
     }
 }
 
+struct BackendLaunch<'a> {
+    config: &'a SpokeConfig,
+    private: &'a crate::config::SecretKey,
+    canonical_endpoint: Option<SocketAddr>,
+    tun_fd: OwnedFd,
+    framing: Framing,
+    net_change: NetChange,
+    options: TunnelOptions,
+    shared: Arc<Shared>,
+    queue: mpsc::Receiver<Command>,
+    ready_tx: SyncSender<Result<(), EngineError>>,
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "returns Err(BackendUnavailable) when compiled with a single backend feature"
+)]
+fn spawn_backend(runtime: &Runtime, launch: BackendLaunch<'_>) -> Result<(), EngineError> {
+    let BackendLaunch {
+        config,
+        private,
+        canonical_endpoint,
+        tun_fd,
+        framing,
+        net_change,
+        options,
+        shared,
+        queue,
+        ready_tx,
+    } = launch;
+    match options.backend {
+        SpokeBackend::WireGuard => {
+            #[cfg(feature = "backend-gotatun")]
+            {
+                // `from` takes the array by value; that stack copy is one that GotaTun's API leaves unwiped.
+                let secret = x25519::StaticSecret::from(*private.expose());
+                let peer_key = x25519::PublicKey::from(*config.peer_public_key().as_bytes());
+                let mut peer = Peer::new(peer_key)
+                    .with_allowed_ips(config.allowed_ips().iter().copied().filter_map(network));
+                if let Some(psk) = config.preshared_key() {
+                    peer = peer.with_preshared_key(*psk.expose());
+                }
+                if let Some(ep) = canonical_endpoint {
+                    peer = peer.with_endpoint(ep);
+                }
+                peer.keepalive = config.persistent_keepalive();
+                let setup = Setup {
+                    secret,
+                    peer,
+                    peer_key,
+                    keepalive: config.persistent_keepalive(),
+                    tun_fd,
+                    framing,
+                    mtu: config.mtu(),
+                    net_change,
+                };
+                runtime.spawn(control(setup, shared, queue, ready_tx));
+                Ok(())
+            }
+            #[cfg(not(feature = "backend-gotatun"))]
+            {
+                let _ = (
+                    config,
+                    private,
+                    canonical_endpoint,
+                    tun_fd,
+                    framing,
+                    net_change,
+                    shared,
+                    queue,
+                    ready_tx,
+                );
+                Err(EngineError::BackendUnavailable(SpokeBackend::WireGuard))
+            }
+        }
+        SpokeBackend::Quinn => {
+            #[cfg(feature = "backend-quinn")]
+            {
+                let setup = QuinnSetup {
+                    private_key: WgSecretKey::from_bytes(private.expose()),
+                    peer_key: WgPublicKey::from_bytes(*config.peer_public_key().as_bytes()),
+                    allowed_ips: config
+                        .allowed_ips()
+                        .iter()
+                        .copied()
+                        .filter_map(core_ip_net)
+                        .collect(),
+                    endpoint: canonical_endpoint,
+                    keepalive_s: config.persistent_keepalive().unwrap_or(0),
+                    tun_fd,
+                    framing,
+                    mtu: config.mtu(),
+                    net_change,
+                    options,
+                };
+                runtime.spawn(control_quinn(setup, shared, queue, ready_tx));
+                Ok(())
+            }
+            #[cfg(not(feature = "backend-quinn"))]
+            {
+                let _ = (
+                    config,
+                    private,
+                    canonical_endpoint,
+                    tun_fd,
+                    framing,
+                    net_change,
+                    shared,
+                    queue,
+                    ready_tx,
+                );
+                Err(EngineError::BackendUnavailable(SpokeBackend::Quinn))
+            }
+        }
+    }
+}
+
 /// What the control task remembers between commands.
 #[derive(Debug, Default)]
-struct Flags {
-    /// GotaTun stopped the device on an error; only a stop follows.
-    failed: bool,
+pub(crate) struct Flags {
+    /// The backend stopped the device on an error; only a stop follows.
+    pub(crate) failed: bool,
     /// The last resume failed; the next network change retries it.
-    wake_failed: bool,
+    pub(crate) wake_failed: bool,
     /// When a deferred socket swap is due (see the module documentation).
-    swap_at: Option<tokio::time::Instant>,
+    pub(crate) swap_at: Option<tokio::time::Instant>,
 }
 
 /// What woke the control task.
+#[cfg(feature = "backend-gotatun")]
 enum Event {
     Failed,
     SwapDue,
@@ -501,6 +707,7 @@ enum Event {
 }
 
 /// Builds the device, reports the result on `ready`, then serves commands until stopped.
+#[cfg(feature = "backend-gotatun")]
 async fn control(
     setup: Setup,
     shared: Arc<Shared>,
@@ -607,6 +814,7 @@ async fn control(
 }
 
 /// The control task's view of the device for one command.
+#[cfg(feature = "backend-gotatun")]
 struct Control<'a> {
     device: &'a Device<Transports>,
     slot: &'a Arc<UdpSlot>,
@@ -616,6 +824,7 @@ struct Control<'a> {
     net_change: NetChange,
 }
 
+#[cfg(feature = "backend-gotatun")]
 impl Control<'_> {
     fn state(&self) -> State {
         self.shared
@@ -866,7 +1075,7 @@ impl Control<'_> {
 }
 
 /// An error and its causes on one line, for a log line or the status (DESIGN.md section 12.4).
-fn chain(err: &dyn std::error::Error) -> String {
+pub(crate) fn chain(err: &dyn std::error::Error) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
@@ -881,10 +1090,15 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Engine>();
     assert_send_sync::<EngineError>();
+    assert!(
+        size_of::<EngineError>() <= 96,
+        "keep EngineError compact to avoid large Result stack frames"
+    );
 };
 
 // The device's transports satisfy GotaTun's bounds; spelled out so a GotaTun update that changes them
 // fails here, next to the cause.
+#[cfg(feature = "backend-gotatun")]
 const _: () = {
     const fn assert_transports<T: DeviceTransports>() {}
     assert_transports::<Transports>();
@@ -970,6 +1184,7 @@ mod tests {
 
     /// Regression (review): a failed resume left the engine suspended until the next system wake, and its
     /// error stayed in the status after the engine ran again.
+    #[cfg(feature = "backend-gotatun")]
     #[test]
     fn a_failed_resume_is_retried_on_a_network_change_and_its_error_cleared() {
         let _serial = crate::logging::tests::SINK_TESTS
@@ -1004,15 +1219,15 @@ mod tests {
         engine.stop();
     }
 
-    /// Regression (review): after GotaTun stopped the device on an error, its timers kept sending
-    /// keepalives and rekeys from a socket that stayed open, so the hub saw a live session.
+    /// Regression (review): after a backend stops on a TUN error, it must release its socket and
+    /// stay failed until stopped so the hub does not see a live session that carries nothing.
     #[test]
     fn a_failed_device_is_suspended_and_holds_no_socket() {
         let _serial = crate::logging::tests::SINK_TESTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // A stream pair, unlike a datagram pair, reports the end when the other side closes; the reader
-        // turns that into the error GotaTun treats as fatal.
+        // A stream pair, unlike a datagram pair, reports EOF when the other side closes; the TUN
+        // reader turns that into a fatal failure on both GotaTun and QuinnBackend.
         let (engine_end, tun) = UnixStream::pair().unwrap();
         let engine = start(OwnedFd::from(engine_end));
         assert!(engine.status().local_port.is_some());
@@ -1026,6 +1241,44 @@ mod tests {
         let after = engine.status();
         assert_eq!(after.state, State::Failed);
         assert_eq!(after.local_port, None);
+        engine.stop();
+    }
+
+    #[cfg(feature = "backend-quinn")]
+    #[test]
+    fn quinn_failed_device_releases_socket_and_stays_failed() {
+        let _serial = crate::logging::tests::SINK_TESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (engine_end, tun) = UnixStream::pair().unwrap();
+        let text = Zeroizing::new(format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32\n[Peer]\nPublicKey = {}\n\
+             AllowedIPs = 100.80.7.0/24\n",
+            random_key().as_str(),
+            random_key().as_str()
+        ));
+        let opts = TunnelOptions {
+            backend: SpokeBackend::Quinn,
+            ..TunnelOptions::default()
+        };
+        let engine = Engine::start_with_options(
+            &config::parse(&text).unwrap(),
+            None,
+            OwnedFd::from(engine_end),
+            Framing::Plain,
+            NetChange::SwapSocket,
+            opts,
+        )
+        .unwrap();
+        assert!(engine.status().local_port.is_some());
+        drop(tun);
+        let failed = wait_for(&engine, "quinn failed", |s| s.state == State::Failed);
+        assert_eq!(failed.local_port, None, "{}", failed.to_json());
+        assert!(failed.last_error.is_some());
+        engine.net_changed().unwrap();
+        engine.wake().unwrap();
+        assert_eq!(engine.status().state, State::Failed);
+        assert_eq!(engine.status().local_port, None);
         engine.stop();
     }
 }

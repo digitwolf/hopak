@@ -6,7 +6,16 @@
 # A crate-level clippy.toml replaces the root one, it does not extend it: keep doc-valid-idents equal to the
 # root file's.
 doc-valid-idents = ["WireGuard", "GotaTun", ".."]
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+await-holding-invalid-types = [
+    "tracing::span::Entered",
+    "tracing::span::EnteredSpan",
+]
 disallowed-methods = [
+    { path = "std::option::Option::map_or", reason = "prefer `map(..).unwrap_or(..)` for legibility" },
     { path = "std::time::Instant::now", reason = "sans-IO crate: time is a function input" },
     { path = "std::time::Instant::elapsed", reason = "sans-IO crate: time is a function input" },
     { path = "std::time::SystemTime::now", reason = "sans-IO crate: time is a function input" },

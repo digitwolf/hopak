@@ -723,7 +723,7 @@ impl Zone {
             Record::A(addr) => out.extend_from_slice(&addr.octets()),
             Record::Aaaa(addr) => out.extend_from_slice(&addr.octets()),
             Record::Ptr(node) => {
-                let name = self.nodes.get(&node).map_or("", NodeName::as_str);
+                let name = self.nodes.get(&node).map(NodeName::as_str).unwrap_or("");
                 for label in std::iter::once(name).chain(self.suffix_labels.iter().map(String::as_str)) {
                     // A label is at most 63 bytes by its syntax.
                     out.push(u8::try_from(label.len()).unwrap_or(0));
@@ -740,7 +740,7 @@ impl Zone {
             Record::A(_) => 4,
             Record::Aaaa(_) => 16,
             Record::Ptr(node) => {
-                let name = self.nodes.get(&node).map_or(0, |name| name.as_str().len());
+                let name = self.nodes.get(&node).map(|name| name.as_str().len()).unwrap_or(0);
                 // A length byte and the label for the name and for each suffix label, then the root.
                 let suffix: usize = self.suffix_labels.iter().map(|label| label.len() + 1).sum();
                 name + 1 + suffix + 1

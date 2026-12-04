@@ -6,7 +6,6 @@
 //! targets, and the userspace engine links GotaTun.
 
 use std::fmt;
-use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 

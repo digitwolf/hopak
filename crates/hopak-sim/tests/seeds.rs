@@ -4,7 +4,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "integration test"
 )]
 
 use std::collections::BTreeMap;
@@ -48,12 +49,20 @@ fn many_seeds() {
         if !report.failures.is_empty() {
             failures += 1;
             if failures <= 20 {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write on String is infallible"
+                )]
                 let _ = writeln!(failed, "seed {seed} {:?}: {:?}", report.scenario, report.failures);
             }
         }
     }
     let mut summary = format!("{count} seeds, {failures} failed\n");
     for (check, seeds) in &applied {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write on String is infallible"
+        )]
         let _ = writeln!(summary, "{check:?}: applied to {seeds} seeds");
     }
     if let Ok(path) = std::env::var(SUMMARY_VAR) {

@@ -49,6 +49,11 @@ done
 rustup target list --installed | grep -qx "$target" || die "rustup target add $target"
 echo "iPhoneOS SDK: $(readlink -f "$sdk")"
 
+# Optional backend feature override, e.g.:
+#   CARGO_FEATURES="--no-default-features --features backend-quinn" ./build-ios.sh
+#   CARGO_FEATURES="--no-default-features --features backend-gotatun" ./build-ios.sh
+read -r -a feature_args <<<"${CARGO_FEATURES:-}"
+
 # Without SDKROOT the cc crate (which builds ring's C and assembly) calls xcrun, which does not exist here.
 step "Build the static library for $target (release)"
 cd "$crate"
@@ -56,7 +61,7 @@ env SDKROOT="$sdk" "CC_$var=clang" "AR_$var=llvm-ar" \
     "CFLAGS_$var=-target arm64-apple-ios$IPHONEOS_DEPLOYMENT_TARGET -isysroot $sdk" \
     CARGO_TARGET_AARCH64_APPLE_IOS_LINKER=clang \
     CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=--ld-path=$ld64 -C link-arg=-isysroot -C link-arg=$sdk" \
-    cargo rustc -j "$jobs" --lib --release --locked --target "$target" --crate-type staticlib
+    cargo rustc -j "$jobs" --lib --release --locked --target "$target" --crate-type staticlib "${feature_args[@]}"
 
 step "Verify the archive: Mach-O arm64, platform ios, the C symbols present"
 headers="$(llvm-objdump --macho --private-headers "$lib")"

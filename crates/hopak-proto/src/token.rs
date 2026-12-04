@@ -91,7 +91,7 @@ pub fn decode(text: &str) -> Result<Token, TokenError> {
         Base64Error::Length | Base64Error::TrailingBits => TokenError::Encoding,
     })?;
     // The cause is dropped on purpose: prost's error can quote a number it read from the token.
-    Token::decode(message.as_slice()).map_err(|_| TokenError::Malformed)
+    Token::decode(message.as_slice()).map_err(|_prost| TokenError::Malformed)
 }
 
 /// Writes the text form of a join token.
@@ -110,7 +110,7 @@ pub fn encode(token: &Token) -> Result<TokenText, TokenError> {
     // Both buffers are sized once, so that the secret is never copied by a growing buffer.
     let mut message = Zeroizing::new(Vec::with_capacity(len));
     // A `Vec` grows as needed, so prost's only encoding error, a buffer that is too small, cannot occur.
-    token.encode(&mut *message).map_err(|_| too_long)?;
+    token.encode(&mut *message).map_err(|_oom| too_long)?;
     let mut text = TokenText(String::with_capacity(PREFIX.len().saturating_add(text_len)));
     text.0.push_str(PREFIX);
     encode_base64url(&message, &mut text.0);
@@ -305,7 +305,7 @@ impl TryFrom<&Token> for JoinToken {
         require(TokenField::NotAfter, wire.not_after != 0)?;
         // The seed is copied last, so that no failed check leaves a copy behind.
         let invite_seed = <[u8; Self::SEED_LEN]>::try_from(wire.invite_seed.as_slice())
-            .map_err(|_| invalid(TokenField::InviteSeed, TokenRule::Length))?;
+            .map_err(|_len| invalid(TokenField::InviteSeed, TokenRule::Length))?;
         Ok(Self {
             mesh_id,
             authority_key,

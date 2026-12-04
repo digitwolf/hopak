@@ -3,16 +3,9 @@
 //! seed, with the steps the scenarios take: the commands as the owner types them, restarts and faults. The
 //! two agents gossip and sync with each other on the simulated peer network (`sim/peers.rs`).
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
 use std::cell::RefCell;
 use std::fs::OpenOptions;
-use std::future::Future;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -658,7 +651,8 @@ impl World {
         snapshot
             .state()
             .and_then(hopak_trust::TrustState::serial)
-            .map_or(0, hopak_proto::Serial::get)
+            .map(hopak_proto::Serial::get)
+            .unwrap_or(0)
     }
 
     /// Ends the run: no file of either host holds the token, the hub never tried to open a control stream,

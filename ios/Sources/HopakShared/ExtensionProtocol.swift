@@ -34,6 +34,20 @@ public enum ExtensionProtocol {
     /// profile's `Endpoint`. Absent when the profile's own endpoint applies.
     public static let endpointOverrideKey = "endpointOverride"
 
+    /// The `providerConfiguration` key for JSON-encoded `TunnelProtocolSettings` (`backend`, `protocols`,
+    /// `quic_port`, `cert_mode`, `pq_kem`, `pq_sig`, `congestion`, optional `OwnerCa` DER certs).
+    /// Read by the extension at every start (manual or on demand).
+    public static let tunnelSettingsKey = "tunnelSettings"
+
+    /// The tunnel protocol & PQC settings saved in `providerConfiguration`, or `.default` when absent.
+    public static func tunnelSettings(in providerConfiguration: [String: Any]?) -> TunnelProtocolSettings {
+        guard let data = providerConfiguration?[tunnelSettingsKey] as? Data,
+              let decoded = try? JSONDecoder().decode(TunnelProtocolSettings.self, from: data) else {
+            return .default
+        }
+        return decoded
+    }
+
     /// The endpoint override saved in `providerConfiguration`, if it is one `IPText.endpoint` accepts.
     /// `.invalid` carries the stored text, for the log.
     public static func endpointOverride(in providerConfiguration: [String: Any]?) -> EndpointOverride {
@@ -68,6 +82,78 @@ public enum ExtensionProtocol {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
+    }
+}
+
+/// Tunnel protocol and post-quantum settings shared between the iOS app (`providerConfiguration`) and
+/// the packet-tunnel extension (`hpk_spoke_start_with_options`). JSON keys match
+/// `ios/spoke-engine/src/options.rs` verbatim.
+public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
+    /// Default dedicated UDP port for PQC QUIC spoke-gateway traffic (separate from WireGuard `51820`).
+    public static let defaultQuicPort: UInt16 = 51823
+
+    public var backend: String
+    public var protocols: String
+    public var quicPort: UInt16
+    public var certMode: String
+    public var pqKem: String
+    public var pqSig: String
+    public var congestion: String
+    /// Public DER-encoded Owner Root CA X.509 certificate in standard base64 (`owner-ca` mode).
+    public var ownerCaCertBase64: String?
+    /// Public DER-encoded participant X.509 certificate in standard base64 (`owner-ca` mode).
+    public var participantCertBase64: String?
+
+    public static let `default` = TunnelProtocolSettings(
+        backend: "wireguard",
+        protocols: "both",
+        quicPort: defaultQuicPort,
+        certMode: "self-issued",
+        pqKem: "mlkem1024",
+        pqSig: "mldsa87",
+        congestion: "unconstrained",
+        ownerCaCertBase64: nil,
+        participantCertBase64: nil
+    )
+
+    public init(backend: String = "wireguard", protocols: String = "both", quicPort: UInt16 = defaultQuicPort,
+                certMode: String = "self-issued", pqKem: String = "mlkem1024", pqSig: String = "mldsa87",
+                congestion: String = "unconstrained", ownerCaCertBase64: String? = nil,
+                participantCertBase64: String? = nil) {
+        self.backend = backend
+        self.protocols = protocols
+        self.quicPort = quicPort == 0 ? Self.defaultQuicPort : quicPort
+        self.certMode = certMode
+        self.pqKem = pqKem
+        self.pqSig = pqSig
+        self.congestion = congestion
+        self.ownerCaCertBase64 = ownerCaCertBase64
+        self.participantCertBase64 = participantCertBase64
+    }
+
+    public var isQuinn: Bool { backend == "quinn" }
+
+    public var hasOwnerCaMaterial: Bool {
+        !(ownerCaCertBase64 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !(participantCertBase64 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Encodes as UTF-8 JSON for `hpk_spoke_start_with_options`.
+    public func optionsJSON() -> String? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case backend
+        case protocols
+        case quicPort = "quic_port"
+        case certMode = "cert_mode"
+        case pqKem = "pq_kem"
+        case pqSig = "pq_sig"
+        case congestion
+        case ownerCaCertBase64 = "owner_ca_cert_base64"
+        case participantCertBase64 = "participant_cert_base64"
     }
 }
 
@@ -187,12 +273,24 @@ public struct EngineStatus: Codable, Sendable, Equatable {
     public var lastError: String?
     public var localPort: UInt16?
     public var peerPublicKey: String?
+    /// Active tunnel backend reported by the engine (`"wireguard"` or `"quinn"`).
+    public var backend: String?
+    /// Backends compiled into `libhpk_spoke.a` (`"wireguard"`, `"quinn"`, or `"both"`).
+    public var compiledBackends: String?
+    /// Active X.509 certificate mode when `backend == "quinn"` (`"self-issued"` or `"owner-ca"`).
+    public var certMode: String?
+    /// Active post-quantum TLS 1.3 KEM group when `backend == "quinn"`.
+    public var pqKem: String?
+    /// Active post-quantum signature algorithm when `backend == "quinn"`.
+    public var pqSig: String?
     public var drops: Drops?
     public var errors: Errors?
 
     public init(state: EngineState, handshakeAgeSeconds: UInt64? = nil, rxBytes: UInt64 = 0, txBytes: UInt64 = 0,
                 endpoint: String? = nil, lastError: String? = nil, localPort: UInt16? = nil,
-                peerPublicKey: String? = nil, drops: Drops? = nil, errors: Errors? = nil) {
+                peerPublicKey: String? = nil, backend: String? = nil, compiledBackends: String? = nil,
+                certMode: String? = nil, pqKem: String? = nil, pqSig: String? = nil,
+                drops: Drops? = nil, errors: Errors? = nil) {
         self.state = state
         self.handshakeAgeSeconds = handshakeAgeSeconds
         self.rxBytes = rxBytes
@@ -201,6 +299,11 @@ public struct EngineStatus: Codable, Sendable, Equatable {
         self.lastError = lastError
         self.localPort = localPort
         self.peerPublicKey = peerPublicKey
+        self.backend = backend
+        self.compiledBackends = compiledBackends
+        self.certMode = certMode
+        self.pqKem = pqKem
+        self.pqSig = pqSig
         self.drops = drops
         self.errors = errors
     }
@@ -214,6 +317,11 @@ public struct EngineStatus: Codable, Sendable, Equatable {
         case lastError = "last_error"
         case localPort = "local_port"
         case peerPublicKey = "peer_public_key"
+        case backend
+        case compiledBackends = "compiled_backends"
+        case certMode = "cert_mode"
+        case pqKem = "pq_kem"
+        case pqSig = "pq_sig"
         case drops, errors
     }
 

@@ -23,7 +23,6 @@
 
 use std::fmt;
 use std::fs::File;
-use std::future::Future;
 use std::io::{self, Read};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::OwnedFd;
@@ -609,8 +608,8 @@ mod tests {
         impl Drop for Children {
             fn drop(&mut self) {
                 for child in &mut self.0 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _best_effort = child.kill();
+                    let _best_effort = child.wait();
                 }
             }
         }
@@ -850,7 +849,7 @@ mod tests {
                         }
                         // The harness's lines of the hub's run, a failure's among them, go to the log.
                         None => {
-                            let _ = writeln!(std::io::stderr(), "hub's run: {line}");
+                            let _best_effort = writeln!(std::io::stderr(), "hub's run: {line}");
                         }
                     }
                 }

@@ -80,7 +80,8 @@ impl Choice {
 
 /// Asks before removing `name` for good, or opens the form empty when there is no name to fill in.
 fn ask(kind: FormKind, name: Option<&String>) -> Act {
-    name.map_or(Act::Form(kind, None), |name| Act::Ask(kind, name.clone()))
+    name.map(|name| Act::Ask(kind, name.clone()))
+        .unwrap_or(Act::Form(kind, None))
 }
 
 /// What can be done with a subject.
@@ -127,9 +128,9 @@ pub(crate) fn choices(subject: &Subject) -> Vec<Choice> {
             Choice::new(
                 'x',
                 "Withdraw the invite: its join token stops working",
-                name.as_ref().map_or(Act::Form(FormKind::Revoke, None), |name| {
-                    Act::Withdraw(name.clone())
-                }),
+                name.as_ref()
+                    .map(|name| Act::Withdraw(name.clone()))
+                    .unwrap_or(Act::Form(FormKind::Revoke, None)),
             ),
         ],
         Subject::Device { name, hub } => vec![

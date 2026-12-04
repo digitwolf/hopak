@@ -57,7 +57,8 @@ pub fn backoff_delay(failures: u32, jitter: Jitter) -> Duration {
     // 2^(n + 1) seconds; from n = 5 on the ceiling is the one that applies, and the shift stays small.
     let ceiling_ms = 1_u64
         .checked_shl(failures.saturating_add(1).min(16))
-        .map_or(max_ms, |secs| secs.saturating_mul(min_ms))
+        .map(|secs| secs.saturating_mul(min_ms))
+        .unwrap_or(max_ms)
         .min(max_ms);
     let half = ceiling_ms / 2;
     // The jitter as a fraction of 2^32, times half the ceiling: below `half`, so the pause stays below the
@@ -116,7 +117,9 @@ impl Backoff {
     pub fn next(&mut self, jitter: Jitter, retry_after: Option<Duration>) -> Duration {
         let delay = backoff_delay(self.failures, jitter);
         self.failures = self.failures.saturating_add(1);
-        retry_after.map_or(delay, |asked| delay.max(asked.min(MAX_BACKOFF)))
+        retry_after
+            .map(|asked| delay.max(asked.min(MAX_BACKOFF)))
+            .unwrap_or(delay)
     }
 
     /// Forgets the failures: a session was established.

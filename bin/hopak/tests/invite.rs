@@ -3,11 +3,12 @@
 //! coordinator's real enrolment path, `control::serve` over `tokio::io::duplex` with the control client of
 //! `hopak-core` in the enrolment form. The token, the redemption and its fingerprint, the roster that
 //! confirms, a wrong fingerprint, a rival redemption, a lapse and a late confirmation.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -219,7 +220,7 @@ impl Newcomer {
         while let Some(output) = queue.pop_front() {
             match output {
                 ControlOut::Send(bytes) => {
-                    let _ = self.io.write_all(&bytes).await;
+                    let _ignored = self.io.write_all(&bytes).await;
                 }
                 ControlOut::SignHello(hello) => {
                     let signature = self.credential.sign_hello(self.mesh, &hello);
@@ -305,7 +306,7 @@ type Answer = dyn Fn(&Msg) -> Vec<Msg> + Send + Sync;
 
 impl FakeCoord {
     fn start(path: &Path, answer: Arc<Answer>) -> Self {
-        let _ = std::fs::remove_file(path);
+        let _ignored = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).unwrap();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {

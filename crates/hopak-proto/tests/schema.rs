@@ -9,12 +9,7 @@
 //! field: a 32-bit number is 100 plus the field number, a 64-bit number is [`WIDE`] plus the field number,
 //! a byte string repeats the field number, and a text is `f` and the field number. Every message is built
 //! with all of its fields named, so a field added to a schema fails to compile here until it has a line.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![expect(clippy::expect_used, reason = "workspace member integration test")]
 
 use std::fmt::Debug;
 

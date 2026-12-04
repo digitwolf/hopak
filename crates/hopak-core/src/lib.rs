@@ -185,15 +185,6 @@
 //! # }
 //! ```
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
 
 pub mod control;
 pub mod dns;
@@ -209,6 +200,7 @@ mod net;
 mod netmap;
 mod sync;
 mod time;
+mod tunnel;
 
 pub use backend::{BackendCaps, DeviceId, DeviceSpec, PeerOp, PeerStats, WgBackend};
 pub use candidate::sanitise;
@@ -222,3 +214,7 @@ pub use netmap::{
 };
 pub use sync::DeviceSync;
 pub use time::{Mono, Seed};
+pub use tunnel::{
+    BackendKind, CertMode, CongestionKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT, PqKem, PqSig,
+    SupportedProtocols, TunnelSettingError,
+};

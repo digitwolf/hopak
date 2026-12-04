@@ -296,6 +296,7 @@ fn suspend_and_resume_on_a_network_change() {
     stop_within_2s(&pair.hub);
 }
 
+#[cfg(feature = "backend-gotatun")]
 #[test]
 fn a_wrong_preshared_key_never_completes_a_handshake() {
     let pair = pair(true, NetChange::SwapSocket);
@@ -463,4 +464,244 @@ fn a_full_tunnel_carries_the_internet_both_ways_and_a_mesh_only_spoke_drops_it()
     exchange(&mesh, b"after");
     stop_within_2s(&mesh.spoke);
     stop_within_2s(&mesh.hub);
+}
+
+#[cfg(feature = "backend-quinn")]
+#[test]
+fn quinn_self_issued_cnsa2_handshake_data_roam_endpoint_sleep_wake_and_stop() {
+    use hpk_spoke::options::{CertMode, PqKem, PqSig};
+    use hpk_spoke::{SpokeBackend, TunnelOptions};
+
+    let (spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
+    let opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::SelfIssued,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        ..TunnelOptions::default()
+    };
+
+    let (hub_end, hub_tun) = UnixDatagram::pair().unwrap();
+    hub_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let hub = Side {
+        engine: Engine::start_with_options(
+            &config::parse(&hub_text).unwrap(),
+            None,
+            OwnedFd::from(hub_end),
+            Framing::Plain,
+            NetChange::SwapSocket,
+            opts.clone(),
+        )
+        .unwrap(),
+        tun: hub_tun,
+    };
+    let hub_port = hub.engine.status().local_port.unwrap();
+    let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), hub_port);
+
+    let spoke_text = Zeroizing::new(spoke_text.replace("ENDPOINT", &endpoint.to_string()));
+    let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
+    spoke_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let spoke = Side {
+        engine: Engine::start_with_options(
+            &config::parse(&spoke_text).unwrap(),
+            Some(endpoint),
+            OwnedFd::from(spoke_end),
+            Framing::Utun,
+            NetChange::SwapSocket,
+            opts,
+        )
+        .unwrap(),
+        tun: spoke_tun,
+    };
+    let pair = Pair { spoke, hub };
+
+    let status = pair
+        .spoke
+        .wait_for("PQC QUIC handshake", |s| s.handshake_age_s.is_some());
+    assert_eq!(status.state, State::Running);
+    assert_eq!(status.backend, SpokeBackend::Quinn);
+    assert_eq!(status.cert_mode, Some(CertMode::SelfIssued));
+    assert_eq!(status.pq_kem, Some(PqKem::MlKem1024));
+    assert_eq!(status.pq_sig, Some(PqSig::MlDsa87));
+
+    exchange(&pair, b"pqc-self-issued");
+    let counted = pair.spoke.engine.status();
+    assert!(
+        counted.rx_bytes > 0 && counted.tx_bytes > 0,
+        "{}",
+        counted.to_json()
+    );
+    assert!(counted.to_json().contains("\"backend\":\"quinn\""));
+
+    // Network change hitlessly rebinds the UDP socket (after SWAP_HOLD) and the hub roams.
+    let first_port = counted.local_port.unwrap();
+    pair.spoke.engine.net_changed().unwrap();
+    let swapped = pair.spoke.wait_for("new QUIC UDP socket", |s| {
+        s.local_port.is_some_and(|p| p != first_port)
+    });
+    let new_port = swapped.local_port.unwrap();
+    pair.hub.wait_for("hub roams to new QUIC socket", |s| {
+        s.endpoint.is_some_and(|e| e.port() == new_port)
+    });
+    exchange(&pair, b"pqc-after-swap");
+
+    // Switching endpoint to IPv6 loopback roams seamlessly.
+    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, hub_port));
+    pair.spoke.engine.set_endpoint(v6).unwrap();
+    pair.spoke
+        .wait_for("IPv6 QUIC endpoint", |s| s.endpoint == Some(v6));
+    pair.hub
+        .wait_for("hub roams to IPv6", |s| s.endpoint.is_some_and(|e| e.is_ipv6()));
+    exchange(&pair, b"pqc-over-ipv6");
+
+    // Sleep closes UDP socket; wake establishes a fresh PQC mTLS session.
+    let start = Instant::now();
+    pair.spoke.engine.sleep().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let asleep = pair.spoke.engine.status();
+    assert_eq!(asleep.state, State::Suspended);
+    assert_eq!(asleep.local_port, None);
+    pair.spoke.engine.wake().unwrap();
+    pair.spoke.wait_for("QUIC awake", |s| {
+        s.state == State::Running && s.handshake_age_s.is_some()
+    });
+    exchange(&pair, b"pqc-after-wake");
+
+    stop_within_2s(&pair.spoke);
+    stop_within_2s(&pair.hub);
+}
+
+#[cfg(feature = "backend-quinn")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end OwnerCa + rogue CA rejection scenario, read top to bottom"
+)]
+fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
+    use hopak_proto::WgPublicKey;
+    use hopak_quinn::{CaSecretSeed, OwnerCaSigner, derive_participant_spki};
+    use hopak_trust::WgSecretKey;
+    use hpk_spoke::options::{CertMode, PqKem, PqSig};
+    use hpk_spoke::{SpokeBackend, TunnelOptions};
+
+    let (spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
+    let hub_cfg = config::parse(&hub_text).unwrap();
+    let spoke_cfg_template = config::parse(&spoke_text.replace("ENDPOINT", "127.0.0.1:51822")).unwrap();
+
+    let ca = OwnerCaSigner::new(CaSecretSeed::from_bytes(&[0x42; 32]), PqSig::MlDsa87);
+    let ca_cert = ca.root_ca_cert_der().unwrap();
+    let hub_sk = WgSecretKey::from_bytes(hub_cfg.private_key().unwrap().expose());
+    let spoke_sk = WgSecretKey::from_bytes(spoke_cfg_template.private_key().unwrap().expose());
+    let hub_spki = derive_participant_spki(&hub_sk, PqSig::MlDsa87).unwrap();
+    let spoke_spki = derive_participant_spki(&spoke_sk, PqSig::MlDsa87).unwrap();
+    let hub_leaf = ca
+        .issue_participant_cert(
+            WgPublicKey::from_bytes(*hub_sk.public_key().as_bytes()),
+            &hub_spki,
+        )
+        .unwrap();
+    let spoke_leaf = ca
+        .issue_participant_cert(
+            WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
+            &spoke_spki,
+        )
+        .unwrap();
+
+    let hub_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(ca_cert.as_ref().to_vec()),
+        participant_cert_der: Some(hub_leaf.as_ref().to_vec()),
+        ..TunnelOptions::default()
+    };
+    let spoke_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(ca_cert.as_ref().to_vec()),
+        participant_cert_der: Some(spoke_leaf.as_ref().to_vec()),
+        ..TunnelOptions::default()
+    };
+
+    let (hub_end, hub_tun) = UnixDatagram::pair().unwrap();
+    hub_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let hub = Side {
+        engine: Engine::start_with_options(
+            &hub_cfg,
+            None,
+            OwnedFd::from(hub_end),
+            Framing::Plain,
+            NetChange::SwapSocket,
+            hub_opts,
+        )
+        .unwrap(),
+        tun: hub_tun,
+    };
+    let hub_port = hub.engine.status().local_port.unwrap();
+    let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), hub_port);
+    let spoke_text = Zeroizing::new(spoke_text.replace("ENDPOINT", &endpoint.to_string()));
+    let spoke_cfg = config::parse(&spoke_text).unwrap();
+
+    let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
+    spoke_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let spoke = Side {
+        engine: Engine::start_with_options(
+            &spoke_cfg,
+            Some(endpoint),
+            OwnedFd::from(spoke_end),
+            Framing::Utun,
+            NetChange::SwapSocket,
+            spoke_opts,
+        )
+        .unwrap(),
+        tun: spoke_tun,
+    };
+    let pair = Pair { spoke, hub };
+    let status = pair
+        .spoke
+        .wait_for("OwnerCa handshake", |s| s.handshake_age_s.is_some());
+    assert_eq!(status.cert_mode, Some(CertMode::OwnerCa));
+    exchange(&pair, b"pqc-owner-ca");
+    stop_within_2s(&pair.spoke);
+
+    // A rogue Owner CA is rejected and passes zero packets.
+    let rogue_ca = OwnerCaSigner::new(CaSecretSeed::from_bytes(&[0x99; 32]), PqSig::MlDsa87);
+    let rogue_cert = rogue_ca.root_ca_cert_der().unwrap();
+    let rogue_leaf = rogue_ca
+        .issue_participant_cert(
+            WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
+            &spoke_spki,
+        )
+        .unwrap();
+    let rogue_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(rogue_cert.as_ref().to_vec()),
+        participant_cert_der: Some(rogue_leaf.as_ref().to_vec()),
+        ..TunnelOptions::default()
+    };
+    let (rogue_end, rogue_tun) = UnixDatagram::pair().unwrap();
+    let rogue = Side {
+        engine: Engine::start_with_options(
+            &spoke_cfg,
+            Some(endpoint),
+            OwnedFd::from(rogue_end),
+            Framing::Utun,
+            NetChange::SwapSocket,
+            rogue_opts,
+        )
+        .unwrap(),
+        tun: rogue_tun,
+    };
+    rogue.send(&utun(&udp4(SPOKE4, HUB4, b"rogue")));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(rogue.engine.status().handshake_age_s, None);
+    assert_nothing_out(&pair.hub, "rogue OwnerCa must not pass data");
+    stop_within_2s(&rogue);
+    stop_within_2s(&pair.hub);
 }

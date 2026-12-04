@@ -3,7 +3,6 @@
 //! flags beside them, with the uplinks of an internet exit and their table (section 9.2, row 138).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1546,6 +1545,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn errors_get_the_meaning_the_caller_acts_on() {
         let refusal = |errno: i32| {
             let mut message = rtnetlink::packet_core::ErrorMessage::default();

@@ -4,12 +4,6 @@
 //! its own from the run's seed, on a stream the real coordinator's `control::serve` serves from the
 //! invite's app address.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -104,7 +98,7 @@ impl Rival {
         while let Some(output) = queue.pop_front() {
             match output {
                 ControlOut::Send(bytes) => {
-                    let _ = self.io.write_all(&bytes).await;
+                    let _ignored = self.io.write_all(&bytes).await;
                 }
                 ControlOut::SignHello(hello) => {
                     let signature = self.credential.sign_hello(self.mesh, &hello);

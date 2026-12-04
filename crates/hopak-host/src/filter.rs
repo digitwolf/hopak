@@ -366,10 +366,21 @@ fn pinned(out: &mut Out) {
     out.line(1, "}");
 }
 
+fn tunnel_dport_expr(params: FilterParams) -> String {
+    let wg_port = params.wg_port();
+    match params.quic_port() {
+        Some(quic_port) if quic_port != wg_port => {
+            let ports = sorted(vec![wg_port, quic_port]);
+            set(&ports)
+        }
+        _ => wg_port.to_string(),
+    }
+}
+
 fn input(out: &mut Out, facts: &Facts, netmap: &Netmap, params: FilterParams) {
     let mesh = DeviceId::Mesh.interface();
     let ours = quoted_set(&facts.ifaces);
-    let wg_port = params.wg_port();
+    let tunnel_dports = tunnel_dport_expr(params);
     chain_start(out, "input");
     input_start(
         out,
@@ -381,15 +392,15 @@ fn input(out: &mut Out, facts: &Facts, netmap: &Netmap, params: FilterParams) {
     // The pin precedes the stateful shortcut, which would pass a pinned peer's nested datagrams as replies.
     out.line(
         2,
-        format_args!("iifname \"{mesh}\" ip6 saddr @pinned udp dport {wg_port} drop"),
+        format_args!("iifname \"{mesh}\" ip6 saddr @pinned udp dport {tunnel_dports} drop"),
     );
-    destination(out, facts, wg_port);
+    destination(out, facts, &tunnel_dports);
     stateful(out, 2, "");
     if !facts.relay_prefixes.is_empty() {
         let prefixes = set(&facts.relay_prefixes);
         out.line(
             2,
-            format_args!("iifname \"{mesh}\" ip6 saddr {prefixes} udp dport {wg_port} accept"),
+            format_args!("iifname \"{mesh}\" ip6 saddr {prefixes} udp dport {tunnel_dports} accept"),
         );
     }
     // The agents' channel speaks between app IPv6 addresses (DESIGN.md sections 7.1 and 13.4). A member
@@ -437,9 +448,9 @@ fn input(out: &mut Out, facts: &Facts, netmap: &Netmap, params: FilterParams) {
 }
 
 /// The destination rule: a member reaches this node's app addresses, and its transport addresses with
-/// nested WireGuard on the mesh device alone, so nothing bound to a LAN or bridge address is reachable
+/// nested tunnel packets on the mesh device alone, so nothing bound to a LAN or bridge address is reachable
 /// through the mesh.
-fn destination(out: &mut Out, facts: &Facts, wg_port: u16) {
+fn destination(out: &mut Out, facts: &Facts, tunnel_dports: &str) {
     let mesh = DeviceId::Mesh.interface();
     let own6: Vec<Ipv6Addr> = facts
         .own_v6
@@ -456,7 +467,7 @@ fn destination(out: &mut Out, facts: &Facts, wg_port: u16) {
         out.line(2, format_args!("ip6 daddr {transports} meta l4proto != udp drop"));
         out.line(
             2,
-            format_args!("ip6 daddr {transports} udp dport != {wg_port} drop"),
+            format_args!("ip6 daddr {transports} udp dport != {tunnel_dports} drop"),
         );
     }
 }
@@ -772,7 +783,7 @@ fn braced<T: Display>(items: &[T]) -> String {
             text.push_str(", ");
         }
         // Writing to a String cannot fail.
-        let _ = write!(text, "{item}");
+        let _infallible = write!(text, "{item}");
     }
     text.push_str(" }");
     text
@@ -799,7 +810,7 @@ impl Out {
             self.text.push('\t');
         }
         // Writing to a String cannot fail.
-        let _ = writeln!(self.text, "{content}");
+        let _infallible = writeln!(self.text, "{content}");
     }
 
     fn blank(&mut self) {

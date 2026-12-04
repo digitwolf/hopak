@@ -11,7 +11,7 @@
 //! list, in an unknown part of it, or not at all while an operation is lost (DESIGN.md section 5.2).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::{Future, ready};
+use std::future::ready;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -91,7 +91,7 @@ impl ModelDevice {
     /// A device that holds exactly the peers of a netmap's device, none of them with an endpoint; an empty
     /// one for a device the netmap does not have. It is built from the netmap alone, without the differ.
     pub(crate) fn holding(device: Option<&Device>) -> Self {
-        let peers = device.map_or(&[][..], Device::peers).iter().map(|peer| {
+        let peers = device.map(Device::peers).unwrap_or(&[]).iter().map(|peer| {
             let model = ModelPeer {
                 psk: peer.psk().map(|psk| *psk.expose_bytes()),
                 allowed: peer.allowed_ips().iter().copied().collect(),
@@ -243,7 +243,7 @@ impl WgBackend for ModelDevice {
                     .filter(|(index, _)| applied.contains(index));
                 for (_, op) in part {
                     // An operation the model refuses leaves it as it was, like one that was skipped.
-                    let _ = self.apply_one(op);
+                    let _ignored = self.apply_one(op);
                 }
                 Err(WgError::Busy)
             }

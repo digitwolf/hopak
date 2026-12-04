@@ -20,9 +20,10 @@ hopak-policy = { path = "crates/hopak-policy", version = "0.1.0" }
 hopak-core = { path = "crates/hopak-core", version = "0.1.0" }
 hopak-kernel = { path = "crates/hopak-kernel", version = "0.1.0" }
 hopak-host = { path = "crates/hopak-host", version = "0.1.0" }
+hopak-quinn = { path = "crates/hopak-quinn", version = "0.1.0" }
 hopak-coord = { path = "crates/hopak-coord", version = "0.1.0" }
 hopak-sim = { path = "crates/hopak-sim", version = "0.1.0" }
-hopakd = { path = "bin/hopakd", version = "0.1.0" }
+hopakd = { path = "bin/hopakd", version = "0.1.0", default-features = false }
 
 # External crates are added one at a time, by the change that first needs them: a minimum version,
 # `default-features = false` where the crate allows it, and a comment giving its licence and what it is for
@@ -31,6 +32,10 @@ hopakd = { path = "bin/hopakd", version = "0.1.0" }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. Argon2id, the passphrase hash of sealed files (DESIGN.md section 13.1).
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+# ISC AND (Apache-2.0 OR ISC). Post-quantum ML-KEM and ML-DSA primitives for the QUIC backend.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["alloc", "aws-lc-sys"] }
+# MIT. Reference-counted byte slices for QUIC RFC 9221 datagrams in `hopak-quinn`.
+bytes = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. The command lines of `hopakd` and `hopak` (DESIGN.md section 12.3).
 clap = { version = "4.5", default-features = false, features = [
     "std",
@@ -68,6 +73,13 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 # Apache-2.0. Generates the message types from the .proto files at build time; needs protoc (section 11.1).
 prost-build = { version = "0.14", default-features = false }
+# MIT OR Apache-2.0. Async QUIC transport with RFC 9221 datagrams for the PQC tunnel backend (`hopak-quinn`).
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+] }
+# MIT OR Apache-2.0. QUIC protocol primitives (`InvalidCid`) for MAC-validated connection IDs (`hopak-quinn`).
+quinn-proto = { version = "0.11", default-features = false }
 # MIT. The terminal dashboard `hopak dash` (decision-log row 134), with the crossterm backend alone: widgets,
 # layout, raw mode, the alternate screen and key events.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
@@ -80,6 +92,17 @@ rtnetlink = { version = "0.24", default-features = false, features = ["tokio_soc
 rustix = { version = "1", default-features = false, features = ["net", "std", "termios"] }
 # MIT. SQLite, built from the bundled source, for the coordinator's store (DESIGN.md section 4.5); ring 3.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+# Apache-2.0 OR ISC OR MIT. TLS 1.3 handshake engine with `aws-lc-rs` PQC groups and ML-DSA certificates.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws-lc-rs",
+    "prefer-post-quantum",
+    "std",
+    "tls12",
+] }
+# MIT OR Apache-2.0. X.509 certificate, PKCS#8 key and algorithm-identifier types for `hopak-quinn`.
+rustls-pki-types = { version = "1.15", default-features = false, features = ["alloc", "std"] }
+# ISC. Strict X.509 v3 certificate parsing and ML-DSA chain verification for `hopak-quinn`.
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "aws-lc-rs", "std"] }
 # MIT OR Apache-2.0. `hopak status --json` and the status the agent hands the command line (section 12.3).
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. SHA-256, for key ids and the ULA prefix (DESIGN.md sections 2.3 and 7.1).
@@ -104,27 +127,63 @@ x25519-dalek = { version = "3", default-features = false, features = ["zeroize"]
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
+unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unused_lifetimes = "warn"
+
+[workspace.lints.cargo]
+unused_dependencies = "warn"
 
 [workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+perf = { level = "deny", priority = -1 }
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+map_unwrap_or = "allow"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
+unwrap_in_result = "warn"
+panic_in_result_fn = "warn"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "warn"
+print_stderr = "warn"
 indexing_slicing = "warn"
+string_slice = "warn"
+let_underscore_future = "deny"
+let_underscore_must_use = "deny"
+unused_result_ok = "warn"
+map_err_ignore = "warn"
+assertions_on_result_states = "warn"
+result_large_err = "warn"
+redundant_clone = "deny"
+clone_on_ref_ptr = "deny"
+needless_collect = "deny"
+large_enum_variant = "deny"
+unused_async = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+await_holding_invalid_type = "deny"
+large_futures = "warn"
 mem_forget = "deny"
 
 [profile.release]

@@ -20,7 +20,7 @@ pub fn printable(text: &str) -> Cow<'_, str> {
     for c in text.chars() {
         if escaped(c) {
             // Writing to a `String` does not fail.
-            let _ = write!(shown, "{}", c.escape_default());
+            let _infallible = write!(shown, "{}", c.escape_default());
         } else {
             shown.push(c);
         }

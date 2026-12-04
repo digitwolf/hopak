@@ -374,7 +374,7 @@ impl Scene {
         assert!(matches!(applied, Ok(Applied::Changed(_))), "{applied:?}");
         if let Some(rival) = &self.rival {
             // Whether a rival is taken is the business of the trust rules.
-            let _ = state.apply_roster(authority().sign(&validated(rival)));
+            let _ignored = state.apply_roster(authority().sign(&validated(rival)));
         }
         for record in &self.records {
             let Ok(id) = u8::try_from(record.node_id) else {
@@ -383,7 +383,7 @@ impl Scene {
             let payload = encode_payload(record).expect("a record is short");
             let record = NodeRecord::from_payload(payload).expect("the fixture record is valid");
             // A record of a node that is no member in force is refused, as it would be on a node.
-            let _ = state.apply_record(identity(id).sign(&record));
+            let _ignored = state.apply_record(identity(id).sign(&record));
         }
         let (serial, hash) = (
             self.roster.serial,
@@ -398,7 +398,7 @@ impl Scene {
             };
             let payload = encode_payload(&message).expect("a statement is short");
             let statement = FreshnessStmt::from_payload(payload).expect("the fixture statement is valid");
-            let _ = state.apply_freshness(identity(*witness).sign(&statement));
+            let _ignored = state.apply_freshness(identity(*witness).sign(&statement));
         }
         state
     }
@@ -442,7 +442,10 @@ pub(crate) fn mesh_peer(netmap: &Netmap, id: u8) -> &Peer {
 
 /// The node ids that have a peer entry on a device, in rising order; empty for a device the netmap lacks.
 pub(crate) fn peer_ids(netmap: &Netmap, device: DeviceId) -> Vec<u16> {
-    let peers = netmap.device(device).map_or(&[][..], |device| device.peers());
+    let peers = netmap
+        .device(device)
+        .map(hopak_core::Device::peers)
+        .unwrap_or(&[]);
     let mut ids: Vec<u16> = peers.iter().map(|peer| peer.node().get()).collect();
     ids.sort_unstable();
     ids

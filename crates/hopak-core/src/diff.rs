@@ -53,8 +53,8 @@ pub fn diff(dev: DeviceId, old: Option<&Netmap>, new: &Netmap) -> Vec<PeerOp> {
     let new = new.device(dev);
     let was = |key: WgPublicKey| old.and_then(|device| device.peer(&key));
     let stays = |key: WgPublicKey| new.is_some_and(|device| device.peer(&key).is_some());
-    let old_peers = old.map_or(&[][..], Device::peers);
-    let new_peers = new.map_or(&[][..], Device::peers);
+    let old_peers = old.map(Device::peers).unwrap_or(&[]);
+    let new_peers = new.map(Device::peers).unwrap_or(&[]);
 
     let gone = old_peers.iter().filter(|peer| !stays(peer.key()));
     let mut ops: Vec<PeerOp> = gone.map(|peer| PeerOp::Remove { key: peer.key() }).collect();

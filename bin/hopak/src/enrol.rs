@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(host.wg_key, WgSecretKey::from_bytes(&[0xC1; 32]).public_key());
 
         // A static endpoint alone will do; neither a record without endpoints nor no record at all will.
-        assert!(introducer(&base(&["hub.example.net:51821"], Some(&[]))).is_ok());
+        let _ok = introducer(&base(&["hub.example.net:51821"], Some(&[]))).unwrap();
         let err = introducer(&base(&[], Some(&[]))).unwrap_err();
         assert!(
             err.to_string()

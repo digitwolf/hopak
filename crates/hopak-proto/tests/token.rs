@@ -1,11 +1,10 @@
 //! The text form of the join token (DESIGN.md section 3.3): the `hpk1.` prefix and unpadded base64url, both
 //! sides of the size limits, hostile texts, and that neither the message nor the text nor an error shows
 //! the secret.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -147,7 +146,7 @@ fn a_token_message_is_accepted_at_1024_bytes_and_refused_one_byte_past_it() -> T
 fn a_text_is_accepted_at_1371_characters_and_refused_one_past_it() {
     let at_limit = text_of(&token_of_len(MAX_TOKEN_LEN));
     assert_eq!(at_limit.len(), MAX_TOKEN_TEXT_LEN);
-    assert!(token::decode(&at_limit).is_ok());
+    let _ok = token::decode(&at_limit).expect("at limit decodes");
 
     // One more character, here a valid one that even keeps the base64url well-formed, is too long.
     let past_limit = format!("{at_limit}A");
@@ -279,7 +278,11 @@ fn the_text_does_not_print_itself() -> TestResult {
         format!("TokenText(<{} secret characters>)", text.expose_str().len())
     );
     assert!(
-        !shown.contains(&text.expose_str()[PREFIX.len()..PREFIX.len() + 8]),
+        !shown.contains(
+            text.expose_str()
+                .get(PREFIX.len()..PREFIX.len() + 8)
+                .expect("token prefix + 8 ASCII chars")
+        ),
         "{shown}"
     );
     Ok(())
@@ -299,7 +302,11 @@ fn the_join_request_of_the_local_socket_does_not_print_the_token() -> TestResult
     let shown = format!("{join:?}");
     assert!(shown.contains("token: <secret>"), "{shown}");
     // Not even the text's length: a shorter token shows the same, alone and inside the request.
-    let short = request(&text.expose_str()[..PREFIX.len() + 4]);
+    let short = request(
+        text.expose_str()
+            .get(..PREFIX.len() + 4)
+            .expect("token prefix + 4 ASCII chars"),
+    );
     assert_eq!(format!("{short:?}"), shown);
     let Some(Req::Join(alone)) = &join.req else {
         panic!("a join request");
@@ -318,14 +325,18 @@ fn the_join_request_of_the_local_socket_does_not_print_the_token() -> TestResult
 #[test]
 fn no_error_shows_any_part_of_the_token() -> TestResult {
     let text = text_of(&sample());
-    let body = &text[PREFIX.len()..];
+    let body = text.get(PREFIX.len()..).expect("starts with PREFIX");
     // Break the text in each way the decoder knows and look for a piece of it in the error.
     let broken = [
         body.to_owned(),
         format!("{PREFIX}{body}="),
-        format!("{PREFIX}{}", &body[..body.len() - 1]),
-        format!("{PREFIX}{}", &body[..41]),
-        format!("{PREFIX}{}_w{}", &body[..40], &body[40..]),
+        format!("{PREFIX}{}", body.get(..body.len() - 1).expect("non-empty")),
+        format!("{PREFIX}{}", body.get(..41).expect("at least 41 chars")),
+        format!(
+            "{PREFIX}{}_w{}",
+            body.get(..40).expect("prefix"),
+            body.get(40..).expect("suffix")
+        ),
         format!("{text}{}", body.repeat(4)),
     ];
     for candidate in &broken {

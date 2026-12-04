@@ -44,7 +44,7 @@ const INVITE_WG_LABEL: &[u8] = b"hopak/v1/invite-wg";
 
 /// Borrows a secret of [`SECRET_LEN`] bytes from a slice, which has no fixed length.
 fn secret_bytes<'a>(what: &'static str, bytes: &'a [u8]) -> Result<&'a [u8; SECRET_LEN], ValueError> {
-    bytes.try_into().map_err(|_| ValueError::Length {
+    bytes.try_into().map_err(|_len| ValueError::Length {
         what,
         expected: SECRET_LEN,
         got: bytes.len(),
@@ -390,7 +390,7 @@ impl InviteSeed {
         // The only failure of the expansion is an output longer than 255 hash blocks; its error says
         // nothing more, so there is no cause to keep.
         hkdf.expand_multi_info(&[label, &node], key.as_mut_slice())
-            .map_err(|_| KeyError::Derivation)?;
+            .map_err(|_invalid_len| KeyError::Derivation)?;
         Ok(key)
     }
 }

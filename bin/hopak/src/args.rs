@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+#[cfg(feature = "backend-quinn")]
+use hopak_core::PqSig;
 use hopak_proto::{PskCommit, Roles, WgPublicKey};
 
 use crate::policy::PlanHash;
@@ -229,6 +231,76 @@ pub enum AdminCommand {
     /// The access policy in the roster: run its tests, show what a new text changes, sign it.
     #[command(subcommand)]
     Policy(PolicyCommand),
+    /// Offline Owner Root CA tooling for post-quantum QUIC (`owner-ca` mode, `ML-DSA`).
+    #[cfg(feature = "backend-quinn")]
+    #[command(subcommand)]
+    QuicCa(QuicCaCommand),
+}
+
+/// `admin quic-ca`: offline Owner Root CA initialization and participant certificate issuance.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Subcommand)]
+pub enum QuicCaCommand {
+    /// Generate a new 32-byte Owner Root CA seed (`0600`) and self-signed `ML-DSA` Root CA DER cert.
+    Init(QuicCaInitArgs),
+    /// Export a node's deterministic `ML-DSA` SPKI DER from its `<state_dir>` without copying its secret.
+    ExportSpki(QuicCaExportArgs),
+    /// Sign a participant X.509 v3 DER certificate using the offline Owner Root CA seed.
+    Issue(QuicCaIssueArgs),
+}
+
+/// `admin quic-ca init`.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Args)]
+pub struct QuicCaInitArgs {
+    /// Output path for the 32-byte Owner Root CA secret seed (written with mode `0600`).
+    #[arg(long, value_name = "PATH")]
+    pub ca_seed: PathBuf,
+    /// Output path for the self-signed DER-encoded Owner Root CA certificate.
+    #[arg(long, value_name = "PATH")]
+    pub ca_cert: PathBuf,
+    /// Post-quantum signature algorithm (`mldsa87` default CNSA 2.0, or `mldsa65`).
+    #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
+    pub sig: PqSig,
+}
+
+/// `admin quic-ca export-spki`.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Args)]
+pub struct QuicCaExportArgs {
+    /// Node state directory holding `mesh.key` (`/var/lib/hopak`).
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak")]
+    pub state_dir: PathBuf,
+    /// Output path for the DER-encoded `SubjectPublicKeyInfo`.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Post-quantum signature algorithm (`mldsa87` or `mldsa65`).
+    #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
+    pub sig: PqSig,
+}
+
+/// `admin quic-ca issue`.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Args)]
+pub struct QuicCaIssueArgs {
+    /// Path to the 32-byte Owner Root CA secret seed created by `admin quic-ca init`.
+    #[arg(long, value_name = "PATH")]
+    pub ca_seed: PathBuf,
+    /// Optional local node state directory holding `mesh.key` (alternative to `--spki` + `--peer-key`).
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Optional exported participant `SubjectPublicKeyInfo` DER (paired with `--peer-key`).
+    #[arg(long, value_name = "PATH")]
+    pub spki: Option<PathBuf>,
+    /// Optional participant WireGuard public key (base64, paired with `--spki`).
+    #[arg(long, value_name = "PUB")]
+    pub peer_key: Option<WgPublicKey>,
+    /// Output path for the signed DER-encoded participant X.509 v3 certificate.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Post-quantum signature algorithm (`mldsa87` or `mldsa65`).
+    #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
+    pub sig: PqSig,
 }
 
 /// `admin init`.
@@ -786,7 +858,7 @@ mod tests {
         };
         assert_eq!(invite.expires.secs(), 900, "15 minutes by default");
         assert!(invite.tags.is_empty() && invite.roles.is_empty());
-        assert!(parse(&["admin", "invite", "box2", "--role", "king"]).is_err());
+        let _err = parse(&["admin", "invite", "box2", "--role", "king"]).unwrap_err();
 
         let cli = parse(&[
             "admin",
@@ -810,8 +882,8 @@ mod tests {
         assert_eq!(join.token_file, Some(PathBuf::from("/tmp/t")));
         assert!(join.no_wait);
         // The token never comes from the argument list.
-        assert!(parse(&["join", "hpk1.AAAA"]).is_err());
-        assert!(parse(&["join", "--token", "hpk1.AAAA"]).is_err());
+        let _err = parse(&["join", "hpk1.AAAA"]).unwrap_err();
+        let _err = parse(&["join", "--token", "hpk1.AAAA"]).unwrap_err();
     }
 
     #[test]
@@ -886,8 +958,8 @@ mod tests {
             panic!("device prepare");
         };
         assert!(prepare.exit && prepare.dns == [Ipv4Addr::new(198, 51, 100, 53)]);
-        assert!(parse(&["device", "prepare", "phone", "--exit"]).is_err());
-        assert!(parse(&["device", "prepare"]).is_err(), "a name is needed");
+        parse(&["device", "prepare", "phone", "--exit"]).unwrap_err();
+        parse(&["device", "prepare"]).unwrap_err();
 
         let commit = "0123456789abcdefABCDEF0123456789abcdef0123456789ABCDEF0123456789";
         let cli = parse(&[
@@ -911,7 +983,8 @@ mod tests {
             add.psk_commit.map(|commit| commit.to_string()),
             Some(commit.to_uppercase())
         );
-        for bad in [&commit[1..], "zz", &format!("{commit}00")] {
+        let short = commit.get(1..).unwrap();
+        for bad in [short, "zz", &format!("{commit}00")] {
             let err = parse(&["admin", "device", "add", "phone", "--psk-commit", bad])
                 .unwrap_err()
                 .to_string();
@@ -1060,9 +1133,9 @@ mod tests {
         assert_eq!(apply.plan.to_string(), hash);
         assert!(apply.sign.force);
         // A plan hash is required, and is 64 hexadecimal digits.
-        assert!(parse(&["admin", "policy", "apply", "policy.toml"]).is_err());
+        let _err = parse(&["admin", "policy", "apply", "policy.toml"]).unwrap_err();
         let short = "AB".repeat(31);
-        assert!(parse(&["admin", "policy", "apply", "policy.toml", "--plan", &short]).is_err());
+        let _err = parse(&["admin", "policy", "apply", "policy.toml", "--plan", &short]).unwrap_err();
     }
 
     #[test]
@@ -1084,17 +1157,17 @@ mod tests {
         assert_eq!(set.spoke_endpoint.as_deref(), Some("hub.example.org:51820"));
         assert!(set.sign.force);
         // A change that changes nothing is a usage error, and so is a missing name or value.
-        assert!(parse(&["admin", "node", "set", "hub"]).is_err());
-        assert!(parse(&["admin", "node", "set", "--spoke-endpoint", "192.0.2.1"]).is_err());
-        assert!(parse(&["admin", "node", "set", "hub", "--spoke-endpoint"]).is_err());
+        let _err = parse(&["admin", "node", "set", "hub"]).unwrap_err();
+        let _err = parse(&["admin", "node", "set", "--spoke-endpoint", "192.0.2.1"]).unwrap_err();
+        let _err = parse(&["admin", "node", "set", "hub", "--spoke-endpoint"]).unwrap_err();
     }
 
     #[test]
     fn a_malformed_key_or_a_missing_name_is_refused() {
-        assert!(parse(&["admin", "spoke", "add", "x", "--pubkey", "not-a-key"]).is_err());
-        assert!(parse(&["admin", "spoke", "add"]).is_err());
-        assert!(parse(&["admin", "revoke"]).is_err());
-        assert!(parse(&["admin", "init", "--name", "hub"]).is_err());
+        let _err = parse(&["admin", "spoke", "add", "x", "--pubkey", "not-a-key"]).unwrap_err();
+        let _err = parse(&["admin", "spoke", "add"]).unwrap_err();
+        let _err = parse(&["admin", "revoke"]).unwrap_err();
+        let _err = parse(&["admin", "init", "--name", "hub"]).unwrap_err();
         let cli = parse(&["admin", "revoke", "phone", "phone-stock"]).unwrap();
         let AdminCommand::Revoke(revoke) = admin(cli.command) else {
             panic!("revoke");

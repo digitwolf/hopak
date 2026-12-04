@@ -123,7 +123,7 @@ impl fmt::Display for EnrolFingerprint {
             }
             written += 1;
             let index = usize::from(value & 0x1F);
-            let c = BASE32.get(index).copied().map_or('?', char::from);
+            let c = BASE32.get(index).copied().map(char::from).unwrap_or('?');
             write!(f, "{c}")
         };
         for byte in self.0 {

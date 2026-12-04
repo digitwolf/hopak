@@ -57,14 +57,7 @@
 //! coordinator's `control::serve`, from the newcomer's app address, through a relay that writes the name of
 //! every frame that crosses to the trace.
 // The test crate's exemption block (`sim.rs`), repeated for the edit hook, which reads one file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
@@ -305,7 +298,7 @@ impl SimNet {
         (jitter, withhold): (Random, Withhold),
         trace: &Trace,
     ) -> Self {
-        let listener = coordinator.map_or(Listener::Closed, Listener::Held);
+        let listener = coordinator.map(Listener::Held).unwrap_or(Listener::Closed);
         Self {
             inner: Arc::new(Inner {
                 hub,
@@ -674,7 +667,7 @@ impl SimNet {
                     .trace
                     .record(format!("{direction}: end of stream{lost}"));
                 if through {
-                    let _ = to.shutdown().await;
+                    let _ignored = to.shutdown().await;
                 }
                 return to;
             }
@@ -684,7 +677,9 @@ impl SimNet {
                 bodies.push(body);
             }
             for body in bodies {
-                let name = decode_envelope(&body).map_or("an undecodable frame", |msg| name(&msg));
+                let name = decode_envelope(&body)
+                    .map(|msg| name(&msg))
+                    .unwrap_or("an undecodable frame");
                 let (body, withheld) = match way {
                     Way::Up => self.withheld(body),
                     Way::Down => {
@@ -714,7 +709,7 @@ impl SimNet {
                             self.inner.trace.record(format!(
                                 "{direction}: Ack (lost: the network drops it and the stream with it)"
                             ));
-                            let _ = to.shutdown().await;
+                            let _ignored = to.shutdown().await;
                             return to;
                         }
                     }

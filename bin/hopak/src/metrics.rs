@@ -64,11 +64,11 @@ fn steps(metrics: &Value, text: &mut String) {
         .unwrap_or_default();
     let name = format!("{PREFIX}_agent_step_seconds");
     // Writing to a `String` does not fail.
-    let _ = writeln!(
+    let _infallible = writeln!(
         text,
         "# HELP {name} How long the agent's steps took since it started, by step."
     );
-    let _ = writeln!(text, "# TYPE {name} histogram");
+    let _infallible = writeln!(text, "# TYPE {name} histogram");
     let Some(timings) = metrics["timings"].as_object() else {
         return;
     };
@@ -80,44 +80,44 @@ fn steps(metrics: &Value, text: &mut String) {
         let mut cumulative = 0_u64;
         for (bound, bucket) in bounds.iter().zip(&buckets) {
             cumulative = cumulative.saturating_add(*bucket);
-            let _ = writeln!(
+            let _infallible = writeln!(
                 text,
                 "{name}_bucket{{step=\"{step}\",le=\"{}\"}} {cumulative}",
                 seconds(*bound)
             );
         }
         let count = timing["count"].as_u64().unwrap_or(0);
-        let _ = writeln!(text, "{name}_bucket{{step=\"{step}\",le=\"+Inf\"}} {count}");
+        let _infallible = writeln!(text, "{name}_bucket{{step=\"{step}\",le=\"+Inf\"}} {count}");
         let sum = seconds(timing["sum_us"].as_u64().unwrap_or(0));
-        let _ = writeln!(text, "{name}_sum{{step=\"{step}\"}} {sum}");
-        let _ = writeln!(text, "{name}_count{{step=\"{step}\"}} {count}");
+        let _infallible = writeln!(text, "{name}_sum{{step=\"{step}\"}} {sum}");
+        let _infallible = writeln!(text, "{name}_count{{step=\"{step}\"}} {count}");
     }
     let max = format!("{PREFIX}_agent_step_max_seconds");
-    let _ = writeln!(
+    let _infallible = writeln!(
         text,
         "# HELP {max} The longest each step took since the agent started."
     );
-    let _ = writeln!(text, "# TYPE {max} gauge");
+    let _infallible = writeln!(text, "# TYPE {max} gauge");
     for (step, timing) in timings.iter().filter(|(step, _)| plain(step)) {
         let longest = seconds(timing["max_us"].as_u64().unwrap_or(0));
-        let _ = writeln!(text, "{max}{{step=\"{step}\"}} {longest}");
+        let _infallible = writeln!(text, "{max}{{step=\"{step}\"}} {longest}");
     }
 }
 
 fn counts(metrics: &Value, text: &mut String) {
     let name = format!("{PREFIX}_agent_events_total");
-    let _ = writeln!(
+    let _infallible = writeln!(
         text,
         "# HELP {name} What the agent counted since it started, by event."
     );
-    let _ = writeln!(text, "# TYPE {name} counter");
+    let _infallible = writeln!(text, "# TYPE {name} counter");
     for (event, value) in metrics["counts"]
         .as_object()
         .into_iter()
         .flatten()
         .filter(|(event, _)| plain(event))
     {
-        let _ = writeln!(
+        let _infallible = writeln!(
             text,
             "{name}{{event=\"{event}\"}} {}",
             value.as_u64().unwrap_or(0)
@@ -128,9 +128,9 @@ fn counts(metrics: &Value, text: &mut String) {
 fn gauges(status: &Value, metrics: &Value, text: &mut String) {
     let mut gauge = |name: &str, help: &str, value: Option<u64>| {
         if let Some(value) = value {
-            let _ = writeln!(text, "# HELP {PREFIX}_{name} {help}");
-            let _ = writeln!(text, "# TYPE {PREFIX}_{name} gauge");
-            let _ = writeln!(text, "{PREFIX}_{name} {value}");
+            let _infallible = writeln!(text, "# HELP {PREFIX}_{name} {help}");
+            let _infallible = writeln!(text, "# TYPE {PREFIX}_{name} gauge");
+            let _infallible = writeln!(text, "{PREFIX}_{name} {value}");
         }
     };
     gauge(
@@ -218,15 +218,15 @@ fn interfaces(status: &Value, text: &mut String) {
         if rows.is_empty() {
             return;
         }
-        let _ = writeln!(text, "# HELP {PREFIX}_{name} {help}");
-        let _ = writeln!(text, "# TYPE {PREFIX}_{name} {kind}");
+        let _infallible = writeln!(text, "# HELP {PREFIX}_{name} {help}");
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_{name} {kind}");
         for (interface, peers, rx, tx) in &rows {
             let value = match pick {
                 1 => peers,
                 2 => rx,
                 _ => tx,
             };
-            let _ = writeln!(text, "{PREFIX}_{name}{{interface=\"{interface}\"}} {value}");
+            let _infallible = writeln!(text, "{PREFIX}_{name}{{interface=\"{interface}\"}} {value}");
         }
     }
 }

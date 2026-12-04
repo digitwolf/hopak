@@ -103,7 +103,7 @@ fn port_number(text: &str) -> Result<u16, PortError> {
     if !plain {
         return Err(PortError::Port);
     }
-    text.parse().map_err(|_| PortError::Port)
+    text.parse().map_err(|_overflow| PortError::Port)
 }
 
 /// One entry of a `ports` list (DESIGN.md section 8.1).

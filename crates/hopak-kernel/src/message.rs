@@ -104,7 +104,7 @@ pub(crate) fn update_peer(
         flags |= WireguardPeerFlags::ReplaceAllowedIps;
     }
     // `None` clears the preshared key: the kernel takes 32 zero bytes as no key.
-    let psk = psk.map_or([0; 32], |psk| *psk.expose_bytes());
+    let psk = psk.map(|psk| *psk.expose_bytes()).unwrap_or([0; 32]);
     let mut attributes = Vec::with_capacity(PEER_ATTRIBUTES);
     attributes.extend([
         WireguardPeerAttribute::PublicKey(*key.as_bytes()),

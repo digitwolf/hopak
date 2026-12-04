@@ -340,7 +340,10 @@ impl Form {
     }
 
     fn value(&self, index: usize) -> &str {
-        self.fields.get(index).map_or("", |field| field.value.trim())
+        self.fields
+            .get(index)
+            .map(|field| field.value.trim())
+            .unwrap_or("")
     }
 
     /// The arguments of the `hopak` command the form asks for, after the options every command takes

@@ -26,7 +26,7 @@
 //! when the text has no private key. iOS ignores IPv6 prefixes longer than /120 in the interface settings
 //! (WireGuardKit clamps them); that clamp is Swift's to apply.
 
-use gotatun::x25519;
+use hopak_trust::WgSecretKey;
 use serde_json::{Value, json};
 
 use crate::config::{self, Cidr, ConfigError, Host, PublicKey, SpokeConfig};
@@ -39,8 +39,8 @@ fn cidrs(list: &[Cidr]) -> Value {
 
 /// The spoke's own public key, derived from its private key.
 pub fn public_key_of(config: &SpokeConfig) -> Option<PublicKey> {
-    let secret = x25519::StaticSecret::from(*config.private_key()?.expose());
-    Some(PublicKey::from_bytes(x25519::PublicKey::from(&secret).to_bytes()))
+    let secret = WgSecretKey::from_bytes(config.private_key()?.expose());
+    Some(PublicKey::from_bytes(*secret.public_key().as_bytes()))
 }
 
 /// The summary of a parsed configuration.

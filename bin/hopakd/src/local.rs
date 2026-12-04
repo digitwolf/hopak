@@ -38,7 +38,7 @@ pub fn encode<M: Message>(message: &M, out: &mut Vec<u8>) -> Result<(), LocalErr
         .ok_or(LocalError::TooLong { len })?;
     out.reserve(FRAME_HEADER_LEN.saturating_add(len));
     out.extend_from_slice(&prefix.to_be_bytes());
-    message.encode(out).map_err(|_| LocalError::TooLong { len })
+    message.encode(out).map_err(|_err| LocalError::TooLong { len })
 }
 
 /// Reads framed messages of one type from a stream.

@@ -10,7 +10,6 @@
 //! are removed. A clean stop is a courtesy: every write is a committed transaction, so `kill -9` loses
 //! nothing that was acknowledged (M1 exit criterion 2).
 
-use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 

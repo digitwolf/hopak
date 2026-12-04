@@ -151,7 +151,8 @@ pub fn decode(datagram: &[u8]) -> Result<InBand, InBandError> {
     if reserved_a != 0 || reserved_b != 0 {
         return Err(InBandError::Reserved);
     }
-    let kind = InBandType::try_from(u32::from(kind)).map_err(|_| InBandError::UnknownType { got: kind })?;
+    let kind =
+        InBandType::try_from(u32::from(kind)).map_err(|_unknown| InBandError::UnknownType { got: kind })?;
     match kind {
         InBandType::Probe => {
             let wire::Probe { txid, round, step } = body_of(kind, body)?;
@@ -197,10 +198,11 @@ pub fn decode(datagram: &[u8]) -> Result<InBand, InBandError> {
         }
         InBandType::Head => {
             let head: wire::Head = body_of(kind, body)?;
-            let roster_hash =
-                RosterHash::try_from(head.roster_hash.as_slice()).map_err(|_| InBandError::HashLength {
+            let roster_hash = RosterHash::try_from(head.roster_hash.as_slice()).map_err(|_len| {
+                InBandError::HashLength {
                     got: head.roster_hash.len(),
-                })?;
+                }
+            })?;
             let (serial, fresh_time) = (Serial::from(head.serial), WallTime::from(head.fresh_time));
             Ok(InBand::Head {
                 serial,
@@ -313,13 +315,13 @@ fn write(message: &InBand, out: &mut Vec<u8>) -> Result<(), InBandError> {
 fn append(body: &impl Message, out: &mut Vec<u8>) -> Result<(), InBandError> {
     // A `Vec` grows as needed, so prost's only encoding error, a buffer that is too small, cannot occur.
     let len = out.len().saturating_add(body.encoded_len());
-    body.encode(out).map_err(|_| InBandError::TooLong { len })
+    body.encode(out).map_err(|_oom| InBandError::TooLong { len })
 }
 
 /// Decodes the protobuf body of a datagram of type `kind`.
 fn body_of<M: Message + Default>(kind: InBandType, body: &[u8]) -> Result<M, InBandError> {
     // The cause is dropped on purpose: per-datagram errors are plain data that is counted, not reported.
-    M::decode(body).map_err(|_| InBandError::Body { kind })
+    M::decode(body).map_err(|_prost| InBandError::Body { kind })
 }
 
 /// Converts the candidates of an offer or answer, all of them or none.
@@ -331,7 +333,7 @@ fn candidates_from_wire(candidates: &[wire::Candidate]) -> Result<Vec<Candidate>
     }
     let convert = |candidate: &wire::Candidate| {
         let class = CandidateClass::try_from(candidate.class)
-            .map_err(|_| InBandError::CandidateClass { got: candidate.class })?;
+            .map_err(|_unknown| InBandError::CandidateClass { got: candidate.class })?;
         Ok(Candidate {
             class,
             addr: socket_addr(&candidate.ip, candidate.port)?,
@@ -360,11 +362,11 @@ fn candidates_to_wire(candidates: &[Candidate]) -> Result<Vec<wire::Candidate>, 
 
 /// Reads an address of 4 or 16 bytes and its port.
 fn socket_addr(ip: &[u8], port: u32) -> Result<SocketAddr, InBandError> {
-    let port = u16::try_from(port).map_err(|_| InBandError::Port { got: port })?;
+    let port = u16::try_from(port).map_err(|_range| InBandError::Port { got: port })?;
     if let Ok(narrow) = <[u8; 4]>::try_from(ip) {
         return Ok(SocketAddr::new(IpAddr::from(narrow), port));
     }
-    let wide = <[u8; 16]>::try_from(ip).map_err(|_| InBandError::AddressLength { got: ip.len() })?;
+    let wide = <[u8; 16]>::try_from(ip).map_err(|_len| InBandError::AddressLength { got: ip.len() })?;
     let ip = Ipv6Addr::from(wide);
     if ip.to_ipv4_mapped().is_some() {
         return Err(InBandError::MappedAddress);

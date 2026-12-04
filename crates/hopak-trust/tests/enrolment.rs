@@ -1,10 +1,10 @@
 //! Enrolment through the public interface (DESIGN.md sections 3.3 and 3.4): a redemption against its
 //! invite, the invite window against the wall clock, the first node record, and confirmation as the gate.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -195,12 +195,12 @@ fn the_invite_window_closes_at_the_not_after_of_the_invite() {
         .map(|invite| invite.node_id().get())
         .collect();
     assert_eq!(open, [9]);
-    assert!(state.verify_redemption(redemption(), at(CLOSES - 1)).is_ok());
-    assert!(
-        state
-            .verify_enrolment(redemption(), first_record(), at(CLOSES - 1))
-            .is_ok()
-    );
+    let _ok = state
+        .verify_redemption(redemption(), at(CLOSES - 1))
+        .expect("valid");
+    let _ok = state
+        .verify_enrolment(redemption(), first_record(), at(CLOSES - 1))
+        .expect("valid");
 
     for now in [CLOSES, CLOSES + 1] {
         assert_eq!(state.open_invites(at(now)).count(), 0);
@@ -222,11 +222,9 @@ fn the_invite_window_closes_at_the_not_after_of_the_invite() {
     // The time the newcomer wrote into the redemption decides nothing: its clock is its own.
     let mut late = redemption_message();
     late.time = CLOSES + 3600;
-    assert!(
-        state
-            .verify_redemption(signed_redemption(&credential(), &late), at(T0))
-            .is_ok()
-    );
+    let _ok = state
+        .verify_redemption(signed_redemption(&credential(), &late), at(T0))
+        .expect("valid");
     assert_eq!(state.next_expiry(at(T0)), Some(at(CLOSES)));
 }
 
@@ -549,7 +547,9 @@ fn a_first_record_valid_for_longer_than_a_record_may_be_is_refused() {
     let mut message = record_message(NEW, T0 + 60);
     message.not_after = message.issued_at + 90 * 86_400;
     let record = signed_record(identity(NEW), &message);
-    assert!(state.verify_enrolment(redemption(), record, at(T0)).is_ok());
+    let _ok = state
+        .verify_enrolment(redemption(), record, at(T0))
+        .expect("valid");
 
     message.not_after += 1;
     let payload = encode_payload(&message).expect("a record is short");

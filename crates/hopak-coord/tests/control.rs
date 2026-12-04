@@ -2,11 +2,13 @@
 //! (DESIGN.md sections 4.2, 4.3 and 13.3): the member and the enrolment form end to end against the real
 //! control client of `hopak-core`, the handshake's refusals, the end of a stream when the roster drops its
 //! node, one stream per node, and the time-outs with paused time.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -176,7 +178,7 @@ impl Rig {
         drop(service);
         if let Some(release) = release {
             // The owner waits for this, so it is there to hear it.
-            let _ = release.send(());
+            let _ignored = release.send(());
         }
         owner.await.unwrap().unwrap()
     }
@@ -302,7 +304,7 @@ impl Peer {
                 ControlOut::Send(bytes) => {
                     // A server that closed the stream no longer reads; the client hears of it at its
                     // next read.
-                    let _ = self.io.write_all(&bytes).await;
+                    let _ignored = self.io.write_all(&bytes).await;
                 }
                 ControlOut::SignHello(hello) => {
                     let signature = match self.key {

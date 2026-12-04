@@ -10,7 +10,7 @@ Requirements, in the owner's priority order (§1.1):
 
 - **R1.** iOS and Linux devices in one mesh. Other platforms do not shape version one.
 - **R2.** The stock WireGuard iOS app can connect for testing, before and independently of a custom app, as a plain spoke of a reachable gateway.
-- **R3.** WireGuard is the data plane; coordinator, agent and shared core are Rust.
+- **R3.** Coordinator, agent and shared core are Rust. WireGuard is the default data plane and is required only on a gateway's spoke interface (R2); a QUIC backend with post-quantum TLS is evaluated beside it (§5.8, §10.4, spikes S7 to S10, row 143).
 - **R4.** Personal first: one owner, a few devices, an always-on home Linux laptop behind a consumer router; buildable by one developer; able to grow into a multi-tenant service.
 
 Goals (§1.2): direct where possible, otherwise a relay that cannot read traffic; no hand-edited WireGuard configuration; a compromised coordinator can deny and delay but not forge; kernel tunnels survive agent and coordinator outages. Out of scope (§1.3): exit nodes, subnet routes, UDP-blocked networks, hard-NAT techniques, accounts, web UI, App Store.

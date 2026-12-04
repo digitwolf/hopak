@@ -1,10 +1,10 @@
 //! Spokes through the public interface (DESIGN.md sections 9.1 to 9.3): when a gateway may install one,
 //! when an entry lapses, and what a renewal changes.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -69,11 +69,9 @@ fn a_gateway_installs_a_spoke_from_an_unexpired_entry_whose_psk_it_holds() {
         .expect("the entry holds and the key matches");
     assert_eq!(entry.node_id(), node(PHONE));
     assert_eq!(entry.wg_key(), mesh_key(PHONE).public_key());
-    assert!(
-        state
-            .admit_spoke(node(VPS), node(TABLET), &psk(TABLET), at(T0))
-            .is_ok()
-    );
+    let _ok = state
+        .admit_spoke(node(VPS), node(TABLET), &psk(TABLET), at(T0))
+        .expect("tablet admitted");
 }
 
 #[test]
@@ -159,11 +157,9 @@ fn an_entry_that_commits_to_the_devices_key_admits_its_psk_and_no_other() {
         "a commitment to another device's key"
     );
     // The node-bound form still admits the entries of the shape-1 flow beside it.
-    assert!(
-        state
-            .admit_spoke(node(HUB), node(KIOSK), &psk(KIOSK), at(T0))
-            .is_ok()
-    );
+    state
+        .admit_spoke(node(HUB), node(KIOSK), &psk(KIOSK), at(T0))
+        .unwrap();
 }
 
 #[test]
@@ -178,7 +174,7 @@ fn a_spoke_lapses_at_its_not_after() {
         not_after: at(LAPSES),
     };
 
-    assert!(admit(LAPSES - 1).is_ok());
+    let _ok = admit(LAPSES - 1).expect("before lapse");
     assert_eq!(standing(LAPSES - 1), Some(active));
     for now in [LAPSES, LAPSES + 1] {
         let expected = SpokeRefusal::Lapsed {
@@ -196,11 +192,9 @@ fn a_spoke_lapses_at_its_not_after() {
 fn a_spoke_with_not_after_zero_never_lapses() {
     let state = state();
     for now in [T0, LAPSES, u64::MAX] {
-        assert!(
-            state
-                .admit_spoke(node(HUB), node(KIOSK), &psk(KIOSK), at(now))
-                .is_ok()
-        );
+        let _ok = state
+            .admit_spoke(node(HUB), node(KIOSK), &psk(KIOSK), at(now))
+            .expect("not_after=0 never lapses");
         assert_eq!(
             state.spoke_standing(node(KIOSK), at(now)),
             Some(SpokeStanding::Active { not_after: None })
@@ -212,11 +206,9 @@ fn a_spoke_with_not_after_zero_never_lapses() {
 fn a_renewal_admits_the_same_psk_again_also_after_the_entry_had_lapsed() {
     let mut state = state();
     let now = LAPSES + DAY;
-    assert!(
-        state
-            .admit_spoke(node(HUB), node(PHONE), &psk(PHONE), at(now))
-            .is_err()
-    );
+    let _err = state
+        .admit_spoke(node(HUB), node(PHONE), &psk(PHONE), at(now))
+        .expect_err("lapsed");
 
     // `spoke renew` signs a new roster: a later `not_after`, one more renewal, key and commitment as
     // they were. The phone needs no new QR code and the gateway no new key.
@@ -248,11 +240,9 @@ fn a_spoke_that_was_removed_and_added_again_needs_its_new_psk() {
         refusal.err(),
         Some(SpokeRefusal::PskMismatch { spoke: node(PHONE) })
     );
-    assert!(
-        state
-            .admit_spoke(node(HUB), node(PHONE), &new_psk, at(T0))
-            .is_ok()
-    );
+    let _ok = state
+        .admit_spoke(node(HUB), node(PHONE), &new_psk, at(T0))
+        .expect("new psk admitted");
 }
 
 #[test]
@@ -276,9 +266,7 @@ fn a_spoke_that_two_rosters_of_one_serial_disagree_about_is_not_installed() {
     let refusal = state.admit_spoke(node(HUB), node(PHONE), &psk(PHONE), at(T0));
     assert_eq!(refusal.err(), Some(SpokeRefusal::NotASpoke { node: node(PHONE) }));
     // The spokes both rosters hold as they are stay.
-    assert!(
-        state
-            .admit_spoke(node(HUB), node(KIOSK), &psk(KIOSK), at(T0))
-            .is_ok()
-    );
+    let _ok = state
+        .admit_spoke(node(HUB), node(KIOSK), &psk(KIOSK), at(T0))
+        .expect("agreed spoke stays");
 }

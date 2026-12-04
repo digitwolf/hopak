@@ -1,11 +1,13 @@
 //! The validated join token (DESIGN.md sections 3.3 and 13.2): one valid token as the base case, one
 //! rejected token for every rule with the exact error, that neither the token nor an error shows the secret
 //! or any other part of the token, and properties over arbitrary messages and texts.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_used,
+    reason = "workspace member integration test"
 )]
 
 mod common;
@@ -104,13 +106,20 @@ fn endpoint(class: u32, text: &str) -> wire::token::Endpoint {
 /// resolution prefers it to the trait's.
 macro_rules! implements {
     ($type:ty: $bound:path) => {{
-        #[allow(dead_code, reason = "a probe at the type level, never built")]
         struct Probe<T>(std::marker::PhantomData<T>);
+        #[expect(
+            clippy::allow_attributes,
+            reason = "macro expands in both true and false trait-probe branches"
+        )]
         #[allow(dead_code, reason = "used only where the bound does not hold")]
         trait Fallback {
             const IMPLEMENTS: bool = false;
         }
         impl<T> Fallback for Probe<T> {}
+        #[expect(
+            clippy::allow_attributes,
+            reason = "macro expands in both true and false trait-probe branches"
+        )]
         #[allow(dead_code, reason = "used only where the bound holds")]
         impl<T: $bound> Probe<T> {
             const IMPLEMENTS: bool = true;

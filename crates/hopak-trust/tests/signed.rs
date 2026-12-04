@@ -1,10 +1,12 @@
 //! Signed objects through the public interface: what verifies, every way an envelope is refused, and the
 //! order of the checks.
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::panic_in_result_fn,
+    clippy::unwrap_in_result,
+    reason = "workspace member integration test"
 )]
 
 mod common;
