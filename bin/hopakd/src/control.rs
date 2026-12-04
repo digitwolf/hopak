@@ -267,6 +267,9 @@ pub(crate) struct ControlLink<S> {
     server_time: Option<WallTime>,
     last_error: Option<String>,
     last_notice: Option<String>,
+    /// The `(roster_serial, statement_time)` of this node's own witness freshness statement last sent on
+    /// the current established TCP control session (DESIGN.md section 10.3).
+    published_freshness: Option<(Serial, WallTime)>,
     /// The state changed since the client was last fed `StateChanged`.
     pub(crate) dirty: bool,
 }
@@ -301,6 +304,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ControlLink<S> {
             server_time: None,
             last_error: None,
             last_notice: None,
+            published_freshness: None,
             dirty: false,
         }
     }
@@ -325,6 +329,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ControlLink<S> {
         self.server_time = None;
         self.last_error = None;
         self.last_notice = None;
+        self.published_freshness = None;
         self.dirty = false;
     }
 
@@ -351,6 +356,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ControlLink<S> {
     /// Takes the stream that an attempt opened, and the client of its session.
     pub(crate) fn open(&mut self, stream: S, client: ControlClient) {
         self.generation = self.generation.wrapping_add(1);
+        self.published_freshness = None;
         self.dirty = false;
         self.state = LinkState::Open(Box::new(Session {
             stream,
@@ -389,6 +395,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ControlLink<S> {
     /// The server's wall clock, for `status`.
     pub(crate) fn server_time(&mut self, at: WallTime) {
         self.server_time = Some(at);
+    }
+
+    /// The `(roster_serial, time)` of our own witness freshness statement last sent on this session.
+    pub(crate) fn published_freshness(&self) -> Option<(Serial, WallTime)> {
+        self.published_freshness
+    }
+
+    /// Notes that our own witness freshness statement for `(serial, time)` was sent on this session.
+    pub(crate) fn mark_freshness_published(&mut self, serial: Serial, time: WallTime) {
+        self.published_freshness = Some((serial, time));
     }
 
     /// A `Notice` from the server, for `status`.

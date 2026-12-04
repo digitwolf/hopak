@@ -39,6 +39,7 @@
 
 mod dns;
 mod enrol;
+mod path;
 mod peers;
 mod remote;
 
@@ -48,7 +49,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hopak_core::{DeviceId, Netmap, NetmapBuilder, NetmapError};
+use hopak_core::path::LocalNet;
+use hopak_core::{DeviceId, Mono, Netmap, NetmapBuilder, NetmapError, PeerOp, PeerStats, Seed};
 use hopak_host::{FilterParams, IfName, Resolvectl};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
@@ -56,8 +58,8 @@ use hopak_proto::{
     WgPublicKey, chain,
 };
 use hopak_trust::{
-    Anchor, Applied, Batch, Psk, RosterRejection, Signed, TrustState, Verified, WgSecretKey,
-    check_signature_key,
+    Anchor, Applied, Batch, FreshnessVerdict, Psk, RosterRejection, Signed, TrustState, Verified,
+    WgSecretKey, check_signature_key,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -69,11 +71,13 @@ use crate::coord::{self, Asked, CoordLink, LinkError, Unanswered};
 use crate::devices::{Beside, Devices};
 use crate::endpoints;
 use crate::error::{AgentError, CacheError, StateError};
-use crate::handover::{self, Bound, HandOver, Holder};
+use crate::freshness;
+use crate::handover::{self, Bound, HandOver, Holder, ListenerBinding};
 use crate::join::{self, Bootstrap, Enrolment, InviteKeys, JoinPhase, KeyInUse};
 use crate::listen::{LocalCall, notice};
 use crate::metrics::{Count, Metrics, Step};
 use crate::notify::{self, Notifier};
+use crate::path::{NoopPinDriver, PathDriver, PathEvent, PinDriver};
 use crate::peer_sync::{Signer, Taken};
 use crate::peers::{KernelPeers, PeerNet};
 use crate::prepare::{self, Look, PENDING_GONE, PENDING_INSTALLED, PENDING_WAITING, Prepared};
@@ -351,6 +355,30 @@ struct CoordState {
     backoff: Duration,
     retry_at: Instant,
     last_sent: Instant,
+    /// The `(roster_serial, time)` of this node's own witness freshness statement last published on the
+    /// current stream to the local coordinator.
+    published_freshness: Option<(Serial, WallTime)>,
+}
+
+impl CoordState {
+    fn new(path: PathBuf, now: Instant) -> Self {
+        Self {
+            path,
+            link: None,
+            heads: None,
+            heads_at: None,
+            asked: Unanswered::default(),
+            status_wait: None,
+            hello_sent: None,
+            connected_at: None,
+            last_error: None,
+            last_notice: None,
+            backoff: coord::MIN_BACKOFF,
+            retry_at: now,
+            last_sent: now,
+            published_freshness: None,
+        }
+    }
 }
 
 /// `status` requests that wait for the coordinator's heads (see [`STATUS_WAIT`]).
@@ -369,7 +397,7 @@ struct StatusWait {
 /// opens the in-band socket, the sync listener and the sync streams to other agents: [`KernelPeers`] in
 /// the daemon, in-process transports in the tests ([`Agent::with_peer_net`], [`PeerNet`]).
 #[derive(Debug)]
-pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers> {
+pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers, D: PinDriver = NoopPinDriver> {
     dir: StateDir,
     keys: NodeKeys,
     ports: Ports,
@@ -412,6 +440,11 @@ pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers> {
     upstream: Upstream,
     /// The hand-over of the control listener on the stream to the coordinator of this host.
     handover: HandOver,
+    /// Where the control listener was bound and handed over, including `hpk0`'s interface index, so a
+    /// recreated `hpk0` triggers a fresh bind and hand-over (ISSUES #78).
+    handover_binding: Option<ListenerBinding>,
+    /// Optional caller-supplied `hpk0` interface index for testing listener re-handover (ISSUES #78).
+    given_ifindex: Option<watch::Receiver<Option<u32>>>,
     /// The TCP control stream to a coordinator host on another node.
     control: ControlLink<C::Stream>,
     connector: C,
@@ -446,6 +479,10 @@ pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers> {
     resets: status::ResetLog,
     /// The in-band socket, the sync listener, the gossip and the sync sessions.
     peers: PeerState<P>,
+    /// The M3 path manager, pin driver, and background path helpers (DESIGN.md section 6, ISSUES #97).
+    path: PathDriver<D>,
+    /// Last logged freshness verdict, so transitions between `Fresh`, `Stale`, and `CutDown` log once.
+    last_freshness: Option<FreshnessVerdict>,
     /// How long the agent's steps take, and its counts (decision-log row 137).
     metrics: Metrics,
     /// The DNS responder and what systemd-resolved was told (DESIGN.md section 7.4).
@@ -560,6 +597,8 @@ enum Event<S, T> {
     Link(Result<Msg, LinkError>),
     Control(LinkEvent<S>),
     Peer(PeerEvent<T>),
+    Path(PathEvent),
+    IfIndex,
     Dns(DnsEvent),
     Timer,
 }
@@ -588,7 +627,7 @@ impl<C: Connector> Agent<C> {
     }
 }
 
-impl<C: Connector, P: PeerNet> Agent<C, P> {
+impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver> {
     /// [`Agent::with_connector`], with the in-band socket, the sync listener and the sync streams opened
     /// through `peers` (see [`PeerNet`]): the seam of the tests and the simulator. Such an agent binds its
     /// peer sockets as soon as it holds a netmap, at its app address and to no device, also without
@@ -636,6 +675,18 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             .filter(|join| !lists_member(state.as_ref(), join.node, identity))
             .and_then(|join| Enrolment::restored(join, &identity));
         let now = Instant::now();
+        let wall = WallClock::system();
+        let random = Random::system();
+        let mut seed_bytes = [0_u8; Seed::LEN];
+        let _ignored = random.fill(&mut seed_bytes, "path manager seed");
+        let path_active = devices.is_some();
+        let path = PathDriver::new(
+            &Seed::from_bytes(seed_bytes),
+            Mono::ZERO,
+            wall.now().as_secs(),
+            NoopPinDriver,
+            path_active,
+        );
         let mut agent = Self {
             psk_store: PskStore::new(dir.spokes()),
             prepared: Prepared::default(),
@@ -647,8 +698,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             join_anchor: join,
             join_saved: true,
             enrolment,
-            wall: WallClock::system(),
-            random: Random::system(),
+            wall,
+            random,
             hpk0: Hpk0::Unknown,
             state,
             own_record: None,
@@ -662,23 +713,11 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             apply_error: None,
             next_expiry: None,
             rebuild_at: now,
-            coord: CoordState {
-                path: config.coord_socket.clone(),
-                link: None,
-                heads: None,
-                heads_at: None,
-                asked: Unanswered::default(),
-                status_wait: None,
-                hello_sent: None,
-                connected_at: None,
-                last_error: None,
-                last_notice: None,
-                backoff: coord::MIN_BACKOFF,
-                retry_at: now,
-                last_sent: now,
-            },
+            coord: CoordState::new(config.coord_socket.clone(), now),
             upstream: Upstream::NoRoster,
             handover: HandOver::Pending,
+            handover_binding: None,
+            given_ifindex: None,
             control: ControlLink::new(now),
             connector,
             origin: now,
@@ -693,6 +732,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             roster_from,
             resets: status::ResetLog::default(),
             peers: PeerState::new(peers, mode, now),
+            path,
+            last_freshness: None,
             metrics: Metrics::new(Instant::now()),
             dns: DnsState::new(),
             tunnel: TunnelSettings::default(),
@@ -700,6 +741,91 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         agent.publishing = agent.publishes();
         agent.follow_upstream();
         agent
+    }
+}
+
+impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
+    /// Installs a custom [`PinDriver`] (for example, a `hopak-host` netlink `@pinned` adapter or a test
+    /// spy) in place of [`NoopPinDriver`] (DESIGN.md section 6.4, ISSUES #97).
+    #[must_use]
+    pub fn with_pin_driver<D2: PinDriver>(self, pin: D2) -> Agent<C, P, D2> {
+        Agent {
+            dir: self.dir,
+            keys: self.keys,
+            ports: self.ports,
+            anchor: self.anchor,
+            join_anchor: self.join_anchor,
+            join_saved: self.join_saved,
+            enrolment: self.enrolment,
+            wall: self.wall,
+            random: self.random,
+            hpk0: self.hpk0,
+            state: self.state,
+            builder: self.builder,
+            own_record: self.own_record,
+            psks: self.psks,
+            psk_store: self.psk_store,
+            prepared: self.prepared,
+            cache: self.cache,
+            cache_file: self.cache_file,
+            cache_error: self.cache_error,
+            devices: self.devices,
+            netmap: self.netmap,
+            netmap_error: self.netmap_error,
+            apply_error: self.apply_error,
+            next_expiry: self.next_expiry,
+            rebuild_at: self.rebuild_at,
+            coord: self.coord,
+            upstream: self.upstream,
+            handover: self.handover,
+            handover_binding: self.handover_binding,
+            given_ifindex: self.given_ifindex,
+            control: self.control,
+            connector: self.connector,
+            origin: self.origin,
+            given_interfaces: self.given_interfaces,
+            seen: self.seen,
+            given_uplinks: self.given_uplinks,
+            uplinks: self.uplinks,
+            publishing: self.publishing,
+            listener_at: self.listener_at,
+            refused: self.refused,
+            refused_from: self.refused_from,
+            roster_from: self.roster_from,
+            resets: self.resets,
+            peers: self.peers,
+            path: self.path.with_pin(pin),
+            last_freshness: self.last_freshness,
+            metrics: self.metrics,
+            dns: self.dns,
+            tunnel: self.tunnel,
+        }
+    }
+
+    /// Attaches a stream of [`LocalNet`] network-change notifications (from a link monitor or test) to
+    /// drive [`hopak_core::path::Event::NetChanged`] (DESIGN.md section 6.8, ISSUES #97).
+    #[must_use]
+    pub fn with_net_changes(mut self, net_changes: mpsc::Receiver<LocalNet>) -> Self {
+        self.path.net_changes = Some(net_changes);
+        self.path.active = true;
+        self
+    }
+
+    /// Supplies synthetic `hpk0` [`PeerStats`] snapshots for driving `PathManager` ticks in tests without
+    /// kernel devices (ISSUES #97).
+    #[must_use]
+    pub fn with_path_stats(mut self, stats: watch::Receiver<Vec<PeerStats>>) -> Self {
+        self.path.given_stats = Some(stats);
+        self.path.active = true;
+        self
+    }
+
+    /// Attaches a bounded channel observing `PeerOp`s (`SetEndpoint`, `SetEndpointIf`, `SetKeepalive`)
+    /// emitted by `PathManager` (for tests without kernel devices).
+    #[must_use]
+    pub fn with_path_ops(mut self, ops: mpsc::Sender<PeerOp>) -> Self {
+        self.path.ops_sink = Some(ops);
+        self
     }
 
     /// Records the active [`TunnelSettings`] (`kernel` vs. `quinn`, supported protocols, dedicated
@@ -751,6 +877,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     #[must_use]
     pub fn with_wall_clock(mut self, clock: WallClock) -> Self {
         self.wall = clock;
+        self.path_reseed();
         self
     }
 
@@ -761,6 +888,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     #[must_use]
     pub fn with_random(mut self, random: Random) -> Self {
         self.random = random;
+        self.path_reseed();
         self
     }
 
@@ -776,6 +904,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     #[must_use]
     pub fn with_control_listener(mut self, addr: SocketAddrV6) -> Self {
         self.listener_at = ListenerAt::Given(addr);
+        self
+    }
+
+    /// Overrides the interface index read for `hpk0` when checking whether the control listener must be
+    /// re-bound and re-handed over (ISSUES #78), for tests without kernel devices.
+    #[must_use]
+    pub fn with_hpk0_index(mut self, index: watch::Receiver<Option<u32>>) -> Self {
+        self.given_ifindex = Some(index);
         self
     }
 
@@ -825,6 +961,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     ) -> Self {
         self.read_interfaces().await;
         self.refresh_record();
+        self.refresh_freshness();
         // A restored state may show the join over already, by the agent's clock.
         self.check_joined();
         self.save_join().await;
@@ -840,6 +977,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let mut watchdog_at = Instant::now();
         if *stop.borrow_and_update() {
             self.peers.stop_sessions();
+            self.path_stop().await;
             self.dns_stop().await;
             return self;
         }
@@ -859,6 +997,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 msg = next_msg(&mut self.coord.link) => Event::Link(msg),
                 event = self.control.next_event() => Event::Control(event),
                 event = self.peers.next_event() => Event::Peer(event),
+                event = self.path.next_event() => Event::Path(event),
+                () = next_ifindex(&mut self.given_ifindex) => Event::IfIndex,
                 event = self.dns.next_event() => Event::Dns(event),
                 () = tokio::time::sleep_until(wake) => Event::Timer,
             };
@@ -869,6 +1009,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 Event::Link(msg) => self.on_link(msg).await,
                 Event::Control(event) => self.on_control(event).await,
                 Event::Peer(event) => self.on_peer(event).await,
+                Event::Path(event) => self.on_path_event(event).await,
+                Event::IfIndex => self.try_hand_over().await,
                 Event::Dns(event) => self.on_dns(event),
                 Event::Timer => self.on_timer().await,
             }
@@ -882,6 +1024,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         }
         self.answer_status_waiters(true).await;
         self.peers.stop_sessions();
+        self.path_stop().await;
         self.dns_stop().await;
         tell(notifier.as_ref(), notify::STOPPING);
         self
@@ -902,12 +1045,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             .map(|wait| wait.until)
             .unwrap_or(self.rebuild_at);
         let peers = self.peers_wake().unwrap_or(self.rebuild_at);
+        let path = self.path_wake().unwrap_or(self.rebuild_at);
         let prepared = self.prepared.next_wake().unwrap_or(self.rebuild_at);
         self.rebuild_at
             .min(coord)
             .min(control)
             .min(status)
             .min(peers)
+            .min(path)
             .min(prepared)
     }
 
@@ -926,6 +1071,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         }
         self.control_timer(now).await;
         self.peers_timer(now).await;
+        self.path_timer(now).await;
         for expired in self.prepared.expire(now) {
             if expired.timed_out {
                 tracing::info!(device = %expired.name, "prepared device forgotten: its wait ran out");
@@ -936,10 +1082,17 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         if now >= self.rebuild_at {
             self.save_join().await;
             self.read_interfaces().await;
-            if self.refresh_record() {
+            let record_changed = self.refresh_record();
+            let freshness_changed = self.refresh_freshness();
+            if record_changed || freshness_changed {
                 self.persist().await;
-                self.hello().await;
-                self.control.dirty = true;
+                if record_changed {
+                    self.hello().await;
+                    self.control.dirty = true;
+                }
+                if freshness_changed {
+                    self.publish_local_freshness().await;
+                }
                 self.peers_changed();
             }
             self.reconcile(true).await;
@@ -954,9 +1107,11 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 self.coord.link = Some(link);
                 self.coord.asked.clear();
                 self.coord.hello_sent = None;
+                self.coord.published_freshness = None;
                 self.coord.connected_at = Some(self.wall());
                 self.coord.backoff = coord::MIN_BACKOFF;
                 self.handover.on_new_stream();
+                self.handover_binding = None;
                 tracing::info!(socket = %self.coord.path.display(), "connected to the coordinator");
                 self.hello().await;
                 self.try_hand_over().await;
@@ -970,12 +1125,24 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     /// devices that succeeded. An agent without devices configures no address and hands nothing over,
     /// unless it was given an address ([`Self::with_control_listener`]).
     async fn try_hand_over(&mut self) {
-        if self.upstream != Upstream::Local || !self.handover.is_due() || self.coord.link.is_none() {
+        if self.upstream != Upstream::Local || self.coord.link.is_none() {
             return;
         }
         let Some((addr, device)) = self.listener_address() else {
             return;
         };
+        let ifindex = self.hpk0_index(device);
+        let current = ListenerBinding { addr, ifindex };
+        if self.handover.recheck_binding(&mut self.handover_binding, current) {
+            tracing::warn!(
+                %addr,
+                ifindex = ?current.ifindex,
+                "hpk0 interface index changed: re-binding and re-handing over the control listener"
+            );
+        }
+        if !self.handover.is_due() {
+            return;
+        }
         let bound = handover::bind(addr, device);
         let was = self.handover;
         self.handover = HandOver::after_bind(&bound);
@@ -987,6 +1154,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 match link.send_listener(listener).await {
                     Ok(()) => {
                         self.coord.last_sent = Instant::now();
+                        self.handover_binding = Some(current);
                         self.ask(Asked::Listener);
                         tracing::info!(%addr, "control listener handed to the coordinator");
                     }
@@ -998,6 +1166,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 self.handover = HandOver::in_use(holder);
                 match holder {
                     Holder::Own => {
+                        self.handover_binding = Some(current);
                         tracing::info!(%addr, "the coordinator holds the control listener already");
                     }
                     Holder::Other { .. } if self.handover != was => tracing::error!(
@@ -1024,6 +1193,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 "control listener not bound; tried again at the next stream to the coordinator"
             ),
         }
+    }
+
+    /// Reads `hpk0`'s current interface index for listener binding checks (ISSUES #78).
+    fn hpk0_index(&self, device: Option<&'static str>) -> Option<u32> {
+        if let Some(given) = &self.given_ifindex {
+            return *given.borrow();
+        }
+        device.and_then(crate::peers::interface_index)
     }
 
     /// Where the control listener is bound now, and to which device: the app address on `hpk0` once an
@@ -1103,6 +1280,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self.coord.heads_at = None;
         self.coord.asked.clear();
         self.coord.hello_sent = None;
+        self.coord.published_freshness = None;
         let backoff = self.coord.backoff;
         self.coord.retry_at = Instant::now() + backoff + jitter(&self.random, backoff / 4);
         self.coord.backoff = backoff.saturating_mul(2).min(coord::MAX_BACKOFF);
@@ -1230,6 +1408,37 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         {
             self.ask(Asked::Record);
         }
+        self.publish_local_freshness().await;
+    }
+
+    /// Publishes this node's own witness [`FreshnessStmt`](hopak_proto::FreshnessStmt) to the local
+    /// coordinator when it has not yet been sent on this stream (DESIGN.md section 10.3).
+    async fn publish_local_freshness(&mut self) {
+        if self.coord.link.is_none() || self.coord.heads.is_none() {
+            return;
+        }
+        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+            return;
+        };
+        let Some(stmt) = freshness::own_statement(state, anchor.node) else {
+            return;
+        };
+        let (serial, time) = (stmt.object().serial(), stmt.object().time());
+        if self.coord.published_freshness == Some((serial, time)) {
+            return;
+        }
+        let update = wire::Update {
+            freshness: vec![stmt.to_wire()],
+            ..wire::Update::default()
+        };
+        if self.send(Msg::Update(update)).await {
+            self.coord.published_freshness = Some((serial, time));
+            tracing::info!(
+                serial = serial.get(),
+                time = time.as_secs(),
+                "witness freshness statement published to local coordinator"
+            );
+        }
     }
 
     /// Applies signed objects through the trust rules, and everything that follows from a change: the same
@@ -1354,6 +1563,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         // addresses at once.
         self.read_interfaces().await;
         self.refresh_record();
+        self.refresh_freshness();
         self.drop_tombstoned_psks().await;
         // A roster entry may take a device prepared here (section 9.1, shape 2), which the reconcile below
         // then installs.
@@ -1368,9 +1578,88 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         // A roster may move the coordinator role, and a record the coordinator host's key.
         self.follow_upstream();
         self.hello().await;
+        self.publish_local_freshness().await;
         self.control.dirty = true;
         // The sync sessions see the new state, and a new head goes to the live peers at once (section 4.6).
         self.peers_changed();
+    }
+
+    /// Signs and applies a witness [`FreshnessStmt`](hopak_proto::FreshnessStmt) if this node holds the
+    /// `WITNESS` role and either holds no statement for the current roster or an hour has elapsed since the
+    /// last one (DESIGN.md section 10.3). Returns `true` when the state changed.
+    fn refresh_freshness(&mut self) -> bool {
+        let now = self.wall();
+        let (Some(state), Some(anchor)) = (self.state.as_mut(), self.anchor) else {
+            return false;
+        };
+        if !self.cache.is_accepting() || !freshness::needs_new(state, anchor.node, now) {
+            return false;
+        }
+        let (Some(serial), Some(hash)) = (state.serial(), state.hash()) else {
+            return false;
+        };
+        let signed = match freshness::sign(&self.keys, anchor.mesh, serial, hash, now) {
+            Ok(signed) => signed,
+            Err(error) => {
+                tracing::error!(error = %chain(&error), "witness freshness statement not signed");
+                return false;
+            }
+        };
+        match state.apply_freshness(signed) {
+            Ok(applied) => {
+                if applied.is_changed() {
+                    tracing::info!(
+                        node = %anchor.node,
+                        serial = serial.get(),
+                        time = now.as_secs(),
+                        "witness freshness statement signed"
+                    );
+                }
+                applied.is_changed()
+            }
+            Err(rejection) => {
+                tracing::error!(
+                    error = %chain(&rejection),
+                    "own witness freshness statement refused"
+                );
+                false
+            }
+        }
+    }
+
+    /// Logs transitions between `Fresh`, `Stale`, and `CutDown` once per transition (DESIGN.md §10.3).
+    fn note_freshness_verdict(&mut self, now: WallTime) {
+        let current = self.state.as_ref().and_then(|state| state.freshness(now));
+        let verdict = current.map(|f| f.verdict);
+        if verdict == self.last_freshness {
+            return;
+        }
+        let previous = self.last_freshness;
+        self.last_freshness = verdict;
+        let Some(fresh) = current else {
+            return;
+        };
+        match fresh.verdict {
+            FreshnessVerdict::Fresh if previous.is_some() => tracing::info!(
+                mode = freshness::mode_label(fresh.mode),
+                witnesses = fresh.witnesses,
+                quorum = fresh.quorum,
+                "roster freshness restored"
+            ),
+            FreshnessVerdict::Fresh => {}
+            FreshnessVerdict::Stale => tracing::warn!(
+                mode = freshness::mode_label(fresh.mode),
+                witnesses = fresh.witnesses,
+                quorum = fresh.quorum,
+                "roster is stale (warn mode): keeping existing peers"
+            ),
+            FreshnessVerdict::CutDown => tracing::warn!(
+                mode = freshness::mode_label(fresh.mode),
+                witnesses = fresh.witnesses,
+                quorum = fresh.quorum,
+                "roster is stale (enforce mode): cutting down to relays and coordinator host"
+            ),
+        }
     }
 
     /// Takes the node's own record into the state when the roster lists the node and its record is missing,
@@ -1460,11 +1749,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         (published.unwrap_or_default(), Duration::ZERO)
     }
 
-    /// Reads the host's interface addresses through the host adapter, on a node that publishes, unless the
-    /// caller gave them ([`Self::with_interface_addresses`]), and notes when the set of local endpoints
-    /// they give last changed. A scan that fails leaves what the last one found.
+    /// Reads the host's interface addresses through the host adapter, on a node that publishes or drives
+    /// devices (for `PathManager` local candidates), unless the caller gave them
+    /// ([`Self::with_interface_addresses`]), and notes when the set of local endpoints they give last
+    /// changed. A scan that fails leaves what the last one found.
     async fn read_interfaces(&mut self) {
-        if !self.publishes() {
+        let publishes = self.publishes();
+        let feed_path = self.devices.is_some();
+        if !publishes && !feed_path {
             return;
         }
         let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor) else {
@@ -1485,12 +1777,17 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             },
             (None, None) => return,
         };
-        let endpoints = endpoints::local_endpoints(plan, &found, self.active_mesh_port());
-        if self.seen.as_ref().is_none_or(|seen| seen.endpoints != endpoints) {
-            self.seen = Some(Seen {
-                endpoints,
-                since: Instant::now(),
-            });
+        if publishes {
+            let endpoints = endpoints::local_endpoints(plan, &found, self.active_mesh_port());
+            if self.seen.as_ref().is_none_or(|seen| seen.endpoints != endpoints) {
+                self.seen = Some(Seen {
+                    endpoints,
+                    since: Instant::now(),
+                });
+            }
+        }
+        if feed_path {
+            self.path_from_interfaces(&found).await;
         }
     }
 
@@ -1584,18 +1881,31 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self.resets.note(resets, now);
     }
 
-    /// Rebuilds the netmap and brings the devices to it. A newcomer, which has no netmap, gets the bootstrap
-    /// tunnel instead (DESIGN.md section 3.4); a member that holds no record of the coordinator host keeps
-    /// the bootstrap peer beside its netmap until its join is over (ISSUES #43); after a failed join `hpk0`
-    /// goes back to the mesh key, without peers, and the host holds nothing of the agent's.
-    async fn build_and_apply(&mut self, snapshot: bool) {
+    /// Resets `rebuild_at` to the earliest scheduled rebuild: periodic interval, next witness freshness
+    /// signature, or pending enrolment deadline.
+    fn schedule_rebuild(&mut self, now: WallTime) {
         self.rebuild_at = Instant::now() + REBUILD_INTERVAL;
-        let now = self.wall();
+        self.note_freshness_verdict(now);
+        // A witness wakes promptly when its hourly freshness statement is due (DESIGN.md section 10.3).
+        if let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor)
+            && let Some(due) = freshness::next_due(state, anchor.node)
+        {
+            self.rebuild_at = self.rebuild_at.min(instant_at(due, now));
+        }
         // A join that runs is looked at again at its deadline, and at the end of its last call (DESIGN.md
         // section 3.4), within a second.
         if let Some(at) = self.enrolment.as_ref().and_then(Enrolment::deadline_check_at) {
             self.rebuild_at = self.rebuild_at.min(instant_at(at, now));
         }
+    }
+
+    /// Rebuilds the netmap and brings the devices to it. A newcomer, which has no netmap, gets the bootstrap
+    /// tunnel instead (DESIGN.md section 3.4); a member that holds no record of the coordinator host keeps
+    /// the bootstrap peer beside its netmap until its join is over (ISSUES #43); after a failed join `hpk0`
+    /// goes back to the mesh key, without peers, and the host holds nothing of the agent's.
+    async fn build_and_apply(&mut self, snapshot: bool) {
+        let now = self.wall();
+        self.schedule_rebuild(now);
         let bootstrap = self.bootstrap();
         let (Some(state), Some(builder)) = (self.state.as_ref(), self.builder.as_mut()) else {
             return;
@@ -1620,10 +1930,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                         base
                     }
                 });
+                // Feed the new netmap to `PathManager` before applying ops so `initial_endpoint` is ready.
+                let path_actions = self.path_on_netmap(&netmap);
+                let initial_endpoints = self.path_initial_endpoints(&netmap);
                 let uplinks = self.read_uplinks(&netmap).await;
                 let beside = Beside {
                     bootstrap: bootstrap.as_ref(),
                     uplinks: uplinks.as_deref(),
+                    initial_endpoints: Some(&initial_endpoints),
                 };
                 if let (Some(devices), Some(params)) = (self.devices.as_mut(), params) {
                     let outcome = devices
@@ -1656,6 +1970,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                         }
                     }
                 }
+                self.path_execute(path_actions).await;
             }
             // A newcomer: before its first roster, and while the roster lists it as an invite.
             Err(error @ (NetmapError::NoRoster | NetmapError::NotAMember { .. })) if bootstrap.is_some() => {
@@ -1693,6 +2008,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self.uplinks = None;
         self.netmap_error = Some(error);
         self.hpk0 = Hpk0::Unknown;
+        self.path_stop().await;
         if let Some(devices) = self.devices.as_mut() {
             if let Err(error) = devices.empty().await {
                 let text = chain(&error).to_string();
@@ -2106,7 +2422,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                         .map(Verified::to_wire)
                         .collect(),
                     records: state.records().map(Verified::to_wire).collect(),
-                    freshness: Vec::new(),
+                    freshness: state.statements().map(Verified::to_wire).collect(),
                     presence: None,
                     server_time: 0,
                 },
@@ -2355,6 +2671,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             },
             roster_from: self.roster_from,
             gossip: self.gossip_view(),
+            paths: self.paths_view(),
             next_expiry: self.next_expiry,
             now: self.wall(),
             metrics: &self.metrics,
@@ -2367,7 +2684,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     }
 }
 
-impl<C: Connector, P: PeerNet> Agent<C, P> {
+impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
     /// What `status` shows of the coordinator: the stream of this host's agent socket, the TCP control
     /// stream, or why there is none.
     fn coord_view(&self) -> status::CoordView<'_> {
@@ -2450,6 +2767,18 @@ async fn next_msg(link: &mut Option<CoordLink>) -> Result<Msg, LinkError> {
     match link {
         Some(link) => link.next().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Wakes when a caller-supplied `hpk0` interface index changes, or pends forever when none is given.
+async fn next_ifindex(rx: &mut Option<watch::Receiver<Option<u32>>>) {
+    match rx {
+        Some(receiver) => {
+            if receiver.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 

@@ -15,12 +15,13 @@ use crate::control::Connector;
 use crate::error::JoinError;
 use crate::join::{self, Enrolment, Expiry, InviteKeys, KeyInUse, Next};
 use crate::listen::notice;
+use crate::path::PinDriver;
 use crate::peers::PeerNet;
 use crate::record;
 use crate::state::{JoinAnchor, JoinProgress, NodeKeys};
 use crate::upstream::{self, RemoteTarget};
 
-impl<C: Connector, P: PeerNet> Agent<C, P> {
+impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
     /// `LocalJoin` (DESIGN.md sections 3.4 and 13.6, decision-log row 106): checks the token, makes the
     /// node's keys, writes them and the join file, and starts the enrolment. The answer is
     /// `LocalJoinStarted` with the new identity key, or a `Notice` of code 0 that holds nothing of the

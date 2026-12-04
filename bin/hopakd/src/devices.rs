@@ -35,7 +35,8 @@
 //! bootstrap peer is never kept again. A join that fails brings `hpk0` back to the mesh key, without peers,
 //! and takes the tunnel's address, route and filter away ([`Devices::retire_bootstrap`]).
 
-use std::net::IpAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use hopak_core::{
@@ -201,6 +202,28 @@ impl GatewayBackend {
             Self::Quinn(_) => BackendKind::Quinn,
         }
     }
+
+    /// Tears down an active userspace gateway device when the node loses the gateway role (ISSUES #55).
+    ///
+    /// For the kernel backend all spoke peers have already been removed via [`Slot::empty`]; for the QUIC
+    /// backend this closes the active endpoint, UDP socket, and TUN descriptor cleanly.
+    #[cfg(feature = "backend-quinn")]
+    async fn teardown(&mut self) {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => {}
+            Self::Quinn(inner) => inner.close().await,
+        }
+    }
+
+    /// Tears down an active gateway device when the node loses the gateway role (ISSUES #55).
+    ///
+    /// For the kernel-only build all spoke peers have already been removed via [`Slot::empty`].
+    #[cfg(not(feature = "backend-quinn"))]
+    fn teardown(&mut self) -> impl Future<Output = ()> {
+        let _ = self;
+        std::future::ready(())
+    }
 }
 
 impl WgBackend for GatewayBackend {
@@ -255,6 +278,17 @@ struct Slot<B> {
     kept: Option<WgPublicKey>,
 }
 
+/// Parameters for bringing one [`Slot`] to a netmap.
+struct SlotApply<'a> {
+    netmap: &'a Arc<Netmap>,
+    key: &'a WgSecretKey,
+    port: u16,
+    snapshot: bool,
+    keep: Option<&'a BootstrapPeer>,
+    initial_endpoints: Option<&'a BTreeMap<WgPublicKey, SocketAddr>>,
+    quic_port_remap: Option<(u16, u16)>,
+}
+
 impl<B: WgBackend> Slot<B> {
     fn new(device: DeviceId, backend: B) -> Self {
         Self {
@@ -274,18 +308,8 @@ impl<B: WgBackend> Slot<B> {
     /// (`NoDevice` from every snapshot) comes back at the next retry instead of failing until the agent
     /// restarts. One deleted and made again between two calls has another interface index, and is
     /// configured and read again.
-    async fn apply(
-        &mut self,
-        netmap: &Arc<Netmap>,
-        key: &WgSecretKey,
-        port: u16,
-        snapshot: bool,
-        keep: Option<&BootstrapPeer>,
-        quic_port_remap: Option<(u16, u16)>,
-    ) -> Result<usize, WgError> {
-        let applied = self
-            .try_apply(netmap, key, port, snapshot, keep, quic_port_remap)
-            .await;
+    async fn apply(&mut self, req: SlotApply<'_>) -> Result<usize, WgError> {
+        let applied = self.try_apply(req).await;
         if applied.is_err() {
             self.configured = None;
             self.kept = None;
@@ -345,17 +369,32 @@ impl<B: WgBackend> Slot<B> {
         self.sync = DeviceSync::new(self.sync.device());
     }
 
-    async fn try_apply(
-        &mut self,
-        netmap: &Arc<Netmap>,
-        key: &WgSecretKey,
-        port: u16,
-        snapshot: bool,
-        keep: Option<&BootstrapPeer>,
-        quic_port_remap: Option<(u16, u16)>,
-    ) -> Result<usize, WgError> {
+    async fn try_apply(&mut self, req: SlotApply<'_>) -> Result<usize, WgError> {
+        let SlotApply {
+            netmap,
+            key,
+            port,
+            snapshot,
+            keep,
+            initial_endpoints,
+            quic_port_remap,
+        } = req;
         let device = self.sync.device();
         let Some(spec) = netmap.device(device) else {
+            // ISSUES #55: When a member loses the gateway role, empty `hpk-gw0` so spoke sessions are
+            // removed instead of staying active on the former gateway device.
+            if device == DeviceId::Gateway {
+                let removed = self.empty().await?;
+                self.configured = None;
+                if removed > 0 {
+                    tracing::info!(
+                        device = device.interface(),
+                        removed,
+                        "gateway role lost: spoke peers removed"
+                    );
+                }
+                return Ok(removed);
+            }
             return Ok(0);
         };
         self.configure(key, port, spec.mtu()).await?;
@@ -375,6 +414,9 @@ impl<B: WgBackend> Slot<B> {
             self.sync.ops(netmap, Some(&self.live)).unwrap_or_default()
         };
         if device == DeviceId::Mesh {
+            if let Some(initial) = initial_endpoints {
+                fill_path_endpoints(initial, &mut ops);
+            }
             endpoints::fill_first_endpoints(netmap, &mut ops);
             if let Some((wg_port, quic_port)) = quic_port_remap {
                 remap_initial_endpoint_port(&mut ops, wg_port, quic_port);
@@ -501,6 +543,23 @@ impl<B: WgBackend> Slot<B> {
     }
 }
 
+/// Patches creating `PeerOp::Upsert` operations that lack an `initial_endpoint` with the endpoint chosen
+/// by [`hopak_core::path::PathManager::initial_endpoint`] (DESIGN.md section 6.1, case a).
+fn fill_path_endpoints(endpoints: &BTreeMap<WgPublicKey, SocketAddr>, ops: &mut [PeerOp]) {
+    for op in ops {
+        if let PeerOp::Upsert {
+            key,
+            initial_endpoint,
+            ..
+        } = op
+            && initial_endpoint.is_none()
+            && let Some(endpoint) = endpoints.get(key)
+        {
+            *initial_endpoint = Some(*endpoint);
+        }
+    }
+}
+
 /// When `hpk0` runs `QuinnBackend` on a dedicated `quic_port` separate from `wg_port`, remaps initial
 /// peer endpoints still carrying the default WireGuard `wg_port` (e.g. from cached WireGuard records or
 /// static roster entries) to `quic_port` so peers switching protocols reach the QUIC UDP socket immediately.
@@ -606,6 +665,9 @@ pub(crate) struct Beside<'a> {
     /// (DESIGN.md section 9.2, decision-log row 138); `None` while they are not known, as before the first
     /// reading of the default route succeeded, and the host then keeps the flags it owns as they are.
     pub(crate) uplinks: Option<&'a [IfName]>,
+    /// Initial endpoints chosen by `PathManager::initial_endpoint` for creating `Upsert`s on `hpk0`
+    /// (DESIGN.md section 6.1, case a; ISSUES #97).
+    pub(crate) initial_endpoints: Option<&'a BTreeMap<WgPublicKey, SocketAddr>>,
 }
 
 impl Default for Beside<'_> {
@@ -613,6 +675,7 @@ impl Default for Beside<'_> {
         Self {
             bootstrap: None,
             uplinks: Some(&[]),
+            initial_endpoints: None,
         }
     }
 }
@@ -780,22 +843,34 @@ impl Devices {
             (mesh_kind == BackendKind::Quinn && ports.wg != ports.quic).then_some((ports.wg, ports.quic));
         let mesh = self
             .mesh
-            .apply(
+            .apply(SlotApply {
                 netmap,
-                &keys.mesh,
-                mesh_port,
+                key: &keys.mesh,
+                port: mesh_port,
                 snapshot,
-                keep.map(|plan| &plan.peer),
+                keep: keep.map(|plan| &plan.peer),
+                initial_endpoints: beside.initial_endpoints,
                 quic_port_remap,
-            )
+            })
             .await;
         let between = tokio::time::Instant::now();
         self.took.mesh = Some(between.saturating_duration_since(started));
         let gw_port = ports.gateway_port(self.gateway.backend.kind());
         let gateway = self
             .gateway
-            .apply(netmap, &keys.gateway, gw_port, snapshot, None, None)
+            .apply(SlotApply {
+                netmap,
+                key: &keys.gateway,
+                port: gw_port,
+                snapshot,
+                keep: None,
+                initial_endpoints: None,
+                quic_port_remap: None,
+            })
             .await;
+        if netmap.gateway().is_none() && gateway.is_ok() {
+            self.gateway.backend.teardown().await;
+        }
         let host_started = tokio::time::Instant::now();
         self.took.gateway = Some(host_started.saturating_duration_since(between));
         let failed = |device| move |source| DeviceError::Device { device, source };
@@ -873,13 +948,21 @@ impl Devices {
                 device: DeviceId::Mesh,
                 source,
             })?;
+        // ISSUES #55: `withdraw` removes table `inet hopak`, so empty `hpk-gw0` as well so no spoke
+        // left from an earlier membership remains active without a forward chain.
+        let gw_removed = self.gateway.empty().await.map_err(|source| DeviceError::Device {
+            device: DeviceId::Gateway,
+            source,
+        })?;
+        self.gateway.configured = None;
+        self.gateway.backend.teardown().await;
         let report = self
             .host
             .withdraw()
             .await
             .map_err(|source| DeviceError::Host { source })?;
         Ok(Applied {
-            ops: [removed, 0],
+            ops: [removed, gw_removed],
             host_changed: !report.is_empty(),
         })
     }
@@ -941,8 +1024,8 @@ impl Devices {
         self.host.clear_uplinks().await;
     }
 
-    /// A fresh snapshot of `hpk0` alone, for the gossip's reading of which sessions are live (DESIGN.md
-    /// section 10.3).
+    /// A fresh snapshot of `hpk0` alone, for the gossip's reading of which sessions are live and for the
+    /// path manager's ticks (DESIGN.md sections 6.6 and 10.3).
     ///
     /// # Errors
     ///
@@ -951,6 +1034,19 @@ impl Devices {
         let live = self.mesh.backend.snapshot().await?;
         self.mesh.live.clone_from(&live);
         Ok(live)
+    }
+
+    /// Applies path-manager operations (`SetEndpoint`, `SetEndpointIf`, `SetKeepalive`) directly to `hpk0`
+    /// without disturbing `DeviceSync` (DESIGN.md section 6.1, ISSUES #97).
+    ///
+    /// # Errors
+    ///
+    /// The backend's, when `hpk0` refuses an operation.
+    pub(crate) async fn apply_mesh_ops(&mut self, ops: &[PeerOp]) -> Result<(), WgError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.mesh.backend.apply(ops).await
     }
 
     /// Fresh snapshots of both devices, for `status`: `hpk0`'s, then `hpk-gw0`'s.
@@ -969,8 +1065,6 @@ async fn snapshot_slot<B: WgBackend>(slot: &mut Slot<B>) -> Result<Vec<PeerStats
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::BTreeMap;
-
     use hopak_core::{IpNet, build_netmap};
     use hopak_host::BootstrapHost;
     use hopak_proto::signed::encode_payload;
@@ -1257,6 +1351,161 @@ pub(crate) mod tests {
         assert_eq!(allowed_ips, &[plan.peer.allowed]);
         assert_eq!((*keepalive_s, *initial_endpoint), (25, plan.peer.endpoint));
         assert_eq!(keys(&bootstrap_ops(&plan, &[])), [(false, plan.peer.key)]);
+    }
+
+    /// In-memory `WgBackend` for testing `Slot<B>` gateway role loss without kernel devices (ISSUES #55).
+    #[derive(Debug, Default)]
+    struct FakeBackend {
+        exists: bool,
+        peers: BTreeMap<WgPublicKey, Option<SocketAddr>>,
+        configures: usize,
+        removes: Vec<WgPublicKey>,
+    }
+
+    impl WgBackend for FakeBackend {
+        fn caps(&self) -> BackendCaps {
+            BackendCaps {
+                survives_agent_restart: true,
+                poll_only: true,
+            }
+        }
+
+        fn configure(&mut self, _dev: &DeviceSpec) -> impl Future<Output = Result<(), WgError>> {
+            self.exists = true;
+            self.configures += 1;
+            std::future::ready(Ok(()))
+        }
+
+        fn apply(&mut self, ops: &[PeerOp]) -> impl Future<Output = Result<(), WgError>> {
+            for op in ops {
+                match op {
+                    PeerOp::Upsert {
+                        key,
+                        initial_endpoint,
+                        ..
+                    } => {
+                        self.peers.entry(*key).or_insert(*initial_endpoint);
+                    }
+                    PeerOp::Remove { key } => {
+                        self.peers.remove(key);
+                        self.removes.push(*key);
+                    }
+                    PeerOp::SetEndpoint { key, endpoint } => {
+                        if let Some(slot) = self.peers.get_mut(key) {
+                            *slot = Some(*endpoint);
+                        }
+                    }
+                    PeerOp::SetEndpointIf {
+                        key,
+                        expect,
+                        endpoint,
+                    } => {
+                        if let Some(slot) = self.peers.get_mut(key)
+                            && *slot == Some(*expect)
+                        {
+                            *slot = Some(*endpoint);
+                        }
+                    }
+                    PeerOp::SetKeepalive { .. } => {}
+                }
+            }
+            std::future::ready(Ok(()))
+        }
+
+        fn snapshot(&mut self) -> impl Future<Output = Result<Vec<PeerStats>, WgError>> {
+            if !self.exists {
+                return std::future::ready(Err(WgError::NoDevice));
+            }
+            std::future::ready(Ok(self
+                .peers
+                .iter()
+                .map(|(key, endpoint)| PeerStats {
+                    key: *key,
+                    endpoint: *endpoint,
+                    handshake_age: None,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                })
+                .collect()))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn losing_the_gateway_role_empties_hpk_gw0_and_removes_all_spokes() {
+        // ISSUES #55: when a member loses `Roles::GATEWAY`, `hpk-gw0` must have all spoke peers removed
+        // and its configured state cleared instead of staying active.
+        let gw_key = WgSecretKey::from_bytes(&[0xC2; 32]);
+        let with_gw = Arc::new(hub_with_a_spoke(false));
+        assert!(with_gw.gateway().is_some());
+        let spoke_key = mesh_key(20);
+
+        let mut slot = Slot::new(DeviceId::Gateway, FakeBackend::default());
+        let gw_req = |netmap, snapshot| SlotApply {
+            netmap,
+            key: &gw_key,
+            port: 51_820,
+            snapshot,
+            keep: None,
+            initial_endpoints: None,
+            quic_port_remap: None,
+        };
+        let applied = slot.apply(gw_req(&with_gw, true)).await.unwrap();
+        assert_eq!(applied, 1, "one spoke peer installed");
+        assert!(slot.backend.peers.contains_key(&spoke_key));
+
+        // Now node 1 loses the GATEWAY role in a new roster -> netmap has no gateway device.
+        let mut without_gw_state = empty();
+        apply_roster(
+            &mut without_gw_state,
+            3,
+            &[(1, Roles::COORDINATOR | Roles::RELAY, &[])],
+        );
+        apply_record(&mut without_gw_state, 1, &[]);
+        let without_gw = Arc::new(netmap(&without_gw_state, 1));
+        assert!(without_gw.gateway().is_none());
+
+        let removed = slot.apply(gw_req(&without_gw, false)).await.unwrap();
+        assert_eq!(removed, 1, "spoke peer removed when gateway role lost");
+        assert!(slot.backend.peers.is_empty(), "hpk-gw0 holds no spokes");
+        assert_eq!(slot.backend.removes, vec![spoke_key]);
+        assert_eq!(slot.configured, None);
+        assert_eq!(slot.live, []);
+
+        // A second apply without the gateway role is a clean no-op.
+        let again = slot.apply(gw_req(&without_gw, false)).await.unwrap();
+        assert_eq!(again, 0);
+
+        // Regaining the gateway role re-configures hpk-gw0 and re-installs the spoke cleanly.
+        let reinstalled = slot.apply(gw_req(&with_gw, false)).await.unwrap();
+        assert_eq!(reinstalled, 1);
+        assert!(slot.backend.peers.contains_key(&spoke_key));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_gateway_role_when_hpk_gw0_does_not_exist_is_a_clean_noop() {
+        let gw_key = WgSecretKey::from_bytes(&[0xC2; 32]);
+        let mut state = empty();
+        apply_roster(&mut state, 1, &[(1, Roles::COORDINATOR, &[])]);
+        apply_record(&mut state, 1, &[]);
+        let without_gw = Arc::new(netmap(&state, 1));
+        assert!(without_gw.gateway().is_none());
+
+        let mut slot = Slot::new(DeviceId::Gateway, FakeBackend::default());
+        assert!(!slot.backend.exists);
+        let ops = slot
+            .apply(SlotApply {
+                netmap: &without_gw,
+                key: &gw_key,
+                port: 51_820,
+                snapshot: true,
+                keep: None,
+                initial_endpoints: None,
+                quic_port_remap: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ops, 0);
+        assert!(!slot.backend.exists, "hpk-gw0 was never created");
     }
 
     pub(crate) mod netns {
@@ -1668,6 +1917,7 @@ pub(crate) mod tests {
                 let beside = Beside {
                     bootstrap: None,
                     uplinks: Some(&up0),
+                    initial_endpoints: None,
                 };
                 let (ports, params) = (Ports::default(), FilterParams::default());
                 let applied = devices

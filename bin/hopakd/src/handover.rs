@@ -191,6 +191,16 @@ pub(crate) async fn holder_of(addr: SocketAddrV6) -> Holder {
     Holder::Unseen
 }
 
+/// Where the control listener was bound and handed over (ISSUES #78): if `hpk0` is deleted and recreated
+/// with a new interface index, or the listener's address/port changes, the hand-over becomes due again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ListenerBinding {
+    /// The bound IPv6 address and port.
+    pub(crate) addr: SocketAddrV6,
+    /// `hpk0`'s interface index when bound, if bound to a device.
+    pub(crate) ifindex: Option<u32>,
+}
+
 /// Where the hand-over stands on the current stream to the coordinator, for the driver and for `status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandOver {
@@ -220,6 +230,24 @@ impl HandOver {
     /// coordinator that restarted holds no listener, and one that holds one says so by `EADDRINUSE`.
     pub(crate) fn on_new_stream(&mut self) {
         *self = Self::Pending;
+    }
+
+    /// Checks whether `prev`, the binding under which the listener was last handed over or found held, still
+    /// matches `current`. When `hpk0`'s interface index or listener address changed (ISSUES #78), clears
+    /// `prev`, marks the hand-over [`Self::Pending`] so the agent re-binds and re-hands over the listener,
+    /// and returns `true`.
+    pub(crate) fn recheck_binding(
+        &mut self,
+        prev: &mut Option<ListenerBinding>,
+        current: ListenerBinding,
+    ) -> bool {
+        if prev.is_some_and(|recorded| recorded != current) {
+            *prev = None;
+            *self = Self::Pending;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether the agent should try now: the hand-over is pending on this stream, or someone other than the
@@ -450,6 +478,45 @@ mod tests {
         let mut sent = HandOver::Sent;
         sent.answered(false);
         assert_eq!(sent, HandOver::Refused);
+    }
+
+    #[test]
+    fn a_changed_hpk0_index_or_address_makes_the_hand_over_due_again() {
+        // ISSUES #78: when hpk0 is deleted and recreated with a new interface index, a previously
+        // Taken or Held hand-over becomes Pending again so the agent re-binds and re-hands over.
+        let addr = SocketAddrV6::new("fd12:3456:789a::1".parse().unwrap(), 8765, 0, 0);
+        let other_port = SocketAddrV6::new("fd12:3456:789a::1".parse().unwrap(), 8766, 0, 0);
+        let first = ListenerBinding {
+            addr,
+            ifindex: Some(4),
+        };
+        let recreated = ListenerBinding {
+            addr,
+            ifindex: Some(5),
+        };
+        let moved_port = ListenerBinding {
+            addr: other_port,
+            ifindex: Some(4),
+        };
+
+        for initial in [HandOver::Taken, HandOver::Held] {
+            let mut state = initial;
+            let mut prev = Some(first);
+            assert!(!state.recheck_binding(&mut prev, first), "unchanged binding");
+            assert_eq!(state, initial);
+            assert_eq!(prev, Some(first));
+
+            assert!(state.recheck_binding(&mut prev, recreated), "ifindex changed");
+            assert_eq!(state, HandOver::Pending);
+            assert!(state.is_due());
+            assert_eq!(prev, None);
+
+            let mut state = initial;
+            let mut prev = Some(first);
+            assert!(state.recheck_binding(&mut prev, moved_port), "port changed");
+            assert_eq!(state, HandOver::Pending);
+            assert_eq!(prev, None);
+        }
     }
 
     proptest! {

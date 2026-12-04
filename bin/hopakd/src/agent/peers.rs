@@ -39,6 +39,7 @@ use super::{Agent, Hpk0, Origin, RETRY_AFTER_FAILURE};
 use crate::control::{Connector, mono};
 use crate::error::SyncError;
 use crate::handover::{self, Holder};
+use crate::path::PinDriver;
 use crate::peer_sync::{self, Channel, Dir, SessionKey, Signer, Signers, SyncEvent, Taken};
 use crate::peers::{self as transport, InBandSocket, PeerNet, SyncListener, SyncTarget};
 use crate::record;
@@ -245,7 +246,7 @@ fn holder_text(holder: Holder, proto: Proto) -> String {
 const UNSEEN_TCP: &str = "no listening socket in the kernel's table: one bound without listening, a \
                           connected one bound to the port, one closed since, or the table could not be read";
 
-impl<C: Connector, P: PeerNet> Agent<C, P> {
+impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
     // ----- binding -----
 
     /// After every rebuild: binds or rebinds the peer sockets as the netmap and the devices now say, and
@@ -530,7 +531,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     }
 
     /// Sends one datagram to `to`'s app address and port 8766.
-    fn send_in_band(&mut self, to: NodeId, msg: &InBand) {
+    pub(super) fn send_in_band(&mut self, to: NodeId, msg: &InBand) {
         let (Some(anchor), Some((socket, _))) = (self.anchor, self.peers.in_band.as_ref()) else {
             return;
         };
@@ -542,10 +543,12 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let at = SocketAddrV6::new(Ula::from_mesh_id(&anchor.mesh).app(to), inband::PORT, 0, 0);
         match socket.send_to(&datagram, at) {
             Ok(()) => {
-                self.peers.counters.heads_sent = self.peers.counters.heads_sent.saturating_add(1);
                 if let InBand::Head { serial, .. } = msg {
+                    self.peers.counters.heads_sent = self.peers.counters.heads_sent.saturating_add(1);
                     let now = self.wall.now();
                     self.peers.log.entry(to).or_default().head_sent = Some((now, *serial));
+                } else {
+                    self.peers.counters.path_sent = self.peers.counters.path_sent.saturating_add(1);
                 }
                 tracing::debug!(peer = %to, kind = ?msg.kind(), "in-band datagram sent");
             }
@@ -561,7 +564,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
     /// What happened on the peer transports or in a session.
     pub(super) async fn on_peer(&mut self, event: PeerEvent<P::Stream>) {
         match event {
-            PeerEvent::Datagram(Ok((len, from))) => self.on_datagram(len, from),
+            PeerEvent::Datagram(Ok((len, from))) => self.on_datagram(len, from).await,
             PeerEvent::Datagram(Err(error)) => {
                 tracing::warn!(error = %chain(&error), "in-band socket failed; bound again");
                 self.peers.in_band = None;
@@ -578,8 +581,10 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         }
     }
 
-    /// A datagram on the in-band socket (DESIGN.md section 13.4).
-    fn on_datagram(&mut self, len: usize, from: SocketAddrV6) {
+    /// A datagram on the in-band socket (DESIGN.md sections 6.3 and 13.4): `Head` goes to the gossip,
+    /// while `Probe`, `ProbeAck`, `PathOffer`, `PathAnswer`, `Commit`, and `CommitAck` drive the path
+    /// manager.
+    async fn on_datagram(&mut self, len: usize, from: SocketAddrV6) {
         let peer = self.full_member_at(*from.ip());
         let counters = &mut self.peers.counters;
         counters.datagrams_in = counters.datagrams_in.saturating_add(1);
@@ -596,30 +601,38 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 return;
             }
         };
-        let InBand::Head {
-            serial, roster_hash, ..
-        } = msg
-        else {
-            counters.unhandled = counters.unhandled.saturating_add(1);
-            tracing::debug!(peer = %node, kind = ?msg.kind(), "in-band datagram not handled yet");
-            return;
-        };
-        let now = self.wall.now();
-        self.peers.log.entry(node).or_default().head_received = Some((now, serial, roster_hash));
-        tracing::debug!(peer = %node, serial = serial.get(), "head received");
-        let Some(state) = self.state.as_ref() else {
-            return;
-        };
-        let at = mono(self.origin, Instant::now());
-        let outs = self.peers.gossip.step(
-            at,
-            GossipIn::InBand {
-                from: node,
-                msg: &msg,
-            },
-            state,
-        );
-        self.run_gossip(outs);
+        match msg {
+            InBand::Head {
+                serial, roster_hash, ..
+            } => {
+                let now = self.wall.now();
+                self.peers.log.entry(node).or_default().head_received = Some((now, serial, roster_hash));
+                tracing::debug!(peer = %node, serial = serial.get(), "head received");
+                let Some(state) = self.state.as_ref() else {
+                    return;
+                };
+                let at = mono(self.origin, Instant::now());
+                let outs = self.peers.gossip.step(
+                    at,
+                    GossipIn::InBand {
+                        from: node,
+                        msg: &msg,
+                    },
+                    state,
+                );
+                self.run_gossip(outs);
+            }
+            InBand::Probe { .. }
+            | InBand::ProbeAck { .. }
+            | InBand::PathOffer { .. }
+            | InBand::PathAnswer { .. }
+            | InBand::Commit { .. }
+            | InBand::CommitAck { .. } => {
+                self.peers.counters.path_in = self.peers.counters.path_in.saturating_add(1);
+                tracing::debug!(peer = %node, kind = ?msg.kind(), "path in-band datagram received");
+                self.path_on_in_band(node, msg).await;
+            }
+        }
     }
 
     /// The member with full access whose app address is `addr`: the one source of in-band datagrams.

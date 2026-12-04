@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use hopak_core::control::{ClientConfig, CloseReason, ControlClient, ControlIn, ControlOut, Form};
+use hopak_proto::frame;
+use hopak_proto::wire::{self, Envelope, envelope::Msg};
 use hopak_proto::{WgPublicKey, chain};
 use hopak_trust::{Batch, HelloAuth, HelloNonce};
 use tokio::time::Instant;
@@ -17,13 +19,15 @@ use tokio::time::Instant;
 use super::{Agent, Hpk0, Origin, Upstream, Via};
 use crate::control::{self, Connector, LinkEvent, Session};
 use crate::coord;
+use crate::freshness;
 use crate::join::Enrolment;
+use crate::path::PinDriver;
 use crate::peers::PeerNet;
 use crate::record;
 use crate::text;
 use crate::upstream;
 
-impl<C: Connector, P: PeerNet> Agent<C, P> {
+impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
     /// Points the agent at the coordinator its state names now, and follows a change: the stream to the
     /// coordinator of this host when this node holds the role, the TCP stream when another does, none
     /// before a roster. A stream that no longer fits is closed, and the first attempt at the new one is
@@ -58,6 +62,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             self.coord.retry_at = now;
             self.coord.backoff = coord::MIN_BACKOFF;
             self.handover.on_new_stream();
+            self.handover_binding = None;
         }
         let remote = match chosen {
             Upstream::Remote(remote) => Some(remote),
@@ -187,11 +192,50 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self.drive(outs).await;
     }
 
-    /// Tells the client the state changed, if it did since the client was last told.
+    /// Tells the client the state changed, if it did since the client was last told, and publishes any
+    /// newly signed own witness freshness statement over an established remote control stream.
     pub(super) async fn flush_control(&mut self) {
         if self.control.dirty && self.control.session().is_some() {
             self.drive(Vec::new()).await;
         }
+        self.publish_remote_freshness().await;
+    }
+
+    /// Publishes this node's own witness [`FreshnessStmt`](hopak_proto::FreshnessStmt) over an established
+    /// TCP control stream when it has not yet been sent on the current session (DESIGN.md section 10.3).
+    pub(super) async fn publish_remote_freshness(&mut self) {
+        if self.control.connected_at().is_none() {
+            return;
+        }
+        let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor) else {
+            return;
+        };
+        let Some(stmt) = freshness::own_statement(state, anchor.node) else {
+            return;
+        };
+        let (serial, time) = (stmt.object().serial(), stmt.object().time());
+        if self.control.published_freshness() == Some((serial, time)) {
+            return;
+        }
+        let update = wire::Update {
+            freshness: vec![stmt.to_wire()],
+            ..wire::Update::default()
+        };
+        let mut bytes = Vec::new();
+        if let Err(error) = frame::encode(&Envelope::from(Msg::Update(update)), &mut bytes) {
+            tracing::warn!(error = %chain(&error), "witness freshness update not encoded");
+            return;
+        }
+        if let Err(error) = self.control.write(&bytes).await {
+            self.control_closed(format!("writing freshness statement: {}", chain(&error)), None);
+            return;
+        }
+        self.control.mark_freshness_published(serial, time);
+        tracing::info!(
+            serial = serial.get(),
+            time = time.as_secs(),
+            "witness freshness statement published"
+        );
     }
 
     /// Executes the outputs of one step in order (decision-log row 102), then feeds `StateChanged` once if
@@ -240,6 +284,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                     self.control.established(now);
                     tracing::info!("control stream established");
                     self.join_established();
+                    self.publish_remote_freshness().await;
                 }
                 ControlOut::ServerTime(time) => self.control.server_time(time),
                 ControlOut::Received(batch) => {

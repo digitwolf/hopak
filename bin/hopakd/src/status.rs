@@ -7,17 +7,20 @@ use std::net::{SocketAddr, SocketAddrV6};
 use std::path::Path;
 
 use hopak_core::dns::Zone;
+use hopak_core::path::PathState;
 use hopak_core::{DeviceId, Netmap, NetmapError, Peer, PeerKind, PeerStats, WgError};
 use hopak_host::{ForwardFlag, Forwarding, IfName, Uplinks, server_arg};
-use hopak_proto::{MeshId, NodeId, RosterHash, Serial, WallTime, chain};
-use hopak_trust::{Psk, SpokeStanding, TrustState, Verified};
+use hopak_proto::{Candidate, MeshId, NodeId, RosterHash, Serial, WallTime, chain};
+use hopak_trust::{FreshnessVerdict, Psk, SpokeStanding, TrustState, Verified};
 use serde_json::{Value, json};
 
 use crate::agent::{BindFault, CacheFile, CacheStatus, LinkDns, Refusals, RosterFrom};
 use crate::cache::Generation;
 use crate::endpoints::first_endpoint;
+use crate::freshness;
 use crate::join::{Bootstrap, EnrolmentView, KeyInUse};
 use crate::metrics::Metrics;
+use crate::path::{path_state_detail, path_state_label, path_state_relay, path_state_round};
 use crate::prepare::PreparedView;
 use crate::record::Ports;
 use crate::state::NodeKeys;
@@ -82,6 +85,8 @@ pub(crate) struct View<'a> {
     pub(crate) roster_from: Option<RosterFrom>,
     /// The gossip and the sync sessions.
     pub(crate) gossip: GossipView<'a>,
+    /// Per-peer path states and own candidates from `PathManager` (DESIGN.md section 6, ISSUES #97).
+    pub(crate) paths: PathsView,
     /// The next time the netmap changes by the clock alone.
     pub(crate) next_expiry: Option<WallTime>,
     /// The wall clock.
@@ -211,10 +216,15 @@ pub(crate) struct GossipCounters {
     pub(crate) ignored: u64,
     /// Datagrams that did not decode, rejected whole.
     pub(crate) rejected: u64,
-    /// Datagrams of a type the agent does not handle yet: all but `Head`.
+    /// Datagrams of a type the agent does not handle yet.
     pub(crate) unhandled: u64,
-    /// Datagrams sent.
+    /// Path-manager in-band datagrams received (`Probe`, `ProbeAck`, `PathOffer`, `PathAnswer`, `Commit`,
+    /// `CommitAck`).
+    pub(crate) path_in: u64,
+    /// `Head` datagrams sent.
     pub(crate) heads_sent: u64,
+    /// Path-manager in-band datagrams sent.
+    pub(crate) path_sent: u64,
     /// Datagrams the socket did not take.
     pub(crate) send_errors: u64,
     /// Sync streams closed at once: from no member peer, or over the limit of sessions.
@@ -281,6 +291,36 @@ pub(crate) struct GossipView<'a> {
     pub(crate) counters: GossipCounters,
     pub(crate) sessions_in: usize,
     pub(crate) sessions_out: usize,
+}
+
+/// One peer's path state as reported by [`hopak_core::path::PathManager`] (DESIGN.md section 6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathPeerView {
+    /// The peer's node id.
+    pub(crate) node: NodeId,
+    /// The peer's current [`PathState`].
+    pub(crate) state: PathState,
+}
+
+/// Snapshot of [`hopak_core::path::PathManager`] for `status` JSON (ISSUES #97).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PathsView {
+    /// Current candidate generation epoch.
+    pub(crate) epoch: u64,
+    /// This node's current candidate list.
+    pub(crate) candidates: Vec<Candidate>,
+    /// Per-peer path states in node-id order.
+    pub(crate) peers: Vec<PathPeerView>,
+}
+
+impl PathsView {
+    /// Looks up the [`PathState`] of `node`.
+    pub(crate) fn state(&self, node: NodeId) -> Option<PathState> {
+        self.peers
+            .iter()
+            .find(|peer| peer.node == node)
+            .map(|peer| peer.state)
+    }
 }
 
 /// Counts of the DNS responder since start (DESIGN.md section 7.4).
@@ -437,8 +477,15 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "cache": view.cache_refused,
         },
         "gossip": gossip(view),
+        "paths": paths(view),
+        "freshness": freshness_json(view),
         "dns": dns(&view.dns),
-        "upgrade_required": state.map(|state| state.upgrade_required().map(|alarm| format!("{alarm:?}")).collect::<Vec<_>>()),
+        "upgrade_required": state.map(|state| {
+            state
+                .upgrade_required()
+                .map(|alarm| format!("{alarm:?}"))
+                .collect::<Vec<_>>()
+        }),
         "tunnel": {
             "backend": view.tunnel.backend.as_str(),
             "protocols": view.tunnel.protocols.as_str(),
@@ -515,7 +562,9 @@ fn gossip(view: &View<'_>) -> Value {
             "ignored": counters.ignored,
             "rejected": counters.rejected,
             "unhandled": counters.unhandled,
+            "path_in": counters.path_in,
             "heads_sent": counters.heads_sent,
+            "path_sent": counters.path_sent,
             "send_errors": counters.send_errors,
             "streams_refused": counters.streams_refused,
         },
@@ -648,6 +697,7 @@ fn netmap_peers(view: &View<'_>) -> Value {
                 .then(|| member_roles(view, peer.node()))
                 .flatten();
             let allowed: Vec<String> = peer.allowed_ips().iter().map(ToString::to_string).collect();
+            let path = view.paths.state(peer.node());
             json!({
                 "device": device.id().interface(),
                 "key": peer.key().to_string(),
@@ -657,6 +707,9 @@ fn netmap_peers(view: &View<'_>) -> Value {
                 "roles": roles,
                 "allowed_ips": allowed,
                 "first_endpoint": first_endpoint(peer).map(|endpoint| endpoint.to_string()),
+                "path": path.map(path_state_label),
+                "path_detail": path.map(path_state_detail),
+                "relay": path.and_then(path_state_relay).map(u16::from),
             })
         })
     });
@@ -794,6 +847,7 @@ fn devices(view: &View<'_>) -> Value {
                                 }
                                 None => ("unknown", None),
                             };
+                            let path = node.and_then(|node| view.paths.state(node));
                             json!({
                                 "key": stats.key.to_string(),
                                 "node_id": node.map(u16::from),
@@ -805,6 +859,9 @@ fn devices(view: &View<'_>) -> Value {
                                 "tx_bytes": stats.tx_bytes,
                                 // What a spoke sends crosses the gateway in the clear (section 9.5).
                                 "gateway_visible": matches!(peer.map(Peer::kind), Some(PeerKind::Spoke(_))),
+                                "path": path.map(path_state_label),
+                                "path_detail": path.map(path_state_detail),
+                                "relay": path.and_then(path_state_relay).map(u16::from),
                             })
                         })
                         .collect();
@@ -896,6 +953,69 @@ fn prepared(view: &View<'_>) -> Value {
         })
         .collect();
     Value::Array(prepared)
+}
+
+/// Per-peer path states and own candidates from `PathManager` (DESIGN.md section 6.6, ISSUES #97).
+fn paths(view: &View<'_>) -> Value {
+    let peers: Vec<Value> = view
+        .paths
+        .peers
+        .iter()
+        .map(|peer| {
+            json!({
+                "node_id": u16::from(peer.node),
+                "name": member_name(view, peer.node),
+                "state": path_state_label(peer.state),
+                "detail": path_state_detail(peer.state),
+                "relay": path_state_relay(peer.state).map(u16::from),
+                "round": path_state_round(peer.state),
+            })
+        })
+        .collect();
+    let candidates: Vec<Value> = view
+        .paths
+        .candidates
+        .iter()
+        .map(|cand| {
+            json!({
+                "class": format!("{:?}", cand.class),
+                "addr": cand.addr.to_string(),
+            })
+        })
+        .collect();
+    json!({
+        "epoch": view.paths.epoch,
+        "candidates": candidates,
+        "peers": peers,
+    })
+}
+
+/// Roster freshness and local witness status (DESIGN.md section 10.3).
+fn freshness_json(view: &View<'_>) -> Value {
+    let Some(state) = view.state else {
+        return Value::Null;
+    };
+    let Some(fresh) = state.freshness(view.now) else {
+        return Value::Null;
+    };
+    let me = view.me.map(|(_, node)| node);
+    let is_witness = me.is_some_and(|me| freshness::is_witness(state, me));
+    let own_statement_at = me
+        .and_then(|me| freshness::own_statement(state, me))
+        .map(|stmt| stmt.object().time().as_secs());
+    json!({
+        "state": freshness::verdict_state(fresh.verdict),
+        "verdict": freshness::verdict_detail(fresh.verdict),
+        "stale": fresh.verdict != FreshnessVerdict::Fresh,
+        "cut_down": fresh.verdict == FreshnessVerdict::CutDown,
+        "mode": freshness::mode_label(fresh.mode),
+        "as_of": fresh.as_of.as_secs(),
+        "fresh_until": fresh.fresh_until.map(WallTime::as_secs),
+        "witnesses": fresh.witnesses,
+        "quorum": fresh.quorum,
+        "is_witness": is_witness,
+        "own_statement_at": own_statement_at,
+    })
 }
 
 #[cfg(test)]

@@ -97,10 +97,12 @@ mod upstream;
 
 pub mod cache;
 pub mod control;
+pub mod freshness;
 pub mod listen;
 pub mod local;
 pub mod metrics;
 pub mod notify;
+pub mod path;
 pub mod peers;
 pub mod record;
 pub mod text;
@@ -115,6 +117,7 @@ pub use join::{JOIN_CLOCK_MARGIN, LAST_CALL, REDEMPTION_HOLD, join_deadline};
 pub use listen::LocalCall;
 pub use local::LocalClient;
 pub use notify::Notifier;
+pub use path::{NoopPinDriver, PIN_TTL, PinDriver};
 pub use peers::{InBandSocket, KernelPeers, PeerNet, SyncListener, SyncTarget};
 pub use prepare::{
     LEASE as PREPARE_LEASE, MAX_PREPARED, PENDING_GONE, PENDING_INSTALLED, PENDING_WAITING, PREPARE_TTL,
@@ -124,3 +127,58 @@ pub use psk::PskStore;
 pub use state::{JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir, random};
 pub use status::EXPIRY_WARNING_DAYS;
 pub use tunnel::{SETTINGS_FILE, TunnelOverrides, TunnelSettings, compiled_backends, default_backend};
+
+/// Keeps this process out of core dumps so keys and spoke PSKs cannot be written to disk on abort
+/// (ISSUES #50).
+///
+/// Sets `RLIMIT_CORE` to 0 and makes the process non-dumpable (`PR_SET_DUMPABLE = 0`): with
+/// `fs.suid_dumpable = 2` (systemd's default), a non-dumpable process is still dumped for root, while
+/// systemd-coredump stores nothing when the core size limit is 0.
+///
+/// # Errors
+///
+/// [`AgentError::CoreDump`] if either `setrlimit(RLIMIT_CORE, 0)` or `prctl(PR_SET_DUMPABLE, 0)` fails.
+pub fn no_core_dumps() -> Result<(), AgentError> {
+    use rustix::process::{DumpableBehavior, Resource, Rlimit, set_dumpable_behavior, setrlimit};
+
+    setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )
+    .map_err(|err| AgentError::CoreDump {
+        action: "setting the core size limit to 0",
+        source: std::io::Error::from(err),
+    })?;
+    set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(|err| AgentError::CoreDump {
+        action: "making the process non-dumpable",
+        source: std::io::Error::from(err),
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_process_is_kept_out_of_core_dumps() {
+        use rustix::process::{DumpableBehavior, Resource, dumpable_behavior, getrlimit};
+
+        no_core_dumps().expect("disabling core dumps succeeds");
+        assert_eq!(
+            dumpable_behavior().expect("reading PR_GET_DUMPABLE succeeds"),
+            DumpableBehavior::NotDumpable
+        );
+        let limit = getrlimit(Resource::Core);
+        assert_eq!((limit.current, limit.maximum), (Some(0), Some(0)));
+        assert!(
+            include_str!("../systemd/hopakd.service")
+                .lines()
+                .any(|line| line.trim() == "LimitCORE=0"),
+            "systemd unit must set LimitCORE=0"
+        );
+    }
+}

@@ -446,6 +446,15 @@ pub enum AgentError {
         #[source]
         source: io::Error,
     },
+    /// Core dumps could not be disabled at startup (ISSUES #50).
+    #[error("{action}")]
+    CoreDump {
+        /// What was being set.
+        action: &'static str,
+        /// What the system reported.
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Why a peer-sync session ended before it was done (DESIGN.md section 4.3, decision-log row 130): for the

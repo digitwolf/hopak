@@ -166,6 +166,13 @@ async fn coordinator(
                         };
                         stream.send(Msg::Hello(answer)).await;
                     }
+                    // The hub holds the WITNESS role and publishes its signed freshness statement on
+                    // connect; accept freshness-only Updates silently so the test observes listener
+                    // hand-overs and any unexpected requests.
+                    Some(Msg::Update(update))
+                        if update.roster_path.is_empty()
+                            && update.records.is_empty()
+                            && !update.freshness.is_empty() => {}
                     Some(msg) => {
                         let fds = std::mem::take(&mut stream.fds);
                         to_test.send(Seen::Request(msg, fds)).await.unwrap();
@@ -204,8 +211,17 @@ impl Hub {
         Self::start_with(listener_at, false)
     }
 
-    /// The hub, whose coordinator answers its first `Hello` with a `Notice` if `refuse_first_hello`.
+    /// The hub, whose coordinator answers its first `Hello` with a `Notice` if `refuse_first_hello`,
+    /// with an optional controllable `hpk0` interface index for testing listener re-handover (ISSUES #78).
     fn start_with(listener_at: SocketAddrV6, refuse_first_hello: bool) -> Self {
+        Self::start_full(listener_at, refuse_first_hello, None)
+    }
+
+    fn start_full(
+        listener_at: SocketAddrV6,
+        refuse_first_hello: bool,
+        hpk0_index: Option<watch::Receiver<Option<u32>>>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::new(dir.path());
         state.ensure().unwrap();
@@ -233,7 +249,10 @@ impl Hub {
             coord_socket: socket,
             ports: Ports::default(),
         };
-        let agent = Agent::new(files, &config, None).with_control_listener(listener_at);
+        let mut agent = Agent::new(files, &config, None).with_control_listener(listener_at);
+        if let Some(index) = hpk0_index {
+            agent = agent.with_hpk0_index(index);
+        }
         let (calls, inbox) = mpsc::channel(8);
         let (stop, stopped) = watch::channel(false);
         let driver = tokio::spawn(agent.run(inbox, stopped, None, None));
@@ -354,6 +373,36 @@ async fn a_notice_that_answers_the_hello_before_the_listener_is_not_the_listener
     hub.send(Msg::Ack(wire::Ack { stored: None })).await;
     let status = hub.listener_when("taken").await;
     assert_eq!(status["coordinator"]["last_notice"], OTHER_MESH, "{status}");
+    hub.stop.send_replace(true);
+    hub.driver.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_recreated_hpk0_index_rebinds_and_rehands_over_the_control_listener() {
+    // ISSUES #78: when hpk0 is deleted and recreated with a new interface index, hopakd re-binds and
+    // hands over a fresh control listener on the existing coordinator stream without waiting for a
+    // coordinator restart.
+    let addr = free_loopback_port();
+    let (ifindex_tx, ifindex_rx) = watch::channel(Some(4_u32));
+    let mut hub = Hub::start_full(addr, false, Some(ifindex_rx));
+
+    assert!(matches!(hub.next().await, Seen::Opened));
+    let first = hub.handed_over().await;
+    assert_eq!(first.local_addr().unwrap(), SocketAddr::V6(addr));
+    hub.send(Msg::Ack(wire::Ack { stored: None })).await;
+    hub.listener_when("taken").await;
+
+    // Simulate hpk0 deleted and recreated with a new interface index: drop the old listener bound to the
+    // deleted interface and bump the index.
+    drop(first);
+    ifindex_tx.send_replace(Some(5));
+
+    let replacement = hub.handed_over().await;
+    assert_eq!(replacement.local_addr().unwrap(), SocketAddr::V6(addr));
+    hub.send(Msg::Ack(wire::Ack { stored: None })).await;
+    hub.listener_when("taken").await;
+
+    drop(replacement);
     hub.stop.send_replace(true);
     hub.driver.await.unwrap();
 }

@@ -754,7 +754,7 @@ async fn datagrams_and_streams_from_anything_but_a_member_are_counted_and_droppe
     // No member, then the hub from another port: ignored, not looked at.
     stranger.send_to(&head, to).unwrap();
     other_port.send_to(&head, to).unwrap();
-    // The hub from its port: a datagram that does not decode, and one of a type not handled yet.
+    // The hub from its port: a datagram that does not decode, and a step-0 Probe handled by PathManager.
     hub.socket.send_to(&[1, 5, 0, 1, 0xFF], to).unwrap();
     hub.send(
         &InBand::Probe {
@@ -777,11 +777,22 @@ async fn datagrams_and_streams_from_anything_but_a_member_are_counted_and_droppe
         (
             &counters["ignored"],
             &counters["rejected"],
-            &counters["unhandled"]
+            &counters["unhandled"],
+            &counters["path_in"],
         ),
-        (&json!(2), &json!(2), &json!(1)),
+        (&json!(2), &json!(2), &json!(0), &json!(1)),
         "{status}"
     );
+    // The step-0 Probe was routed to PathManager and answered with a ProbeAck carrying txid 7.
+    let mut hub = hub;
+    let ack = loop {
+        match hub.next().await {
+            InBand::ProbeAck { txid, observed } => break (txid, observed),
+            InBand::Head { .. } => {}
+            other => panic!("unexpected datagram from box: {other:?}"),
+        }
+    };
+    assert_eq!(ack, (7, None));
     let status = boxed
         .status_within(Duration::from_secs(1), |s| {
             s["gossip"]["counters"]["streams_refused"] == 1

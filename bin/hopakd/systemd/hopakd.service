@@ -23,6 +23,8 @@ RestartSec=2s
 # The driver pings the watchdog at half this interval; a driver that hangs is restarted.
 WatchdogSec=30s
 TimeoutStopSec=10s
+# Never dump keys or spoke PSKs to core files on abort (ISSUES #50).
+LimitCORE=0
 
 # Root with two capabilities: CAP_NET_ADMIN for netlink and nft, CAP_NET_BIND_SERVICE for port 53 (M2).
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE

@@ -117,6 +117,10 @@ fn port() -> clap::builder::RangedI64ValueParser<u16> {
 fn main() -> ExitCode {
     let args = Args::parse();
     install_logging(args.log_level);
+    if let Err(error) = hopakd::no_core_dumps() {
+        tracing::error!(error = %chain(&error), "core dumps could not be disabled");
+        return ExitCode::FAILURE;
+    }
     let dir = |given: &Option<PathBuf>, variable: &str, default: &str| {
         given
             .clone()
