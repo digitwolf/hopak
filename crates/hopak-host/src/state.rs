@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use hopak_core::{DeviceId, IpNet, Netmap, Route};
 use hopak_proto::{NodeId, Params, Ula, inband};
 
-use crate::filter::{FilterScript, render, render_bootstrap};
+use crate::filter::{FilterScript, public_v4_prefixes, render, render_bootstrap};
 use crate::forwarding::ForwardFlag;
 use crate::plan::RouteSpec;
 use crate::uplink::{IfName, MAX_UPLINKS};
@@ -160,12 +160,15 @@ pub struct HostState {
     /// Whether the exit spokes' uplinks are not known, so the host keeps the uplink flags it owns as they
     /// are; never without exit spokes.
     uplinks_unknown: bool,
+    /// Additional public IPv4 prefixes blocked for exit spokes beyond `EXIT_BLOCKED_V4` (connected public
+    /// prefixes on the hub and resolved gateway public endpoint addresses, ISSUES #82); empty without exits.
+    exit_blocked: Vec<IpNet>,
 }
 
 impl HostState {
     /// The host part of a netmap: the interfaces of its devices with their addresses, its routes, the
     /// filter that enforces its policy with the implicit rules of DESIGN.md section 8.1, and on a gateway
-    /// the forwarding flags of both interfaces ([`ForwardFlag::wanted_by`]).
+    /// or relay the forwarding flags of the interfaces that forward ([`ForwardFlag::wanted_by`]).
     pub fn from_netmap(netmap: &Netmap, params: FilterParams) -> Self {
         let links = [Some(netmap.mesh()), netmap.gateway()]
             .into_iter()
@@ -179,11 +182,12 @@ impl HostState {
             links,
             routes: netmap.routes().to_vec(),
             bootstrap_route: None,
-            filter: render(netmap, params),
+            filter: render(netmap, params, &[]),
             forwarding: ForwardFlag::wanted_by(netmap),
             exits: !netmap.exits().is_empty(),
             uplinks: Vec::new(),
             uplinks_unknown: false,
+            exit_blocked: Vec::new(),
         }
     }
 
@@ -206,6 +210,7 @@ impl HostState {
             exits: false,
             uplinks: Vec::new(),
             uplinks_unknown: false,
+            exit_blocked: Vec::new(),
         }
     }
 
@@ -263,6 +268,36 @@ impl HostState {
         self.uplinks = Vec::new();
         self.uplinks_unknown = self.exits;
         self
+    }
+
+    /// Adds host-connected public IPv4 prefixes and resolved gateway public endpoint addresses that exit
+    /// spokes may not reach through this gateway (ISSUES #82).
+    ///
+    /// Kept only while the netmap lists exit spokes; IPv6 entries, `/0` prefixes, and prefixes already
+    /// covered by `EXIT_BLOCKED_V4` are filtered out and the remaining IPv4 prefixes are coalesced into
+    /// `@exit_blocked_v4`.
+    #[must_use]
+    pub fn with_exit_blocked(mut self, prefixes: &[IpNet]) -> Self {
+        if !self.exits {
+            self.exit_blocked.clear();
+            return self;
+        }
+        let candidates: Vec<(std::net::Ipv4Addr, u8)> = prefixes
+            .iter()
+            .filter_map(|net| match net.addr() {
+                IpAddr::V4(addr) => Some((addr, net.prefix_len())),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        self.exit_blocked = public_v4_prefixes(&candidates);
+        self.filter = self.filter.with_exit_blocked(&self.exit_blocked);
+        self
+    }
+
+    /// Additional public IPv4 prefixes blocked for exit spokes beyond `EXIT_BLOCKED_V4` (ISSUES #82).
+    #[inline]
+    pub fn exit_blocked(&self) -> &[IpNet] {
+        &self.exit_blocked
     }
 
     /// The interfaces: the mesh device, and the spoke device on a gateway.

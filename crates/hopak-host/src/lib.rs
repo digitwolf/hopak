@@ -19,12 +19,15 @@
 //! | The forwarding flags a state wants | [`HostState::forwarding`], each a [`ForwardFlag`] |
 //! | How they stand: kept, faults, refusal, resets | [`LinuxHost::forwarding`], a [`Forwarding`] |
 //! | The uplinks of an exit | [`LinuxHost::default_route_interfaces`], [`HostState::with_uplinks`] |
+//! | Blocked public prefixes for exits | [`LinuxHost::connected_ipv4_prefixes`], [`HostState::with_exit_blocked`] |
 //! | Their flags: owned, found on, faults, resets | [`LinuxHost::uplinks`], an [`Uplinks`] |
 //! | Their ownership across a restart | [`LinuxHost::with_uplink_record`], an [`UplinkRecord`] |
 //! | Clear them for a node that is no member | [`LinuxHost::clear_uplinks`] |
 //! | The text of table `inet hopak-exit` | [`exit_table_text`], for an [`IfName`] each |
 //! | The filter text alone | [`HostState::filter`], a [`FilterScript`] |
-//! | Run `nft` | [`Nft`]: apply, check, list |
+//! | Run `nft` | [`Nft`]: apply, check, list, `list_set` |
+//! | Netlink `@pinned` set API | [`PinHandle`], [`LinuxHost::pin_add`], [`LinuxHost::pin_del`] |
+//! | Watch link, address, and route changes | [`LinkMonitor`], [`LinuxHost::local_net`] |
 //! | Point systemd-resolved at the DNS responder, and take it back | [`Resolvectl`]: set, revert |
 //! | Read what the doctor judges | [`Proc`], [`read_ufw_status`], [`read_nft_table`], [`LinuxHost`] |
 //! | The same for an exit | [`read_ufw_forward_policy`], [`read_exit_table`], [`read_forward_chains`] |
@@ -35,17 +38,13 @@
 //! # What is left out
 //!
 //! - **Sysctls other than the forwarding flags are read, never written.** A gateway sets
-//!   `net.ipv4.conf.<if>.forwarding` and `net.ipv6.conf.<if>.force_forwarding` on `hpk0` and `hpk-gw0` from
-//!   milestone M2 (DESIGN.md sections 6.7 and 9.2), and with an exit spoke the uplink's IPv4 flag where it
-//!   reads 0 (row 138); the relay's flag is M3's. IPv6 on `hpk0` is checked by the doctor, and enabling it
-//!   where the host disables it is not built.
-//! - **Pins** (section 6.4) are elements of the `pinned` set written over the `nf_tables` netlink API in
-//!   M3. The table declares the set; replacing the table empties it.
+//!   `net.ipv4.conf.<if>.forwarding` and `net.ipv6.conf.<if>.force_forwarding` on `hpk0` and `hpk-gw0`
+//!   (DESIGN.md sections 6.7 and 9.2), a relay sets `net.ipv6.conf.hpk0.force_forwarding`, and with an exit
+//!   spoke the uplink's IPv4 flag where it reads 0 (row 138). IPv6 on `hpk0` is checked by the doctor, and
+//!   enabling it where the host disables it is not built.
 //! - **DNS through `HostState`.** The mesh's names are served by the agent's responder, and [`Resolvectl`]
 //!   tells systemd-resolved about it; the agent calls it beside [`LinuxHost::apply`], not through it,
 //!   because the servers it names are the sockets the agent bound (DESIGN.md section 7.4, row 148).
-//! - **The link monitor** (section 6.8) is M2 and later. Nothing here watches the host: a moved default
-//!   route reaches the uplink flags at the next apply whose state names the new uplink (ISSUES #81).
 //! - **The `HostNet` port** of section 12.2 waits for its second implementation, the iOS
 //!   `apply_settings` callback of M4; until then [`LinuxHost`] is used as it is.
 //!
@@ -70,11 +69,13 @@
 //!   `inet hopak-exit` drops IPv4 that enters that uplink unless it leaves through `hpk-gw0`, so the hub
 //!   forwards no more for the LAN than before ([`Uplinks`] has the rules). IPv6 flags of an uplink are never
 //!   written.
-//! - **One transaction for the filter.** `nft -f -` replaces table `inet hopak` whole or not at all.
-//!   Every apply first checks that the table is in the ruleset and writes it again if it is not, so a
-//!   `nft flush ruleset` behind the agent opens the host, and on a gateway lets the agent's flags forward
-//!   without a forward chain, for one apply interval at most: when the table cannot be written again, the
-//!   apply turns those flags off until it can. Only the table's presence is checked, not its rules.
+//! - **One non-destructive transaction for the filter.** `nft -f -` atomically flushes and repopulates the
+//!   chains and static sets of table `inet hopak` without deleting the table, so live `@pinned` elements
+//!   keep their remaining timeouts across reloads (ISSUES #32). Every apply first checks that the table is
+//!   in the ruleset and writes it again if it is not, so a `nft flush ruleset` behind the agent opens the
+//!   host, and on a gateway or relay lets the agent's flags forward without a forward chain, for one apply
+//!   interval at most: when the table cannot be written again, the apply turns those flags off until it can.
+//!   Only the table's presence is checked, not its rules.
 //! - **The forward chain names both devices on every node.** What enters or leaves `hpk0` or `hpk-gw0` is
 //!   the table's, so a node that lost the gateway role and kept `hpk-gw0` with its spokes and flags, as
 //!   after a restart, still drops what they send (DESIGN.md section 8.3, ISSUES #55).
@@ -107,8 +108,10 @@ pub mod doctor;
 mod error;
 mod filter;
 mod forwarding;
+mod monitor;
 mod netlink;
 mod nft;
+mod pin;
 mod plan;
 mod probe;
 mod resolved;
@@ -122,10 +125,12 @@ pub use doctor::{
     UfwRule, UfwStatus,
 };
 pub use error::{HostError, NetlinkError, NftError, ProbeError, ResolvectlError, Step};
-pub use filter::{FilterScript, TABLE};
+pub use filter::{FilterScript, PINNED_SET, TABLE};
 pub use forwarding::{FlagChange, FlagFault, ForwardFlag, Forwarding, SysctlError};
+pub use monitor::{DEFAULT_MONITOR_DEBOUNCE, LinkMonitor};
 pub use netlink::{AddressChange, ApplyReport, ExitTableChange, LinuxHost, ROUTE_PROTOCOL, RouteChange};
 pub use nft::Nft;
+pub use pin::{DEFAULT_PIN_TTL, MAX_PIN_BATCH_ADDRS, PinError, PinHandle};
 pub use plan::InterfaceAddress;
 pub use probe::{
     Proc, UfwForwardPolicy, read_exit_table, read_forward_chains, read_nft_table, read_ufw_forward_policy,

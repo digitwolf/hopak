@@ -22,11 +22,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 use common::{BOX, HUB, KIOSK, NEWBOX, STOCK, Scene, T0, tunnel};
-use hopak_core::DeviceId;
+use hopak_core::{DeviceId, IpNet};
 use hopak_host::{
-    AddressChange, AgentForwarding, ExitTableChange, FilterParams, Flag, FlagChange, ForwardFlag, HostError,
-    HostState, IfName, LinuxHost, NftTable, Proc, RouteChange, SysctlError, UplinkChange, UplinkFault,
-    doctor, exit_table_text, read_exit_table, read_nft_table,
+    AddressChange, AgentForwarding, DEFAULT_PIN_TTL, ExitTableChange, FilterParams, Flag, FlagChange,
+    ForwardFlag, HostError, HostState, IfName, LinkMonitor, LinuxHost, NftTable, PINNED_SET, Proc,
+    RouteChange, SysctlError, UplinkChange, UplinkFault, doctor, exit_table_text, read_exit_table,
+    read_nft_table,
 };
 use hopak_proto::Roles;
 
@@ -3457,4 +3458,211 @@ fn no_uplink_flag_is_written_on_a_kernel_that_refuses_the_gateways_flags() {
     assert_eq!(up0, "0\n");
     assert!(!record.exists());
     assert_eq!(tables(), ["table inet hopak"]);
+}
+
+/// Elements written to `@pinned` over `nf_tables` netlink survive a non-destructive filter reload
+/// (DESIGN.md section 6.4, ISSUES #32), can be refreshed and deleted idempotently, and expire after TTL.
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn pinned_elements_written_over_netlink_survive_filter_reload_and_expire() {
+    scratch_namespace();
+    create_links();
+    let nft = hopak_host::Nft::default();
+    let hub = hub_state();
+    let other_netmap = Scene::home()
+        .with_policy("version = 1\n[[allow]]\nsrc = [\"kind:node\"]\ndst = [\"*\"]\nports = [\"tcp/22\"]\n")
+        .netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    let other = HostState::from_netmap(&other_netmap, FilterParams::default());
+    let pinned_addr: std::net::Ipv6Addr = "fd63:dcd:2966:1002::3".parse().unwrap();
+
+    block_on(async {
+        let (mut host, connection) = LinuxHost::connect(nft.clone()).unwrap();
+        let task = tokio::spawn(connection);
+
+        host.apply(&hub).await.unwrap();
+        host.pin_add(pinned_addr, DEFAULT_PIN_TTL).await.unwrap();
+        let before = nft
+            .list_set(PINNED_SET)
+            .await
+            .unwrap()
+            .expect("pinned set exists");
+        assert!(before.contains("fd63:dcd:2966:1002::3"), "{before}");
+        assert!(before.contains("timeout 2s"), "{before}");
+
+        // Non-destructive reload with a different policy must preserve `@pinned`.
+        let reload = host.apply(&other).await.unwrap();
+        assert!(reload.filter_replaced);
+        let after = nft
+            .list_set(PINNED_SET)
+            .await
+            .unwrap()
+            .expect("pinned set survives reload");
+        assert!(
+            after.contains("fd63:dcd:2966:1002::3"),
+            "@pinned element was wiped by reload:\n{after}"
+        );
+
+        // Refreshing an existing pin and deleting it (twice) are both idempotent.
+        host.pin_add(pinned_addr, DEFAULT_PIN_TTL).await.unwrap();
+        host.pin_del(pinned_addr).await.unwrap();
+        host.pin_del(pinned_addr).await.unwrap();
+        let cleared = nft.list_set(PINNED_SET).await.unwrap().unwrap();
+        assert!(!cleared.contains("fd63:dcd:2966:1002::3"), "{cleared}");
+
+        // Short TTL expires automatically in the kernel.
+        host.pin_add(pinned_addr, std::time::Duration::from_millis(200))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let expired = nft.list_set(PINNED_SET).await.unwrap().unwrap();
+        assert!(!expired.contains("fd63:dcd:2966:1002::3"), "{expired}");
+
+        drop(host);
+        task.abort();
+    });
+}
+
+/// An exit spoke cannot reach a public prefix directly connected to the hub (`side0`, `192.0.2.0/24`) or
+/// the router's public address (`203.0.113.254`) once passed via `with_exit_blocked`, while still reaching
+/// the internet beyond the router (`203.0.113.80`) (ISSUES #82).
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn exit_spoke_cannot_reach_hub_connected_public_prefix_or_router_public_ip() {
+    scratch_namespace();
+    let world = ExitWorld::new("0");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut host = host_on(&runtime, hopak_host::Nft::default(), &world.record());
+
+    let mut blocked = runtime.block_on(host.connected_ipv4_prefixes()).unwrap();
+    let side_net = IpNet::new("192.0.2.0".parse().unwrap(), 24).unwrap();
+    assert!(blocked.contains(&side_net), "{blocked:?}");
+    let router_pub = IpNet::new("203.0.113.254".parse().unwrap(), 32).unwrap();
+    blocked.push(router_pub);
+
+    let state = exit_hub(&["up0"]).with_exit_blocked(&blocked);
+    runtime.block_on(host.apply(&state)).unwrap();
+
+    // Internet beyond the router remains reachable.
+    assert_eq!(world.tcp("100.80.7.20", "203.0.113.80", 80), ["connected", "ok"]);
+    // Router's public face (`203.0.113.254:8081`) is refused immediately with ICMP admin-prohibited.
+    let refused = count(&world.phone, "refused4");
+    assert_eq!(world.tcp("100.80.7.20", "203.0.113.254", 8081), ["timeout"]);
+    assert!(count(&world.phone, "refused4") > refused);
+    assert_eq!(count(&world.router, "public-face"), 0);
+    // Hub-connected public `side0` prefix (`192.0.2.0/24`) is also refused immediately.
+    let refused = count(&world.phone, "refused4");
+    assert_eq!(world.tcp("100.80.7.20", "192.0.2.9", 80), ["timeout"]);
+    assert!(count(&world.phone, "refused4") > refused);
+
+    drop(host);
+    drop(world.children);
+}
+
+/// On a forwarding gateway without exit spokes (`ip_forward = 1`), mesh-source drops stand first in
+/// `forward`, rejecting spoofed mesh-source packets from the LAN (ISSUES #83).
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn forwarding_gateway_without_exit_drops_mesh_source_spoofing_from_lan() {
+    scratch_namespace();
+    let world = ExitWorld::new("1");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut host = host_on(&runtime, hopak_host::Nft::default(), &world.record());
+    runtime.block_on(host.apply(&hub_state())).unwrap();
+
+    let listed = sh(&["nft", "list", "chain", "inet", "hopak", "forward"]);
+    assert!(
+        listed.contains("iifname != { \"hpk-gw0\", \"hpk0\" } ip saddr 100.80.7.0/24 drop"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("iifname != { \"hpk-gw0\", \"hpk0\" } ip6 saddr fd63:dcd:2966::/48 drop"),
+        "{listed}"
+    );
+    drop(host);
+    drop(world.children);
+}
+
+/// `LinkMonitor` yields an initial snapshot, ignores `hpk0` and `proto 87` changes, and yields a
+/// deduplicated `LocalNet` when a LAN interface gains an address and default route (DESIGN.md section 6.8).
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn link_monitor_yields_deduplicated_local_net_and_ignores_hopak_and_own_routes() {
+    scratch_namespace();
+    let plan = Scene::home().netmap(BOX, &[], T0 + 60).address_plan();
+
+    block_on(async {
+        let (monitor, connection) = LinkMonitor::connect(Some(plan)).unwrap();
+        let mut monitor = monitor.with_debounce(std::time::Duration::from_millis(50));
+        let task = tokio::spawn(connection);
+
+        let initial = monitor.next_change().await.unwrap().expect("initial snapshot");
+        assert!(initial.addrs.is_empty(), "{initial:?}");
+        assert!(initial.gateways.is_empty(), "{initial:?}");
+
+        // Changes on hpk0 and proto 87 must be ignored.
+        create_link("hpk0");
+        sh(&["ip", "link", "set", "hpk0", "up"]);
+        sh(&["ip", "address", "add", "100.80.7.3/32", "dev", "hpk0"]);
+        sh(&[
+            "ip",
+            "route",
+            "add",
+            "100.80.7.0/24",
+            "dev",
+            "hpk0",
+            "proto",
+            "87",
+        ]);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), monitor.next_change())
+                .await
+                .is_err(),
+            "hpk0 and proto 87 must not emit a change"
+        );
+
+        // Bringing up a real LAN interface with address and default gateway yields a new LocalNet.
+        sh(&["ip", "link", "add", "lan0", "type", "dummy"]);
+        sh(&["ip", "link", "set", "lan0", "up"]);
+        sh(&["ip", "address", "add", "192.0.2.10/24", "dev", "lan0"]);
+        sh(&["ip", "route", "add", "default", "via", "192.0.2.1", "dev", "lan0"]);
+
+        let updated = tokio::time::timeout(std::time::Duration::from_secs(2), monitor.next_change())
+            .await
+            .expect("LAN change delivered")
+            .unwrap()
+            .expect("snapshot present");
+        assert!(
+            updated
+                .addrs
+                .iter()
+                .any(|a| a.addr == "192.0.2.10".parse::<std::net::IpAddr>().unwrap() && a.prefix_len == 24),
+            "{updated:?}"
+        );
+        assert!(
+            updated
+                .gateways
+                .contains(&"192.0.2.1".parse::<std::net::IpAddr>().unwrap()),
+            "{updated:?}"
+        );
+        assert!(updated.site.is_some());
+
+        // Deleting lan0 yields another change back to empty.
+        sh(&["ip", "link", "del", "lan0"]);
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(2), monitor.next_change())
+            .await
+            .expect("LAN removal delivered")
+            .unwrap()
+            .expect("snapshot present");
+        assert!(gone.addrs.is_empty(), "{gone:?}");
+        assert!(gone.gateways.is_empty(), "{gone:?}");
+
+        drop(monitor);
+        task.abort();
+    });
 }

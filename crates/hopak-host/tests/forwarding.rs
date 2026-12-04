@@ -110,8 +110,8 @@ fn a_gateway_wants_both_flags_of_both_interfaces_and_no_other_node_wants_any() {
         (GW2, vec![], GATEWAY.to_vec()),
         (BOX, vec![], vec![]),
         (NAS, vec![], vec![]),
-        // The relay's flag on hpk0 is milestone M3's.
-        (VPS, vec![], vec![]),
+        // A relay-only node forwards IPv6 nested datagrams on hpk0 (DESIGN.md section 6.7).
+        (VPS, vec![], vec![MESH6]),
     ];
     for (me, held, wanted) in cases {
         let state = HostState::from_netmap(&home.netmap(me, &held, T0 + 60), FilterParams::default());

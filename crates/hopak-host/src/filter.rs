@@ -5,22 +5,31 @@
 //! is written beside the code that makes it and in DESIGN.md section 8.3. The same netmap and ports give
 //! the same text byte for byte: every list is in the order of the netmap, which follows node ids and keys.
 //! The bootstrap tunnel's table is written by the same functions where the two have a rule in common: the
-//! table's replacement, the chains' hooks and priority, loopback, the mesh-source drop, the destination
-//! rule and the stateful rule.
+//! non-destructive table setup, the chains' hooks and priority, loopback, the mesh-source drop, the
+//! destination rule and the stateful rule.
+//!
+//! Reloads never delete table `inet hopak` (ISSUES #32): the preamble idempotently declares the table,
+//! its dynamic `pinned` set, its static sets (`allowed_nested_src`, `relay_pairs`, and on an exit gateway
+//! `exit_blocked_v4`) and its base chains, flushes the chains and static sets atomically inside one
+//! `nft -f -` transaction, and repopulates them while leaving `@pinned` and its live elements untouched.
+//!
+//! Every node's `forward` chain drops spoofed mesh source addresses entering from non-hopak interfaces
+//! first, before returning non-hopak traffic to ufw (ISSUES #83). On a relay, `@relay_pairs` carries both
+//! the compiled relay pairs and, when the relay is not the coordinator host, the bidirectional transport
+//! pairs between open invites and the coordinator host (ISSUES #12).
 //!
 //! A gateway whose netmap lists exit spokes ([`Netmap::exits`]) gets the lines of the internet exit
-//! (DESIGN.md section 8.3, row 138): in `forward` the mesh-source drops, the TCP MSS clamp, the exit accept
-//! with its blocked list and the rejects; in `output` the ICMP errors to the exit spokes; and a fourth chain,
-//! `postrouting`, of type `nat`, that masquerades them. Every one of those lines is written only while the
-//! list is not empty, so every other table is the same text byte for byte. None names the uplink: the exit
-//! matches what leaves through an interface other than `hpk0` and `hpk-gw0`, so a moved default route never
-//! changes this text or empties `@pinned`. The table that names the uplinks, `inet hopak-exit`, is written
-//! elsewhere.
+//! (DESIGN.md section 8.3, row 138; ISSUES #82): in `forward` the TCP MSS clamp, the exit accept against
+//! `@exit_blocked_v4` (private/special ranges coalesced with host-connected public prefixes and the
+//! gateway's resolved public endpoint) and the rejects; in `output` the ICMP errors to the exit spokes; and
+//! a fourth chain, `postrouting`, of type `nat`, that masquerades them. When a gateway no longer has exit
+//! spokes, the reload transaction flushes and deletes `postrouting` and `exit_blocked_v4` without touching
+//! `@pinned`. None of the rules names the uplink: table `inet hopak-exit` is written elsewhere.
 
 use std::fmt::{self, Display, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use hopak_core::{Access, DeviceId, EXIT_BLOCKED_V4, Netmap, PeerKind};
+use hopak_core::{Access, DeviceId, EXIT_BLOCKED_V4, IpNet, Netmap, PeerKind};
 use hopak_policy::{ForwardDirection, ForwardRule, IngressRule, Party, PortRange, Ports};
 use hopak_proto::{Ipv6Prefix, NodeId, Roles};
 
@@ -28,6 +37,9 @@ use crate::state::{BootstrapHost, DNS_PORT, FilterParams};
 
 /// The family and name of the table (DESIGN.md section 8.3).
 pub const TABLE: &str = "inet hopak";
+
+/// The name of the dynamic pin set inside table `inet hopak` (DESIGN.md section 6.4).
+pub const PINNED_SET: &str = "pinned";
 
 /// The priority of the base chains: before the `filter` priority at which ufw's chains run, so that a drop
 /// here is final before ufw sees the packet (DESIGN.md section 8.3).
@@ -37,11 +49,13 @@ const PRIORITY: &str = "filter - 10";
 /// (DESIGN.md section 8.3, row 138).
 const NAT_PRIORITY: &str = "srcnat";
 
-/// The text that `nft -f -` reads to replace table `inet hopak` in one transaction.
+/// The text that `nft -f -` reads to reload table `inet hopak` in one atomic transaction without deleting
+/// the table or wiping `@pinned` (DESIGN.md section 8.3, ISSUES #32).
 ///
-/// It declares the table, deletes it and declares it again with its contents. The first line makes the
-/// delete succeed when the table does not exist yet; `nft` applies the whole file atomically, so the host is
-/// never without the table or with half of it (DESIGN.md section 8.3).
+/// The preamble idempotently adds the table, dynamic `@pinned` set, static sets and base chains, flushes
+/// the chains and static sets, tears down `postrouting` and `exit_blocked_v4` when no exit spokes exist,
+/// and then repopulates the static sets and chains. `nft` applies the whole file atomically, so the host
+/// is never without rules and live `@pinned` elements keep their remaining timeouts across reloads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterScript {
     text: String,
@@ -53,6 +67,33 @@ impl FilterScript {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+
+    /// Rewrites the elements of `@exit_blocked_v4` with `EXIT_BLOCKED_V4` coalesced with `extra`.
+    ///
+    /// Leaves non-exit scripts unchanged.
+    pub(crate) fn with_exit_blocked(&self, extra: &[IpNet]) -> Self {
+        let marker = "\tset exit_blocked_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = ";
+        let Some(start) = self.text.find(marker) else {
+            return self.clone();
+        };
+        let value_start = start + marker.len();
+        let Some(rest) = self.text.get(value_start..) else {
+            return self.clone();
+        };
+        let Some(rel_end) = rest.find('\n') else {
+            return self.clone();
+        };
+        let blocked = format_ipv4_prefixes(&coalesce_ipv4_prefixes(extra));
+        let mut text = String::with_capacity(self.text.len() + blocked.len());
+        if let Some(before) = self.text.get(..value_start) {
+            text.push_str(before);
+        }
+        text.push_str(&blocked);
+        if let Some(after) = rest.get(rel_end..) {
+            text.push_str(after);
+        }
+        Self { text }
+    }
 }
 
 impl Display for FilterScript {
@@ -61,19 +102,31 @@ impl Display for FilterScript {
     }
 }
 
-/// The filter of a netmap: table `inet hopak` with the pinned set and the chains `input`, `forward` and
-/// `output` of DESIGN.md section 8.3, and `postrouting` on a gateway with exit spokes.
-pub(crate) fn render(netmap: &Netmap, params: FilterParams) -> FilterScript {
+/// The filter of a netmap: table `inet hopak` with the dynamic `pinned` set, static sets
+/// `allowed_nested_src`, `relay_pairs` (and `exit_blocked_v4` when exit spokes exist), and the chains
+/// `input`, `forward` and `output` of DESIGN.md section 8.3, plus `postrouting` on a gateway with exit
+/// spokes.
+pub(crate) fn render(netmap: &Netmap, params: FilterParams, extra_exit_blocked: &[IpNet]) -> FilterScript {
     let facts = Facts::of(netmap);
     let mut out = Out::default();
-    table_start(
+    netmap_preamble(
         &mut out,
         format_args!(
             "Table {TABLE} of node {}, generated by hopak (DESIGN.md section 8.3).",
             netmap.me()
         ),
+        facts.has_exits(),
     );
+    out.line(0, format_args!("table {TABLE} {{"));
     pinned(&mut out);
+    out.blank();
+    allowed_nested_src(&mut out, &facts);
+    out.blank();
+    relay_pairs_set(&mut out, &facts);
+    if facts.has_exits() {
+        out.blank();
+        exit_blocked_set(&mut out, extra_exit_blocked);
+    }
     out.blank();
     input(&mut out, &facts, netmap, params);
     out.blank();
@@ -92,13 +145,13 @@ pub(crate) fn render(netmap: &Netmap, params: FilterParams) -> FilterScript {
 /// control stream to the coordinator host and its replies, and nothing else. [`BootstrapHost`] gives the
 /// rules and the reasons.
 ///
-/// It declares no `pinned` set: nothing nests through a tunnel with one peer, and the netmap's table,
-/// which replaces this one whole, declares it again.
+/// It declares no `pinned` set: nothing nests through a tunnel with one peer, and the netmap's table
+/// idempotently adds `pinned` when it replaces the chains.
 pub(crate) fn render_bootstrap(tunnel: &BootstrapHost) -> FilterScript {
     let mesh = DeviceId::Mesh.interface();
     let ours = quoted_set(&[mesh]);
     let mut out = Out::default();
-    table_start(
+    bootstrap_preamble(
         &mut out,
         format_args!(
             "Table {TABLE} of the bootstrap tunnel of node {}, generated by hopak (DESIGN.md sections 3.4 \
@@ -106,6 +159,7 @@ pub(crate) fn render_bootstrap(tunnel: &BootstrapHost) -> FilterScript {
             tunnel.me()
         ),
     );
+    out.line(0, format_args!("table {TABLE} {{"));
     // In: replies to the node's own address, and nothing else. No roster gives it an IPv4 address yet.
     chain_start(&mut out, "input");
     // No roster, no names: the bootstrap tunnel has no responder.
@@ -116,11 +170,12 @@ pub(crate) fn render_bootstrap(tunnel: &BootstrapHost) -> FilterScript {
     out.line(1, "}");
     out.blank();
     // Nothing is forwarded into or out of the tunnel, nor through a `hpk-gw0` that an earlier membership left
-    // (ISSUES #55): the forward chain names both devices, as the netmap's does.
+    // (ISSUES #55), and spoofed ULA mesh sources from non-hopak interfaces are dropped first (ISSUES #83).
     forward_start(
         &mut out,
         &quoted_set(&[mesh, DeviceId::Gateway.interface()]),
         None,
+        tunnel.ula().prefix(),
     );
     out.line(2, "drop");
     out.line(1, "}");
@@ -144,14 +199,87 @@ pub(crate) fn render_bootstrap(tunnel: &BootstrapHost) -> FilterScript {
     FilterScript { text: out.text }
 }
 
-/// The lines that open the file: a comment, then the table declared, deleted and declared again with what
-/// follows. The first declaration makes the delete succeed when the table does not exist yet, and
-/// `nft -f -` applies the file as one transaction (DESIGN.md section 8.3).
-fn table_start(out: &mut Out, comment: impl Display) {
+/// Non-destructive preamble for a netmap reload (ISSUES #32): ensures table `inet hopak`, dynamic
+/// `@pinned`, static sets, and base chains exist, flushes the chains and static sets atomically, and
+/// removes `postrouting` and `exit_blocked_v4` when no exit spokes are active. Never deletes the table or
+/// flushes `@pinned`.
+fn netmap_preamble(out: &mut Out, comment: impl Display, has_exits: bool) {
     out.line(0, format_args!("# {comment}"));
-    out.line(0, format_args!("table {TABLE}"));
-    out.line(0, format_args!("delete table {TABLE}"));
-    out.line(0, format_args!("table {TABLE} {{"));
+    out.line(0, format_args!("add table {TABLE}"));
+    out.line(
+        0,
+        format_args!("add set {TABLE} {PINNED_SET} {{ type ipv6_addr; flags timeout; }}"),
+    );
+    out.line(
+        0,
+        format_args!("add set {TABLE} allowed_nested_src {{ type ipv6_addr; flags interval; }}"),
+    );
+    out.line(
+        0,
+        format_args!("add set {TABLE} relay_pairs {{ type ipv6_addr . ipv6_addr; }}"),
+    );
+    for hook in ["input", "forward", "output"] {
+        out.line(
+            0,
+            format_args!(
+                "add chain {TABLE} {hook} {{ type filter hook {hook} priority {PRIORITY}; policy accept; }}"
+            ),
+        );
+    }
+    if has_exits {
+        out.line(
+            0,
+            format_args!("add set {TABLE} exit_blocked_v4 {{ type ipv4_addr; flags interval; }}"),
+        );
+        out.line(
+            0,
+            format_args!(
+                "add chain {TABLE} postrouting {{ type nat hook postrouting priority {NAT_PRIORITY}; \
+                 policy accept; }}"
+            ),
+        );
+    }
+    for hook in ["input", "forward", "output"] {
+        out.line(0, format_args!("flush chain {TABLE} {hook}"));
+    }
+    out.line(0, format_args!("flush set {TABLE} allowed_nested_src"));
+    out.line(0, format_args!("flush set {TABLE} relay_pairs"));
+    if has_exits {
+        out.line(0, format_args!("flush chain {TABLE} postrouting"));
+        out.line(0, format_args!("flush set {TABLE} exit_blocked_v4"));
+    } else {
+        // Ensure any `postrouting` chain or `exit_blocked_v4` set left by an earlier exit grant is torn
+        // down cleanly without failing when absent and without loading `nf_nat` on non-exit hosts.
+        out.line(0, format_args!("add chain {TABLE} postrouting"));
+        out.line(0, format_args!("flush chain {TABLE} postrouting"));
+        out.line(0, format_args!("delete chain {TABLE} postrouting"));
+        out.line(
+            0,
+            format_args!("add set {TABLE} exit_blocked_v4 {{ type ipv4_addr; flags interval; }}"),
+        );
+        out.line(0, format_args!("delete set {TABLE} exit_blocked_v4"));
+    }
+}
+
+/// Non-destructive preamble for the bootstrap tunnel (DESIGN.md sections 3.4 and 8.3, ISSUES #32): ensures
+/// the table and filter base chains exist, flushes them, and removes any leftover `postrouting` chain.
+fn bootstrap_preamble(out: &mut Out, comment: impl Display) {
+    out.line(0, format_args!("# {comment}"));
+    out.line(0, format_args!("add table {TABLE}"));
+    for hook in ["input", "forward", "output"] {
+        out.line(
+            0,
+            format_args!(
+                "add chain {TABLE} {hook} {{ type filter hook {hook} priority {PRIORITY}; policy accept; }}"
+            ),
+        );
+    }
+    for hook in ["input", "forward", "output"] {
+        out.line(0, format_args!("flush chain {TABLE} {hook}"));
+    }
+    out.line(0, format_args!("add chain {TABLE} postrouting"));
+    out.line(0, format_args!("flush chain {TABLE} postrouting"));
+    out.line(0, format_args!("delete chain {TABLE} postrouting"));
 }
 
 /// The first lines of a base chain named after its hook, at [`PRIORITY`] and with policy accept: what the
@@ -201,18 +329,18 @@ fn input_start(
     out.line(2, format_args!("iifname != {ours} return"));
 }
 
-/// The first lines of the forward chain: what neither enters nor leaves one of `ours` is left to ufw.
+/// The first lines of the forward chain: mesh sources arriving on any interface other than `ours` are
+/// dropped unconditionally before non-hopak traffic returns to ufw (DESIGN.md section 8.3, ISSUES #83).
 ///
-/// With `mesh_sources`, the IPv4 and IPv6 mesh prefixes, mesh sources that arrive on any other interface are
-/// dropped first, as in the input chain. A gateway with exit spokes writes them (DESIGN.md section 8.3, row
-/// 138): once its uplink forwards, a LAN host could otherwise send a member's address in a packet that
-/// matches the reply of a live flow, which the stateful rule, on any interface, would carry into `hpk-gw0`.
-fn forward_start(out: &mut Out, ours: &str, mesh_sources: Option<(&str, Ipv6Prefix)>) {
+/// On a host whose uplink forwards (`net.ipv4.ip_forward = 1`, Docker, or an exit grant) and whose
+/// reverse-path filter is loose, a LAN host could otherwise spoof a mesh source address matching the reply
+/// direction of a live flow and inject it into `hpk0` or `hpk-gw0` through the stateful accept.
+fn forward_start(out: &mut Out, ours: &str, mesh4: Option<&str>, ula: Ipv6Prefix) {
     chain_start(out, "forward");
-    if let Some((mesh4, ula)) = mesh_sources {
+    if let Some(mesh4) = mesh4 {
         out.line(2, format_args!("iifname != {ours} ip saddr {mesh4} drop"));
-        out.line(2, format_args!("iifname != {ours} ip6 saddr {ula} drop"));
     }
+    out.line(2, format_args!("iifname != {ours} ip6 saddr {ula} drop"));
     out.line(2, format_args!("iifname != {ours} oifname != {ours} return"));
 }
 
@@ -234,6 +362,10 @@ struct Facts {
     transports: Vec<Ipv6Addr>,
     /// The transport prefixes of the relays this node holds as peers with full access.
     relay_prefixes: Vec<Ipv6Prefix>,
+    /// Bidirectional `(src, dst)` transport pairs forwarded on `hpk0` when this node is a relay: both the
+    /// compiled policy pairs and, on a non-coordinator relay, open-invite <-> coordinator-host pairs
+    /// (DESIGN.md section 3.3, section 8.3, ISSUES #12).
+    relay_pairs: Vec<(Ipv6Addr, Ipv6Addr)>,
     /// The app IPv6 addresses of the members on the mesh device with full access.
     full_members: Vec<Ipv6Addr>,
     /// The app IPv6 addresses of every member on the mesh device, restricted ones too.
@@ -255,6 +387,7 @@ impl Facts {
         let app6 = ula.app_prefix();
         let mesh = netmap.mesh();
         let gateway = netmap.gateway().is_some();
+        let coordinator = netmap.roles().contains(Roles::COORDINATOR);
         let mut ifaces = vec![DeviceId::Mesh.interface()];
         if gateway {
             ifaces.push(DeviceId::Gateway.interface());
@@ -273,6 +406,8 @@ impl Facts {
         let mut full_members = Vec::new();
         let mut members = Vec::new();
         let mut invites = Vec::new();
+        let mut invite_nodes = Vec::new();
+        let mut coord_peer: Option<NodeId> = None;
         for peer in mesh.peers() {
             match peer.kind() {
                 PeerKind::Member(member) => {
@@ -280,8 +415,14 @@ impl Facts {
                     if member.access() == Access::Full {
                         full_members.extend(app_v6(peer.node()));
                     }
+                    if member.roles().contains(Roles::COORDINATOR) {
+                        coord_peer = Some(peer.node());
+                    }
                 }
-                PeerKind::Invite => invites.extend(app_v6(peer.node())),
+                PeerKind::Invite => {
+                    invites.extend(app_v6(peer.node()));
+                    invite_nodes.push(peer.node());
+                }
                 PeerKind::Spoke(_) => {}
             }
         }
@@ -296,6 +437,7 @@ impl Facts {
             })
             .map(hopak_core::Relay::prefix)
             .collect::<Vec<_>>();
+        let relay_pairs = collect_relay_pairs(netmap, coord_peer, &invite_nodes);
         let visible: Vec<(Ipv4Addr, Ipv6Addr)> = netmap
             .policy()
             .compiled()
@@ -310,13 +452,14 @@ impl Facts {
             me: netmap.me(),
             ifaces,
             gateway,
-            coordinator: netmap.roles().contains(Roles::COORDINATOR),
+            coordinator,
             mesh4: plan.mesh4().to_string(),
             ula: ula.prefix(),
             own_v4,
             own_v6: app_own.first().copied(),
             transports: sorted(transports),
             relay_prefixes: sorted_prefixes(relay_prefixes),
+            relay_pairs: sorted(relay_pairs),
             full_members: sorted(full_members),
             members: sorted(members),
             invites: sorted(invites),
@@ -350,6 +493,41 @@ fn sorted_prefixes(mut prefixes: Vec<Ipv6Prefix>) -> Vec<Ipv6Prefix> {
     prefixes
 }
 
+/// Collects bidirectional `(src, dst)` relay transport pairs for `@relay_pairs` (DESIGN.md section 8.3,
+/// ISSUES #12): both compiled policy pairs and, on a non-coordinator relay, open-invite <-> coordinator
+/// transport pairs.
+fn collect_relay_pairs(
+    netmap: &Netmap,
+    coord_peer: Option<NodeId>,
+    invite_nodes: &[NodeId],
+) -> Vec<(Ipv6Addr, Ipv6Addr)> {
+    let mut pairs: Vec<(Ipv6Addr, Ipv6Addr)> = netmap
+        .policy()
+        .compiled()
+        .relay_pairs()
+        .iter()
+        .flat_map(|pair| {
+            let (a, b) = pair.transports();
+            [(a, b), (b, a)]
+        })
+        .collect();
+    let roles = netmap.roles();
+    if roles.contains(Roles::RELAY)
+        && !roles.contains(Roles::COORDINATOR)
+        && let Some(coord_node) = coord_peer
+        && let Ok(coord_transport) = netmap.address_plan().ula().transport(netmap.me(), coord_node)
+    {
+        let ula = netmap.address_plan().ula();
+        for &invite_node in invite_nodes {
+            if let Ok(invite_transport) = ula.transport(netmap.me(), invite_node) {
+                pairs.push((invite_transport, coord_transport));
+                pairs.push((coord_transport, invite_transport));
+            }
+        }
+    }
+    pairs
+}
+
 /// The items in rising order, each once: the order in which `nft list` prints the elements of a set.
 fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
     items.sort_unstable();
@@ -357,12 +535,52 @@ fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
     items
 }
 
-/// The set of DESIGN.md section 6.4. Its elements, the transport addresses of pinned peers, are written
-/// over netlink with a timeout (milestone M3); the table only declares it.
+/// The dynamic set of DESIGN.md section 6.4. Its elements, the transport addresses of pinned peers, are
+/// written over `nf_tables` netlink with a timeout and survive every non-destructive reload (ISSUES #32).
 fn pinned(out: &mut Out) {
-    out.line(1, "set pinned {");
+    out.line(1, format_args!("set {PINNED_SET} {{"));
     out.line(2, "type ipv6_addr");
     out.line(2, "flags timeout");
+    out.line(1, "}");
+}
+
+/// Static interval set of relay transport prefixes allowed to deliver nested tunnel datagrams into `hpk0`,
+/// flushed and repopulated on every reload (ISSUES #32).
+fn allowed_nested_src(out: &mut Out, facts: &Facts) {
+    out.line(1, "set allowed_nested_src {");
+    out.line(2, "type ipv6_addr");
+    out.line(2, "flags interval");
+    if !facts.relay_prefixes.is_empty() {
+        out.line(2, format_args!("elements = {}", braced(&facts.relay_prefixes)));
+    }
+    out.line(1, "}");
+}
+
+/// Static set of bidirectional transport address pairs forwarded on `hpk0` by a relay (DESIGN.md section
+/// 8.3, ISSUES #12, #32), flushed and repopulated on every reload.
+fn relay_pairs_set(out: &mut Out, facts: &Facts) {
+    out.line(1, "set relay_pairs {");
+    out.line(2, "type ipv6_addr . ipv6_addr");
+    if !facts.relay_pairs.is_empty() {
+        let pairs: Vec<String> = facts
+            .relay_pairs
+            .iter()
+            .map(|(a, b)| format!("{a} . {b}"))
+            .collect();
+        out.line(2, format_args!("elements = {}", braced(&pairs)));
+    }
+    out.line(1, "}");
+}
+
+/// Static interval set of IPv4 prefixes an exit spoke may not reach through this gateway (DESIGN.md
+/// section 8.3, ISSUES #82): `EXIT_BLOCKED_V4` coalesced with host-connected public prefixes and any
+/// resolved gateway public endpoint addresses.
+fn exit_blocked_set(out: &mut Out, extra: &[IpNet]) {
+    let blocked = coalesce_ipv4_prefixes(extra);
+    out.line(1, "set exit_blocked_v4 {");
+    out.line(2, "type ipv4_addr");
+    out.line(2, "flags interval");
+    out.line(2, format_args!("elements = {}", format_ipv4_prefixes(&blocked)));
     out.line(1, "}");
 }
 
@@ -397,10 +615,9 @@ fn input(out: &mut Out, facts: &Facts, netmap: &Netmap, params: FilterParams) {
     destination(out, facts, &tunnel_dports);
     stateful(out, 2, "");
     if !facts.relay_prefixes.is_empty() {
-        let prefixes = set(&facts.relay_prefixes);
         out.line(
             2,
-            format_args!("iifname \"{mesh}\" ip6 saddr {prefixes} udp dport {tunnel_dports} accept"),
+            format_args!("iifname \"{mesh}\" ip6 saddr @allowed_nested_src udp dport {tunnel_dports} accept"),
         );
     }
     // The agents' channel speaks between app IPv6 addresses (DESIGN.md sections 7.1 and 13.4). A member
@@ -577,32 +794,16 @@ fn forward(out: &mut Out, facts: &Facts, netmap: &Netmap) {
     // with its spokes and may keep its forwarding flags, as after a restart (ISSUES #55), and what it would
     // forward from them must meet the final drop, not ufw (DESIGN.md section 8.3, decision-log row 118).
     let ours = quoted_set(&[mesh, spokes]);
-    let mesh_sources = facts.has_exits().then_some((facts.mesh4.as_str(), facts.ula));
-    forward_start(out, &ours, mesh_sources);
-    // The relay forward rule (DESIGN.md section 8.3, point 4). Nested WireGuard between the transport
-    // addresses of a pair, in both directions; the port is the receiver's own business, and its input chain
-    // admits its WireGuard port alone on a transport address.
-    // In the order of the addresses, which is the order in which `nft list` prints the elements.
-    let pairs: Vec<(Ipv6Addr, Ipv6Addr)> = netmap
-        .policy()
-        .compiled()
-        .relay_pairs()
-        .iter()
-        .flat_map(|pair| {
-            let (a, b) = pair.transports();
-            [(a, b), (b, a)]
-        })
-        .collect();
-    let pairs: Vec<String> = sorted(pairs)
-        .into_iter()
-        .map(|(a, b)| format!("{a} . {b}"))
-        .collect();
-    if !pairs.is_empty() {
+    forward_start(out, &ours, Some(facts.mesh4.as_str()), facts.ula);
+    // The relay forward rule (DESIGN.md section 8.3, point 4; ISSUES #12). Nested WireGuard between the
+    // transport addresses of a pair in `@relay_pairs`, in both directions; the port is the receiver's own
+    // business, whose input chain admits its tunnel port alone on a transport address.
+    if !facts.relay_pairs.is_empty() {
         out.line(
             2,
             format_args!(
-                "iifname \"{mesh}\" oifname \"{mesh}\" ip6 saddr . ip6 daddr {} meta l4proto udp accept",
-                braced(&pairs)
+                "iifname \"{mesh}\" oifname \"{mesh}\" \
+                 ip6 saddr . ip6 daddr @relay_pairs meta l4proto udp accept"
             ),
         );
     }
@@ -664,12 +865,8 @@ fn exit_clamp(out: &mut Out, facts: &Facts, ours: &str) {
 fn exit_forward(out: &mut Out, facts: &Facts, ours: &str) {
     let head = exit_head(ours);
     let v4 = format!("{head} ip saddr {}", set(&facts.exit_v4));
-    let blocked: Vec<String> = EXIT_BLOCKED_V4
-        .iter()
-        .map(|(network, prefix_len)| format!("{network}/{prefix_len}"))
-        .collect();
     out.line(2, format_args!("{v4} ct state {{ invalid, untracked }} drop"));
-    out.line(2, format_args!("{v4} ip daddr != {} accept", braced(&blocked)));
+    out.line(2, format_args!("{v4} ip daddr != @exit_blocked_v4 accept"));
     out.line(2, format_args!("{v4} reject with icmp admin-prohibited"));
     out.line(
         2,
@@ -798,6 +995,146 @@ fn range_set(ranges: &[PortRange]) -> String {
     set(ranges)
 }
 
+/// Formats sorted disjoint IPv4 CIDRs as an `nft` set element list; `/32` hosts are written without the
+/// suffix, matching `nft list`.
+fn format_ipv4_prefixes(prefixes: &[(Ipv4Addr, u8)]) -> String {
+    let formatted: Vec<String> = prefixes
+        .iter()
+        .map(|&(network, prefix_len)| {
+            if prefix_len == 32 {
+                network.to_string()
+            } else {
+                format!("{network}/{prefix_len}")
+            }
+        })
+        .collect();
+    braced(&formatted)
+}
+
+/// Returns `EXIT_BLOCKED_V4` combined with any IPv4 prefixes in `extra` (`1..=32`), coalesced into
+/// strictly sorted, disjoint minimal CIDRs so `nft` never rejects overlapping or adjacent intervals
+/// (ISSUES #82).
+pub(crate) fn coalesce_ipv4_prefixes(extra: &[IpNet]) -> Vec<(Ipv4Addr, u8)> {
+    let mut intervals: Vec<(u32, u32)> = EXIT_BLOCKED_V4
+        .iter()
+        .filter_map(|&(addr, len)| v4_interval(addr, len))
+        .collect();
+    for net in extra {
+        if let IpAddr::V4(addr) = net.addr()
+            && let Some(interval) = v4_interval(addr, net.prefix_len())
+        {
+            intervals.push(interval);
+        }
+    }
+    coalesce_v4_intervals(intervals)
+}
+
+/// Returns the IPv4 prefixes in `candidates` (`1..=32`) that are not already covered by `EXIT_BLOCKED_V4`,
+/// coalesced into minimal sorted disjoint `IpNet` prefixes (ISSUES #82).
+pub(crate) fn public_v4_prefixes(candidates: &[(Ipv4Addr, u8)]) -> Vec<IpNet> {
+    let blocked = coalesce_v4_intervals(
+        EXIT_BLOCKED_V4
+            .iter()
+            .filter_map(|&(addr, len)| v4_interval(addr, len))
+            .collect(),
+    );
+    let blocked_intervals: Vec<(u32, u32)> = blocked
+        .into_iter()
+        .filter_map(|(addr, len)| v4_interval(addr, len))
+        .collect();
+    let mut kept = Vec::new();
+    for &(addr, len) in candidates {
+        let Some((start, end)) = v4_interval(addr, len) else {
+            continue;
+        };
+        // Subtract any overlap with `EXIT_BLOCKED_V4` so partial overlaps still block the public part.
+        let mut cursor = u64::from(start);
+        let limit = u64::from(end);
+        for &(b_start, b_end) in &blocked_intervals {
+            let bs = u64::from(b_start);
+            let be = u64::from(b_end);
+            if be < cursor {
+                continue;
+            }
+            if bs > limit {
+                break;
+            }
+            if bs > cursor
+                && let (Ok(s), Ok(e)) = (u32::try_from(cursor), u32::try_from(bs - 1))
+            {
+                kept.push((s, e));
+            }
+            cursor = be.saturating_add(1);
+            if cursor > limit {
+                break;
+            }
+        }
+        if cursor <= limit
+            && let (Ok(s), Ok(e)) = (u32::try_from(cursor), u32::try_from(limit))
+        {
+            kept.push((s, e));
+        }
+    }
+    coalesce_v4_intervals(kept)
+        .into_iter()
+        .filter_map(|(addr, len)| IpNet::new(IpAddr::V4(addr), len).ok())
+        .collect()
+}
+
+/// Converts an IPv4 address and prefix length (`1..=32`) into its inclusive `[start, end]` range.
+/// Prefix length 0 is ignored so a bogus default route never blocks the entire IPv4 space.
+fn v4_interval(addr: Ipv4Addr, prefix_len: u8) -> Option<(u32, u32)> {
+    if prefix_len == 0 || prefix_len > 32 {
+        return None;
+    }
+    let shift = 32_u32.saturating_sub(u32::from(prefix_len));
+    let mask = u32::MAX.checked_shl(shift).unwrap_or(0);
+    let start = u32::from(addr) & mask;
+    let end = start | !mask;
+    Some((start, end))
+}
+
+/// Merges overlapping and directly adjacent `[start, end]` IPv4 intervals and decomposes them into minimal
+/// sorted disjoint CIDRs.
+fn coalesce_v4_intervals(mut intervals: Vec<(u32, u32)>) -> Vec<(Ipv4Addr, u8)> {
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some((_, last_end)) = merged.last_mut()
+            && u64::from(start) <= u64::from(*last_end).saturating_add(1)
+        {
+            if end > *last_end {
+                *last_end = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+    let mut cidrs = Vec::with_capacity(merged.len());
+    for (start, end) in merged {
+        let mut cur = u64::from(start);
+        let limit = u64::from(end);
+        while cur <= limit {
+            let max_align = if cur == 0 {
+                31
+            } else {
+                cur.trailing_zeros().min(31)
+            };
+            let remaining = limit - cur + 1;
+            let max_size = 63_u32.saturating_sub(remaining.leading_zeros());
+            let host_bits = max_align.min(max_size).min(31);
+            let prefix_len = u8::try_from(32_u32.saturating_sub(host_bits)).unwrap_or(32);
+            let network = Ipv4Addr::from(u32::try_from(cur).unwrap_or(u32::MAX));
+            cidrs.push((network, prefix_len));
+            cur = cur.saturating_add(1_u64 << host_bits);
+        }
+    }
+    cidrs
+}
+
 /// The text being written, with tab indentation as `nft list` prints it.
 #[derive(Default)]
 struct Out {
@@ -835,5 +1172,128 @@ mod tests {
         let ranges = [PortRange::single(22).unwrap(), PortRange::new(80, 90).unwrap()];
         assert_eq!(range_set(&ranges), "{ 22, 80-90 }");
         assert_eq!(range_set(&[PortRange::ALL]), "1-65535");
+    }
+
+    #[test]
+    fn exit_blocked_coalescing_preserves_base_and_merges_overlaps_and_siblings() {
+        // Without extra prefixes, EXIT_BLOCKED_V4 round-trips identically.
+        assert_eq!(coalesce_ipv4_prefixes(&[]), EXIT_BLOCKED_V4);
+
+        let net = |s: &str, len: u8| IpNet::new(s.parse().unwrap(), len).unwrap();
+        // Private prefix already inside 10.0.0.0/8 is absorbed; /0 and IPv6 are ignored.
+        let extra = [
+            net("10.77.0.0", 24),
+            net("0.0.0.0", 0),
+            net("2001:db8::", 32),
+            net("198.51.100.0", 25),
+            net("198.51.100.128", 25),
+            net("198.51.100.42", 32),
+            net("203.0.113.254", 32),
+        ];
+        let merged = coalesce_ipv4_prefixes(&extra);
+        assert!(
+            merged.contains(&(Ipv4Addr::new(198, 51, 100, 0), 24)),
+            "{merged:?}"
+        );
+        assert!(
+            !merged.contains(&(Ipv4Addr::new(198, 51, 100, 42), 32)),
+            "subsumed by /24: {merged:?}"
+        );
+        assert!(
+            merged.contains(&(Ipv4Addr::new(203, 0, 113, 254), 32)),
+            "{merged:?}"
+        );
+        assert!(
+            !merged.contains(&(Ipv4Addr::new(10, 77, 0, 0), 24)),
+            "subsumed by 10.0.0.0/8: {merged:?}"
+        );
+
+        let formatted = format_ipv4_prefixes(&merged);
+        assert!(formatted.contains("198.51.100.0/24"), "{formatted}");
+        assert!(formatted.contains("203.0.113.254"), "{formatted}");
+        assert!(!formatted.contains("203.0.113.254/32"), "{formatted}");
+    }
+
+    #[test]
+    fn public_v4_prefixes_strips_private_ranges_and_keeps_connected_public_prefixes() {
+        let kept = public_v4_prefixes(&[
+            (Ipv4Addr::new(10, 77, 0, 1), 24),
+            (Ipv4Addr::new(192, 168, 1, 10), 24),
+            (Ipv4Addr::new(192, 0, 2, 1), 24),
+            (Ipv4Addr::new(198, 51, 100, 5), 24),
+            (Ipv4Addr::new(198, 51, 100, 99), 32),
+        ]);
+        assert_eq!(
+            kept,
+            [
+                IpNet::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24).unwrap(),
+                IpNet::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_v4_intervals_never_emits_prefix_len_zero() {
+        let halves = vec![
+            v4_interval(Ipv4Addr::new(128, 0, 0, 0), 1).unwrap(),
+            v4_interval(Ipv4Addr::UNSPECIFIED, 1).unwrap(),
+        ];
+        assert_eq!(
+            coalesce_v4_intervals(halves),
+            vec![(Ipv4Addr::UNSPECIFIED, 1), (Ipv4Addr::new(128, 0, 0, 0), 1),]
+        );
+    }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn contains(cidrs: &[(Ipv4Addr, u8)], ip: u32) -> bool {
+            cidrs
+                .iter()
+                .any(|&(net, len)| v4_interval(net, len).is_some_and(|(start, end)| ip >= start && ip <= end))
+        }
+
+        proptest! {
+            #![proptest_config(proptest::test_runner::Config {
+                failure_persistence: None,
+                cases: if cfg!(miri) { 8 } else { 128 },
+                ..proptest::test_runner::Config::default()
+            })]
+
+            #[test]
+            fn coalesced_cidrs_are_strictly_sorted_disjoint_and_cover_the_exact_same_addresses(
+                inputs in proptest::collection::vec((any::<u32>(), 1_u8..=32), 0..16),
+                probes in proptest::collection::vec(any::<u32>(), 0..32),
+            ) {
+                let raw: Vec<(Ipv4Addr, u8)> = inputs
+                    .iter()
+                    .map(|&(ip, len)| (Ipv4Addr::from(ip), len))
+                    .collect();
+                let intervals: Vec<(u32, u32)> = raw
+                    .iter()
+                    .filter_map(|&(ip, len)| v4_interval(ip, len))
+                    .collect();
+                let merged = coalesce_v4_intervals(intervals);
+                // Strictly sorted and disjoint (no overlapping ranges that nft would reject).
+                let mut prev_end: Option<u64> = None;
+                for &(net, len) in &merged {
+                    let (start, end) = v4_interval(net, len).unwrap();
+                    prop_assert_eq!(u32::from(net), start);
+                    if let Some(prev) = prev_end {
+                        prop_assert!(u64::from(start) > prev, "overlap in {merged:?}");
+                    }
+                    prev_end = Some(u64::from(end));
+                }
+                // Exact membership equivalence on every endpoint and random probe.
+                for ip in probes
+                    .into_iter()
+                    .chain(inputs.iter().map(|&(ip, _)| ip))
+                {
+                    prop_assert_eq!(contains(&raw, ip), contains(&merged, ip));
+                }
+            }
+        }
     }
 }

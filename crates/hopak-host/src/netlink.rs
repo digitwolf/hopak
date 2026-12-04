@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
+use hopak_core::path::LocalNet;
 use hopak_core::{DeviceId, IpNet};
 use hopak_proto::{AddressPlan, chain};
 use rtnetlink::packet_route::AddressFamily;
@@ -22,9 +23,11 @@ use rtnetlink::packet_route::route::{
 use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 
 use crate::error::{EACCES, EEXIST, ENODEV, EPERM, HostError, NetlinkError, NftError, Step};
-use crate::filter::FilterScript;
+use crate::filter::{FilterScript, public_v4_prefixes};
 use crate::forwarding::{FlagChange, Forwarding};
+use crate::monitor::read_local_net;
 use crate::nft::Nft;
+use crate::pin::{PinError, PinHandle};
 use crate::plan::{self, InterfaceAddress, RouteSpec};
 use crate::probe::Proc;
 use crate::state::HostState;
@@ -127,6 +130,8 @@ pub struct LinuxHost {
     indexes: BTreeMap<DeviceId, u32>,
     /// The uplink flags of an internet exit, the record of those the agent owns, and the exit table.
     uplinks: Uplinks,
+    /// Lazy `NETLINK_NETFILTER` handle for `@pinned` updates (DESIGN.md section 6.4).
+    pin: Option<PinHandle>,
 }
 
 impl LinuxHost {
@@ -158,6 +163,7 @@ impl LinuxHost {
             forwarding: Forwarding::default(),
             indexes: BTreeMap::new(),
             uplinks: Uplinks::default(),
+            pin: None,
         };
         Ok((host, connection))
     }
@@ -721,6 +727,95 @@ impl LinuxHost {
         self.filter = None;
     }
 
+    /// Pins `addr` in `@pinned` inside table `inet hopak` with timeout `ttl` over `nf_tables` netlink
+    /// (DESIGN.md section 6.4).
+    ///
+    /// Lazily opens the `NETLINK_NETFILTER` socket on first use. Calling `pin_add` on an already-pinned
+    /// address refreshes its timeout atomically.
+    ///
+    /// # Errors
+    ///
+    /// A [`PinError`] if the netlink socket cannot be opened or the kernel rejects the update.
+    pub async fn pin_add(&mut self, addr: Ipv6Addr, ttl: Duration) -> Result<(), PinError> {
+        self.pin_handle()?.pin_add(addr, ttl).await
+    }
+
+    /// Pins multiple transport IPv6 addresses in `@pinned` inside one atomic `nf_tables` batch
+    /// (DESIGN.md section 6.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::pin_add`].
+    pub async fn pin_add_many(&mut self, addrs: &[Ipv6Addr], ttl: Duration) -> Result<(), PinError> {
+        self.pin_handle()?.pin_add_many(addrs, ttl).await
+    }
+
+    /// Removes `addr` from `@pinned` inside table `inet hopak` over `nf_tables` netlink (DESIGN.md
+    /// section 6.4). Idempotent when `addr` is already absent or expired.
+    ///
+    /// # Errors
+    ///
+    /// A [`PinError`] if the netlink socket cannot be opened or the kernel rejects the update.
+    pub async fn pin_del(&mut self, addr: Ipv6Addr) -> Result<(), PinError> {
+        self.pin_handle()?.pin_del(addr).await
+    }
+
+    /// Removes multiple transport IPv6 addresses from `@pinned` inside one atomic `nf_tables` batch
+    /// (DESIGN.md section 6.4). Idempotent when elements are already absent or expired.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::pin_del`].
+    pub async fn pin_del_many(&mut self, addrs: &[Ipv6Addr]) -> Result<(), PinError> {
+        self.pin_handle()?.pin_del_many(addrs).await
+    }
+
+    fn pin_handle(&mut self) -> Result<&mut PinHandle, PinError> {
+        if self.pin.is_none() {
+            self.pin = Some(PinHandle::open()?);
+        }
+        self.pin.as_mut().ok_or(PinError::NoRuntime)
+    }
+
+    /// Public IPv4 prefixes directly connected to interfaces other than `lo` and `hpk*` (ISSUES #82).
+    ///
+    /// Reads interface IPv4 addresses and main-table link-scope IPv4 routes over rtnetlink, excludes ranges
+    /// already covered by `EXIT_BLOCKED_V4`, and returns minimal sorted disjoint prefixes suitable for
+    /// [`HostState::with_exit_blocked`].
+    ///
+    /// # Errors
+    ///
+    /// The netlink failures of reading links, addresses, and routes.
+    pub async fn connected_ipv4_prefixes(&self) -> Result<Vec<IpNet>, HostError> {
+        let links = self.links().await?;
+        let addrs: Vec<AddressMessage> = bounded(
+            Step::ReadAddresses,
+            self.handle.address().get().execute().try_collect(),
+        )
+        .await?;
+        let routes: Vec<RouteMessage> = bounded(
+            Step::ReadRoutes,
+            self.handle
+                .route()
+                .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
+                .execute()
+                .try_collect(),
+        )
+        .await?;
+        Ok(connected_ipv4_prefixes_from(&links, &addrs, &routes))
+    }
+
+    /// Current host [`LocalNet`] view over rtnetlink (DESIGN.md section 6.8), ready to feed into
+    /// `PathManager::Event::NetChanged`.
+    ///
+    /// # Errors
+    ///
+    /// The netlink failures of reading links, addresses, and routes.
+    pub async fn local_net(&self, plan: Option<AddressPlan>) -> Result<LocalNet, HostError> {
+        let (net, _) = read_local_net(&self.handle, plan).await?;
+        Ok(net)
+    }
+
     /// Takes away what this agent holds on the host beside the WireGuard peers: the forwarding flags a state
     /// of this run wanted, the uplink flags it owns with table `inet hopak-exit` ([`Self::clear_uplinks`]),
     /// the routes under [`ROUTE_PROTOCOL`] in the main table, the addresses of `hpk0` and `hpk-gw0` but the
@@ -1085,7 +1180,7 @@ impl LinuxHost {
 }
 
 /// Runs one netlink request under [`NETLINK_TIMEOUT`] and gives its error the meaning the caller can act on.
-async fn bounded<T>(
+pub(crate) async fn bounded<T>(
     step: Step,
     request: impl Future<Output = Result<T, rtnetlink::Error>>,
 ) -> Result<T, HostError> {
@@ -1094,6 +1189,55 @@ async fn bounded<T>(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(classify(step, NetlinkError::new(error))),
     }
+}
+
+/// Extracts public IPv4 prefixes directly connected to non-`lo`, non-`hpk*` interfaces from link, address,
+/// and route dumps (ISSUES #82).
+fn connected_ipv4_prefixes_from(
+    links: &[LinkMessage],
+    addrs: &[AddressMessage],
+    routes: &[RouteMessage],
+) -> Vec<IpNet> {
+    let external: BTreeSet<u32> = links
+        .iter()
+        .filter(|link| link_name(link).is_some_and(|name| name != "lo" && !name.starts_with("hpk")))
+        .map(|link| link.header.index)
+        .collect();
+    let mut candidates = Vec::new();
+    for msg in addrs {
+        if !external.contains(&msg.header.index) || msg.header.family != AddressFamily::Inet {
+            continue;
+        }
+        if let Some(IpAddr::V4(v4)) = address_of(msg)
+            && (1..=32).contains(&msg.header.prefix_len)
+        {
+            candidates.push((v4, msg.header.prefix_len));
+        }
+    }
+    for msg in routes {
+        if msg.header.address_family != AddressFamily::Inet
+            || msg.header.kind != RouteType::Unicast
+            || msg.header.scope != RouteScope::Link
+            || table_of(msg) != u32::from(RouteHeader::RT_TABLE_MAIN)
+            || msg.header.protocol == RouteProtocol::from(ROUTE_PROTOCOL)
+            || !(1..=32).contains(&msg.header.destination_prefix_length)
+        {
+            continue;
+        }
+        let oif_external = msg.attributes.iter().any(|attr| match attr {
+            RouteAttribute::Oif(idx) => external.contains(idx),
+            _ => false,
+        });
+        if !oif_external {
+            continue;
+        }
+        for attr in &msg.attributes {
+            if let RouteAttribute::Destination(RouteAddress::Inet(v4)) = attr {
+                candidates.push((*v4, msg.header.destination_prefix_length));
+            }
+        }
+    }
+    public_v4_prefixes(&candidates)
 }
 
 fn classify(step: Step, source: NetlinkError) -> HostError {
@@ -1115,7 +1259,7 @@ fn device_of(indexes: &BTreeMap<DeviceId, u32>, index: u32) -> Option<DeviceId> 
         .map(|(device, _)| *device)
 }
 
-fn link_name(link: &LinkMessage) -> Option<&str> {
+pub(crate) fn link_name(link: &LinkMessage) -> Option<&str> {
     link.attributes.iter().find_map(|attribute| match attribute {
         LinkAttribute::IfName(name) => Some(name.as_str()),
         _ => None,
@@ -1155,7 +1299,7 @@ fn lead_first(mut found: Vec<(u32, IpAddr)>, lead: &[u32]) -> Vec<IpAddr> {
 
 /// The interface's own address of an address message: `IFA_LOCAL` for IPv4, where `IFA_ADDRESS` is the peer
 /// of a point-to-point link, and `IFA_ADDRESS` for IPv6.
-fn address_of(message: &AddressMessage) -> Option<IpAddr> {
+pub(crate) fn address_of(message: &AddressMessage) -> Option<IpAddr> {
     let local = message.attributes.iter().find_map(|attribute| match attribute {
         AddressAttribute::Local(addr) => Some(*addr),
         _ => None,
@@ -1168,7 +1312,7 @@ fn address_of(message: &AddressMessage) -> Option<IpAddr> {
 }
 
 /// The table of a route: its `RTA_TABLE` attribute, which holds table numbers above 255, or its header's.
-fn table_of(message: &RouteMessage) -> u32 {
+pub(crate) fn table_of(message: &RouteMessage) -> u32 {
     message
         .attributes
         .iter()
@@ -1194,7 +1338,7 @@ fn default_route_indexes(routes: &[RouteMessage]) -> Vec<u32> {
 
 /// [`default_route_indexes`] for the routes of `family`: `lan_addresses` asks for IPv6 too, on a host
 /// without an IPv4 default route.
-fn default_route_indexes_of(routes: &[RouteMessage], family: AddressFamily) -> Vec<u32> {
+pub(crate) fn default_route_indexes_of(routes: &[RouteMessage], family: AddressFamily) -> Vec<u32> {
     let metric = |message: &RouteMessage| {
         message
             .attributes
@@ -1312,7 +1456,7 @@ fn spec_of(message: &RouteMessage, indexes: &BTreeMap<DeviceId, u32>) -> Option<
     })
 }
 
-fn ip_of(address: &RouteAddress) -> Option<IpAddr> {
+pub(crate) fn ip_of(address: &RouteAddress) -> Option<IpAddr> {
     match address {
         RouteAddress::Inet(addr) => Some(IpAddr::V4(*addr)),
         RouteAddress::Inet6(addr) => Some(IpAddr::V6(*addr)),
@@ -1583,6 +1727,71 @@ mod tests {
         assert_eq!(
             source.as_deref(),
             Some("the kernel refused the request with Invalid argument (os error 22)")
+        );
+    }
+
+    #[test]
+    fn connected_ipv4_prefixes_finds_external_public_prefixes_and_skips_lo_hopak_and_private() {
+        let link = |index: u32, name: &str| {
+            let mut msg = LinkMessage::default();
+            msg.header.index = index;
+            msg.attributes.push(LinkAttribute::IfName(name.to_owned()));
+            msg
+        };
+        let make_v4_addr = |index: u32, ip: Ipv4Addr, prefix_len: u8| {
+            let mut msg = AddressMessage::default();
+            msg.header.index = index;
+            msg.header.family = AddressFamily::Inet;
+            msg.header.prefix_len = prefix_len;
+            msg.attributes.push(AddressAttribute::Local(IpAddr::V4(ip)));
+            msg
+        };
+        let link_route = |oif: u32, dst: Ipv4Addr, prefix_len: u8, proto: RouteProtocol| {
+            let mut msg = route(
+                prefix_len,
+                vec![
+                    RouteAttribute::Oif(oif),
+                    RouteAttribute::Destination(RouteAddress::Inet(dst)),
+                ],
+            );
+            msg.header.scope = RouteScope::Link;
+            msg.header.protocol = proto;
+            msg
+        };
+        let links = [
+            link(1, "lo"),
+            link(2, "up0"),
+            link(3, "side0"),
+            link(4, "hpk0"),
+            link(5, "hpk-gw0"),
+        ];
+        let addrs = [
+            make_v4_addr(1, Ipv4Addr::LOCALHOST, 8),
+            make_v4_addr(2, Ipv4Addr::new(10, 77, 0, 1), 24),
+            make_v4_addr(3, Ipv4Addr::new(192, 0, 2, 1), 24),
+            make_v4_addr(4, Ipv4Addr::new(100, 80, 7, 1), 32),
+            // Even a public IP on hpk0 is ignored because it is our own interface.
+            make_v4_addr(4, Ipv4Addr::new(203, 0, 113, 1), 24),
+        ];
+        let routes = [
+            // Public on-link route on side0 is included.
+            link_route(3, Ipv4Addr::new(198, 51, 100, 0), 24, RouteProtocol::Static),
+            // Agent's own route protocol is ignored.
+            link_route(
+                3,
+                Ipv4Addr::new(203, 0, 113, 0),
+                24,
+                RouteProtocol::from(ROUTE_PROTOCOL),
+            ),
+            // Route on hpk-gw0 is ignored.
+            link_route(5, Ipv4Addr::new(203, 0, 113, 0), 24, RouteProtocol::Boot),
+        ];
+        assert_eq!(
+            connected_ipv4_prefixes_from(&links, &addrs, &routes),
+            [
+                IpNet::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24).unwrap(),
+                IpNet::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap(),
+            ]
         );
     }
 }

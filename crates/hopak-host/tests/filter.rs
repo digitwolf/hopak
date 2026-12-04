@@ -82,6 +82,17 @@ fn chain<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// The lines of one named set inside `table inet hopak { ... }`, without its opening/closing braces.
+fn named_set<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let start = format!("\tset {name} {{");
+    text.lines()
+        .skip_while(|line| *line != start)
+        .skip(1)
+        .take_while(|line| *line != "\t}")
+        .map(str::trim)
+        .collect()
+}
+
 fn position(rules: &[&str], needle: &str) -> usize {
     rules
         .iter()
@@ -147,17 +158,35 @@ fn the_text_is_the_same_for_the_same_netmap() {
 #[test]
 fn the_script_replaces_the_table_in_one_file() {
     let text = filter_of(&Scene::home(), BOX, &[], T0 + 60);
-    let lines: Vec<&str> = text
+    // Non-destructive reload (ISSUES #32): never deletes the table or flushes `@pinned`.
+    assert!(!text.contains("delete table inet hopak"), "{text}");
+    assert!(!text.contains("flush set inet hopak pinned"), "{text}");
+    assert!(!text.contains("delete set inet hopak pinned"), "{text}");
+    let preamble: Vec<&str> = text
         .lines()
         .filter(|line| !line.starts_with('#'))
-        .take(3)
+        .take_while(|line| *line != "table inet hopak {")
         .collect();
     assert_eq!(
-        lines,
+        preamble,
         [
-            "table inet hopak",
-            "delete table inet hopak",
-            "table inet hopak {"
+            "add table inet hopak",
+            "add set inet hopak pinned { type ipv6_addr; flags timeout; }",
+            "add set inet hopak allowed_nested_src { type ipv6_addr; flags interval; }",
+            "add set inet hopak relay_pairs { type ipv6_addr . ipv6_addr; }",
+            "add chain inet hopak input { type filter hook input priority filter - 10; policy accept; }",
+            "add chain inet hopak forward { type filter hook forward priority filter - 10; policy accept; }",
+            "add chain inet hopak output { type filter hook output priority filter - 10; policy accept; }",
+            "flush chain inet hopak input",
+            "flush chain inet hopak forward",
+            "flush chain inet hopak output",
+            "flush set inet hopak allowed_nested_src",
+            "flush set inet hopak relay_pairs",
+            "add chain inet hopak postrouting",
+            "flush chain inet hopak postrouting",
+            "delete chain inet hopak postrouting",
+            "add set inet hopak exit_blocked_v4 { type ipv4_addr; flags interval; }",
+            "delete set inet hopak exit_blocked_v4",
         ]
     );
     assert!(
@@ -221,7 +250,7 @@ fn the_input_chain_keeps_the_order_of_the_outline() {
         "ip daddr != 100.80.7.1 drop",
         "ct state related accept",
         "ct state established ct direction reply accept",
-        "ip6 saddr fd63:dcd:2966:1002::/64 udp dport 51821 accept",
+        "iifname \"hpk0\" ip6 saddr @allowed_nested_src udp dport 51821 accept",
         "udp sport 8766 udp dport 8766 accept",
         "tcp dport 8767 accept",
         "tcp dport 8765 accept",
@@ -252,14 +281,20 @@ fn mesh_sources_are_dropped_on_every_interface_but_ours() {
         .filter(|rule| rule.contains("hpk-gw0"))
         .collect();
     assert_eq!(named, Vec::<&str>::new(), "{node}");
-    // Its forward chain still takes what enters or leaves a `hpk-gw0`, as a former gateway's may with its
-    // spokes (ISSUES #55): to the final drop, not to ufw.
+    // Every node's forward chain drops spoofed mesh sources from non-hopak interfaces first (ISSUES #83),
+    // before returning non-hopak traffic to ufw; and it still names `hpk-gw0` so a former gateway's
+    // leftover spokes meet the final drop (ISSUES #55).
+    let forward = chain(&node, "forward");
     assert_eq!(
-        chain(&node, "forward").first(),
-        Some(&"iifname != { \"hpk0\", \"hpk-gw0\" } oifname != { \"hpk0\", \"hpk-gw0\" } return"),
+        forward[..3],
+        [
+            "iifname != { \"hpk0\", \"hpk-gw0\" } ip saddr 100.80.7.0/24 drop",
+            "iifname != { \"hpk0\", \"hpk-gw0\" } ip6 saddr fd63:dcd:2966::/48 drop",
+            "iifname != { \"hpk0\", \"hpk-gw0\" } oifname != { \"hpk0\", \"hpk-gw0\" } return",
+        ],
         "{node}"
     );
-    assert_eq!(chain(&node, "forward").last(), Some(&"drop"), "{node}");
+    assert_eq!(forward.last(), Some(&"drop"), "{node}");
 }
 
 #[test]
@@ -401,10 +436,17 @@ fn the_forward_chain_carries_relay_pairs_and_spoke_flows_and_drops_the_rest() {
     let text = filter_of(&Scene::home().with_policy(PORTS), HUB, &[STOCK, KIOSK], T0 + 60);
     let forward = chain(&text, "forward");
     assert_eq!(
-        forward.first(),
-        Some(&"iifname != { \"hpk0\", \"hpk-gw0\" } oifname != { \"hpk0\", \"hpk-gw0\" } return")
+        forward[..3],
+        [
+            "iifname != { \"hpk0\", \"hpk-gw0\" } ip saddr 100.80.7.0/24 drop",
+            "iifname != { \"hpk0\", \"hpk-gw0\" } ip6 saddr fd63:dcd:2966::/48 drop",
+            "iifname != { \"hpk0\", \"hpk-gw0\" } oifname != { \"hpk0\", \"hpk-gw0\" } return",
+        ]
     );
-    let pairs = position(&forward, "ip6 saddr . ip6 daddr {");
+    let pairs = position(
+        &forward,
+        "ip6 saddr . ip6 daddr @relay_pairs meta l4proto udp accept",
+    );
     let relay_drop = position(&forward, "iifname \"hpk0\" oifname \"hpk0\" drop");
     let reply = position(&forward, "ct state established ct direction reply accept");
     // The stock phone may reach the kiosk, another spoke of the hub, on icmp and tcp/443.
@@ -422,17 +464,36 @@ fn the_forward_chain_carries_relay_pairs_and_spoke_flows_and_drops_the_rest() {
     );
     assert!(pairs < relay_drop && relay_drop < reply && reply < spoke_to_spoke.min(spoke_to_mesh));
     assert_eq!(forward.last(), Some(&"drop"));
-    // The pair of the box and the vps through the hub is there in both directions.
+    // The pair of the box and the vps through the hub is in `@relay_pairs` in both directions.
+    let pair_set = named_set(&text, "relay_pairs").join("\n");
     assert!(
-        forward[pairs].contains("fd63:dcd:2966:1001::2 . fd63:dcd:2966:1001::3"),
-        "{}",
-        forward[pairs]
+        pair_set.contains("fd63:dcd:2966:1001::2 . fd63:dcd:2966:1001::3"),
+        "{pair_set}"
     );
     assert!(
-        forward[pairs].contains("fd63:dcd:2966:1001::3 . fd63:dcd:2966:1001::2"),
-        "{}",
-        forward[pairs]
+        pair_set.contains("fd63:dcd:2966:1001::3 . fd63:dcd:2966:1001::2"),
+        "{pair_set}"
     );
+}
+
+#[test]
+fn non_coordinator_relay_forwards_open_invite_to_coordinator_in_relay_pairs() {
+    // ISSUES #12 / DESIGN.md section 3.3: a relay that is not the coordinator host forwards nested
+    // datagrams between each open invite's transport address and the coordinator host's transport address.
+    let text = filter_of(&Scene::home().with_invite(), VPS, &[], T0 + 60);
+    let pair_set = named_set(&text, "relay_pairs").join("\n");
+    assert!(
+        pair_set.contains("fd63:dcd:2966:1002::1 . fd63:dcd:2966:1002::1e"),
+        "{pair_set}"
+    );
+    assert!(
+        pair_set.contains("fd63:dcd:2966:1002::1e . fd63:dcd:2966:1002::1"),
+        "{pair_set}"
+    );
+    // The coordinator host itself handles open invites directly on its app address, not via relay_pairs.
+    let hub = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
+    let hub_pairs = named_set(&hub, "relay_pairs").join("\n");
+    assert!(!hub_pairs.contains("::1e"), "{hub_pairs}");
 }
 
 #[test]
@@ -476,17 +537,17 @@ fn a_relay_restricted_to_the_control_and_sync_ports_carries_no_nested_wireguard(
     let nested = |text: &str| -> Vec<String> {
         chain(text, "input")
             .into_iter()
-            .filter(|rule| rule.contains("ip6 saddr") && rule.ends_with("udp dport 51821 accept"))
+            .filter(|rule| rule.contains("@allowed_nested_src") && rule.ends_with("udp dport 51821 accept"))
             .map(str::to_owned)
             .collect()
     };
     let full = filter_of(&Scene::home(), HUB, &[STOCK, KIOSK], T0 + 60);
+    assert_eq!(nested(&full).len(), 1, "{:#?}", nested(&full));
     assert!(
-        nested(&full)
-            .iter()
-            .any(|rule| rule.contains("fd63:dcd:2966:1002::/64")),
-        "{:#?}",
-        nested(&full)
+        named_set(&full, "allowed_nested_src")
+            .join("\n")
+            .contains("fd63:dcd:2966:1002::/64"),
+        "{full}"
     );
     let restricted = filter_of(&scene, HUB, &[STOCK, KIOSK], T0 + 2 * 86_400);
     assert!(
@@ -497,12 +558,12 @@ fn a_relay_restricted_to_the_control_and_sync_ports_carries_no_nested_wireguard(
                 || rule.contains("fd63:dcd:2966::2 }")),
         "the relay is still a peer"
     );
+    assert!(nested(&restricted).is_empty(), "{:#?}", nested(&restricted));
     assert!(
-        !nested(&restricted)
-            .iter()
-            .any(|rule| rule.contains("fd63:dcd:2966:1002::/64")),
-        "{:#?}",
-        nested(&restricted)
+        !named_set(&restricted, "allowed_nested_src")
+            .join("\n")
+            .contains("fd63:dcd:2966:1002::/64"),
+        "{restricted}"
     );
 }
 
@@ -543,6 +604,7 @@ fn the_bootstrap_tunnel_lets_the_agents_control_stream_out_and_its_replies_in_an
     assert_eq!(
         chain(&text, "forward"),
         [
+            "iifname != { \"hpk0\", \"hpk-gw0\" } ip6 saddr fd63:dcd:2966::/48 drop",
             "iifname != { \"hpk0\", \"hpk-gw0\" } oifname != { \"hpk0\", \"hpk-gw0\" } return",
             "drop"
         ]
@@ -564,14 +626,8 @@ fn the_bootstrap_tunnel_lets_the_agents_control_stream_out_and_its_replies_in_an
 fn the_bootstrap_table_is_replaced_and_hooked_as_the_netmaps_and_drops_mesh_sources_alike() {
     let netmap = filter_of(&Scene::home(), BOX, &[], T0 + 60);
     let bootstrap = bootstrap_text(BOX);
-    let replacement = |text: &str| -> Vec<String> {
-        text.lines()
-            .filter(|line| !line.starts_with('#'))
-            .take(3)
-            .map(str::to_owned)
-            .collect()
-    };
-    assert_eq!(replacement(&bootstrap), replacement(&netmap));
+    assert!(!bootstrap.contains("delete table inet hopak"), "{bootstrap}");
+    assert!(bootstrap.contains("add table inet hopak\n"), "{bootstrap}");
     assert_eq!(chain_types(&bootstrap), chain_types(&netmap));
     // The input chain opens alike, but for the IPv4 mesh prefix, which a newcomer does not know.
     let opening = |text: &str| -> Vec<String> {
@@ -586,7 +642,7 @@ fn the_bootstrap_table_is_replaced_and_hooked_as_the_netmaps_and_drops_mesh_sour
     };
     assert_eq!(opening(&bootstrap), opening(&netmap));
     assert_eq!(opening(&bootstrap).len(), 3, "{bootstrap}");
-    // The reply-direction rule and the forward chain's opening are the netmap's.
+    // The reply-direction rule and the forward chain's ULA drop + return match the netmap's.
     for rule in [
         "ct state related accept",
         "ct state established ct direction reply accept",
@@ -594,7 +650,8 @@ fn the_bootstrap_table_is_replaced_and_hooked_as_the_netmaps_and_drops_mesh_sour
         assert!(chain(&netmap, "input").contains(&rule));
         assert!(chain(&bootstrap, "input").contains(&rule));
     }
-    assert_eq!(chain(&bootstrap, "forward")[0], chain(&netmap, "forward")[0]);
+    assert_eq!(chain(&bootstrap, "forward")[0], chain(&netmap, "forward")[1]);
+    assert_eq!(chain(&bootstrap, "forward")[1], chain(&netmap, "forward")[2]);
 }
 
 #[test]
@@ -737,16 +794,9 @@ const TABLET_V6: &str = "fd63:dcd:2966::16";
 
 /// The lines of the internet exit, with their chains, that DESIGN.md section 8.3 gives for the exit spokes
 /// with these IPv4 and IPv6 addresses (one address, or several in braces), in the order they stand in.
+/// (The mesh-source drops in `forward` now stand on every node unconditionally per ISSUES #83.)
 fn exit_lines(v4: &str, v6: &str) -> Vec<(&'static str, String)> {
     vec![
-        (
-            "forward",
-            format!("iifname != {OURS} ip saddr 100.80.7.0/24 drop"),
-        ),
-        (
-            "forward",
-            format!("iifname != {OURS} ip6 saddr fd63:dcd:2966::/48 drop"),
-        ),
         ("forward", format!("{EXIT} ip saddr {v4} {CLAMP}")),
         (
             "forward",
@@ -758,7 +808,7 @@ fn exit_lines(v4: &str, v6: &str) -> Vec<(&'static str, String)> {
         ),
         (
             "forward",
-            format!("{EXIT} ip saddr {v4} ip daddr != {BLOCKED} accept"),
+            format!("{EXIT} ip saddr {v4} ip daddr != @exit_blocked_v4 accept"),
         ),
         (
             "forward",
@@ -780,8 +830,7 @@ fn exit_lines(v4: &str, v6: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// The text without the exit's lines. Each line must stand in it once, in its chain, and `postrouting` must
-/// be the last chain and hold the masquerade alone.
+/// The body of `table inet hopak { ... }` without the exit's lines and `@exit_blocked_v4` set.
 fn without_exit(text: &str, v4: &str, v6: &str) -> String {
     let lines = exit_lines(v4, v6);
     for (name, line) in &lines {
@@ -792,9 +841,14 @@ fn without_exit(text: &str, v4: &str, v6: &str) -> String {
     let (_, masquerade) = lines.last().unwrap();
     let nat = format!("\n\tchain postrouting {{\n\t\t{NAT}\n\t\t{masquerade}\n\t}}\n");
     assert!(text.ends_with(&format!("{nat}}}\n")), "{text}");
-    let mut stripped = text.replacen(&nat, "", 1);
+    let body_start = text.find("table inet hopak {\n").unwrap();
+    let mut stripped = text.get(body_start..).unwrap().replacen(&nat, "", 1);
+    let set_block = format!(
+        "\n\tset exit_blocked_v4 {{\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = {BLOCKED}\n\t}}\n"
+    );
+    assert!(stripped.contains(&set_block), "{stripped}");
+    stripped = stripped.replacen(&set_block, "", 1);
     for (name, line) in &lines[..lines.len() - 1] {
-        // The input chain holds the same mesh-source drops: each line is taken out of its own chain.
         let start = stripped.find(&format!("\tchain {name} {{\n")).unwrap();
         let at = start
             + stripped
@@ -805,6 +859,11 @@ fn without_exit(text: &str, v4: &str, v6: &str) -> String {
         stripped.replace_range(at..at + line.len() + 3, "");
     }
     stripped
+}
+
+fn table_body(text: &str) -> &str {
+    let start = text.find("table inet hopak {\n").unwrap();
+    text.get(start..).unwrap()
 }
 
 /// The hub of `hub.nft` with the stock phone's grant.
@@ -824,12 +883,12 @@ fn the_hub_with_an_exit_spoke() {
 fn the_exit_adds_its_lines_and_changes_nothing_else() {
     let plain = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
     let exit = filter_of(&exit_scene(), HUB, &[STOCK, KIOSK], T0 + 60);
-    assert_eq!(without_exit(&exit, STOCK_V4, STOCK_V6), plain);
+    assert_eq!(without_exit(&exit, STOCK_V4, STOCK_V6), table_body(&plain));
     // The second gateway's tablet is an exit there and nowhere else.
     let scene = Scene::home().with_exit(TABLET, true);
     let plain = filter_of(&Scene::home(), GW2, &[TABLET], T0 + 60);
     let exit = filter_of(&scene, GW2, &[TABLET], T0 + 60);
-    assert_eq!(without_exit(&exit, TABLET_V4, TABLET_V6), plain);
+    assert_eq!(without_exit(&exit, TABLET_V4, TABLET_V6), table_body(&plain));
 }
 
 #[test]
@@ -841,7 +900,7 @@ fn several_exit_spokes_stand_in_one_set_in_rising_order() {
     let plain = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
     let v4 = "{ 100.80.7.20, 100.80.7.21 }";
     let v6 = "{ fd63:dcd:2966::14, fd63:dcd:2966::15 }";
-    assert_eq!(without_exit(&exit, v4, v6), plain);
+    assert_eq!(without_exit(&exit, v4, v6), table_body(&plain));
 }
 
 #[test]
@@ -857,17 +916,25 @@ fn the_exit_lines_stand_where_the_outline_puts_them() {
             .collect()
     };
 
-    // Forward: the mesh-source drops before the return, the clamp between the relay drop and the stateful
-    // rule, and the exit after the last compiled spoke rule, before the final drop.
+    // Forward: mesh-source drops before return on every node, clamp between relay drop and stateful,
+    // and the exit rules after the last compiled spoke rule before the final drop.
     let forward = chain(&text, "forward");
     let exits = of("forward");
-    assert_eq!(forward[..2], exits[..2], "{}", forward.join("\n"));
-    assert_eq!(forward[2], format!("iifname != {OURS} oifname != {OURS} return"));
+    assert_eq!(
+        forward[..3],
+        [
+            format!("iifname != {OURS} ip saddr 100.80.7.0/24 drop"),
+            format!("iifname != {OURS} ip6 saddr fd63:dcd:2966::/48 drop"),
+            format!("iifname != {OURS} oifname != {OURS} return"),
+        ],
+        "{}",
+        forward.join("\n")
+    );
     let relay_drop = position(&forward, "iifname \"hpk0\" oifname \"hpk0\" drop");
     let related = position(&forward, "ct state related accept");
     assert_eq!(
         forward[relay_drop + 1..related],
-        exits[2..4],
+        exits[..2],
         "{}",
         forward.join("\n")
     );
@@ -877,7 +944,7 @@ fn the_exit_lines_stand_where_the_outline_puts_them() {
     let after = position(&forward, last_compiled) + 1;
     assert_eq!(
         forward[after..forward.len() - 1],
-        exits[4..],
+        exits[2..],
         "{}",
         forward.join("\n")
     );
@@ -910,12 +977,16 @@ fn the_exit_lines_stand_where_the_outline_puts_them() {
 #[test]
 fn the_nat_chain_is_written_once_and_only_with_an_exit() {
     let exit = filter_of(&exit_scene(), HUB, &[STOCK, KIOSK], T0 + 60);
-    assert_eq!(exit.matches(NAT).count(), 1, "{exit}");
-    assert_eq!(exit.matches("chain postrouting {").count(), 1, "{exit}");
+    assert_eq!(table_body(&exit).matches(NAT).count(), 1, "{exit}");
+    assert_eq!(
+        table_body(&exit).matches("chain postrouting {").count(),
+        1,
+        "{exit}"
+    );
     // The filter chains keep their hooks, priority and policy; `chain_types` passes the nat chain over.
     let plain = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
-    assert_eq!(chain_types(&exit), chain_types(&plain));
-    assert_eq!(chain_types(&exit).len(), 3, "{exit}");
+    assert_eq!(chain_types(table_body(&exit)), chain_types(table_body(&plain)));
+    assert_eq!(chain_types(table_body(&exit)).len(), 3, "{exit}");
     let ports = Scene::home().with_policy(PORTS);
     for text in [
         plain,
@@ -925,17 +996,50 @@ fn the_nat_chain_is_written_once_and_only_with_an_exit() {
         filter_of(&ports, HUB, &[STOCK, KIOSK], T0 + 60),
         bootstrap_text(NEWBOX),
     ] {
+        let body = table_body(&text);
         for word in [
             "type nat",
-            "postrouting",
+            "chain postrouting",
             "masquerade",
             "maxseg",
             "reject",
             "untracked",
         ] {
-            assert!(!text.contains(word), "{word}\n{text}");
+            assert!(!body.contains(word), "{word}\n{body}");
         }
     }
+}
+
+#[test]
+fn exit_blocked_adds_hub_connected_public_prefixes_and_router_public_ip_to_set() {
+    // ISSUES #82: hub-connected public prefixes and the gateway's resolved public endpoint are coalesced
+    // into `@exit_blocked_v4`, while private ranges already in `EXIT_BLOCKED_V4` are absorbed.
+    let netmap = exit_scene().netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    let extra = [
+        IpNet::new("10.77.0.0".parse().unwrap(), 24).unwrap(),
+        IpNet::new("192.0.2.0".parse().unwrap(), 24).unwrap(),
+        IpNet::new("203.0.113.254".parse().unwrap(), 32).unwrap(),
+        IpNet::new("2001:db8::".parse().unwrap(), 32).unwrap(),
+    ];
+    let state = HostState::from_netmap(&netmap, FilterParams::default()).with_exit_blocked(&extra);
+    assert_eq!(
+        state.exit_blocked(),
+        [
+            IpNet::new("192.0.2.0".parse().unwrap(), 24).unwrap(),
+            IpNet::new("203.0.113.254".parse().unwrap(), 32).unwrap(),
+        ]
+    );
+    let set_text = named_set(state.filter().as_str(), "exit_blocked_v4").join("\n");
+    assert!(set_text.contains("192.0.2.0/24"), "{set_text}");
+    assert!(set_text.contains("203.0.113.254"), "{set_text}");
+    assert!(!set_text.contains("10.77.0.0/24"), "{set_text}");
+
+    // Without exit spokes, `with_exit_blocked` is a no-op.
+    let plain_netmap = Scene::home().with_invite().netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    let plain = HostState::from_netmap(&plain_netmap, FilterParams::default());
+    let unchanged = plain.clone().with_exit_blocked(&extra);
+    assert_eq!(unchanged, plain);
+    assert_eq!(unchanged.exit_blocked(), []);
 }
 
 #[test]
@@ -1021,14 +1125,14 @@ fn the_exit_stays_under_a_policy_that_cannot_be_used() {
         &[STOCK, KIOSK],
         T0 + 60,
     );
-    assert_eq!(without_exit(&text, STOCK_V4, STOCK_V6), plain);
+    assert_eq!(without_exit(&text, STOCK_V4, STOCK_V6), table_body(&plain));
     let forward = chain(&text, "forward");
     let reply = position(&forward, "ct state established ct direction reply accept");
     let exits: Vec<String> = exit_lines(STOCK_V4, STOCK_V6)
         .into_iter()
         .filter(|(chain, _)| *chain == "forward")
         .map(|(_, line)| line)
-        .skip(4)
+        .skip(2)
         .collect();
     assert_eq!(
         forward[reply + 1..],
@@ -1053,8 +1157,7 @@ fn the_exit_names_no_interface_but_the_nodes_own() {
 /// printed them in the spike of 2026-12-01 in `unshare -Urn` on Linux 7.2 (DESIGN.md row 138, "Measured").
 /// `nft` lists the interface set as `{ "hpk-gw0", "hpk0" }`. The spike loaded no IPv6 mesh-source drop in
 /// `forward`; that line is the input chain's, whose listing the namespace rig checks.
-const LISTED_IN_THE_SPIKE: [&str; 10] = [
-    r#"iifname != { "hpk-gw0", "hpk0" } ip saddr 100.80.7.0/24 drop"#,
+const LISTED_IN_THE_SPIKE: [&str; 9] = [
     concat!(
         r#"iifname "hpk-gw0" oifname != { "hpk-gw0", "hpk0" } ip saddr 100.80.7.20 "#,
         "tcp flags syn tcp option maxseg size set rt mtu"
@@ -1069,8 +1172,7 @@ const LISTED_IN_THE_SPIKE: [&str; 10] = [
     ),
     concat!(
         r#"iifname "hpk-gw0" oifname != { "hpk-gw0", "hpk0" } ip saddr 100.80.7.20 "#,
-        "ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, ",
-        "172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } accept"
+        "ip daddr != @exit_blocked_v4 accept"
     ),
     concat!(
         r#"iifname "hpk-gw0" oifname != { "hpk-gw0", "hpk0" } ip saddr 100.80.7.20 "#,
@@ -1106,13 +1208,7 @@ fn the_exit_lines_are_written_as_nft_listed_them() {
         })
         .map(|rule| rule.replace(OURS, "{ \"hpk-gw0\", \"hpk0\" }"))
         .collect();
-    let ipv6_source = r#"iifname != { "hpk-gw0", "hpk0" } ip6 saddr fd63:dcd:2966::/48 drop"#;
-    assert_eq!(added.get(1).map(String::as_str), Some(ipv6_source));
-    let listed: Vec<&str> = added
-        .iter()
-        .map(String::as_str)
-        .filter(|rule| *rule != ipv6_source)
-        .collect();
+    let listed: Vec<&str> = added.iter().map(String::as_str).collect();
     assert_eq!(listed, LISTED_IN_THE_SPIKE, "{text}");
 }
 

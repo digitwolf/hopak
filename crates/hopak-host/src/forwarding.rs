@@ -45,6 +45,7 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 use hopak_core::{DeviceId, Netmap};
+use hopak_proto::Roles;
 
 use crate::doctor::Flag;
 use crate::error::ProbeError;
@@ -65,7 +66,8 @@ pub enum ForwardFlag {
 
 impl ForwardFlag {
     /// The flags the roles of `netmap` need on: on a gateway, which has the spoke device, both flags of
-    /// `hpk0` and of `hpk-gw0`; on any other node none. Sorted.
+    /// `hpk0` and of `hpk-gw0`; on a relay, `net.ipv6.conf.hpk0.force_forwarding` (DESIGN.md section 6.7);
+    /// on any other node none. Sorted.
     pub fn wanted_by(netmap: &Netmap) -> Vec<Self> {
         let mut flags = BTreeSet::new();
         if netmap.gateway().is_some() {
@@ -73,6 +75,9 @@ impl ForwardFlag {
                 flags.insert(Self::Ipv4(device));
                 flags.insert(Self::Ipv6(device));
             }
+        }
+        if netmap.roles().contains(Roles::RELAY) {
+            flags.insert(Self::Ipv6(DeviceId::Mesh));
         }
         flags.into_iter().collect()
     }

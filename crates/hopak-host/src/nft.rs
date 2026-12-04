@@ -40,7 +40,8 @@ impl Nft {
         &self.program
     }
 
-    /// Replaces table `inet hopak` with the script, in one transaction: `nft -f -`.
+    /// Reloads table `inet hopak` atomically with `script` in one `nft -f -` transaction without deleting
+    /// the table or clearing `@pinned` (DESIGN.md section 8.3, ISSUES #32).
     ///
     /// # Errors
     ///
@@ -93,6 +94,21 @@ impl Nft {
     /// As [`Self::apply`].
     pub async fn list_table(&self) -> Result<Option<String>, NftError> {
         self.list(TABLE).await
+    }
+
+    /// One named set inside table `inet hopak` as the kernel holds it (`nft list set inet hopak <set>`), or
+    /// `None` if the table or set does not exist.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply`].
+    pub async fn list_set(&self, set: &str) -> Result<Option<String>, NftError> {
+        let (family, name) = TABLE.split_once(' ').unwrap_or(("inet", TABLE));
+        match self.run(&["list", "set", family, name, set], "").await {
+            Ok(output) => Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned())),
+            Err(NftError::Failed { stderr, .. }) if stderr.contains("No such file or directory") => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// A table given as `<family> <name>` as the kernel holds it, or `None` if there is none.
