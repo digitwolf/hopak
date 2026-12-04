@@ -355,7 +355,7 @@ flowchart BT
 
 Kernel rows run in `crates/hopak-kernel/tests/run-netns.sh` (unprivileged, Linux 7.2). The backend uses its own netlink socket and zeroes buffers, rejecting `nl-wireguard` for logging keys (row 82); **code differs:** the upstream dump parser still leaves key copies in freed memory (ISSUES #39).
 
-**Exists versus §12.1:** `hopak-proto`, `-trust`, `-policy`, `-core` (without path manager, control client and DNS codec), `-kernel`, `-host`, `-coord`, `bin/hopakd`, `bin/hopak`. `ios/` holds the app and packet-tunnel extension skeleton with a Rust probe library (S3, S4). Not created: `hopak-engine`, `-ffi`, `-sim`, `tests/netns`.
+**Exists versus §12.1:** `hopak-proto`, `-trust`, `-policy`, `-core` (with the control client, the DNS codec and the path manager, which the agent does not drive yet), `hopak-sim`, `-kernel`, `-host`, `-coord`, `bin/hopakd`, `bin/hopak`. `ios/` holds the app and packet-tunnel extension skeleton with a Rust probe library (S3, S4). Not created: `hopak-engine`, `-ffi`, `-sim`, `tests/netns`.
 
 ## 12. Security model
 

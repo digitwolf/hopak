@@ -27,21 +27,21 @@ computers and phones in one private network, wherever they are.
 | `.claude/` | The `rust-dev` agent and skill for Claude Code, with the gate scripts. |
 | `CLAUDE.md` | Working rules for Claude Code in this repository. |
 
-## What exists, as of 2026-11-29
+## What exists, as of 2026-12-03
 
 | Crate | Holds | Still to come in it |
 |---|---|---|
 | `hopak-proto` | The shared types for ids, keys and times; the address plan; the protobuf schemas of DESIGN.md section 13 with bounded codecs for signed objects, control frames, in-band datagrams, the join token and the agent's local socket; the validated model of roster, node record, redemption, freshness statement and join token; the error-chain helper. | Nothing the design names. |
 | `hopak-trust` | The secret key types; signing and strict verification (`Signed<T>`, `Verified<T>`); the hello signature; the invite keys, the PSK commitment and the roster hash; sealed files; `TrustState`, which holds the roster, record, enrolment, spoke and freshness rules. | The fingerprint the owner compares at enrolment (ISSUES #13). |
 | `hopak-policy` | The policy parser, the compiler, the `[[test]]` runner and the reachability difference. | Nothing the design names. |
-| `hopak-core` | The backend contract (`WgBackend` and its types), the netmap builder, the differ, `DeviceSync`, the candidate sanitiser, the control client and the peer-sync server (`control`), gossip (`gossip`, M2), and the mesh's names with their DNS codec (`dns`, M2). | The path manager. |
+| `hopak-core` | The backend contract (`WgBackend` and its types), the netmap builder, the differ, `DeviceSync`, the candidate sanitiser, the control client and the peer-sync server (`control`), gossip (`gossip`, M2), the mesh's names with their DNS codec (`dns`, M2), and the path manager (`path`, M3), which the agent does not drive yet (ISSUES #97). | Nothing the design names. |
 | `hopak-kernel` | The kernel WireGuard backend over its own generic netlink socket, the link over route netlink. | Nothing for M1. |
 | `hopak-host` | Links up, addresses, routes under protocol 87, table `inet hopak` through `nft -f -`; a newcomer's bootstrap tunnel and its withdrawal; a gateway's forwarding flags on `hpk0` and `hpk-gw0`; the doctor's checks; the commands of `setup --ufw --nm`; `resolvectl` for mesh DNS (M2). | Pins (M3), the link monitor. |
 | `hopak-coord` | The coordinator: SQLite store, admin and agent sockets, distribution, the `Init` of `hopak admin init`, the control stream with enrolment and the listener hand-over (M2), its daemon and unit. | Backup and restore (M5). |
 | `hopakd` | The agent: keys, anchor, cache with its previous generation, spoke keys, its local socket, the stream to the coordinator on its own host or over the mesh, a newcomer's join and bootstrap tunnel (M2), the driver of both devices and the host, `sd_notify` and the watchdog, its unit; gossip of `Head`s on the in-band socket and peer sync on the sync port, with where each roster came from in `status` (M2); mesh DNS on its app addresses, with systemd-resolved pointed at it (M2). | `Probe` and `ProbeAck` with static and local candidates and static reselection (M2), the path manager (M3). |
 | `hopak` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (DESIGN.md's spokes; `spoke` still works), `admin revoke`, `admin node set --device-endpoint`, `admin policy check \| plan \| apply`, `status [--json]`, `metrics`, `doctor`, `setup --ufw --nm`, `dash`; the stock-app configuration as text and QR code; the stale-base check by the peers' `Head`s. | `node set` for roles, tags and static endpoints, `rekey`, `backup` and the rest of section 4.6. |
 
-Not created yet: `hopak-engine`, the C ABI and the simulator of section 14 (`hopak-sim`). The join has an in-process simulation (`bin/hopak/tests/sim.rs`), and the milestones' exit criteria run in unprivileged namespaces (`tests/m1-netns.sh`, `tests/m2-netns.sh`) and in rootless Docker (`tests/docker/`).
+`hopak-sim` is the deterministic simulator of section 14: a pair of path managers and a relay on model WireGuard devices and NATs, one seed per run (`HOPAK_SIM_SEEDS=10000 cargo test -p hopak-sim --release --test seeds -- many_seeds`). Not created yet: `hopak-engine` and the C ABI. The join has an in-process simulation (`bin/hopak/tests/sim.rs`), and the milestones' exit criteria run in unprivileged namespaces (`tests/m1-netns.sh`, `tests/m2-netns.sh`) and in rootless Docker (`tests/docker/`).
 The interim star scripts still carry the phone until the cutover of section 15.1.
 
 ## Install and try milestone 1 on the hub

@@ -730,6 +730,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hopak-sim"
+version = "0.1.0"
+dependencies = [
+ "hopak-core",
+ "hopak-proto",
+]
+
+[[package]]
 name = "hopak-trust"
 version = "0.1.0"
 dependencies = [

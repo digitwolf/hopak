@@ -45,7 +45,7 @@ pub enum InBand {
     Probe {
         /// Names this probe; the answer repeats it.
         txid: u64,
-        /// The round the probe belongs to; 0 with step 0.
+        /// The round the probe belongs to; 0 with step 0, except in a responder's fallback, which names it.
         round: u64,
         /// The step of the round's plan, or 0.
         step: u32,

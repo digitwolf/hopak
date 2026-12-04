@@ -1843,3 +1843,83 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
 - A fix: port case D, with the `dnsq` and `tcp53` programs, and give the containers' agents a recording
   `resolvectl` as the namespace rig does. A container has its own `/run`, so there the real program would
   find no systemd-resolved and run nothing.
+
+## #93 A network change counts every direct peer as affected, on Linux too
+
+- Found 2026-12-03. Touches `hopak-core` (`path`) and the agent `hopakd`.
+- DESIGN.md section 6.8 has the agent compare, per direct peer, the source address and interface the kernel
+  would use for its endpoint (one route lookup), and leave alone the direct peers whose route did not change.
+  `LocalNet` carries no per-peer route, so the path manager treats every direct peer as affected, as on iOS: a
+  second address that appears on a host moves all its direct pairs to the relay for a round (decision-log row
+  155). `a_network_change_takes_a_direct_pair_to_the_relay_and_reselects_a_static_peer` in
+  `crates/hopak-core/tests/path.rs` shows the reaction.
+- A fix needs the agent's route lookup (rtnetlink `RTM_GETROUTE` per direct endpoint) and a field of the event
+  that names the affected peers, or the routes, so that the core can compare them.
+
+## #94 The path manager keeps nothing across a restart
+
+- Found 2026-12-03. Touches `hopak-core` (`path`) and the agent `hopakd`.
+- DESIGN.md sections 6.1 (case a, "the cached endpoint"), 6.6 (a static peer's winner per site; `Passive`
+  learned "from the cache at boot") and 12.2 (`Persist`) assume the path manager's state outlives the agent.
+  It has no `Persist` action and no way to be seeded: after a restart a peer starts on the relay handle, a
+  static peer's reselection starts from its record's order, and the no-relay rotation has only the candidates of
+  the records (row 150).
+- A fix needs an action that hands the driver what to keep (per peer: the last confirmed direct endpoint and
+  the peer's last candidates; per static peer: the winner per site key), a way to feed it back in with
+  `Event::Peers`, and the agent's cache file to hold it.
+
+## #95 The simulator's model is narrower than DESIGN.md section 14
+
+- Found 2026-12-03. Touches `hopak-sim`.
+- A run has one pair and one relay on an IPv4 underlay. Not modelled: a second relay (failover, two handles),
+  IPv6 and global candidates, port mapping, the MTU, sleep and wake, and a NAT that gives a mapping a port
+  another inside host already uses. The last is how S2 saw `SetEndpoint` in `attempt` overwrite a better
+  roamed address (row 101, correction 3); the simulator cannot see that fault, and
+  `an_attempt_pins_settles_writes_with_set_endpoint_if_and_a_commit_makes_the_prober_direct` in
+  `crates/hopak-core/tests/path.rs` is what checks the correction. A second relay is covered only by that
+  file's property test, and the per-peer behaviour of more than one pair not at all.
+- A fix: a scenario with a second relay and with three nodes, IPv6 addresses beside IPv4, a port-clash
+  mapping mode in `net::Nat`, and `Event::Wake` in the script; each with a check of its own.
+
+## #96 Relays that see different ports neither lengthen the back-off nor show
+
+- Found 2026-12-03. Touches `hopak-core` (`path`), `hopakd` (`status`) and the planned `netcheck`.
+- DESIGN.md section 6.2: two relays that report different ports reveal a mapping that varies by destination;
+  `netcheck` and `status` show it, and if both sides of a pair have one, its back-off starts at 10 minutes. The
+  path manager keeps both reflexive addresses as candidates and runs the reflexive step, but does not tell the
+  two cases apart, starts the back-off at 30 s, and exposes nothing for `status`.
+- A fix needs a flag in the path manager's view (from the relays' `observed` values), an exchange of it with
+  the peer (a candidate list with two reflexive ports of one address says it), the longer first back-off, and
+  the field in `status` and `netcheck`.
+
+## #97 The agent does not drive the path manager yet
+
+- Found 2026-12-03. Touches `hopakd`, `hopak-host` and `hopak-kernel`.
+- `hopak_core::path::PathManager` is built and simulated (rows 150 to 156), but no driver runs it, so M3's
+  exit criteria 1 to 5 cannot be tried. What the agent needs, following the driver rules of DESIGN.md section
+  12.2:
+  - feed `Event::Peers(PathConfig::from_netmap(..))` with every netmap before its list is applied, and fill
+    the `initial_endpoint` of each creating `Upsert` that has none from `PathManager::initial_endpoint`;
+  - deliver `Event::Tick` with a fresh `hpk0` snapshot at every `next_deadline`, which during a hold is every
+    2 ms and may be the present instant;
+  - turn `Pin`/`Unpin` into elements of the nftables set `pinned` (each peer's transport addresses, a 2 s
+    timeout) over nf_tables netlink, and apply the endpoint actions through `Action::peer_op`;
+  - bind the in-band socket (UDP 8766 on the app address, through `hpk0`), decode with `hopak_proto::inband`,
+    send `Head`s to the gossip and the rest as `Event::InBand`;
+  - read `LocalNet` from rtnetlink (addresses, prefixes, default gateways, a site key derived from the
+    gateway) without the agent's own interfaces and routes, feed `Event::Wake` from the gap between
+    `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC`, and resolve names on `Action::Resolve`;
+  - show `PathManager::states` in `status`, and on a relay add the forward rule and the forwarding flag of
+    section 6.7.
+
+## #98 M3 criterion 3's three lost packets do not hold over a slow relay
+
+- Found 2026-12-03. Touches DESIGN.md section 16.2 (M3 criterion 3), the namespace rig and `hopak-sim`.
+- Criterion 3 asks that "a relayed pair upgrades without losing more than three packets of a 10 Hz ping". The
+  exchange of section 6.4 loses, by design, what is in flight through the relay when each side's pin starts
+  (row 101). In `hopak-sim`, with a 10 Hz flow each way and no link loss, 9 of the 1,215 upgrades in seeds 0 to
+  9,999 lost four datagrams; all nine are pairs on one LAN whose round trip through the relay was about 240 ms
+  (seeds 2262, 2782, 7941, 8082, 8123, 8334, 8568, 8821, 9549). The simulator's loss bound follows the design's
+  cost and passes them (row 156); the criterion's fixed three would not.
+- An owner decision: state criterion 3 for a relay round trip below about 150 ms, as the rig's delayed case
+  can choose, or count lost pings (a request and its reply) rather than datagrams each way, or both.

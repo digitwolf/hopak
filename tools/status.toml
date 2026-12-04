@@ -1,7 +1,7 @@
 # Hand-kept project status for tools/dashboard.py. Everything else on the dashboard is read from the repository.
 # Status values: done, in_progress, not_started, blocked, waiting_owner.
 
-updated = "2026-11-29"
+updated = "2026-12-03"
 
 [[milestone]]
 id = "M0"
@@ -22,14 +22,14 @@ id = "M2"
 title = "Second Linux node, signed mesh"
 weeks = "5-11"
 status = "in_progress"
-note = "Another session is writing the control client (hopak-core), a Docker rig and tests/m2-netns.sh; uncommitted."
+note = "Built and passing in tests/m2-netns.sh: criteria 1 to 5 and 7, mesh names included (resolvectl runs against a stand-in there; on a real hub, ISSUES #90). Open: criterion 6 (hub Wi-Fi off for 10 minutes) on real hardware."
 
 [[milestone]]
 id = "M3"
 title = "Blind relay and direct paths"
 weeks = "12-15"
-status = "not_started"
-note = ""
+status = "in_progress"
+note = "Path manager (hopak-core::path) and simulator (hopak-sim) built; 10,000 seeds pass (criterion 6). Next: the agent drives it (ISSUES #97), the relay role, netcheck, the namespace matrix (criteria 1 to 5)."
 
 [[milestone]]
 id = "M4"

@@ -11,8 +11,10 @@ Milestone 1 (DESIGN.md section 16.2) is written: a coordinator, a Linux agent th
 host's addresses, routes and nftables table, and a command line that signs rosters, so that a home hub serves stock
 WireGuard app spokes from signed state. Its exit criteria 1 to 4 pass end to end in unprivileged network namespaces
 (`tests/m1-netns.sh`). Spike S2 passed (decision-log row 101). `ios/` holds the app and packet-tunnel extension
-skeleton for spikes S3 and S4. Not built yet: peer sync and joining (M2), the path manager and DNS codec, the
-userspace engine, the C ABI and the simulator.
+skeleton for spikes S3 and S4. M2 is built: joining, gossip and peer sync, policy with port rules, the internet
+exit for devices and mesh DNS (`tests/m2-netns.sh`). M3's path manager and its simulator (`crates/hopak-sim`, 10,000
+seeds) are built, but the agent does not drive them yet (ISSUES #97). Not built yet: the relay role, `netcheck`,
+the userspace engine and the C ABI.
 
 Status lives in `README.md` (per crate), `tools/status.toml` (per milestone and spike) and `docs/architecture.md`
 section 13, which also lists where the documents and the code disagree. They go stale quickly: check the code and

@@ -1,0 +1,15 @@
+[package]
+name = "hopak-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "hopak: the deterministic simulator of the path manager (DESIGN.md section 14)"
+
+[dependencies]
+hopak-core.workspace = true
+hopak-proto.workspace = true
+
+[lints]
+workspace = true
