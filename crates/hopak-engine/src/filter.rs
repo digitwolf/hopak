@@ -142,6 +142,8 @@ struct PolicyView {
     member_peers_v6: BTreeMap<Ipv6Addr, NodeId>,
     /// Open invites keyed by IPv6 app address -> `NodeId` (for coordinator control port).
     invite_peers_v6: BTreeMap<Ipv6Addr, NodeId>,
+    /// Relays known to this netmap (for exact `ula.transport(relay, peer)` pin matching).
+    relay_nodes: Vec<NodeId>,
     /// Relay transport prefixes from which nested WireGuard is accepted.
     relay_prefixes: Vec<Ipv6Prefix>,
     /// Own transport addresses (one per relay peer) where nested WireGuard may arrive.
@@ -227,9 +229,11 @@ impl PacketFilter {
             live_remote_ips.insert(IpAddr::V6(rule.src().v6()));
         }
 
+        let mut relay_nodes = Vec::new();
         let mut relay_prefixes = Vec::new();
         let mut own_transports = BTreeSet::new();
         for relay in netmap.relays() {
+            relay_nodes.push(relay.node());
             if let Ok(prefix) = plan.ula().transport_prefix(relay.node()) {
                 relay_prefixes.push(prefix);
             }
@@ -256,6 +260,7 @@ impl PacketFilter {
             inband_peers,
             member_peers_v6,
             invite_peers_v6,
+            relay_nodes,
             relay_prefixes,
             own_transports,
         });
@@ -381,11 +386,19 @@ impl PacketFilter {
     }
 
     /// Filters an inbound decrypted packet from a mesh peer before delivering it to utun.
+    ///
+    /// Performs zero allocations and zero clones on the hot path by borrowing fields disjointly.
     pub fn filter_inbound(&mut self, packet: &[u8], now: Mono) -> FilterDecision {
         let Some(parsed) = parse_ip_packet(packet) else {
             return self.drop_inbound(DropReason::Malformed);
         };
-        let Some(view) = self.view.clone() else {
+        let Self {
+            view: Some(view),
+            pinned_peers,
+            flows,
+            stats,
+        } = self
+        else {
             return self.drop_inbound(DropReason::NoPolicy);
         };
 
@@ -395,44 +408,44 @@ impl PacketFilter {
             && dst_port == view.own_wg_port
             && view.own_transports.contains(&dst6)
         {
-            if self.is_pinned_transport(&view, src6) {
-                return self.drop_inbound(DropReason::PinnedTransport);
+            if is_pinned_transport(pinned_peers, view, src6) {
+                return drop_stat(stats, DropReason::PinnedTransport);
             }
             if view.relay_prefixes.iter().any(|prefix| prefix.contains(src6)) {
-                self.stats.control_consumed = self.stats.control_consumed.saturating_add(1);
+                stats.control_consumed = stats.control_consumed.saturating_add(1);
                 return FilterDecision::NestedWireGuard;
             }
-            return self.drop_inbound(DropReason::PolicyDenied);
+            return drop_stat(stats, DropReason::PolicyDenied);
         }
 
         // 2. Destination check: must target one of this node's two app addresses.
         let is_own_app = parsed.dst == IpAddr::V4(view.own_v4) || parsed.dst == IpAddr::V6(view.own_v6);
         if !is_own_app {
-            return self.drop_inbound(DropReason::WrongDestination);
+            return drop_stat(stats, DropReason::WrongDestination);
         }
 
         // 3. Reply-direction stateful shortcut (DESIGN.md sections 8.1 and 8.3): ONLY replies to locally
         //    initiated outbound flows bypass policy rules; inbound-originated flows never use this.
         if let Some(reply_key) = reverse_flow_key(parsed.src, parsed.dst, parsed.l4)
-            && self.is_live_flow(&reply_key, now)
+            && is_live_flow(flows, stats, &reply_key, now)
         {
-            self.flows.insert(reply_key, now);
-            self.stats.accepted_reply = self.stats.accepted_reply.saturating_add(1);
+            flows.insert(reply_key, now);
+            stats.accepted_reply = stats.accepted_reply.saturating_add(1);
             return FilterDecision::AcceptReply;
         }
 
         // 4. Implicit infrastructure rules (DESIGN.md sections 8.1 and 8.3).
-        if let Some(decision) = check_infra_rules(&view, parsed.src, parsed.l4) {
+        if let Some(decision) = check_infra_rules(view, parsed.src, parsed.l4) {
             if let FilterDecision::Drop(reason) = decision {
-                return self.drop_inbound(reason);
+                return drop_stat(stats, reason);
             }
-            self.stats.control_consumed = self.stats.control_consumed.saturating_add(1);
+            stats.control_consumed = stats.control_consumed.saturating_add(1);
             return decision;
         }
 
         // 5. Implicit echo request from visible member peers (DESIGN.md section 8.1).
         if is_icmp_echo_request(parsed.l4) && view.visible_members.contains(&parsed.src) {
-            self.stats.accepted = self.stats.accepted.saturating_add(1);
+            stats.accepted = stats.accepted.saturating_add(1);
             return FilterDecision::Accept;
         }
 
@@ -440,35 +453,15 @@ impl PacketFilter {
         if let Some(ports) = view.ingress_by_ip.get(&parsed.src)
             && l4_matches_ports(parsed.l4, ports)
         {
-            self.stats.accepted = self.stats.accepted.saturating_add(1);
+            stats.accepted = stats.accepted.saturating_add(1);
             return FilterDecision::Accept;
         }
 
-        self.drop_inbound(DropReason::PolicyDenied)
+        drop_stat(stats, DropReason::PolicyDenied)
     }
 
     fn drop_inbound(&mut self, reason: DropReason) -> FilterDecision {
-        self.stats.dropped = self.stats.dropped.saturating_add(1);
-        FilterDecision::Drop(reason)
-    }
-
-    fn is_pinned_transport(&self, view: &PolicyView, src6: Ipv6Addr) -> bool {
-        for &peer in &self.pinned_peers {
-            for prefix in &view.relay_prefixes {
-                if prefix.contains(src6) {
-                    // Check whether `src6` is this pinned peer's transport address in any relay prefix.
-                    let octets = src6.octets();
-                    let host_id = u16::from_be_bytes([octets[14], octets[15]]);
-                    if host_id == peer.get() {
-                        // Also confirm the address lies inside the mesh ULA.
-                        if view.plan.ula().prefix().contains(src6) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+        drop_stat(&mut self.stats, reason)
     }
 
     fn record_flow(&mut self, key: FlowKey, now: Mono) {
@@ -500,18 +493,36 @@ impl PacketFilter {
         }
         self.stats.active_flows = self.flows.len();
     }
+}
 
-    fn is_live_flow(&mut self, key: &FlowKey, now: Mono) -> bool {
-        let Some(&last_seen) = self.flows.get(key) else {
-            return false;
-        };
-        if now.since(last_seen) < flow_ttl(key.proto) {
-            true
-        } else {
-            self.flows.remove(key);
-            self.stats.active_flows = self.flows.len();
-            false
-        }
+fn drop_stat(stats: &mut FilterStats, reason: DropReason) -> FilterDecision {
+    stats.dropped = stats.dropped.saturating_add(1);
+    FilterDecision::Drop(reason)
+}
+
+fn is_pinned_transport(pinned_peers: &BTreeSet<NodeId>, view: &PolicyView, src6: Ipv6Addr) -> bool {
+    pinned_peers.iter().any(|&peer| {
+        view.relay_nodes
+            .iter()
+            .any(|&relay| view.plan.ula().transport(relay, peer) == Ok(src6))
+    })
+}
+
+fn is_live_flow(
+    flows: &mut BTreeMap<FlowKey, Mono>,
+    stats: &mut FilterStats,
+    key: &FlowKey,
+    now: Mono,
+) -> bool {
+    let Some(&last_seen) = flows.get(key) else {
+        return false;
+    };
+    if now.since(last_seen) < flow_ttl(key.proto) {
+        true
+    } else {
+        flows.remove(key);
+        stats.active_flows = flows.len();
+        false
     }
 }
 

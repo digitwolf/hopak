@@ -10,7 +10,7 @@ use hopak_core::path::{LocalAddr, LocalNet, SiteKey};
 use hopak_engine::{DEFAULT_WG_PORT, EngineConfig, MemberKeys};
 use hopak_proto::{MeshId, NodeId, SigPublicKey, WallTime};
 use hopak_trust::{Anchor, IdentitySecretKey, WgSecretKey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::code::HpkCode;
 
@@ -44,10 +44,40 @@ pub(crate) struct MemberConfig {
     pub(crate) wall_time: WallTime,
 }
 
+/// Guard wrapping a parsed `serde_json::Value` that wipes every owned `String` inside the JSON tree on
+/// drop (both on `Ok` and on `Err` paths) so secret config fields (`join_token`, `identity_key_hex`,
+/// `wg_key_hex`, `seed_hex`) never linger in freed heap memory.
+struct ZeroizingJson(serde_json::Value);
+
+impl ZeroizingJson {
+    fn wipe_value(val: &mut serde_json::Value) {
+        match val {
+            serde_json::Value::String(s) => s.zeroize(),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    Self::wipe_value(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (_, item) in map.iter_mut() {
+                    Self::wipe_value(item);
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+        }
+    }
+}
+
+impl Drop for ZeroizingJson {
+    fn drop(&mut self) {
+        Self::wipe_value(&mut self.0);
+    }
+}
+
 /// Parses and validates `config_json` into a [`MemberConfig`].
 pub(crate) fn parse_member_config(raw: &str) -> Result<MemberConfig, HpkCode> {
-    let val: serde_json::Value = serde_json::from_str(raw).map_err(|_err| HpkCode::InvalidConfig)?;
-    let obj = val.as_object().ok_or(HpkCode::InvalidConfig)?;
+    let val = ZeroizingJson(serde_json::from_str(raw).map_err(|_err| HpkCode::InvalidConfig)?);
+    let obj = val.0.as_object().ok_or(HpkCode::InvalidConfig)?;
 
     let wg_port = match obj.get("wg_port") {
         None => DEFAULT_WG_PORT,
@@ -268,7 +298,9 @@ fn random_bytes_32() -> Result<Zeroizing<[u8; 32]>, HpkCode> {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut buf = Zeroizing::new([0xA5_u8; 32]);
-        buf[..8].copy_from_slice(&seq.to_le_bytes());
+        if let Some(head) = buf.get_mut(..8) {
+            head.copy_from_slice(&seq.to_le_bytes());
+        }
         Ok(buf)
     }
 }

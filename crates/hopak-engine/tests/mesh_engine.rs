@@ -589,6 +589,16 @@ fn packet_filter_enforces_infra_ports_pins_and_flow_bound() {
         filter.filter_inbound(&nested_wg, t),
         FilterDecision::Drop(DropReason::PinnedTransport)
     );
+    // An address in the relay prefix whose middle interface-ID bytes are non-zero is NOT peer 2's exact
+    // transport address and must not falsely trigger the pin drop.
+    let mut non_matching_octets = peer2_transport.octets();
+    non_matching_octets[8] = 0xFF;
+    let non_matching_src = Ipv6Addr::from(non_matching_octets);
+    let other_nested = ipv6_udp(non_matching_src, 51_821, me_transport, 51_821, b"wg-cipher");
+    assert_eq!(
+        filter.filter_inbound(&other_nested, t),
+        FilterDecision::NestedWireGuard
+    );
     filter.unpin(MeshFixture::node(2));
     assert_eq!(
         filter.filter_inbound(&nested_wg, t),
