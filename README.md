@@ -1,5 +1,7 @@
 # Hopak
 
+**[Project overview & landing page → digitwolf.github.io/hopak](https://digitwolf.github.io/hopak/)**
+
 A managed WireGuard mesh VPN in Rust that connects Linux and iOS devices.
 Milestone 1 is written (DESIGN.md section 16.2): a coordinator, a Linux agent that drives kernel WireGuard
 and the host's addresses, routes and filter, and a command line that signs rosters, so that a home hub serves

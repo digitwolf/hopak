@@ -1,0 +1,987 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hopak — Zero-Trust Managed Mesh VPN in Rust</title>
+  <meta name="description" content="Zero-trust managed mesh VPN in Rust for Linux and iOS. Owner-signed rosters, zero-key coordinator, dual kernel WireGuard and CNSA 2.0 post-quantum QUIC data planes, blind nested relays, and pinned direct upgrades.">
+  <meta name="color-scheme" content="dark light">
+  <meta property="og:title" content="Hopak — Zero-Trust Managed Mesh VPN in Rust">
+  <meta property="og:description" content="Packets leap in hops. Trust stays with you. Dual kernel WireGuard + CNSA 2.0 post-quantum QUIC mesh VPN for Linux and iOS.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://digitwolf.github.io/hopak/">
+  <meta property="og:image" content="https://digitwolf.github.io/hopak/assets/hopak-icon.png">
+  <link rel="icon" type="image/png" href="assets/hopak-icon.png">
+  <link rel="apple-touch-icon" href="assets/hopak-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('hopak-theme');
+        var theme = (saved === 'light' || saved === 'dark')
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Hopak home">
+        <img class="brand-icon" src="assets/hopak-icon.png" alt="" width="30" height="30">
+        <span class="brand-name">Hopak</span>
+        <span class="brand-tag">Rust 2024</span>
+      </a>
+
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="#why">Why Hopak</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="#security">Security</a>
+        <a href="#roadmap">Roadmap</a>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" aria-pressed="true" title="Toggle dark/light theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <a class="btn btn-sm btn-ghost" href="https://github.com/digitwolf/hopak" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.67.35-1.12.64-1.38-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.3 9.3 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.26 10.26 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"></path>
+          </svg>
+          <span>GitHub</span>
+        </a>
+
+        <button type="button" class="icon-btn nav-toggle" id="nav-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="site-nav">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- HERO -->
+    <section class="hero" id="top">
+      <div class="hero-backdrop" aria-hidden="true"></div>
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Zero-Trust Mesh VPN · Linux + iOS · MIT / Apache-2.0</span>
+          </div>
+
+          <h1>
+            Packets leap in hops.<br>
+            <span class="accent-text">Trust stays with you.</span>
+          </h1>
+
+          <p class="hero-lead">
+            <strong>Hopak</strong> (<em>гопак</em>, HO-pak — the Ukrainian Cossack dance of high leaps) is a managed mesh VPN written in Rust. Devices connect directly or hop through blind nested relays, governed by an owner-signed roster verified before decoding — with zero private keys on the coordinator.
+          </p>
+
+          <div class="hero-ctas">
+            <a class="btn btn-primary" href="#quickstart">Quick Start</a>
+            <a class="btn btn-secondary" href="https://github.com/digitwolf/hopak" target="_blank" rel="noopener noreferrer">
+              View on GitHub
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 10h10M11 6l4 4-4 4"></path>
+              </svg>
+            </a>
+            <a class="btn btn-text" href="https://github.com/digitwolf/hopak/blob/master/DESIGN.md" target="_blank" rel="noopener noreferrer">DESIGN.md</a>
+            <a class="btn btn-text" href="https://github.com/digitwolf/hopak/blob/master/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+          </div>
+
+          <dl class="hero-telemetry">
+            <div>
+              <dt>PQC Goodput</dt>
+              <dd>2.90 <span>Gbps</span></dd>
+            </div>
+            <div>
+              <dt>Stealth Reply</dt>
+              <dd>0 <span>bytes</span></dd>
+            </div>
+            <div>
+              <dt>Workspace</dt>
+              <dd>13 <span>crates</span></dd>
+            </div>
+            <div>
+              <dt>Simulator</dt>
+              <dd>10,000 <span>seeds</span></dd>
+            </div>
+          </dl>
+        </div>
+
+        <!-- INTERACTIVE MESH TOPOLOGY -->
+        <div class="topology-card">
+          <div class="topology-header">
+            <div class="topology-title">
+              <span class="status-pulse" aria-hidden="true"></span>
+              <span>Mesh Topology &amp; Path States</span>
+            </div>
+            <span class="mono-pill">hpk0 · hpk-gw0</span>
+          </div>
+
+          <div class="topology-stage" data-mode="all" id="topology-stage">
+            <svg class="topology-svg" viewBox="0 0 540 368" role="img" aria-label="Hopak mesh topology showing home hub, Linux node, blind VPS relay, and iPhone spoke connected via direct pinned, blind nested relay, and spoke paths">
+              <defs>
+                <radialGradient id="hubGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#f27b38" stop-opacity="0.45"></stop>
+                  <stop offset="100%" stop-color="#f27b38" stop-opacity="0"></stop>
+                </radialGradient>
+                <radialGradient id="nodeGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.34"></stop>
+                  <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0"></stop>
+                </radialGradient>
+                <linearGradient id="hubOrb" x1="25%" y1="20%" x2="80%" y2="85%">
+                  <stop offset="0%" stop-color="#ffb17a"></stop>
+                  <stop offset="55%" stop-color="#f27b38"></stop>
+                  <stop offset="100%" stop-color="#c95416"></stop>
+                </linearGradient>
+                <linearGradient id="peerOrb" x1="25%" y1="20%" x2="80%" y2="85%">
+                  <stop offset="0%" stop-color="#eef5ff"></stop>
+                  <stop offset="60%" stop-color="#9cc2ff"></stop>
+                  <stop offset="100%" stop-color="#5a8be8"></stop>
+                </linearGradient>
+              </defs>
+
+              <!-- Subtle reference grid -->
+              <g class="svg-grid" opacity="0.22">
+                <line x1="0" y1="92" x2="540" y2="92" stroke="currentColor" stroke-dasharray="2 6"></line>
+                <line x1="0" y1="184" x2="540" y2="184" stroke="currentColor" stroke-dasharray="2 6"></line>
+                <line x1="0" y1="276" x2="540" y2="276" stroke="currentColor" stroke-dasharray="2 6"></line>
+                <line x1="135" y1="0" x2="135" y2="368" stroke="currentColor" stroke-dasharray="2 6"></line>
+                <line x1="270" y1="0" x2="270" y2="368" stroke="currentColor" stroke-dasharray="2 6"></line>
+                <line x1="405" y1="0" x2="405" y2="368" stroke="currentColor" stroke-dasharray="2 6"></line>
+              </g>
+
+              <!-- PATH: BLIND NESTED RELAY (hub -> relay-1 -> box2) -->
+              <g class="mesh-path path-relay">
+                <path class="link-outer" d="M 104 208 Q 172 106 270 86 Q 368 104 434 198" fill="none"></path>
+                <path class="link-inner packet-flow-slow" d="M 104 208 Q 172 106 270 86 Q 368 104 434 198" fill="none"></path>
+                <g class="path-label" transform="translate(270, 134)">
+                  <rect x="-82" y="-12" width="164" height="22" rx="6"></rect>
+                  <text text-anchor="middle" y="3">nested ciphertext · blind</text>
+                </g>
+              </g>
+
+              <!-- PATH: DIRECT @PINNED (hub <-> box2) -->
+              <g class="mesh-path path-direct">
+                <path class="link-direct-base" d="M 104 208 Q 270 190 434 198" fill="none"></path>
+                <path class="link-direct-flow packet-flow" d="M 104 208 Q 270 190 434 198" fill="none"></path>
+                <g class="path-label path-label-direct" transform="translate(270, 196)">
+                  <rect x="-78" y="-12" width="156" height="22" rx="6"></rect>
+                  <text text-anchor="middle" y="3">direct @pinned · 51822</text>
+                </g>
+              </g>
+
+              <!-- PATH: SPOKE / iOS (hub hpk-gw0 <-> iphone) -->
+              <g class="mesh-path path-spoke">
+                <path class="link-spoke-base" d="M 104 208 Q 236 244 348 314" fill="none"></path>
+                <path class="link-spoke-flow packet-flow-spoke" d="M 104 208 Q 236 244 348 314" fill="none"></path>
+                <g class="path-label path-label-spoke" transform="translate(242, 266)">
+                  <rect x="-66" y="-11" width="132" height="21" rx="6"></rect>
+                  <text text-anchor="middle" y="3">hpk-gw0 · WG / QUIC</text>
+                </g>
+              </g>
+
+              <!-- NODE: VPS BLIND RELAY (top center) -->
+              <g class="mesh-node node-relay" transform="translate(270, 86)">
+                <circle r="35" fill="url(#nodeGlow)"></circle>
+                <circle r="18" fill="url(#peerOrb)" class="node-core"></circle>
+                <circle r="23" fill="none" class="node-ring"></circle>
+                <text class="node-name" y="-42" text-anchor="middle">relay-1</text>
+                <text class="node-meta" y="-29" text-anchor="middle">203.0.113.42 · kernel-blind</text>
+              </g>
+
+              <!-- NODE: HOME HUB (left, orange ember) -->
+              <g class="mesh-node node-hub" transform="translate(104, 208)">
+                <circle r="46" fill="url(#hubGlow)"></circle>
+                <circle r="24" fill="url(#hubOrb)" class="node-core"></circle>
+                <circle r="31" fill="none" class="node-ring hub-ring"></circle>
+                <text class="node-name node-name-hub" x="-10" y="50" text-anchor="middle">hub</text>
+                <text class="node-meta" x="-10" y="64" text-anchor="middle">192.0.2.10 · coord · gw</text>
+              </g>
+
+              <!-- NODE: LINUX MEMBER box2 (right) -->
+              <g class="mesh-node node-member" transform="translate(434, 198)">
+                <circle r="38" fill="url(#nodeGlow)"></circle>
+                <circle r="20" fill="url(#peerOrb)" class="node-core"></circle>
+                <circle r="26" fill="none" class="node-ring"></circle>
+                <text class="node-name" y="43" text-anchor="middle">box2</text>
+                <text class="node-meta" y="57" text-anchor="middle">198.51.100.24 · hopakd</text>
+              </g>
+
+              <!-- NODE: iPHONE SPOKE / ENGINE (bottom right) -->
+              <g class="mesh-node node-spoke" transform="translate(348, 314)">
+                <circle r="32" fill="url(#nodeGlow)"></circle>
+                <circle r="16" fill="url(#peerOrb)" class="node-core"></circle>
+                <circle r="21" fill="none" class="node-ring"></circle>
+                <text class="node-name" x="28" y="-2" text-anchor="start">iphone</text>
+                <text class="node-meta" x="28" y="13" text-anchor="start">HopakTunnel / Stock WG</text>
+              </g>
+            </svg>
+          </div>
+
+          <div class="topology-controls" role="group" aria-label="Highlight mesh path type">
+            <button type="button" class="chip is-active" data-topology-mode="all" aria-pressed="true">All Paths</button>
+            <button type="button" class="chip" data-topology-mode="direct" aria-pressed="false">Direct (@pinned)</button>
+            <button type="button" class="chip" data-topology-mode="relay" aria-pressed="false">Blind Relay</button>
+            <button type="button" class="chip" data-topology-mode="spoke" aria-pressed="false">iOS Spoke</button>
+          </div>
+
+          <p class="topology-caption" id="topology-caption">
+            Every node compiles its own netmap from the owner-signed <code>Roster</code>. Direct paths upgrade hitlessly under a <code>@pinned</code> netlink filter; relayed pairs nest end-to-end inside a blind kernel relay.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- WHY HOPAK -->
+    <section class="section" id="why">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Core Differentiators</span>
+          <h2>Engineered so neither the coordinator nor the relay needs your trust.</h2>
+          <p class="section-sub">
+            Hopak starts from a strict personal-first threat model and scales cleanly without surrendering keys, readability, or kernel-grade throughput.
+          </p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card feature-card">
+            <div class="feature-meta">
+              <span class="feature-index">01</span>
+              <span class="badge badge-amber">Trust Root</span>
+            </div>
+            <h3>Zero-Trust Coordinator</h3>
+            <p>
+              <code>hopak-coord</code> runs unprivileged on <code>AF_UNIX</code> sockets only and holds <strong>zero private keys</strong>. Every node verifies the owner-signed <code>Roster</code> and device-signed <code>NodeRecord</code> with strict Ed25519 before protobuf decoding; in-band gossip and peer sync defeat coordinator withholding or equivocation.
+            </p>
+            <ul class="feature-specs">
+              <li>Verify-before-decode bounded codecs</li>
+              <li>Monotonic serial rollback protection</li>
+              <li>Bounded deduplicated SQLite audit log</li>
+            </ul>
+          </article>
+
+          <article class="card feature-card">
+            <div class="feature-meta">
+              <span class="feature-index">02</span>
+              <span class="badge badge-violet">Dual Data Plane</span>
+            </div>
+            <h3>Kernel WireGuard &amp; CNSA 2.0 PQC QUIC</h3>
+            <p>
+              Compile-time Cargo features (<code>backend-kernel</code>, <code>backend-quinn</code>, or both) run Linux in-kernel WireGuard (<code>51821</code>/<code>51820</code>) beside CNSA 2.0 Post-Quantum QUIC (<code>ML-KEM-1024</code> + <code>ML-DSA-87</code>, <code>AES-256-GCM</code>) on dedicated UDP <code>51822</code>/<code>51823</code>.
+            </p>
+            <ul class="feature-specs">
+              <li><code>SelfIssued</code> roster-anchored &amp; offline <code>OwnerCa</code> certs</li>
+              <li>24 B static-DH zero-fingerprint stealth mux (S8)</li>
+              <li><code>0 B</code> reply to scanners &amp; replayed Initials</li>
+            </ul>
+          </article>
+
+          <article class="card feature-card">
+            <div class="feature-meta">
+              <span class="feature-index">03</span>
+              <span class="badge badge-emerald">Connectivity</span>
+            </div>
+            <h3>Blind Nested Relays &amp; <code>@pinned</code> Upgrades</h3>
+            <p>
+              Relayed pairs run their own end-to-end tunnel nested inside the relay's tunnel — the relay forwards ciphertext in its kernel with zero plaintext access and no relay protocol. Direct upgrades install a brief <code>NETLINK_NETFILTER</code> <code>@pinned</code> filter so in-flight relayed packets cannot pull endpoints back.
+            </p>
+            <ul class="feature-specs">
+              <li>20/20 hitless pinned upgrades under load (S2/S9)</li>
+              <li>In-band UDP probes inside the tunnel (no STUN)</li>
+              <li>10,000-seed deterministic <code>hopak-sim</code> verification</li>
+            </ul>
+          </article>
+
+          <article class="card feature-card">
+            <div class="feature-meta">
+              <span class="feature-index">04</span>
+              <span class="badge badge-blue">Linux + iOS</span>
+            </div>
+            <h3>One Sans-IO Core Across Linux &amp; iPhone</h3>
+            <p>
+              A four-ring Rust workspace of <strong>13 crates</strong> shares deterministic sans-IO state machines across Linux <code>hopakd</code>, <code>hopak-sim</code>, and Apple's <code>NetworkExtension</code> (<code>hopak-engine</code> + Miri-verified <code>hopak-ffi</code>). Stock WireGuard iOS spokes connect to <code>hpk-gw0</code> from day one via QR code.
+            </p>
+            <ul class="feature-specs">
+              <li><code>#![forbid(unsafe_code)]</code> across inner crates</li>
+              <li>2.5 MiB idle / ~213 KiB/node inside 50 MiB iOS limit</li>
+              <li>Built &amp; signed for iOS from Linux via patched xtool</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS -->
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Verified Measurements</span>
+          <h2>Post-quantum security at 95–98% of WireGuard throughput.</h2>
+          <p class="section-sub">
+            Measured on Linux <code>x86_64</code> (<code>rustc 1.100.1</code>, <code>--release</code>, 1280 B inner IPv6 packets) in <code>spikes/s7-quinn-vs-wg/RESULTS.md</code> and end-to-end rootless Docker containers over real <code>/dev/net/tun</code> in <code>tests/docker/quic.sh</code>.
+          </p>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label">PQC QUIC Loopback</span>
+            <strong class="kpi-value">2.82–2.90 <span>Gbps</span></strong>
+            <span class="kpi-note">95.4–98.4% of GotaTun WG (2.95 Gbps)</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Docker TUN Lab TCP</span>
+            <strong class="kpi-value">2.55–2.58 <span>Gbps</span></strong>
+            <span class="kpi-note">128 MiB real kernel TCP · 0.21–0.28 ms RTT</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">CNSA 2.0 Handshake</span>
+            <strong class="kpi-value">0.94–1.13 <span>ms</span></strong>
+            <span class="kpi-note">p50 cold mTLS · ML-KEM-1024 + ML-DSA-87</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">S8 Stealth &amp; Memory</span>
+            <strong class="kpi-value">0 B <span>/ 213 KiB</span></strong>
+            <span class="kpi-note">Zero prober reply · ~213 KiB/node heap</span>
+          </div>
+        </div>
+
+        <div class="bench-grid">
+          <!-- Panel A: Spike S7 Loopback -->
+          <div class="card bench-panel">
+            <div class="bench-panel-head">
+              <div>
+                <h3>Spike S7 Loopback Comparison</h3>
+                <p class="bench-sub">Real OS UDP sockets · single-thread Tokio · 12,000-packet window</p>
+              </div>
+              <div class="segmented" role="group" aria-label="Select Spike S7 metric">
+                <button type="button" class="seg-btn is-active" data-bench-metric="goodput" aria-pressed="true">Goodput</button>
+                <button type="button" class="seg-btn" data-bench-metric="handshake" aria-pressed="false">Handshake</button>
+                <button type="button" class="seg-btn" data-bench-metric="rtt" aria-pressed="false">Ping-Pong RTT</button>
+              </div>
+            </div>
+
+            <div class="bar-list" id="s7-bars">
+              <!-- Populated / updated cleanly by app.js; initial semantic HTML for no-JS fallback -->
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">WireGuard <small>GotaTun · X25519 + ChaCha20</small></span>
+                  <span class="bar-val">2,953.5 Mbps <small>288.4 kpps</small></span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-wg" style="width: 100%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Quinn PQC <small>SelfIssued · X25519MLKEM768 + ML-DSA-65</small></span>
+                  <span class="bar-val">2,904.8 Mbps <small>98.4%</small></span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-pqc" style="width: 98.4%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Quinn CNSA 2.0 <small>SelfIssued · ML-KEM-1024 + ML-DSA-87 (default)</small></span>
+                  <span class="bar-val">2,842.2 Mbps <small>96.2%</small></span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-cnsa" style="width: 96.2%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Quinn CNSA 2.0 <small>OwnerCa · ML-KEM-1024 + ML-DSA-87 · BBR</small></span>
+                  <span class="bar-val">2,824.5 Mbps <small>95.6%</small></span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-ca" style="width: 95.6%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Quinn CNSA 2.0 <small>OwnerCa · ML-KEM-1024 + ML-DSA-87 · Unconstrained</small></span>
+                  <span class="bar-val">2,817.9 Mbps <small>95.4%</small></span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-ca" style="width: 95.4%"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel B: Docker TUN Lab & Wire Profile -->
+          <div class="card bench-panel">
+            <div class="bench-panel-head">
+              <div>
+                <h3>Rootless Docker TUN Lab</h3>
+                <p class="bench-sub"><code>tests/docker/quic.sh</code> · 128 MiB Linux TCP over <code>hpk0</code> MTU 1360</p>
+              </div>
+              <span class="badge badge-emerald">9 / 9 Checks Pass</span>
+            </div>
+
+            <div class="bar-list">
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Kernel WireGuard <small>hopak-kernel · UDP 51821 · in-kernel</small></span>
+                  <span class="bar-val">~3.50 Gbps <small>median</small></span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-wg" style="width: 100%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Quinn OwnerCa <small>CNSA 2.0 · UDP 51822 · 0.28 ms RTT</small></span>
+                  <span class="bar-val">2.58 Gbps <small>2,581.6 Mbps</small></span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-cnsa" style="width: 73.8%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta">
+                  <span class="bar-name">Quinn SelfIssued <small>CNSA 2.0 · UDP 51822 · 0.21 ms RTT</small></span>
+                  <span class="bar-val">2.55 Gbps <small>2,548.5 Mbps</small></span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-pqc" style="width: 72.8%"></div></div>
+              </div>
+            </div>
+
+            <div class="wire-facts">
+              <div class="wire-fact">
+                <span class="wire-fact-k">Wire Overhead</span>
+                <span class="wire-fact-v">53 B <small>(vs 32 B WG)</small></span>
+              </div>
+              <div class="wire-fact">
+                <span class="wire-fact-k">Hitless Roam</span>
+                <span class="wire-fact-v">25–48 µs <small>(C1/C2)</small></span>
+              </div>
+              <div class="wire-fact">
+                <span class="wire-fact-k">Relayed IPv6 MTU</span>
+                <span class="wire-fact-v">1,478 B <small>(&le; 1492 PPPoE)</small></span>
+              </div>
+              <div class="wire-fact">
+                <span class="wire-fact-k">Outer Stealth MAC</span>
+                <span class="wire-fact-v">AES-256-GMAC <small>+ 128-pkt replay</small></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FOUR-RING ARCHITECTURE -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Four-Ring Crate Boundary</span>
+          <h2>Strict inward dependencies, enforced in CI.</h2>
+          <p class="section-sub">
+            <code>check-layers.py</code> forbids outward dependencies across all 13 workspace crates. Rings 0 and 1 are pure sans-IO: no runtime, clock, socket, file, thread, or OS randomness. Hover or select a ring to inspect its crates.
+          </p>
+        </div>
+
+        <div class="arch-layout">
+          <!-- Interactive Concentric Ring Selector -->
+          <div class="arch-diagram-card">
+            <div class="rings-stack" role="tablist" aria-label="Hopak four-ring architecture" aria-orientation="vertical">
+              <button type="button" class="ring-layer ring-3" id="ring-tab-3" role="tab" aria-selected="false" aria-controls="arch-inspector" data-ring="3">
+                <div class="ring-header">
+                  <span class="ring-num">Ring 3</span>
+                  <span class="ring-title">Composition &amp; Binaries</span>
+                  <span class="ring-count">5 crates</span>
+                </div>
+                <div class="ring-pills">
+                  <span>hopak-coord</span><span>hopak-ffi</span><span>hopak-sim</span><span>hopakd</span><span>hopak</span>
+                </div>
+              </button>
+
+              <div class="ring-arrow" aria-hidden="true">↓ depends strictly inward</div>
+
+              <button type="button" class="ring-layer ring-2" id="ring-tab-2" role="tab" aria-selected="false" aria-controls="arch-inspector" data-ring="2">
+                <div class="ring-header">
+                  <span class="ring-num">Ring 2</span>
+                  <span class="ring-title">Platform &amp; Transport Adapters</span>
+                  <span class="ring-count">4 crates</span>
+                </div>
+                <div class="ring-pills">
+                  <span>hopak-kernel</span><span>hopak-quinn</span><span>hopak-host</span><span>hopak-engine</span>
+                </div>
+              </button>
+
+              <div class="ring-arrow" aria-hidden="true">↓ implements <code>WgBackend</code> port</div>
+
+              <button type="button" class="ring-layer ring-1" id="ring-tab-1" role="tab" aria-selected="false" aria-controls="arch-inspector" data-ring="1">
+                <div class="ring-header">
+                  <span class="ring-num">Ring 1</span>
+                  <span class="ring-title">Sans-IO Core</span>
+                  <span class="ring-count">1 crate · no IO</span>
+                </div>
+                <div class="ring-pills">
+                  <span>hopak-core</span>
+                </div>
+              </button>
+
+              <div class="ring-arrow" aria-hidden="true">↓ verifies before decoding</div>
+
+              <button type="button" class="ring-layer ring-0 is-active" id="ring-tab-0" role="tab" aria-selected="true" aria-controls="arch-inspector" data-ring="0">
+                <div class="ring-header">
+                  <span class="ring-num">Ring 0</span>
+                  <span class="ring-title">Pure Kernel</span>
+                  <span class="ring-count">3 crates · no IO</span>
+                </div>
+                <div class="ring-pills">
+                  <span>hopak-proto</span><span>hopak-trust</span><span>hopak-policy</span>
+                </div>
+              </button>
+            </div>
+
+            <div class="ring-footer-bar">
+              <span>Enforced by <code>check-layers.py</code> &amp; per-crate <code>clippy.toml</code></span>
+              <button type="button" class="link-btn" id="ring-show-all" data-ring="all" aria-pressed="false">Show all 13 crates</button>
+            </div>
+          </div>
+
+          <!-- Ring Inspector Panel -->
+          <div class="card arch-inspector" id="arch-inspector" role="tabpanel" aria-labelledby="ring-tab-0" aria-live="polite">
+            <!-- Dynamically updated by app.js; initial static content for Ring 0 -->
+            <div class="inspector-head">
+              <span class="badge badge-amber">Ring 0 · Pure Kernel</span>
+              <span class="inspector-rule">Sans-IO · <code>#![forbid(unsafe_code)]</code></span>
+            </div>
+            <h3>Wire formats, cryptographic truth, and policy compilation.</h3>
+            <p class="inspector-summary">
+              Zero sockets, files, clocks, threads, or OS randomness. <code>hopak-trust</code> and <code>hopak-policy</code> depend on <code>hopak-proto</code> only.
+            </p>
+            <div class="crate-list">
+              <div class="crate-item">
+                <code>hopak-proto</code>
+                <p>Shared ID, key, and address types; bounded protobuf codecs for signed objects, control frames, in-band datagrams, join tokens, and local socket frames.</p>
+              </div>
+              <div class="crate-item">
+                <code>hopak-trust</code>
+                <p>Zeroizing secret keys, strict Ed25519 verify-before-decode (<code>Signed&lt;T&gt;</code>, <code>Verified&lt;T&gt;</code>), Argon2id sealed files, and deterministic <code>TrustState</code>.</p>
+              </div>
+              <div class="crate-item">
+                <code>hopak-policy</code>
+                <p>Roster policy parser, deterministic compiler, inline <code>[[test]]</code> assertion runner, and pre-sign reachability diff.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- QUICK START -->
+    <section class="section section-alt" id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Quick Start</span>
+          <h2>From source to a signed mesh in minutes.</h2>
+          <p class="section-sub">
+            Examples use RFC 5737 documentation addresses (<code>192.0.2.0/24</code>) and RFC 2606 example domains. Requires Rust <code>1.95+</code>, <code>protoc</code>, and <code>nftables</code>.
+          </p>
+        </div>
+
+        <div class="terminal-shell">
+          <div class="terminal-topbar">
+            <div class="terminal-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+
+            <div class="terminal-tabs" role="tablist" aria-label="Quick Start steps">
+              <button type="button" class="term-tab is-active" role="tab" aria-selected="true" aria-controls="panel-install" id="tab-install" data-tab="install">1. Build &amp; Hub</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" aria-controls="panel-init" id="tab-init" data-tab="init">2. Init &amp; QR</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" aria-controls="panel-pqc" id="tab-pqc" data-tab="pqc">3. CNSA 2.0 QUIC</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" aria-controls="panel-dash" id="tab-dash" data-tab="dash">4. hopak dash</button>
+            </div>
+
+            <button type="button" class="copy-btn" id="copy-snippet" aria-label="Copy current commands">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>Copy</span>
+            </button>
+          </div>
+
+          <div class="terminal-body">
+            <!-- TAB 1: Build & Install Hub -->
+            <div class="term-panel is-active" role="tabpanel" id="panel-install" aria-labelledby="tab-install" data-panel="install">
+<pre><code><span class="c-comment"># Build release binaries (both kernel WireGuard + PQC QUIC backends enabled by default)</span>
+<span class="c-prompt">$</span> cargo build --release --locked -p hopakd -p hopak -p hopak-coord --bins
+
+<span class="c-comment"># Install binaries and hardened systemd units</span>
+<span class="c-prompt">$</span> sudo install -m 0755 target/release/hopakd target/release/hopak target/release/hopak-coord /usr/bin/
+<span class="c-prompt">$</span> sudo install -m 0644 bin/hopakd/systemd/hopakd.service \
+    crates/hopak-coord/systemd/hopak-coord.service /etc/systemd/system/
+
+<span class="c-comment"># Provision unprivileged coordinator user and admin group</span>
+<span class="c-prompt">$</span> printf 'u hopak-coord - "hopak coordinator" -\ng hopak-admin -\n' | sudo tee /etc/sysusers.d/hopak.conf
+<span class="c-prompt">$</span> sudo systemd-sysusers
+<span class="c-prompt">$</span> sudo systemctl daemon-reload
+<span class="c-prompt">$</span> sudo systemctl enable --now hopakd.service hopak-coord.service</code></pre>
+            </div>
+
+            <!-- TAB 2: Init Mesh & Add Device QR -->
+            <div class="term-panel" role="tabpanel" id="panel-init" aria-labelledby="tab-init" data-panel="init" hidden>
+<pre><code><span class="c-comment"># Initialize the mesh authority key (Argon2id sealed) and sign Roster #1</span>
+<span class="c-prompt">$</span> sudo hopak admin init --name hub --endpoint hub.example.net
+
+<span class="c-comment"># Verify nftables, forwarding, IPv6, and optionally configure UFW / NetworkManager</span>
+<span class="c-prompt">$</span> sudo hopak doctor
+<span class="c-prompt">$</span> sudo hopak setup --ufw --nm
+
+<span class="c-comment"># Add a phone spoke and print a one-time WireGuard QR code (RFC 5737 LAN example)</span>
+<span class="c-prompt">$</span> sudo hopak admin device add my-phone --lan-endpoint 192.0.2.10
+
+<span class="c-comment"># Inspect live roster, peers, paths, and witness freshness</span>
+<span class="c-prompt">$</span> sudo hopak status</code></pre>
+            </div>
+
+            <!-- TAB 3: CNSA 2.0 PQC QUIC -->
+            <div class="term-panel" role="tabpanel" id="panel-pqc" aria-labelledby="tab-pqc" data-panel="pqc" hidden>
+<pre><code><span class="c-comment"># Mode A: Roster-anchored SelfIssued CNSA 2.0 PQC QUIC (ML-KEM-1024 + ML-DSA-87) on UDP 51822</span>
+<span class="c-prompt">$</span> sudo hopakd --backend quinn --protocols both --quic-port 51822 \
+    --cert-mode self-issued --quic-kem mlkem1024 --quic-sig mldsa87
+
+<span class="c-comment"># Mode B: Offline Owner Root CA (ML-DSA-87 X.509 v3 chain + live Roster enforcement)</span>
+<span class="c-prompt">$</span> sudo hopak admin quic-ca init --ca-seed /var/lib/hopak-admin/ca.seed \
+    --ca-cert /var/lib/hopak-admin/ca.der --sig mldsa87
+<span class="c-prompt">$</span> sudo hopak admin quic-ca issue --ca-seed /var/lib/hopak-admin/ca.seed \
+    --state-dir /var/lib/hopak --out /var/lib/hopak/node.der --sig mldsa87
+<span class="c-prompt">$</span> sudo hopakd --backend quinn --cert-mode owner-ca \
+    --owner-ca-cert /var/lib/hopak-admin/ca.der --participant-cert /var/lib/hopak/node.der
+
+<span class="c-comment"># Optional: compile a QUIC-only binary without kernel WireGuard netlink code</span>
+<span class="c-prompt">$</span> cargo build --release --locked -p hopakd --no-default-features --features backend-quinn</code></pre>
+            </div>
+
+            <!-- TAB 4: hopak dash -->
+            <div class="term-panel" role="tabpanel" id="panel-dash" aria-labelledby="tab-dash" data-panel="dash" hidden>
+<pre><code><span class="c-comment"># Launch the Tokyo Night terminal dashboard (refreshes every 2s)</span>
+<span class="c-prompt">$</span> sudo hopak dash</code></pre>
+              <div class="dash-preview" aria-label="Preview of hopak dash terminal interface">
+                <div class="dash-top">
+                  <span class="dash-brand">HOPAK DASH</span>
+                  <span>roster <strong>#14</strong> · signed</span>
+                  <span>backend <strong>quinn (CNSA 2.0)</strong> + <strong>hpk-gw0 (WG)</strong></span>
+                  <span class="dash-ok">● doctor: all checks pass</span>
+                </div>
+                <div class="dash-cols">
+                  <div>
+                    <div class="dash-section-title">MEMBERS (hpk0 · UDP 51822)</div>
+                    <div class="dash-row"><span class="dash-hub">● hub</span><span>100.64.0.1</span><span>coord · relay · gw</span><span class="dash-dim">local</span></div>
+                    <div class="dash-row"><span class="dash-ok">● box2</span><span>100.64.0.2</span><span>direct @pinned</span><span>TX 1.4 GiB · RX 842 MiB</span></div>
+                    <div class="dash-row"><span class="dash-ok">● relay-1</span><span>100.64.0.3</span><span>static · blind</span><span>TX 412 MiB · RX 410 MiB</span></div>
+                  </div>
+                  <div>
+                    <div class="dash-section-title">DEVICES (hpk-gw0 · UDP 51820)</div>
+                    <div class="dash-row"><span class="dash-ok">● my-phone</span><span>100.64.0.128</span><span>expires 174d</span><span>hs 12s ago</span></div>
+                    <div class="dash-row"><span class="dash-warn">● tablet</span><span>100.64.0.129</span><span>expires 14d</span><span class="dash-warn">tip: [r] renew</span></div>
+                  </div>
+                </div>
+                <div class="dash-keys">
+                  <span><kbd>space</kbd> actions</span>
+                  <span><kbd>a</kbd> add device</span>
+                  <span><kbd>i</kbd> invite</span>
+                  <span><kbd>n</kbd> exit node</span>
+                  <span><kbd>5</kbd> performance</span>
+                  <span><kbd>6</kbd> mesh graph</span>
+                  <span><kbd>?</kbd> help</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECURITY & ENGINEERING RIGOR -->
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Security &amp; Engineering Rigor</span>
+          <h2>Hardened by construction, verified before release.</h2>
+          <p class="section-sub">
+            Every crate passes a single deterministic gate covering formatting, lints, layering, tests, docs, licenses, and MSRV <code>1.95</code>.
+          </p>
+        </div>
+
+        <div class="rigor-grid">
+          <article class="card rigor-card">
+            <div class="rigor-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
+            </div>
+            <h3>Zero Production Panics</h3>
+            <p>
+              Release profiles compile with <code>panic = "abort"</code>. Workspace Clippy rules deny <code>.unwrap()</code>, <code>.expect()</code>, <code>panic!</code>, <code>todo!</code>, and unchecked indexing outside tests; bare <code>#[allow]</code> is banned in favor of reasoned <code>#[expect]</code>.
+            </p>
+          </article>
+
+          <article class="card rigor-card">
+            <div class="rigor-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            </div>
+            <h3>Memory Hygiene &amp; <code>PR_SET_DUMPABLE=0</code></h3>
+            <p>
+              <code>hopakd</code> disables core dumps at startup. Private keys, spoke PSKs, kernel netlink dumps, and local socket frames wipe on drop via <code>zeroize</code> and redact <code>Debug</code> output to short fingerprints.
+            </p>
+          </article>
+
+          <article class="card rigor-card">
+            <div class="rigor-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
+            </div>
+            <h3>Miri Tree Borrows &amp; Strict Provenance</h3>
+            <p>
+              Inner crates enforce <code>#![forbid(unsafe_code)]</code>. Every <code>unsafe</code> boundary in <code>hopak-ffi</code> (hand-written C ABI for iOS) and <code>hopak-host</code> passes <code>cargo +nightly miri</code> under <code>-Zmiri-tree-borrows -Zmiri-strict-provenance</code>.
+            </p>
+          </article>
+
+          <article class="card rigor-card">
+            <div class="rigor-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"></path><circle cx="19" cy="18" r="2"></circle></svg>
+            </div>
+            <h3>Non-Destructive <code>nftables</code> Default-Deny</h3>
+            <p>
+              <code>table inet hopak</code> isolates per-peer traffic by compiled roster policy, drops spoofed LAN mesh-source packets unconditionally, and reloads via <code>nft -f -</code> without wiping live <code>@pinned</code> netlink elements.
+            </p>
+          </article>
+
+          <article class="card rigor-card">
+            <div class="rigor-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 3"></path></svg>
+            </div>
+            <h3>MSRV 1.95 &amp; <code>cargo-deny</code></h3>
+            <p>
+              Dual-licensed <code>MIT OR Apache-2.0</code> with zero GPL/LGPL/AGPL dependencies (<code>MPL-2.0</code> restricted solely to <code>gotatun</code> and <code>cbindgen</code>). Full workspace &amp; MSRV checks run via <code>gate.sh --workspace --msrv</code>.
+            </p>
+          </article>
+
+          <article class="card rigor-card">
+            <div class="rigor-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"></path><path d="M2 17l10 5 10-5"></path><path d="M2 12l10 5 10-5"></path></svg>
+            </div>
+            <h3>Namespaces, Docker &amp; 10k-Seed Sim</h3>
+            <p>
+              Unprivileged Linux network namespaces (<code>m1-netns.sh</code>, <code>m2-netns.sh</code>), rootless Docker labs (<code>quic.sh</code>, <code>quic-s9.sh</code>), and 10,000-seed <code>hopak-sim</code> runs verify real kernel WireGuard, nftables, QUIC, and roaming.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ROADMAP & STATUS -->
+    <section class="section section-alt" id="roadmap">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Project Status · Snapshot 2026-12-04</span>
+          <h2>Transparent milestones &amp; verification spikes.</h2>
+          <p class="section-sub">
+            Tracked directly in <code>tools/status.toml</code>. Unproven assumptions are explicitly flagged as spikes <code>S1–S10</code> with pass criteria before shipping.
+          </p>
+        </div>
+
+        <div class="roadmap-grid">
+          <!-- Milestones M0–M5 -->
+          <div class="card roadmap-col">
+            <div class="roadmap-col-head">
+              <h3>Milestones (M0–M5)</h3>
+              <span class="mono-pill">6 milestones</span>
+            </div>
+
+            <ol class="milestone-list">
+              <li class="milestone-item">
+                <div class="milestone-top">
+                  <span class="milestone-id">M0</span>
+                  <strong>Toolchain repair &amp; iOS spikes S1, S3, S4</strong>
+                  <span class="status-pill status-done">Done</span>
+                </div>
+                <p>Swift toolchain repaired; S3 &amp; S4 passed on iPhone; S1 answered by M1 cellular test.</p>
+              </li>
+              <li class="milestone-item">
+                <div class="milestone-top">
+                  <span class="milestone-id">M1</span>
+                  <strong>Managed star with stock iPhone app (R2)</strong>
+                  <span class="status-pill status-progress">In Progress</span>
+                </div>
+                <p>Running on real hub under systemd; exit criteria 1–4 pass in namespaces; iPhone SSH over tunnel verified. Open: reboot disk-unlock test &amp; final cutover.</p>
+              </li>
+              <li class="milestone-item">
+                <div class="milestone-top">
+                  <span class="milestone-id">M2</span>
+                  <strong>Second Linux node, signed mesh</strong>
+                  <span class="status-pill status-progress">In Progress</span>
+                </div>
+                <p>Joining, gossip, peer sync, port-rule policy, internet exit, and mesh DNS pass in <code>m2-netns.sh</code> &amp; Docker. Open: 10-min hub Wi-Fi-off hardware test.</p>
+              </li>
+              <li class="milestone-item">
+                <div class="milestone-top">
+                  <span class="milestone-id">M3</span>
+                  <strong>Blind relay &amp; direct <code>@pinned</code> paths</strong>
+                  <span class="status-pill status-progress">In Progress</span>
+                </div>
+                <p><code>hopak-core::path</code>, 10,000-seed <code>hopak-sim</code>, non-destructive <code>nft</code> + <code>NETLINK_NETFILTER</code> <code>@pinned</code>, <code>LinkMonitor</code>, and <code>netcheck</code> built. Open: multi-node kernel matrix.</p>
+              </li>
+              <li class="milestone-item">
+                <div class="milestone-top">
+                  <span class="milestone-id">M4</span>
+                  <strong>iPhone as full mesh member (R1)</strong>
+                  <span class="status-pill status-progress">In Progress</span>
+                </div>
+                <p>Spoke mode runs on iPhone (GotaTun + optional PQC QUIC); <code>hopak-engine</code> &amp; Miri-clean <code>hopak-ffi</code> built. Open: on-phone S6 soak &amp; SwiftUI full-member wiring.</p>
+              </li>
+              <li class="milestone-item">
+                <div class="milestone-top">
+                  <span class="milestone-id">M5</span>
+                  <strong>Hardening &amp; operations</strong>
+                  <span class="status-pill status-progress">In Progress</span>
+                </div>
+                <p>Coordinator backup/restore, bounded audit, Prometheus metrics, witness freshness, secret &amp; firewall hardening built. Open: fuzz runs &amp; real-hardware soak drill.</p>
+              </li>
+            </ol>
+          </div>
+
+          <!-- Verification Spikes S1–S10 -->
+          <div class="card roadmap-col">
+            <div class="roadmap-col-head">
+              <h3>Verification Spikes (S1–S10)</h3>
+              <span class="mono-pill">7 done · 1 active · 2 queued</span>
+            </div>
+
+            <div class="spike-list">
+              <div class="spike-row">
+                <span class="spike-id">S1</span>
+                <div class="spike-body">
+                  <strong>Cellular reachability &amp; double NAT</strong>
+                  <span>Public IPv4 confirmed (no CGNAT); dual-router UDP 51820 forward verified.</span>
+                </div>
+                <span class="status-pill status-done">Done</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S2</span>
+                <div class="spike-body">
+                  <strong>Nested WireGuard + <code>@pinned</code> upgrade</strong>
+                  <span>Linux 7.2: relay is kernel-blind; 20/20 hitless direct upgrades under load.</span>
+                </div>
+                <span class="status-pill status-done">Done</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S3</span>
+                <div class="spike-body">
+                  <strong>Patched xtool iOS packet-tunnel extension</strong>
+                  <span>Signed from Linux, App Group &amp; Keychain verified on iPhone.</span>
+                </div>
+                <span class="status-pill status-done">Done</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S4</span>
+                <div class="spike-body">
+                  <strong>Rust static lib + Tokio inside iOS 50 MiB</strong>
+                  <span>2.5 MiB idle footprint (47.5 MiB headroom); ChaCha20-Poly1305 RFC 8439 verified.</span>
+                </div>
+                <span class="status-pill status-done">Done</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S5</span>
+                <div class="spike-body">
+                  <strong>GotaTun backend contract (C1–C7)</strong>
+                  <span>Spoke mode passed (1.4–1.8 Gbps, 20/20 roam); 64-peer gate awaits M4 engine.</span>
+                </div>
+                <span class="status-pill status-progress">In Progress</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S6</span>
+                <div class="spike-body">
+                  <strong>iPhone utun, sleep/wake &amp; memory soak</strong>
+                  <span>On-device roaming, first-unlock, and jetsam profile under real traffic.</span>
+                </div>
+                <span class="status-pill status-queued">Queued</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S7</span>
+                <div class="spike-body">
+                  <strong>PQC QUIC vs. WireGuard (C1–C5 &amp; perf)</strong>
+                  <span>2.82–2.90 Gbps loopback, 2.55–2.58 Gbps Docker TUN, ~1 ms CNSA 2.0 handshake.</span>
+                </div>
+                <span class="status-pill status-done">Done</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S8</span>
+                <div class="spike-body">
+                  <strong>Zero-fingerprint QUIC port silence</strong>
+                  <span>0 B replied across all unauthorized, malformed, stale, and replayed probes.</span>
+                </div>
+                <span class="status-pill status-done">Done</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S9</span>
+                <div class="spike-body">
+                  <strong>QUIC dual-end roam, nested relay &amp; MTU</strong>
+                  <span>Hitless C1/C2 roam, C6/C7 nested relay + pin, 1478 B IPv6 relayed (&le; 1492 PPPoE).</span>
+                </div>
+                <span class="status-pill status-done">Done</span>
+              </div>
+              <div class="spike-row">
+                <span class="spike-id">S10</span>
+                <div class="spike-body">
+                  <strong>iOS cross-compile &amp; 64-peer QUIC memory</strong>
+                  <span><code>aws-lc-rs</code> + <code>rustls</code> + <code>quinn</code> cross-build on Linux &amp; extension RAM gate.</span>
+                </div>
+                <span class="status-pill status-queued">Queued</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <img class="brand-icon" src="assets/hopak-icon.png" alt="" width="28" height="28">
+          <span class="brand-name">Hopak</span>
+        </a>
+        <p class="footer-desc">
+          Zero-trust managed mesh VPN in Rust for Linux and iOS. Dual-licensed under <a href="https://github.com/digitwolf/hopak/blob/master/LICENSE-MIT" target="_blank" rel="noopener noreferrer">MIT</a> or <a href="https://github.com/digitwolf/hopak/blob/master/LICENSE-APACHE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>.
+        </p>
+        <p class="footer-privacy">
+          Static HTML/CSS/JS · Zero external scripts, trackers, or cookies.
+        </p>
+      </div>
+
+      <div class="footer-links">
+        <h4>Specifications</h4>
+        <ul>
+          <li><a href="https://github.com/digitwolf/hopak/blob/master/DESIGN.md" target="_blank" rel="noopener noreferrer">DESIGN.md (Full Spec)</a></li>
+          <li><a href="https://github.com/digitwolf/hopak/blob/master/docs/architecture.md" target="_blank" rel="noopener noreferrer">docs/architecture.md</a></li>
+          <li><a href="https://github.com/digitwolf/hopak/blob/master/designs/quinn-pqc-backend.md" target="_blank" rel="noopener noreferrer">designs/quinn-pqc-backend.md</a></li>
+          <li><a href="https://github.com/digitwolf/hopak/blob/master/spikes/s7-quinn-vs-wg/RESULTS.md" target="_blank" rel="noopener noreferrer">Spike S7 Benchmark Results</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-links">
+        <h4>Repository</h4>
+        <ul>
+          <li><a href="https://github.com/digitwolf/hopak" target="_blank" rel="noopener noreferrer">github.com/digitwolf/hopak</a></li>
+          <li><a href="https://github.com/digitwolf/hopak/blob/master/ISSUES.md" target="_blank" rel="noopener noreferrer">ISSUES.md (Open Tracker)</a></li>
+          <li><a href="https://github.com/digitwolf/hopak/blob/master/tools/status.toml" target="_blank" rel="noopener noreferrer">tools/status.toml</a></li>
+          <li><a href="https://github.com/digitwolf/hopak/blob/master/README.md" target="_blank" rel="noopener noreferrer">README.md</a></li>
+        </ul>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
