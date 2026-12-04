@@ -632,12 +632,23 @@ async fn a_policy_in_force_that_cannot_be_used_is_planned_from_no_flow_and_repai
     let (result, out) = plan(&rig, &file).await;
     result.unwrap();
     apply(&rig, &file, hash_of(&out), false).await.0.unwrap();
+    // Pre-sign policy safety (ISSUES #11) refuses revoking `tablet` while the policy names it.
     let mut out = Vec::new();
     let args = RevokeArgs {
         names: vec!["tablet".into()],
+        prune_policy: false,
         sign: rig.sign(),
     };
-    common::revoke(&rig.paths, &args, &mut out).await.unwrap();
+    let err = common::revoke(&rig.paths, &args, &mut out).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("breaks policy compilation"),
+        "{err:#}"
+    );
+    // Simulate a roster signed by an older CLI before #11 that revoked `tablet` without editing the policy.
+    common::sign_edited(&rig, |message, _| {
+        hopak::roster::remove(message, &["tablet".into()], hopak::roster::HUB).unwrap();
+    })
+    .await;
     assert_eq!(serial(&rig).await, 5);
     let (result, _) = check(&rig, None).await;
     assert!(format!("{:#}", result.unwrap_err()).contains("the policy in force cannot be used"));

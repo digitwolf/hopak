@@ -285,6 +285,7 @@ impl World {
         let mut runner = self.runner(&mut stdin);
         let args = RevokeArgs {
             names: names.iter().map(|name| (*name).to_owned()).collect(),
+            prune_policy: false,
             sign: self.rig.sign(),
         };
         let done = within(
@@ -391,6 +392,12 @@ impl World {
         let args = NodeSetArgs {
             name: name.to_owned(),
             spoke_endpoint: Some(endpoint.to_owned()),
+            add_roles: Vec::new(),
+            rm_roles: Vec::new(),
+            add_tags: Vec::new(),
+            rm_tags: Vec::new(),
+            static_endpoints: Vec::new(),
+            clear_static_endpoints: false,
             sign: self.rig.sign(),
         };
         let held = self.box2.as_ref().map(|box2| box2.invited.app);

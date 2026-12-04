@@ -30,16 +30,10 @@ use serde_json::Value;
 
 use common::{AgentTask, CoordTask, Rig, line, position};
 
-#[tokio::test(flavor = "current_thread")]
-async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
-    let rig = Rig::new();
-    let coord = CoordTask::start(rig.path()).await;
-    let agent = AgentTask::start(rig.path()).await;
-
-    let out = rig.init().await;
+async fn assert_init_sequence(rig: &Rig, out: &str) {
     assert!(out.contains("signed: roster 1"), "{out}");
     assert!(
-        position(&out, "agent: holds roster 1") < position(&out, "coordinator: holds roster 1"),
+        position(out, "agent: holds roster 1") < position(out, "coordinator: holds roster 1"),
         "{out}"
     );
     assert!(out.contains("coordinator: holds mesh"), "{out}");
@@ -53,6 +47,16 @@ async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
     assert_eq!(status["roster"]["serial"], 1);
     assert_eq!(status["node"]["spoke_endpoint"], "home.example.net:51820");
     assert!(status["record"]["seq"].as_u64().is_some(), "{status}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+
+    let out = rig.init().await;
+    assert_init_sequence(&rig, &out).await;
 
     // spoke add: the roster to the agent, then its key, then the coordinator; the configuration last.
     let out = rig.spoke_add("phone-stock", Some("192.0.2.10")).await.unwrap();
@@ -87,21 +91,22 @@ async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
     let printed = WgPublicKey::from_str(line(&out, "PresharedKey")).unwrap();
     assert_eq!(fs::read(&psk_file).unwrap(), printed.as_bytes());
     let status = rig.status().await;
-    let spoke = &status["spokes"][0];
-    assert_eq!(spoke["name"], "phone-stock");
-    assert_eq!(spoke["psk_held"], true);
-    assert_eq!(spoke["installed"], true, "{status}");
-    assert_eq!(spoke["renewals"], 0);
+    assert_eq!(status["spokes"][0]["name"], "phone-stock");
+    assert_eq!(status["spokes"][0]["psk_held"], true);
+    assert_eq!(status["spokes"][0]["installed"], true, "{status}");
+    assert_eq!(status["spokes"][0]["renewals"], 0);
     assert_eq!(rig.coordinator_serial().await, 2);
 
     // renew: keys and preshared key unchanged, the entry's expiry and count moved.
     let mut out = Vec::new();
-    let args = SpokeRenewArgs {
+    let renew_args = SpokeRenewArgs {
         name: "phone-stock".into(),
         expires: Expiry::Never,
         sign: rig.sign(),
     };
-    admin::spoke_renew(&rig.paths, &args, &mut out).await.unwrap();
+    admin::spoke_renew(&rig.paths, &renew_args, &mut out)
+        .await
+        .unwrap();
     let status = rig.status().await;
     assert_eq!(status["spokes"][0]["renewals"], 1);
     assert_eq!(status["spokes"][0]["never_expires"], true);
@@ -112,11 +117,12 @@ async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
 
     // rm: the spoke goes, its id is tombstoned, its key file is deleted.
     let mut out = Vec::new();
-    let args = SpokeRmArgs {
+    let rm_args = SpokeRmArgs {
         name: "phone-stock".into(),
+        prune_policy: false,
         sign: rig.sign(),
     };
-    admin::spoke_rm(&rig.paths, &args, &mut out).await.unwrap();
+    admin::spoke_rm(&rig.paths, &rm_args, &mut out).await.unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("removed: device \"phone-stock\", node 2"), "{out}");
     assert_eq!(rig.status().await["spokes"], Value::Array(Vec::new()));
@@ -124,24 +130,23 @@ async fn init_spoke_add_renew_and_rm_follow_the_admin_sequence() {
     assert_eq!(rig.coordinator_serial().await, 4);
     let last = fs::read_to_string(rig.paths.admin_dir.join("last-signed")).unwrap();
     assert!(last.starts_with("serial 4\nhash "), "{last}");
-
-    // A new spoke never gets the removed id again.
     let out = rig.spoke_add("tablet", None).await.unwrap();
     assert!(out.contains("holds the preshared key of device 3"), "{out}");
 
     // revoke takes spokes too, and refuses the host itself.
     let mut out = Vec::new();
-    let args = RevokeArgs {
-        names: vec!["hub".into()],
+    let revoke_for = |name: &str| RevokeArgs {
+        names: vec![name.into()],
+        prune_policy: false,
         sign: rig.sign(),
     };
-    let err = common::revoke(&rig.paths, &args, &mut out).await.unwrap_err();
+    let err = common::revoke(&rig.paths, &revoke_for("hub"), &mut out)
+        .await
+        .unwrap_err();
     assert!(format!("{err:#}").contains("cannot revoke itself"), "{err:#}");
-    let args = RevokeArgs {
-        names: vec!["tablet".into()],
-        sign: rig.sign(),
-    };
-    common::revoke(&rig.paths, &args, &mut out).await.unwrap();
+    common::revoke(&rig.paths, &revoke_for("tablet"), &mut out)
+        .await
+        .unwrap();
     assert_eq!(rig.status().await["roster"]["serial"], 6);
 
     agent.stop().await;
@@ -348,6 +353,7 @@ async fn a_wrong_passphrase_or_a_conflicting_last_signed_signs_nothing() {
     let mut out = Vec::new();
     let args = SpokeRmArgs {
         name: "nobody".into(),
+        prune_policy: false,
         sign: SignArgs {
             force: false,
             passphrase_file: Some(wrong),
@@ -537,6 +543,7 @@ async fn a_roster_signed_here_that_the_agent_lost_is_handed_to_it_again_before_a
     let mut out = Vec::new();
     let args = SpokeRmArgs {
         name: "nobody".into(),
+        prune_policy: false,
         sign: rig.sign(),
     };
     let err = admin::spoke_rm(&rig.paths, &args, &mut out).await.unwrap_err();
@@ -770,6 +777,12 @@ async fn node_set(rig: &Rig, name: &str, endpoint: &str, force: bool) -> anyhow:
     let args = NodeSetArgs {
         name: name.into(),
         spoke_endpoint: Some(endpoint.into()),
+        add_roles: Vec::new(),
+        rm_roles: Vec::new(),
+        add_tags: Vec::new(),
+        rm_tags: Vec::new(),
+        static_endpoints: Vec::new(),
+        clear_static_endpoints: false,
         sign,
     };
     let mut stdin = Scripted::piped(Vec::new());
@@ -950,6 +963,12 @@ async fn node_set_refuses_an_endpoint_the_roster_refuses() {
     let args = NodeSetArgs {
         name: "hub".into(),
         spoke_endpoint: Some("home example net".into()),
+        add_roles: Vec::new(),
+        rm_roles: Vec::new(),
+        add_tags: Vec::new(),
+        rm_tags: Vec::new(),
+        static_endpoints: Vec::new(),
+        clear_static_endpoints: false,
         sign,
     };
     let mut stdin = Scripted::piped(Vec::new());

@@ -928,6 +928,7 @@ async fn an_invite_holds_its_name_until_revoke_withdraws_it_and_its_node_id_is_n
     let mut out = Vec::new();
     let args = RevokeArgs {
         names: vec!["box2".into()],
+        prune_policy: false,
         sign: rig.sign(),
     };
     common::revoke(&rig.paths, &args, &mut out).await.unwrap();
@@ -1125,6 +1126,7 @@ async fn revoke_withdraws_an_invite_whose_token_was_not_shown_and_voids_a_held_r
     std::fs::remove_dir(&blocker).unwrap();
     let args = RevokeArgs {
         names: vec!["box2".into()],
+        prune_policy: false,
         sign: rig.sign(),
     };
     let mut out = Vec::new();
@@ -1142,6 +1144,7 @@ async fn revoke_withdraws_an_invite_whose_token_was_not_shown_and_voids_a_held_r
     assert_eq!(pushed_enrols(&rig).await.len(), 1);
     let args = RevokeArgs {
         names: vec!["box3".into()],
+        prune_policy: false,
         sign: rig.sign(),
     };
     let mut out = Vec::new();

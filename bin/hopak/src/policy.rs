@@ -32,9 +32,9 @@ use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{Context, bail};
-use hopak_policy::{Policy, PolicyError, ReachDiff, Reachability, TestFailure};
+use hopak_policy::{Policy, PolicyError, ReachDiff, Reachability, Selector, TestFailure};
 use hopak_proto::signed::{decode_payload, encode_payload};
-use hopak_proto::{Roster, Serial, WallTime, chain, wire};
+use hopak_proto::{NodeId, Roster, Serial, WallTime, chain, wire};
 use hopak_trust::roster_hash;
 use hopakd::text::{hex, parse_hex};
 use sha2::{Digest, Sha256};
@@ -412,9 +412,142 @@ pub fn filter_behind(status: &serde_json::Value, serial: Serial) -> Option<Strin
     ))
 }
 
+/// Checks that a candidate roster's policy still compiles and passes its `[[test]]` cases before the
+/// authority key signs it (ISSUES #11, DESIGN.md section 8.2).
+///
+/// Signing a roster whose policy does not compile causes every node to enforce no rules and drop all mesh
+/// flows. When `prune_hint` is true (commands that remove entries such as `revoke` and `device rm`), the
+/// error mentions `--prune-policy` beside `hopak admin policy plan` / `apply`.
+pub fn verify_candidate(roster: &Roster, me: NodeId, prune_hint: bool) -> anyhow::Result<()> {
+    let guidance = if prune_hint {
+        "signing this roster would leave an unusable policy and cut all mesh flows (DESIGN.md section 8.2); \
+         update the policy with `hopak admin policy plan` / `apply` first, or pass `--prune-policy` to \
+         remove direct references to the removed entry"
+    } else {
+        "signing this roster would leave an unusable policy and cut all mesh flows (DESIGN.md section 8.2); \
+         update the policy with `hopak admin policy plan` / `apply` first"
+    };
+    if let Err(error) = hopak_policy::compile(roster, me) {
+        return Err(anyhow::Error::new(error)
+            .context(format!("candidate roster breaks policy compilation: {guidance}")));
+    }
+    let failures = hopak_policy::check(roster).map_err(|error| {
+        anyhow::Error::new(error).context(format!("candidate roster breaks policy compilation: {guidance}"))
+    })?;
+    if !failures.is_empty() {
+        let details: Vec<String> = failures.iter().map(failure_line).collect();
+        bail!(
+            "candidate roster fails {} policy test(s):\n{}\nupdate the policy with `hopak admin policy \
+             plan` / `apply` first; nothing was signed",
+            failures.len(),
+            details.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// Removes direct name references to `removed` from `policy_toml`, returning `(new_text, changed)`.
+///
+/// Rules whose `src` or `dst` list becomes empty, and `[[test]]` cases whose `src` is removed or whose
+/// `allow` and `deny` lists both become empty, are dropped cleanly. When no entry references any name in
+/// `removed`, the original text is returned unchanged.
+pub fn prune_names(policy_toml: &str, removed: &[&str]) -> anyhow::Result<(String, bool)> {
+    use std::fmt::Write as _;
+
+    let policy = Policy::parse(policy_toml).map_err(|error| unusable(error, "the current policy text"))?;
+    let is_removed = |name: &str| removed.contains(&name);
+    let keep_selector = |selector: &&Selector| match selector {
+        Selector::Name(name) => !is_removed(name.as_str()),
+        Selector::Any | Selector::Tag(_) | Selector::Kind(_) => true,
+    };
+
+    let mut changed = false;
+    let mut kept_rules: Vec<(Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
+    for rule in policy.rules() {
+        let orig_src = rule.src().len();
+        let orig_dst = rule.dst().len();
+        let src: Vec<String> = rule
+            .src()
+            .filter(keep_selector)
+            .map(ToString::to_string)
+            .collect();
+        let dst: Vec<String> = rule
+            .dst()
+            .filter(keep_selector)
+            .map(ToString::to_string)
+            .collect();
+        if src.len() != orig_src || dst.len() != orig_dst {
+            changed = true;
+        }
+        if src.is_empty() || dst.is_empty() {
+            changed = true;
+            continue;
+        }
+        let ports: Vec<String> = rule.ports().iter().map(ToString::to_string).collect();
+        kept_rules.push((src, dst, ports));
+    }
+
+    let mut kept_tests: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    for case in policy.tests() {
+        if is_removed(case.src().as_str()) {
+            changed = true;
+            continue;
+        }
+        let orig_allow = case.allow().len();
+        let orig_deny = case.deny().len();
+        let allow: Vec<String> = case
+            .allow()
+            .filter(|target| !is_removed(target.dst().as_str()))
+            .map(ToString::to_string)
+            .collect();
+        let deny: Vec<String> = case
+            .deny()
+            .filter(|target| !is_removed(target.dst().as_str()))
+            .map(ToString::to_string)
+            .collect();
+        if allow.len() != orig_allow || deny.len() != orig_deny {
+            changed = true;
+        }
+        if allow.is_empty() && deny.is_empty() {
+            changed = true;
+            continue;
+        }
+        kept_tests.push((case.src().to_string(), allow, deny));
+    }
+
+    if !changed {
+        return Ok((policy_toml.to_owned(), false));
+    }
+
+    let quote_list = |items: &[String]| -> String {
+        let quoted: Vec<String> = items.iter().map(|item| format!("{item:?}")).collect();
+        format!("[{}]", quoted.join(", "))
+    };
+    let mut rendered = String::from("version = 1\n");
+    for (src, dst, ports) in &kept_rules {
+        let _infallible = writeln!(rendered);
+        let _infallible = writeln!(rendered, "[[allow]]");
+        let _infallible = writeln!(rendered, "src   = {}", quote_list(src));
+        let _infallible = writeln!(rendered, "dst   = {}", quote_list(dst));
+        let _infallible = writeln!(rendered, "ports = {}", quote_list(ports));
+    }
+    for (src, allow, deny) in &kept_tests {
+        let _infallible = writeln!(rendered);
+        let _infallible = writeln!(rendered, "[[test]]");
+        let _infallible = writeln!(rendered, "src   = {src:?}");
+        if !allow.is_empty() {
+            let _infallible = writeln!(rendered, "allow = {}", quote_list(allow));
+        }
+        if !deny.is_empty() {
+            let _infallible = writeln!(rendered, "deny  = {}", quote_list(deny));
+        }
+    }
+    Ok((rendered, true))
+}
+
 #[cfg(test)]
 mod tests {
-    use hopak_proto::{Endpoint, Mesh4, MeshId, NodeId};
+    use hopak_proto::{Endpoint, Mesh4, MeshId};
     use hopak_trust::{AuthoritySecretKey, IdentitySecretKey, Psk, WgSecretKey};
 
     use super::*;
@@ -688,5 +821,36 @@ deny  = ["hub:tcp/22"]
             String::from_utf8(out).unwrap(),
             "tests: the policy in force has none\n"
         );
+    }
+
+    #[test]
+    fn verify_candidate_catches_dangling_names_and_prune_names_repairs_them() {
+        let before = verified(vec![roster(1, NO_SSH_TO_HUB, |_| {})]);
+        verify_candidate(before.roster(), roster::HUB, false).unwrap();
+
+        // Removing `box2` breaks both `allow[1]` and `test[0]` which name `box2`.
+        let mut msg = before.message().unwrap();
+        roster::remove(&mut msg, &["box2".to_owned()], roster::HUB).unwrap();
+        let broken = roster::successor(before.roster(), msg.clone(), WallTime::from(T0 + 1)).unwrap();
+        let err = verify_candidate(&broken, roster::HUB, true).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("breaks policy compilation")
+                && text.contains("--prune-policy")
+                && text.contains("box2"),
+            "{text}"
+        );
+
+        // Pruning `box2` keeps `kind:spoke` in `allow[1]` and drops `box2:tcp/22` from `test[0]`.
+        let (pruned, changed) = prune_names(&msg.policy_toml, &["box2"]).unwrap();
+        assert!(changed);
+        msg.policy_toml = pruned;
+        let repaired = roster::successor(before.roster(), msg, WallTime::from(T0 + 2)).unwrap();
+        verify_candidate(&repaired, roster::HUB, true).unwrap();
+
+        // Pruning a name not mentioned leaves the original text untouched.
+        let (same, changed) = prune_names(Policy::INIT, &["tablet"]).unwrap();
+        assert!(!changed);
+        assert_eq!(same, Policy::INIT);
     }
 }

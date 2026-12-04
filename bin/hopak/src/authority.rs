@@ -200,43 +200,18 @@ impl AdminDir {
             .mode(0o700)
             .create(&self.root)
             .with_context(|| format!("creating {}", self.root.display()))?;
-        let mut salt = [0_u8; SALT_LEN];
-        let mut nonce = [0_u8; NONCE_LEN];
-        random(&mut salt, "a salt")?;
-        random(&mut nonce, "a nonce")?;
-        let sealed = seal::seal(
-            passphrase,
-            key.expose_bytes(),
-            SealParams::RFC9106_SECOND,
-            salt,
-            nonce,
-        )
-        .context("sealing the authority key")?;
-        let path = self.key_path();
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("creating {}; an existing key is never replaced", path.display()))?;
-        file.write_all(&sealed)?;
-        file.sync_all()?;
-        sync_dir(&path)
+        seal_key_to(&self.key_path(), key, passphrase)
     }
 
     /// Opens the key file with `passphrase`.
     pub fn open_key(&self, passphrase: &Passphrase) -> anyhow::Result<AuthoritySecretKey> {
         let path = self.key_path();
-        let sealed = fs::read(&path).with_context(|| {
+        open_key_file(&path, passphrase).with_context(|| {
             format!(
                 "reading the authority key {}; `hopak admin init` creates it",
                 path.display()
             )
-        })?;
-        let opened =
-            seal::open(passphrase, &sealed).with_context(|| format!("opening {}", path.display()))?;
-        AuthoritySecretKey::try_from(opened.expose_bytes())
-            .with_context(|| format!("{} holds no authority key", path.display()))
+        })
     }
 
     /// The authority's public key kept here, if one is. It is read as written, the wire form of the key, and
@@ -320,8 +295,49 @@ impl AdminDir {
     }
 }
 
+/// Seals `key` under `passphrase` into a new file at `path` with mode 0600; an existing file is never
+/// replaced.
+pub fn seal_key_to(path: &Path, key: &AuthoritySecretKey, passphrase: &Passphrase) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut salt = [0_u8; SALT_LEN];
+    let mut nonce = [0_u8; NONCE_LEN];
+    random(&mut salt, "a salt")?;
+    random(&mut nonce, "a nonce")?;
+    let sealed = seal::seal(
+        passphrase,
+        key.expose_bytes(),
+        SealParams::RFC9106_SECOND,
+        salt,
+        nonce,
+    )
+    .context("sealing the authority key")?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {}; an existing key is never replaced", path.display()))?;
+    file.write_all(&sealed)?;
+    file.sync_all()?;
+    sync_dir(path)
+}
+
+/// Opens a sealed authority key file at `path` with `passphrase`.
+pub fn open_key_file(path: &Path, passphrase: &Passphrase) -> anyhow::Result<AuthoritySecretKey> {
+    let sealed = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let opened = seal::open(passphrase, &sealed).with_context(|| format!("opening {}", path.display()))?;
+    AuthoritySecretKey::try_from(opened.expose_bytes())
+        .with_context(|| format!("{} holds no authority key", path.display()))
+}
+
 /// Writes `bytes` to `path` with mode 0600 through a synced temporary file and a rename.
-fn write_synced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(".tmp");
     let temporary = path.with_file_name(name);

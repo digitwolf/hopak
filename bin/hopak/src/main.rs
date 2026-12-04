@@ -13,14 +13,17 @@ use clap::Parser;
 #[cfg(feature = "backend-quinn")]
 use hopak::args::QuicCaCommand;
 use hopak::args::{
-    AdminArgs, AdminCommand, Cli, Command, DashArgs, DeviceCommand, NodeCommand, Paths, PolicyCommand,
-    SpokeCommand,
+    AdminArgs, AdminCommand, AuthorityCommand, BackupCommand, Cli, Command, DashArgs, DeviceCommand,
+    NodeCommand, Paths, PolicyCommand, SpokeCommand,
 };
 #[cfg(feature = "backend-quinn")]
 use hopak::quic_ca;
 use hopak::runner::{self, Clock, Random, Runner, SystemConsole};
 use hopak::untrusted::printable;
-use hopak::{admin, dash, device, doctor, enrol, join, metrics, policy, status};
+use hopak::{
+    admin, authority_ops, backup, bugreport, dash, device, doctor, enrol, join, log, metrics, netcheck,
+    policy, status,
+};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -129,6 +132,8 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
         Command::Dash(_) | Command::Admin(AdminArgs { command: None }) => {
             anyhow::bail!("hopak dash cannot run inside the runtime")
         }
+        Command::Bugreport(args) => bugreport::run(paths, &args, out).await?,
+        Command::Netcheck(args) => netcheck::run(paths, &args, out).await?,
         Command::Join(args) => join::join(paths, &args, &mut runner, out).await?,
         Command::Device(DeviceCommand::Prepare(args)) => {
             // The interrupts are watched before any key is made (DESIGN.md section 9.1, shape 2).
@@ -168,6 +173,18 @@ async fn admin_command(
         AdminCommand::Policy(PolicyCommand::Check(args)) => policy::check(paths, &args, out).await,
         AdminCommand::Policy(PolicyCommand::Plan(args)) => policy::plan(paths, &args, out).await,
         AdminCommand::Policy(PolicyCommand::Apply(args)) => policy::apply(paths, &args, out).await,
+        AdminCommand::Authority(AuthorityCommand::Add(args)) => {
+            Box::pin(authority_ops::add(paths, &args, runner, out)).await
+        }
+        AdminCommand::Authority(AuthorityCommand::Rm(args)) => {
+            Box::pin(authority_ops::rm(paths, &args, runner, out)).await
+        }
+        AdminCommand::Authority(AuthorityCommand::Ls(args)) => authority_ops::ls(paths, &args, out).await,
+        AdminCommand::Log(args) => log::run(paths, &args, out).await,
+        AdminCommand::Backup(BackupCommand::Create(args)) => {
+            backup::create(paths, &args, &runner.clock, out).await
+        }
+        AdminCommand::Backup(BackupCommand::Restore(args)) => backup::restore(paths, &args, out),
         #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::Init(args)) => quic_ca::init(&args, out),
         #[cfg(feature = "backend-quinn")]

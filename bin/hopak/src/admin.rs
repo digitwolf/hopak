@@ -16,15 +16,15 @@
 use std::fmt;
 use std::io::Write;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
-    Endpoint, Member, MeshId, NodeId, NodeRecord, NoticeCode, PskCommit, Roles, Roster, RosterHash, Serial,
-    SigPublicKey, WgPublicKey,
+    Endpoint, MAX_ENDPOINTS, Member, MeshId, NodeId, NodeRecord, NoticeCode, PskCommit, Roles, Roster,
+    RosterHash, Serial, SigPublicKey, Tag, WallTime, WgPublicKey,
 };
 use hopak_trust::{AuthoritySecretKey, Psk, Signed, WgSecretKey, roster_hash};
 use hopakd::text::hex;
@@ -43,7 +43,7 @@ use crate::stock::{self, Resolvers, StockConfig};
 use crate::untrusted::printable;
 
 /// The prompt for the passphrase of the authority key.
-const PROMPT: &str = "passphrase of the authority key: ";
+pub(crate) const PROMPT: &str = "passphrase of the authority key: ";
 
 /// What the local agent said about a roster handed to it.
 async fn hand_to_agent(agent: &mut LocalClient, signed: &wire::Signed, serial: Serial) -> anyhow::Result<()> {
@@ -188,9 +188,11 @@ fn report_coordinator(out: &mut impl Write, verdict: &CoordVerdict, serial: Seri
 pub(crate) struct Session {
     agent: LocalClient,
     admin: AdminDir,
+    /// The anchor authority key used to verify the local agent's roster path.
+    anchor: SigPublicKey,
     pub(crate) authority: AuthoritySecretKey,
     pub(crate) mesh: MeshId,
-    me: NodeId,
+    pub(crate) me: NodeId,
     pub(crate) base: Base,
     /// The `Head`s the local agent exchanged with other agent nodes, read after the base.
     heads: PeerHeads,
@@ -210,13 +212,26 @@ impl Session {
         out: &mut impl Write,
         clock: Clock,
     ) -> anyhow::Result<Self> {
-        let (mut agent, admin, authority, mesh, me) =
-            connect_and_unseal(paths, sign.passphrase_file.clone()).await?;
-        let base = load_base(&mut agent, paths, &admin, &authority, mesh, out).await?;
+        Self::open_with_key_file(paths, sign, None, out, clock).await
+    }
+
+    /// Step 1 using an explicit sealed authority key file when `key_file` is `Some`, or the default
+    /// `<admin_dir>/authority.key` when `None`.
+    pub(crate) async fn open_with_key_file(
+        paths: &Paths,
+        sign: &SignArgs,
+        key_file: Option<&Path>,
+        out: &mut impl Write,
+        clock: Clock,
+    ) -> anyhow::Result<Self> {
+        let (mut agent, admin, anchor, authority, mesh, me) =
+            connect_and_unseal(paths, sign.passphrase_file.clone(), key_file).await?;
+        let base = load_base(&mut agent, paths, &admin, anchor, &authority, mesh, out).await?;
         let heads = PeerHeads::read_for(paths, base.roster(), me).await;
         Ok(Self {
             agent,
             admin,
+            anchor,
             authority,
             mesh,
             me,
@@ -240,7 +255,16 @@ impl Session {
         let mut agent = LocalClient::connect(&paths.agent_socket)
             .await
             .context("the local agent is not reachable")?;
-        let base = load_base(&mut agent, paths, &self.admin, &self.authority, self.mesh, out).await?;
+        let base = load_base(
+            &mut agent,
+            paths,
+            &self.admin,
+            self.anchor,
+            &self.authority,
+            self.mesh,
+            out,
+        )
+        .await?;
         self.agent = agent;
         self.base = base;
         self.heads = PeerHeads::read_for(paths, self.base.roster(), self.me).await;
@@ -277,7 +301,7 @@ impl Session {
     }
 
     /// Step 2: signs base + 1 with the edits of `message` and hands it to the local agent.
-    async fn sign_and_hand(
+    pub(crate) async fn sign_and_hand(
         &mut self,
         message: wire::Roster,
         out: &mut impl Write,
@@ -420,7 +444,15 @@ const ANSWER_LOOK: Duration = Duration::from_millis(250);
 async fn connect_and_unseal(
     paths: &Paths,
     passphrase_file: Option<PathBuf>,
-) -> anyhow::Result<(LocalClient, AdminDir, AuthoritySecretKey, MeshId, NodeId)> {
+    key_file: Option<&Path>,
+) -> anyhow::Result<(
+    LocalClient,
+    AdminDir,
+    SigPublicKey,
+    AuthoritySecretKey,
+    MeshId,
+    NodeId,
+)> {
     let mut agent = LocalClient::connect(&paths.agent_socket)
         .await
         .context("the local agent is not reachable")?;
@@ -430,15 +462,23 @@ async fn connect_and_unseal(
     };
     let admin = AdminDir::new(&paths.admin_dir);
     let passphrase = PassphraseSource::from_option(passphrase_file).read(PROMPT, false)?;
-    let authority = admin.open_key(&passphrase)?;
-    admin.keep_public_key(authority.public_key())?;
-    Ok((agent, admin, authority, mesh, me))
+    let (anchor, authority) = if let Some(path) = key_file {
+        let authority = crate::authority::open_key_file(path, &passphrase)?;
+        let anchor = admin.public_key()?.unwrap_or_else(|| authority.public_key());
+        (anchor, authority)
+    } else {
+        let authority = admin.open_key(&passphrase)?;
+        let anchor = authority.public_key();
+        admin.keep_public_key(anchor)?;
+        (anchor, authority)
+    };
+    Ok((agent, admin, anchor, authority, mesh, me))
 }
 
 /// The authority's public key for a command that signs nothing: the one kept beside the sealed key, or, in
 /// an admin directory from before it was kept there, the sealed key's, which is then kept, so that the
 /// passphrase is asked for once (decision-log row 121).
-fn kept_public_key(
+pub(crate) fn kept_public_key(
     admin: &AdminDir,
     passphrase_file: Option<PathBuf>,
     out: &mut impl Write,
@@ -741,9 +781,11 @@ pub(crate) async fn read_base(
         writeln!(out, "base: roster {held} from the local agent")?;
         return Ok((base, me));
     };
+    let mut signers = vec![authority];
+    signers.extend_from_slice(base.roster().authorities());
     update
         .roster_path
-        .push(kept_copy(&admin, mesh, authority, held, last, last_hash)?);
+        .push(kept_copy(&admin, mesh, &signers, held, last, last_hash)?);
     let follows = || {
         format!(
             "roster {last} as kept in {} does not follow the local agent's roster {held}",
@@ -770,6 +812,7 @@ async fn load_base(
     agent: &mut LocalClient,
     paths: &Paths,
     admin: &AdminDir,
+    anchor: SigPublicKey,
     authority: &AuthoritySecretKey,
     mesh: MeshId,
     out: &mut impl Write,
@@ -778,11 +821,13 @@ async fn load_base(
     if held_mesh.map(|(held, _)| held) != Some(mesh) {
         bail!("the local agent no longer belongs to mesh {mesh}");
     }
-    let mut base = Base::verify(mesh, authority.public_key(), update)?;
+    let mut base = Base::verify(mesh, anchor, update)?;
     let held = base.roster().serial();
-    if let Some((serial, signed)) = hand_again(agent, admin, mesh, authority.public_key(), held, out).await? {
+    let mut signers = vec![anchor, authority.public_key()];
+    signers.extend_from_slice(base.roster().authorities());
+    if let Some((serial, signed)) = hand_again(agent, admin, mesh, &signers, held, out).await? {
         let (_, update) = fetch(agent).await?;
-        base = Base::verify(mesh, authority.public_key(), update)?;
+        base = Base::verify(mesh, anchor, update)?;
         let verdict = submit_to_coordinator(paths, &signed, serial, mesh, authority.public_key()).await;
         report_coordinator(out, &verdict, serial)?;
     }
@@ -796,14 +841,14 @@ async fn load_base(
 
 /// Hands the local agent the roster that `last-signed` names, from the copy kept beside it, when the agent
 /// holds an older serial (`held`): the roster was signed here and did not reach it, or it could not keep
-/// it. The copy is handed exactly as it was signed, after it verifies under the authority key and matches
+/// it. The copy is handed exactly as it was signed, after it verifies under one of `authorities` and matches
 /// the serial and hash in `last-signed`; nothing new is signed for that serial (DESIGN.md section 3.2,
 /// decision-log row 99). The serial and the roster, when the agent took it.
 async fn hand_again(
     agent: &mut LocalClient,
     admin: &AdminDir,
     mesh: MeshId,
-    authority: SigPublicKey,
+    authorities: &[SigPublicKey],
     held: Serial,
     out: &mut impl Write,
 ) -> anyhow::Result<Option<(Serial, wire::Signed)>> {
@@ -813,7 +858,7 @@ async fn hand_again(
     if held >= last {
         return Ok(None);
     }
-    let signed = kept_copy(admin, mesh, authority, held, last, last_hash)?;
+    let signed = kept_copy(admin, mesh, authorities, held, last, last_hash)?;
     writeln!(
         out,
         "agent: holds roster {held}; roster {last} was signed here and did not reach it: handing it again"
@@ -824,12 +869,12 @@ async fn hand_again(
 }
 
 /// The copy of roster `last` kept beside `last-signed`, for an agent that holds only `held`: refused unless
-/// it verifies under the authority key and has the serial and the hash `last-signed` names (`last_hash`),
+/// it verifies under one of `authorities` and has the serial and the hash `last-signed` names (`last_hash`),
 /// and returned exactly as it was signed.
 fn kept_copy(
     admin: &AdminDir,
     mesh: MeshId,
-    authority: SigPublicKey,
+    authorities: &[SigPublicKey],
     held: Serial,
     last: Serial,
     last_hash: RosterHash,
@@ -843,8 +888,16 @@ fn kept_copy(
             path.display()
         );
     };
-    let copy = Signed::<Roster>::from_wire(signed.clone())
-        .and_then(|roster| roster.verify(mesh, authority))
+    let parsed = Signed::<Roster>::from_wire(signed.clone())
+        .with_context(|| format!("the copy of roster {last} in {} does not verify", path.display()))?;
+    let authority_key = authorities
+        .iter()
+        .copied()
+        .find(|key| key.key_id() == parsed.key_id())
+        .or_else(|| authorities.first().copied())
+        .with_context(|| format!("no authority key to verify {}", path.display()))?;
+    let copy = parsed
+        .verify(mesh, authority_key)
         .with_context(|| format!("the copy of roster {last} in {} does not verify", path.display()))?;
     if copy.object().serial() != last || roster_hash(copy.object()) != last_hash {
         bail!(
@@ -1296,7 +1349,7 @@ pub(crate) fn prepared_gateway(
 /// The base for the checks a command makes before the passphrase is asked for: the local agent's state,
 /// verified under the authority's public key kept beside the sealed key (decision-log row 121), or `None` in
 /// an admin directory that keeps none yet, where the checks wait until the key is unsealed.
-async fn preflight_base(paths: &Paths) -> anyhow::Result<Option<Base>> {
+pub(crate) async fn preflight_base(paths: &Paths) -> anyhow::Result<Option<(Base, NodeId)>> {
     let admin = AdminDir::new(&paths.admin_dir);
     let Some(authority) = admin.public_key()? else {
         return Ok(None);
@@ -1306,7 +1359,7 @@ async fn preflight_base(paths: &Paths) -> anyhow::Result<Option<Base>> {
         .context("the local agent is not reachable")?;
     let (held, update) = fetch(&mut agent).await?;
     drop(agent);
-    let Some((mesh, _)) = held else {
+    let Some((mesh, me)) = held else {
         bail!("the local agent belongs to no mesh yet: run hopak admin init");
     };
     let base = Base::verify(mesh, authority, update).with_context(|| {
@@ -1315,7 +1368,13 @@ async fn preflight_base(paths: &Paths) -> anyhow::Result<Option<Base>> {
             admin.public_key_path().display()
         )
     })?;
-    Ok(Some(base))
+    if admin
+        .last_signed()?
+        .is_some_and(|(last, _)| base.roster().serial() < last)
+    {
+        return Ok(None);
+    }
+    Ok(Some((base, me)))
 }
 
 /// This computer, `me`, as the gateway of a device added here (DESIGN.md section 9.1, shape 1): its name and
@@ -1359,7 +1418,7 @@ async fn add_prepared(
     exit: Option<&Resolvers>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    if let Some(base) = preflight_base(paths).await? {
+    if let Some((base, _)) = preflight_base(paths).await? {
         prepared_gateway(&base, &args.name, &prepared.gateway, prepared.key)?;
     }
     let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
@@ -1688,27 +1747,81 @@ pub async fn spoke_renew(paths: &Paths, args: &SpokeRenewArgs, out: &mut impl Wr
     Ok(())
 }
 
+/// Result of building and policy-checking a candidate removal roster (`device rm` or `revoke`).
+struct PreparedRemoval {
+    candidate: Roster,
+    removed: Vec<(String, NodeId, Removed)>,
+    pruned: bool,
+}
+
 /// `hopak admin spoke rm`.
+///
+/// Before prompting for the authority passphrase, validates that the resulting roster's policy still
+/// compiles and passes its tests (ISSUES #11). With `--prune-policy`, direct references to the removed
+/// device are pruned from the policy text before verification and signing.
 pub async fn spoke_rm(paths: &Paths, args: &SpokeRmArgs, out: &mut impl Write) -> anyhow::Result<()> {
+    if let Some((base, me)) = preflight_base(paths).await?
+        && base.roster().spoke_by_name(&args.name).is_some()
+    {
+        let _ = prepare_spoke_rm(&base, me, args, WallTime::from(0))?;
+    }
     let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
     session.fresh_enough(&args.sign, &mut SystemConsole::new(), out)?;
-    if session.base.roster().spoke_by_name(&args.name).is_none() {
-        bail!(
-            "the roster lists no device {:?}: `hopak admin device ls` lists them",
+    let PreparedRemoval {
+        candidate,
+        removed,
+        pruned,
+    } = prepare_spoke_rm(&session.base, session.me, args, session.clock.now())?;
+    let signed = session.sign_roster(&candidate, out).await?;
+    if pruned {
+        writeln!(
+            out,
+            "policy: pruned references to {:?} from the policy text",
             args.name
-        );
+        )?;
     }
-    let mut message = session.base.message()?;
-    let removed = roster::remove(&mut message, std::slice::from_ref(&args.name), session.me)?;
-    let (roster, signed) = session.sign_and_hand(message, out).await?;
     for (name, node, _) in removed {
         writeln!(
             out,
             "removed: device {name:?}, node {node}: it can't connect any more"
         )?;
     }
-    session.finish(paths, &signed, roster.serial(), out).await?;
+    session.finish(paths, &signed, candidate.serial(), out).await?;
     Ok(())
+}
+
+/// Builds and policy-checks the candidate roster for `device rm` (ISSUES #11).
+fn prepare_spoke_rm(
+    base: &Base,
+    me: NodeId,
+    args: &SpokeRmArgs,
+    now: WallTime,
+) -> anyhow::Result<PreparedRemoval> {
+    if base.roster().spoke_by_name(&args.name).is_none() {
+        bail!(
+            "the roster lists no device {:?}: `hopak admin device ls` lists them",
+            args.name
+        );
+    }
+    let mut message = base.message()?;
+    let removed = roster::remove(&mut message, std::slice::from_ref(&args.name), me)?;
+    let pruned = if args.prune_policy {
+        let names = [args.name.as_str()];
+        let (text, changed) = crate::policy::prune_names(&message.policy_toml, &names)?;
+        if changed {
+            message.policy_toml = text;
+        }
+        changed
+    } else {
+        false
+    };
+    let candidate = roster::successor(base.roster(), message, now)?;
+    crate::policy::verify_candidate(&candidate, me, !args.prune_policy)?;
+    Ok(PreparedRemoval {
+        candidate,
+        removed,
+        pruned,
+    })
 }
 
 /// `hopak admin device exit NAME on --dns … | off` (DESIGN.md section 9.1, decision-log row 138): grants or
@@ -1840,103 +1953,290 @@ fn print_exit_lines(
     Ok(())
 }
 
-/// `hopak admin node set` (DESIGN.md sections 4.6, 9.1 and 13.2): changes one member's entry and nothing
-/// else in the roster. For now that is the `spoke_endpoint` of a member with the gateway role, which every
-/// later `spoke add` prints into the configuration as its `Endpoint`. A port left out is the one the
-/// member's node record gives its `hpk-gw0`, as for `init --endpoint`; a gateway whose record the local
-/// agent does not hold needs the port given. The value is read by the parser the roster's rules use, so
-/// nothing is signed that an agent would refuse, and a value the entry holds already signs nothing. The
-/// roster is signed at `runner`'s clock.
+/// `hopak admin node set` (DESIGN.md sections 4.6, 9.1 and 13.2): changes one member's entry (roles, tags,
+/// static endpoints, and/or a gateway's device endpoint) and nothing else in the roster.
+///
+/// Argument syntax, roster rules, and policy safety (ISSUES #11) are checked before the passphrase is asked
+/// for. A request that leaves every field unchanged signs nothing. The roster is signed at `runner`'s clock.
 pub async fn node_set(
     paths: &Paths,
     args: &NodeSetArgs,
     runner: &mut Runner<'_>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let name = &args.name;
-    let Some(text) = args.spoke_endpoint.as_deref() else {
-        bail!("nothing to change for {name:?}: give --device-endpoint");
-    };
-    // A typo is refused before the passphrase is asked for. The stand-in port only completes the text: the
-    // host is judged alike whatever the port.
-    endpoint_with_default(text, hopakd::record::Ports::default().gw)?;
+    validate_node_set_args(args)?;
+    if let Some((base, me)) = preflight_base(paths).await? {
+        let _ = prepare_node_set(&base, me, args, WallTime::from(0))?;
+    }
     let mut session = Session::open(paths, &args.sign, out, runner.clock.clone()).await?;
     session.fresh_enough(&args.sign, &mut *runner.console, out)?;
-    let base = session.base.roster();
-    let serial = base.serial();
-    let gateway = gateway_member(base, name)?;
-    let node = gateway.node_id();
-    let old = gateway.spoke_endpoint().cloned();
-    // The text has its port, or takes the port the member's record gives hpk-gw0: `init`'s default.
-    let new = if let Ok(endpoint) = Endpoint::from_str(text) {
-        endpoint
-    } else {
-        let port = session
-            .base
-            .state()
-            .record(node)
-            .and_then(|record| record.object().gateway())
-            .map(|gw| gw.port())
-            .with_context(|| {
-                format!(
-                    "the local agent holds no node record of {name:?} (node {node}) that gives the port of \
-                     its hpk-gw0: give the endpoint as host:port"
-                )
-            })?;
-        endpoint_with_default(text, port)?
+    let serial = session.base.roster().serial();
+    let prepared = prepare_node_set(&session.base, session.me, args, session.clock.now())?;
+    let name = &args.name;
+    let Some(candidate) = prepared.candidate else {
+        if is_spoke_endpoint_only(args)
+            && let Some(endpoint) = prepared.resolved_spoke_endpoint
+        {
+            writeln!(
+                out,
+                "device address of {name:?}: {endpoint} in roster {serial} already: nothing to sign"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "member {name:?}: already matches the requested settings in roster {serial}: nothing to sign"
+            )?;
+        }
+        return Ok(());
     };
-    if old.as_ref() == Some(&new) {
+
+    let signed = session.sign_roster(&candidate, out).await?;
+    let diff = &prepared.diff;
+    if let Some((old, new)) = diff.roles {
+        writeln!(out, "roles of {name:?}: {old} -> {new}")?;
+    }
+    if let Some((old, new)) = &diff.tags {
         writeln!(
             out,
-            "device address of {name:?}: {new} in roster {serial} already: nothing to sign"
+            "tags of {name:?}: {} -> {}",
+            list_or_none(old),
+            list_or_none(new)
         )?;
-        return Ok(());
     }
-    let spokes = base
+    if let Some((old, new)) = &diff.static_endpoints {
+        writeln!(
+            out,
+            "static endpoints of {name:?}: {} -> {}",
+            list_or_none(old),
+            list_or_none(new)
+        )?;
+    }
+    if let Some((old, new)) = &diff.spoke_endpoint {
+        let old = if old.is_empty() { "none" } else { old.as_str() };
+        let new = if new.is_empty() { "none" } else { new.as_str() };
+        writeln!(out, "device address of {name:?}: {old} -> {new}")?;
+    }
+    session.finish(paths, &signed, candidate.serial(), out).await?;
+    if args.spoke_endpoint.is_some()
+        && let Some((_, new)) = &diff.spoke_endpoint
+    {
+        writeln!(
+            out,
+            "\nDevices added before keep their own Endpoint line ({} device(s) of {name:?} were added \
+             before this change): only devices added from now on, by hopak admin device add, get {new}. \
+             To move a device now, edit the Endpoint of its tunnel in the WireGuard app.",
+            prepared.gateway_spokes
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `args` modifies only `--device-endpoint`.
+fn is_spoke_endpoint_only(args: &NodeSetArgs) -> bool {
+    args.spoke_endpoint.is_some()
+        && args.add_roles.is_empty()
+        && args.rm_roles.is_empty()
+        && args.add_tags.is_empty()
+        && args.rm_tags.is_empty()
+        && args.static_endpoints.is_empty()
+        && !args.clear_static_endpoints
+}
+
+/// Formats a list of strings as comma-separated text, or `"none"` when empty.
+fn list_or_none(items: &[String]) -> String {
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// Validates `NodeSetArgs` syntax and mutual-exclusion constraints before any I/O or passphrase prompt.
+fn validate_node_set_args(args: &NodeSetArgs) -> anyhow::Result<()> {
+    let has_change = args.spoke_endpoint.is_some()
+        || !args.add_roles.is_empty()
+        || !args.rm_roles.is_empty()
+        || !args.add_tags.is_empty()
+        || !args.rm_tags.is_empty()
+        || !args.static_endpoints.is_empty()
+        || args.clear_static_endpoints;
+    if !has_change {
+        bail!(
+            "nothing to change for {:?}: give at least one of --device-endpoint, --add-role, --rm-role, \
+             --add-tag, --rm-tag, --static-endpoint, or --clear-static-endpoints",
+            args.name
+        );
+    }
+    if args.clear_static_endpoints && !args.static_endpoints.is_empty() {
+        bail!("--clear-static-endpoints cannot be combined with --static-endpoint");
+    }
+    let add_roles = args.add_roles.iter().fold(Roles::NONE, |acc, role| acc | role.0);
+    let rm_roles = args.rm_roles.iter().fold(Roles::NONE, |acc, role| acc | role.0);
+    let conflict_bits = add_roles.bits() & rm_roles.bits();
+    if conflict_bits != 0 {
+        let conflict_roles = Roles::try_from(conflict_bits).unwrap_or(Roles::NONE);
+        bail!("conflicting role change: {conflict_roles} given in both --add-role and --rm-role");
+    }
+    for tag in &args.add_tags {
+        Tag::from_str(tag).with_context(|| format!("invalid tag {tag:?}"))?;
+        if args.rm_tags.iter().any(|rm| rm == tag) {
+            bail!("conflicting tag change: {tag:?} given in both --add-tag and --rm-tag");
+        }
+    }
+    for tag in &args.rm_tags {
+        Tag::from_str(tag).with_context(|| format!("invalid tag {tag:?}"))?;
+    }
+    if let Some(text) = args.spoke_endpoint.as_deref() {
+        endpoint_with_default(text, hopakd::record::Ports::default().gw)?;
+    }
+    if args.static_endpoints.len() > MAX_ENDPOINTS {
+        bail!(
+            "too many --static-endpoint values: {} given, at most {MAX_ENDPOINTS} allowed",
+            args.static_endpoints.len()
+        );
+    }
+    for text in &args.static_endpoints {
+        endpoint_with_default(text, hopakd::record::Ports::default().wg)?;
+    }
+    Ok(())
+}
+
+/// The resolved and policy-checked result of `node set`.
+struct PreparedNodeSet {
+    diff: roster::MemberDiff,
+    candidate: Option<Roster>,
+    resolved_spoke_endpoint: Option<Endpoint>,
+    gateway_spokes: usize,
+}
+
+/// Resolves member edits against `base`, validates roster rules and policy safety (ISSUES #11).
+fn prepare_node_set(
+    base: &Base,
+    me: NodeId,
+    args: &NodeSetArgs,
+    now: WallTime,
+) -> anyhow::Result<PreparedNodeSet> {
+    let roster = base.roster();
+    let name = &args.name;
+    let member = member_target(roster, name)?;
+    let node = member.node_id();
+
+    let add_roles = args.add_roles.iter().fold(Roles::NONE, |acc, role| acc | role.0);
+    let rm_roles = args.rm_roles.iter().fold(Roles::NONE, |acc, role| acc | role.0);
+    let new_roles = Roles::try_from((member.roles() | add_roles).bits() & !rm_roles.bits())
+        .context("computing member roles")?;
+
+    if add_roles.contains(Roles::COORDINATOR)
+        && let Some(current) = roster.coordinator()
+        && current.node_id() != node
+    {
+        bail!(
+            "cannot add coordinator role to {name:?}: {:?} (node {}) is already the coordinator; remove its \
+             coordinator role first",
+            current.name().as_str(),
+            current.node_id()
+        );
+    }
+
+    let gateway_spokes = roster
         .spokes()
         .iter()
         .filter(|spoke| spoke.gateway() == node)
         .count();
+    if rm_roles.contains(Roles::GATEWAY) && gateway_spokes > 0 {
+        bail!(
+            "cannot remove gateway role from {name:?} (node {node}): {gateway_spokes} device(s) still \
+             connect through it; remove or revoke those devices first"
+        );
+    }
 
-    let mut message = session.base.message()?;
-    roster::set_spoke_endpoint(&mut message, node, &new)?;
-    let (roster, signed) = session.sign_and_hand(message, out).await?;
-    let old = old.map_or_else(|| "none".to_owned(), |old| old.to_string());
-    writeln!(out, "device address of {name:?}: {old} -> {new}")?;
-    session.finish(paths, &signed, roster.serial(), out).await?;
-    writeln!(
-        out,
-        "\nDevices added before keep their own Endpoint line ({spokes} device(s) of {name:?} were added \
-         before this change): only devices added from now on, by hopak admin device add, get {new}. \
-         To move a device now, edit the Endpoint of its tunnel in the WireGuard app."
-    )?;
-    Ok(())
+    let spoke_endpoint = if let Some(text) = args.spoke_endpoint.as_deref() {
+        if !new_roles.contains(Roles::GATEWAY) {
+            bail!(
+                "{name:?} (node {node}) has no gateway role, and only a gateway has an address for devices \
+                 (DESIGN.md section 13.2): nothing was signed"
+            );
+        }
+        let endpoint = if let Ok(endpoint) = Endpoint::from_str(text) {
+            endpoint
+        } else {
+            let port = base
+                .state()
+                .record(node)
+                .and_then(|record| record.object().gateway())
+                .map(|gw| gw.port())
+                .with_context(|| {
+                    format!(
+                        "the local agent holds no node record of {name:?} (node {node}) that gives the port \
+                         of its hpk-gw0: give the endpoint as host:port"
+                    )
+                })?;
+            endpoint_with_default(text, port)?
+        };
+        Some(endpoint)
+    } else {
+        None
+    };
+
+    let static_endpoints = if args.clear_static_endpoints {
+        Some(Vec::new())
+    } else if !args.static_endpoints.is_empty() {
+        let default_port = base
+            .state()
+            .record(node)
+            .map(|record| record.object().wg_port())
+            .unwrap_or_else(|| hopakd::record::Ports::default().wg);
+        let mut parsed = Vec::with_capacity(args.static_endpoints.len());
+        for text in &args.static_endpoints {
+            parsed.push(endpoint_with_default(text, default_port)?);
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let edits = roster::MemberEdits {
+        add_roles,
+        rm_roles,
+        add_tags: args.add_tags.clone(),
+        rm_tags: args.rm_tags.clone(),
+        static_endpoints,
+        spoke_endpoint: spoke_endpoint.clone(),
+    };
+    let mut message = base.message()?;
+    let diff = roster::edit_member(&mut message, node, &edits)?;
+    if diff.is_empty() {
+        return Ok(PreparedNodeSet {
+            diff,
+            candidate: None,
+            resolved_spoke_endpoint: spoke_endpoint,
+            gateway_spokes,
+        });
+    }
+    let candidate = roster::successor(roster, message, now)?;
+    crate::policy::verify_candidate(&candidate, me, false)?;
+    Ok(PreparedNodeSet {
+        diff,
+        candidate: Some(candidate),
+        resolved_spoke_endpoint: spoke_endpoint,
+        gateway_spokes,
+    })
 }
 
-/// The member named `name` for a change of its spoke endpoint: one with the gateway role, since only a
-/// gateway has a spoke endpoint (DESIGN.md section 13.2).
-fn gateway_member<'a>(roster: &'a Roster, name: &str) -> anyhow::Result<&'a Member> {
+/// The member named `name` for `node set`, with distinct errors when `name` is a device, invite, or absent.
+fn member_target<'a>(roster: &'a Roster, name: &str) -> anyhow::Result<&'a Member> {
     if let Some(member) = roster.member_by_name(name) {
-        if member.roles().contains(Roles::GATEWAY) {
-            return Ok(member);
-        }
-        bail!(
-            "{name:?} (node {}) has no gateway role, and only a gateway has an address for devices \
-             (DESIGN.md section 13.2): nothing was signed",
-            member.node_id()
-        );
+        return Ok(member);
     }
     if let Some(spoke) = roster.spoke_by_name(name) {
         bail!(
-            "{name:?} is a device (node {}), not a member: only a gateway member has an address for \
-             devices; nothing was signed",
+            "{name:?} is a device (node {}), not a member: nothing was signed",
             spoke.node_id()
         );
     }
     if let Some(invite) = roster.invite_by_name(name) {
         bail!(
-            "{name:?} is an invite (node {}), not a member yet: only a gateway member has an address for \
-             devices; nothing was signed",
+            "{name:?} is an invite (node {}), not a member yet: nothing was signed",
             invite.node_id()
         );
     }
@@ -1945,18 +2245,37 @@ fn gateway_member<'a>(roster: &'a Roster, name: &str) -> anyhow::Result<&'a Memb
 
 /// `hopak admin revoke` (DESIGN.md section 3.6): members, spokes and invites. Withdrawing an invite, open
 /// or lapsed, voids its token and any redemption of it and frees its name; its node id is never issued again.
-/// The roster is signed at `runner`'s clock.
+///
+/// Before prompting for the authority passphrase, checks that the resulting roster's policy still compiles
+/// and passes its tests (ISSUES #11). With `--prune-policy`, direct references to the revoked names are
+/// pruned from the policy text before verification and signing. The roster is signed at `runner`'s clock.
 pub async fn revoke(
     paths: &Paths,
     args: &RevokeArgs,
     runner: &mut Runner<'_>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
+    if let Some((base, me)) = preflight_base(paths).await?
+        && let Ok(mut message) = base.message()
+        && roster::remove(&mut message, &args.names, me).is_ok()
+    {
+        let _ = prepare_revoke(&base, me, args, WallTime::from(0))?;
+    }
     let mut session = Session::open(paths, &args.sign, out, runner.clock.clone()).await?;
     session.fresh_enough(&args.sign, &mut *runner.console, out)?;
-    let mut message = session.base.message()?;
-    let removed = roster::remove(&mut message, &args.names, session.me)?;
-    let (roster, signed) = session.sign_and_hand(message, out).await?;
+    let PreparedRemoval {
+        candidate,
+        removed,
+        pruned,
+    } = prepare_revoke(&session.base, session.me, args, session.clock.now())?;
+    let signed = session.sign_roster(&candidate, out).await?;
+    if pruned {
+        writeln!(
+            out,
+            "policy: pruned references to {} from the policy text",
+            args.names.join(", ")
+        )?;
+    }
     for (name, node, kind) in removed {
         match kind {
             Removed::Member | Removed::Spoke => {
@@ -1969,8 +2288,36 @@ pub async fn revoke(
             )?,
         }
     }
-    session.finish(paths, &signed, roster.serial(), out).await?;
+    session.finish(paths, &signed, candidate.serial(), out).await?;
     Ok(())
+}
+
+/// Builds and policy-checks the candidate roster for `revoke` (ISSUES #11).
+fn prepare_revoke(
+    base: &Base,
+    me: NodeId,
+    args: &RevokeArgs,
+    now: WallTime,
+) -> anyhow::Result<PreparedRemoval> {
+    let mut message = base.message()?;
+    let removed = roster::remove(&mut message, &args.names, me)?;
+    let pruned = if args.prune_policy {
+        let names: Vec<&str> = removed.iter().map(|(name, _, _)| name.as_str()).collect();
+        let (text, changed) = crate::policy::prune_names(&message.policy_toml, &names)?;
+        if changed {
+            message.policy_toml = text;
+        }
+        changed
+    } else {
+        false
+    };
+    let candidate = roster::successor(base.roster(), message, now)?;
+    crate::policy::verify_candidate(&candidate, me, !args.prune_policy)?;
+    Ok(PreparedRemoval {
+        candidate,
+        removed,
+        pruned,
+    })
 }
 
 #[cfg(test)]

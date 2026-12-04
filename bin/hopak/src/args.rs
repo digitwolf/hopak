@@ -11,7 +11,7 @@ use std::str::FromStr;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 #[cfg(feature = "backend-quinn")]
 use hopak_core::PqSig;
-use hopak_proto::{PskCommit, Roles, WgPublicKey};
+use hopak_proto::{KeyId, PskCommit, Roles, SigPublicKey, WgPublicKey};
 
 use crate::policy::PlanHash;
 
@@ -114,6 +114,10 @@ pub enum Command {
     /// A dashboard on the terminal: this computer, the members and devices, the doctor's checks, and the
     /// admin commands one key away, with tips (as root, like `status`).
     Dash(DashArgs),
+    /// Collect a redacted diagnostic bundle (`status`, `doctor`, `metrics`, system info) with zero secrets.
+    Bugreport(BugreportArgs),
+    /// Probe local interfaces, IPv4/IPv6 reachability, MTU, and UDP NAT/endpoint diagnostics.
+    Netcheck(NetcheckArgs),
     /// Change the mesh: everything that is signed with the authority key. Without a command, the
     /// dashboard opens with its menu of these commands.
     Admin(AdminArgs),
@@ -191,6 +195,41 @@ impl Default for DashArgs {
     }
 }
 
+/// `bugreport` (DESIGN.md section 15.5): redacted diagnostic bundle.
+#[derive(Debug, Clone, Args)]
+pub struct BugreportArgs {
+    /// Write the diagnostic bundle to this file (mode 0600) instead of standard output.
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+    /// Emit the bundle as a single JSON document instead of plain text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `netcheck` (DESIGN.md section 15.5): local interfaces, IPv4/IPv6 reachability, MTU and UDP probes.
+#[derive(Debug, Clone, Args)]
+pub struct NetcheckArgs {
+    /// Print the probe results as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Per-probe timeout in seconds (1 to 10).
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = NetcheckArgs::TIMEOUT_S,
+        value_parser = clap::value_parser!(u64).range(1..=10)
+    )]
+    pub timeout: u64,
+    /// Additional UDP endpoint to probe (`host:port`); repeat for several.
+    #[arg(long = "probe", value_name = "HOST:PORT")]
+    pub probes: Vec<String>,
+}
+
+impl NetcheckArgs {
+    /// Default per-probe timeout in seconds.
+    pub const TIMEOUT_S: u64 = 2;
+}
+
 /// What `setup` applies.
 #[derive(Debug, Clone, Copy, Args)]
 pub struct SetupArgs {
@@ -231,6 +270,14 @@ pub enum AdminCommand {
     /// The access policy in the roster: run its tests, show what a new text changes, sign it.
     #[command(subcommand)]
     Policy(PolicyCommand),
+    /// Manage the authority signing keys listed in the roster (add, remove, list).
+    #[command(subcommand)]
+    Authority(AuthorityCommand),
+    /// List roster history from the coordinator, local agent, admin directory, or cache.
+    Log(LogArgs),
+    /// Create or restore an encrypted backup archive of the authority key and hub state.
+    #[command(subcommand)]
+    Backup(BackupCommand),
     /// Offline Owner Root CA tooling for post-quantum QUIC (`owner-ca` mode, `ML-DSA`).
     #[cfg(feature = "backend-quinn")]
     #[command(subcommand)]
@@ -449,13 +496,13 @@ impl FromStr for InviteExpiry {
 /// `admin node` (DESIGN.md section 4.6).
 #[derive(Debug, Subcommand)]
 pub enum NodeCommand {
-    /// Change a member's entry: for now the address a gateway's devices reach it at. Only what is given
-    /// changes; nothing is signed when it holds that value already.
+    /// Change a member's entry: roles, tags, static endpoints, or a gateway's device address. Only what is
+    /// given changes; nothing is signed when it holds those values already.
     Set(NodeSetArgs),
 }
 
-/// `admin node set`: each option is one field of the member's entry, and at least one is given. Roles, tags
-/// and static endpoints are not here yet (DESIGN.md section 4.6).
+/// `admin node set`: each option changes one field of the member's entry, and at least one is given
+/// (DESIGN.md section 4.6).
 #[derive(Debug, Clone, Args)]
 #[command(group(ArgGroup::new("change").required(true).multiple(true)))]
 pub struct NodeSetArgs {
@@ -471,6 +518,33 @@ pub struct NodeSetArgs {
         group = "change"
     )]
     pub spoke_endpoint: Option<String>,
+    /// Add a role to the member (`coordinator`, `relay`, `gateway`, or `witness`); repeat for several.
+    #[arg(long = "add-role", value_name = "ROLE", group = "change")]
+    pub add_roles: Vec<RoleName>,
+    /// Remove a role from the member (`coordinator`, `relay`, `gateway`, or `witness`); repeat for several.
+    #[arg(long = "rm-role", value_name = "ROLE", group = "change")]
+    pub rm_roles: Vec<RoleName>,
+    /// Add a policy tag to the member; repeat for several.
+    #[arg(long = "add-tag", value_name = "TAG", group = "change")]
+    pub add_tags: Vec<String>,
+    /// Remove a policy tag from the member; repeat for several.
+    #[arg(long = "rm-tag", value_name = "TAG", group = "change")]
+    pub rm_tags: Vec<String>,
+    /// Replace the member's static endpoints (`host[:port]`, default port 51821); repeat for up to 8.
+    #[arg(
+        long = "static-endpoint",
+        value_name = "HOST[:PORT]",
+        group = "change",
+        conflicts_with = "clear_static_endpoints"
+    )]
+    pub static_endpoints: Vec<String>,
+    /// Clear all static endpoints from the member's entry.
+    #[arg(
+        long = "clear-static-endpoints",
+        group = "change",
+        conflicts_with = "static_endpoints"
+    )]
+    pub clear_static_endpoints: bool,
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
@@ -605,6 +679,9 @@ pub struct SpokeRenewArgs {
 pub struct SpokeRmArgs {
     /// The device's name.
     pub name: String,
+    /// Automatically prune direct references to this device from the roster's policy text before signing.
+    #[arg(long)]
+    pub prune_policy: bool,
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
@@ -616,6 +693,10 @@ pub struct RevokeArgs {
     /// The names of the members, devices and invites to remove.
     #[arg(required = true)]
     pub names: Vec<String>,
+    /// Automatically prune direct references to the revoked names from the roster's policy text before
+    /// signing.
+    #[arg(long)]
+    pub prune_policy: bool,
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
@@ -675,6 +756,204 @@ pub struct PolicyApplyArgs {
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
+}
+
+/// `admin authority` (DESIGN.md sections 3.6 and 4.6): manage the authority signing keys in the roster.
+#[derive(Debug, Clone, Subcommand)]
+pub enum AuthorityCommand {
+    /// Add an authority key to the roster (with `--offline`, generates a new rank-1 offline root key).
+    Add(AuthorityAddArgs),
+    /// Remove an authority key from the roster by its public key or 16-hex key id.
+    Rm(AuthorityRmArgs),
+    /// List the authorities in the current roster, in rank order.
+    Ls(AuthorityLsArgs),
+}
+
+/// Identifies an authority key in `admin authority rm`, by full public key or by key id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoritySelector {
+    /// Full signature public key (`Ed25519:<64 hex>`).
+    PublicKey(SigPublicKey),
+    /// Key id (16 hex digits, as printed by `admin authority ls`).
+    KeyId(KeyId),
+}
+
+impl AuthoritySelector {
+    /// Whether `key` matches this selector.
+    pub fn matches(self, key: SigPublicKey) -> bool {
+        match self {
+            Self::PublicKey(wanted) => key == wanted,
+            Self::KeyId(wanted) => key.key_id() == wanted,
+        }
+    }
+}
+
+/// Parses a signature public key written as `Ed25519:<64 hex>` (case-insensitive) and checks canonical form.
+pub fn parse_sig_public_key(text: &str) -> Result<SigPublicKey, String> {
+    let trimmed = text.trim();
+    let Some((alg, hex_key)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "{text:?} is no authority public key: expected Ed25519:<64 hex digits>"
+        ));
+    };
+    if !alg.eq_ignore_ascii_case("ed25519") {
+        return Err(format!(
+            "unknown signature algorithm {alg:?}: only Ed25519 is supported"
+        ));
+    }
+    let bytes = hopakd::text::parse_hex(hex_key)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or_else(|| format!("{text:?} is no Ed25519 public key: expected 64 hex digits after Ed25519:"))?;
+    let mut raw = [0_u8; 32];
+    raw.copy_from_slice(&bytes);
+    let key = SigPublicKey::ed25519(raw);
+    hopak_trust::check_signature_key(key).map_err(|error| format!("invalid Ed25519 public key: {error}"))?;
+    Ok(key)
+}
+
+/// Parses an authority key selector: either `Ed25519:<64 hex>` or a 16-hex-digit key id.
+pub fn parse_authority_selector(text: &str) -> Result<AuthoritySelector, String> {
+    let trimmed = text.trim();
+    if trimmed.contains(':') {
+        return parse_sig_public_key(trimmed).map(AuthoritySelector::PublicKey);
+    }
+    let bytes = hopakd::text::parse_hex(trimmed)
+        .and_then(|bytes| KeyId::try_from(bytes.as_slice()).ok())
+        .ok_or_else(|| {
+            format!("{text:?} is neither an authority key (Ed25519:<64 hex>) nor a key id (16 hex digits)")
+        })?;
+    Ok(AuthoritySelector::KeyId(bytes))
+}
+
+/// `admin authority add` (DESIGN.md section 3.6).
+#[derive(Debug, Clone, Args)]
+#[command(group(ArgGroup::new("source").required(true).multiple(false)))]
+pub struct AuthorityAddArgs {
+    /// Generate a new offline root authority key, print it once for paper storage, and place it first in
+    /// rank (demoting the current working key to second).
+    #[arg(long, group = "source")]
+    pub offline: bool,
+    /// Add an existing authority public key (`Ed25519:<64 hex>`) to the roster.
+    #[arg(long, value_name = "KEY", value_parser = parse_sig_public_key, group = "source")]
+    pub key: Option<SigPublicKey>,
+    /// With `--key`: place the new key first in rank (rank 0) instead of appending it at the end.
+    #[arg(long, requires = "key")]
+    pub first: bool,
+    /// With `--offline`: also write the new offline key sealed under its own passphrase to this path (0600).
+    #[arg(long, value_name = "FILE", requires = "offline")]
+    pub out: Option<PathBuf>,
+    /// Read the passphrase for sealing `--out` from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true, requires = "out")]
+    pub export_passphrase_file: Option<PathBuf>,
+    /// Sign with a sealed authority key file other than `<admin-dir>/authority.key`.
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin authority rm` (DESIGN.md section 4.6).
+#[derive(Debug, Clone, Args)]
+pub struct AuthorityRmArgs {
+    /// The authority public key (`Ed25519:<64 hex>`) or 16-hex key id to remove.
+    #[arg(value_name = "KEY", value_parser = parse_authority_selector)]
+    pub key: AuthoritySelector,
+    /// Sign with a sealed authority key file other than `<admin-dir>/authority.key` (e.g., an exported
+    /// offline root key).
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    /// The signing options.
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin authority ls`.
+#[derive(Debug, Clone, Args)]
+pub struct AuthorityLsArgs {
+    /// Print the authority list as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Read the passphrase from this file if `authority.pub` is absent. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// Parses a positive non-zero count for `--limit`.
+fn positive_usize(text: &str) -> Result<usize, String> {
+    let value: usize = text
+        .parse()
+        .map_err(|_parse_err| format!("{text:?} is not a positive integer"))?;
+    if value == 0 {
+        return Err("limit must be at least 1".to_owned());
+    }
+    Ok(value)
+}
+
+/// `admin log` (DESIGN.md section 4.6).
+#[derive(Debug, Clone, Args)]
+pub struct LogArgs {
+    /// Show at most the newest N roster entries.
+    #[arg(long, value_name = "N", value_parser = positive_usize)]
+    pub limit: Option<usize>,
+    /// Print the roster log as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Also read roster history from a local agent cache file (e.g. `/var/lib/hopak/cache.bin`).
+    #[arg(long, value_name = "FILE")]
+    pub cache: Option<PathBuf>,
+    /// Read the passphrase from this file if `authority.pub` is absent. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin backup` (DESIGN.md section 15.2): create or restore an encrypted backup archive.
+#[derive(Debug, Clone, Subcommand)]
+pub enum BackupCommand {
+    /// Create a passphrase-sealed archive of authority metadata, `last-signed.roster`, and hub state files.
+    Create(BackupCreateArgs),
+    /// Verify and restore a sealed backup archive into the target state directories with mode 0600.
+    Restore(BackupRestoreArgs),
+}
+
+/// `admin backup create`.
+#[derive(Debug, Clone, Args)]
+pub struct BackupCreateArgs {
+    /// Output path for the encrypted backup archive (written atomically with mode 0600).
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+    /// Local agent state directory to include if present.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak")]
+    pub agent_dir: PathBuf,
+    /// Coordinator state directory to include if present.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-coord")]
+    pub coord_dir: PathBuf,
+    /// Read the backup archive passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin backup restore`.
+#[derive(Debug, Clone, Args)]
+pub struct BackupRestoreArgs {
+    /// Path to the encrypted backup archive created by `hopak admin backup create`.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+    /// Target agent state directory.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak")]
+    pub agent_dir: PathBuf,
+    /// Target coordinator state directory.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-coord")]
+    pub coord_dir: PathBuf,
+    /// Overwrite existing files in the target directories.
+    #[arg(long)]
+    pub force: bool,
+    /// Decrypt and validate the archive without writing any files.
+    #[arg(long)]
+    pub verify_only: bool,
+    /// Read the backup archive passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
 }
 
 /// When a spoke lapses, counted from the moment its roster is signed (DESIGN.md section 9.3).
@@ -1205,5 +1484,166 @@ mod tests {
             !help.contains("passphrase-file"),
             "the test-only option is hidden"
         );
+    }
+
+    #[test]
+    fn node_set_takes_roles_tags_and_static_endpoints() {
+        let cli = parse(&[
+            "admin",
+            "node",
+            "set",
+            "box2",
+            "--add-role",
+            "relay",
+            "--add-role",
+            "witness",
+            "--rm-role",
+            "gateway",
+            "--add-tag",
+            "prod",
+            "--rm-tag",
+            "staging",
+            "--static-endpoint",
+            "192.0.2.10:51821",
+            "--static-endpoint",
+            "[2001:db8::10]:51821",
+        ])
+        .unwrap();
+        let AdminCommand::Node(NodeCommand::Set(set)) = admin(cli.command) else {
+            panic!("node set");
+        };
+        assert_eq!(set.name, "box2");
+        assert_eq!(set.add_roles, [RoleName(Roles::RELAY), RoleName(Roles::WITNESS)]);
+        assert_eq!(set.rm_roles, [RoleName(Roles::GATEWAY)]);
+        assert_eq!(set.add_tags, ["prod"]);
+        assert_eq!(set.rm_tags, ["staging"]);
+        assert_eq!(set.static_endpoints, ["192.0.2.10:51821", "[2001:db8::10]:51821"]);
+        assert!(!set.clear_static_endpoints);
+
+        let cli = parse(&["admin", "node", "set", "box2", "--clear-static-endpoints"]).unwrap();
+        let AdminCommand::Node(NodeCommand::Set(set)) = admin(cli.command) else {
+            panic!("node set");
+        };
+        assert!(set.clear_static_endpoints && set.static_endpoints.is_empty());
+
+        let _err = parse(&[
+            "admin",
+            "node",
+            "set",
+            "box2",
+            "--static-endpoint",
+            "192.0.2.10:51821",
+            "--clear-static-endpoints",
+        ])
+        .unwrap_err();
+        let _err = parse(&["admin", "node", "set", "box2", "--add-role", "boss"]).unwrap_err();
+    }
+
+    #[test]
+    fn revoke_and_device_rm_accept_prune_policy() {
+        let cli = parse(&["admin", "revoke", "box2", "--prune-policy"]).unwrap();
+        let AdminCommand::Revoke(revoke) = admin(cli.command) else {
+            panic!("revoke");
+        };
+        assert!(revoke.prune_policy);
+        assert_eq!(revoke.names, ["box2"]);
+
+        let cli = parse(&["admin", "device", "rm", "phone", "--prune-policy"]).unwrap();
+        let AdminCommand::Spoke(SpokeCommand::Rm(rm)) = admin(cli.command) else {
+            panic!("device rm");
+        };
+        assert!(rm.prune_policy);
+        assert_eq!(rm.name, "phone");
+    }
+
+    #[test]
+    fn authority_log_backup_bugreport_and_netcheck_parse() {
+        let sample = hopak_trust::AuthoritySecretKey::from_bytes(&[0x55; 32]).public_key();
+        let sample_text = sample.to_string();
+        let sample_id = sample.key_id().to_string();
+
+        let cli = parse(&["admin", "authority", "add", "--offline", "--out", "/tmp/root.key"]).unwrap();
+        let AdminCommand::Authority(AuthorityCommand::Add(add)) = admin(cli.command) else {
+            panic!("authority add");
+        };
+        assert!(add.offline && add.key.is_none());
+        assert_eq!(add.out, Some(PathBuf::from("/tmp/root.key")));
+
+        let cli = parse(&["admin", "authority", "add", "--key", &sample_text, "--first"]).unwrap();
+        let AdminCommand::Authority(AuthorityCommand::Add(add)) = admin(cli.command) else {
+            panic!("authority add --key");
+        };
+        assert!(!add.offline && add.first && add.key == Some(sample));
+        let _err = parse(&["admin", "authority", "add"]).unwrap_err();
+        let _err = parse(&["admin", "authority", "add", "--offline", "--key", &sample_text]).unwrap_err();
+
+        let cli = parse(&["admin", "authority", "rm", &sample_id]).unwrap();
+        let AdminCommand::Authority(AuthorityCommand::Rm(rm)) = admin(cli.command) else {
+            panic!("authority rm");
+        };
+        assert_eq!(rm.key, AuthoritySelector::KeyId(sample.key_id()));
+        let cli = parse(&["admin", "authority", "rm", &sample_text]).unwrap();
+        let AdminCommand::Authority(AuthorityCommand::Rm(rm)) = admin(cli.command) else {
+            panic!("authority rm");
+        };
+        assert_eq!(rm.key, AuthoritySelector::PublicKey(sample));
+        let _err = parse(&["admin", "authority", "rm", "not-a-key"]).unwrap_err();
+
+        let cli = parse(&["admin", "authority", "ls", "--json"]).unwrap();
+        assert!(matches!(
+            admin(cli.command),
+            AdminCommand::Authority(AuthorityCommand::Ls(AuthorityLsArgs { json: true, .. }))
+        ));
+
+        let cli = parse(&["admin", "log", "--limit", "5", "--json", "--cache", "/tmp/c.bin"]).unwrap();
+        let AdminCommand::Log(log) = admin(cli.command) else {
+            panic!("admin log");
+        };
+        assert_eq!(log.limit, Some(5));
+        assert!(log.json);
+        assert_eq!(log.cache, Some(PathBuf::from("/tmp/c.bin")));
+        let _err = parse(&["admin", "log", "--limit", "0"]).unwrap_err();
+
+        let cli = parse(&["admin", "backup", "create", "--out", "/tmp/b.hpk"]).unwrap();
+        let AdminCommand::Backup(BackupCommand::Create(create)) = admin(cli.command) else {
+            panic!("backup create");
+        };
+        assert_eq!(create.out, PathBuf::from("/tmp/b.hpk"));
+        let cli = parse(&[
+            "admin",
+            "backup",
+            "restore",
+            "/tmp/b.hpk",
+            "--verify-only",
+            "--force",
+        ])
+        .unwrap();
+        let AdminCommand::Backup(BackupCommand::Restore(restore)) = admin(cli.command) else {
+            panic!("backup restore");
+        };
+        assert_eq!(restore.file, PathBuf::from("/tmp/b.hpk"));
+        assert!(restore.verify_only && restore.force);
+
+        let cli = parse(&["bugreport", "--json", "--out", "/tmp/report.json"]).unwrap();
+        let Command::Bugreport(report) = cli.command else {
+            panic!("bugreport");
+        };
+        assert!(report.json && report.out == Some(PathBuf::from("/tmp/report.json")));
+
+        let cli = parse(&[
+            "netcheck",
+            "--json",
+            "--timeout",
+            "3",
+            "--probe",
+            "192.0.2.1:51820",
+        ])
+        .unwrap();
+        let Command::Netcheck(net) = cli.command else {
+            panic!("netcheck");
+        };
+        assert!(net.json && net.timeout == 3 && net.probes == ["192.0.2.1:51820"]);
+        let _err = parse(&["netcheck", "--timeout", "0"]).unwrap_err();
+        let _err = parse(&["netcheck", "--timeout", "11"]).unwrap_err();
     }
 }

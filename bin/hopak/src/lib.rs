@@ -20,7 +20,12 @@
 //! | Grant or end a device's internet exit, `device exit NAME on \| off` | [`admin::spoke_exit`] |
 //! | Revoke members, spokes and invites | [`admin::revoke`] |
 //! | Test a policy, plan a new text, sign it | [`policy::check`], [`policy::plan`], [`policy::apply`] |
-//! | Change a member's entry: a gateway's spoke endpoint | [`admin::node_set`] |
+//! | Change a member's entry: roles, tags, static endpoints, device endpoint | [`admin::node_set`] |
+//! | Manage roster authority keys (`authority add \| rm \| ls`) | [`authority_ops`] |
+//! | Fetch and display verified roster history (`admin log`) | [`log::run`] |
+//! | Create or restore an encrypted backup (`admin backup`) | [`backup::create`], [`backup::restore`] |
+//! | Collect a redacted diagnostic bundle (`bugreport`) | [`bugreport::run`] |
+//! | Probe interfaces, IPv4/IPv6 reachability and UDP endpoints (`netcheck`) | [`netcheck::run`] |
 //! | Print a stock spoke's configuration | [`stock::render`], [`stock::qr`] |
 //! | Keep the authority key and `last-signed` | [`authority::AdminDir`] |
 //! | Read the agent's status | [`status::fetch`], [`status::render`] |
@@ -51,13 +56,18 @@
 pub mod admin;
 pub mod args;
 pub mod authority;
+pub mod authority_ops;
+pub mod backup;
+pub mod bugreport;
 pub mod coord;
 pub mod dash;
 pub mod device;
 pub mod doctor;
 pub mod enrol;
 pub mod join;
+pub mod log;
 pub mod metrics;
+pub mod netcheck;
 pub mod policy;
 #[cfg(feature = "backend-quinn")]
 pub mod quic_ca;

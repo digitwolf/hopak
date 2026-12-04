@@ -14,7 +14,7 @@ use hopak_proto::{
 };
 use hopak_trust::{Anchor, Batch, TrustState};
 
-use crate::args::Expiry;
+use crate::args::{AuthoritySelector, Expiry};
 
 /// The `writer` field of every roster this version signs.
 pub const WRITER: &str = concat!("hopak ", env!("CARGO_PKG_VERSION"));
@@ -340,6 +340,176 @@ pub fn set_spoke_endpoint(
     Ok(())
 }
 
+/// Requested edits to one member's entry in [`edit_member`] (DESIGN.md section 4.6).
+#[derive(Debug, Clone, Default)]
+pub struct MemberEdits {
+    /// Roles to add.
+    pub add_roles: Roles,
+    /// Roles to remove.
+    pub rm_roles: Roles,
+    /// Tags to add (validated syntax, deduplicated against existing tags).
+    pub add_tags: Vec<String>,
+    /// Tags to remove.
+    pub rm_tags: Vec<String>,
+    /// Replace `static_endpoints` with this list when `Some` (empty clears all static endpoints).
+    pub static_endpoints: Option<Vec<Endpoint>>,
+    /// Set `spoke_endpoint` when `Some`.
+    pub spoke_endpoint: Option<Endpoint>,
+}
+
+/// What [`edit_member`] changed on a member's entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberDiff {
+    /// `(before, after)` if roles changed.
+    pub roles: Option<(Roles, Roles)>,
+    /// `(before, after)` if tags changed.
+    pub tags: Option<(Vec<String>, Vec<String>)>,
+    /// `(before, after)` if static endpoints changed.
+    pub static_endpoints: Option<(Vec<String>, Vec<String>)>,
+    /// `(before, after)` if spoke endpoint changed.
+    pub spoke_endpoint: Option<(String, String)>,
+}
+
+impl MemberDiff {
+    /// Whether no field of the member changed.
+    pub fn is_empty(&self) -> bool {
+        self.roles.is_none()
+            && self.tags.is_none()
+            && self.static_endpoints.is_none()
+            && self.spoke_endpoint.is_none()
+    }
+}
+
+/// Applies `edits` to member `node` in `message`, returning what changed (DESIGN.md section 4.6).
+///
+/// If removing [`Roles::GATEWAY`] leaves a member without the gateway role and no new `spoke_endpoint` was
+/// requested, any existing `spoke_endpoint` is cleared so the resulting roster stays valid under section
+/// 13.2. Setting a `spoke_endpoint` on a member without the gateway role (after role edits) is refused.
+pub fn edit_member(
+    message: &mut wire::Roster,
+    node: NodeId,
+    edits: &MemberEdits,
+) -> anyhow::Result<MemberDiff> {
+    let member = message
+        .members
+        .iter_mut()
+        .find(|member| member.node_id == u32::from(node))
+        .with_context(|| format!("the roster lists no member of node {node}"))?;
+
+    let old_roles = Roles::try_from(member.roles).context("the member's current roles")?;
+    let new_roles = Roles::try_from((old_roles | edits.add_roles).bits() & !edits.rm_roles.bits())
+        .context("computing updated member roles")?;
+    let roles_diff = (new_roles != old_roles).then_some((old_roles, new_roles));
+    member.roles = new_roles.bits();
+
+    let old_tags = member.tags.clone();
+    let mut new_tags: Vec<String> = old_tags
+        .iter()
+        .filter(|tag| !edits.rm_tags.iter().any(|rm| rm == *tag))
+        .cloned()
+        .collect();
+    for tag in &edits.add_tags {
+        if !new_tags.iter().any(|existing| existing == tag) {
+            new_tags.push(tag.clone());
+        }
+    }
+    let tags_diff = (new_tags != old_tags).then_some((old_tags, new_tags.clone()));
+    member.tags = new_tags;
+
+    let static_diff = if let Some(endpoints) = &edits.static_endpoints {
+        let old_static = member.static_endpoints.clone();
+        let mut new_static = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            let text = endpoint.to_string();
+            if !new_static.iter().any(|existing| existing == &text) {
+                new_static.push(text);
+            }
+        }
+        let changed = (new_static != old_static).then_some((old_static, new_static.clone()));
+        member.static_endpoints = new_static;
+        changed
+    } else {
+        None
+    };
+
+    let old_spoke = member.spoke_endpoint.clone();
+    let new_spoke = match &edits.spoke_endpoint {
+        Some(endpoint) => {
+            if !new_roles.contains(Roles::GATEWAY) {
+                bail!(
+                    "{:?} (node {node}) has no gateway role, and only a gateway has an address for devices \
+                     (DESIGN.md section 13.2): nothing was signed",
+                    member.name
+                );
+            }
+            endpoint.to_string()
+        }
+        None if !new_roles.contains(Roles::GATEWAY) => String::new(),
+        None => old_spoke.clone(),
+    };
+    let spoke_diff = (new_spoke != old_spoke).then_some((old_spoke, new_spoke.clone()));
+    member.spoke_endpoint = new_spoke;
+
+    Ok(MemberDiff {
+        roles: roles_diff,
+        tags: tags_diff,
+        static_endpoints: static_diff,
+        spoke_endpoint: spoke_diff,
+    })
+}
+
+/// Adds an authority public key to `message.authorities` (DESIGN.md sections 3.6 and 4.6).
+///
+/// When `first` is true, the key is placed at rank 0 (first in rank, demoting existing keys by one);
+/// otherwise it is appended at the end. Returns the new key's 0-based rank. Refuses duplicates.
+pub fn add_authority(message: &mut wire::Roster, key: SigPublicKey, first: bool) -> anyhow::Result<usize> {
+    let wire_key = key.to_wire();
+    if message.authorities.iter().any(|existing| existing == &wire_key) {
+        bail!(
+            "authority key {} (key id {}) is already in the roster",
+            key,
+            key.key_id()
+        );
+    }
+    if first {
+        message.authorities.insert(0, wire_key);
+        Ok(0)
+    } else {
+        let rank = message.authorities.len();
+        message.authorities.push(wire_key);
+        Ok(rank)
+    }
+}
+
+/// Removes an authority public key matching `selector` from `message.authorities` (DESIGN.md section 4.6).
+///
+/// Refuses to remove the last remaining authority key. Returns `(old_rank, removed_key)`.
+pub fn remove_authority(
+    message: &mut wire::Roster,
+    selector: AuthoritySelector,
+) -> anyhow::Result<(usize, SigPublicKey)> {
+    let mut found: Option<(usize, SigPublicKey)> = None;
+    for (rank, raw) in message.authorities.iter().enumerate() {
+        let parsed = SigPublicKey::try_from(raw.as_slice()).context("an authority key in the roster")?;
+        if selector.matches(parsed) {
+            found = Some((rank, parsed));
+            break;
+        }
+    }
+    let Some((rank, key)) = found else {
+        bail!("the roster lists no matching authority key: `hopak admin authority ls` lists them");
+    };
+    if message.authorities.len() <= 1 {
+        bail!(
+            "cannot remove authority key {} (key id {}): a roster must keep at least one authority",
+            key,
+            key.key_id()
+        );
+    }
+    message.authorities.remove(rank);
+    Ok((rank, key))
+}
+
 /// What kind of entry [`remove`] took out of a roster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Removed {
@@ -648,5 +818,105 @@ mod tests {
             assert!((64..=127).contains(&second) && text.ends_with(".0/24"), "{text}");
         }
         assert_eq!(mesh4_from([0x10, 0x07]).unwrap().to_string(), "100.80.7.0/24");
+    }
+
+    #[test]
+    fn edit_member_updates_roles_tags_static_endpoints_and_clears_spoke_endpoint_without_gateway() {
+        let plain = base(first(&[])).unwrap();
+        let mut message = plain.message().unwrap();
+        let ep1: Endpoint = "192.0.2.10:51821".parse().unwrap();
+        let ep2: Endpoint = "[2001:db8::10]:51821".parse().unwrap();
+        let diff = edit_member(
+            &mut message,
+            HUB,
+            &MemberEdits {
+                add_roles: Roles::NONE,
+                rm_roles: Roles::GATEWAY,
+                add_tags: vec!["core".into(), "home".into()],
+                rm_tags: Vec::new(),
+                static_endpoints: Some(vec![ep1.clone(), ep2.clone()]),
+                spoke_endpoint: None,
+            },
+        )
+        .unwrap();
+        let expected_roles = Roles::try_from(Roles::ALL.bits() & !Roles::GATEWAY.bits()).unwrap();
+        assert_eq!(diff.roles, Some((Roles::ALL, expected_roles)));
+        assert_eq!(diff.tags, Some((Vec::new(), vec!["core".into(), "home".into()])));
+        assert_eq!(
+            diff.static_endpoints,
+            Some((
+                Vec::new(),
+                vec!["192.0.2.10:51821".into(), "[2001:db8::10]:51821".into()]
+            ))
+        );
+        assert_eq!(
+            diff.spoke_endpoint,
+            Some(("home.example.net:51820".into(), String::new()))
+        );
+        let next = successor(plain.roster(), message.clone(), WallTime::from(T0 + 1)).unwrap();
+        let hub = next.member(HUB).unwrap();
+        assert!(!hub.roles().contains(Roles::GATEWAY));
+        assert_eq!(hub.spoke_endpoint(), None);
+        assert_eq!(hub.static_endpoints(), [ep1, ep2]);
+
+        // Re-applying identical edits is a no-op.
+        let noop = edit_member(
+            &mut message,
+            HUB,
+            &MemberEdits {
+                add_tags: vec!["core".into()],
+                ..MemberEdits::default()
+            },
+        )
+        .unwrap();
+        assert!(noop.is_empty());
+
+        // Clearing static endpoints and removing a tag works cleanly.
+        let clear = edit_member(
+            &mut message,
+            HUB,
+            &MemberEdits {
+                rm_tags: vec!["home".into()],
+                static_endpoints: Some(Vec::new()),
+                ..MemberEdits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            clear.tags,
+            Some((vec!["core".into(), "home".into()], vec!["core".into()]))
+        );
+        assert!(clear.static_endpoints.is_some());
+        let after = successor(plain.roster(), message, WallTime::from(T0 + 2)).unwrap();
+        assert_eq!(after.member(HUB).unwrap().static_endpoints(), []);
+    }
+
+    #[test]
+    fn authorities_can_be_added_at_rank_zero_or_end_and_removed_while_one_remains() {
+        let plain = base(first(&[])).unwrap();
+        let mut message = plain.message().unwrap();
+        let offline = AuthoritySecretKey::from_bytes(&[0xB9; 32]).public_key();
+        let backup = AuthoritySecretKey::from_bytes(&[0xBA; 32]).public_key();
+
+        // Removing the only authority fails.
+        let _err = remove_authority(
+            &mut message,
+            AuthoritySelector::PublicKey(authority().public_key()),
+        )
+        .unwrap_err();
+
+        assert_eq!(add_authority(&mut message, offline, true).unwrap(), 0);
+        assert_eq!(add_authority(&mut message, backup, false).unwrap(), 2);
+        // Duplicate is refused.
+        let _err = add_authority(&mut message, offline, false).unwrap_err();
+
+        let next = successor(plain.roster(), message.clone(), WallTime::from(T0 + 1)).unwrap();
+        assert_eq!(next.authorities(), [offline, authority().public_key(), backup]);
+
+        let (rank, removed) =
+            remove_authority(&mut message, AuthoritySelector::KeyId(backup.key_id())).unwrap();
+        assert_eq!((rank, removed), (2, backup));
+        let after = successor(plain.roster(), message, WallTime::from(T0 + 2)).unwrap();
+        assert_eq!(after.authorities(), [offline, authority().public_key()]);
     }
 }
