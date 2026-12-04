@@ -459,3 +459,246 @@ fn a_record_row_whose_payload_was_changed_in_the_database_is_rejected() -> TestR
     assert_eq!(audit_rows(dir.path()), 1);
     Ok(())
 }
+
+#[test]
+fn forged_rows_are_audited_once_across_restarts_unless_re_tampered() -> TestResult {
+    // ISSUES #28: reopening a database that holds an already-audited forged envelope must not insert
+    // duplicate audit rows on every start, while still rejecting the row and counting it.
+    let dir = tempfile::tempdir()?;
+    let mut store = initialised(dir.path());
+    let genuine = signed_roster(1);
+    submit(&mut store, genuine);
+    store.publish_record(signed_record(T0_SEQ), Origin::AgentSocket, now())?;
+    drop(store);
+
+    let forged_roster = stranger()
+        .sign(&validated(&roster_message_with_spoke(2)))
+        .into_wire();
+    forge_roster_row(dir.path(), 2, &forged_roster);
+    let tampered_record = signed_record(T0_SEQ + 9);
+    {
+        let conn = Connection::open(db(dir.path()))?;
+        conn.execute("UPDATE record SET payload = ?1", [tampered_record.payload])?;
+    }
+
+    // First restart: audits both forged rows once.
+    let first = Store::open(db(dir.path()), now())?;
+    assert_eq!(first.state().unwrap().serial(), Some(Serial::from(1)));
+    assert_eq!(first.state().unwrap().records().count(), 0);
+    assert_eq!(first.forged_rows(), 2);
+    assert_eq!(audit_rows(dir.path()), 2);
+    drop(first);
+
+    // Second and third restarts: still refuses and counts both, but appends no duplicate audit rows.
+    for _ in 0..2 {
+        let reopened = Store::open(db(dir.path()), now())?;
+        assert_eq!(reopened.state().unwrap().serial(), Some(Serial::from(1)));
+        assert_eq!(reopened.state().unwrap().records().count(), 0);
+        assert_eq!(reopened.forged_rows(), 2);
+        assert_eq!(audit_rows(dir.path()), 2);
+    }
+
+    // Modifying the forged row to a different forged envelope audits the new forgery once.
+    let second_forgery = stranger()
+        .sign(&validated(&roster_message_with_spoke(3)))
+        .into_wire();
+    {
+        let conn = Connection::open(db(dir.path()))?;
+        conn.execute(
+            "UPDATE roster SET payload = ?1, sig = ?2 WHERE serial = ?3",
+            rusqlite::params![second_forgery.payload, second_forgery.sig, 2_u64.to_be_bytes()],
+        )?;
+    }
+    let after_change = Store::open(db(dir.path()), now())?;
+    assert_eq!(after_change.forged_rows(), 2);
+    assert_eq!(audit_rows(dir.path()), 3);
+    drop(after_change);
+
+    let after_again = Store::open(db(dir.path()), now())?;
+    assert_eq!(after_again.forged_rows(), 2);
+    assert_eq!(audit_rows(dir.path()), 3);
+    Ok(())
+}
+
+#[test]
+fn audit_table_growth_is_bounded_to_max_audit_rows() -> TestResult {
+    // ISSUES #28: audit rows per mesh are capped at MAX_AUDIT_ROWS, evicting the oldest entries first.
+    let dir = tempfile::tempdir()?;
+    let mut store = initialised(dir.path());
+    submit(&mut store, signed_roster(1));
+
+    // Seed MAX_AUDIT_ROWS rows in one transaction with deterministic ids 1..=MAX_AUDIT_ROWS.
+    {
+        let mut conn = Connection::open(db(dir.path()))?;
+        let tx = conn.transaction()?;
+        for id in 1..=hopak_coord::MAX_AUDIT_ROWS {
+            tx.execute(
+                "INSERT INTO audit (id, mesh_id, at, event, origin, kind, key_id, reason, object)
+                 VALUES (?1, ?2, ?3, 'rejected', 'seed', 1, NULL, ?4, NULL)",
+                rusqlite::params![
+                    i64::try_from(id).unwrap(),
+                    mesh().as_bytes(),
+                    i64::try_from(common::T0).unwrap(),
+                    format!("seed-{id}")
+                ],
+            )?;
+        }
+        tx.commit()?;
+    }
+    assert_eq!(
+        audit_rows(dir.path()),
+        i64::try_from(hopak_coord::MAX_AUDIT_ROWS).unwrap()
+    );
+
+    // Submit 5 refused rosters; each inserts one audit row and trims the oldest.
+    for serial in 2..=6_u64 {
+        let forged = stranger().sign(&validated(&roster_message(serial))).into_wire();
+        assert!(matches!(
+            submit(&mut store, forged),
+            RosterVerdict::Refused(RosterRejection::UnknownSigner { .. })
+        ));
+    }
+
+    assert_eq!(
+        audit_rows(dir.path()),
+        i64::try_from(hopak_coord::MAX_AUDIT_ROWS).unwrap()
+    );
+    let conn = Connection::open(db(dir.path()))?;
+    let oldest_id: i64 = conn.query_row("SELECT min(id) FROM audit", [], |row| row.get(0))?;
+    assert_eq!(oldest_id, 6, "oldest 5 seed rows must have been evicted");
+    Ok(())
+}
+
+/// Schema 1 DDL (pre-`audited_hash`, pre-`audit_by_mesh_id`) for testing schema 1 -> 2 migration.
+const SCHEMA_1_DDL: &str = "
+PRAGMA journal_mode = WAL;
+CREATE TABLE mesh (
+    mesh_id BLOB PRIMARY KEY NOT NULL,
+    anchor_kind INTEGER NOT NULL,
+    anchor_key BLOB NOT NULL,
+    pin_serial BLOB,
+    pin_hash BLOB,
+    generation INTEGER NOT NULL DEFAULT 0,
+    roster_serial BLOB,
+    roster_hash BLOB,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE roster (
+    mesh_id BLOB NOT NULL REFERENCES mesh (mesh_id),
+    serial BLOB NOT NULL,
+    hash BLOB NOT NULL,
+    key_id BLOB NOT NULL,
+    alg INTEGER NOT NULL,
+    sig BLOB NOT NULL,
+    payload BLOB NOT NULL,
+    stored_at INTEGER NOT NULL,
+    PRIMARY KEY (mesh_id, hash)
+) STRICT;
+CREATE INDEX roster_by_serial ON roster (mesh_id, serial);
+CREATE TABLE record (
+    mesh_id BLOB NOT NULL REFERENCES mesh (mesh_id),
+    node_id INTEGER NOT NULL,
+    seq BLOB NOT NULL,
+    key_id BLOB NOT NULL,
+    alg INTEGER NOT NULL,
+    sig BLOB NOT NULL,
+    payload BLOB NOT NULL,
+    stored_at INTEGER NOT NULL,
+    PRIMARY KEY (mesh_id, node_id)
+) STRICT;
+CREATE TABLE freshness (
+    mesh_id BLOB NOT NULL REFERENCES mesh (mesh_id),
+    key_id BLOB NOT NULL,
+    alg INTEGER NOT NULL,
+    sig BLOB NOT NULL,
+    payload BLOB NOT NULL,
+    stored_at INTEGER NOT NULL,
+    PRIMARY KEY (mesh_id, key_id)
+) STRICT;
+CREATE TABLE redemption (
+    mesh_id BLOB NOT NULL REFERENCES mesh (mesh_id),
+    node_id INTEGER NOT NULL,
+    redemption BLOB NOT NULL,
+    record BLOB NOT NULL,
+    stored_at INTEGER NOT NULL,
+    PRIMARY KEY (mesh_id, node_id)
+) STRICT;
+CREATE TABLE audit (
+    id INTEGER PRIMARY KEY,
+    mesh_id BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    kind INTEGER,
+    key_id BLOB,
+    reason TEXT NOT NULL,
+    object BLOB
+) STRICT;
+PRAGMA user_version = 1;
+";
+
+#[test]
+fn a_schema_1_database_is_copied_with_vacuum_into_and_migrated_to_schema_2() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = db(dir.path());
+    let genuine = signed_roster(1);
+    let forged = stranger()
+        .sign(&validated(&roster_message_with_spoke(2)))
+        .into_wire();
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(SCHEMA_1_DDL)?;
+        conn.execute(
+            "INSERT INTO mesh (mesh_id, anchor_kind, anchor_key, created_at) VALUES (?1, 1, ?2, ?3)",
+            rusqlite::params![
+                mesh().as_bytes(),
+                authority().public_key().to_wire(),
+                i64::try_from(common::T0).unwrap()
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO roster (mesh_id, serial, hash, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            rusqlite::params![
+                mesh().as_bytes(),
+                1_u64.to_be_bytes(),
+                [1_u8; 32],
+                genuine.key_id,
+                i64::from(genuine.alg),
+                genuine.sig,
+                genuine.payload
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO roster (mesh_id, serial, hash, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            rusqlite::params![
+                mesh().as_bytes(),
+                2_u64.to_be_bytes(),
+                [2_u8; 32],
+                forged.key_id,
+                i64::from(forged.alg),
+                forged.sig,
+                forged.payload
+            ],
+        )?;
+    }
+
+    let store = Store::open(&path, now())?;
+    assert_eq!(store.state().unwrap().serial(), Some(Serial::from(1)));
+    assert_eq!(store.forged_rows(), 1);
+    assert_eq!(audit_rows(dir.path()), 1);
+    drop(store);
+
+    // Pre-migration VACUUM INTO backup exists at schema 1.
+    let pre_mig = dir.path().join(format!("coord.db.schema1-{}.bak", now()));
+    let copy = Connection::open(&pre_mig)?;
+    let copy_ver: u32 = copy.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(copy_ver, 1);
+
+    // Reopening after migration does not duplicate the audit row.
+    let reopened = Store::open(&path, now())?;
+    assert_eq!(reopened.state().unwrap().serial(), Some(Serial::from(1)));
+    assert_eq!(audit_rows(dir.path()), 1);
+    Ok(())
+}

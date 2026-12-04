@@ -46,13 +46,21 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 pub use enrol::{EnrolVerdict, HeldRedemption, REDEMPTION_HOLD, RecordFate, Settlement};
 pub use schema::SCHEMA_VERSION;
 
-pub(crate) use enrol::Listed;
+pub(crate) use enrol::{Credentials, Listed, reverify as reverify_redemption};
 
 use crate::error::{StoreError, chain};
+use crate::sha256;
 
 /// How long a connection waits for another connection's write lock before it reports the database as
 /// busy.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of rows retained in the `audit` table per mesh (ISSUES #28).
+///
+/// Each audit row may hold an encoded signed envelope up to 131,200 bytes. Retaining at most 1,000 rows per
+/// mesh bounds worst-case audit storage to ~131 MiB even if a misbehaving local client repeatedly submits
+/// refused objects, while preserving ample forensic history.
+pub const MAX_AUDIT_ROWS: u64 = 1_000;
 
 /// The `anchor_kind` of a coordinator started from an authority key.
 const ANCHOR_AUTHORITY_KEY: i64 = 1;
@@ -204,6 +212,8 @@ pub struct Store {
     path: PathBuf,
     mesh: Option<Mesh>,
     rejected: Rejected,
+    /// Forged or unverified database rows discovered when rebuilding state from disk.
+    forged_rows: u64,
     /// Raised whenever the state held in memory changes, so that the owner knows to publish it.
     revision: u64,
 }
@@ -242,6 +252,7 @@ impl Store {
             path,
             mesh: None,
             rejected: Rejected::default(),
+            forged_rows: 0,
             revision: 0,
         };
         store.load(now)?;
@@ -311,6 +322,21 @@ impl Store {
         self.rejected
     }
 
+    /// How many forged or unverified rows were discovered in the database during state rebuilds since the
+    /// store was opened.
+    pub fn forged_rows(&self) -> u64 {
+        self.forged_rows
+    }
+
+    /// Runs `VACUUM INTO` to write an atomic, consistent, mode `0600` backup of this database at `output`
+    /// (DESIGN.md sections 4.5 and 15.2).
+    pub fn backup(
+        &self,
+        output: impl AsRef<Path>,
+    ) -> Result<crate::backup::BackupReport, crate::BackupError> {
+        crate::backup::vacuum_into(&self.conn, &self.path, output.as_ref())
+    }
+
     /// The redemption held for this invite, verified: one per invite, until a roster confirms it or it is
     /// dropped (DESIGN.md section 3.4).
     pub fn redemption(&self, node: NodeId) -> Option<&HeldRedemption> {
@@ -367,10 +393,11 @@ impl Store {
             path,
             mesh,
             rejected,
+            forged_rows,
             revision,
         } = self;
         let tx = begin(conn, path)?;
-        let current = current(&tx, path, mesh, rejected, revision, now)?;
+        let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
         let envelope = signed.clone();
         let offered = match Signed::<Roster>::from_wire(signed) {
             Ok(offered) => offered,
@@ -468,10 +495,11 @@ impl Store {
             path,
             mesh,
             rejected,
+            forged_rows,
             revision,
         } = self;
         let tx = begin(conn, path)?;
-        let current = current(&tx, path, mesh, rejected, revision, now)?;
+        let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
         let envelope = signed.clone();
         let outcome = Signed::from_wire(signed)
             .map_err(|source| RecordRejection::NotVerified { source })
@@ -527,10 +555,11 @@ impl Store {
             path,
             mesh,
             rejected,
+            forged_rows,
             revision,
         } = self;
         let tx = begin(conn, path)?;
-        let current = current(&tx, path, mesh, rejected, revision, now)?;
+        let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
         let envelope = signed.clone();
         let outcome = Signed::from_wire(signed)
             .map_err(|source| FreshnessRejection::NotVerified { source })
@@ -578,10 +607,11 @@ impl Store {
             path,
             mesh,
             rejected,
+            forged_rows,
             revision,
         } = self;
         let tx = begin(conn, path)?;
-        let current = current(&tx, path, mesh, rejected, revision, now)?;
+        let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
         let verdict = match enrol::judge(
             &current.state,
             &current.redemptions,
@@ -639,10 +669,11 @@ impl Store {
             path,
             mesh,
             rejected,
+            forged_rows,
             revision,
         } = self;
         let tx = begin(conn, path)?;
-        let current = current(&tx, path, mesh, rejected, revision, now)?;
+        let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
         enrol::trim(&mut current.history, &current.state, now);
         let mut next = current.state.clone();
         let mut redemptions = current.redemptions.clone();
@@ -670,13 +701,14 @@ impl Store {
             path,
             mesh,
             rejected,
+            forged_rows,
             revision,
         } = self;
         let tx = begin(conn, path)?;
         let Some(row) = mesh_row(&tx, path)? else {
             return Ok(());
         };
-        *mesh = Some(rebuild(&tx, path, &row, rejected, now)?);
+        *mesh = Some(rebuild(&tx, path, &row, rejected, forged_rows, now)?);
         *revision = revision.wrapping_add(1);
         tx.commit().map_err(|source| write_failed(path, source))
     }
@@ -720,6 +752,7 @@ fn current<'m>(
     path: &Path,
     mesh: &'m mut Option<Mesh>,
     rejected: &mut Rejected,
+    forged_rows: &mut u64,
     revision: &mut u64,
     now: WallTime,
 ) -> Result<&'m mut Mesh, StoreError> {
@@ -734,7 +767,7 @@ fn current<'m>(
     if stale {
         let generation = row.generation;
         tracing::info!(path = %path.display(), generation, "state rebuilt from the database");
-        *mesh = Some(rebuild(tx, path, &row, rejected, now)?);
+        *mesh = Some(rebuild(tx, path, &row, rejected, forged_rows, now)?);
         *revision = revision.wrapping_add(1);
     }
     mesh.as_mut().ok_or_else(|| StoreError::NoMesh {
@@ -744,23 +777,23 @@ fn current<'m>(
 
 /// What the `mesh` row says.
 #[derive(Debug)]
-struct MeshRow {
-    mesh: MeshId,
-    anchor: Anchor,
-    generation: i64,
+pub(crate) struct MeshRow {
+    pub(crate) mesh: MeshId,
+    pub(crate) anchor: Anchor,
+    pub(crate) generation: i64,
 }
 
 /// The columns of the `mesh` row as SQLite returns them: the mesh id, the anchor's kind, key, pinned serial
 /// and pinned hash, and the generation.
 type RawMeshRow = (Vec<u8>, i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64);
 
-/// Reads the `mesh` row, if there is one, and fails if there are several.
-fn mesh_row(tx: &Transaction<'_>, path: &Path) -> Result<Option<MeshRow>, StoreError> {
+/// Reads the `mesh` row from a connection or transaction, if there is one, and fails if there are several.
+pub(crate) fn mesh_row(conn: &Connection, path: &Path) -> Result<Option<MeshRow>, StoreError> {
     let read_failed = |source| StoreError::Read {
         path: path.to_owned(),
         source,
     };
-    let count: i64 = tx
+    let count: i64 = conn
         .query_row("SELECT count(*) FROM mesh", [], |row| row.get(0))
         .map_err(read_failed)?;
     if count > 1 {
@@ -769,7 +802,7 @@ fn mesh_row(tx: &Transaction<'_>, path: &Path) -> Result<Option<MeshRow>, StoreE
             count: u64::try_from(count).unwrap_or(u64::MAX),
         });
     }
-    let raw: Option<RawMeshRow> = tx
+    let raw: Option<RawMeshRow> = conn
         .query_row(
             "SELECT mesh_id, anchor_kind, anchor_key, pin_serial, pin_hash, generation FROM mesh",
             [],
@@ -820,11 +853,12 @@ fn mesh_row(tx: &Transaction<'_>, path: &Path) -> Result<Option<MeshRow>, StoreE
     }))
 }
 
-/// Which row a stored object came from, so that a refusal can name it.
-#[derive(Debug, Clone, Copy)]
+/// Which row a stored object came from, so that a refusal can name it and deduplicate audit entries.
+#[derive(Debug)]
 struct RowRef {
     table: &'static str,
     rowid: i64,
+    audited_hash: Option<Vec<u8>>,
 }
 
 /// Rebuilds the state of the mesh from the rows, verifying every one, and audits each row it refuses.
@@ -833,13 +867,15 @@ fn rebuild(
     path: &Path,
     row: &MeshRow,
     rejected: &mut Rejected,
+    forged_rows: &mut u64,
     now: WallTime,
 ) -> Result<Mesh, StoreError> {
     let mesh = row.mesh.as_bytes().as_slice();
     let (rosters, roster_rows) = read_objects(
         tx,
         path,
-        "SELECT rowid, key_id, alg, sig, payload FROM roster WHERE mesh_id = ?1 ORDER BY serial, rowid",
+        "SELECT rowid, key_id, alg, sig, payload, audited_hash FROM roster WHERE mesh_id = ?1 \
+         ORDER BY serial, rowid",
         mesh,
         SignedKind::Roster,
         "roster",
@@ -847,7 +883,8 @@ fn rebuild(
     let (records, record_rows) = read_objects(
         tx,
         path,
-        "SELECT rowid, key_id, alg, sig, payload FROM record WHERE mesh_id = ?1 ORDER BY node_id",
+        "SELECT rowid, key_id, alg, sig, payload, audited_hash FROM record WHERE mesh_id = ?1 \
+         ORDER BY node_id",
         mesh,
         SignedKind::NodeRecord,
         "record",
@@ -855,7 +892,8 @@ fn rebuild(
     let (freshness, freshness_rows) = read_objects(
         tx,
         path,
-        "SELECT rowid, key_id, alg, sig, payload FROM freshness WHERE mesh_id = ?1 ORDER BY key_id",
+        "SELECT rowid, key_id, alg, sig, payload, audited_hash FROM freshness WHERE mesh_id = ?1 \
+         ORDER BY key_id",
         mesh,
         SignedKind::Freshness,
         "freshness",
@@ -875,11 +913,16 @@ fn rebuild(
         &objects,
         [&roster_rows, &record_rows, &freshness_rows],
         rejected,
+        forged_rows,
         now,
     )?;
     let (mut history, credentials) = history_of(&report, &objects.rosters);
     enrol::trim(&mut history, &state, now);
-    let redemptions = enrol::load(tx, path, &state, &credentials, now)?;
+    let (redemptions, forged_redemptions) = enrol::load(tx, path, &state, &credentials, now)?;
+    if forged_redemptions > 0 {
+        rejected.enrolments = rejected.enrolments.saturating_add(forged_redemptions);
+        *forged_rows = forged_rows.saturating_add(forged_redemptions);
+    }
     Ok(Mesh {
         state,
         generation: row.generation,
@@ -895,7 +938,10 @@ fn rebuild(
 /// Only a row that [`TrustState::restore`] took is read, and its signature was checked when it was taken,
 /// so this reads the payload of a verified roster back; nothing is re-encoded, and the entry keeps the
 /// envelope as it was stored.
-fn history_of(report: &BatchReport, rosters: &[wire::Signed]) -> (Vec<Listed>, enrol::Credentials) {
+pub(crate) fn history_of(
+    report: &BatchReport,
+    rosters: &[wire::Signed],
+) -> (Vec<Listed>, enrol::Credentials) {
     let mut credentials = enrol::Credentials::new();
     let history = report
         .rosters
@@ -938,7 +984,15 @@ fn read_objects(
                 sig: row.get(3)?,
                 payload: row.get(4)?,
             };
-            Ok((signed, RowRef { table, rowid }))
+            let audited_hash: Option<Vec<u8>> = row.get(5)?;
+            Ok((
+                signed,
+                RowRef {
+                    table,
+                    rowid,
+                    audited_hash,
+                },
+            ))
         })
         .map_err(read_failed)?;
     let mut objects = Vec::new();
@@ -952,6 +1006,9 @@ fn read_objects(
 }
 
 /// Logs, counts and audits every row the rebuild refused (M1 exit criterion 4).
+///
+/// A forged row that was already audited with the exact same envelope digest is still logged and counted,
+/// but no duplicate audit row is inserted (ISSUES #28).
 #[expect(
     clippy::too_many_arguments,
     reason = "one call site, which hands over what the rebuild read"
@@ -964,6 +1021,7 @@ fn audit_rebuild(
     objects: &Batch,
     rows: [&[RowRef]; 3],
     rejected: &mut Rejected,
+    forged_rows: &mut u64,
     now: WallTime,
 ) -> Result<(), StoreError> {
     let [roster_rows, record_rows, freshness_rows] = rows;
@@ -975,7 +1033,8 @@ fn audit_rebuild(
         .filter_map(|((outcome, object), row)| {
             let error = outcome.as_ref().err()?;
             rejected.rosters = rejected.rosters.saturating_add(1);
-            Some((object, *row, chain(error).to_string()))
+            *forged_rows = forged_rows.saturating_add(1);
+            Some((object, row, chain(error).to_string()))
         })
         .collect::<Vec<_>>();
     let records = report
@@ -986,7 +1045,8 @@ fn audit_rebuild(
         .filter_map(|((outcome, object), row)| {
             let error = outcome.as_ref().err()?;
             rejected.records = rejected.records.saturating_add(1);
-            Some((object, *row, chain(error).to_string()))
+            *forged_rows = forged_rows.saturating_add(1);
+            Some((object, row, chain(error).to_string()))
         })
         .collect::<Vec<_>>();
     let freshness = report
@@ -997,22 +1057,73 @@ fn audit_rebuild(
         .filter_map(|((outcome, object), row)| {
             let error = outcome.as_ref().err()?;
             rejected.freshness = rejected.freshness.saturating_add(1);
-            Some((object, *row, chain(error).to_string()))
+            *forged_rows = forged_rows.saturating_add(1);
+            Some((object, row, chain(error).to_string()))
         })
         .collect::<Vec<_>>();
     for (object, row, reason) in refusals.into_iter().chain(records).chain(freshness) {
+        let digest = envelope_digest(object);
+        let already_audited = row.audited_hash.as_deref() == Some(digest.as_slice());
         tracing::warn!(
             origin = %Origin::StoredRow,
             table = row.table,
             rowid = row.rowid,
             key_id = %hex_text(&object.key_id),
+            already_audited,
             error = %reason,
             "stored object rejected"
         );
-        let origin = format!("{} {}/{}", Origin::StoredRow, row.table, row.rowid);
-        insert_audit(tx, path, mesh, &origin, object, &reason, now)?;
+        if !already_audited {
+            let origin = format!("{} {}/{}", Origin::StoredRow, row.table, row.rowid);
+            insert_audit(tx, path, mesh, &origin, object, &reason, now)?;
+            mark_audited(tx, path, row, &digest)?;
+        }
     }
     Ok(())
+}
+
+/// Computes a deterministic SHA-256 fingerprint of a stored signed envelope so an already-audited forged
+/// row is not inserted into `audit` again on subsequent restarts (ISSUES #28).
+fn envelope_digest(envelope: &wire::Signed) -> [u8; 32] {
+    let kind = envelope.kind.to_be_bytes();
+    let alg = envelope.alg.to_be_bytes();
+    let key_len = u64::try_from(envelope.key_id.len())
+        .unwrap_or(u64::MAX)
+        .to_be_bytes();
+    let sig_len = u64::try_from(envelope.sig.len())
+        .unwrap_or(u64::MAX)
+        .to_be_bytes();
+    let payload_len = u64::try_from(envelope.payload.len())
+        .unwrap_or(u64::MAX)
+        .to_be_bytes();
+    sha256::digest(&[
+        &kind,
+        &alg,
+        &key_len,
+        &envelope.key_id,
+        &sig_len,
+        &envelope.sig,
+        &payload_len,
+        &envelope.payload,
+    ])
+}
+
+/// Records `digest` on the rejected stored row so future rebuilds recognize it as already audited.
+fn mark_audited(
+    tx: &Transaction<'_>,
+    path: &Path,
+    row: &RowRef,
+    digest: &[u8; 32],
+) -> Result<(), StoreError> {
+    let sql = match row.table {
+        "roster" => "UPDATE roster SET audited_hash = ?1 WHERE rowid = ?2",
+        "record" => "UPDATE record SET audited_hash = ?1 WHERE rowid = ?2",
+        "freshness" => "UPDATE freshness SET audited_hash = ?1 WHERE rowid = ?2",
+        _ => return Ok(()),
+    };
+    tx.execute(sql, params![digest.as_slice(), row.rowid])
+        .map(drop)
+        .map_err(|source| write_failed(path, source))
 }
 
 /// Logs a refused object, and audits it inside the caller's transaction, which the caller commits, if it
@@ -1059,7 +1170,8 @@ fn refuse(
     )
 }
 
-/// Appends one row to the audit table: a rejected object, with the envelope as it arrived.
+/// Appends one row to the audit table: a rejected object, with the envelope as it arrived, and trims the
+/// table to [`MAX_AUDIT_ROWS`] for this mesh (ISSUES #28).
 fn insert_audit(
     tx: &Transaction<'_>,
     path: &Path,
@@ -1082,6 +1194,21 @@ fn insert_audit(
             reason,
             object
         ],
+    )
+    .map_err(|source| write_failed(path, source))?;
+    trim_audit(tx, path, mesh)
+}
+
+/// Drops the oldest audit rows of `mesh` past [`MAX_AUDIT_ROWS`], keeping the newest entries (ISSUES #28).
+pub(crate) fn trim_audit(tx: &Transaction<'_>, path: &Path, mesh: MeshId) -> Result<(), StoreError> {
+    let limit = i64::try_from(MAX_AUDIT_ROWS).unwrap_or(i64::MAX);
+    tx.execute(
+        "DELETE FROM audit
+         WHERE mesh_id = ?1
+           AND id NOT IN (
+               SELECT id FROM audit WHERE mesh_id = ?1 ORDER BY id DESC LIMIT ?2
+           )",
+        params![mesh.as_bytes(), limit],
     )
     .map(drop)
     .map_err(|source| write_failed(path, source))
@@ -1199,6 +1326,188 @@ fn commit_state(
     tx.commit().map_err(write)?;
     current.state = next;
     current.generation = generation;
+    Ok(())
+}
+
+/// Writes a freshly rebuilt coordinator database at `path` from verified objects only (DESIGN.md sections
+/// 4.5 and 15.2).
+///
+/// The caller has already verified `state`, `rosters` (the verified roster history to preserve, in order),
+/// and `redemptions` through `hopak-trust`. Nothing unverified is written. The database is migrated to
+/// [`SCHEMA_VERSION`], populated inside a single `BEGIN IMMEDIATE` transaction, WAL-checkpointed with
+/// `TRUNCATE`, and closed cleanly so the caller can set permissions and atomically rename the single file.
+pub(crate) fn write_restored_db(
+    path: &Path,
+    anchor: Anchor,
+    state: &TrustState,
+    rosters: &[Listed],
+    redemptions: &[HeldRedemption],
+    now: WallTime,
+) -> Result<(), StoreError> {
+    let open_failed = |source| StoreError::Open {
+        path: path.to_owned(),
+        source,
+    };
+    let mut conn = Connection::open(path).map_err(open_failed)?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(open_failed)?;
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .map_err(open_failed)?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::JournalMode {
+            path: path.to_owned(),
+            mode,
+        });
+    }
+    conn.pragma_update(None, "synchronous", "FULL")
+        .map_err(open_failed)?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(open_failed)?;
+    let _backup = schema::migrate(&mut conn, path, now)?;
+
+    let tx = begin(&mut conn, path)?;
+    write_restored_mesh_and_rosters(&tx, path, anchor, state, rosters, now)?;
+    write_restored_objects(&tx, path, state, redemptions, now)?;
+    tx.commit().map_err(|source| write_failed(path, source))?;
+    // Flush the WAL back into the main database file before closing so renaming the single file is
+    // self-contained and loses no committed rows.
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(|source| write_failed(path, source))?;
+    Ok(())
+}
+
+/// Writes the `mesh` row and verified `roster` history inside a restore transaction.
+fn write_restored_mesh_and_rosters(
+    tx: &Transaction<'_>,
+    path: &Path,
+    anchor: Anchor,
+    state: &TrustState,
+    rosters: &[Listed],
+    now: WallTime,
+) -> Result<(), StoreError> {
+    let write = |source| write_failed(path, source);
+    let mesh = state.mesh_id();
+    let (kind, key, pin_serial, pin_hash) = match anchor {
+        Anchor::AuthorityKey { key } => (ANCHOR_AUTHORITY_KEY, key, None, None),
+        Anchor::PinnedRoster { signer, serial, hash } => (
+            ANCHOR_PINNED_ROSTER,
+            signer,
+            Some(serial.get().to_be_bytes().to_vec()),
+            Some(hash.as_bytes().to_vec()),
+        ),
+    };
+    let head_serial = state.serial().map(|serial| serial.get().to_be_bytes());
+    let head_hash = state.hash().map(|hash| hash.as_bytes().to_vec());
+    tx.execute(
+        "INSERT INTO mesh (
+             mesh_id, anchor_kind, anchor_key, pin_serial, pin_hash,
+             generation, roster_serial, roster_hash, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+        params![
+            mesh.as_bytes(),
+            kind,
+            key.to_wire(),
+            pin_serial,
+            pin_hash,
+            head_serial,
+            head_hash,
+            secs(now)
+        ],
+    )
+    .map_err(write)?;
+
+    for entry in rosters {
+        tx.execute(
+            "INSERT OR IGNORE INTO roster (mesh_id, serial, hash, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                mesh.as_bytes(),
+                entry.serial.get().to_be_bytes(),
+                entry.hash.as_bytes(),
+                entry.signed.key_id,
+                i64::from(entry.signed.alg),
+                entry.signed.sig,
+                entry.signed.payload,
+                secs(now)
+            ],
+        )
+        .map_err(write)?;
+    }
+    Ok(())
+}
+
+/// Writes verified records, freshness statements, and redemptions inside a restore transaction.
+fn write_restored_objects(
+    tx: &Transaction<'_>,
+    path: &Path,
+    state: &TrustState,
+    redemptions: &[HeldRedemption],
+    now: WallTime,
+) -> Result<(), StoreError> {
+    let write = |source| write_failed(path, source);
+    let mesh = state.mesh_id();
+    let saved = state.save();
+    for signed in &saved.records {
+        let Some((node, seq)) = record_head(signed) else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO record (mesh_id, node_id, seq, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                mesh.as_bytes(),
+                u32::from(node),
+                seq.get().to_be_bytes(),
+                signed.key_id,
+                i64::from(signed.alg),
+                signed.sig,
+                signed.payload,
+                secs(now)
+            ],
+        )
+        .map_err(write)?;
+    }
+    for signed in &saved.freshness {
+        tx.execute(
+            "INSERT OR REPLACE INTO freshness (mesh_id, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                mesh.as_bytes(),
+                signed.key_id,
+                i64::from(signed.alg),
+                signed.sig,
+                signed.payload,
+                secs(now)
+            ],
+        )
+        .map_err(write)?;
+    }
+    for held in redemptions {
+        let node = held.redemption().object().node_id();
+        let redemption = hopak_proto::signed::encode(&held.redemption().to_wire()).map_err(|source| {
+            StoreError::Encode {
+                what: "redemption",
+                source,
+            }
+        })?;
+        let record =
+            hopak_proto::signed::encode(&held.record().to_wire()).map_err(|source| StoreError::Encode {
+                what: "redemption",
+                source,
+            })?;
+        tx.execute(
+            "INSERT INTO redemption (mesh_id, node_id, redemption, record, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                mesh.as_bytes(),
+                u32::from(node),
+                redemption,
+                record,
+                secs(held.stored_at())
+            ],
+        )
+        .map_err(write)?;
+    }
     Ok(())
 }
 

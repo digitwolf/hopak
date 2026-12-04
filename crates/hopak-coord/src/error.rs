@@ -437,11 +437,229 @@ pub enum UsageError {
         /// What is wrong with it.
         why: &'static str,
     },
-    /// `init` without `--mesh-id` or `--authority-key`.
-    #[error("init needs {option}")]
+    /// A required option for a subcommand was omitted.
+    #[error("{option} is required")]
     Required {
         /// The option that is missing.
         option: &'static str,
+    },
+    /// Two mutually exclusive options were given together.
+    #[error("{first} and {second} cannot be used together")]
+    Conflict {
+        /// The first option.
+        first: &'static str,
+        /// The second option.
+        second: &'static str,
+    },
+}
+
+/// Why backing up the coordinator database failed (DESIGN.md sections 4.5 and 15.2).
+#[derive(Debug, thiserror::Error)]
+pub enum BackupError {
+    /// The source database does not exist.
+    #[error("source database {path} does not exist")]
+    MissingSource {
+        /// The missing database path.
+        path: PathBuf,
+    },
+    /// The output path has no parent directory or names an existing directory.
+    #[error("backup output path {path} is not a file path")]
+    InvalidOutput {
+        /// The output path.
+        path: PathBuf,
+    },
+    /// The path is not valid UTF-8, which `VACUUM INTO` requires.
+    #[error("backup path {path} is not UTF-8")]
+    PathNotUtf8 {
+        /// The path.
+        path: PathBuf,
+    },
+    /// Opening or querying the source database failed.
+    #[error("reading source database")]
+    Store(#[from] StoreError),
+    /// `VACUUM INTO` failed.
+    #[error("writing SQLite backup from {source_path} to {output}")]
+    Vacuum {
+        /// The source database.
+        source_path: PathBuf,
+        /// The backup output path.
+        output: PathBuf,
+        /// What SQLite reported.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// Filesystem staging, permission setting, syncing, or atomic rename failed.
+    #[error("{action} {path}")]
+    Io {
+        /// What filesystem operation failed.
+        action: &'static str,
+        /// The path involved.
+        path: PathBuf,
+        /// What the OS reported.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Why restoring the coordinator database from a cache or backup failed (DESIGN.md sections 4.5 and 15.2).
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreError {
+    /// The source file does not exist or cannot be read.
+    #[error("reading restore source {path}")]
+    Read {
+        /// The source file.
+        path: PathBuf,
+        /// What the OS reported.
+        #[source]
+        source: io::Error,
+    },
+    /// The cache file exceeds the maximum allowed size.
+    #[error("cache file {path} is {len} bytes, over the {max}-byte limit")]
+    CacheTooLong {
+        /// The cache file.
+        path: PathBuf,
+        /// The observed size in bytes.
+        len: u64,
+        /// The maximum permitted size in bytes.
+        max: usize,
+    },
+    /// The file does not begin with the `hpkcache` magic bytes.
+    #[error("{path} is not a hopak cache file")]
+    NotACache {
+        /// The file path.
+        path: PathBuf,
+    },
+    /// The cache file uses an unsupported format version.
+    #[error("cache file {path} has format version {got}, expected {known}")]
+    UnknownCacheVersion {
+        /// The cache file.
+        path: PathBuf,
+        /// The version byte found.
+        got: u8,
+        /// The version this build supports.
+        known: u8,
+    },
+    /// The cache file's length does not match its header.
+    #[error("cache file {path} has {got} bytes, header states {expected}")]
+    CacheLength {
+        /// The cache file.
+        path: PathBuf,
+        /// The expected total length.
+        expected: usize,
+        /// The actual length.
+        got: usize,
+    },
+    /// The cache file's SHA-256 checksum does not match its content.
+    #[error("cache file {path} failed its SHA-256 checksum")]
+    CacheChecksum {
+        /// The cache file.
+        path: PathBuf,
+    },
+    /// The cache content could not be decoded as a `hopak.v1.Update`.
+    #[error("decoding cache content of {path}")]
+    CacheDecode {
+        /// The cache file.
+        path: PathBuf,
+        /// What prost reported.
+        #[source]
+        source: prost::DecodeError,
+    },
+    /// A cache object could not be encoded.
+    #[error("cache state of {len} bytes exceeds the {max}-byte limit")]
+    CacheEncodeTooLong {
+        /// The encoded length.
+        len: usize,
+        /// The maximum permitted size.
+        max: usize,
+    },
+    /// Restoring from cache requires a trusted mesh id and authority key (either on the command line or
+    /// from an existing database's `mesh` row).
+    #[error("cannot restore from cache without a trusted --mesh-id and --authority-key")]
+    MissingAnchor,
+    /// The supplied authority key is not a valid canonical signing key.
+    #[error("invalid authority key")]
+    InvalidKey {
+        /// Why the key was rejected.
+        #[source]
+        source: hopak_trust::KeyError,
+    },
+    /// The cache contained one or more unverified or tampered signed objects.
+    #[error("cache file {path} contains {rejected} unverified object(s): {first_reason}")]
+    TamperedCache {
+        /// The cache file.
+        path: PathBuf,
+        /// Total rejected objects.
+        rejected: u64,
+        /// Reason for the first rejection.
+        first_reason: String,
+    },
+    /// The cache verified with no roster at all.
+    #[error("cache file {path} holds no verified roster")]
+    EmptyCache {
+        /// The cache file.
+        path: PathBuf,
+    },
+    /// The backup database does not exist.
+    #[error("backup database {path} does not exist")]
+    MissingBackup {
+        /// The backup file.
+        path: PathBuf,
+    },
+    /// The backup database has schema 0 (not a Hopak coordinator database).
+    #[error("backup database {path} has schema 0 and holds no coordinator tables")]
+    EmptyBackupSchema {
+        /// The backup file.
+        path: PathBuf,
+    },
+    /// The backup database holds no mesh row.
+    #[error("backup database {path} holds no mesh")]
+    NoMeshInBackup {
+        /// The backup file.
+        path: PathBuf,
+    },
+    /// The backup's mesh id does not match the expected mesh id.
+    #[error("backup {path} belongs to mesh {found}, expected {expected}")]
+    MeshMismatch {
+        /// The backup file.
+        path: PathBuf,
+        /// The mesh in the backup.
+        found: MeshId,
+        /// The expected mesh.
+        expected: MeshId,
+    },
+    /// The backup's anchor does not match the expected authority key.
+    #[error("backup {path} uses a different anchor than requested")]
+    AnchorMismatch {
+        /// The backup file.
+        path: PathBuf,
+    },
+    /// The backup held roster rows, none of which verified against the anchor.
+    #[error("backup {path} holds no verified roster ({rejected} rejected)")]
+    NoVerifiedRoster {
+        /// The backup file.
+        path: PathBuf,
+        /// How many roster rows failed verification.
+        rejected: u64,
+    },
+    /// The target database path has no parent directory or names a directory.
+    #[error("target database path {path} is not a file path")]
+    InvalidTarget {
+        /// The target path.
+        path: PathBuf,
+    },
+    /// Reading or writing SQLite failed.
+    #[error("database operation failed during restore")]
+    Store(#[from] StoreError),
+    /// Filesystem staging, permission setting, syncing, or atomic rename failed.
+    #[error("{action} {path}")]
+    Io {
+        /// What filesystem operation failed.
+        action: &'static str,
+        /// The path involved.
+        path: PathBuf,
+        /// What the OS reported.
+        #[source]
+        source: io::Error,
     },
 }
 
@@ -483,5 +701,7 @@ const _: () = {
     is_error::<ListenError>();
     is_error::<NotifyError>();
     is_error::<UsageError>();
+    is_error::<BackupError>();
+    is_error::<RestoreError>();
     is_error::<RunError>();
 };

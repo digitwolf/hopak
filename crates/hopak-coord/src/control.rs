@@ -105,6 +105,7 @@ use tokio::time::Instant;
 
 use crate::error::{Refusal, ServiceError, SessionError, chain};
 use crate::listen::SHUTDOWN_GRACE;
+use crate::metrics::SessionKind;
 use crate::service::StoreService;
 use crate::session::{self, notice, service_notice};
 use crate::snapshot::{Held, Snapshot};
@@ -764,6 +765,7 @@ where
         limits,
         mut stop,
     } = ctx;
+    let _session_guard = store.metrics().enter_session(SessionKind::Control);
     let (mut reader, writer) = tokio::io::split(stream);
     let mut session = Session {
         writer,

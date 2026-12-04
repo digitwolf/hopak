@@ -71,6 +71,21 @@ pub struct HeldRedemption {
 }
 
 impl HeldRedemption {
+    /// Constructs a held redemption from objects that were already verified through `hopak-trust`.
+    pub(crate) fn from_verified(
+        redemption: Verified<Redemption>,
+        record: Verified<NodeRecord>,
+        stored_at: WallTime,
+        confirmed: bool,
+    ) -> Self {
+        Self {
+            redemption,
+            record,
+            stored_at,
+            confirmed,
+        }
+    }
+
     /// The redemption, signed by the invite's credential key.
     #[inline]
     pub fn redemption(&self) -> &Verified<Redemption> {
@@ -409,7 +424,7 @@ pub(crate) fn write_settled(
 
 /// Why a stored redemption row was not taken back.
 #[derive(Debug, thiserror::Error)]
-enum RowFault {
+pub(crate) enum RowFault {
     /// The row's node id is none.
     #[error("the row names node id {got}, which is out of range")]
     NodeId {
@@ -433,14 +448,15 @@ pub(crate) type Credentials = BTreeMap<(NodeId, KeyId), SigPublicKey>;
 
 /// The redemptions of the rows, each verified again under `credentials` and marked confirmed if the roster
 /// in force confirms it (see the module documentation). A row that does not verify is logged, audited and
-/// deleted inside the caller's transaction.
+/// deleted inside the caller's transaction. Returns the verified redemptions and how many rows were
+/// rejected.
 pub(crate) fn load(
     tx: &Transaction<'_>,
     path: &Path,
     state: &TrustState,
     credentials: &Credentials,
     now: WallTime,
-) -> Result<BTreeMap<NodeId, HeldRedemption>, StoreError> {
+) -> Result<(BTreeMap<NodeId, HeldRedemption>, u64), StoreError> {
     let mesh = state.mesh_id();
     let read_failed = |source| StoreError::Read {
         path: path.to_owned(),
@@ -461,6 +477,7 @@ pub(crate) fn load(
         rows.collect::<Result<_, _>>().map_err(read_failed)?
     };
     let mut held = BTreeMap::new();
+    let mut rejected = 0_u64;
     for (node_id, redemption, record, stored_at) in rows {
         let stored_at = WallTime::from(u64::try_from(stored_at).unwrap_or(0));
         match reverify(mesh, credentials, node_id, &redemption, &record) {
@@ -479,6 +496,7 @@ pub(crate) fn load(
                 );
             }
             Err(fault) => {
+                rejected = rejected.saturating_add(1);
                 let reason = chain(&fault).to_string();
                 tracing::warn!(node_id, error = %reason, "stored redemption rejected and deleted");
                 tx.execute(
@@ -494,12 +512,12 @@ pub(crate) fn load(
             }
         }
     }
-    Ok(held)
+    Ok((held, rejected))
 }
 
 /// One stored redemption, verified again: the redemption under the credential key of the invite that a
 /// roster the store took lists for its node, the record under the identity key it presents.
-fn reverify(
+pub(crate) fn reverify(
     mesh: MeshId,
     credentials: &Credentials,
     node_id: i64,
@@ -587,8 +605,8 @@ fn audit_row(
             reason
         ],
     )
-    .map(drop)
-    .map_err(|source| write_failed(path, source))
+    .map_err(|source| write_failed(path, source))?;
+    crate::store::trim_audit(tx, path, mesh)
 }
 
 /// A roster the store took, as it was stored, with the invites it lists: one entry of the history that

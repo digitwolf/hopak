@@ -4,6 +4,9 @@
 //! hopak-coord [--state-dir DIR] [--runtime-dir DIR] [--admin-group NAME | --admin-group none]
 //!              [--agent-uid UID] [--log-level LEVEL]
 //! hopak-coord init --mesh-id HEX --authority-key KEY [--state-dir DIR] [--log-level LEVEL]
+//! hopak-coord backup --output FILE [--state-dir DIR] [--log-level LEVEL]
+//! hopak-coord restore (--from-cache FILE | --from-backup FILE) [--mesh-id HEX]
+//!                     [--authority-key KEY] [--state-dir DIR] [--log-level LEVEL]
 //! ```
 //!
 //! Without a command the daemon runs. `init` records the mesh and the authority key that its first roster
@@ -41,6 +44,10 @@ pub const USAGE: &str = "\
 usage: hopak-coord [--state-dir DIR] [--runtime-dir DIR] [--admin-group NAME|none]
                     [--agent-uid UID] [--log-level error|warn|info|debug|trace]
        hopak-coord init --mesh-id HEX --authority-key Ed25519:HEX [--state-dir DIR]
+       hopak-coord backup --output FILE [--state-dir DIR] [--log-level LEVEL]
+       hopak-coord restore (--from-cache FILE | --from-backup FILE)
+                    [--mesh-id HEX] [--authority-key Ed25519:HEX] [--state-dir DIR]
+                    [--log-level LEVEL]
        hopak-coord --help | --version
 ";
 
@@ -76,10 +83,49 @@ pub enum Command {
     Run(RunConfig),
     /// Record the mesh and its anchor in the database.
     Init(InitConfig),
+    /// Write an atomic `VACUUM INTO` snapshot of the database.
+    Backup(BackupConfig),
+    /// Verify and rebuild the database from an agent cache or a backup database.
+    Restore(RestoreConfig),
     /// Print the usage text.
     Help,
     /// Print the version.
     Version,
+}
+
+/// The settings of `backup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupConfig {
+    /// The source coordinator database file.
+    pub db: PathBuf,
+    /// Where to write the mode-`0600` atomic backup snapshot.
+    pub output: PathBuf,
+    /// How much is logged.
+    pub log: LogLevel,
+}
+
+/// Where `restore` reads signed state from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreSource {
+    /// An agent cache file (`hpkcache`, DESIGN.md sections 4.4 and 4.5).
+    Cache(PathBuf),
+    /// A SQLite backup created by `hopak-coord backup` (DESIGN.md section 15.2).
+    Backup(PathBuf),
+}
+
+/// The settings of `restore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreConfig {
+    /// The target coordinator database file to rebuild.
+    pub db: PathBuf,
+    /// The cache or backup file to verify and restore from.
+    pub source: RestoreSource,
+    /// Optional trusted mesh identifier (required for `--from-cache` when no existing database holds one).
+    pub mesh: Option<MeshId>,
+    /// Optional trusted anchor (required for `--from-cache` when no existing database holds one).
+    pub anchor: Option<Anchor>,
+    /// How much is logged.
+    pub log: LogLevel,
 }
 
 /// The daemon's settings.
@@ -112,44 +158,101 @@ pub struct InitConfig {
     pub log: LogLevel,
 }
 
+/// Subcommand recognized on the first argument, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subcommand {
+    Run,
+    Init,
+    Backup,
+    Restore,
+}
+
+/// Parsed raw option values before constructing the final [`Command`].
+struct ParsedOptions {
+    sub: Subcommand,
+    state_dir: PathBuf,
+    runtime_dir: PathBuf,
+    admin_group: Option<String>,
+    agent_uid: u32,
+    log: LogLevel,
+    mesh: Option<MeshId>,
+    key: Option<SigPublicKey>,
+    output: Option<PathBuf>,
+    from_cache: Option<PathBuf>,
+    from_backup: Option<PathBuf>,
+}
+
 /// Reads the arguments after the program name.
 pub fn parse(args: impl IntoIterator<Item = OsString>, env: &Environment) -> Result<Command, UsageError> {
     let mut args = args.into_iter().peekable();
-    let init = args.next_if(|arg| arg == "init").is_some();
-    let mut state_dir = first_dir(env.state_directory.as_deref()).unwrap_or_else(|| DEFAULT_STATE_DIR.into());
-    let mut runtime_dir =
-        first_dir(env.runtime_directory.as_deref()).unwrap_or_else(|| DEFAULT_RUNTIME_DIR.into());
-    let mut admin_group = Some(ADMIN_GROUP.to_owned());
-    let mut agent_uid = 0_u32;
-    let mut log = LogLevel::default();
-    let mut mesh = None;
-    let mut key = None;
+    let sub = match args.peek().and_then(|arg| arg.to_str()) {
+        Some("init") => {
+            let _ = args.next();
+            Subcommand::Init
+        }
+        Some("backup") => {
+            let _ = args.next();
+            Subcommand::Backup
+        }
+        Some("restore") => {
+            let _ = args.next();
+            Subcommand::Restore
+        }
+        _ => Subcommand::Run,
+    };
+    let mut opts = ParsedOptions {
+        sub,
+        state_dir: first_dir(env.state_directory.as_deref()).unwrap_or_else(|| DEFAULT_STATE_DIR.into()),
+        runtime_dir: first_dir(env.runtime_directory.as_deref())
+            .unwrap_or_else(|| DEFAULT_RUNTIME_DIR.into()),
+        admin_group: Some(ADMIN_GROUP.to_owned()),
+        agent_uid: 0,
+        log: LogLevel::default(),
+        mesh: None,
+        key: None,
+        output: None,
+        from_cache: None,
+        from_backup: None,
+    };
     while let Some(arg) = args.next() {
         let mut value = |option: &'static str| args.next().ok_or(UsageError::Missing { option });
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Command::Help),
             Some("--version" | "-V") => return Ok(Command::Version),
-            Some("--state-dir") => state_dir = value("--state-dir")?.into(),
-            Some("--runtime-dir") if !init => runtime_dir = value("--runtime-dir")?.into(),
-            Some("--admin-group") if !init => {
-                let group = text("--admin-group", value("--admin-group")?)?;
-                admin_group = (group != "none").then_some(group);
+            Some("--state-dir") => opts.state_dir = value("--state-dir")?.into(),
+            Some("--runtime-dir") if sub == Subcommand::Run => {
+                opts.runtime_dir = value("--runtime-dir")?.into();
             }
-            Some("--agent-uid") if !init => {
+            Some("--admin-group") if sub == Subcommand::Run => {
+                let group = text("--admin-group", value("--admin-group")?)?;
+                opts.admin_group = (group != "none").then_some(group);
+            }
+            Some("--agent-uid") if sub == Subcommand::Run => {
                 let uid = text("--agent-uid", value("--agent-uid")?)?;
-                agent_uid = uid.parse().map_err(|_syntax| UsageError::Value {
+                opts.agent_uid = uid.parse().map_err(|_syntax| UsageError::Value {
                     option: "--agent-uid",
                     value: uid,
                     why: "not a uid",
                 })?;
             }
-            Some("--log-level") => log = log_level(text("--log-level", value("--log-level")?)?)?,
-            Some("--mesh-id") if init => mesh = Some(mesh_id(&text("--mesh-id", value("--mesh-id")?)?)?),
-            Some("--authority-key") if init => {
-                key = Some(authority_key(&text(
+            Some("--log-level") => opts.log = log_level(text("--log-level", value("--log-level")?)?)?,
+            Some("--mesh-id") if matches!(sub, Subcommand::Init | Subcommand::Restore) => {
+                opts.mesh = Some(mesh_id(&text("--mesh-id", value("--mesh-id")?)?)?);
+            }
+            Some("--authority-key") if matches!(sub, Subcommand::Init | Subcommand::Restore) => {
+                opts.key = Some(authority_key(&text(
                     "--authority-key",
                     value("--authority-key")?,
                 )?)?);
+            }
+            Some("--output") if sub == Subcommand::Backup => {
+                opts.output = Some(PathBuf::from(value("--output")?));
+            }
+            Some("--from-cache") if sub == Subcommand::Restore => {
+                opts.from_cache = Some(PathBuf::from(value("--from-cache")?));
+            }
+            Some("--from-backup") if sub == Subcommand::Restore => {
+                opts.from_backup = Some(PathBuf::from(value("--from-backup")?));
             }
             _ => {
                 return Err(UsageError::Unknown {
@@ -158,27 +261,66 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, env: &Environment) -> Res
             }
         }
     }
-    let db = state_dir.join(DB_FILE);
-    if init {
-        let mesh = mesh.ok_or(UsageError::Required { option: "--mesh-id" })?;
-        let key = key.ok_or(UsageError::Required {
-            option: "--authority-key",
-        })?;
-        return Ok(Command::Init(InitConfig {
+    build_command(opts)
+}
+
+/// Validates required subcommand options and constructs the final [`Command`].
+fn build_command(opts: ParsedOptions) -> Result<Command, UsageError> {
+    let db = opts.state_dir.join(DB_FILE);
+    match opts.sub {
+        Subcommand::Init => {
+            let mesh = opts.mesh.ok_or(UsageError::Required { option: "--mesh-id" })?;
+            let key = opts.key.ok_or(UsageError::Required {
+                option: "--authority-key",
+            })?;
+            Ok(Command::Init(InitConfig {
+                db,
+                mesh,
+                anchor: Anchor::AuthorityKey { key },
+                log: opts.log,
+            }))
+        }
+        Subcommand::Backup => {
+            let output = opts.output.ok_or(UsageError::Required { option: "--output" })?;
+            Ok(Command::Backup(BackupConfig {
+                db,
+                output,
+                log: opts.log,
+            }))
+        }
+        Subcommand::Restore => {
+            let source = match (opts.from_cache, opts.from_backup) {
+                (Some(_), Some(_)) => {
+                    return Err(UsageError::Conflict {
+                        first: "--from-cache",
+                        second: "--from-backup",
+                    });
+                }
+                (Some(path), None) => RestoreSource::Cache(path),
+                (None, Some(path)) => RestoreSource::Backup(path),
+                (None, None) => {
+                    return Err(UsageError::Required {
+                        option: "--from-cache or --from-backup",
+                    });
+                }
+            };
+            Ok(Command::Restore(RestoreConfig {
+                db,
+                source,
+                mesh: opts.mesh,
+                anchor: opts.key.map(|key| Anchor::AuthorityKey { key }),
+                log: opts.log,
+            }))
+        }
+        Subcommand::Run => Ok(Command::Run(RunConfig {
             db,
-            mesh,
-            anchor: Anchor::AuthorityKey { key },
-            log,
-        }));
+            admin_socket: opts.runtime_dir.join(ADMIN_SOCKET),
+            agent_socket: opts.runtime_dir.join(AGENT_SOCKET),
+            admin_group: opts.admin_group,
+            agent_uid: opts.agent_uid,
+            log: opts.log,
+        })),
     }
-    Ok(Command::Run(RunConfig {
-        db,
-        admin_socket: runtime_dir.join(ADMIN_SOCKET),
-        agent_socket: runtime_dir.join(AGENT_SOCKET),
-        admin_group,
-        agent_uid,
-        log,
-    }))
 }
 
 /// The gid of the group `name` in the text of `/etc/group`, which the package's sysusers.d entry writes
@@ -382,5 +524,94 @@ mod tests {
         assert_eq!(group_id("hopak-coord", etc_group), Some(972));
         assert_eq!(group_id("wheel", etc_group), None);
         assert_eq!(group_id("broken", etc_group), None);
+    }
+
+    #[test]
+    fn backup_and_restore_subcommands_parse_and_validate_options() {
+        let env = Environment::default();
+        let parsed = parse(
+            args(&[
+                "backup",
+                "--output",
+                "/tmp/out.db",
+                "--state-dir",
+                "/s",
+                "--log-level",
+                "debug",
+            ]),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Command::Backup(BackupConfig {
+                db: PathBuf::from("/s/coord.db"),
+                output: PathBuf::from("/tmp/out.db"),
+                log: LogLevel::Debug,
+            })
+        );
+        assert_eq!(
+            parse(args(&["backup"]), &env),
+            Err(UsageError::Required { option: "--output" })
+        );
+        assert!(matches!(
+            parse(args(&["backup", "--output", "/tmp/x", "--agent-uid", "0"]), &env),
+            Err(UsageError::Unknown { .. })
+        ));
+
+        let key = SigPublicKey::ed25519([0xCD; 32]);
+        let mesh = "22".repeat(32);
+        let parsed = parse(
+            args(&[
+                "restore",
+                "--from-cache",
+                "/tmp/cache.bin",
+                "--mesh-id",
+                &mesh,
+                "--authority-key",
+                &key.to_string(),
+                "--state-dir",
+                "/s",
+            ]),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Command::Restore(RestoreConfig {
+                db: PathBuf::from("/s/coord.db"),
+                source: RestoreSource::Cache(PathBuf::from("/tmp/cache.bin")),
+                mesh: Some(MeshId::from_bytes([0x22; 32])),
+                anchor: Some(Anchor::AuthorityKey { key }),
+                log: LogLevel::Info,
+            })
+        );
+
+        let parsed = parse(args(&["restore", "--from-backup", "/tmp/bak.db"]), &env).unwrap();
+        assert_eq!(
+            parsed,
+            Command::Restore(RestoreConfig {
+                db: PathBuf::from("/var/lib/hopak-coord/coord.db"),
+                source: RestoreSource::Backup(PathBuf::from("/tmp/bak.db")),
+                mesh: None,
+                anchor: None,
+                log: LogLevel::Info,
+            })
+        );
+
+        assert_eq!(
+            parse(
+                args(&["restore", "--from-cache", "/tmp/a", "--from-backup", "/tmp/b",]),
+                &env,
+            ),
+            Err(UsageError::Conflict {
+                first: "--from-cache",
+                second: "--from-backup",
+            })
+        );
+        assert!(matches!(
+            parse(args(&["restore"]), &env),
+            Err(UsageError::Required { .. })
+        ));
     }
 }

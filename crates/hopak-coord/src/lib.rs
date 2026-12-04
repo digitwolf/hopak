@@ -5,15 +5,20 @@
 //! availability and for nothing else (section 2.2): what it serves is only what `hopak-trust` verified,
 //! and a row of its own database counts for nothing until it verifies again.
 //!
-//! This is the coordinator of milestones 1 and 2 (section 16.2): the store of section 4.5, the admin socket
-//! and the agent socket of section 11.1, the distribution of section 4.3 to their clients, and the TCP
-//! control stream of section 4.2 to members and newcomers, on the listener the agent hands over, with the
-//! redemptions of section 3.4. `backup` and `restore --from-cache` are milestone 5.
+//! This is the coordinator of milestones 1, 2, and 5 (section 16.2): the store of section 4.5, the admin
+//! socket and the agent socket of section 11.1, the distribution of section 4.3 to their clients, the TCP
+//! control stream of section 4.2 to members and newcomers on the listener the agent hands over with the
+//! redemptions of section 3.4, atomic `VACUUM INTO` backups and verified restores from cache or backup
+//! (sections 4.5 and 15.2), bounded deduplicated audit retention (ISSUES #28), and lock-free Prometheus
+//! metrics (section 15.5, ISSUES #80).
 //!
 //! | Need | Use |
 //! |---|---|
 //! | Open the database, migrating it if it is older | [`Store::open`] |
 //! | Record the mesh and the key its first roster is judged by | [`Store::init_mesh`] |
+//! | Back up or restore the database | [`backup::backup_file`], [`backup::restore_from_cache`] |
+//! | Restore from a SQLite backup | [`backup::restore_from_backup`] |
+//! | Observe timings, sessions and rejections | [`CoordMetrics`], [`metrics::StoreOp`] |
 //! | Judge and store a roster | [`Store::submit_roster`] |
 //! | Judge and store a node record | [`Store::publish_record`] |
 //! | Judge and store a freshness statement | [`Store::publish_freshness`] |
@@ -59,24 +64,29 @@
 mod error;
 mod notify;
 mod service;
+mod sha256;
 mod snapshot;
 mod store;
 
+pub mod backup;
 pub mod config;
 pub mod control;
 pub mod daemon;
 pub mod handover;
 pub mod listen;
+pub mod metrics;
 pub mod session;
 
+pub use backup::{BackupReport, RestoreReport};
 pub use error::{
-    ListenError, ListenerRefusal, NotifyError, Refusal, RunError, ServiceError, SessionError, StoreError,
-    UsageError, chain,
+    BackupError, ListenError, ListenerRefusal, NotifyError, Refusal, RestoreError, RunError, ServiceError,
+    SessionError, StoreError, UsageError, chain,
 };
+pub use metrics::CoordMetrics;
 pub use notify::{Notifier, READY, STOPPING};
 pub use service::{Clock, REQUEST_QUEUE, SWEEP_INTERVAL, StoreOwner, StoreService, system_clock};
 pub use snapshot::{Difference, Held, Snapshot};
 pub use store::{
-    EnrolVerdict, FreshnessVerdict, HeldRedemption, Origin, REDEMPTION_HOLD, RecordFate, RecordVerdict,
-    Rejected, RosterVerdict, SCHEMA_VERSION, Settlement, Store,
+    EnrolVerdict, FreshnessVerdict, HeldRedemption, MAX_AUDIT_ROWS, Origin, REDEMPTION_HOLD, RecordFate,
+    RecordVerdict, Rejected, RosterVerdict, SCHEMA_VERSION, Settlement, Store,
 };

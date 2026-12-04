@@ -14,7 +14,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::error::StoreError;
 
 /// The schema this version writes and the newest it reads.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Migration `n + 1` is `MIGRATIONS[n]`: it takes a database from schema `n` to schema `n + 1`.
 ///
@@ -23,7 +23,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// numbers. Signed objects are stored as their envelope fields, the payload exactly as it was received; the
 /// table names the kind. Nothing read back from these tables is believed: every object is verified again
 /// when the store is opened.
-const MIGRATIONS: [&str; 1] = [r"
+const MIGRATIONS: [&str; 2] = [
+    r"
 CREATE TABLE mesh (
     mesh_id BLOB PRIMARY KEY NOT NULL,
     anchor_kind INTEGER NOT NULL,
@@ -91,7 +92,16 @@ CREATE TABLE audit (
     reason TEXT NOT NULL,
     object BLOB
 ) STRICT;
-"];
+",
+    // Schema 2 (ISSUES #28): record the SHA-256 of an audited forged row's envelope so restarts do not
+    // append duplicate audit rows, and index `audit` by `(mesh_id, id)` for bounded retention.
+    r"
+ALTER TABLE roster ADD COLUMN audited_hash BLOB;
+ALTER TABLE record ADD COLUMN audited_hash BLOB;
+ALTER TABLE freshness ADD COLUMN audited_hash BLOB;
+CREATE INDEX audit_by_mesh_id ON audit (mesh_id, id);
+",
+];
 
 const _: () = assert!(
     MIGRATIONS.len() == SCHEMA_VERSION as usize,

@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::control::MAX_CONTROL_SESSIONS;
 use crate::error::{ServiceError, chain};
 use crate::listen::MAX_LOCAL_SESSIONS;
+use crate::metrics::{CoordMetrics, StoreOp};
 use crate::snapshot::Snapshot;
 use crate::store::{EnrolVerdict, FreshnessVerdict, Origin, RecordVerdict, RosterVerdict, Store};
 
@@ -105,6 +106,13 @@ pub fn system_clock() -> WallTime {
     WallTime::from(since.map_or(0, |since| since.as_secs()))
 }
 
+/// One queued request with its enqueue timestamp so queue wait can be measured (ISSUES #80).
+#[derive(Debug)]
+struct QueuedRequest {
+    enqueued: tokio::time::Instant,
+    request: Request,
+}
+
 /// One request to the store, with the channel its verdict goes back on.
 #[derive(Debug)]
 enum Request {
@@ -137,9 +145,19 @@ enum Request {
 }
 
 impl Request {
-    /// Runs the request on the store. The verdict goes back to the requester when the owner sends the
-    /// [`Answer`], after it has published the snapshot that holds what the request changed.
-    fn run(self, store: &mut Store, now: WallTime) -> Answer {
+    /// The metric operation label for this request.
+    const fn op(&self) -> StoreOp {
+        match self {
+            Self::Roster { .. } => StoreOp::Roster,
+            Self::Record { .. } => StoreOp::Record,
+            Self::Freshness { .. } => StoreOp::Freshness,
+            Self::Init { .. } => StoreOp::Init,
+            Self::Enrol { .. } => StoreOp::Enrol,
+        }
+    }
+
+    /// Runs the request on the store. Returns the [`Answer`] and whether the store returned an error.
+    fn run(self, store: &mut Store, now: WallTime) -> (Answer, bool) {
         match self {
             Self::Roster {
                 signed,
@@ -147,7 +165,8 @@ impl Request {
                 reply,
             } => {
                 let verdict = store.submit_roster(signed, origin, now);
-                Answer::Roster(reply, verdict.map_err(ServiceError::from))
+                let failed = verdict.is_err();
+                (Answer::Roster(reply, verdict.map_err(ServiceError::from)), failed)
             }
             Self::Record {
                 signed,
@@ -155,7 +174,8 @@ impl Request {
                 reply,
             } => {
                 let verdict = store.publish_record(signed, origin, now);
-                Answer::Record(reply, verdict.map_err(ServiceError::from))
+                let failed = verdict.is_err();
+                (Answer::Record(reply, verdict.map_err(ServiceError::from)), failed)
             }
             Self::Freshness {
                 signed,
@@ -163,11 +183,16 @@ impl Request {
                 reply,
             } => {
                 let verdict = store.publish_freshness(signed, origin, now);
-                Answer::Freshness(reply, verdict.map_err(ServiceError::from))
+                let failed = verdict.is_err();
+                (
+                    Answer::Freshness(reply, verdict.map_err(ServiceError::from)),
+                    failed,
+                )
             }
             Self::Init { mesh, anchor, reply } => {
                 let done = store.init_mesh(mesh, anchor, now);
-                Answer::Init(reply, done.map_err(ServiceError::from))
+                let failed = done.is_err();
+                (Answer::Init(reply, done.map_err(ServiceError::from)), failed)
             }
             Self::Enrol {
                 invite,
@@ -176,7 +201,8 @@ impl Request {
                 reply,
             } => {
                 let verdict = store.enrol(invite, redemption, record, now);
-                Answer::Enrol(reply, verdict.map_err(ServiceError::from))
+                let failed = verdict.is_err();
+                (Answer::Enrol(reply, verdict.map_err(ServiceError::from)), failed)
             }
         }
     }
@@ -223,8 +249,9 @@ impl Answer {
 /// The handle through which sessions reach the store. Cloning it is cheap.
 #[derive(Debug, Clone)]
 pub struct StoreService {
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<QueuedRequest>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
+    metrics: Arc<CoordMetrics>,
     timeout: Duration,
     clock: Clock,
 }
@@ -234,8 +261,9 @@ pub struct StoreService {
 #[derive(Debug)]
 pub struct StoreOwner {
     store: Store,
-    requests: mpsc::Receiver<Request>,
+    requests: mpsc::Receiver<QueuedRequest>,
     snapshots: watch::Sender<Arc<Snapshot>>,
+    metrics: Arc<CoordMetrics>,
     clock: Clock,
 }
 
@@ -243,12 +271,24 @@ impl StoreService {
     /// The handle and the owner of `store`, on the wall clock `clock`: a [`Clock`] or a plain function that
     /// reads one. Every request waits at most `timeout` for its verdict.
     pub fn new(store: Store, clock: impl Into<Clock>, timeout: Duration) -> (Self, StoreOwner) {
+        Self::new_with_metrics(store, clock, timeout, Arc::new(CoordMetrics::new()))
+    }
+
+    /// Like [`Self::new`], attaching a caller-owned [`CoordMetrics`] registry.
+    pub fn new_with_metrics(
+        store: Store,
+        clock: impl Into<Clock>,
+        timeout: Duration,
+        metrics: Arc<CoordMetrics>,
+    ) -> (Self, StoreOwner) {
         let clock = clock.into();
+        metrics.update_store_state(&store);
         let (requests, inbox) = mpsc::channel(REQUEST_QUEUE);
         let (snapshots, watching) = watch::channel(Arc::new(snapshot_of(&store)));
         let service = Self {
             requests,
             snapshots: watching,
+            metrics: Arc::clone(&metrics),
             timeout,
             clock: clock.clone(),
         };
@@ -256,9 +296,15 @@ impl StoreService {
             store,
             requests: inbox,
             snapshots,
+            metrics,
             clock,
         };
         (service, owner)
+    }
+
+    /// The shared coordinator metrics updated by the store owner and active sessions.
+    pub fn metrics(&self) -> &Arc<CoordMetrics> {
+        &self.metrics
     }
 
     /// The wall-clock time by the store's clock: the `server_time` of an `Update`.
@@ -366,7 +412,11 @@ impl StoreService {
         request: Request,
         verdict: oneshot::Receiver<Result<T, ServiceError>>,
     ) -> Result<T, ServiceError> {
-        self.requests.try_send(request).map_err(|error| match error {
+        let queued = QueuedRequest {
+            enqueued: tokio::time::Instant::now(),
+            request,
+        };
+        self.requests.try_send(queued).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => ServiceError::Busy,
             mpsc::error::TrySendError::Closed(_) => ServiceError::Stopped,
         })?;
@@ -387,6 +437,7 @@ impl StoreOwner {
             mut store,
             mut requests,
             snapshots,
+            metrics,
             clock,
         } = self;
         // A sweep that failed waits this long before the next try, so a store that cannot be written is
@@ -407,22 +458,46 @@ impl StoreOwner {
             };
             // The queue is looked at on every turn, also when a sweep is due: a request that waits is taken
             // first.
-            let request = match tokio::time::timeout(wait, requests.recv()).await {
-                Ok(Some(request)) => Some(request),
+            let queued = match tokio::time::timeout(wait, requests.recv()).await {
+                Ok(Some(queued)) => Some(queued),
                 Ok(None) => break,
                 Err(_) => None,
             };
+            let dequeued = tokio::time::Instant::now();
+            let (request, op) = match queued {
+                Some(queued) => {
+                    metrics.record_queue_wait(dequeued.saturating_duration_since(queued.enqueued));
+                    let op = queued.request.op();
+                    (Some(queued.request), Some(op))
+                }
+                None => (None, None),
+            };
             let before = store.revision();
             let now = clock.now();
-            let sweep_now = store.sweep_due(now) && tokio::time::Instant::now() >= sweep_after;
-            let (returned, answer, swept) = tokio::task::spawn_blocking(move || {
-                let answer = request.map(|request| request.run(&mut store, now));
+            let sweep_now = store.sweep_due(now) && dequeued >= sweep_after;
+            let tx_started = tokio::time::Instant::now();
+            let (returned, answer, tx_failed, swept) = tokio::task::spawn_blocking(move || {
+                let (answer, tx_failed) = match request {
+                    Some(request) => {
+                        let (answer, failed) = request.run(&mut store, now);
+                        (Some(answer), failed)
+                    }
+                    None => (None, false),
+                };
                 let swept = !sweep_now || sweep(&mut store, now);
-                (store, answer, swept)
+                (store, answer, tx_failed, swept)
             })
             .await
             .map_err(|source| ServiceError::Lost { source })?;
+            let tx_elapsed = tokio::time::Instant::now().saturating_duration_since(tx_started);
             store = returned;
+            if let Some(op) = op {
+                metrics.record_tx(op, tx_elapsed, tx_failed);
+            }
+            if sweep_now {
+                metrics.record_tx(StoreOp::Sweep, tx_elapsed, !swept);
+            }
+            metrics.update_store_state(&store);
             if !swept {
                 sweep_after = tokio::time::Instant::now() + SWEEP_INTERVAL;
             }
@@ -430,6 +505,7 @@ impl StoreOwner {
             // what the coordinator serves from then on.
             if store.revision() != before {
                 snapshots.send_replace(Arc::new(snapshot_of(&store)));
+                metrics.record_snapshot_publish();
             }
             if let Some(answer) = answer {
                 answer.send();

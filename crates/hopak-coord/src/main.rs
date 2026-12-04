@@ -9,7 +9,10 @@ use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use hopak_coord::config::{self, Command, Environment, InitConfig, LogLevel, RunConfig};
+use hopak_coord::backup;
+use hopak_coord::config::{
+    self, BackupConfig, Command, Environment, InitConfig, LogLevel, RestoreConfig, RestoreSource, RunConfig,
+};
 use hopak_coord::daemon::{self, Daemon, REQUEST_TIMEOUT};
 use hopak_coord::listen::{ADMIN_MODE, AGENT_MODE, MAX_LOCAL_SESSIONS, Peer, SocketSpec};
 use hopak_coord::session::{SessionLimits, Socket};
@@ -50,6 +53,14 @@ fn main() -> ExitCode {
             install_logging(init.log);
             run_init(&init)
         }
+        Command::Backup(backup_cfg) => {
+            install_logging(backup_cfg.log);
+            run_backup(&backup_cfg)
+        }
+        Command::Restore(restore_cfg) => {
+            install_logging(restore_cfg.log);
+            run_restore(&restore_cfg)
+        }
         Command::Run(run) => {
             install_logging(run.log);
             run_daemon(run)
@@ -88,6 +99,73 @@ fn run_init(init: &InitConfig) -> ExitCode {
         }
         Err(error) => {
             tracing::error!(error = %chain(&error), "init failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `hopak-coord backup --output <path>`: writes an atomic `VACUUM INTO` snapshot with mode `0600`.
+fn run_backup(cfg: &BackupConfig) -> ExitCode {
+    match backup::backup_file(&cfg.db, &cfg.output) {
+        Ok(report) => {
+            tracing::info!(
+                source = %cfg.db.display(),
+                output = %report.output.display(),
+                bytes = report.bytes,
+                mesh = ?report.mesh,
+                serial = ?report.serial,
+                "backup created"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            tracing::error!(error = %chain(&error), "backup failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `hopak-coord restore (--from-cache | --from-backup)`: verifies signed objects and rebuilds the database.
+fn run_restore(cfg: &RestoreConfig) -> ExitCode {
+    let now = system_clock();
+    let result = match &cfg.source {
+        RestoreSource::Cache(path) => backup::restore_from_cache(path, &cfg.db, cfg.mesh, cfg.anchor, now),
+        RestoreSource::Backup(path) => backup::restore_from_backup(path, &cfg.db, cfg.mesh, cfg.anchor, now),
+    };
+    match result {
+        Ok(report) => {
+            tracing::info!(
+                target = %report.target.display(),
+                mesh = %report.mesh,
+                serial = ?report.serial,
+                issued_at = ?report.issued_at,
+                rosters = report.rosters,
+                records = report.records,
+                freshness = report.freshness,
+                redemptions = report.redemptions,
+                rejected = ?report.rejected,
+                "coordinator database restored"
+            );
+            // DESIGN.md section 15.2: print serial and date of the restored roster and warn that later
+            // changes (including revocations) exist only on other nodes until peers reconnect.
+            let serial_text = report
+                .serial
+                .map_or_else(|| "none".to_owned(), |s| s.get().to_string());
+            let issued_text = report
+                .issued_at
+                .map_or_else(|| "unknown".to_owned(), |t| format!("unix:{}", t.as_secs()));
+            let _best_effort = writeln!(
+                std::io::stdout(),
+                "restored mesh {} (roster serial {}, issued {}); warning: later changes, revocations \
+                 included, exist only on other nodes and will return as peers reconnect",
+                report.mesh,
+                serial_text,
+                issued_text
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            tracing::error!(error = %chain(&error), "restore failed");
             ExitCode::FAILURE
         }
     }

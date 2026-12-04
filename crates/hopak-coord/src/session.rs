@@ -61,6 +61,7 @@ use tokio::sync::watch;
 
 use crate::error::{ListenerRefusal, ServiceError, SessionError, StoreError, chain};
 use crate::handover::{self, Carried, Expected, ListenerSlot, Received};
+use crate::metrics::SessionKind;
 use crate::service::StoreService;
 use crate::snapshot::{Held, Snapshot};
 use crate::store::{Origin, RecordVerdict, RosterVerdict};
@@ -217,6 +218,10 @@ where
     R: Inbound,
     W: AsyncWrite + Unpin,
 {
+    let _session_guard = store.metrics().enter_session(match socket {
+        Socket::Admin => SessionKind::Admin,
+        Socket::Agent => SessionKind::Agent,
+    });
     let mut session = Session {
         socket,
         writer,
