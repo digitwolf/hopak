@@ -37,8 +37,9 @@
 //!   logs whole messages, keys included. Send buffers, receive buffers and parsed dumps are zeroed once used,
 //!   and a refused request is not echoed back with its keys (`NETLINK_CAP_ACK`). Copies inside the
 //!   dependencies' value types are wiped too, a reply to an earlier request is skipped unparsed, and a
-//!   message whose request fails before it is sent is wiped as well. Out of reach: what the kernel and the
-//!   stack hold, and the buffers the dump parser outgrows and frees (ISSUES #39).
+//!   message whose request fails before it is sent is wiped as well. Device dumps are parsed directly from
+//!   the zeroized receive buffer without copying private or preshared keys onto the heap (ISSUES #39). Out
+//!   of reach: what the kernel and the stack hold.
 //! - **No task, no runtime.** Every call runs on the caller's task. It needs a Tokio runtime with I/O and
 //!   time enabled, such as the agent's current-thread runtime (section 12.4), and every wait for the kernel
 //!   is under a time-out of 5 s.
@@ -69,6 +70,7 @@
 
 mod backend;
 mod device;
+mod dump;
 mod error;
 mod genl;
 mod handshake;

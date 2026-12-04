@@ -19,9 +19,11 @@ use crate::mux::{MAX_UDP_DATAGRAM, MacCidGenerator};
 use crate::settings::{CongestionKind, PqKem, QuinnSettings, SECRET_LEN};
 use crate::verify::{AuthorizedPeers, HopakVerifier};
 
-/// QUIC 1-RTT header + AEAD + `DATAGRAM` frame headroom (`30 B` + varint slack) added to the device
-/// MTU so nested packets up to `spec.mtu` fit in one RFC 9221 `DATAGRAM` (`DESIGN.md` section 5.8).
-const QUIC_FRAMING_HEADROOM: u16 = 36;
+/// Worst-case QUIC 1-RTT header + AEAD + `DATAGRAM` frame headroom (`1` flags + up to `20` CID + `4`
+/// packet number + `16` AES-256-GCM tag + `3` DATAGRAM frame header + `4` slack = `48 B`) added to
+/// `DeviceSpec::mtu` so `quinn`'s conservative `max_datagram_size()` is always `>= spec.mtu` and
+/// every packet up to `hpk0`'s full MTU fits in one RFC 9221 `DATAGRAM` (`DESIGN.md` section 5.8).
+const QUIC_FRAMING_HEADROOM: u16 = 48;
 /// Datagram buffer size per QUIC connection (`4 MiB` absorbs high-rate TCP bursts without head-of-line
 /// drops).
 const DATAGRAM_BUF_BYTES: usize = 4 * 1024 * 1024;

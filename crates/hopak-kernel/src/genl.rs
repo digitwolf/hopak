@@ -30,6 +30,7 @@ use netlink_sys::protocols::NETLINK_GENERIC;
 use netlink_sys::{AsyncSocket, AsyncSocketExt, SocketAddr, TokioSocket};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::dump::WireguardDump;
 use crate::error::{ENOENT, KernelError, Request};
 use crate::message;
 
@@ -63,8 +64,8 @@ pub(crate) struct Replies<F> {
     wipe: fn(&mut F),
 }
 
-/// The replies of a dump of the device.
-pub(crate) type Dump = Replies<WireguardMessage>;
+/// The replies of a dump of the device, parsed directly without copying secret keys.
+pub(crate) type Dump = Replies<WireguardDump>;
 
 impl<F> Replies<F> {
     fn new(wipe: fn(&mut F)) -> Self {
@@ -143,7 +144,7 @@ impl Genl {
         let mut message = GenlMessage::from_payload(std::mem::replace(guard.0, empty));
         drop(guard);
         message.set_resolved_family_id(family);
-        self.exchange(request, message, Answer::Ack, message::wipe)
+        self.exchange::<WireguardMessage, WireguardDump>(request, message, Answer::Ack, message::wipe, |_| {})
             .await
             .map(drop)
     }
@@ -154,8 +155,14 @@ impl Genl {
         let family = self.family().await?;
         let mut message = GenlMessage::from_payload(message::get_device(ifname));
         message.set_resolved_family_id(family);
-        self.exchange(Request::ReadDevice, message, Answer::Dump, message::wipe)
-            .await
+        self.exchange::<WireguardMessage, WireguardDump>(
+            Request::ReadDevice,
+            message,
+            Answer::Dump,
+            message::wipe,
+            |_| {},
+        )
+        .await
     }
 
     /// The number of the WireGuard family, asked of the controller the first time.
@@ -168,7 +175,7 @@ impl Genl {
             nlas: vec![GenlCtrlAttrs::FamilyName(WireguardMessage::family_name().into())],
         });
         let replies = match self
-            .exchange(Request::ResolveFamily, request, Answer::Ack, |_| {})
+            .exchange::<GenlCtrl, GenlCtrl>(Request::ResolveFamily, request, Answer::Ack, |_| {}, |_| {})
             .await
         {
             Ok((replies, _)) => replies,
@@ -193,15 +200,17 @@ impl Genl {
     }
 
     /// Sends one request and collects its replies until the acknowledgement or the end of the dump.
-    async fn exchange<F>(
+    async fn exchange<S, R>(
         &mut self,
         request: Request,
-        payload: GenlMessage<F>,
+        payload: GenlMessage<S>,
         answer: Answer,
-        wipe: fn(&mut F),
-    ) -> Result<(Replies<F>, bool), KernelError>
+        wipe_send: fn(&mut S),
+        wipe_recv: fn(&mut R),
+    ) -> Result<(Replies<R>, bool), KernelError>
     where
-        F: GenlFamily + Emitable + ParseableParametrized<[u8], GenlHeader> + Debug,
+        S: GenlFamily + Emitable + Debug,
+        R: ParseableParametrized<[u8], GenlHeader> + Debug,
     {
         self.sequence = self.sequence.wrapping_add(1);
         let sequence = self.sequence;
@@ -215,13 +224,13 @@ impl Genl {
         message.finalize();
         let bytes = encode(request, &message);
         if let NetlinkPayload::InnerMessage(inner) = &mut message.payload {
-            wipe(&mut inner.payload);
+            wipe_send(&mut inner.payload);
         }
         drop(message);
         let bytes = bytes?;
         tokio::time::timeout(
             REQUEST_TIMEOUT,
-            self.talk(request, &bytes, sequence, answer, wipe),
+            self.talk(request, &bytes, sequence, answer, wipe_recv),
         )
         .await
         .map_err(|_elapsed| KernelError::TimedOut {
@@ -232,16 +241,16 @@ impl Genl {
 
     /// Sends the request and reads until its last reply. Replies to an earlier request whose wait timed out
     /// are recognised by their sequence number and skipped.
-    async fn talk<F>(
+    async fn talk<R>(
         &mut self,
         request: Request,
         bytes: &[u8],
         sequence: u32,
         answer: Answer,
-        wipe: fn(&mut F),
-    ) -> Result<(Replies<F>, bool), KernelError>
+        wipe: fn(&mut R),
+    ) -> Result<(Replies<R>, bool), KernelError>
     where
-        F: GenlFamily + Emitable + ParseableParametrized<[u8], GenlHeader> + Debug,
+        R: ParseableParametrized<[u8], GenlHeader> + Debug,
     {
         self.socket
             .send(bytes)
@@ -419,8 +428,8 @@ mod tests {
         control(sequence, NetlinkPayload::Error(error))
     }
 
-    fn read(datagram: &[u8], answer: Answer) -> (Result<bool, KernelError>, Replies<WireguardMessage>, bool) {
-        let mut replies = Replies::new(message::wipe);
+    fn read(datagram: &[u8], answer: Answer) -> (Result<bool, KernelError>, Replies<WireguardDump>, bool) {
+        let mut replies = Replies::new(|_| {});
         let mut interrupted = false;
         let outcome = read_datagram(
             Request::ReadDevice,

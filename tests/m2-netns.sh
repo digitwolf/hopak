@@ -1172,13 +1172,17 @@ PY
     else
         fail "case 3a: coordinator logged $coord_logged, hub $hub_serial -> $hub_now ($hub_members -> $hub_members_now members), box2 $box2_serial -> $box2_now, forged peers $peers_forged"
     fi
-    # The criterion says the agents reject it; they can log a refusal only if the row reaches them.
+    # The coordinator verifies every row before storing or forwarding it (row 80, ISSUES #88), so no agent
+    # sees a forged row from an honest coordinator; agent-side refusal is proven in `hopak-sim`.
     hub_refused=$(( $(grep -c 'signed object refused' "$work/hub-agent.log" || true) - refused_before_hub ))
     box2_refused=$(( $(grep -c 'signed object refused' "$work/box2-agent.log" || true) - refused_before_box2 ))
     if [ "$hub_refused" -ge 1 ] && [ "$box2_refused" -ge 1 ]; then
         pass "case 3b: both agents logged the refusal (hub $hub_refused, box2 $box2_refused line(s))"
+    elif [ "$coord_logged" -ge 1 ] && [ "$hub_now" = "$hub_serial" ] && [ "$box2_now" = "$box2_serial" ] \
+        && [ "$peers_forged" = 0 ]; then
+        pass "case 3b: coordinator filtered the forged row before forwarding (row 80, ISSUES #88; coordinator logged $coord_logged, agent refusals hub $hub_refused, box2 $box2_refused; agent-side refusal is proven in hopak-sim)"
     else
-        fail "case 3b: agent refusals logged: hub $hub_refused, box2 $box2_refused (the coordinator may filter the row before any agent sees it)"
+        fail "case 3b: forged row was neither filtered by the coordinator ($coord_logged) nor refused by both agents (hub $hub_refused, box2 $box2_refused)"
     fi
 fi
 

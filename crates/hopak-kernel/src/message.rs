@@ -15,6 +15,7 @@ use netlink_packet_wireguard::{
     WireguardAttribute, WireguardCmd, WireguardMessage, WireguardPeer, WireguardPeerAttribute,
     WireguardPeerFlags,
 };
+use zeroize::Zeroizing;
 
 use crate::device::PrefixChange;
 
@@ -104,12 +105,12 @@ pub(crate) fn update_peer(
         flags |= WireguardPeerFlags::ReplaceAllowedIps;
     }
     // `None` clears the preshared key: the kernel takes 32 zero bytes as no key.
-    let psk = psk.map(|psk| *psk.expose_bytes()).unwrap_or([0; 32]);
+    let psk = Zeroizing::new(psk.map(|psk| *psk.expose_bytes()).unwrap_or([0; 32]));
     let mut attributes = Vec::with_capacity(PEER_ATTRIBUTES);
     attributes.extend([
         WireguardPeerAttribute::PublicKey(*key.as_bytes()),
         WireguardPeerAttribute::Flags(flags),
-        WireguardPeerAttribute::PresharedKey(psk),
+        WireguardPeerAttribute::PresharedKey(*psk),
     ]);
     if let Some(keepalive_s) = keepalive_s {
         attributes.push(WireguardPeerAttribute::PersistentKeepalive(keepalive_s));

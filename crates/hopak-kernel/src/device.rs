@@ -6,10 +6,9 @@ use std::net::SocketAddr;
 
 use hopak_core::IpNet;
 use hopak_proto::WgPublicKey;
-use netlink_packet_wireguard::{
-    WireguardAddressFamily, WireguardAllowedIp, WireguardAllowedIpAttr, WireguardAttribute, WireguardMessage,
-    WireguardPeerAttribute, WireguardTimeSpec,
-};
+use netlink_packet_wireguard::{WireguardAddressFamily, WireguardTimeSpec};
+
+use crate::dump::{DumpAllowedIp, WireguardDump};
 
 /// One peer as the kernel reports it. Its preshared key is not kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,24 +40,10 @@ impl DeviceState {
     /// The kernel splits a large device over several messages, and one peer's allowed addresses over two:
     /// the continuation repeats the peer's key and carries the remaining addresses alone. Every appearance of
     /// a key is therefore merged into one entry.
-    pub(crate) fn from_dump(messages: &[WireguardMessage]) -> Result<Self, &'static str> {
+    pub(crate) fn from_dump(messages: &[WireguardDump]) -> Result<Self, &'static str> {
         let mut state = Self::default();
-        let peers = messages
-            .iter()
-            .flat_map(|message| &message.attributes)
-            .filter_map(|attribute| match attribute {
-                WireguardAttribute::Peers(peers) => Some(peers),
-                _ => None,
-            })
-            .flatten();
-        for peer in peers {
-            let key = peer
-                .iter()
-                .find_map(|attribute| match attribute {
-                    WireguardPeerAttribute::PublicKey(key) => Some(WgPublicKey::from_bytes(*key)),
-                    _ => None,
-                })
-                .ok_or("holds a peer without a public key")?;
+        for peer in messages.iter().flat_map(|message| &message.peers) {
+            let key = peer.public_key.ok_or("holds a peer without a public key")?;
             let entry = state.peers.entry(key).or_insert_with(|| PeerState {
                 endpoint: None,
                 keepalive_s: 0,
@@ -67,22 +52,23 @@ impl DeviceState {
                 tx_bytes: 0,
                 allowed_ips: BTreeSet::new(),
             });
-            for attribute in peer.iter() {
-                // The attribute enum is foreign and `#[non_exhaustive]`. What is not read here is skipped:
-                // the public key, read above, the preshared key, the protocol version and the flags.
-                match attribute {
-                    WireguardPeerAttribute::Endpoint(endpoint) => entry.endpoint = Some(*endpoint),
-                    WireguardPeerAttribute::PersistentKeepalive(interval) => entry.keepalive_s = *interval,
-                    WireguardPeerAttribute::LastHandshake(stamp) => entry.last_handshake = *stamp,
-                    WireguardPeerAttribute::RxBytes(bytes) => entry.rx_bytes = *bytes,
-                    WireguardPeerAttribute::TxBytes(bytes) => entry.tx_bytes = *bytes,
-                    WireguardPeerAttribute::AllowedIps(allowed) => {
-                        for prefix in allowed {
-                            entry.allowed_ips.insert(prefix_of(prefix)?);
-                        }
-                    }
-                    _ => {}
-                }
+            if let Some(endpoint) = peer.endpoint {
+                entry.endpoint = Some(endpoint);
+            }
+            if let Some(interval) = peer.keepalive_s {
+                entry.keepalive_s = interval;
+            }
+            if let Some(stamp) = peer.last_handshake {
+                entry.last_handshake = stamp;
+            }
+            if let Some(bytes) = peer.rx_bytes {
+                entry.rx_bytes = bytes;
+            }
+            if let Some(bytes) = peer.tx_bytes {
+                entry.tx_bytes = bytes;
+            }
+            for prefix in &peer.allowed_ips {
+                entry.allowed_ips.insert(prefix_of(*prefix)?);
             }
         }
         Ok(state)
@@ -102,19 +88,8 @@ impl DeviceState {
 }
 
 /// One allowed address of a dump as a prefix.
-fn prefix_of(allowed: &WireguardAllowedIp) -> Result<IpNet, &'static str> {
-    let mut addr = None;
-    let mut len = None;
-    let mut family = None;
-    for attribute in allowed.iter() {
-        match attribute {
-            WireguardAllowedIpAttr::IpAddr(ip) => addr = Some(*ip),
-            WireguardAllowedIpAttr::Cidr(cidr) => len = Some(*cidr),
-            WireguardAllowedIpAttr::Family(f) => family = Some(*f),
-            _ => {}
-        }
-    }
-    let (Some(addr), Some(len)) = (addr, len) else {
+fn prefix_of(allowed: DumpAllowedIp) -> Result<IpNet, &'static str> {
+    let (Some(addr), Some(len)) = (allowed.addr, allowed.cidr) else {
         return Err("holds an allowed address without an address or a length");
     };
     let expected = if addr.is_ipv4() {
@@ -122,7 +97,7 @@ fn prefix_of(allowed: &WireguardAllowedIp) -> Result<IpNet, &'static str> {
     } else {
         WireguardAddressFamily::Ipv6
     };
-    if family.is_some_and(|family| family != expected) {
+    if allowed.family.is_some_and(|family| family != expected) {
         return Err("holds an allowed address whose family does not match its address");
     }
     IpNet::new(addr, len).map_err(|_err| "holds an allowed address that is no prefix")
@@ -151,10 +126,10 @@ impl PrefixChange {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use netlink_packet_wireguard::WireguardPeer;
     use proptest::prelude::*;
 
     use super::*;
+    use crate::dump::DumpPeer;
 
     fn net(text: &str) -> IpNet {
         let (addr, len) = text.split_once('/').unwrap();
@@ -165,27 +140,20 @@ mod tests {
         texts.iter().map(|text| net(text)).collect()
     }
 
-    fn allowed(prefix: IpNet) -> WireguardAllowedIp {
+    fn allowed(prefix: IpNet) -> DumpAllowedIp {
         let family = match prefix.addr() {
             IpAddr::V4(_) => WireguardAddressFamily::Ipv4,
             IpAddr::V6(_) => WireguardAddressFamily::Ipv6,
         };
-        WireguardAllowedIp(vec![
-            WireguardAllowedIpAttr::Family(family),
-            WireguardAllowedIpAttr::IpAddr(prefix.addr()),
-            WireguardAllowedIpAttr::Cidr(prefix.prefix_len()),
-        ])
+        DumpAllowedIp {
+            family: Some(family),
+            addr: Some(prefix.addr()),
+            cidr: Some(prefix.prefix_len()),
+        }
     }
 
-    fn dump_message(peers: Vec<WireguardPeer>) -> WireguardMessage {
-        WireguardMessage {
-            cmd: netlink_packet_wireguard::WireguardCmd::GetDevice,
-            attributes: vec![
-                WireguardAttribute::IfName("hpk0".into()),
-                WireguardAttribute::PrivateKey([0x11; 32]),
-                WireguardAttribute::Peers(peers),
-            ],
-        }
+    fn dump_message(peers: Vec<DumpPeer>) -> WireguardDump {
+        WireguardDump { peers }
     }
 
     #[test]
@@ -209,24 +177,27 @@ mod tests {
     #[test]
     fn a_dump_split_inside_a_peer_merges_into_one_entry() {
         let key = [0x22; 32];
-        let first = WireguardPeer(vec![
-            WireguardPeerAttribute::PublicKey(key),
-            WireguardPeerAttribute::PresharedKey([0x33; 32]),
-            WireguardPeerAttribute::Endpoint(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 7), 51821))),
-            WireguardPeerAttribute::PersistentKeepalive(25),
-            WireguardPeerAttribute::LastHandshake(WireguardTimeSpec {
+        let first = DumpPeer {
+            public_key: Some(WgPublicKey::from_bytes(key)),
+            endpoint: Some(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 7), 51821))),
+            keepalive_s: Some(25),
+            last_handshake: Some(WireguardTimeSpec {
                 seconds: 1_800_000_000,
                 nano_seconds: 5,
             }),
-            WireguardPeerAttribute::RxBytes(10),
-            WireguardPeerAttribute::TxBytes(20),
-            WireguardPeerAttribute::AllowedIps(vec![allowed(net("100.80.7.1/32"))]),
-        ]);
-        let rest = WireguardPeer(vec![
-            WireguardPeerAttribute::PublicKey(key),
-            WireguardPeerAttribute::AllowedIps(vec![allowed(net("fd00:1::/64"))]),
-        ]);
-        let other = WireguardPeer(vec![WireguardPeerAttribute::PublicKey([0x44; 32])]);
+            rx_bytes: Some(10),
+            tx_bytes: Some(20),
+            allowed_ips: vec![allowed(net("100.80.7.1/32"))],
+        };
+        let rest = DumpPeer {
+            public_key: Some(WgPublicKey::from_bytes(key)),
+            allowed_ips: vec![allowed(net("fd00:1::/64"))],
+            ..DumpPeer::default()
+        };
+        let other = DumpPeer {
+            public_key: Some(WgPublicKey::from_bytes([0x44; 32])),
+            ..DumpPeer::default()
+        };
         let state =
             DeviceState::from_dump(&[dump_message(vec![first]), dump_message(vec![rest, other])]).unwrap();
         assert_eq!(state.peers.len(), 2);
@@ -242,32 +213,38 @@ mod tests {
 
     #[test]
     fn a_dump_that_is_not_a_device_is_refused() {
-        let keyless = WireguardPeer(vec![WireguardPeerAttribute::RxBytes(1)]);
+        let keyless = DumpPeer {
+            rx_bytes: Some(1),
+            ..DumpPeer::default()
+        };
         assert_eq!(
             DeviceState::from_dump(&[dump_message(vec![keyless])]),
             Err("holds a peer without a public key")
         );
-        let host_bits = WireguardAllowedIp(vec![
-            WireguardAllowedIpAttr::IpAddr(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            WireguardAllowedIpAttr::Cidr(64),
-        ]);
-        let peer = WireguardPeer(vec![
-            WireguardPeerAttribute::PublicKey([1; 32]),
-            WireguardPeerAttribute::AllowedIps(vec![host_bits]),
-        ]);
+        let host_bits = DumpAllowedIp {
+            family: None,
+            addr: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            cidr: Some(64),
+        };
+        let peer = DumpPeer {
+            public_key: Some(WgPublicKey::from_bytes([1; 32])),
+            allowed_ips: vec![host_bits],
+            ..DumpPeer::default()
+        };
         assert_eq!(
             DeviceState::from_dump(&[dump_message(vec![peer])]),
             Err("holds an allowed address that is no prefix")
         );
-        let mismatch = WireguardAllowedIp(vec![
-            WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv6),
-            WireguardAllowedIpAttr::IpAddr(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 1))),
-            WireguardAllowedIpAttr::Cidr(32),
-        ]);
-        let peer = WireguardPeer(vec![
-            WireguardPeerAttribute::PublicKey([1; 32]),
-            WireguardPeerAttribute::AllowedIps(vec![mismatch]),
-        ]);
+        let mismatch = DumpAllowedIp {
+            family: Some(WireguardAddressFamily::Ipv6),
+            addr: Some(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 1))),
+            cidr: Some(32),
+        };
+        let peer = DumpPeer {
+            public_key: Some(WgPublicKey::from_bytes([1; 32])),
+            allowed_ips: vec![mismatch],
+            ..DumpPeer::default()
+        };
         let _err = DeviceState::from_dump(&[dump_message(vec![peer])]).unwrap_err();
     }
 
