@@ -5,7 +5,8 @@
 //! flag and the addresses of `hpk0` and `hpk-gw0`, the routes of the main table, table `inet hopak`, and on
 //! a gateway the forwarding flags of both interfaces, with, for an internet exit, the uplink's IPv4 flag and
 //! table `inet hopak-exit` (row 138); the same for a newcomer's bootstrap tunnel, which has no netmap
-//! (section 3.4); and the checks of `hopak doctor` and the commands of `hopak setup` (section 15.5). It is
+//! (section 3.4); what systemd-resolved is told about `hpk0` (section 7.4); and the checks of `hopak doctor`
+//! and the commands of `hopak setup` (section 15.5). It is
 //! ring 2, Linux only, and never built for Apple targets.
 //!
 //! | Need | Use |
@@ -24,6 +25,7 @@
 //! | The text of table `inet hopak-exit` | [`exit_table_text`], for an [`IfName`] each |
 //! | The filter text alone | [`HostState::filter`], a [`FilterScript`] |
 //! | Run `nft` | [`Nft`]: apply, check, list |
+//! | Point systemd-resolved at the DNS responder, and take it back | [`Resolvectl`]: set, revert |
 //! | Read what the doctor judges | [`Proc`], [`read_ufw_status`], [`read_nft_table`], [`LinuxHost`] |
 //! | The same for an exit | [`read_ufw_forward_policy`], [`read_exit_table`], [`read_forward_chains`] |
 //! | Judge it | the functions of [`doctor`], each giving a [`Finding`]; an exit's by [`doctor::exit`] |
@@ -39,7 +41,9 @@
 //!   where the host disables it is not built.
 //! - **Pins** (section 6.4) are elements of the `pinned` set written over the `nf_tables` netlink API in
 //!   M3. The table declares the set; replacing the table empties it.
-//! - **DNS** (`resolvectl`, section 7.4) is M2.
+//! - **DNS through `HostState`.** The mesh's names are served by the agent's responder, and [`Resolvectl`]
+//!   tells systemd-resolved about it; the agent calls it beside [`LinuxHost::apply`], not through it,
+//!   because the servers it names are the sockets the agent bound (DESIGN.md section 7.4, row 148).
 //! - **The link monitor** (section 6.8) is M2 and later. Nothing here watches the host: a moved default
 //!   route reaches the uplink flags at the next apply whose state names the new uplink (ISSUES #81).
 //! - **The `HostNet` port** of section 12.2 waits for its second implementation, the iOS
@@ -114,6 +118,7 @@ mod netlink;
 mod nft;
 mod plan;
 mod probe;
+mod resolved;
 pub mod setup;
 mod state;
 mod uplink;
@@ -122,7 +127,7 @@ pub use doctor::{
     AgentForwarding, Check, Finding, Flag, ForwardChains, ForwardingFlags, NftTable, Status, UfwNeeds,
     UfwRule, UfwStatus,
 };
-pub use error::{HostError, NetlinkError, NftError, ProbeError, Step};
+pub use error::{HostError, NetlinkError, NftError, ProbeError, ResolvectlError, Step};
 pub use filter::{FilterScript, TABLE};
 pub use forwarding::{FlagChange, FlagFault, ForwardFlag, Forwarding, SysctlError};
 pub use netlink::{AddressChange, ApplyReport, ExitTableChange, LinuxHost, ROUTE_PROTOCOL, RouteChange};
@@ -132,6 +137,7 @@ pub use probe::{
     Proc, UfwForwardPolicy, read_exit_table, read_forward_chains, read_nft_table, read_ufw_forward_policy,
     read_ufw_status,
 };
+pub use resolved::{RESOLVED_RUNTIME_DIR, Resolvectl, server_arg};
 pub use state::{
     BootstrapHost, DEFAULT_CONTROL_PORT, DEFAULT_SYNC_PORT, DEFAULT_WG_PORT, DNS_PORT, FilterParams,
     HostState, LinkState,

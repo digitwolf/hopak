@@ -3,7 +3,8 @@
 //! The binary is the composition root: it reads the command line and systemd's variables, installs the log
 //! subscriber (standard error, for journald), builds the one current-thread runtime, opens the kernel
 //! devices and the host adapter, binds the local socket and runs [`hopakd::Agent`] until SIGTERM or
-//! SIGINT. Stopping it leaves the interfaces up (section 11.1).
+//! SIGINT. Stopping it leaves the interfaces up (section 11.1) and, with `--resolvectl`, takes the mesh's
+//! names back from systemd-resolved (section 7.4).
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use hopak_host::Nft;
+use hopak_host::{Nft, Resolvectl};
 use hopak_proto::chain;
 use hopakd::record::Ports;
 use hopakd::{Agent, AgentConfig, AgentError, AgentFiles, Devices, Notifier, StateDir, listen, notify};
@@ -41,6 +42,15 @@ struct Args {
     /// The nft program that replaces table inet hopak.
     #[arg(long, value_name = "PATH", default_value = "nft")]
     nft: PathBuf,
+    /// The resolvectl program that makes systemd-resolved send the mesh's names to this agent. Without it
+    /// the agent still answers them on its mesh addresses, and leaves the host's resolver alone; the unit
+    /// passes /usr/bin/resolvectl.
+    #[arg(long, value_name = "PATH")]
+    resolvectl: Option<PathBuf>,
+    /// Where systemd-resolved keeps its runtime files; a host without the directory has no
+    /// systemd-resolved. Only tests set another.
+    #[arg(long, value_name = "DIR", default_value = hopak_host::RESOLVED_RUNTIME_DIR, hide = true)]
+    resolved_dir: PathBuf,
     /// The UDP port of hpk0, which the node record announces.
     #[arg(long, value_name = "PORT", default_value_t = Ports::default().wg, value_parser = port())]
     wg_port: u16,
@@ -99,7 +109,14 @@ fn main() -> ExitCode {
         }
     };
     let socket = runtime_dir.join("agent.sock");
-    match runtime.block_on(run(files, config, socket, Nft::new(args.nft), args.cli_uid)) {
+    let resolvectl = args
+        .resolvectl
+        .map(|program| Resolvectl::new(program).with_runtime_dir(args.resolved_dir));
+    let host = Host {
+        nft: Nft::new(args.nft),
+        resolvectl,
+    };
+    match runtime.block_on(run(files, config, socket, host, args.cli_uid)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = %chain(&error), "agent stopped");
@@ -128,15 +145,26 @@ fn install_logging(level: Level) {
     }
 }
 
+/// The host's programs the agent runs.
+struct Host {
+    /// Replaces table inet hopak.
+    nft: Nft,
+    /// Points systemd-resolved at the DNS responder, when given (DESIGN.md section 7.4).
+    resolvectl: Option<Resolvectl>,
+}
+
 async fn run(
     files: AgentFiles,
     config: AgentConfig,
     socket: PathBuf,
-    nft: Nft,
+    host: Host,
     cli_uid: u32,
 ) -> Result<(), AgentError> {
-    let devices = Devices::open(nft, &StateDir::new(&config.state_dir))?;
-    let agent = Agent::new(files, &config, Some(devices));
+    let devices = Devices::open(host.nft, &StateDir::new(&config.state_dir))?;
+    let mut agent = Agent::new(files, &config, Some(devices));
+    if let Some(resolvectl) = host.resolvectl {
+        agent = agent.with_resolvectl(resolvectl);
+    }
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir).map_err(|source| AgentError::Bind {
             path: dir.to_owned(),

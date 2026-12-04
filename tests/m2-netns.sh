@@ -49,10 +49,23 @@
 #      with a new index, and bound its in-band socket and sync listener to it again, and that socket hears a
 #      Head from the hub stamped after the deletion; the status shows both bound with no error, the hub
 #      connects to box2's sync port, and box2 still pings the hub. The agent's next rebuild finds hpk0
-#      gone and makes it again, and binds the sockets again since hpk0's index changed, as in 5c;
+#      gone and makes it again, and binds the sockets again since hpk0's index changed, as in 5c. After 5c
+#      and after 5b, box2's responder answers again and its agent sets the new link once more ("DNS" lines);
+#   D. mesh DNS (criterion 1, DNS part; DESIGN.md section 7.4, rows 145 to 148): the hub's and box2's
+#      responders, each asked from its own namespace on its app IPv4 and IPv6 addresses, plainly, as
+#      systemd-resolved sends to a server on a local address, and with IP_UNICAST_IF / IPV6_UNICAST_IF set to
+#      hpk0, give A and AAAA of both nodes' names, PTR of both nodes' app addresses in both reverse zones,
+#      and NXDOMAIN for a name no node has; a stand-in `resolvectl` records that each agent set hpk0's
+#      domains and then its servers, and that box2's agent reverted them on SIGTERM; box2, the stock spoke
+#      over the mesh and the spoke as a LAN host routing to the hub's app address get no answer from the
+#      hub's port 53 (UDP and TCP time out, and the hub's query counter does not move); box2's agent, started
+#      where no systemd-resolved runs, answers and runs no resolvectl, and its status and doctor say so;
 #   4. `kill -9` of coordinator and hub agent leaves the box2-hub tunnel up, and box2's agent, restarted
-#      with its device and filter deleted, comes back from its cache (criterion 5).
-# Criterion 6 (Wi-Fi off) and the DNS part of 1 print SKIP lines.
+#      with its device and filter deleted, comes back from its cache (criterion 5), and answers the hub's
+#      name from it (4c).
+# Criterion 6 (Wi-Fi off) and `resolvectl query` on the hub print SKIP lines: systemd-resolved does not run
+# in an unprivileged namespace, and the real resolvectl would reach the host's resolver, which this rig must
+# not change. The agents run with `--resolvectl` naming a stand-in that only records its arguments.
 #
 # Needs: what tests/m1-netns.sh needs (util-linux `unshare` and `nsenter`, iproute2 `ip` with bridge
 # support, nftables `nft`, iputils `ping`, python3 with sqlite3, unprivileged user namespaces, the wireguard
@@ -123,6 +136,16 @@ for node in hub box2; do
     mkdir -p "$work/$node/state" "$work/$node/run" "$work/$node/coord-state" "$work/$node/coord-run" \
         "$work/$node/admin"
 done
+# A stand-in for resolvectl for each agent (DESIGN.md section 7.4): it records its arguments, one call a line,
+# and changes nothing. Unix sockets and /run are not namespaced, so the real one would reach the host's
+# systemd-resolved; resolve/ stands for systemd-resolved's runtime directory.
+for node in hub box2; do
+    mkdir -p "$work/$node/resolve"
+    printf '#!/bin/sh\necho "$*" >>"%s"\n' "$work/$node/resolvectl.log" >"$work/$node/resolvectl"
+    chmod 0755 "$work/$node/resolvectl"
+done
+hub_dns=(--resolvectl "$work/hub/resolvectl" --resolved-dir "$work/hub/resolve")
+box2_dns=(--resolvectl "$work/box2/resolvectl" --resolved-dir "$work/box2/resolve")
 # box2 has no coordinator of its own: its --coord-socket names a path where nothing listens, since hopakd
 # has no way yet to say "no local coordinator".
 hub_paths=(--agent-socket "$work/hub/run/agent.sock" --coord-socket "$work/hub/coord-run/admin.sock"
@@ -173,14 +196,14 @@ start_coord() {
 start_hub_agent() {
     rm -f "$work/hub/run/agent.sock"
     nsenter -t "${ns[hub]}" -n "$bin/hopakd" --state-dir "$work/hub/state" --runtime-dir "$work/hub/run" \
-        --coord-socket "$work/hub/coord-run/agent.sock" >>"$work/hub-agent.log" 2>&1 &
+        --coord-socket "$work/hub/coord-run/agent.sock" "${hub_dns[@]}" >>"$work/hub-agent.log" 2>&1 &
     hub_agent_pid=$!; pids+=("$hub_agent_pid")
     wait_for 10 hub_status
 }
 start_box2_agent() {
     rm -f "$work/box2/run/agent.sock"
     nsenter -t "${ns[box2]}" -n "$bin/hopakd" --state-dir "$work/box2/state" --runtime-dir "$work/box2/run" \
-        --coord-socket "$work/box2/coord-run/agent.sock" >>"$work/box2-agent.log" 2>&1 &
+        --coord-socket "$work/box2/coord-run/agent.sock" "${box2_dns[@]}" >>"$work/box2-agent.log" 2>&1 &
     box2_agent_pid=$!; pids+=("$box2_agent_pid")
     wait_for 10 box2_status
 }
@@ -413,6 +436,232 @@ else
         fail "case 2: the spoke reaches box2, but the agents' forwarding is off: hub $hub_fwd; box2 wants $box2_fwd flag(s)"
     else
         pass "case 2: the stock spoke pings box2 at $box2_v4 and $box2_v6 through the hub's gateway; the hub's agent keeps its 4 forwarding flags with no fault, box2 wants none"
+    fi
+fi
+
+# ----- case D: mesh DNS (criterion 1, DNS part; DESIGN.md section 7.4, rows 145 to 148) -----
+# dnsq <server> <name> <A|AAAA|PTR> [<interface>]: one query over UDP with the OPT record systemd-resolved
+# adds, from a socket with IP_UNICAST_IF or IPV6_UNICAST_IF set to the interface when one is named. Prints
+# "rcode=N" and each record ("A 100.80.7.1", "PTR box2.mesh.internal"), or "timeout" after 2 s.
+# systemd-resolved's dns_scope_socket() sets the option, and binds to the link around connect(), only for a
+# server that is not one of the host's own addresses (systemd's main branch, read 2026-12-03); to the agent's
+# responder, on the host's app address, it sends as the plain query does. The variant through hpk0 is kept for a
+# resolver that sets the option anyway.
+dnsq='# hopak-rig-dnsq
+import socket, struct, sys
+server, name, qtype = sys.argv[1], sys.argv[2], sys.argv[3]
+ifname = sys.argv[4] if len(sys.argv) > 4 else ""
+q = struct.pack("!HHHHHH", 0x5151, 0x0100, 1, 0, 0, 1)
+for label in name.split("."):
+    q += bytes([len(label)]) + label.encode()
+q += b"\0" + struct.pack("!HH", {"A": 1, "AAAA": 28, "PTR": 12}[qtype], 1)
+q += bytes([0, 0, 41, 0x04, 0xD0, 0, 0, 0x80, 0, 0, 0])
+family = socket.AF_INET6 if ":" in server else socket.AF_INET
+s = socket.socket(family, socket.SOCK_DGRAM)
+if ifname:
+    # IP_UNICAST_IF (50) and IPV6_UNICAST_IF (76) both take the index in network byte order.
+    index = struct.pack("!I", socket.if_nametoindex(ifname))
+    if family == socket.AF_INET:
+        s.setsockopt(socket.IPPROTO_IP, 50, index)
+    else:
+        s.setsockopt(socket.IPPROTO_IPV6, 76, index)
+s.settimeout(2)
+s.sendto(q, (server, 53))
+try:
+    data = s.recv(600)
+except socket.timeout:
+    print("timeout")
+    sys.exit(0)
+out = ["rcode=%d" % (data[3] & 15)]
+i = 12
+while data[i]:
+    i += data[i] + 1
+i += 5
+for _ in range(struct.unpack("!H", data[6:8])[0]):
+    t, _, _, n = struct.unpack("!HHIH", data[i + 2:i + 12])
+    rd = data[i + 12:i + 12 + n]
+    i += 12 + n
+    if t == 1:
+        out.append("A " + socket.inet_ntop(socket.AF_INET, rd))
+    elif t == 28:
+        out.append("AAAA " + socket.inet_ntop(socket.AF_INET6, rd))
+    elif t == 12:
+        labels, j = [], 0
+        while rd[j]:
+            labels.append(rd[j + 1:j + 1 + rd[j]].decode())
+            j += rd[j] + 1
+        out.append("PTR " + ".".join(labels))
+print(" ".join(out))
+'
+# tcp53 <server>: "timeout" when a TCP connect to port 53 gets no answer in 3 s, as the filter's drop
+# gives; "refused" for a reset, which nothing listening without the drop would give; "open" otherwise.
+tcp53='# hopak-rig-tcp53
+import socket, sys
+try:
+    socket.create_connection((sys.argv[1], 53), 3).close()
+    print("open")
+except socket.timeout:
+    print("timeout")
+except ConnectionRefusedError:
+    print("refused")
+except OSError as error:
+    print("error %s" % error.errno)
+'
+reverse() { python3 -c 'import ipaddress,sys; print(ipaddress.ip_address(sys.argv[1]).reverse_pointer)' "$1"; }
+dns_counter() { # dns_counter <node>: the queries its responder took since start
+    "${1}_status" | json 'd["dns"]["counters"]["queries"]' 2>/dev/null || echo "no status"
+}
+resolvectl_log() { cat "$work/$1/resolvectl.log" 2>/dev/null || true; }
+# For wait_for, which runs its command again until it succeeds.
+dns_listening() { [ -n "$("${1}_status" | json '" ".join(d["dns"]["listen"])' 2>/dev/null)" ]; }
+resolver_is() { [ "$("${1}_status" | json 'd["dns"]["resolver"]["state"]' 2>/dev/null)" = "$2" ]; }
+answers() { [ "$(on "$1" python3 -c "$dnsq" "$2" "$3" "$4" 2>&1)" = "$5" ]; } # <node> <server> <name> <type> <answer>
+log_longer() { [ "$(resolvectl_log "$1" | wc -l)" -gt "$2" ]; } # <node> <lines>
+# dns_after_relink <case> <lines of box2's resolvectl log before>: after hpk0 was made anew under box2's running
+# agent (cases 5c and 5b), its responder answers again on both app addresses, and its agent told the stand-in
+# about the new link once more and reverted nothing: systemd-resolved forgets a link that disappears.
+dns_after_relink() {
+    local name=$1 before=$2 problems=() added wanted sets=0 repeated
+    wait_for 75 answers box2 "$box2_v4" hub.mesh.internal A "rcode=0 A $hub_v4" \
+        || problems+=("box2's responder on $box2_v4 gave '$(box2 python3 -c "$dnsq" "$box2_v4" hub.mesh.internal A 2>&1)'")
+    wait_for 15 answers box2 "$box2_v6" box2.mesh.internal AAAA "rcode=0 AAAA $box2_v6" \
+        || problems+=("box2's responder on $box2_v6 gave '$(box2 python3 -c "$dnsq" "$box2_v6" box2.mesh.internal AAAA 2>&1)'")
+    wait_for 30 log_longer box2 "$before" || true
+    added=$(resolvectl_log box2 | tail -n +$((before + 1)))
+    wanted=$(wanted_set box2 "$box2_v4" "$box2_v6")
+    repeated=$wanted
+    for times in 1 2 3; do
+        if [ "$added" = "$repeated" ]; then sets=$times; break; fi
+        repeated=$repeated$'\n'$wanted
+    done
+    [ "$sets" -gt 0 ] || problems+=("box2's agent told resolvectl '$(tr '\n' ';' <<<"$added")' after the new link, not the five calls")
+    if [ "${#problems[@]}" = 0 ]; then
+        pass "case $name, DNS: after hpk0 was made anew box2's responder answers again on $box2_v4 and $box2_v6, and its agent set the new link in the stand-in resolvectl ($sets time(s)) and reverted nothing"
+    else
+        fail "case $name, DNS: $(IFS=';'; echo "${problems[*]}")"
+    fi
+}
+# wanted_set <node> <v4> <v6>: the five calls the agent makes, in order, when the responder is bound.
+wanted_set() {
+    local status rev4 rev6
+    status=$("${1}_status")
+    rev4=$(json '"~" + ".".join(reversed(d["roster"]["mesh4"].split("/")[0].split(".")[:3])) + ".in-addr.arpa"' <<<"$status")
+    rev6=$(python3 -c '
+import hashlib, sys
+ula = b"\xfd" + hashlib.sha256(bytes.fromhex(sys.argv[1])).digest()[:5]
+print("~" + ".".join(reversed(ula.hex())) + ".ip6.arpa")' "$(json 'd["node"]["mesh_id"]' <<<"$status")")
+    printf '%s\n' "default-route hpk0 false" "domain hpk0 ~mesh.internal $rev4 $rev6" "dnssec hpk0 no" \
+        "dnsovertls hpk0 no" "dns hpk0 $2 $3"
+}
+
+if [ "$case1" != pass ]; then
+    skip "case D (M2 criterion 1, DNS part): not run: needs case 1"
+else
+    # dns_case <node> <own v4> <own v6>: the node asks its own responder; one line per answer that is wrong.
+    dns_case() {
+        local node=$1 v4=$2 v6=$3 problems=() got want
+        for server in "$v4" "$v6"; do
+            for ifname in "" hpk0; do
+                for check in "hub.mesh.internal A|rcode=0 A $hub_v4" "hub.mesh.internal AAAA|rcode=0 AAAA $hub_v6" \
+                    "box2.mesh.internal A|rcode=0 A $box2_v4" "box2.mesh.internal AAAA|rcode=0 AAAA $box2_v6" \
+                    "$(reverse "$hub_v4") PTR|rcode=0 PTR hub.mesh.internal" \
+                    "$(reverse "$hub_v6") PTR|rcode=0 PTR hub.mesh.internal" \
+                    "$(reverse "$box2_v4") PTR|rcode=0 PTR box2.mesh.internal" \
+                    "$(reverse "$box2_v6") PTR|rcode=0 PTR box2.mesh.internal" \
+                    "nosuch.mesh.internal A|rcode=3"; do
+                    want=${check#*|}
+                    # shellcheck disable=SC2086
+                    got=$(on "$node" python3 -c "$dnsq" "$server" ${check%|*} $ifname 2>&1)
+                    [ "$got" = "$want" ] || problems+=("$server ${check%|*} ${ifname:+(via $ifname) }gave '$got', not '$want'")
+                done
+            done
+        done
+        printf '%s\n' "${problems[@]}"
+    }
+    for node in hub box2; do
+        if [ "$node" = hub ]; then own4=$hub_v4 own6=$hub_v6; else own4=$box2_v4 own6=$box2_v6; fi
+        wait_for 15 dns_listening "$node" || true
+        problems=$(dns_case "$node" "$own4" "$own6")
+        listen=$("${node}_status" | json '", ".join(d["dns"]["listen"])' 2>/dev/null || echo "no status")
+        if [ -z "$problems" ]; then
+            pass "case D1 ($node): its responder on $listen answers, plainly and with the socket's interface set to hpk0: A and AAAA of hub.mesh.internal ($hub_v4, $hub_v6) and box2.mesh.internal ($box2_v4, $box2_v6), PTR of all four addresses in both reverse zones, and NXDOMAIN for nosuch.mesh.internal"
+        else
+            fail "case D1 ($node): $(tr '\n' ';' <<<"$problems")"
+        fi
+        # What systemd-resolved would have been told: the five calls, once, or again for each time hpk0 was
+        # made anew, which a new link needs; never a revert while the responder runs.
+        wanted=$(wanted_set "$node" "$own4" "$own6")
+        got=$(resolvectl_log "$node")
+        state=$("${node}_status" | json 'd["dns"]["resolver"]["state"]' 2>/dev/null || echo "no status")
+        sets=0 repeated=$wanted
+        for times in 1 2 3 4 5; do
+            if [ "$got" = "$repeated" ]; then sets=$times; break; fi
+            repeated=$repeated$'\n'$wanted
+        done
+        if [ "$sets" -gt 0 ] && [ "$state" = set ]; then
+            pass "case D2 ($node): its agent told the stand-in resolvectl, in this order ($sets time(s)): $(tr '\n' ';' <<<"$wanted"); status: resolver $state"
+        else
+            fail "case D2 ($node): resolvectl calls '$(tr '\n' ';' <<<"$got")', wanted '$(tr '\n' ';' <<<"$wanted")'; resolver state $state"
+        fi
+    done
+
+    # Nobody but the hub itself reaches the hub's port 53: box2 and the spoke over the mesh, and the spoke as
+    # a LAN host that routes the hub's app address to the hub's LAN address.
+    before=$(dns_counter hub)
+    problems=()
+    for server in "$hub_v4" "$hub_v6"; do
+        got=$(box2 python3 -c "$dnsq" "$server" hub.mesh.internal A 2>&1)
+        [ "$got" = timeout ] || problems+=("box2 -> $server UDP: '$got'")
+        got=$(box2 python3 -c "$tcp53" "$server" 2>&1)
+        [ "$got" = timeout ] || problems+=("box2 -> $server TCP: '$got'")
+        got=$(phone python3 -c "$dnsq" "$server" hub.mesh.internal A 2>&1)
+        [ "$got" = timeout ] || problems+=("spoke over the mesh -> $server UDP: '$got'")
+    done
+    phone ip route add "$hub_v4/32" via "$hub_lan" dev eth0 || problems+=("no route to $hub_v4 over the LAN on the spoke")
+    got=$(phone python3 -c "$dnsq" "$hub_v4" hub.mesh.internal A 2>&1)
+    [ "$got" = timeout ] || problems+=("spoke over the LAN -> $hub_v4 UDP: '$got'")
+    got=$(phone python3 -c "$tcp53" "$hub_v4" 2>&1)
+    [ "$got" = timeout ] || problems+=("spoke over the LAN -> $hub_v4 TCP: '$got'")
+    # The same route carries a ping, so the LAN path itself is open.
+    phone ping -c 1 -W 2 "$hub_v4" >/dev/null 2>&1 || problems+=("the spoke does not ping $hub_v4 over the LAN, so the LAN check proves nothing")
+    phone ip route del "$hub_v4/32" via "$hub_lan" dev eth0 || true
+    after=$(dns_counter hub)
+    [ "$before" = "$after" ] || problems+=("the hub's responder counted $before queries before and $after after")
+    if [ "${#problems[@]}" = 0 ]; then
+        pass "case D3: box2 and the stock spoke get no answer from the hub's port 53 on $hub_v4 and $hub_v6, over the mesh and as a LAN host routing to $hub_v4: UDP and TCP time out (no reset), and the hub's responder took no query ($before before, $after after)"
+    else
+        fail "case D3: $(IFS=';'; echo "${problems[*]}")"
+    fi
+
+    # box2's agent stopped with SIGTERM reverts hpk0; started where no systemd-resolved runs, it answers and
+    # runs no resolvectl, and status and doctor say so; then it starts as before.
+    problems=()
+    calls_before=$(resolvectl_log box2 | wc -l)
+    kill -TERM "$box2_agent_pid" || true
+    wait "$box2_agent_pid" 2>/dev/null || true
+    last=$(resolvectl_log box2 | tail -n 1)
+    [ "$last" = "revert hpk0" ] || problems+=("after SIGTERM the last call is '$last', not 'revert hpk0'")
+    calls_stopped=$(resolvectl_log box2 | wc -l)
+    box2_dns=(--resolvectl "$work/box2/resolvectl" --resolved-dir "$work/box2/no-resolved")
+    start_box2_agent
+    wait_for 30 answers box2 "$box2_v4" hub.mesh.internal A "rcode=0 A $hub_v4" || true
+    got=$(box2 python3 -c "$dnsq" "$box2_v4" hub.mesh.internal A 2>&1)
+    [ "$got" = "rcode=0 A $hub_v4" ] || problems+=("without systemd-resolved box2's responder gave '$got'")
+    state=$(box2_status | json 'd["dns"]["resolver"]["state"]' 2>/dev/null || echo "no status")
+    [ "$state" = absent ] || problems+=("without systemd-resolved box2's status says resolver '$state'")
+    doctor_line=$(box2_cli doctor 2>/dev/null | grep 'mesh names' || true)
+    [[ $doctor_line == *"no systemd-resolved"* ]] || problems+=("box2's doctor says '$doctor_line'")
+    [ "$(resolvectl_log box2 | wc -l)" = "$calls_stopped" ] || problems+=("box2's agent ran resolvectl without systemd-resolved: $(resolvectl_log box2 | tail -n 2 | tr '\n' ';')")
+    kill -TERM "$box2_agent_pid" || true
+    wait "$box2_agent_pid" 2>/dev/null || true
+    box2_dns=(--resolvectl "$work/box2/resolvectl" --resolved-dir "$work/box2/resolve")
+    start_box2_agent
+    wait_for 30 box2 ping -c 1 -W 1 "$hub_v6" || problems+=("box2 does not ping the hub after its agent started again")
+    wait_for 15 resolver_is box2 set || problems+=("box2's resolver is not set again after the restart")
+    if [ "${#problems[@]}" = 0 ]; then
+        pass "case D4: box2's agent reverted hpk0 on SIGTERM ($calls_before calls, then '$last'); started without systemd-resolved it answered hub.mesh.internal ($got), ran no resolvectl, and its status says resolver '$state' and its doctor '$doctor_line'; started again as before, it set hpk0 again"
+    else
+        fail "case D4: $(IFS=';'; echo "${problems[*]}")"
     fi
 fi
 
@@ -975,6 +1224,7 @@ else
         closed_before=$(box2_logged 'in-band socket and sync listener closed')
         warned_before=$(box2_logged 'the device was deleted behind the agent')
         swapped=0
+        dns_log_before=$(resolvectl_log box2 | wc -l)
         t_swap=$EPOCHREALTIME
         box2 sh -c 'ip link del hpk0 && ip link add hpk0 type wireguard' && swapped=1
         index_after=$(hpk0_index)
@@ -1046,6 +1296,7 @@ else
             fail "case 5c (decision-log rows 130 and 135): $(IFS=';'; echo "${problems[*]}")"
             { grep -E 'in-band|sync listener|devices|hpk0|deleted behind' "$work/box2-agent.log" || true; } | tail -n 10 | sed 's/^/      box2 agent: /'
         fi
+        dns_after_relink 5c "$dns_log_before"
     fi
 fi
 
@@ -1085,6 +1336,7 @@ else
     failed_before=$(box2_logged 'devices not brought to the netmap')
     closed_before=$(box2_logged 'in-band socket and sync listener closed')
     warned_before=$(box2_logged 'the device was deleted behind the agent')
+    dns_log_before=$(resolvectl_log box2 | wc -l)
     t_del=$EPOCHREALTIME
     box2 ip link del hpk0
     gone=$(hpk0_index)
@@ -1145,6 +1397,7 @@ else
         fail "case 5b: $(IFS=';'; echo "${problems[*]}") (hpk0 index $index_before -> ${index_after:-none}, back $back_text)"
         { grep -E 'in-band|sync listener|devices|hpk0' "$work/box2-agent.log" || true; } | tail -n 8 | sed 's/^/      box2 agent: /'
     fi
+    dns_after_relink 5b "$dns_log_before"
 fi
 
 # ----- case 4: coordinator and hub agent killed; box2 restarts from cache -----
@@ -1177,6 +1430,12 @@ else
     if wait_for 60 box2 ping -c 1 -W 1 "$hub_v4" && box2 ping -c 2 -W 2 "$hub_v6" >/dev/null 2>&1; then
         cache=$(box2_status | json 'd["cache"]["at_start"]')
         pass "case 4b: with coordinator and hub agent stopped, box2's agent restored the tunnel from its cache ($cache) in $((SECONDS - started)) s"
+        # The names come from box2's own verified state, so they resolve with the hub down.
+        if wait_for 15 answers box2 "$box2_v4" hub.mesh.internal A "rcode=0 A $hub_v4"; then
+            pass "case 4c: with the hub's agent and the coordinator stopped, box2's responder answers hub.mesh.internal with $hub_v4 from its cache"
+        else
+            fail "case 4c: with the hub down box2's responder gave '$(box2 python3 -c "$dnsq" "$box2_v4" hub.mesh.internal A 2>&1)'"
+        fi
     else
         fail "case 4b: no ping from box2 after its agent restarted from its cache"
         tail -n 10 "$work/box2-agent.log" | sed 's/^/      box2 agent: /'
@@ -1184,7 +1443,7 @@ else
 fi
 
 # ----- the criteria this rig does not cover -----
-skip "M2 criterion 1, DNS part: box2 by mesh name and resolvectl query on the hub: mesh DNS is not built, and resolvectl needs the host's systemd-resolved"
+skip "M2 criterion 1, DNS part: resolvectl query of the hub's own name: systemd-resolved does not run in an unprivileged namespace, and the real resolvectl would reach the host's; the agents' calls went to a stand-in (case D2), and the responders were asked directly (case D1)"
 skip "M2 criterion 6: hub Wi-Fi off for 10 minutes: no Wi-Fi in a namespace rig"
 
 if grep -q 'panicked' "$work"/*.log 2>/dev/null; then fail "a daemon panicked"; fi

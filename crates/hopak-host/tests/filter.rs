@@ -173,11 +173,45 @@ fn loopback_comes_first_and_the_final_rule_drops() {
 }
 
 #[test]
+fn the_dns_responders_port_is_open_to_loopback_alone() {
+    // DESIGN.md sections 7.4 and 8.3, decision-log row 147: after loopback, the port is dropped on the app
+    // addresses from every interface, so the `return` for other interfaces leaves nothing of it to ufw,
+    // and the drop of the agents' ports covers it once more on hpk0 and hpk-gw0.
+    for (me, held, v4, v6) in [
+        (HUB, &[STOCK, KIOSK][..], "100.80.7.1", "fd63:dcd:2966::1"),
+        (BOX, &[][..], "100.80.7.3", "fd63:dcd:2966::3"),
+    ] {
+        let text = filter_of(&Scene::home(), me, held, T0 + 60);
+        let input = chain(&text, "input");
+        assert_eq!(
+            input[1..3],
+            [
+                format!("ip daddr {v4} meta l4proto {{ tcp, udp }} th dport 53 drop"),
+                format!("ip6 daddr {v6} meta l4proto {{ tcp, udp }} th dport 53 drop"),
+            ],
+            "{text}"
+        );
+        assert!(position(&input, "th dport 53 drop") < position(&input, "return"));
+        // No other rule names the port but the drop of the agents' ports.
+        let named: Vec<&&str> = input.iter().filter(|rule| rule.contains(" 53")).collect();
+        assert_eq!(named.len(), 3, "{named:?}");
+    }
+    // The bootstrap tunnel has no responder.
+    assert!(
+        !bootstrap_text(NEWBOX).contains(" 53"),
+        "{}",
+        bootstrap_text(NEWBOX)
+    );
+}
+
+#[test]
 fn the_input_chain_keeps_the_order_of_the_outline() {
     let text = filter_of(&Scene::home().with_invite(), HUB, &[STOCK, KIOSK], T0 + 60);
     let input = chain(&text, "input");
     let order = [
         "iif \"lo\" accept",
+        "ip daddr 100.80.7.1 meta l4proto { tcp, udp } th dport 53 drop",
+        "ip6 daddr fd63:dcd:2966::1 meta l4proto { tcp, udp } th dport 53 drop",
         "ip saddr 100.80.7.0/24 drop",
         "ip6 saddr fd63:dcd:2966::/48 drop",
         "return",
@@ -543,6 +577,8 @@ fn the_bootstrap_table_is_replaced_and_hooked_as_the_netmaps_and_drops_mesh_sour
             .into_iter()
             .take_while(|rule| !rule.starts_with("iifname \"hpk0\"") && !rule.starts_with("meta nfproto"))
             .filter(|rule| !rule.contains("ip saddr 100.80.7.0/24"))
+            // A newcomer has no names, so no responder whose port it closes.
+            .filter(|rule| !rule.contains("th dport 53 drop"))
             .map(str::to_owned)
             .collect()
     };

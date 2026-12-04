@@ -3,16 +3,17 @@
 //! halves and never holds a secret.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddrV6;
+use std::net::{SocketAddr, SocketAddrV6};
 use std::path::Path;
 
+use hopak_core::dns::Zone;
 use hopak_core::{DeviceId, Netmap, NetmapError, Peer, PeerKind, PeerStats, WgError};
-use hopak_host::{ForwardFlag, Forwarding, IfName, Uplinks};
+use hopak_host::{ForwardFlag, Forwarding, IfName, Uplinks, server_arg};
 use hopak_proto::{MeshId, NodeId, RosterHash, Serial, WallTime, chain};
 use hopak_trust::{Psk, SpokeStanding, TrustState, Verified};
 use serde_json::{Value, json};
 
-use crate::agent::{CacheFile, CacheStatus, Refusals, RosterFrom};
+use crate::agent::{BindFault, CacheFile, CacheStatus, LinkDns, Refusals, RosterFrom};
 use crate::cache::Generation;
 use crate::endpoints::first_endpoint;
 use crate::join::{Bootstrap, EnrolmentView, KeyInUse};
@@ -83,6 +84,8 @@ pub(crate) struct View<'a> {
     pub(crate) now: WallTime,
     /// The agent's timings and counts (decision-log row 137).
     pub(crate) metrics: &'a Metrics,
+    /// Mesh DNS.
+    pub(crate) dns: DnsView<'a>,
 }
 
 /// What the status shows of the forwarding flags (DESIGN.md sections 6.7 and 9.2).
@@ -274,6 +277,59 @@ pub(crate) struct GossipView<'a> {
     pub(crate) sessions_out: usize,
 }
 
+/// Counts of the DNS responder since start (DESIGN.md section 7.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DnsCounters {
+    /// Datagrams that arrived.
+    pub(crate) queries: u64,
+    /// Answers with a record.
+    pub(crate) records: u64,
+    /// Answers without a record for a name that exists.
+    pub(crate) no_data: u64,
+    /// Answers that no node has the name.
+    pub(crate) nxdomain: u64,
+    /// Refusals of names outside the mesh's zones.
+    pub(crate) refused: u64,
+    /// Queries the responder does not handle or could not read, answered with an error.
+    pub(crate) malformed: u64,
+    /// Datagrams that were no query to answer: shorter than a header, over 512 bytes, or a response.
+    pub(crate) dropped: u64,
+    /// Answers the socket did not take.
+    pub(crate) send_errors: u64,
+}
+
+/// What the status shows of what systemd-resolved was told about `hpk0`.
+#[derive(Debug)]
+pub(crate) enum ResolverView<'a> {
+    /// The agent runs no `resolvectl`.
+    Unmanaged,
+    /// Nothing is set: the responder is not bound.
+    Off,
+    /// No systemd-resolved on this host.
+    Absent,
+    /// Set since `at`.
+    Set { link: &'a LinkDns, at: WallTime },
+    /// The last attempt failed at `at`.
+    Failed {
+        link: &'a LinkDns,
+        error: &'a str,
+        at: WallTime,
+    },
+}
+
+/// What the status shows of mesh DNS (DESIGN.md section 7.4, decision-log rows 145 to 148).
+#[derive(Debug)]
+pub(crate) struct DnsView<'a> {
+    /// The names, once the agent holds a roster.
+    pub(crate) zone: Option<&'a Zone>,
+    /// Where the responder is bound.
+    pub(crate) listen: Vec<SocketAddr>,
+    /// The binds that failed at the last attempt.
+    pub(crate) faults: &'a [BindFault],
+    pub(crate) resolver: ResolverView<'a>,
+    pub(crate) counters: DnsCounters,
+}
+
 /// What the status shows of the stream to the coordinator (DESIGN.md sections 4.2 and 4.6).
 #[derive(Debug)]
 pub(crate) struct CoordView<'a> {
@@ -372,6 +428,7 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "cache": view.cache_refused,
         },
         "gossip": gossip(view),
+        "dns": dns(&view.dns),
         "upgrade_required": state.map(|state| state.upgrade_required().map(|alarm| format!("{alarm:?}")).collect::<Vec<_>>()),
         "metrics": view.metrics.to_json(),
         "now": view.now.as_secs(),
@@ -440,6 +497,57 @@ fn gossip(view: &View<'_>) -> Value {
             "heads_sent": counters.heads_sent,
             "send_errors": counters.send_errors,
             "streams_refused": counters.streams_refused,
+        },
+    })
+}
+
+/// Mesh DNS (DESIGN.md section 7.4, decision-log rows 145 to 148), a contract with `doctor`, `status` and
+/// the rigs: the suffix and how many names the roster gives, where the responder answers or why not, what
+/// systemd-resolved was told, and the counts of this run. `resolver.state` is `set`, `failed`, `absent` (no
+/// systemd-resolved on this host), `off` (the responder is not bound) or `unmanaged` (the agent runs no
+/// `resolvectl`).
+fn dns(view: &DnsView<'_>) -> Value {
+    let faults: Vec<Value> = view
+        .faults
+        .iter()
+        .map(|fault| {
+            json!({
+                "address": fault.at.to_string(),
+                "error": fault.error,
+                "holder": fault.holder,
+            })
+        })
+        .collect();
+    let (state, link, error, since) = match &view.resolver {
+        ResolverView::Unmanaged => ("unmanaged", None, None, None),
+        ResolverView::Off => ("off", None, None, None),
+        ResolverView::Absent => ("absent", None, None, None),
+        ResolverView::Set { link, at } => ("set", Some(*link), None, Some(at.as_secs())),
+        ResolverView::Failed { link, error, at } => ("failed", Some(*link), Some(*error), Some(at.as_secs())),
+    };
+    let counters = view.counters;
+    json!({
+        "suffix": view.zone.map(|zone| zone.suffix().to_string()),
+        "names": view.zone.map(Zone::len),
+        "listen": view.listen.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "bind_errors": faults,
+        "resolver": {
+            "state": state,
+            "link": DeviceId::Mesh.interface(),
+            "servers": link.map(|link| link.servers.iter().copied().map(server_arg).collect::<Vec<_>>()),
+            "domains": link.map(|link| link.domains.clone()),
+            "error": error,
+            "since": since,
+        },
+        "counters": {
+            "queries": counters.queries,
+            "records": counters.records,
+            "no_data": counters.no_data,
+            "nxdomain": counters.nxdomain,
+            "refused": counters.refused,
+            "malformed": counters.malformed,
+            "dropped": counters.dropped,
+            "send_errors": counters.send_errors,
         },
     })
 }

@@ -37,6 +37,7 @@
 //! redemption and the hello of its enrolment stream with the invite's credential key, and nothing else; it
 //! never sees the authority key (section 4.6). Every wall-clock read goes through its [`WallClock`].
 
+mod dns;
 mod enrol;
 mod peers;
 mod remote;
@@ -48,7 +49,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hopak_core::{DeviceId, Netmap, NetmapBuilder, NetmapError};
-use hopak_host::{FilterParams, IfName};
+use hopak_host::{FilterParams, IfName, Resolvectl};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
     AddressPlan, MeshId, NodeId, NodeRecord, NoticeCode, Roster, Serial, SigPublicKey, Ula, WallTime,
@@ -82,6 +83,8 @@ use crate::status::{self, UplinkScan};
 use crate::text;
 use crate::upstream::{self, Upstream};
 
+pub(crate) use self::dns::{BindFault, LinkDns};
+use self::dns::{DnsEvent, DnsMode, DnsState};
 use self::peers::{PeerEvent, PeerMode, PeerState};
 
 /// The longest the driver waits before it rebuilds the netmap (DESIGN.md section 12.2).
@@ -440,6 +443,8 @@ pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers> {
     peers: PeerState<P>,
     /// How long the agent's steps take, and its counts (decision-log row 137).
     metrics: Metrics,
+    /// The DNS responder and what systemd-resolved was told (DESIGN.md section 7.4).
+    dns: DnsState,
 }
 
 /// Where a signed object came from, for the log, the refusal counters and `status` (decision-log row 131).
@@ -548,6 +553,7 @@ enum Event<S, T> {
     Link(Result<Msg, LinkError>),
     Control(LinkEvent<S>),
     Peer(PeerEvent<T>),
+    Dns(DnsEvent),
     Timer,
 }
 
@@ -680,6 +686,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             resets: status::ResetLog::default(),
             peers: PeerState::new(peers, mode, now),
             metrics: Metrics::new(Instant::now()),
+            dns: DnsState::new(),
         };
         agent.publishing = agent.publishes();
         agent.follow_upstream();
@@ -742,6 +749,26 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self
     }
 
+    /// Has the agent tell systemd-resolved about its DNS responder through `resolvectl` (DESIGN.md section
+    /// 7.4): once the responder is bound, its addresses become `hpk0`'s DNS servers for the mesh's names
+    /// and reverse zones, and they are reverted when it closes and when the agent stops. Without it the
+    /// agent runs no `resolvectl`, which is how every test and rig keeps the host's resolver untouched; the
+    /// daemon calls it for `--resolvectl`, which its unit passes (decision-log row 148).
+    #[must_use]
+    pub fn with_resolvectl(mut self, resolvectl: Resolvectl) -> Self {
+        self.dns.set_resolvectl(resolvectl);
+        self
+    }
+
+    /// Binds the DNS responder at `at`, at most two addresses, in place of the app addresses on port 53,
+    /// once the agent holds a netmap, also without devices: for tests, which may not bind port 53. Port 0
+    /// binds a free port, which `status` shows in `dns.listen`.
+    #[must_use]
+    pub fn with_dns_at(mut self, at: Vec<SocketAddr>) -> Self {
+        self.dns.set_mode(DnsMode::Given(at));
+        self
+    }
+
     /// The netmap the agent applied last, or built last when it has no devices.
     pub fn netmap(&self) -> Option<&Netmap> {
         self.netmap.as_deref()
@@ -783,6 +810,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let mut watchdog_at = Instant::now();
         if *stop.borrow_and_update() {
             self.peers.stop_sessions();
+            self.dns_stop().await;
             return self;
         }
         loop {
@@ -801,6 +829,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 msg = next_msg(&mut self.coord.link) => Event::Link(msg),
                 event = self.control.next_event() => Event::Control(event),
                 event = self.peers.next_event() => Event::Peer(event),
+                event = self.dns.next_event() => Event::Dns(event),
                 () = tokio::time::sleep_until(wake) => Event::Timer,
             };
             let timer = matches!(event, Event::Timer);
@@ -810,6 +839,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
                 Event::Link(msg) => self.on_link(msg).await,
                 Event::Control(event) => self.on_control(event).await,
                 Event::Peer(event) => self.on_peer(event).await,
+                Event::Dns(event) => self.on_dns(event),
                 Event::Timer => self.on_timer().await,
             }
             // A stream that is never quiet wins every `select!` above the timer, so what is due runs after
@@ -822,6 +852,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         }
         self.answer_status_waiters(true).await;
         self.peers.stop_sessions();
+        self.dns_stop().await;
         tell(notifier.as_ref(), notify::STOPPING);
         self
     }
@@ -1488,6 +1519,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self.rebuild(snapshot).await;
         self.try_hand_over().await;
         self.peers_after_rebuild().await;
+        self.dns_after_rebuild().await;
     }
 
     /// Rebuilds the netmap and brings the devices to it ([`Self::build_and_apply`]), then notes when the
@@ -2160,6 +2192,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             next_expiry: self.next_expiry,
             now: self.wall(),
             metrics: &self.metrics,
+            dns: self.dns_view(),
         };
         let json = status::render(&view).to_string();
         self.metrics.since(Step::Status, started);

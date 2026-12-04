@@ -105,6 +105,7 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     }
     forwarding(&status["forwarding"], now, out)?;
     exit(&status["exit"], out)?;
+    mesh_names(&status["dns"], out)?;
     for device in status["devices"].as_array().into_iter().flatten() {
         let peers = device["peers"].as_array();
         writeln!(
@@ -143,6 +144,37 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     let refused = status["refused"].as_u64().unwrap_or(0);
     if refused > 0 {
         writeln!(out, "refused signed objects since start: {refused}")?;
+    }
+    Ok(())
+}
+
+/// Mesh names (DESIGN.md section 7.4): where the agent answers them and whether this computer asks it.
+/// Nothing before a roster, and nothing from an agent without mesh DNS.
+fn mesh_names(dns: &Value, out: &mut impl Write) -> anyhow::Result<()> {
+    let Some(suffix) = dns["suffix"].as_str() else {
+        return Ok(());
+    };
+    let listen = names(&dns["listen"]);
+    let answered = if listen.is_empty() {
+        "not answered yet".to_owned()
+    } else {
+        format!("answered on {}", listen.join(", "))
+    };
+    let asked = match dns.pointer("/resolver/state").and_then(Value::as_str) {
+        Some("set") => "systemd-resolved asks the agent for them",
+        Some("absent") => "no systemd-resolved on this computer, so they work only when asked of the agent",
+        Some("failed") => "systemd-resolved did not take the agent's settings (hopak doctor says why)",
+        Some("unmanaged") => "the agent runs no resolvectl, so this computer does not ask it",
+        _ => "systemd-resolved is not told yet",
+    };
+    writeln!(out, "mesh names: <name>.{suffix}, {answered}; {asked}")?;
+    for fault in dns["bind_errors"].as_array().into_iter().flatten() {
+        writeln!(
+            out,
+            "  not answered on {}: {}",
+            text(&fault["address"]),
+            text(&fault["error"])
+        )?;
     }
     Ok(())
 }
@@ -1000,6 +1032,44 @@ mod tests {
     /// The hub's text with the phone's exit through an uplink whose flag the agent set: the exit's lines
     /// between the forwarding and the interfaces, and each device with the grant marked with its gateway,
     /// "here" for the hub's own. Nothing else changes.
+    #[test]
+    fn mesh_names_say_where_they_are_answered_and_whether_this_computer_asks() {
+        let status = |dns: Value| {
+            let mut out = Vec::new();
+            render(
+                &serde_json::json!({ "node": { "initialised": true }, "dns": dns }),
+                &mut out,
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let text = status(serde_json::json!({
+            "suffix": "mesh.internal",
+            "listen": ["100.80.7.1:53", "[fd5e:1c2b:3a49::1]:53"],
+            "bind_errors": [],
+            "resolver": { "state": "set" },
+        }));
+        assert!(
+            text.contains(
+                "mesh names: <name>.mesh.internal, answered on 100.80.7.1:53, [fd5e:1c2b:3a49::1]:53; \
+                 systemd-resolved asks the agent for them\n"
+            ),
+            "{text}"
+        );
+        let text = status(serde_json::json!({
+            "suffix": "mesh.internal",
+            "listen": [],
+            "bind_errors": [{ "address": "100.80.7.1:53", "error": "Address in use" }],
+            "resolver": { "state": "absent" },
+        }));
+        assert!(text.contains("not answered yet; no systemd-resolved"), "{text}");
+        assert!(
+            text.contains("  not answered on 100.80.7.1:53: Address in use\n"),
+            "{text}"
+        );
+        assert!(!status(serde_json::json!({ "suffix": null })).contains("mesh names"));
+    }
+
     #[test]
     fn the_hub_shows_its_exit_devices_their_uplink_its_flag_and_the_exit_table() {
         let yes = Value::Bool(true);

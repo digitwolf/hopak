@@ -23,8 +23,10 @@
 //! decision-log row 138); its `status` shows both in `exit`. Agents gossip their `Head` on UDP
 //! 8766 between app addresses and sync with each other on their own sync port, so a roster reaches the
 //! peers of the node that signed it without the coordinator ([`peers`]; sections 4.3 and 10.3, decision-log
-//! rows 129 to 131). `Probe` and the rest of the in-band messages, the path manager, DNS and the relay's
-//! forwarding are still to come.
+//! rows 129 to 131). The agent answers DNS for the mesh's names on its own app addresses, port 53, from its
+//! verified state, and with `--resolvectl` has systemd-resolved send it those names and the reverse zones of
+//! the mesh's prefixes (section 7.4, decision-log rows 145 to 148). `Probe` and the rest of the in-band
+//! messages, the path manager and the relay's forwarding are still to come.
 //!
 //! | Need | Use |
 //! |---|---|
@@ -34,6 +36,8 @@
 //! | Run its gossip and peer sync on the caller's transports | [`Agent::with_peer_net`], a [`PeerNet`] |
 //! | Run it on the caller's wall clock (tests, the simulator) | [`Agent::with_wall_clock`], a [`WallClock`] |
 //! | Give it the uplinks of the internet exit (tests, the simulator) | [`Agent::with_uplinks`] |
+//! | Have it point systemd-resolved at its DNS responder | [`Agent::with_resolvectl`] |
+//! | Bind its DNS responder at the caller's addresses (tests) | [`Agent::with_dns_at`] |
 //! | Draw keys, nonces, jitter from the caller's source | [`AgentFiles::load_with`], [`Agent::with_random`] |
 //! | Read a newcomer's join file | [`JoinAnchor`], [`JoinProgress`] |
 //! | The join's deadline | [`join_deadline`], [`REDEMPTION_HOLD`], [`JOIN_CLOCK_MARGIN`], [`LAST_CALL`] |

@@ -14,7 +14,10 @@ After=network.target
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/bin/hopakd
+# --resolvectl: the agent points systemd-resolved at its DNS responder for the mesh's names, and reverts it
+# on stop, as uid 0, which needs no polkit rule (DESIGN.md section 7.4). Without the flag it leaves the host's
+# resolver alone.
+ExecStart=/usr/bin/hopakd --resolvectl /usr/bin/resolvectl
 Restart=on-failure
 RestartSec=2s
 # The driver pings the watchdog at half this interval; a driver that hangs is restarted.

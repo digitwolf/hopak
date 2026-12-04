@@ -4,6 +4,9 @@
 //! exact commands and the exact file those values give, and carries them out only after an interactive yes,
 //! or with `--yes`; without a terminal to ask on it refuses.
 //!
+//! From the agent's status it also says whether this computer finds the others by their mesh names, and what
+//! to do when it does not (DESIGN.md section 7.4).
+//!
 //! On a gateway whose agent's status lists exit devices (DESIGN.md section 9.2, decision-log row 138),
 //! `doctor` also judges the internet exit: the uplinks and their forwarding flags, table `inet hopak-exit`,
 //! ufw's routed policy and route rules, and the forward chains of other tables; and `setup --ufw` offers the
@@ -315,6 +318,7 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
     {
         lines.push((Status::Fail, format!("exit: {}", fault.as_str().unwrap_or("-"))));
     }
+    lines.extend(dns_findings(&status["dns"]));
     for spoke in status["spokes"].as_array().into_iter().flatten() {
         let name = spoke["name"].as_str().unwrap_or("-");
         if spoke["expiry_soon"] == Value::Bool(true) {
@@ -327,6 +331,70 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
         if spoke["never_expires"] == Value::Bool(true) {
             lines.push((Status::Info, format!("device {name}: never expires")));
         }
+    }
+    lines
+}
+
+/// What `doctor` says of mesh names (DESIGN.md section 7.4, decision-log rows 147 and 148), from the
+/// status's `dns`: nothing before the node holds a roster, or from an agent that predates mesh DNS; then
+/// whether the agent answers on its mesh addresses and whether systemd-resolved asks it, in plain words
+/// with what to do.
+fn dns_findings(dns: &Value) -> Vec<(Status, String)> {
+    let Some(suffix) = dns["suffix"].as_str() else {
+        return Vec::new();
+    };
+    let example = format!("<name>.{suffix}");
+    let mut lines = Vec::new();
+    for fault in dns["bind_errors"].as_array().into_iter().flatten() {
+        let held = fault["holder"]
+            .as_str()
+            .map_or_else(String::new, |holder| format!(", held by {holder}"));
+        lines.push((
+            Status::Fail,
+            format!(
+                "mesh names: the agent cannot answer on {} ({}{held}). Tip: another DNS server may use port \
+                 53 on every address; have it listen on its own addresses only, then restart hopakd",
+                fault["address"].as_str().unwrap_or("-"),
+                fault["error"].as_str().unwrap_or("-"),
+            ),
+        ));
+    }
+    let listening = dns["listen"].as_array().is_some_and(|listen| !listen.is_empty());
+    let resolver = &dns["resolver"];
+    match resolver["state"].as_str() {
+        Some("set") => lines.push((
+            Status::Ok,
+            format!("mesh names: this computer finds the others as {example}, through systemd-resolved"),
+        )),
+        Some("absent") => lines.push((
+            Status::Info,
+            format!(
+                "mesh names: this computer has no systemd-resolved, so names like {example} do not work \
+                 here; use the mesh addresses that hopak status shows. Tip: to have names, turn it on with \
+                 sudo systemctl enable --now systemd-resolved"
+            ),
+        )),
+        Some("failed") => lines.push((
+            Status::Fail,
+            format!(
+                "mesh names: systemd-resolved did not take the agent's settings, so names like {example} do \
+                 not work here: {}. The agent tries again every minute; resolvectl status hpk0 shows what \
+                 systemd-resolved holds",
+                resolver["error"].as_str().unwrap_or("-")
+            ),
+        )),
+        Some("unmanaged") if listening => lines.push((
+            Status::Info,
+            format!(
+                "mesh names: the agent answers {example} on its mesh addresses, but was started without \
+                 --resolvectl, so this computer does not ask it. Tip: the packaged hopakd.service passes \
+                 --resolvectl /usr/bin/resolvectl; add it to the unit's ExecStart if yours lacks it, then \
+                 sudo systemctl daemon-reload and sudo systemctl restart hopakd"
+            ),
+        )),
+        // A text from the agent, not an enum: `off` (nothing bound yet, which the netmap and interface lines
+        // explain), `unmanaged` without a listener, and a state a newer agent adds say nothing here.
+        _ => {}
     }
     lines
 }
@@ -657,6 +725,77 @@ mod tests {
             lines
                 .iter()
                 .any(|(status, line)| *status == Status::Warn && line.contains("device renew phone-stock"))
+        );
+    }
+
+    #[test]
+    fn mesh_names_are_reported_in_plain_words() {
+        let dns = |state: &str, extra: Value| {
+            let mut dns = serde_json::json!({
+                "suffix": "mesh.internal",
+                "names": 2,
+                "listen": ["100.80.7.1:53", "[fd5e:1c2b:3a49::1]:53"],
+                "bind_errors": [],
+                "resolver": { "state": state, "error": null },
+            });
+            if let (Some(dns), Some(extra)) = (dns.as_object_mut(), extra.as_object()) {
+                dns.extend(extra.clone());
+            }
+            dns_findings(&dns)
+        };
+        let set = dns("set", Value::Null);
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert_eq!(set[0].0, Status::Ok);
+        assert!(set[0].1.contains("<name>.mesh.internal"), "{set:?}");
+        let absent = dns("absent", Value::Null);
+        assert_eq!(
+            absent[0].0,
+            Status::Info,
+            "a host without systemd-resolved is no fault: {absent:?}"
+        );
+        assert!(absent[0].1.contains("no systemd-resolved"), "{absent:?}");
+        assert!(
+            absent[0].1.contains("systemctl enable --now systemd-resolved"),
+            "{absent:?}"
+        );
+        let failed = dns(
+            "failed",
+            serde_json::json!({ "resolver": { "state": "failed", "error": "resolvectl dns hpk0 failed" } }),
+        );
+        assert_eq!(failed[0].0, Status::Fail);
+        assert!(failed[0].1.contains("resolvectl dns hpk0 failed"), "{failed:?}");
+        let held = dns(
+            "off",
+            serde_json::json!({
+                "listen": [],
+                "bind_errors": [{ "address": "100.80.7.1:53", "error": "Address in use", "holder": "uid 0" }],
+            }),
+        );
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].0, Status::Fail);
+        assert!(
+            held[0].1.contains("100.80.7.1:53") && held[0].1.contains("held by uid 0"),
+            "{held:?}"
+        );
+        let unmanaged = dns("unmanaged", Value::Null);
+        assert_eq!(unmanaged[0].0, Status::Info);
+        assert!(
+            unmanaged[0].1.contains("--resolvectl /usr/bin/resolvectl"),
+            "{unmanaged:?}"
+        );
+        // Each line is one sentence run, without the indentation of a continued literal.
+        for lines in [&set, &absent, &failed, &held, &dns("unmanaged", Value::Null)] {
+            assert!(lines.iter().all(|(_, line)| !line.contains("  ")), "{lines:?}");
+        }
+        // Nothing before a roster, and nothing from an agent without mesh DNS.
+        assert_eq!(dns_findings(&serde_json::json!({ "suffix": null })), []);
+        assert_eq!(dns_findings(&Value::Null), []);
+        assert!(
+            agent_findings(
+                &serde_json::json!({ "dns": { "suffix": "mesh.internal", "resolver": { "state": "set" } } })
+            )
+            .iter()
+            .any(|(status, line)| *status == Status::Ok && line.starts_with("mesh names: ")),
         );
     }
 

@@ -7,8 +7,8 @@
 //! nothing that does I/O.
 //!
 //! What exists today: the backend contract, the netmap and its differ, the control client of the control and
-//! sync streams and the sync server ([`control`]), and roster gossip ([`gossip`]). The path manager and the
-//! DNS codec of DESIGN.md section 12.1 are still to come.
+//! sync streams and the sync server ([`control`]), roster gossip ([`gossip`]) and the mesh's names with
+//! their DNS codec ([`dns`]). The path manager of DESIGN.md section 12.1 is still to come.
 //!
 //! | Need | Use |
 //! |---|---|
@@ -29,6 +29,7 @@
 //! | Answer a peer's sync stream | [`control::SyncServer`], with [`control::ServerConfig`] |
 //! | Send `Head`s, and know when one makes the node sync | [`gossip::Gossip`], with [`gossip::head`] |
 //! | Pause before a stream is opened again | [`control::Backoff`], [`control::backoff_delay`] |
+//! | Answer DNS queries for the mesh's names | [`dns::Zone`], with [`dns::decode`] and [`dns::Answer`] |
 //!
 //! # From the state to the device
 //!
@@ -194,6 +195,7 @@
 )]
 
 pub mod control;
+pub mod dns;
 pub mod gossip;
 
 mod backend;

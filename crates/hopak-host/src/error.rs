@@ -208,6 +208,56 @@ pub enum NftError {
     },
 }
 
+/// Why `resolvectl` did not change what systemd-resolved does with a link (DESIGN.md section 7.4,
+/// decision-log row 148).
+#[derive(Debug, thiserror::Error)]
+pub enum ResolvectlError {
+    /// The program could not be started.
+    #[error("starting {program}")]
+    Spawn {
+        /// The program that was run.
+        program: PathBuf,
+        /// The error of the spawn.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The program's output could not be read.
+    #[error("reading the output of {program}")]
+    Pipe {
+        /// The program that was run.
+        program: PathBuf,
+        /// The error of the pipe.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The program did not finish in time and was killed.
+    #[error(
+        "{program} {command} did not finish within {ms} ms",
+        ms = crate::resolved::RESOLVECTL_TIMEOUT.as_millis()
+    )]
+    TimedOut {
+        /// The program that was run.
+        program: PathBuf,
+        /// The command it was given, such as `dns`.
+        command: &'static str,
+    },
+    /// The program failed. Its error output is kept, cut to 1 KiB: systemd-resolved's or D-Bus's message,
+    /// which names the link and nothing secret.
+    #[error("{program} {command} {link} failed ({status}): {stderr}")]
+    Failed {
+        /// The program that was run.
+        program: PathBuf,
+        /// The command it was given.
+        command: &'static str,
+        /// The link it was given.
+        link: String,
+        /// How it ended.
+        status: ExitStatus,
+        /// What it wrote to its standard error.
+        stderr: String,
+    },
+}
+
 /// Why a value the doctor reads from the host could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
@@ -247,6 +297,7 @@ const _: () = {
     const fn is_error<T: std::error::Error + Send + Sync + 'static>() {}
     is_error::<HostError>();
     is_error::<NftError>();
+    is_error::<ResolvectlError>();
     is_error::<ProbeError>();
     assert!(size_of::<HostError>() <= 128, "keep the Err side small");
     assert!(size_of::<NftError>() <= 128, "keep the Err side small");

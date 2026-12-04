@@ -108,7 +108,8 @@ pub(crate) fn render_bootstrap(tunnel: &BootstrapHost) -> FilterScript {
     );
     // In: replies to the node's own address, and nothing else. No roster gives it an IPv4 address yet.
     chain_start(&mut out, "input");
-    input_start(&mut out, &ours, None, tunnel.ula().prefix());
+    // No roster, no names: the bootstrap tunnel has no responder.
+    input_start(&mut out, &ours, None, tunnel.ula().prefix(), (None, None));
     own_addresses(&mut out, None, &[tunnel.address()]);
     stateful(&mut out, 2, "");
     out.line(2, "drop");
@@ -163,11 +164,35 @@ fn chain_start(out: &mut Out, hook: &str) {
     );
 }
 
-/// The first rules of the input chain: loopback, then mesh sources dropped on every interface but `ours`,
-/// where `mesh4` is the IPv4 prefix if the node knows it, then whatever else arrives elsewhere left to ufw.
-fn input_start(out: &mut Out, ours: &str, mesh4: Option<&str>, ula: Ipv6Prefix) {
+/// The first rules of the input chain: loopback, then the DNS responder's port on `responder`, the node's
+/// app addresses, dropped from every other interface, then mesh sources dropped on every interface but
+/// `ours`, where `mesh4` is the IPv4 prefix if the node knows it, then whatever else arrives elsewhere left
+/// to ufw.
+fn input_start(
+    out: &mut Out,
+    ours: &str,
+    mesh4: Option<&str>,
+    ula: Ipv6Prefix,
+    responder: (Option<Ipv4Addr>, Option<Ipv6Addr>),
+) {
     // Loopback first: the node's own traffic to its mesh addresses, the resolver's queries included.
     out.line(2, "iif \"lo\" accept");
+    // The responder answers the local resolver alone (DESIGN.md sections 7.4 and 8.3, decision-log row 147).
+    // Its port is dropped on hpk0 and hpk-gw0 further down; these lines also drop it on every other
+    // interface, where the `return` below would leave a LAN host that routes to an app address to ufw.
+    let (v4, v6) = responder;
+    if let Some(own) = v4 {
+        out.line(
+            2,
+            format_args!("ip daddr {own} meta l4proto {{ tcp, udp }} th dport {DNS_PORT} drop"),
+        );
+    }
+    if let Some(own) = v6 {
+        out.line(
+            2,
+            format_args!("ip6 daddr {own} meta l4proto {{ tcp, udp }} th dport {DNS_PORT} drop"),
+        );
+    }
     if let Some(mesh4) = mesh4 {
         out.line(2, format_args!("iifname != {ours} ip saddr {mesh4} drop"));
     }
@@ -346,7 +371,13 @@ fn input(out: &mut Out, facts: &Facts, netmap: &Netmap, params: FilterParams) {
     let ours = quoted_set(&facts.ifaces);
     let wg_port = params.wg_port();
     chain_start(out, "input");
-    input_start(out, &ours, Some(&facts.mesh4), facts.ula);
+    input_start(
+        out,
+        &ours,
+        Some(&facts.mesh4),
+        facts.ula,
+        (facts.own_v4, facts.own_v6),
+    );
     // The pin precedes the stateful shortcut, which would pass a pinned peer's nested datagrams as replies.
     out.line(
         2,

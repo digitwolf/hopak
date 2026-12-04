@@ -1797,3 +1797,49 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
   another session's build loaded the machine; eleven runs after it passed. Which text never arrived was not kept.
 - A fix: on a timeout, print the last screen the test read, so that the next failure says what was missing; then
   decide between a longer wait and a real fault.
+
+## #90 `resolvectl` under the agent's unit and `resolvectl query` on a real hub have not run
+
+- Found 2026-12-03 with mesh DNS on Linux (DESIGN.md section 7.4, rows 147 and 148). Touches `bin/hopakd`
+  (`agent/dns.rs`, `systemd/hopakd.service`) and `crates/hopak-host` (`resolved.rs`).
+- No rig can run systemd-resolved: an unprivileged namespace has none, and its `/run` and D-Bus socket are the
+  host's, so `tests/m2-netns.sh` gives the agents a stand-in that records its arguments (case D2). What the
+  stand-in cannot show: that systemd-resolved takes the five commands from the agent as uid 0 with the unit's
+  two capabilities, `NoNewPrivileges`, `ProtectSystem=strict`, `RestrictAddressFamilies` and
+  `SystemCallFilter=@system-service` (D-Bus is `AF_UNIX`, which the unit allows; polkit is not asked of uid 0);
+  that it sends a lookup of `~mesh.internal` to the responder over `lo` as the rig's `IP_UNICAST_IF` client
+  does; that a `PTR` lookup of a 100.64.0.0/10 address is not refused by DNSSEC with `dnssec hpk0 no`; and the
+  last part of M2 criterion 1, `resolvectl query <hub>.mesh.internal` on the hub. Two orderings are unchecked too:
+  the unit is ordered after `network.target` alone, so an agent that applies before systemd-resolved has made
+  `/run/systemd/resolve` reports `absent` and sets the link only at a later rebuild, within 60 s; and whether
+  systemd-resolved keeps the link's settings across a restart of its own is not known here, while `status` would
+  go on saying `set` (see #91).
+- A fix: on the owner's hub, after the next install, run `resolvectl status hpk0`, `resolvectl query
+  hub.mesh.internal`, a query of the second host's name and of one reverse name of each family, and
+  `systemctl stop hopakd` followed by `resolvectl status hpk0`, which should show no DNS server for the link.
+  Record the result in DESIGN.md section 16.2.
+
+## #91 The agent does not see what systemd-resolved holds, nor whether the host's lookups go through it
+
+- Found 2026-12-03 with mesh DNS on Linux (DESIGN.md section 7.4, row 148). Touches `bin/hopakd`
+  (`agent/dns.rs`) and `bin/hopak` (`doctor.rs`).
+- The agent writes `hpk0`'s settings when the servers, the domains or `hpk0`'s interface index change, and
+  never reads them back. A `resolvectl revert hpk0` by hand, or a network manager that writes the link's DNS,
+  lasts until the next such change, while `status` still says `set`. And `set` says nothing of the host's own
+  lookups: a host whose `/etc/resolv.conf` does not name systemd-resolved's stub (127.0.0.53) and whose
+  `nsswitch.conf` has no `resolve` sends `getaddrinfo` past systemd-resolved, and mesh names fail there while
+  `resolvectl query` answers.
+- A fix: `doctor` reads `resolvectl dns hpk0` and `resolvectl domain hpk0` and compares them with the status,
+  and checks that `/etc/resolv.conf` names 127.0.0.53 or that `nsswitch.conf`'s `hosts` line has `resolve`,
+  with a tip for each. Whether the agent should also look again at each rebuild is a trade of one more child
+  process a minute against a drift that only a hand or another program makes.
+
+## #92 The Docker M2 rig has no DNS case
+
+- Found 2026-12-03. Touches `tests/docker/m2.sh`.
+- `tests/m2-netns.sh` asks both responders for both nodes' names and addresses and checks that no peer, spoke or
+  LAN host reaches port 53 (case D). `tests/docker/m2.sh`, which runs the same criteria in rootless Docker,
+  has no such case and starts the agents without `--resolvectl`, so it shows nothing of mesh DNS.
+- A fix: port case D, with the `dnsq` and `tcp53` programs, and give the containers' agents a recording
+  `resolvectl` as the namespace rig does. A container has its own `/run`, so there the real program would
+  find no systemd-resolved and run nothing.

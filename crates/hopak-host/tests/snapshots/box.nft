@@ -10,6 +10,8 @@ table inet hopak {
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
 		iif "lo" accept
+		ip daddr 100.80.7.3 meta l4proto { tcp, udp } th dport 53 drop
+		ip6 daddr fd63:dcd:2966::3 meta l4proto { tcp, udp } th dport 53 drop
 		iifname != "hpk0" ip saddr 100.80.7.0/24 drop
 		iifname != "hpk0" ip6 saddr fd63:dcd:2966::/48 drop
 		iifname != "hpk0" return

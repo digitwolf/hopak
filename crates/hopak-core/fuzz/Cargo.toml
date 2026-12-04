@@ -1,6 +1,6 @@
 # Fuzz targets for hopak-core (DESIGN.md section 14): the control client, which takes the bytes of a
-# control, enrolment or sync stream from a server it does not trust. Run with cargo-fuzz on a nightly
-# toolchain:
+# control, enrolment or sync stream from a server it does not trust, and the DNS responder, which takes a
+# query from any local process (section 7.4). Run with cargo-fuzz on a nightly toolchain:
 #
 #   cd crates/hopak-core && cargo +nightly fuzz run <target> -- -max_total_time=60
 #
@@ -13,7 +13,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "hopak: fuzz targets for the control client of hopak-core"
+description = "hopak: fuzz targets for the control client and the DNS codec of hopak-core"
 
 [package.metadata]
 cargo-fuzz = true
@@ -28,6 +28,13 @@ hopak-trust = { path = "../../hopak-trust" }
 [[bin]]
 name = "control"
 path = "fuzz_targets/control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
 test = false
 doc = false
 bench = false

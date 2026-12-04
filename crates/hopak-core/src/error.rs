@@ -296,8 +296,101 @@ pub enum ServerClose {
     },
 }
 
+/// Why a DNS datagram is not a query the responder answers in full (DESIGN.md section 7.4).
+///
+/// The first three leave nothing to answer: the datagram is dropped ([`Self::answered`] is false). Every
+/// other one is answered with a bare header: NOTIMP for [`Self::Opcode`], FORMERR for the rest. It says what
+/// was wrong and never carries the datagram's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum QueryError {
+    /// The datagram ends inside the 12-byte header.
+    #[error("datagram is {len} bytes long, shorter than the 12-byte header")]
+    TooShort {
+        /// The datagram's length.
+        len: usize,
+    },
+    /// The datagram is over the limit of [`crate::dns::MAX_MESSAGE_LEN`].
+    #[error("datagram is {len} bytes long, the limit is {max}", max = crate::dns::MAX_MESSAGE_LEN)]
+    TooLong {
+        /// The datagram's length.
+        len: usize,
+    },
+    /// The datagram has the response bit set. It is never answered, so that two responders cannot answer
+    /// each other.
+    #[error("the datagram is a response, not a query")]
+    Response,
+    /// The opcode is not QUERY (0).
+    #[error("opcode {opcode} is not QUERY")]
+    Opcode {
+        /// The opcode found.
+        opcode: u8,
+    },
+    /// The query does not hold exactly one question.
+    #[error("{count} questions, not one")]
+    Questions {
+        /// The question count of the header.
+        count: u16,
+    },
+    /// The query holds answer or authority records.
+    #[error("a query with {answers} answer and {authority} authority records")]
+    Records {
+        /// The answer count of the header.
+        answers: u16,
+        /// The authority count of the header.
+        authority: u16,
+    },
+    /// The query holds more than one additional record.
+    #[error("{count} additional records, at most one OPT record is taken")]
+    Additional {
+        /// The additional count of the header.
+        count: u16,
+    },
+    /// The datagram ends inside the question or the OPT record.
+    #[error("the datagram ends inside a record")]
+    Truncated,
+    /// A label of the question starts with a compression pointer or an extended label type: nothing
+    /// precedes the question that a pointer could name.
+    #[error("label byte {byte:#04X} in the question is a compression pointer or an extended label type")]
+    Label {
+        /// The length byte found.
+        byte: u8,
+    },
+    /// The question's name is longer than 255 bytes in wire form.
+    #[error("the question's name is longer than 255 bytes")]
+    NameTooLong,
+    /// The additional record is not an OPT record.
+    #[error("the additional record has type {rtype}, not OPT (41)")]
+    NotOpt {
+        /// The record's type.
+        rtype: u16,
+    },
+    /// The OPT record is owned by a name other than the root.
+    #[error("the OPT record is not owned by the root")]
+    OptOwner,
+    /// Bytes follow the last record the header announces.
+    #[error("{extra} bytes after the last record")]
+    Trailing {
+        /// How many.
+        extra: usize,
+    },
+}
+
+impl QueryError {
+    /// Whether the datagram gets an answer: false for a datagram without a whole header, over the limit or
+    /// with the response bit set.
+    pub const fn answered(self) -> bool {
+        !matches!(
+            self,
+            Self::TooShort { .. } | Self::TooLong { .. } | Self::Response
+        )
+    }
+}
+
 const _: () = {
     const fn is_error<T: std::error::Error + Send + Sync + 'static>() {}
+    is_error::<QueryError>();
+    // The responder decodes one datagram at a time on the agent's one thread.
+    assert!(size_of::<QueryError>() <= 16, "keep the Err side small");
     is_error::<WgError>();
     is_error::<NetmapError>();
     is_error::<IpNetError>();
