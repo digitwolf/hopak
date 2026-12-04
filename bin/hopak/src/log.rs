@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use hopak_proto::wire::{self, envelope::Msg};
 use hopak_proto::{MeshId, Roster, RosterHash, Serial, SigPublicKey};
-use hopak_trust::{Signed, Verified, roster_hash};
+use hopak_trust::{Anchor, Batch, Signed, TrustState, Verified, roster_hash};
 use hopakd::LocalClient;
 use hopakd::text::hex;
 
@@ -128,15 +128,19 @@ fn read_cache_rosters(path: &Path) -> anyhow::Result<Vec<wire::Signed>> {
     Ok(batch.rosters)
 }
 
-/// Verifies collected raw signed rosters against the authority chain rooted at `anchor` before decoding
-/// payloads. Returns `(verified_entries, unverified_count)`.
+/// Verified candidate rosters indexed by `(Serial, RosterHash)`, with every source tag that supplied them.
+type CandidateMap = BTreeMap<(Serial, RosterHash), (Verified<Roster>, Vec<&'static str>)>;
+
+/// Verifies collected raw signed rosters against the authority chain rooted at `anchor` using
+/// [`TrustState::restore`], enforcing DESIGN.md section 3.2 (verify-before-decode and the rank-0 rule for
+/// authority changes). Returns `(verified_entries, unverified_count)`.
 fn verify_collected(
     mesh: MeshId,
     anchor: SigPublicKey,
     collected: Vec<(&'static str, wire::Signed)>,
 ) -> (Vec<LogEntry>, usize) {
-    let mut known_authorities: BTreeSet<SigPublicKey> = BTreeSet::new();
-    known_authorities.insert(anchor);
+    let mut trusted_keys: BTreeSet<SigPublicKey> = BTreeSet::new();
+    trusted_keys.insert(anchor);
 
     let mut remaining: Vec<(&'static str, Signed<Roster>)> = Vec::with_capacity(collected.len());
     let mut unverified = 0_usize;
@@ -147,13 +151,13 @@ fn verify_collected(
         }
     }
 
-    let mut entries: BTreeMap<(Serial, RosterHash), LogEntry> = BTreeMap::new();
-    // Fixpoint verification: each verified roster may introduce successor authority keys.
-    loop {
-        let mut progressed = false;
+    let mut candidates: CandidateMap = BTreeMap::new();
+    let trust_anchor = Anchor::AuthorityKey { key: anchor };
+
+    let final_report = loop {
         let mut next_remaining = Vec::new();
         for (source, signed) in remaining {
-            let key = known_authorities
+            let key = trusted_keys
                 .iter()
                 .copied()
                 .find(|candidate| candidate.key_id() == signed.key_id());
@@ -163,11 +167,11 @@ fn verify_collected(
             };
             match signed.verify(mesh, signer_key) {
                 Ok(verified) => {
-                    progressed = true;
-                    for &auth in verified.object().authorities() {
-                        known_authorities.insert(auth);
-                    }
-                    record_verified(&mut entries, source, &verified);
+                    let key = (verified.object().serial(), roster_hash(verified.object()));
+                    candidates
+                        .entry(key)
+                        .and_modify(|(_, sources)| sources.push(source))
+                        .or_insert_with(|| (verified, vec![source]));
                 }
                 Err(_) => {
                     unverified = unverified.saturating_add(1);
@@ -175,45 +179,58 @@ fn verify_collected(
             }
         }
         remaining = next_remaining;
-        if !progressed {
-            break;
+
+        let batch = Batch {
+            rosters: candidates
+                .values()
+                .map(|(verified, _)| verified.to_wire())
+                .collect(),
+            records: Vec::new(),
+            freshness: Vec::new(),
+        };
+        let (state, report) = TrustState::restore(mesh, trust_anchor, batch);
+
+        let mut discovered_new_key = false;
+        for roster in state.rosters_since(Serial::from(0)) {
+            for &authority in roster.object().authorities() {
+                if trusted_keys.insert(authority) {
+                    discovered_new_key = true;
+                }
+            }
+        }
+        if !discovered_new_key {
+            break report;
+        }
+    };
+
+    let mut entries: Vec<LogEntry> = Vec::new();
+    for ((verified, sources), outcome) in candidates.into_values().zip(final_report.rosters) {
+        if outcome.is_ok() {
+            entries.push(build_entry(&verified, sources));
+        } else {
+            unverified = unverified.saturating_add(sources.len());
         }
     }
     unverified = unverified.saturating_add(remaining.len());
-    (entries.into_values().collect(), unverified)
+    (entries, unverified)
 }
 
-/// Inserts or merges a verified roster into `entries`.
-fn record_verified(
-    entries: &mut BTreeMap<(Serial, RosterHash), LogEntry>,
-    source: &'static str,
-    verified: &Verified<Roster>,
-) {
+/// Builds a [`LogEntry`] from a roster accepted by [`TrustState::restore`].
+fn build_entry(verified: &Verified<Roster>, sources: Vec<&'static str>) -> LogEntry {
     let roster = verified.object();
-    let serial = roster.serial();
-    let hash = roster_hash(roster);
-    entries
-        .entry((serial, hash))
-        .and_modify(|entry| {
-            entry.sources.insert(source);
-        })
-        .or_insert_with(|| {
-            let mut sources = BTreeSet::new();
-            sources.insert(source);
-            LogEntry {
-                serial,
-                hash,
-                issued_at: roster.issued_at().as_secs(),
-                signer: verified.signer().key_id(),
-                writer: roster.writer().to_owned(),
-                authorities: roster.authorities().len(),
-                members: roster.members().len(),
-                spokes: roster.spokes().len(),
-                invites: roster.invites().len(),
-                tombstones: roster.tombstones().len(),
-                sources,
-            }
-        });
+    LogEntry {
+        serial: roster.serial(),
+        hash: roster_hash(roster),
+        issued_at: roster.issued_at().as_secs(),
+        signer: verified.signer().key_id(),
+        writer: roster.writer().to_owned(),
+        authorities: roster.authorities().len(),
+        members: roster.members().len(),
+        spokes: roster.spokes().len(),
+        invites: roster.invites().len(),
+        tombstones: roster.tombstones().len(),
+        sources: sources.into_iter().collect(),
+    }
 }
 
 /// `hopak admin log` (DESIGN.md section 4.6).
@@ -371,4 +388,162 @@ fn render_text(
         writeln!(out, "  skipped {unverified} unverified roster envelope(s)")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use hopak_proto::signed::encode_payload;
+    use hopak_proto::{Endpoint, WallTime};
+    use hopak_trust::{AuthoritySecretKey, IdentitySecretKey};
+
+    use super::*;
+
+    fn signed_roster(
+        mesh: MeshId,
+        serial: u64,
+        authorities: &[SigPublicKey],
+        member_id: &IdentitySecretKey,
+        signer: &AuthoritySecretKey,
+    ) -> wire::Signed {
+        let mesh4 = crate::roster::mesh4_from([0x10, 0x20]).unwrap();
+        let endpoint = Endpoint::from_str("hub.example.net:51820").unwrap();
+        let mut msg = crate::roster::init_roster(
+            mesh,
+            signer.public_key(),
+            mesh4,
+            "hub",
+            member_id.public_key(),
+            &endpoint,
+            WallTime::from(1_800_000_000 + serial),
+        );
+        msg.serial = serial;
+        msg.authorities = authorities.iter().map(SigPublicKey::to_wire).collect();
+        msg.writer = format!("hopak 0.1.0 #{serial}");
+        let roster = Roster::from_payload(encode_payload(&msg).unwrap()).unwrap();
+        signer.sign(&roster).into_wire()
+    }
+
+    #[test]
+    fn rank_one_cannot_inject_rogue_authority_into_log() {
+        let mesh = MeshId::try_from([0x11_u8; 32].as_slice()).unwrap();
+        let hub_member = IdentitySecretKey::from_bytes(&[0x01; 32]);
+        let anchor_key = AuthoritySecretKey::from_bytes(&[0x10; 32]);
+        let offline_rank0 = AuthoritySecretKey::from_bytes(&[0x20; 32]);
+        let rogue_key = AuthoritySecretKey::from_bytes(&[0x30; 32]);
+
+        // Serial 1: anchor (rank 0 initially) places offline_rank0 at rank 0 and itself at rank 1.
+        let r1 = signed_roster(
+            mesh,
+            1,
+            &[offline_rank0.public_key(), anchor_key.public_key()],
+            &hub_member,
+            &anchor_key,
+        );
+        // Serial 2: anchor (now rank 1) illegally tries to add rogue_key to authorities.
+        let r2_rogue = signed_roster(
+            mesh,
+            2,
+            &[
+                offline_rank0.public_key(),
+                anchor_key.public_key(),
+                rogue_key.public_key(),
+            ],
+            &hub_member,
+            &anchor_key,
+        );
+        // Serial 3: rogue_key signs a follow-up roster.
+        let r3_forged = signed_roster(
+            mesh,
+            3,
+            &[
+                offline_rank0.public_key(),
+                anchor_key.public_key(),
+                rogue_key.public_key(),
+            ],
+            &hub_member,
+            &rogue_key,
+        );
+
+        let (entries, unverified) = verify_collected(
+            mesh,
+            anchor_key.public_key(),
+            vec![
+                ("coordinator", r3_forged),
+                ("coordinator", r2_rogue),
+                ("coordinator", r1),
+            ],
+        );
+        let serials: Vec<u64> = entries.iter().map(|e| e.serial.get()).collect();
+        assert_eq!(serials, vec![1], "only serial 1 may be trusted");
+        assert_eq!(
+            unverified, 2,
+            "rank-1 authority change and rogue roster must be skipped"
+        );
+    }
+
+    #[test]
+    fn rank_zero_rotates_authority_and_removed_authority_is_rejected() {
+        let mesh = MeshId::try_from([0x22_u8; 32].as_slice()).unwrap();
+        let hub_member = IdentitySecretKey::from_bytes(&[0x02; 32]);
+        let anchor_key = AuthoritySecretKey::from_bytes(&[0x11; 32]);
+        let offline_rank0 = AuthoritySecretKey::from_bytes(&[0x21; 32]);
+        let next_rank0 = AuthoritySecretKey::from_bytes(&[0x31; 32]);
+
+        let r1 = signed_roster(
+            mesh,
+            1,
+            &[offline_rank0.public_key(), anchor_key.public_key()],
+            &hub_member,
+            &anchor_key,
+        );
+        // Serial 2: rank-1 anchor signs a normal change with identical authorities.
+        let r2 = signed_roster(
+            mesh,
+            2,
+            &[offline_rank0.public_key(), anchor_key.public_key()],
+            &hub_member,
+            &anchor_key,
+        );
+        // Serial 3: rank-0 offline key rotates to next_rank0 and removes anchor_key.
+        let r3 = signed_roster(
+            mesh,
+            3,
+            &[next_rank0.public_key(), offline_rank0.public_key()],
+            &hub_member,
+            &offline_rank0,
+        );
+        // Serial 4: next_rank0 signs with the new authority list.
+        let r4 = signed_roster(
+            mesh,
+            4,
+            &[next_rank0.public_key(), offline_rank0.public_key()],
+            &hub_member,
+            &next_rank0,
+        );
+        // Serial 5: removed anchor_key tries to sign after removal.
+        let r5_revoked = signed_roster(
+            mesh,
+            5,
+            &[next_rank0.public_key(), offline_rank0.public_key()],
+            &hub_member,
+            &anchor_key,
+        );
+
+        let (entries, unverified) = verify_collected(
+            mesh,
+            anchor_key.public_key(),
+            vec![
+                ("coordinator", r5_revoked),
+                ("agent", r4),
+                ("coordinator", r3),
+                ("last-signed", r2),
+                ("cache", r1),
+            ],
+        );
+        let serials: Vec<u64> = entries.iter().map(|e| e.serial.get()).collect();
+        assert_eq!(serials, vec![1, 2, 3, 4]);
+        assert_eq!(unverified, 1, "revoked authority signature must be skipped");
+    }
 }

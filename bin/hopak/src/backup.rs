@@ -322,8 +322,66 @@ fn decode_archive(bytes: &[u8]) -> anyhow::Result<(BackupMeta, Vec<Entry>)> {
     Ok((meta, entries))
 }
 
-/// Snapshots `coord.db` using `sqlite3 ... "VACUUM INTO ..."` when `sqlite3` is available, falling back
-/// to a direct read if `sqlite3` is absent (warning when a non-empty WAL exists).
+/// Private `0700` staging directory that removes itself and its contents on drop.
+struct StagingDir {
+    path: PathBuf,
+}
+
+impl StagingDir {
+    fn create() -> anyhow::Result<Self> {
+        let mut suffix = [0_u8; 8];
+        random(&mut suffix, "a temporary backup directory name")?;
+        let path = std::env::temp_dir().join(format!("hopak-backup-stage-{}", hex(&suffix)));
+        fs::DirBuilder::new()
+            .mode(DIR_MODE)
+            .create(&path)
+            .with_context(|| format!("creating private staging directory {}", path.display()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(DIR_MODE))
+            .with_context(|| format!("setting mode 0700 on {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _removed = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Formats a SQLite single-quoted string literal by doubling any embedded `'`.
+fn escape_sql_literal(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// Removes stale SQLite WAL/SHM sidecars next to a restored database file so SQLite cannot replay old WAL
+/// frames onto the freshly restored database.
+fn remove_sqlite_sidecars(db_path: &Path) -> anyhow::Result<()> {
+    let Some(file_name) = db_path.file_name() else {
+        return Ok(());
+    };
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_name = file_name.to_os_string();
+        sidecar_name.push(suffix);
+        let sidecar = db_path.with_file_name(sidecar_name);
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("removing stale SQLite sidecar {}", sidecar.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Snapshots `coord.db` using `sqlite3 ... "VACUUM INTO ..."` inside a private `0700` staging directory
+/// when `sqlite3` is available, falling back to a direct read if `sqlite3` is absent (warning when a
+/// non-empty WAL exists).
 async fn read_coord_db(
     coord_dir: &Path,
     max_bytes: usize,
@@ -333,36 +391,33 @@ async fn read_coord_db(
     if !db_path.is_file() {
         return Ok(None);
     }
-    let mut suffix = [0_u8; 8];
-    random(&mut suffix, "a temporary backup name")?;
-    let snap_path = std::env::temp_dir().join(format!("hopak-coord-vacuum-{}.db", hex(&suffix)));
-    let sql = format!("VACUUM INTO '{}';", snap_path.display());
-    let vacuum = Command::new("sqlite3")
-        .arg(&db_path)
-        .arg(&sql)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(VACUUM_TIMEOUT, vacuum).await {
-        Ok(Ok(output)) if output.status.success() && snap_path.is_file() => {
-            let bytes = read_bounded_secret(&snap_path, max_bytes);
-            let _removed = fs::remove_file(&snap_path);
-            return bytes.map(Some);
-        }
-        Ok(Ok(_) | Err(_)) | Err(_) => {
-            let _removed = fs::remove_file(&snap_path);
-            let wal = coord_dir.join("coord.db-wal");
-            if wal.is_file() && fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0) > 0 {
-                writeln!(
-                    out,
-                    "warning: sqlite3 VACUUM INTO unavailable while {} is non-empty; copying coord.db \
-                     directly may miss uncheckpointed WAL transactions (DESIGN.md section 15.2)",
-                    wal.display()
-                )?;
+    let stage = StagingDir::create()?;
+    let snap_path = stage.path().join("coord.db");
+    if let Some(snap_str) = snap_path.to_str() {
+        let sql = format!("VACUUM INTO '{}';", escape_sql_literal(snap_str));
+        let vacuum = Command::new("sqlite3")
+            .arg(&db_path)
+            .arg(&sql)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout(VACUUM_TIMEOUT, vacuum).await {
+            Ok(Ok(output)) if output.status.success() && snap_path.is_file() => {
+                return read_bounded_secret(&snap_path, max_bytes).map(Some);
             }
+            Ok(Ok(_) | Err(_)) | Err(_) => {}
         }
+    }
+    let wal = coord_dir.join("coord.db-wal");
+    if wal.is_file() && fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0) > 0 {
+        writeln!(
+            out,
+            "warning: sqlite3 VACUUM INTO unavailable while {} is non-empty; copying coord.db directly \
+             may miss uncheckpointed WAL transactions (DESIGN.md section 15.2)",
+            wal.display()
+        )?;
     }
     read_bounded_secret(&db_path, max_bytes).map(Some)
 }
@@ -607,6 +662,9 @@ pub fn restore(paths: &Paths, args: &BackupRestoreArgs, out: &mut impl Write) ->
 
     for entry in &entries {
         let dest = entry_destination(paths, args, entry);
+        if entry.section == Section::Coord && entry.rel_path == "coord.db" {
+            remove_sqlite_sidecars(&dest)?;
+        }
         write_atomic_0600(&dest, &entry.content)?;
     }
 
@@ -681,5 +739,24 @@ mod tests {
         ] {
             assert!(validate_rel_path(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn sql_literal_escaping_and_staging_dir_cleanup() {
+        assert_eq!(escape_sql_literal("/tmp/plain.db"), "/tmp/plain.db");
+        assert_eq!(
+            escape_sql_literal("/tmp/o'brien's/coord.db"),
+            "/tmp/o''brien''s/coord.db"
+        );
+
+        let stage_path = {
+            let stage = StagingDir::create().unwrap();
+            let mode = fs::metadata(stage.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            let file = stage.path().join("coord.db");
+            fs::write(&file, b"snap").unwrap();
+            stage.path().to_path_buf()
+        };
+        assert!(!stage_path.exists(), "staging dir must be removed on drop");
     }
 }

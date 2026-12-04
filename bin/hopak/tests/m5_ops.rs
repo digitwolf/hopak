@@ -523,6 +523,45 @@ fn run_restore(
     Ok(String::from_utf8(out)?)
 }
 
+/// Verifies every restored file matches the original bytes and has strict mode `0600` (with
+/// `authority.pub` excluded per DESIGN.md §15.2).
+fn assert_restored_files(rig: &Rig) {
+    let r_admin = rig.path().join("restored-admin");
+    let r_agent = rig.path().join("restored-agent");
+    let r_coord = rig.path().join("restored-coord");
+    assert!(!r_admin.join("authority.pub").exists());
+    for (src, dst) in [
+        (
+            rig.paths.admin_dir.join("authority.key"),
+            r_admin.join("authority.key"),
+        ),
+        (
+            rig.paths.admin_dir.join("last-signed.roster"),
+            r_admin.join("last-signed.roster"),
+        ),
+        (
+            rig.path().join("agent-state/identity.key"),
+            r_agent.join("identity.key"),
+        ),
+        (
+            rig.path().join("agent-state/spokes/2.psk"),
+            r_agent.join("spokes/2.psk"),
+        ),
+    ] {
+        assert_eq!(fs::read(&src).unwrap(), fs::read(&dst).unwrap());
+        assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(r_coord.join("coord.db").is_file());
+    assert_eq!(
+        fs::metadata(r_coord.join("coord.db"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
 /// DESIGN.md §15.2: `backup create` & `backup restore` seal, verify, and restore with strict 0600 modes.
 #[tokio::test(flavor = "current_thread")]
 async fn backup_create_and_restore_round_trip_and_reject_tampering() {
@@ -590,48 +629,30 @@ async fn backup_create_and_restore_round_trip_and_reject_tampering() {
         "{restore_text}"
     );
 
-    let r_admin = rig.path().join("restored-admin");
-    let r_agent = rig.path().join("restored-agent");
+    assert_restored_files(&rig);
     let r_coord = rig.path().join("restored-coord");
-    assert!(!r_admin.join("authority.pub").exists());
-    for (src, dst) in [
-        (
-            rig.paths.admin_dir.join("authority.key"),
-            r_admin.join("authority.key"),
-        ),
-        (
-            rig.paths.admin_dir.join("last-signed.roster"),
-            r_admin.join("last-signed.roster"),
-        ),
-        (
-            rig.path().join("agent-state/identity.key"),
-            r_agent.join("identity.key"),
-        ),
-        (
-            rig.path().join("agent-state/spokes/2.psk"),
-            r_agent.join("spokes/2.psk"),
-        ),
-    ] {
-        assert_eq!(fs::read(&src).unwrap(), fs::read(&dst).unwrap());
-        assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
-    }
-    assert!(r_coord.join("coord.db").is_file());
-    assert_eq!(
-        fs::metadata(r_coord.join("coord.db"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
 
-    // Second restore refuses without `--force` and succeeds with `--force`.
+    // Second restore refuses without `--force` and succeeds with `--force`, clearing stale SQLite
+    // WAL/SHM sidecars so SQLite cannot replay stale frames onto the restored database.
+    let stale_wal = r_coord.join("coord.db-wal");
+    let stale_shm = r_coord.join("coord.db-shm");
+    fs::write(&stale_wal, b"stale wal frames").unwrap();
+    fs::write(&stale_shm, b"stale shm index").unwrap();
     let err = format!(
         "{:#}",
         run_restore(&rig, &archive, &backup_pass, false, false).unwrap_err()
     );
     assert!(err.contains("refusing to overwrite"), "{err}");
+    assert!(stale_wal.exists() && stale_shm.exists());
     run_restore(&rig, &archive, &backup_pass, true, false).unwrap();
+    assert!(
+        !stale_wal.exists(),
+        "stale coord.db-wal must be removed on restore"
+    );
+    assert!(
+        !stale_shm.exists(),
+        "stale coord.db-shm must be removed on restore"
+    );
 }
 
 /// DESIGN.md §15.5: `bugreport` collects status, doctor, metrics, and system info with zero secrets.
