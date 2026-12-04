@@ -433,6 +433,8 @@ def main() -> None:
     show("hello: signature", ed25519_sign(SIG_SEED, signing_input(5, sig_public, MESH, hello)))
 
     show("psk_commit", hashlib.sha256(b"hopak/v1/psk" + MESH + node_bytes(NODE) + PSK).digest())
+    # The form of a device prepared on its gateway, bound to the device's public key (decision-log row 160).
+    show("psk_commit to the key", hashlib.sha256(b"hopak/v1/psk-key" + MESH + wg_public + PSK).digest())
 
     cred = hkdf_sha256(INVITE_SEED, MESH, b"hopak/v1/invite-cred" + node_bytes(NODE))
     wg = hkdf_sha256(INVITE_SEED, MESH, b"hopak/v1/invite-wg" + node_bytes(NODE))

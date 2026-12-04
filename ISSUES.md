@@ -1923,3 +1923,33 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
   cost and passes them (row 156); the criterion's fixed three would not.
 - An owner decision: state criterion 3 for a relay round trip below about 150 ms, as the rig's delayed case
   can choose, or count lost pings (a request and its reply) rather than datagrams each way, or both.
+
+## #99 A device signed after its `prepare` ended has an entry that no gateway holds a key for
+
+- Found 2026-12-03. Touches `bin/hopak` (`admin device add --gateway`, `status`), `bin/hopakd` (`prepare.rs`)
+  and DESIGN.md section 9.1 (shape 2, rows 160 and 161).
+- The authority machine signs the line `hopak device prepare` printed without knowing whether the gateway still
+  waits: the commitment is a hash it cannot check, and a gateway's waiting devices are in its agent's memory
+  alone. When the line is run after the wait ended (15 minutes, the command interrupted or killed, the agent
+  restarted) or with a commitment mistyped into another valid one, the roster gains a device whose gateway has
+  no preshared key for it. Nothing breaks, and nothing connects: the hub's `device ls` says "connects through
+  box2, which holds its preshared key" and cannot tell otherwise; box2's says "preshared key held: no …
+  remove it with sudo hopak admin device rm NAME". A test in `bin/hopak/tests/split.rs` shows it:
+  `an_interrupted_prepare_leaves_no_key_and_a_late_signature_installs_nothing`.
+- A fix needs the gateway's word before the signature: for example a gateway that announces its waiting
+  commitments in its signed record or `Head`, which `admin device add --gateway` reads before the passphrase
+  (a capability and a wire change), or a hub that shows on `device ls` whether the gateway's record or `Head`
+  reports the device installed.
+
+## #100 The split flow has run in the simulation and the namespace rig only
+
+- Found 2026-12-03. Touches `bin/hopak`, `bin/hopakd` and DESIGN.md section 9.1 (shape 2).
+- `hopak device prepare` on a second gateway and the line it prints, run on the hub, pass in the in-process
+  simulation (`a_device_prepared_on_box2_is_signed_on_the_hub_and_installed_on_box2_alone` in
+  `bin/hopak/tests/sim.rs`) and in case S of `tests/m2-netns.sh`, whose device is the `stock-phone` example on
+  kernel WireGuard. No real second host has run it and no phone has scanned its QR code. The stale-base check
+  passed in both by the peers' `Head`s; its question on a terminal (row 142) was never asked in this flow.
+- A fix: on the second gateway and the hub, as root, prepare a test device, run the line, scan the code with
+  the WireGuard app on a phone, and check that it reaches both members over cellular data; record it in
+  `tools/status.toml`.
+

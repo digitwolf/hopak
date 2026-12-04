@@ -11,9 +11,10 @@ use hopak_trust::Signed;
 
 use crate::state::NodeKeys;
 
-/// The capability of this version (DESIGN.md section 13.2): 2, a gateway that serves the internet exit
-/// (decision-log row 138). An agent whose record holds another signs a new one ([`needs_new`]).
-pub const CAP: u32 = 2;
+/// The capability of this version (DESIGN.md section 13.2): 3, a gateway that takes a device prepared on it
+/// (section 9.1, shape 2; decision-log row 162), which also serves the internet exit (2, row 138). An agent
+/// whose record holds another signs a new one ([`needs_new`]).
+pub const CAP: u32 = 3;
 /// How long a record holds: 90 days, the most a record may claim.
 pub const VALIDITY_S: u64 = 90 * 86_400;
 /// How old a record may be before the agent signs a new one: 7 days.
@@ -369,14 +370,15 @@ mod tests {
     /// endpoints the old record publishes until the scans confirm others (DESIGN.md section 13.2, row 138).
     #[test]
     fn a_record_of_another_capability_is_signed_again_with_this_one_and_its_endpoints_kept() {
-        assert_eq!(CAP, 2, "the internet exit's capability");
+        assert_eq!(CAP, 3, "the capability of a gateway that takes a prepared device");
         let at = WallTime::from(T0 + 1);
         let pace = EndpointPace::Settled {
             seen_for: Duration::ZERO,
         };
         let ports = Ports::default();
         let lan = endpoints(&["192.0.2.1:51821"]);
-        for cap in [1, 3] {
+        // An older agent's capabilities, and a newer one's after a rollback.
+        for cap in [1, 2, 4] {
             let held = record_with_cap(cap, &lan);
             assert!(
                 needs_new(Some(&held), &keys(), ports, &lan, pace, at),

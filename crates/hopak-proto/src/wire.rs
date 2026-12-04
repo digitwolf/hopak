@@ -207,6 +207,27 @@ impl Drop for LocalJoin {
     }
 }
 
+/// A prepared device's preshared key is a secret (DESIGN.md section 9.1, shape 2): `Debug` shows the name
+/// and the public key and nothing of the preshared key, not even its length.
+impl fmt::Debug for SpokePrepare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, wg_pub, psk: _ } = self;
+        f.debug_struct("SpokePrepare")
+            .field("name", name)
+            .field("wg_pub", wg_pub)
+            .field("psk", &format_args!("<secret>"))
+            .finish()
+    }
+}
+
+/// The preshared key is wiped when the message is dropped, on both ends of the socket and on every path,
+/// a refusal included. A holder borrows it to take it into a `Psk` of `hopak-trust`.
+impl Drop for SpokePrepare {
+    fn drop(&mut self) {
+        self.psk.zeroize();
+    }
+}
+
 impl From<local_request::Req> for LocalRequest {
     fn from(req: local_request::Req) -> Self {
         Self { req: Some(req) }

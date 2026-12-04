@@ -268,6 +268,88 @@ pub enum PskError {
     },
 }
 
+/// Why a gateway's agent refused to prepare a device for the authority machine to sign (DESIGN.md section
+/// 9.1, shape 2; decision-log row 161). The text reaches the owner through `hopak device prepare`, so it
+/// says what to do; it never holds the preshared key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PrepareRefusal {
+    /// The agent belongs to no mesh yet.
+    #[error("this agent belongs to no mesh yet: run hopak join first")]
+    NoMesh,
+    /// The agent holds no roster yet.
+    #[error("this agent holds no roster yet: wait until it has one (hopak status shows it)")]
+    NoRoster,
+    /// The cache could not be read at start, so the agent takes nothing.
+    #[error("the cache could not be read: this agent accepts nothing until a restore or a new join")]
+    NotAccepting,
+    /// The roster in force does not list this node as a member.
+    #[error("this computer (node {node}) is no member of roster {serial}")]
+    NotAMember {
+        /// This node.
+        node: NodeId,
+        /// The roster in force.
+        serial: u64,
+    },
+    /// This node is a member without the gateway role.
+    #[error(
+        "this computer, {name:?} (node {node}), has no gateway role in roster {serial}: only a gateway takes \
+         devices, and a computer gets the role when it is invited with --role gateway"
+    )]
+    NoGatewayRole {
+        /// Its name.
+        name: String,
+        /// This node.
+        node: NodeId,
+        /// The roster in force.
+        serial: u64,
+    },
+    /// The member entry has no `spoke_endpoint`, which every device's configuration needs.
+    #[error(
+        "this gateway has no address for devices in roster {serial}: on the computer with the authority \
+         key, run sudo hopak admin node set {name} --device-endpoint followed by its public name or address"
+    )]
+    NoSpokeEndpoint {
+        /// This member's name.
+        name: String,
+        /// The roster in force.
+        serial: u64,
+    },
+    /// The name is not one a roster takes.
+    #[error("{name:?} is no device name: 1 to 63 of a-z, 0-9 and -, with no - at either end")]
+    BadName {
+        /// The name as given, cut short and cleaned.
+        name: String,
+    },
+    /// The name is taken by an entry of the roster, or by another prepared device.
+    #[error("the name {name:?} is taken {by}")]
+    NameTaken {
+        /// The name.
+        name: String,
+        /// Where: "in roster 7", "by another device waiting here".
+        by: String,
+    },
+    /// The device's public key is held by an entry of the roster, or by another prepared device.
+    #[error("the device's public key is held already {by}: each device needs a key of its own")]
+    KeyHeld {
+        /// Where.
+        by: String,
+    },
+    /// A field of the request has the wrong length.
+    #[error("{what} is 32 bytes, not {len}")]
+    Length {
+        /// "a public key", "a preshared key".
+        what: &'static str,
+        /// The length given.
+        len: usize,
+    },
+    /// As many devices wait as the agent holds.
+    #[error("{max} devices wait to be signed here already: let one finish, or stop its hopak device prepare")]
+    Full {
+        /// The bound.
+        max: usize,
+    },
+}
+
 /// Why the devices could not be brought to a netmap. The device that failed is unknown to its
 /// `DeviceSync` and is brought back from a snapshot by the next apply (DESIGN.md section 12.2).
 #[derive(Debug, thiserror::Error)]

@@ -665,6 +665,85 @@ fn the_join_messages_of_the_local_socket_have_the_layout_of_section_13_6() {
     check(&reply, &delimited(6, &delimited(1, &[1; 33])));
 }
 
+/// `LocalRequest { oneof req { ...; SpokePrepare spoke_prepare = 7; SpokePending spoke_pending = 8; } }`
+/// with `SpokePrepare { string name = 1; bytes wg_pub = 2; bytes psk = 3; }` and
+/// `SpokePending { bytes wg_pub = 1; bool cancel = 2; }`, and `LocalReply { oneof reply { ...;
+/// SpokePrepared spoke_prepared = 7; SpokePendingState spoke_pending_state = 8; } }` with
+/// `SpokePrepared { bytes psk_commit = 1; uint64 expires_in_s = 2; }` and `SpokePendingState { uint32 state
+/// = 1; uint32 node_id = 2; uint64 serial = 3; uint64 expires_in_s = 4; string text = 5; }` (section 13.6,
+/// decision-log row 161). The preshared key is never printed.
+#[test]
+fn the_prepare_messages_of_the_local_socket_have_the_layout_of_section_13_6() {
+    use hopak_proto::wire::local_reply::Reply;
+    use hopak_proto::wire::local_request::Req;
+
+    let prepare = |psk: Vec<u8>| wire::SpokePrepare {
+        name: String::from("p1"),
+        wg_pub: vec![2; 32],
+        psk,
+    };
+    let body = [
+        delimited(1, b"p1"),
+        delimited(2, &[2; 32]),
+        delimited(3, &[0xE3; 32]),
+    ]
+    .concat();
+    check(&prepare(vec![0xE3; 32]), &body);
+    let request = wire::LocalRequest::from(Req::SpokePrepare(prepare(vec![0xE3; 32])));
+    check(&request, &delimited(7, &body));
+    let shown = format!("{request:?}");
+    assert!(
+        shown.contains("psk: <secret>") && !shown.contains("227"),
+        "{shown}"
+    );
+    // Not even its length.
+    let short = format!("{:?}", prepare(vec![0xE3; 3]));
+    assert_eq!(short, format!("{:?}", prepare(vec![0xE3; 32])));
+
+    let pending = wire::SpokePending {
+        wg_pub: vec![2; 32],
+        cancel: true,
+    };
+    let body = [delimited(1, &[2; 32]), varint(2, 1)].concat();
+    check(&pending, &body);
+    check(
+        &wire::LocalRequest::from(Req::SpokePending(pending)),
+        &delimited(8, &body),
+    );
+
+    let prepared = wire::SpokePrepared {
+        psk_commit: vec![3; 32],
+        expires_in_s: WIDE + 2,
+    };
+    let body = [delimited(1, &[3; 32]), varint(2, WIDE + 2)].concat();
+    check(&prepared, &body);
+    check(
+        &wire::LocalReply::from(Reply::SpokePrepared(prepared)),
+        &delimited(7, &body),
+    );
+
+    let state = wire::SpokePendingState {
+        state: 2,
+        node_id: 103,
+        serial: WIDE + 3,
+        expires_in_s: WIDE + 4,
+        text: String::from("t5"),
+    };
+    let body = [
+        varint(1, 2),
+        varint(2, 103),
+        varint(3, WIDE + 3),
+        varint(4, WIDE + 4),
+        delimited(5, b"t5"),
+    ]
+    .concat();
+    check(&state, &body);
+    check(
+        &wire::LocalReply::from(Reply::SpokePendingState(state)),
+        &delimited(8, &body),
+    );
+}
+
 /// `Probe { fixed64 txid = 1; fixed64 round = 2; uint32 step = 3 }`,
 /// `ProbeAck { fixed64 txid = 1; bytes observed_ip = 2; uint32 observed_port = 3 }`,
 /// `Commit { fixed64 txid = 1 }`, `CommitAck { fixed64 txid = 1 }` and

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-use hopak_proto::{Roles, WgPublicKey};
+use hopak_proto::{PskCommit, Roles, WgPublicKey};
 
 use crate::policy::PlanHash;
 
@@ -36,7 +36,18 @@ Tips:
   The QR code is shown once and holds the device's private key: don't photograph or send it.
   Before it expires: `hopak admin device renew NAME`; nothing changes on the device.
   With --exit --dns ADDRESS it also reaches the internet through this hub (IPv4 only), and the hub sees
-  that traffic; `sudo hopak doctor` checks what this computer needs for it.";
+  that traffic; `sudo hopak doctor` checks what this computer needs for it.
+  A device that connects through another member: run `sudo hopak device prepare NAME` on that member;
+  it prints the command for this computer, with --gateway, --pubkey and --psk-commit.";
+
+/// What `device prepare` prints under its help.
+const DEVICE_PREPARE_TIPS: &str = "\
+Tips:
+  Run it on the member the device connects through (a gateway), as root; the authority key stays on the
+  hub. Copy the command it prints to the hub and run it there: this one waits, then shows the QR code.
+  The preshared key never leaves this computer, and the private key is shown once, in the QR code.
+  Ctrl-C, or closing the terminal, forgets both keys; after 15 minutes the wait ends by itself.
+  Away from home, the router in front of this computer must forward its UDP port (51820 unless changed).";
 
 /// The command line of hopak, the managed WireGuard mesh.
 #[derive(Debug, Parser)]
@@ -104,6 +115,43 @@ pub enum Command {
     /// Change the mesh: everything that is signed with the authority key. Without a command, the
     /// dashboard opens with its menu of these commands.
     Admin(AdminArgs),
+    /// Devices that connect through this computer when the authority key is on another one: `prepare`
+    /// makes a device's keys here and shows its QR code once the other computer has signed it.
+    #[command(subcommand, name = "device", alias = "spoke")]
+    Device(DeviceCommand),
+}
+
+/// `device` (`spoke` in DESIGN.md): what a gateway does for its devices without the authority key
+/// (DESIGN.md section 9.1, shape 2).
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Make a phone's, tablet's or laptop's keys on this gateway, print the command that signs it on the
+    /// computer with the authority key, wait for it, and show the configuration once, as a QR code.
+    #[command(after_help = DEVICE_PREPARE_TIPS)]
+    Prepare(PrepareArgs),
+}
+
+/// `device prepare` (DESIGN.md section 9.1, shape 2; decision-log rows 160 to 163).
+#[derive(Debug, Clone, Args)]
+pub struct PrepareArgs {
+    /// A name for the device, such as `my-phone`.
+    pub name: String,
+    /// The device's public key, if the app made the key pair; without it the pair is made here, and its
+    /// private half is shown once, in the configuration.
+    #[arg(long, value_name = "KEY")]
+    pub pubkey: Option<WgPublicKey>,
+    /// This computer's LAN address, for a second configuration to use at home when the router cannot reach
+    /// its own public address from inside (no hairpin): `address[:port]`.
+    #[arg(long, value_name = "ADDR")]
+    pub lan_endpoint: Option<String>,
+    /// Let the device reach the internet through this computer too, IPv4 only. The command printed for the
+    /// authority machine carries it, and the configuration then sends all the device's traffic here.
+    #[arg(long, requires = "dns")]
+    pub exit: bool,
+    /// With --exit: a resolver the device asks for names, an IPv4 address this computer forwards to, such as
+    /// a public DNS service's. Repeat for up to 4.
+    #[arg(long = "dns", value_name = "ADDRESS", value_parser = resolver, requires = "exit")]
+    pub dns: Vec<Ipv4Addr>,
 }
 
 /// `admin`: one of its commands, or none for the dashboard with its menu open.
@@ -399,9 +447,25 @@ pub struct SpokeAddArgs {
     /// public DNS service's; not one on the home network, which the exit does not reach. Repeat for up to 4.
     #[arg(long = "dns", value_name = "ADDRESS", value_parser = resolver, requires = "exit")]
     pub dns: Vec<Ipv4Addr>,
+    /// The member the device connects through, when that is not this computer: a gateway on which
+    /// `hopak device prepare` made the device's keys. Comes with --pubkey and --psk-commit, which that
+    /// command printed.
+    #[arg(long, value_name = "MEMBER")]
+    pub gateway: Option<String>,
+    /// The commitment `hopak device prepare` printed on the device's gateway: 64 hex digits. The preshared
+    /// key itself stays there.
+    #[arg(long, value_name = "HEX", value_parser = psk_commit)]
+    pub psk_commit: Option<PskCommit>,
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
+}
+
+/// One `--psk-commit`: the 64 hex digits of a commitment, in either case (DESIGN.md section 13.1).
+fn psk_commit(text: &str) -> Result<PskCommit, String> {
+    hopakd::text::parse_hex(text)
+        .and_then(|bytes| PskCommit::try_from(bytes.as_slice()).ok())
+        .ok_or_else(|| format!("{text:?} is no commitment: 64 hex digits, as hopak device prepare prints it"))
 }
 
 /// `admin device exit` (DESIGN.md section 9.1, decision-log row 138): the grant of one device, and nothing
@@ -789,6 +853,80 @@ mod tests {
         assert_eq!(add.lan_endpoint.as_deref(), Some("192.0.2.10"));
         assert!(add.sign.force);
         assert_eq!(cli.paths.agent_socket, PathBuf::from("/tmp/a.sock"));
+        assert_eq!((add.gateway, add.psk_commit), (None, None));
+    }
+
+    /// The split flow (DESIGN.md section 9.1, shape 2): `device prepare` on the gateway, without `admin`,
+    /// and `admin device add --gateway --pubkey --psk-commit` on the authority machine, which takes the
+    /// commitment as `prepare` prints it, in either case, and nothing else.
+    #[test]
+    fn the_split_flow_takes_prepare_on_the_gateway_and_the_commitment_on_the_hub() {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        for word in ["device", "spoke"] {
+            let cli = parse(&[
+                word,
+                "prepare",
+                "phone",
+                "--pubkey",
+                key,
+                "--lan-endpoint",
+                "192.0.2.2",
+            ])
+            .unwrap();
+            let Command::Device(DeviceCommand::Prepare(prepare)) = cli.command else {
+                panic!("device prepare: {word}");
+            };
+            assert_eq!(prepare.name, "phone");
+            assert_eq!(prepare.pubkey.map(|key| key.to_string()).as_deref(), Some(key));
+            assert_eq!(prepare.lan_endpoint.as_deref(), Some("192.0.2.2"));
+            assert!(!prepare.exit && prepare.dns.is_empty());
+        }
+        let cli = parse(&["device", "prepare", "phone", "--exit", "--dns", "198.51.100.53"]).unwrap();
+        let Command::Device(DeviceCommand::Prepare(prepare)) = cli.command else {
+            panic!("device prepare");
+        };
+        assert!(prepare.exit && prepare.dns == [Ipv4Addr::new(198, 51, 100, 53)]);
+        assert!(parse(&["device", "prepare", "phone", "--exit"]).is_err());
+        assert!(parse(&["device", "prepare"]).is_err(), "a name is needed");
+
+        let commit = "0123456789abcdefABCDEF0123456789abcdef0123456789ABCDEF0123456789";
+        let cli = parse(&[
+            "admin",
+            "device",
+            "add",
+            "phone",
+            "--gateway",
+            "box2",
+            "--pubkey",
+            key,
+            "--psk-commit",
+            commit,
+        ])
+        .unwrap();
+        let AdminCommand::Spoke(SpokeCommand::Add(add)) = admin(cli.command) else {
+            panic!("device add");
+        };
+        assert_eq!(add.gateway.as_deref(), Some("box2"));
+        assert_eq!(
+            add.psk_commit.map(|commit| commit.to_string()),
+            Some(commit.to_uppercase())
+        );
+        for bad in [&commit[1..], "zz", &format!("{commit}00")] {
+            let err = parse(&["admin", "device", "add", "phone", "--psk-commit", bad])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is no commitment: 64 hex digits"), "{err}");
+        }
+        let help = Cli::command()
+            .find_subcommand_mut("device")
+            .and_then(|device| device.find_subcommand_mut("prepare"))
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            help.contains("The preshared key never leaves this computer"),
+            "{help}"
+        );
     }
 
     /// The internet exit (DESIGN.md section 9.1, decision-log row 138): `--exit` and `--dns` come together,
@@ -983,7 +1121,9 @@ mod tests {
         for (name, arg) in &all {
             let passphrase = arg.contains("passphrase") && !arg.ends_with("_file");
             assert!(!passphrase, "{name}: {arg}");
-            assert!(!arg.contains("private") && !arg.contains("psk"), "{name}: {arg}");
+            // A commitment is public: a hash that the roster carries (DESIGN.md section 13.1).
+            let secret = arg.contains("psk") && arg != "psk_commit";
+            assert!(!arg.contains("private") && !secret, "{name}: {arg}");
             let token = arg.contains("token") && arg != "token_file";
             assert!(!token, "{name}: {arg}");
         }

@@ -126,6 +126,8 @@ pub struct SpokeRow {
     pub node_id: Option<u64>,
     /// The gateway it connects to.
     pub gateway: Option<u64>,
+    /// That gateway's name in the roster, as the agent sent it.
+    pub gateway_name: Option<String>,
     /// `active`, `lapsed` or `withheld`.
     pub standing: String,
     /// When it lapses, in days.
@@ -294,6 +296,9 @@ pub struct Snapshot {
     pub members: Vec<MemberRow>,
     /// The spokes of the roster.
     pub spokes: Vec<SpokeRow>,
+    /// The devices prepared on this gateway that wait for the authority machine to sign them (DESIGN.md
+    /// section 9.1, shape 2): each one's name, and the seconds until it is forgotten.
+    pub prepared: Vec<(String, Option<u64>)>,
     /// The two devices.
     pub devices: Vec<DeviceSummary>,
     /// The agent's timings and counts; `None` from an agent that predates them.
@@ -419,6 +424,7 @@ impl Snapshot {
             health: health(status),
             members: members(status),
             spokes: spokes(status),
+            prepared: prepared(status),
             devices: devices(status),
             performance: Performance::read(status),
         }
@@ -745,6 +751,7 @@ fn spokes(status: &Value) -> Vec<SpokeRow> {
                 name: string(&spoke["name"]),
                 node_id: spoke["node_id"].as_u64(),
                 gateway: spoke["gateway"].as_u64(),
+                gateway_name: string(&spoke["gateway_name"]),
                 standing: text(&spoke["standing"]),
                 lapse: match (is_true(&spoke["never_expires"]), spoke["days_left"].as_u64()) {
                     (true, _) => Lapse::Never,
@@ -767,6 +774,17 @@ fn spokes(status: &Value) -> Vec<SpokeRow> {
                 tx_bytes: live.and_then(|live| live["tx_bytes"].as_u64()),
             }
         })
+        .collect()
+}
+
+/// The devices prepared here that still wait, escaped.
+fn prepared(status: &Value) -> Vec<(String, Option<u64>)> {
+    status["prepared"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|device| device["state"] == "waiting")
+        .map(|device| (text(&device["name"]), device["expires_in_s"].as_u64()))
         .collect()
 }
 

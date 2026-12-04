@@ -4,7 +4,8 @@
 //! in its roster entry, and the one secret, its preshared key, never leaves the gateway.
 //!
 //! - **Install.** A gateway installs a spoke peer only from an entry of the verified roster in force that
-//!   names this gateway, has not lapsed, and commits to the preshared key the gateway holds.
+//!   names this gateway, has not lapsed, and commits to the preshared key the gateway holds, bound to the
+//!   spoke's node id or, for a device prepared on the gateway, to its public key (decision-log row 160).
 //! - **Expiry.** An entry lapses at its `not_after`; every node drops the spoke then by itself. An entry
 //!   with `not_after` 0 never lapses.
 //! - **Renewal** is a new roster with a later `not_after`. Key and commitment are unchanged, so the same
@@ -54,9 +55,11 @@ impl TrustState {
     /// Whether gateway `gateway` may install spoke `spoke` with the preshared key `psk` at `now`, and store
     /// that key (DESIGN.md sections 9.1 and 9.2).
     ///
-    /// The commitment binds the mesh and the spoke's node id, so a key that fits one entry fits no other.
-    /// After a renewal the same key is admitted again; after `spoke rm` and `spoke add` it is not, because
-    /// the new entry commits to a new key.
+    /// The commitment binds the mesh and either the spoke's node id ([`Psk::commit`]) or, for a device
+    /// prepared on its gateway, the device's WireGuard public key ([`Psk::commit_to_key`], decision-log row
+    /// 160); the entry matches when one form does. A roster names a node id once and a spoke's key once, so
+    /// a key that fits one entry fits no other. After a renewal the same key is admitted again; after `spoke
+    /// rm` and `spoke add` it is not, because the new entry commits to a new key.
     ///
     /// # Errors
     ///
@@ -80,8 +83,12 @@ impl TrustState {
         if let Some(not_after) = lapsed_at(entry, now) {
             return Err(SpokeRefusal::Lapsed { spoke, not_after });
         }
-        // Both sides are hashes that the roster makes public, so an ordinary comparison gives nothing away.
-        if psk.commit(self.mesh, spoke) != entry.psk_commit() {
+        // The entry commits in one of two forms: to the node id, when the authority machine made the key, or
+        // to the device's public key, when its gateway did (section 9.1, shape 2; decision-log row 160). Both
+        // sides are hashes that the roster makes public, so an ordinary comparison gives nothing away.
+        let committed = entry.psk_commit();
+        let to_node = psk.commit(self.mesh, spoke) == committed;
+        if !to_node && psk.commit_to_key(self.mesh, entry.wg_key()) != committed {
             return Err(SpokeRefusal::PskMismatch { spoke });
         }
         Ok(entry)

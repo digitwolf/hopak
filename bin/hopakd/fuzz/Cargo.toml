@@ -1,11 +1,13 @@
 # Fuzz targets for hopakd (DESIGN.md section 14): the readers of the agent's cache and of its join file,
-# which read files that anyone with write access to the state directory could have changed, and the sync
-# server of hopak-core, which reads what any member peer sends to the agent's sync port. Run with
-# cargo-fuzz on a nightly toolchain:
+# which read files that anyone with write access to the state directory could have changed, the sync
+# server of hopak-core, which reads what any member peer sends to the agent's sync port, and the agent's
+# reading of a device prepared on a gateway, which arrives on the local socket. Run with cargo-fuzz on a
+# nightly toolchain:
 #
 #   cd bin/hopakd && cargo +nightly fuzz run cache -- -max_total_time=60
 #   cd bin/hopakd && cargo +nightly fuzz run join_file -- -max_total_time=60
 #   cd bin/hopakd && cargo +nightly fuzz run sync_server -- -max_total_time=60
+#   cd bin/hopakd && cargo +nightly fuzz run prepare -- -max_total_time=60
 #
 # The package is not a member of the workspace above it, so the gate and cargo-deny do not see it. Neither
 # nightly nor cargo-fuzz is installed on the development machine yet (ISSUES #4).
@@ -16,7 +18,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "hopak: fuzz targets for the cache and join file readers of hopakd"
+description = "hopak: fuzz targets for the readers of hopakd: cache, join file, sync server, prepared devices"
 
 [package.metadata]
 cargo-fuzz = true
@@ -28,6 +30,8 @@ hopak-core = { path = "../../../crates/hopak-core" }
 hopak-proto = { path = "../../../crates/hopak-proto" }
 hopak-trust = { path = "../../../crates/hopak-trust" }
 hopakd = { path = ".." }
+# (Apache-2.0) The decoder of the local requests, as the listener uses it.
+prost = { version = "0.14", default-features = false, features = ["std"] }
 
 [[bin]]
 name = "cache"
@@ -46,6 +50,13 @@ bench = false
 [[bin]]
 name = "sync_server"
 path = "fuzz_targets/sync_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prepare"
+path = "fuzz_targets/prepare.rs"
 test = false
 doc = false
 bench = false

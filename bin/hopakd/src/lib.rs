@@ -46,6 +46,8 @@
 //! | Talk to the agent from the command line | [`LocalClient`] |
 //! | Read or write the cache | [`cache::read`], [`cache::write`], [`cache::encode`], [`cache::decode`] |
 //! | Keep the spokes' preshared keys | [`PskStore`] |
+//! | The bounds of a device prepared on a gateway | [`PREPARE_TTL`], [`PREPARE_LEASE`], [`MAX_PREPARED`] |
+//! | Read a request to prepare a device, or to look at it | [`read_prepare`], [`read_pending`] |
 //! | Sign the node's own record | [`record::sign`] |
 //! | Tell systemd the agent is ready, and ping its watchdog | [`Notifier`], [`notify::watchdog_interval`] |
 //! | Name and read the agent's timings and counts in its status | [`metrics::Step`], [`metrics::Count`] |
@@ -90,6 +92,7 @@ mod files;
 mod handover;
 mod join;
 mod peer_sync;
+mod prepare;
 mod psk;
 mod state;
 mod status;
@@ -109,13 +112,17 @@ pub use agent::{Agent, AgentConfig, AgentFiles, CacheStatus, WallClock, wall_now
 pub use control::{Connector, ControlTarget, TcpConnector};
 pub use coord::LinkError;
 pub use devices::{Applied, Devices, Took};
-pub use error::{AgentError, CacheError, JoinError, LocalError, PskError, StateError};
+pub use error::{AgentError, CacheError, JoinError, LocalError, PrepareRefusal, PskError, StateError};
 pub use files::{DIR_MODE, FILE_MODE};
 pub use join::{JOIN_CLOCK_MARGIN, LAST_CALL, REDEMPTION_HOLD, join_deadline};
 pub use listen::LocalCall;
 pub use local::LocalClient;
 pub use notify::Notifier;
 pub use peers::{InBandSocket, KernelPeers, PeerNet, SyncListener, SyncTarget};
+pub use prepare::{
+    LEASE as PREPARE_LEASE, MAX_PREPARED, PENDING_GONE, PENDING_INSTALLED, PENDING_WAITING, PREPARE_TTL,
+    check_roster, read_pending, read_prepare,
+};
 pub use psk::PskStore;
 pub use state::{JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir, random};
 pub use status::EXPIRY_WARNING_DAYS;

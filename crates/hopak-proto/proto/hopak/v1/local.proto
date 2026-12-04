@@ -26,6 +26,10 @@ message LocalRequest {
     LocalStatus status = 5;
     // A join token for the agent to join with: `hopak join` (section 3.4).
     LocalJoin join = 6;
+    // A device to prepare on this gateway: `hopak device prepare` (section 9.1, shape 2).
+    SpokePrepare spoke_prepare = 7;
+    // How a prepared device stands, which also keeps it prepared a while longer, or its cancellation.
+    SpokePending spoke_pending = 8;
   }
 }
 
@@ -54,6 +58,28 @@ message SpokePsk {
 // Asks for the status.
 message LocalStatus {}
 
+// A device that the gateway prepares for the authority machine to sign (DESIGN.md section 9.1, shape 2;
+// decision-log rows 160 to 162). The agent holds the preshared key in memory, bound to the device's public
+// key, until a verified roster entry of this gateway with that key commits to it; then it keeps it as a
+// spoke's key. It is a secret: the message wipes the key when dropped and is never printed.
+message SpokePrepare {
+  // The device's name, which the command for the authority machine carries.
+  string name = 1;
+  // The device's WireGuard public key: 32 bytes.
+  bytes wg_pub = 2;
+  // The 32 bytes of the preshared key.
+  bytes psk = 3;
+}
+
+// The waiting command's look at a prepared device, by its public key. A look keeps the device prepared for
+// the agent's lease from now on; `cancel` forgets it at once, with its preshared key.
+message SpokePending {
+  // The device's WireGuard public key: 32 bytes.
+  bytes wg_pub = 1;
+  // Forget the device now.
+  bool cancel = 2;
+}
+
 // A join token, which the agent checks before it makes its keys and starts the enrolment (DESIGN.md sections
 // 3.3 and 3.4, decision-log row 106). It is a secret: the message wipes the text when dropped and is never
 // printed.
@@ -78,6 +104,10 @@ message LocalReply {
     LocalStatusReply status = 5;
     // The answer to `LocalJoin`: the token holds, the keys are made, and the enrolment has begun.
     LocalJoinStarted join_started = 6;
+    // The answer to `SpokePrepare`: the agent holds the preshared key.
+    SpokePrepared spoke_prepared = 7;
+    // The answer to `SpokePending`.
+    SpokePendingState spoke_pending_state = 8;
   }
 }
 
@@ -104,6 +134,30 @@ message LocalJoinStarted {
   // The newcomer's new identity key as it travels: the type byte, then the key. The command line shows the
   // enrolment fingerprint over it.
   bytes identity_pub = 1;
+}
+
+// A device is prepared: what the authority machine signs, and how long the agent waits for it.
+message SpokePrepared {
+  // The commitment the entry must carry: SHA-256 over `hopak/v1/psk-key`, the mesh id, the device's public
+  // key and the preshared key (section 13.1). 32 bytes.
+  bytes psk_commit = 1;
+  // Seconds until the agent forgets the device, unless a roster entry takes it first.
+  uint64 expires_in_s = 2;
+}
+
+// How a prepared device stands.
+message SpokePendingState {
+  // 1 waiting for the roster entry; 2 installed, its preshared key kept as a spoke's; 3 gone: cancelled,
+  // timed out, refused, or never prepared here, with `text` saying which.
+  uint32 state = 1;
+  // The node id of the entry, once installed.
+  uint32 node_id = 2;
+  // The serial of the roster that holds the entry, once installed.
+  uint64 serial = 3;
+  // Seconds until the agent forgets the device, while it waits.
+  uint64 expires_in_s = 4;
+  // Why it is gone.
+  string text = 5;
 }
 
 // The status, as one JSON document.

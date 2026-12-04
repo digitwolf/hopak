@@ -18,6 +18,7 @@ use crate::cache::Generation;
 use crate::endpoints::first_endpoint;
 use crate::join::{Bootstrap, EnrolmentView, KeyInUse};
 use crate::metrics::Metrics;
+use crate::prepare::PreparedView;
 use crate::record::Ports;
 use crate::state::NodeKeys;
 use crate::text::hex;
@@ -60,6 +61,8 @@ pub(crate) struct View<'a> {
     pub(crate) cache_error: Option<&'a str>,
     /// The spoke keys held.
     pub(crate) psks: &'a BTreeMap<NodeId, Psk>,
+    /// The devices prepared here for the authority machine to sign (DESIGN.md section 9.1, shape 2).
+    pub(crate) prepared: Vec<PreparedView>,
     /// The stream to the coordinator.
     pub(crate) coordinator: CoordView<'a>,
     /// Fresh snapshots of the devices, when the agent drives them.
@@ -420,6 +423,7 @@ pub(crate) fn render(view: &View<'_>) -> Value {
         "exit": exit(view),
         "devices": devices(view),
         "spokes": spokes(view),
+        "prepared": prepared(view),
         "refused": view.refused,
         "refused_from": {
             "admin": view.refused_from.admin,
@@ -855,6 +859,26 @@ fn spokes(view: &View<'_>) -> Value {
         })
         .collect();
     Value::Array(spokes)
+}
+
+/// The devices prepared on this gateway (DESIGN.md section 9.1, shape 2; decision-log row 161): each with
+/// its name, its public key, when it was prepared, `waiting`, `installed` or `gone`, and the seconds until
+/// it expires while it waits. No preshared key.
+fn prepared(view: &View<'_>) -> Value {
+    let prepared: Vec<Value> = view
+        .prepared
+        .iter()
+        .map(|device| {
+            json!({
+                "name": device.name.to_string(),
+                "key": device.key.to_string(),
+                "prepared_at": device.at.as_secs(),
+                "state": device.state,
+                "expires_in_s": device.expires_in_s,
+            })
+        })
+        .collect();
+    Value::Array(prepared)
 }
 
 #[cfg(test)]

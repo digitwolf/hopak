@@ -34,6 +34,9 @@ const SECRET_LEN: usize = 32;
 
 /// The label of a spoke's PSK commitment (DESIGN.md section 13.1).
 const PSK_LABEL: &[u8] = b"hopak/v1/psk";
+/// The label of the commitment of a device prepared on its gateway, bound to its key (DESIGN.md sections 9.1
+/// and 13.1, decision-log row 160).
+const PSK_KEY_LABEL: &[u8] = b"hopak/v1/psk-key";
 /// The HKDF label of an invite's credential key (DESIGN.md section 13.1).
 const INVITE_CRED_LABEL: &[u8] = b"hopak/v1/invite-cred";
 /// The HKDF label of an invite's WireGuard key (DESIGN.md section 13.1).
@@ -281,6 +284,24 @@ impl Psk {
     pub fn commit(&self, mesh: MeshId, node: NodeId) -> PskCommit {
         let node = node.get().to_be_bytes();
         PskCommit::from_bytes(sha256(&[PSK_LABEL, mesh.as_bytes(), &node, self.0.as_slice()]))
+    }
+
+    /// The commitment of a device prepared on its gateway (DESIGN.md section 9.1, shape 2): SHA-256 over
+    /// the label `hopak/v1/psk-key`, the mesh id, the device's WireGuard public key (32 bytes) and the key
+    /// (section 13.1, decision-log row 160).
+    ///
+    /// The gateway makes the key before the authority machine picks the device's node id, so this form
+    /// binds the device's public key instead, which `prepare` knows. A roster lists a WireGuard key at most
+    /// once among its spokes and invites (section 13.2), so the key fits one entry of a roster, as the
+    /// node-bound form does. Its input is 112 bytes and that of [`Self::commit`] 78, so the two forms never
+    /// hash the same bytes.
+    pub fn commit_to_key(&self, mesh: MeshId, device: WgPublicKey) -> PskCommit {
+        PskCommit::from_bytes(sha256(&[
+            PSK_KEY_LABEL,
+            mesh.as_bytes(),
+            device.as_bytes(),
+            self.0.as_slice(),
+        ]))
     }
 }
 

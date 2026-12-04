@@ -76,6 +76,7 @@ use crate::metrics::{Count, Metrics, Step};
 use crate::notify::{self, Notifier};
 use crate::peer_sync::{Signer, Taken};
 use crate::peers::{KernelPeers, PeerNet};
+use crate::prepare::{self, Look, PENDING_GONE, PENDING_INSTALLED, PENDING_WAITING, Prepared};
 use crate::psk::PskStore;
 use crate::record::{self, EndpointPace, Ports};
 use crate::state::{JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir};
@@ -393,6 +394,9 @@ pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers> {
     own_record: Option<wire::Signed>,
     psks: BTreeMap<NodeId, Psk>,
     psk_store: PskStore,
+    /// The devices prepared here for the authority machine to sign, with their preshared keys in memory
+    /// (DESIGN.md section 9.1, shape 2).
+    prepared: Prepared,
     cache: CacheStatus,
     cache_file: Option<CacheFile>,
     cache_error: Option<String>,
@@ -631,6 +635,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         let now = Instant::now();
         let mut agent = Self {
             psk_store: PskStore::new(dir.spokes()),
+            prepared: Prepared::default(),
             dir,
             keys,
             ports: config.ports,
@@ -871,7 +876,13 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             .as_ref()
             .map_or(self.rebuild_at, |wait| wait.until);
         let peers = self.peers_wake().unwrap_or(self.rebuild_at);
-        self.rebuild_at.min(coord).min(control).min(status).min(peers)
+        let prepared = self.prepared.next_wake().unwrap_or(self.rebuild_at);
+        self.rebuild_at
+            .min(coord)
+            .min(control)
+            .min(status)
+            .min(peers)
+            .min(prepared)
     }
 
     async fn on_timer(&mut self) {
@@ -889,6 +900,13 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         }
         self.control_timer(now).await;
         self.peers_timer(now).await;
+        for expired in self.prepared.expire(now) {
+            if expired.timed_out {
+                tracing::info!(device = %expired.name, "prepared device forgotten: its wait ran out");
+            } else {
+                tracing::info!(device = %expired.name, "prepared device forgotten: no command looks");
+            }
+        }
         if now >= self.rebuild_at {
             self.save_join().await;
             self.read_interfaces().await;
@@ -1310,6 +1328,9 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         self.read_interfaces().await;
         self.refresh_record();
         self.drop_tombstoned_psks().await;
+        // A roster entry may take a device prepared here (section 9.1, shape 2), which the reconcile below
+        // then installs.
+        self.install_prepared().await;
         self.persist().await;
         // A roster that lists a newcomer as a member ends its enrolment (section 3.4), and once the node
         // holds the coordinator host's record the token's part is over for good (ISSUES #43).
@@ -1899,6 +1920,9 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             Some(Req::Fetch(_)) => self.fetch(),
             Some(Req::SubmitRoster(submit)) => self.submit(submit).await,
             Some(Req::SpokePsk(spoke)) => self.spoke_psk(spoke).await,
+            // The preshared key is wiped when the request is dropped, whatever the answer.
+            Some(Req::SpokePrepare(prepare)) => self.spoke_prepare(&prepare),
+            Some(Req::SpokePending(pending)) => self.spoke_pending(&pending),
             Some(Req::Status(_)) => {
                 // The status waits for the coordinator's answer to a `Hello`, so that it shows what the
                 // coordinator holds now; `answer_status_waiters` sends it.
@@ -2150,6 +2174,102 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
         wire::LocalReply::from(Reply::Ack(wire::Ack { stored: None }))
     }
 
+    /// A device to prepare on this gateway (section 9.1, shape 2; decision-log row 161): its preshared key
+    /// is held in memory, bound to its public key, and the answer is the commitment the authority machine
+    /// signs. The request wipes the key when it is dropped.
+    fn spoke_prepare(&mut self, prepare: &wire::SpokePrepare) -> wire::LocalReply {
+        let refusal = |refusal: &crate::error::PrepareRefusal| {
+            tracing::warn!(error = %refusal, "device not prepared");
+            notice(&refusal.to_string())
+        };
+        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+            return refusal(&crate::error::PrepareRefusal::NoMesh);
+        };
+        if !self.cache.is_accepting() {
+            return refusal(&crate::error::PrepareRefusal::NotAccepting);
+        }
+        let (name, key, psk) = match prepare::read_prepare(state, anchor.node, prepare) {
+            Ok(read) => read,
+            Err(error) => return refusal(&error),
+        };
+        let commit = psk.commit_to_key(anchor.mesh, key);
+        let wall = self.wall();
+        match self
+            .prepared
+            .prepare(Instant::now(), wall, name.clone(), key, psk)
+        {
+            Ok(waits) => {
+                tracing::info!(device = %name, key = %key, "device prepared; waiting for its roster entry");
+                wire::LocalReply::from(Reply::SpokePrepared(wire::SpokePrepared {
+                    psk_commit: commit.into(),
+                    expires_in_s: waits.as_secs(),
+                }))
+            }
+            Err(error) => refusal(&error),
+        }
+    }
+
+    /// The waiting command's look at a prepared device, or its cancellation.
+    fn spoke_pending(&mut self, pending: &wire::SpokePending) -> wire::LocalReply {
+        let state = |state, node: Option<NodeId>, serial: u64, expires: u64, text: String| {
+            wire::LocalReply::from(Reply::SpokePendingState(wire::SpokePendingState {
+                state,
+                node_id: node.map_or(0, u32::from),
+                serial,
+                expires_in_s: expires,
+                text,
+            }))
+        };
+        let key = match prepare::read_pending(pending) {
+            Ok(key) => key,
+            Err(error) => return notice(&error.to_string()),
+        };
+        if pending.cancel {
+            if let Some(name) = self.prepared.cancel(key) {
+                tracing::info!(device = %name, "prepared device cancelled; its preshared key is wiped");
+            }
+            return state(PENDING_GONE, None, 0, 0, "cancelled".to_owned());
+        }
+        match self.prepared.look(Instant::now(), key) {
+            Look::Waiting { expires_in } => {
+                state(PENDING_WAITING, None, 0, expires_in.as_secs(), String::new())
+            }
+            Look::Installed { node, serial } => {
+                state(PENDING_INSTALLED, Some(node), serial.get(), 0, String::new())
+            }
+            Look::Gone(why) => state(PENDING_GONE, None, 0, 0, why),
+        }
+    }
+
+    /// Keeps the preshared key of every prepared device whose roster entry the state in force holds, as that
+    /// spoke's key: written crash-consistently first, as `spoke_psk` writes one (section 9.1, shape 2). A key
+    /// that cannot be written ends that device's wait with the error.
+    async fn install_prepared(&mut self) {
+        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+            return;
+        };
+        let wall = self.wall();
+        for found in self.prepared.take_matches(state, anchor.node, wall) {
+            let store = self.psk_store.clone();
+            let (node, copy) = (found.node, Psk::from_bytes(found.psk.expose_bytes()));
+            let failed = match tokio::task::spawn_blocking(move || store.store(node, &copy)).await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(chain(&error).to_string()),
+                Err(error) => Some(chain(&error).to_string()),
+            };
+            if let Some(error) = failed {
+                tracing::error!(device = %found.name, spoke = %node, %error, "prepared key not stored");
+                self.prepared.fail(
+                    found.key,
+                    format!("its preshared key could not be written: {error}"),
+                );
+                continue;
+            }
+            tracing::info!(device = %found.name, spoke = %node, "prepared device's key stored");
+            self.psks.insert(node, found.psk);
+        }
+    }
+
     async fn status(&mut self) -> wire::LocalReply {
         // The time this status took shows in the next one.
         let started = Instant::now();
@@ -2171,6 +2291,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P> {
             cache_file: self.cache_file,
             cache_error: self.cache_error.as_deref(),
             psks: &self.psks,
+            prepared: self.prepared.view(Instant::now()),
             coordinator: self.coord_view(),
             snapshots: snapshots.as_ref(),
             forwarding: status::ForwardingView {

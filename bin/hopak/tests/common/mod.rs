@@ -325,6 +325,8 @@ impl Rig {
             lan_endpoint: lan.map(str::to_owned),
             exit,
             dns: dns.to_vec(),
+            gateway: None,
+            psk_commit: None,
             sign: self.sign(),
         };
         admin::spoke_add(&self.paths, &args, &mut out).await?;

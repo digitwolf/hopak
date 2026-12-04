@@ -516,6 +516,18 @@ fn a_psk_commitment_is_the_vector() {
 }
 
 #[test]
+fn a_psk_commitment_to_a_devices_key_is_the_vector() {
+    // SHA-256("hopak/v1/psk-key" || mesh id || the public half of the WireGuard key || PSK): the form of a
+    // device prepared on its gateway (DESIGN.md sections 9.1 and 13.1, decision-log row 160).
+    let device = wg_key().public_key();
+    assert_eq!(device.as_bytes(), &hex_array::<32>(WG_PUBLIC));
+    assert_eq!(
+        psk().commit_to_key(mesh(), device).as_bytes(),
+        &hex_array::<32>("e5341c872b06ba3f52ac905fbf2e57597a19d61e3b903ad0ef7a8bdb57883f16")
+    );
+}
+
+#[test]
 fn the_invite_keys_are_the_vector() -> TestResult {
     // HKDF-SHA256(IKM = seed, salt = mesh id, info = "hopak/v1/invite-cred" || 0x0102), 32 bytes, as an
     // Ed25519 private key; the public key is OpenSSL's.

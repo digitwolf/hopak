@@ -11,11 +11,12 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use hopak::args::{
-    AdminArgs, AdminCommand, Cli, Command, DashArgs, NodeCommand, Paths, PolicyCommand, SpokeCommand,
+    AdminArgs, AdminCommand, Cli, Command, DashArgs, DeviceCommand, NodeCommand, Paths, PolicyCommand,
+    SpokeCommand,
 };
 use hopak::runner::{self, Clock, Random, Runner, SystemConsole};
 use hopak::untrusted::printable;
-use hopak::{admin, dash, doctor, enrol, join, metrics, policy, status};
+use hopak::{admin, dash, device, doctor, enrol, join, metrics, policy, status};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -56,8 +57,12 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
     let paths = &cli.paths;
-    // Every admin command unseals the authority key, and join holds a token.
-    if matches!(cli.command, Command::Join(_) | Command::Admin(_)) {
+    // Every admin command unseals the authority key, join holds a token, and device prepare a device's
+    // private and preshared keys.
+    if matches!(
+        cli.command,
+        Command::Join(_) | Command::Admin(_) | Command::Device(_)
+    ) {
         runner::no_core_dumps()?;
     }
     // The system's clock, standard input and random source: the seam a test or a simulation replaces
@@ -121,6 +126,11 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
             anyhow::bail!("hopak dash cannot run inside the runtime")
         }
         Command::Join(args) => join::join(paths, &args, &mut runner, out).await?,
+        Command::Device(DeviceCommand::Prepare(args)) => {
+            // The interrupts are watched before any key is made (DESIGN.md section 9.1, shape 2).
+            let cancel = device::interrupts()?;
+            Box::pin(device::prepare(paths, &args, &mut runner, cancel, out)).await?;
+        }
         Command::Admin(AdminArgs {
             command: Some(command),
         }) => admin_command(paths, command, &mut runner, out).await?,

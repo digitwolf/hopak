@@ -10,21 +10,24 @@
     clippy::indexing_slicing
 )]
 
+use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
+use clap::Parser;
 use hopak::args::{
-    ConfirmArgs, ExitState, Expiry, InitArgs, InviteArgs, JoinArgs, Paths, RevokeArgs, SpokeAddArgs,
-    SpokeExitArgs,
+    AdminArgs, AdminCommand, Cli, Command, ConfirmArgs, ExitState, Expiry, InitArgs, InviteArgs, JoinArgs,
+    NodeSetArgs, Paths, PrepareArgs, RevokeArgs, RoleName, SpokeAddArgs, SpokeCommand, SpokeExitArgs,
 };
 use hopak::runner::{Random, Runner, Scripted};
-use hopak::{admin, enrol, join};
-use hopak_proto::{JoinToken, NodeId, Ula, WgPublicKey};
+use hopak::{admin, device, enrol, join};
+use hopak_proto::{JoinToken, NodeId, Roles, Ula, WgPublicKey};
 use hopak_trust::InviteSeed;
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -57,6 +60,8 @@ pub(crate) struct Options {
     /// The hub's agent and the owner's command line reach the coordinator through stand-ins that can lie
     /// ([`Liar`]).
     pub(crate) liar: bool,
+    /// box2 is invited with the gateway role (DESIGN.md section 9.1, shape 2).
+    pub(crate) gateway: bool,
 }
 
 /// What the token says that the test checks against: no secret.
@@ -132,6 +137,8 @@ pub(crate) struct World {
     pub(crate) peers: SimPeers,
     /// The owner's command line draws from this one stream, command after command.
     cli: Random,
+    /// How the world was built.
+    options: Options,
     pub(crate) box2: Option<Newcomer>,
     _wreck: Wreck,
 }
@@ -189,6 +196,7 @@ impl World {
             withhold,
             peers,
             cli: seed::random(seed, Drawer::Cli, 0),
+            options,
             box2: None,
             _wreck: wreck,
         };
@@ -228,7 +236,11 @@ impl World {
         let args = InviteArgs {
             name: NAME.into(),
             tags: vec!["server".into()],
-            roles: Vec::new(),
+            roles: if self.options.gateway {
+                vec![RoleName(Roles::GATEWAY)]
+            } else {
+                Vec::new()
+            },
             expires: expires.parse().unwrap(),
             sign: self.rig.sign(),
         };
@@ -324,6 +336,8 @@ impl World {
             lan_endpoint: None,
             exit,
             dns: dns.to_vec(),
+            gateway: None,
+            psk_commit: None,
             sign: self.rig.sign(),
         };
         let held = self.box2.as_ref().map(|box2| box2.invited.app);
@@ -368,6 +382,119 @@ impl World {
         .await;
         output.exited(&done);
         (output, done)
+    }
+
+    /// Runs `admin node set <name> --device-endpoint <endpoint>` on the run's clock and without `--force`
+    /// (DESIGN.md section 4.6). Its output holds no key, so all of it goes to the trace. Like
+    /// [`Self::spoke_add`], it holds the datagrams to box2 while it runs: both agents write their cache on a
+    /// blocking thread as they take the roster, and beside those writes whether box2 takes it from the hub's
+    /// `Head` and a sync or from the coordinator would follow real time (a loop of the split scenario showed
+    /// both).
+    pub(crate) async fn node_set(&self, name: &str, endpoint: &str) -> (Output, anyhow::Result<()>) {
+        let output = Output::new("node set", &self.trace);
+        let mut out = output.clone();
+        let mut stdin = Scripted::piped(Vec::new());
+        let mut runner = self.runner(&mut stdin);
+        let args = NodeSetArgs {
+            name: name.to_owned(),
+            spoke_endpoint: Some(endpoint.to_owned()),
+            sign: self.rig.sign(),
+        };
+        let held = self.box2.as_ref().map(|box2| box2.invited.app);
+        if let Some(app) = held {
+            self.peers.hold(app);
+        }
+        let done = within(
+            "the node set",
+            Box::pin(admin::node_set(&self.rig.paths, &args, &mut runner, &mut out)),
+        )
+        .await;
+        output.exited(&done);
+        if held.is_some() {
+            self.peers.release().await;
+        }
+        (output, done)
+    }
+
+    /// Starts `hopak device prepare <name> --lan-endpoint 192.0.2.2` on box2 (DESIGN.md section 9.1, shape
+    /// 2), on the run's clock, with its keys from box2's stream `100 + which` of the seed, and never
+    /// interrupted. The lines of its steps and the command it prints go to the trace as written; its whole
+    /// output, which holds the device's keys and QR codes, stays with the test ([`Shown::text`]).
+    pub(crate) fn prepare(&self, name: &str, which: u32) -> (Shown, JoinHandle<anyhow::Result<()>>) {
+        let box2 = self.box2();
+        let shown = Shown::new(Output::new("prepare", &self.trace));
+        let paths = Paths {
+            agent_socket: box2.agent().socket.clone(),
+            coord_socket: box2.dir.join("admin.sock"),
+            admin_dir: box2.dir.join("admin"),
+        };
+        let args = PrepareArgs {
+            name: name.to_owned(),
+            pubkey: None,
+            lan_endpoint: Some("192.0.2.2".into()),
+            exit: false,
+            dns: Vec::new(),
+        };
+        let (clock, random) = (
+            self.clock.cli(),
+            seed::random(self.seed, Drawer::Box2, 100 + which),
+        );
+        let mut out = shown.clone();
+        let task = tokio::task::spawn_local(async move {
+            let mut stdin = Scripted::piped(Vec::new());
+            let mut runner = Runner {
+                clock,
+                console: &mut stdin,
+                random,
+            };
+            let result = device::prepare(&paths, &args, &mut runner, std::future::pending(), &mut out).await;
+            out.output.exited(&result);
+            result
+        });
+        (shown, task)
+    }
+
+    /// Runs on the hub the line `hopak device prepare` printed, parsed by the command line's own parser,
+    /// with `--expires never` added (the entry must not lapse by the system's clock, on which the command
+    /// signs) and the rig's passphrase file, without `--force`. Like [`Self::spoke_add`], it holds the
+    /// datagrams to box2 while it runs, and only the lines of its steps go to the trace. Its whole output.
+    pub(crate) async fn run_line(&self, line: &str) -> (String, anyhow::Result<()>) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(words.get(..2), Some(&["sudo", "hopak"][..]), "{line}");
+        let cli = Cli::try_parse_from(
+            ["hopak"]
+                .into_iter()
+                .chain(words[2..].iter().copied())
+                .chain(["--expires", "never"]),
+        )
+        .unwrap();
+        let Command::Admin(AdminArgs {
+            command: Some(AdminCommand::Spoke(SpokeCommand::Add(mut args))),
+        }) = cli.command
+        else {
+            panic!("a device add: {line}");
+        };
+        args.sign = self.rig.sign();
+        let output = Output::new("device add", &self.trace);
+        let mut out = Steps {
+            output: output.clone(),
+            text: Vec::new(),
+            partial: Vec::new(),
+        };
+        let held = self.box2.as_ref().map(|box2| box2.invited.app);
+        if let Some(app) = held {
+            self.peers.hold(app);
+        }
+        let done = within(
+            "the device add",
+            Box::pin(hopak::admin::spoke_add(&self.rig.paths, &args, &mut out)),
+        )
+        .await;
+        output.exited(&done);
+        if held.is_some() {
+            self.peers.release().await;
+        }
+        (String::from_utf8(out.text).unwrap(), done)
     }
 
     /// Starts box2's agent on the simulated network to the hub, with the trace's watch on it.
@@ -608,6 +735,53 @@ impl Write for Steps {
     }
 }
 
+/// What `device prepare` writes: kept whole for the test, which reads it while the command waits, and of
+/// which the lines of its steps and the command it prints reach `output`, each as it is written. The rest
+/// holds the device's keys and QR codes, which another seed changes in every character.
+#[derive(Clone)]
+pub(crate) struct Shown {
+    pub(crate) output: Output,
+    text: Rc<RefCell<Vec<u8>>>,
+    partial: Rc<RefCell<Vec<u8>>>,
+}
+
+impl Shown {
+    fn new(output: Output) -> Self {
+        Self {
+            output,
+            text: Rc::default(),
+            partial: Rc::default(),
+        }
+    }
+
+    /// Everything written so far.
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.text.borrow().clone()).unwrap()
+    }
+}
+
+impl Write for Shown {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.text.borrow_mut().extend_from_slice(bytes);
+        let mut partial = self.partial.borrow_mut();
+        partial.extend_from_slice(bytes);
+        while let Some(end) = partial.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = partial.drain(..=end).collect();
+            let step = ["prepared:", "agent:", "Waiting", "  sudo hopak"]
+                .iter()
+                .any(|step| line.starts_with(step.as_bytes()));
+            if step {
+                self.output.write_all(&line)?;
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Leaves the trace of a run that fails where the runs write theirs, if they do:
 /// `<test>-failed-<seed>.txt`.
 struct Wreck {
@@ -673,7 +847,7 @@ fn write_secret(path: &Path, bytes: &[u8]) {
 }
 
 /// Every file under `dir` that holds `needle`.
-fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+pub(crate) fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

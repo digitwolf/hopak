@@ -200,6 +200,30 @@ proptest! {
         }
     }
 
+    /// The form of a device prepared on its gateway (decision-log row 160) binds the mesh, the device's
+    /// public key and the preshared key, and never equals the node-bound form of the same key.
+    #[test]
+    fn a_psk_commitment_to_a_devices_key_binds_the_mesh_the_device_and_the_key(
+        key in any::<[u8; 32]>(),
+        other_key in any::<[u8; 32]>(),
+        device in any::<[u8; 32]>(),
+        other_device in any::<[u8; 32]>(),
+        id in 1_u16..=65_534,
+    ) {
+        let psk = Psk::from_bytes(&key);
+        let at = |bytes: &[u8; 32]| WgSecretKey::from_bytes(bytes).public_key();
+        let commit = psk.commit_to_key(mesh(), at(&device));
+        prop_assert_eq!(commit, Psk::from_bytes(&key).commit_to_key(mesh(), at(&device)));
+        prop_assert_ne!(commit, psk.commit_to_key(other_mesh(), at(&device)));
+        if at(&other_device) != at(&device) {
+            prop_assert_ne!(commit, psk.commit_to_key(mesh(), at(&other_device)));
+        }
+        if other_key != key {
+            prop_assert_ne!(commit, Psk::from_bytes(&other_key).commit_to_key(mesh(), at(&device)));
+        }
+        prop_assert_ne!(commit, psk.commit(mesh(), node(id)));
+    }
+
     #[test]
     fn the_invite_keys_follow_from_the_seed_the_mesh_and_the_node(
         seed in any::<[u8; 32]>(),

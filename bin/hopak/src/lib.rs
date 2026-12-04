@@ -14,6 +14,8 @@
 //! | Join a mesh with a token | [`join::join`] |
 //! | Run a command on a clock, a standard input and a random source of the caller's | [`runner::Runner`] |
 //! | Add, renew or remove a stock spoke | [`admin::spoke_add`], [`admin::spoke_renew`], [`admin::spoke_rm`] |
+//! | Prepare a device on a gateway without the authority key, `device prepare` | [`device::prepare`] |
+//! | Sign a device prepared on another gateway, `device add --gateway` | [`admin::spoke_add`] |
 //! | Add a device with the internet exit, `--exit` | [`admin::spoke_add`], [`args::SpokeAddArgs::exit`] |
 //! | Grant or end a device's internet exit, `device exit NAME on \| off` | [`admin::spoke_exit`] |
 //! | Revoke members, spokes and invites | [`admin::revoke`] |
@@ -60,6 +62,7 @@ pub mod args;
 pub mod authority;
 pub mod coord;
 pub mod dash;
+pub mod device;
 pub mod doctor;
 pub mod enrol;
 pub mod join;

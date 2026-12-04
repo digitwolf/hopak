@@ -571,7 +571,10 @@ fn cache_line(cache: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<(
 
 /// The spokes, called devices (decision-log row 136): name, node, standing, expiry and renewals; those near
 /// expiry or never expiring are flagged, with the command that renews them; one with the internet exit says
-/// "internet through" its gateway's name, or "here" on that gateway (DESIGN.md section 9.1, row 138).
+/// "internet through" its gateway's name, or "here" on that gateway (DESIGN.md section 9.1, row 138). A
+/// device of another gateway names it, which holds its preshared key; one of this gateway says whether its
+/// key is here and its peer installed, and what to do when its key is missing. The devices prepared here and
+/// waiting for the authority machine follow (section 9.1, shape 2).
 pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     let spokes = status["spokes"].as_array().map_or(&[][..], Vec::as_slice);
     if spokes.is_empty() {
@@ -579,9 +582,9 @@ pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
             out,
             "devices: none (add a phone, tablet or laptop: sudo hopak admin device add NAME)"
         )?;
-        return Ok(());
+    } else {
+        writeln!(out, "devices:")?;
     }
-    writeln!(out, "devices:")?;
     let yes_no = |value: &Value| if *value == Value::Bool(true) { "yes" } else { "no" };
     let me = status.pointer("/node/node_id").and_then(Value::as_u64);
     for spoke in spokes {
@@ -602,15 +605,65 @@ pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
             Some("lapsed") => "expired".to_owned(),
             _ => text(&spoke["standing"]),
         };
+        let gateway = spoke["gateway"].as_u64();
+        let here = if gateway.is_some() && gateway == me {
+            let missing = if spoke["psk_held"] == Value::Bool(true) {
+                String::new()
+            } else {
+                format!(
+                    " (its preshared key is not here, so it cannot connect: remove it with sudo hopak admin \
+                     device rm {name} on the computer with the authority key, and add it again)"
+                )
+            };
+            format!(
+                "preshared key held: {}, on this hub: {}{missing}",
+                yes_no(&spoke["psk_held"]),
+                yes_no(&spoke["installed"])
+            )
+        } else {
+            let through = spoke["gateway_name"].as_str().map_or_else(
+                || format!("node {}", text(&spoke["gateway"])),
+                |name| printable(name).into_owned(),
+            );
+            format!("connects through {through}, which holds its preshared key")
+        };
         writeln!(
             out,
-            "  {name} (node {}): {standing}, {expiry}, renewed {} time(s), preshared key held: {}, on this \
-             hub: {}{}",
+            "  {name} (node {}): {standing}, {expiry}, renewed {} time(s), {here}{}",
             text(&spoke["node_id"]),
             text(&spoke["renewals"]),
-            yes_no(&spoke["psk_held"]),
-            yes_no(&spoke["installed"]),
             internet(spoke, me)
+        )?;
+    }
+    prepared(status, out)
+}
+
+/// The devices prepared on this gateway that wait for the authority machine to sign them (DESIGN.md section
+/// 9.1, shape 2): their names and how long they wait, with what to do.
+fn prepared(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
+    let waiting: Vec<&Value> = status["prepared"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|device| device["state"] == "waiting")
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "waiting to be signed: run the line hopak device prepare printed on the computer with the authority \
+         key"
+    )?;
+    for device in waiting {
+        let minutes = device["expires_in_s"]
+            .as_u64()
+            .map_or_else(|| "-".to_owned(), |secs| secs.div_ceil(60).to_string());
+        writeln!(
+            out,
+            "  {} (public key {}): forgotten in {minutes} min unless it is signed",
+            text(&device["name"]),
+            text(&device["key"])
         )?;
     }
     Ok(())
@@ -939,13 +992,14 @@ mod tests {
         })
     }
 
-    /// What `device ls` prints of [`hub`] without an exit, as it was before the internet exit (row 138).
+    /// What `device ls` prints of [`hub`] without an exit, as it was before the internet exit (row 138), but
+    /// for the tablet, a device of another gateway, which names it since the split flow (row 163).
     const DEVICES_WITHOUT_AN_EXIT: &str = concat!(
         "devices:\n",
         "  phone (node 20): active, 170 day(s) left, renewed 0 time(s), preshared key held: yes, on this \
          hub: yes\n",
         "  tablet (node 22): active, 5 day(s) left: renew it with hopak admin device renew tablet, renewed \
-         2 time(s), preshared key held: no, on this hub: no\n",
+         2 time(s), connects through vps, which holds its preshared key\n",
     );
 
     /// The text of [`hub`] above its devices, which the exit leaves alone.
@@ -971,6 +1025,43 @@ mod tests {
         let mut out = Vec::new();
         spokes(status, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    /// A gateway's own device whose preshared key is missing says what to do, a device of another gateway
+    /// names it, and the devices prepared here and waiting are listed with their time left, in minutes
+    /// rounded up, and nothing of a key but the public one (DESIGN.md section 9.1, shape 2).
+    #[test]
+    fn a_missing_key_and_the_devices_waiting_to_be_signed_are_shown_in_plain_words() {
+        let mut status = hub(&Value::Null, &Value::Null, &Value::Null);
+        status["spokes"][1]["gateway"] = serde_json::json!(1);
+        status["prepared"] = serde_json::json!([
+            { "name": "phone-b2", "key": "S0VZ", "prepared_at": 990, "state": "waiting", "expires_in_s": 61 },
+            { "name": "gone-one", "key": "R09O", "prepared_at": 900, "state": "gone", "expires_in_s": null },
+        ]);
+        let text = listed(&status);
+        assert!(
+            text.contains(
+                "preshared key held: no, on this hub: no (its preshared key is not here, so it cannot \
+                 connect: remove it with sudo hopak admin device rm tablet on the computer with the \
+                 authority key, and add it again)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "waiting to be signed: run the line hopak device prepare printed on the computer with the \
+                 authority key\n  phone-b2 (public key S0VZ): forgotten in 2 min unless it is signed\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("gone-one"), "{text}");
+        // Without devices, the waiting ones still show.
+        status["spokes"] = serde_json::json!([]);
+        let text = listed(&status);
+        assert!(
+            text.starts_with("devices: none") && text.contains("phone-b2"),
+            "{text}"
+        );
     }
 
     /// [`hub`] as an agent from before the internet exit sends it: no `exit` object and no grants.
@@ -1083,7 +1174,7 @@ mod tests {
             "  phone (node 20): active, 170 day(s) left, renewed 0 time(s), preshared key held: yes, on this \
              hub: yes, internet through here\n",
             "  tablet (node 22): active, 5 day(s) left: renew it with hopak admin device renew tablet, \
-             renewed 2 time(s), preshared key held: no, on this hub: no, internet through vps\n",
+             renewed 2 time(s), connects through vps, which holds its preshared key, internet through vps\n",
         );
         let exit = concat!(
             "internet exit: 1 device(s) through eth0\n",
@@ -1114,11 +1205,11 @@ mod tests {
         status["node"]["name"] = serde_json::json!("box");
         let text = rendered(&status);
         assert!(
-            text.contains("on this hub: yes, internet through hub\n"),
+            text.contains("connects through hub, which holds its preshared key, internet through hub\n"),
             "{text}"
         );
         assert!(
-            text.contains("on this hub: no\n"),
+            text.contains("connects through vps, which holds its preshared key\n"),
             "the tablet has no grant: {text}"
         );
         assert!(!text.contains("here"), "{text}");

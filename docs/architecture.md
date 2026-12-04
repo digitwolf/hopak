@@ -287,7 +287,7 @@ sequenceDiagram
     P->>HA: handshake to hpk-gw0 with PSK
 ```
 
-*Caption: the PSK never leaves the gateway host, so the coordinator cannot add a spoke; in shape 2 the flow splits into `spoke prepare` on the gateway and `admin spoke add --psk-commit` at home.*
+*Caption: the PSK never leaves the gateway host, so the coordinator cannot add a spoke; in shape 2 the flow splits into `device prepare` on the gateway, which keeps the PSK in its agent's memory until the signed entry arrives, and `admin device add --gateway --psk-commit` at home, where the commitment is bound to the device's public key (§9.1, rows 160 to 163).*
 
 A spoke cannot (§9.4): go direct to anything but its gateway, receive updates, follow a changed home address while up, move with the gateway role, resolve names, or work on home Wi-Fi without router hairpin (a second `--lan-endpoint` profile, switched by hand). Its cost (§9.5): the gateway reads and can impersonate it, and under the default policy it reaches everything.
 

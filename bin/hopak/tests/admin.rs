@@ -723,6 +723,8 @@ async fn a_base_that_lists_other_agent_nodes_needs_force() {
         lan_endpoint: None,
         exit: false,
         dns: Vec::new(),
+        gateway: None,
+        psk_commit: None,
         sign,
     };
     admin::spoke_add(&rig.paths, &args, &mut out).await.unwrap();
@@ -1241,6 +1243,8 @@ async fn resolvers_the_exit_cannot_use_are_refused_before_the_passphrase() {
         lan_endpoint: None,
         exit,
         dns: dns.to_vec(),
+        gateway: None,
+        psk_commit: None,
         sign: sign.clone(),
     };
     let public = |last: u8| Ipv4Addr::new(198, 51, 100, last);
@@ -1649,6 +1653,8 @@ async fn a_local_agent_whose_status_shows_no_exit_takes_no_grant() {
         lan_endpoint: None,
         exit: true,
         dns: vec![RESOLVER],
+        gateway: None,
+        psk_commit: None,
         sign: sign.clone(),
     };
     let err = admin::spoke_add(&rig.paths, &args, &mut Vec::new())

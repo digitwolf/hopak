@@ -1432,7 +1432,14 @@ fn both_agents_refuse_rosters_the_coordinator_forged() {
 }
 
 async fn liar(seed: u64) -> Run {
-    let mut world = World::start(seed, Options { liar: true }).await;
+    let mut world = World::start(
+        seed,
+        Options {
+            liar: true,
+            ..Options::default()
+        },
+    )
+    .await;
     let joining = Joining::waiting(&mut world, "15m").await;
     confirmed(&world, &joining.fingerprint).await;
     let Joining {
@@ -1620,7 +1627,16 @@ fn gossip_peer(status: &Value, node: u16) -> Value {
 /// The happy join, then each agent's `Head` at the other: from here on the hub's agent knows box2's head,
 /// and no signing command wants `--force` for box2 (DESIGN.md section 4.6, ISSUES #53).
 async fn gossiping(seed: u64) -> (World, Zeroizing<String>) {
-    let mut world = World::start(seed, Options { liar: true }).await;
+    let options = Options {
+        liar: true,
+        ..Options::default()
+    };
+    gossiping_with(seed, options).await
+}
+
+/// [`gossiping`] in a world built with `options`.
+async fn gossiping_with(seed: u64, options: Options) -> (World, Zeroizing<String>) {
+    let mut world = World::start(seed, options).await;
     let joining = Joining::waiting(&mut world, "15m").await;
     confirmed(&world, &joining.fingerprint).await;
     let Joining {
@@ -2431,4 +2447,155 @@ async fn exit_on(world: &World, mesh: &str, phone: &Stored, peers: &Value) {
     world
         .trace
         .record("test: on again signs nothing; both hold roster 7");
+}
+
+// The split flow: a device of box2, a gateway without the authority key.
+
+#[test]
+fn a_device_prepared_on_box2_is_signed_on_the_hub_and_installed_on_box2_alone() {
+    check("split", Other::KeysOnly, split);
+}
+
+/// DESIGN.md section 9.1, shape 2 (decision-log rows 160 to 163): box2 joins with the gateway role, and the
+/// owner gives it an address for devices. `hopak device prepare phone-b2` on box2 prints the line for the
+/// hub and waits; the owner runs that line on the hub without `--force` (box2's `Head` is the exchange the
+/// stale-base check asks for), and box2's agent takes the roster, keeps the preshared key and installs the
+/// device; the waiting command prints both configurations. The hub's agent, its admin directory and the
+/// coordinator's store never hold the preshared key, and the hub routes the device's addresses to box2. A
+/// second device that nobody signs is forgotten, with its key, after 15 minutes.
+async fn split(seed: u64) -> Run {
+    let options = Options {
+        gateway: true,
+        ..Options::default()
+    };
+    let (world, token) = gossiping_with(seed, options).await;
+    let (output, done) = world.node_set(NAME, "192.0.2.2").await;
+    done.unwrap_or_else(|error| panic!("node set failed: {error:#}\n{}", output.text()));
+    box2_until(&world, "box2 at roster 4", STEP, |status| {
+        status["roster"]["serial"] == 4 && status["node"]["spoke_endpoint"] == "192.0.2.2:51820"
+    })
+    .await;
+
+    let (prepared, task) = world.prepare("phone-b2", 0);
+    let line = within(
+        "prepare's line",
+        prepared
+            .output
+            .line("  sudo hopak admin device add phone-b2 --gateway box2 --pubkey "),
+    )
+    .await;
+    let waiting = world.box2().status().await["prepared"].clone();
+    assert_eq!(waiting.as_array().map(Vec::len), Some(1), "{waiting}");
+    assert_eq!(waiting[0]["state"], "waiting", "{waiting}");
+    let (text, done) = world.run_line(&line).await;
+    let steps: String = text
+        .lines()
+        .filter(|line| !line.contains("Key"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    done.unwrap_or_else(|error| panic!("device add failed: {error:#}\n{steps}"));
+    for wanted in [
+        "signed: roster 5",
+        "agent: holds roster 5",
+        "agent: the preshared key stays on \"box2\", whose agent installs the device once it holds roster 5",
+        "coordinator: holds roster 5",
+        "peers: 1 of 1 other agent node(s) announce roster 5",
+    ] {
+        assert!(text.contains(wanted), "{wanted:?} not in:\n{steps}");
+    }
+    ended(&prepared.output, task, STEP)
+        .await
+        .unwrap_or_else(|error| panic!("prepare failed: {error:#}\n{}", prepared.output.text()));
+    let shown = prepared.text();
+    let device = stored(&world, "phone-b2");
+    for wanted in [
+        format!(
+            "agent: installed device \"phone-b2\" (node {}) from roster 5",
+            device.node
+        ),
+        format!("node {}, {} and {}", device.node, device.v4, device.v6),
+        "connects through box2".to_owned(),
+        "Endpoint = 192.0.2.2:51820".to_owned(),
+        "Configuration for the home network, shown once:".to_owned(),
+    ] {
+        assert!(shown.contains(&wanted), "{wanted:?} not in:\n{shown}");
+    }
+    split_installed_on_box2_alone(&world, &shown, device).await;
+    split_forgotten_after_its_wait(&world).await;
+    world
+        .trace
+        .record("test: box2's device is installed on box2 alone, and the unsigned one forgotten");
+    let trace = world.finish(&token).await;
+    Run {
+        trace,
+        switch_ms: None,
+    }
+}
+
+/// box2's agent holds the device's preshared key, as its configuration shows it, and installed its peer;
+/// the hub's agent lists the device through box2 without its key and routes its addresses to box2; no file
+/// of the hub, its admin directory and the coordinator's store included, holds the key.
+async fn split_installed_on_box2_alone(world: &World, shown: &str, device: Stored) {
+    let status = world.box2().status().await;
+    let entry = spoke_named(&status, "phone-b2");
+    assert_eq!(entry["psk_held"], true, "{entry}");
+    assert_eq!(entry["installed"], true, "{entry}");
+    assert_eq!(status["prepared"], serde_json::json!([]), "{status}");
+    let hub = world.hub.status().await;
+    let entry = spoke_named(&hub, "phone-b2");
+    assert_eq!(
+        (entry["gateway_name"].clone(), entry["psk_held"].clone()),
+        ("box2".into(), false.into())
+    );
+    let to_box2 = peers_of(&hub, world.box2().invited.node);
+    assert!(holds_address(to_box2[0], device.v6), "{hub}");
+    let v4 = format!("{}/32", device.v4);
+    assert!(
+        to_box2[0]["allowed_ips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ips| *ips == v4.as_str()),
+        "{hub}"
+    );
+    let psk_line = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("PresharedKey = "))
+        .unwrap();
+    let psk = *psk_line.parse::<hopak_proto::WgPublicKey>().unwrap().as_bytes();
+    let box2_dir = world.box2().dir.clone();
+    let held = world::files_holding(&box2_dir, &psk);
+    assert_eq!(
+        held,
+        [box2_dir.join(format!("agent-state/spokes/{}.psk", device.node))]
+    );
+    for needle in [&psk[..], psk_line.as_bytes()] {
+        let found: Vec<_> = world::files_holding(world.rig.path(), needle)
+            .into_iter()
+            .filter(|path| !path.starts_with(&box2_dir))
+            .collect();
+        assert_eq!(found, Vec::<std::path::PathBuf>::new());
+    }
+}
+
+/// A device prepared and never signed: its command ends after 15 minutes and a lease, and box2's agent keeps
+/// nothing of it.
+async fn split_forgotten_after_its_wait(world: &World) {
+    let (late, task) = world.prepare("tablet-b2", 1);
+    within(
+        "prepare's line",
+        late.output.line("  sudo hopak admin device add tablet-b2 "),
+    )
+    .await;
+    let wait = hopakd::PREPARE_TTL + hopakd::PREPARE_LEASE + Duration::from_secs(60);
+    let error = ended(&late.output, task, wait).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("the wait ran out after 15 minutes"), "{error}");
+    assert!(error.contains("hopak admin device rm tablet-b2"), "{error}");
+    let status = world.box2().status().await;
+    assert_eq!(status["prepared"], serde_json::json!([]), "{status}");
+    let spokes = std::fs::read_dir(world.box2().dir.join("agent-state/spokes"))
+        .unwrap()
+        .count();
+    assert_eq!(spokes, 1, "the first device's key alone");
 }

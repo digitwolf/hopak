@@ -1,10 +1,10 @@
 //! The tip line of `hopak dash`: one hint in plain words, for a person who has not read DESIGN.md.
 //!
 //! What needs doing comes first, in this order: a node in no mesh, a failed host check, a device that has
-//! expired, one that expires soon, one that has never connected, no device at all on a gateway, and a
-//! coordinator out of reach. Otherwise the line turns through general tips, one every [`TURN_S`] seconds of
-//! the agent's clock, so that the tests see the same tip for the same document; on the Graph tab, through
-//! the tips of the graph.
+//! expired, one that expires soon, one prepared here that waits to be signed, one that has never connected,
+//! no device at all on a gateway, and a coordinator out of reach. Otherwise the line turns through general
+//! tips, one every [`TURN_S`] seconds of the agent's clock, so that the tests see the same tip for the same
+//! document; on the Graph tab, through the tips of the graph.
 
 use hopak_host::doctor::Status;
 
@@ -124,6 +124,17 @@ fn needed(app: &App, snapshot: &Snapshot) -> Option<Tip> {
             Tone::Soon,
         ));
     }
+    // A device prepared here waits for the authority machine (DESIGN.md section 9.1, shape 2).
+    if let Some((name, left)) = snapshot.prepared.first() {
+        let minutes = left.map_or_else(|| "a few".to_owned(), |secs| secs.div_ceil(60).to_string());
+        return Some(Tip::new(
+            format!(
+                "\"{name}\" waits to be signed: run the line hopak device prepare printed on the computer \
+                 with the authority key, within {minutes} min."
+            ),
+            Tone::Soon,
+        ));
+    }
     if let Some(row) = snapshot
         .spokes
         .iter()
@@ -207,6 +218,28 @@ mod tests {
         let past = tip(&app_with(&status)).unwrap();
         assert!(past.text.starts_with("\"phone\" has expired"), "{past:?}");
         assert_eq!(past.tone, Tone::Bad);
+    }
+
+    /// A device prepared on this gateway waits for the authority machine (DESIGN.md section 9.1, shape 2):
+    /// the tip says what to run where, and how long is left; one that is gone needs nothing.
+    #[test]
+    fn a_device_waiting_to_be_signed_is_told_where_to_run_the_line() {
+        let mut status = hub();
+        status["spokes"][1]["expiry_soon"] = false.into();
+        status["prepared"] = serde_json::json!([
+            { "name": "gone", "state": "gone", "expires_in_s": null },
+            { "name": "phone-b2", "state": "waiting", "expires_in_s": 840 },
+        ]);
+        let tip = tip(&app_with(&status)).unwrap();
+        assert_eq!(
+            tip.text,
+            "\"phone-b2\" waits to be signed: run the line hopak device prepare printed on the computer with \
+             the authority key, within 14 min."
+        );
+        assert_eq!(tip.tone, Tone::Soon);
+        status["prepared"][1]["state"] = "installed".into();
+        let now = status["now"].as_u64().unwrap();
+        assert_eq!(super::tip(&app_with(&status)), Some(general(now)));
     }
 
     #[test]

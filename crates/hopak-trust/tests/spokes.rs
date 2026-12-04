@@ -123,6 +123,49 @@ fn a_psk_that_the_entry_does_not_commit_to_is_refused() {
     assert_eq!(text, "PskMismatch { spoke: NodeId(20) }");
 }
 
+/// A device prepared on its gateway (DESIGN.md section 9.1, shape 2; decision-log row 160): its entry
+/// commits to the preshared key bound to the device's public key, because the gateway made the key before
+/// the node id was chosen. The gateway installs it with that key, and only for an entry that carries the
+/// device's own public key.
+#[test]
+fn an_entry_that_commits_to_the_devices_key_admits_its_psk_and_no_other() {
+    let prepared = Psk::from_bytes(&[0x5A; 32]);
+    let device = mesh_key(PHONE).public_key();
+    let mut message = with_spokes(1);
+    message.spokes[0].psk_commit = prepared.commit_to_key(mesh(), device).into();
+    let state = started(&message);
+    let entry = state
+        .admit_spoke(node(HUB), node(PHONE), &prepared, at(T0))
+        .expect("the entry commits to the key bound to the device");
+    assert_eq!(entry.wg_key(), device);
+    // The node-bound key of the old entry, another key, and the prepared key at another spoke's entry, or
+    // at an entry that carries another device's public key: refused.
+    let mismatch = |id| Some(SpokeRefusal::PskMismatch { spoke: node(id) });
+    for wrong in [psk(PHONE), Psk::from_bytes(&[0x01; 32])] {
+        let refusal = state.admit_spoke(node(HUB), node(PHONE), &wrong, at(T0));
+        assert_eq!(refusal.err(), mismatch(PHONE));
+    }
+    let refusal = state.admit_spoke(node(HUB), node(KIOSK), &prepared, at(T0));
+    assert_eq!(refusal.err(), mismatch(KIOSK));
+    let mut swapped = with_spokes(1);
+    swapped.spokes[0].psk_commit = prepared
+        .commit_to_key(mesh(), mesh_key(KIOSK).public_key())
+        .into();
+    let state = started(&swapped);
+    let refusal = state.admit_spoke(node(HUB), node(PHONE), &prepared, at(T0));
+    assert_eq!(
+        refusal.err(),
+        mismatch(PHONE),
+        "a commitment to another device's key"
+    );
+    // The node-bound form still admits the entries of the shape-1 flow beside it.
+    assert!(
+        state
+            .admit_spoke(node(HUB), node(KIOSK), &psk(KIOSK), at(T0))
+            .is_ok()
+    );
+}
+
 #[test]
 fn a_spoke_lapses_at_its_not_after() {
     let state = state();

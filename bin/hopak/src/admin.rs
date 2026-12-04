@@ -23,7 +23,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
-    Endpoint, Member, MeshId, NodeId, NodeRecord, NoticeCode, Roles, Roster, RosterHash, Serial,
+    Endpoint, Member, MeshId, NodeId, NodeRecord, NoticeCode, PskCommit, Roles, Roster, RosterHash, Serial,
     SigPublicKey, WgPublicKey,
 };
 use hopak_trust::{AuthoritySecretKey, Psk, Signed, WgSecretKey, roster_hash};
@@ -74,7 +74,9 @@ async fn hand_to_agent(agent: &mut LocalClient, signed: &wire::Signed, serial: S
 }
 
 /// The local agent's signed state: its mesh, its node id and its rosters and records.
-async fn fetch(agent: &mut LocalClient) -> anyhow::Result<(Option<(MeshId, NodeId)>, wire::Update)> {
+pub(crate) async fn fetch(
+    agent: &mut LocalClient,
+) -> anyhow::Result<(Option<(MeshId, NodeId)>, wire::Update)> {
     let request = wire::LocalRequest::from(Req::Fetch(wire::LocalFetch {}));
     let reply = agent
         .request(&request)
@@ -1081,6 +1083,9 @@ async fn give_coordinator_the_mesh(
 /// passphrase is asked for. Without it, the command and its output are those of a device of the mesh alone.
 pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let exit = add_resolvers(args.exit, &args.dns)?;
+    if let Some(prepared) = Prepared::of(args)? {
+        return add_prepared(paths, args, &prepared, exit.as_ref(), out).await;
+    }
     if exit.is_some() {
         exit_preflight(paths, None).await?;
     }
@@ -1091,14 +1096,7 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
     if roster::name_taken(base, &args.name) {
         bail!("the name {:?} is taken", args.name);
     }
-    let gateway = base
-        .member(me)
-        .filter(|member| member.roles().contains(Roles::GATEWAY))
-        .context("this host is no gateway; the split flow for a gateway elsewhere is not in milestone 1")?;
-    let spoke_endpoint = gateway.spoke_endpoint().cloned().context(
-        "this gateway has no address for devices in the roster: set one with hopak admin node set",
-    )?;
-    let gateway_name = gateway.name().to_string();
+    let (gateway_name, spoke_endpoint) = this_gateway(base, me, args)?;
     if exit.is_some() {
         gateway_knows_the_exit(&session.base, me)?;
     }
@@ -1182,6 +1180,254 @@ pub async fn spoke_add(paths: &Paths, args: &SpokeAddArgs, out: &mut impl Write)
     Ok(())
 }
 
+/// The node-record capability from which a gateway installs a device prepared on it, whose entry commits
+/// to the preshared key bound to the device's public key (DESIGN.md sections 9.1 and 13.2, decision-log
+/// rows 160 and 162). An older gateway holds no prepared key and matches only the node-bound commitment, so
+/// it would never install the device.
+pub const PREPARED_CAP: u32 = 3;
+
+/// A device that `hopak device prepare` made on its gateway, as `device add` names it (DESIGN.md section
+/// 9.1, shape 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// The member it connects through, by name.
+    pub gateway: String,
+    /// Its public key.
+    pub key: WgPublicKey,
+    /// The commitment to its preshared key, bound to that key.
+    pub commit: PskCommit,
+}
+
+impl Prepared {
+    /// The prepared device of `args`, or `None` for one whose keys are made here: `--psk-commit` comes with
+    /// `--gateway` and `--pubkey`, as `device prepare` prints them, and without `--lan-endpoint`, since the
+    /// configurations are printed on the gateway.
+    pub fn of(args: &SpokeAddArgs) -> anyhow::Result<Option<Self>> {
+        let Some(commit) = args.psk_commit else {
+            return Ok(None);
+        };
+        let (Some(gateway), Some(key)) = (args.gateway.clone(), args.pubkey) else {
+            bail!(
+                "--psk-commit comes with --gateway and --pubkey: run the whole line that hopak device \
+                 prepare printed on the device's gateway"
+            );
+        };
+        if args.lan_endpoint.is_some() {
+            bail!(
+                "--lan-endpoint belongs to hopak device prepare on {gateway:?}, which prints the \
+                 configurations: give it there"
+            );
+        }
+        Ok(Some(Self { gateway, key, commit }))
+    }
+}
+
+/// Whether a device named `name` with key `key` may be signed for the gateway named `gateway` on `base`
+/// (DESIGN.md section 9.1, shape 2): the name is free, the gateway is a member with the gateway role and an
+/// address for devices, its node record has a capability of [`PREPARED_CAP`] or more (and so knows the
+/// exit), and no entry holds the key. The gateway's node id and its name.
+pub(crate) fn prepared_gateway(
+    base: &Base,
+    name: &str,
+    gateway: &str,
+    key: WgPublicKey,
+) -> anyhow::Result<(NodeId, String)> {
+    let roster = base.roster();
+    let serial = roster.serial();
+    if roster::name_taken(roster, name) {
+        bail!("the name {name:?} is taken in roster {serial}");
+    }
+    let Some(member) = roster.member_by_name(gateway) else {
+        if let Some(spoke) = roster.spoke_by_name(gateway) {
+            bail!(
+                "{gateway:?} is a device (node {}), not a member: a device connects through a member with \
+                 the gateway role",
+                spoke.node_id()
+            );
+        }
+        if let Some(invite) = roster.invite_by_name(gateway) {
+            bail!(
+                "{gateway:?} is an invite (node {}), not a member yet: confirm it first",
+                invite.node_id()
+            );
+        }
+        bail!("roster {serial} lists no member {gateway:?}: hopak status lists the members");
+    };
+    let node = member.node_id();
+    if !member.roles().contains(Roles::GATEWAY) {
+        bail!(
+            "{gateway:?} (node {node}) has no gateway role in roster {serial}: a device connects through a \
+             gateway, and a member gets the role when it is invited with --role gateway"
+        );
+    }
+    if member.spoke_endpoint().is_none() {
+        bail!(
+            "gateway {gateway:?} has no address for devices in roster {serial}: give it one first, with sudo \
+             hopak admin node set {gateway} --device-endpoint followed by its public name or address"
+        );
+    }
+    let Some(record) = base.state().record(node) else {
+        bail!(
+            "gateway {gateway:?} has published no node record, so nothing shows that its hopak takes a \
+             device prepared there: start its agent and try again"
+        );
+    };
+    let cap = record.object().cap();
+    if cap < PREPARED_CAP {
+        bail!(
+            "gateway {gateway:?} runs a hopak that cannot take a device prepared there: its node record has \
+             capability {cap}, and this needs {PREPARED_CAP}; upgrade hopak there and restart its agent, \
+             which then signs a new record"
+        );
+    }
+    if let Some(spoke) = roster.spokes().iter().find(|spoke| spoke.wg_key() == key) {
+        bail!(
+            "device {:?} has this public key already: each device needs a key of its own; run hopak device \
+             prepare on {gateway:?} again",
+            spoke.name().as_str()
+        );
+    }
+    if roster.invites().iter().any(|invite| invite.wg_key() == key) {
+        bail!("an invite holds this public key: run hopak device prepare on {gateway:?} again");
+    }
+    Ok((node, member.name().to_string()))
+}
+
+/// The base for the checks a command makes before the passphrase is asked for: the local agent's state,
+/// verified under the authority's public key kept beside the sealed key (decision-log row 121), or `None` in
+/// an admin directory that keeps none yet, where the checks wait until the key is unsealed.
+async fn preflight_base(paths: &Paths) -> anyhow::Result<Option<Base>> {
+    let admin = AdminDir::new(&paths.admin_dir);
+    let Some(authority) = admin.public_key()? else {
+        return Ok(None);
+    };
+    let mut agent = LocalClient::connect(&paths.agent_socket)
+        .await
+        .context("the local agent is not reachable")?;
+    let (held, update) = fetch(&mut agent).await?;
+    drop(agent);
+    let Some((mesh, _)) = held else {
+        bail!("the local agent belongs to no mesh yet: run hopak admin init");
+    };
+    let base = Base::verify(mesh, authority, update).with_context(|| {
+        format!(
+            "verifying the local agent's roster under the authority key kept in {}",
+            admin.public_key_path().display()
+        )
+    })?;
+    Ok(Some(base))
+}
+
+/// This computer, `me`, as the gateway of a device added here (DESIGN.md section 9.1, shape 1): its name and
+/// its address for devices. A `--gateway` that names another member is refused, pointing to `device
+/// prepare` on that member, as is a computer without the gateway role or an address for devices.
+fn this_gateway(base: &Roster, me: NodeId, args: &SpokeAddArgs) -> anyhow::Result<(String, Endpoint)> {
+    if let Some(named) = args.gateway.as_deref()
+        && base
+            .member(me)
+            .is_none_or(|member| member.name().as_str() != named)
+    {
+        bail!(
+            "a device of {named:?} gets its keys there, where its preshared key stays: run sudo hopak device \
+             prepare {} on {named:?}, then the command it prints here",
+            args.name
+        );
+    }
+    let gateway = base
+        .member(me)
+        .filter(|member| member.roles().contains(Roles::GATEWAY))
+        .context(
+            "this computer is no gateway: a device connects through a member with the gateway role; run sudo \
+             hopak device prepare NAME on that member, then the command it prints here",
+        )?;
+    let spoke_endpoint = gateway.spoke_endpoint().cloned().context(
+        "this gateway has no address for devices in the roster: set one with hopak admin node set",
+    )?;
+    Ok((gateway.name().to_string(), spoke_endpoint))
+}
+
+/// `hopak admin device add NAME --gateway G --pubkey K --psk-commit C` (DESIGN.md section 9.1, shape 2):
+/// signs the entry of a device whose keys `hopak device prepare` made on gateway `G`, which holds its
+/// preshared key. The gateway is judged before the passphrase is asked for ([`prepared_gateway`]), and again
+/// on the base the roster is signed on; then the usual sequence of section 4.6, the stale-base check and its
+/// question included, without a preshared key to hand on: the gateway's agent installs the device once it
+/// holds the roster, and its waiting command prints the configuration.
+async fn add_prepared(
+    paths: &Paths,
+    args: &SpokeAddArgs,
+    prepared: &Prepared,
+    exit: Option<&Resolvers>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    if let Some(base) = preflight_base(paths).await? {
+        prepared_gateway(&base, &args.name, &prepared.gateway, prepared.key)?;
+    }
+    let mut session = Session::open(paths, &args.sign, out, Clock::system()).await?;
+    session.fresh_enough(&args.sign, &mut SystemConsole::new(), out)?;
+    let (gateway, gateway_name) =
+        prepared_gateway(&session.base, &args.name, &prepared.gateway, prepared.key)?;
+    let base = session.base.roster();
+    let node = roster::next_node_id(base)?;
+    let (v4, v6) = base.address_plan().app(node).context("the device's addresses")?;
+    let not_after = roster::not_after(args.expires, session.clock.now())?;
+
+    let mut message = session.base.message()?;
+    roster::add_spoke(
+        &mut message,
+        node,
+        &args.name,
+        prepared.key,
+        gateway,
+        prepared.commit,
+        not_after,
+    );
+    if exit.is_some() {
+        roster::set_spoke_exit(&mut message, &args.name, true)?;
+    }
+    let (roster, signed) = session.sign_and_hand(message, out).await?;
+    let serial = roster.serial();
+    if gateway == session.me {
+        writeln!(
+            out,
+            "agent: this computer prepared the device, and its agent installs it from roster {serial}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "agent: the preshared key stays on {gateway_name:?}, whose agent installs the device once it \
+             holds roster {serial}"
+        )?;
+    }
+    session.finish(paths, &signed, serial, out).await?;
+
+    writeln!(
+        out,
+        "\ndevice {:?}: node {node}, {v4} and {v6}, {}, connects through {gateway_name}",
+        args.name,
+        expiry_text(not_after)
+    )?;
+    print_reach(&roster, node, out)?;
+    if let Some(resolvers) = exit {
+        writeln!(
+            out,
+            "it reaches the internet through {gateway_name}, IPv4 only, and asks {resolvers} for names"
+        )?;
+    }
+    writeln!(out, "Next:")?;
+    writeln!(
+        out,
+        "  On {gateway_name}, hopak device prepare shows the QR code once its agent holds roster {serial}: \
+         scan it there. Nothing to scan here."
+    )?;
+    writeln!(
+        out,
+        "  If that command had stopped already, the device cannot connect: remove it with sudo hopak admin \
+         device rm {} and prepare it again.",
+        args.name
+    )?;
+    Ok(())
+}
+
 /// The node-record capability from which a gateway acts on the internet exit (DESIGN.md section 13.2,
 /// decision-log row 138). An older gateway takes the roster and ignores the grant, so its device would send
 /// everything into a tunnel that forwards none of it.
@@ -1190,7 +1436,7 @@ pub const EXIT_CAP: u32 = 2;
 /// The resolvers of `device add`: none without `--exit`, and `--dns` refused without it; with it, those of
 /// `--dns` as [`Resolvers::new`] judges them. The parser refuses either option alone too; this holds for a
 /// caller that builds the arguments in code.
-fn add_resolvers(exit: bool, dns: &[Ipv4Addr]) -> anyhow::Result<Option<Resolvers>> {
+pub(crate) fn add_resolvers(exit: bool, dns: &[Ipv4Addr]) -> anyhow::Result<Option<Resolvers>> {
     match (exit, dns.is_empty()) {
         (false, true) => Ok(None),
         (false, false) => {
@@ -1203,7 +1449,7 @@ fn add_resolvers(exit: bool, dns: &[Ipv4Addr]) -> anyhow::Result<Option<Resolver
 /// Whether the local agent's status document has the `exit` object of an agent that knows the internet
 /// exit (DESIGN.md section 9.2). A record keeps its `cap` until its agent signs a new one, so after a
 /// rollback the record can still claim the exit that the running agent ignores; the status shows what runs.
-fn agent_knows_the_exit(status: &serde_json::Value) -> bool {
+pub(crate) fn agent_knows_the_exit(status: &serde_json::Value) -> bool {
     status.get("exit").is_some_and(serde_json::Value::is_object)
 }
 
@@ -1287,7 +1533,7 @@ async fn exit_preflight(paths: &Paths, device: Option<&str>) -> anyhow::Result<(
 /// the port of the configuration's endpoint, which the router forwards, and the one `hpk-gw0` listens on;
 /// `lan` says whether a second configuration was printed, and `exit` whether the device has the internet
 /// exit, whose needs on this computer `doctor` checks.
-fn print_next_steps(
+pub(crate) fn print_next_steps(
     name: &str,
     ports: (u16, u16),
     lan: bool,
@@ -1380,7 +1626,11 @@ pub(crate) fn print_reach(roster: &Roster, node: NodeId, out: &mut impl Write) -
 }
 
 /// Prints one configuration as text and as a QR code. The text is wiped when this returns.
-fn print_config(config: &StockConfig<'_>, which: &str, out: &mut impl Write) -> anyhow::Result<()> {
+pub(crate) fn print_config(
+    config: &StockConfig<'_>,
+    which: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     let text = stock::render(config);
     writeln!(out, "\nConfiguration{which}, shown once:\n")?;
     if config.private_key.is_none() {
@@ -1412,7 +1662,7 @@ fn new_psk() -> anyhow::Result<Psk> {
 }
 
 /// What an entry's `not_after` means.
-fn expiry_text(not_after: u64) -> String {
+pub(crate) fn expiry_text(not_after: u64) -> String {
     if not_after == 0 {
         "never lapses".to_owned()
     } else {

@@ -642,6 +642,64 @@ fn spoke_row(row: &SpokeRow) -> Row<'static> {
     ])
 }
 
+/// The title of the Devices tab, with the devices prepared here that wait to be signed, and the minutes each
+/// has left (DESIGN.md section 9.1, shape 2).
+fn devices_title(snapshot: &Snapshot) -> String {
+    let mut title = "Devices: phones, tablets and laptops on the WireGuard app".to_owned();
+    for (at, (name, left)) in snapshot.prepared.iter().enumerate() {
+        title.push_str(if at == 0 { "; waiting to be signed: " } else { ", " });
+        title.push_str(name);
+        if let Some(secs) = left {
+            title.push_str(" (");
+            title.push_str(&secs.div_ceil(60).to_string());
+            title.push_str(" min)");
+        }
+    }
+    title
+}
+
+/// Whether a device is a peer here and its preshared key held, on its own gateway; elsewhere, where its key
+/// is kept, which is no fault.
+fn key_fields(row: &SpokeRow, here: bool) -> Vec<Field> {
+    if !here {
+        return vec![Field {
+            label: "preshared key",
+            value: "kept on its gateway, never here".to_owned(),
+            tone: Tone::Plain,
+        }];
+    }
+    vec![
+        Field {
+            label: "on this hub",
+            value: if row.installed {
+                "yes: it can connect here".to_owned()
+            } else {
+                "no: it has expired or misses its key".to_owned()
+            },
+            tone: if row.installed { Tone::Good } else { Tone::Warn },
+        },
+        Field {
+            label: "preshared key",
+            value: if row.psk_held {
+                "the agent holds its preshared key".to_owned()
+            } else {
+                "missing here: remove the device (x) and add it again".to_owned()
+            },
+            tone: if row.psk_held { Tone::Good } else { Tone::Warn },
+        },
+    ]
+}
+
+/// The gateway a device connects through, in words: this computer, or the member by name and node id.
+fn gateway_words(row: &SpokeRow, here: bool) -> String {
+    match (here, row.gateway_name.as_deref(), row.gateway) {
+        (true, _, _) => "this computer".to_owned(),
+        (false, Some(name), Some(node)) => format!("{} (node {node})", printable(name)),
+        (false, None, Some(node)) => format!("node {node} (its gateway)"),
+        (false, _, None) => "-".to_owned(),
+    }
+}
+
 /// Whether a device reaches the internet through its hub, in words (DESIGN.md row 138).
 fn internet_words(exit: bool) -> &'static str {
     if exit {
@@ -655,7 +713,7 @@ fn draw_spokes(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect
     let rows = snapshot.spokes.iter().map(spoke_row).collect();
     let detail = draw_table(
         frame,
-        "Devices: phones, tablets and laptops on the WireGuard app",
+        &devices_title(snapshot),
         area,
         &[
             "",
@@ -693,6 +751,8 @@ fn draw_spokes(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect
         (_, None) => "-".to_owned(),
     };
     let rate = row.key.as_ref().and_then(|key| app.traffic.rates.get(key));
+    // A device of another gateway is never a peer here, and its key is kept there (DESIGN.md section 9.1).
+    let here = row.gateway.is_some() && row.gateway == snapshot.node_id;
     let mut fields = vec![
         Field {
             label: "public key",
@@ -704,9 +764,7 @@ fn draw_spokes(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect
         },
         Field {
             label: "connects to",
-            value: row
-                .gateway
-                .map_or_else(|| "-".to_owned(), |node| format!("node {node} (its gateway)")),
+            value: gateway_words(row, here),
             tone: Tone::Accent,
         },
         Field {
@@ -723,25 +781,8 @@ fn draw_spokes(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect
             value: internet_words(row.exit).to_owned(),
             tone: Tone::Plain,
         },
-        Field {
-            label: "on this hub",
-            value: if row.installed {
-                "yes: it can connect here".to_owned()
-            } else {
-                "no: it belongs to another gateway, has expired or misses its key".to_owned()
-            },
-            tone: if row.installed { Tone::Good } else { Tone::Warn },
-        },
-        Field {
-            label: "preshared key",
-            value: if row.psk_held {
-                "the agent holds its preshared key".to_owned()
-            } else {
-                "missing here: it cannot connect through this hub".to_owned()
-            },
-            tone: if row.psk_held { Tone::Good } else { Tone::Warn },
-        },
     ];
+    fields.extend(key_fields(row, here));
     if let Some((rx, tx)) = rate {
         fields.push(Field {
             label: "now",
@@ -1229,6 +1270,43 @@ mod tests {
 
     use super::*;
     use crate::dash::model::tests::hub;
+
+    /// The Devices tab names the devices prepared here that wait to be signed, with the minutes left,
+    /// whatever tip the line below shows.
+    #[test]
+    fn the_devices_tab_names_the_devices_that_wait_to_be_signed() {
+        let mut status = hub();
+        status["prepared"] = serde_json::json!([
+            { "name": "phone-b2", "state": "waiting", "expires_in_s": 840 },
+            { "name": "gone", "state": "gone", "expires_in_s": null },
+        ]);
+        let mut app = App::new("/run/hopak/agent.sock");
+        app.on_status(Ok(status), Instant::now());
+        press(&mut app, KeyCode::Char('3'));
+        let spokes = screen(&app, 160, 40);
+        assert!(
+            spokes.contains("WireGuard app; waiting to be signed: phone-b2 (14 min)"),
+            "{spokes}"
+        );
+        assert!(!spokes.contains("gone"), "{spokes}");
+    }
+
+    /// A device names the gateway it connects through: this computer, or the member by its name, escaped,
+    /// and its node id (DESIGN.md section 9.1, shape 2).
+    #[test]
+    fn a_device_names_the_gateway_it_connects_through() {
+        let mut status = hub();
+        status["spokes"][1]["gateway"] = 2.into();
+        status["spokes"][1]["gateway_name"] = "box2\n".into();
+        let snapshot = Snapshot::read(&status);
+        let (own, other) = (&snapshot.spokes[0], &snapshot.spokes[1]);
+        assert_eq!(own.gateway, snapshot.node_id);
+        assert_eq!(gateway_words(own, true), "this computer");
+        assert_eq!(gateway_words(other, false), "box2\\n (node 2)");
+        let mut nameless = other.clone();
+        nameless.gateway_name = None;
+        assert_eq!(gateway_words(&nameless, false), "node 2 (its gateway)");
+    }
 
     /// The screen as text, one line per row.
     pub(crate) fn screen(app: &App, width: u16, height: u16) -> String {

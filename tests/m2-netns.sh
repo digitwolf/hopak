@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Milestone 2, exit criteria 1, 2, 3, 4, 5 and 7 (DESIGN.md section 16.2), end to end and without real root.
+# Milestone 2, exit criteria 1, 2, 3, 4, 5 and 7 (DESIGN.md section 16.2), and the split flow of a device of a
+# gateway that holds no authority key (section 9.1, shape 2), end to end and without real root.
 #
 # ASSUMPTION about commands that do not exist yet (written against DESIGN.md section 3.4; adjust the
 # functions in the block "the M2 commands" below when the real interface lands):
@@ -13,11 +14,12 @@
 #
 # Like tests/m1-netns.sh, the script re-runs itself inside `unshare -Urn`: an unprivileged user namespace
 # whose root owns a new network namespace. Here that outer namespace is only the home LAN's switch: it holds
-# the bridge `br-lan` and nothing else. Three nested `unshare -n` namespaces hang off the bridge by veth pairs:
+# the bridge `br-lan` and nothing else. Four nested `unshare -n` namespaces hang off the bridge by veth pairs:
 #
 #     hub    192.0.2.1/24   hopakd and hopak-coord: hub, gateway and coordinator (`admin init`)
-#     box2   192.0.2.2/24   hopakd: the second Linux node, which joins
+#     box2   192.0.2.2/24   hopakd: the second Linux node, which joins with the gateway role
 #     phone  192.0.2.3/24   the `stock-phone` example: a stock app spoke of the hub's gateway
+#     phone2 192.0.2.4/24   the `stock-phone` example: a stock app spoke of box2's gateway (case S)
 #
 # Unix sockets and directories are not namespaced, so every node gets its own state directory, runtime
 # directory and sockets under one mktemp directory, passed on every invocation. Nothing touches the host's
@@ -26,7 +28,8 @@
 #   1. invite, join and confirm box2 (criterion 1 without DNS); before confirmation box2 reaches TCP 8765
 #      on the hub's mesh address and nothing else; afterwards box2 and the hub ping each other's mesh
 #      IPv4 and IPv6 over the bridge;
-#   2. the stock spoke reaches box2's mesh addresses through the hub's gateway (criterion 2);
+#   2. the stock spoke reaches box2's mesh addresses through the hub's gateway (criterion 2); both agents, box2
+#      a gateway too, keep their four forwarding flags with no fault;
 #   P. a policy that takes TCP 22 on box2 from the spoke (criterion 4): `policy check` passes its [[test]],
 #      `policy plan` shows that one change, both without the passphrase, and within 2 s of `policy apply`'s
 #      exit the spoke's sessions to an echo server on box2's TCP 22 (one per family, opened before) stall
@@ -34,6 +37,15 @@
 #      byte within 1 s; afterwards the spoke still pings box2 and reaches its TCP 2222, and the hub still
 #      reaches its TCP 22. `policy apply` runs without --force: the hub's agent holds box2's Head, so the
 #      stale-base check of DESIGN.md section 4.6 passes (ISSUES #53);
+#   S. the split flow (DESIGN.md section 9.1, shape 2), after case P, whose plan expects one spoke:
+#      a. `node set box2 --device-endpoint 192.0.2.2` on the hub; `hopak device prepare phone-b2 --lan-endpoint
+#         192.0.2.2` on box2, which holds no authority key, prints one line; the rig runs that line on the
+#         hub, with the passphrase file and without --force; prepare then prints the configuration, with
+#         which phone2 pings box2's and the hub's mesh addresses through box2's gateway. Its preshared key is
+#         in box2's state directory, and in no file of the hub (its agent's state, the coordinator's store,
+#         its admin directory, its logs and the commands' output), as raw bytes or as base64;
+#      b. a second prepare, sent SIGTERM while it waits, exits non-zero, and box2's agent keeps nothing of it;
+#      c. `admin device rm phone-b2` on the hub: box2 drops the device and its key, and phone2 is cut off;
 #   3. a member row forged into coord.db is rejected and logged (criterion 3);
 #   5. with box2's TCP 8765 dropped both ways in the hub's namespace by a table of the rig's own (UDP 8766
 #      and TCP 8767 untouched), `admin revoke phone-stock` without --force reaches box2 within 60 s
@@ -158,8 +170,8 @@ ip link set lo up
 ip link add br-lan type bridge
 ip link set br-lan up
 declare -A ns
-declare -A lan_octet=([hub]=1 [box2]=2 [phone]=3)
-for node in hub box2 phone; do
+declare -A lan_octet=([hub]=1 [box2]=2 [phone]=3 [phone2]=4)
+for node in hub box2 phone phone2; do
     unshare -n sleep infinity &
     ns[$node]=$!; pids+=("$!")
     wait_for 5 test -e "/proc/${ns[$node]}/ns/net"
@@ -171,7 +183,8 @@ on() { local node=$1; shift; nsenter -t "${ns[$node]}" -n "$@"; }
 hub() { on hub "$@"; }
 box2() { on box2 "$@"; }
 phone() { on phone "$@"; }
-for node in hub box2 phone; do
+phone2() { on phone2 "$@"; }
+for node in hub box2 phone phone2; do
     ip link add "lan-$node" type veth peer name eth0 netns "${ns[$node]}"
     ip link set "lan-$node" master br-lan
     ip link set "lan-$node" up
@@ -223,11 +236,11 @@ else:
 }
 
 # ----- the M2 commands (do not exist yet; adjust here) -----
-# admin_invite <name> <tag>: starts `admin invite` on the hub in the background and leaves the token in
-# $work/<name>.token (mode 0600). The token is never printed. Fails with the command's error text.
+# admin_invite <name> <tag> [<role>]: starts `admin invite` on the hub in the background and leaves the token
+# in $work/<name>.token (mode 0600). The token is never printed. Fails with the command's error text.
 admin_invite() {
-    local name=$1 tag=$2
-    nsenter -t "${ns[hub]}" -n "$bin/hopak" "${hub_paths[@]}" admin invite "$name" --tag "$tag" \
+    local name=$1 tag=$2 role=${3:-}
+    nsenter -t "${ns[hub]}" -n "$bin/hopak" "${hub_paths[@]}" admin invite "$name" --tag "$tag" ${role:+--role "$role"} \
         --passphrase-file "$work/passphrase" </dev/null >"$work/invite.out" 2>"$work/invite.err" &
     invite_pid=$!; pids+=("$invite_pid")
     local deadline=$((SECONDS + 15))
@@ -345,8 +358,8 @@ box2_node_id() {
     fi
     [ "$id" != None ] && echo "$id"
 }
-if ! admin_invite box2 server; then
-    fail "case 1: hopak admin invite box2 --tag server: $(tr '\n' ' ' <"$work/invite.err")"
+if ! admin_invite box2 server gateway; then
+    fail "case 1: hopak admin invite box2 --tag server --role gateway: $(tr '\n' ' ' <"$work/invite.err")"
 elif ! node_join box2; then
     fail "case 1: hopak join --token-file: no fingerprint; $(tr '\n' ' ' <"$work/join.err")"
 else
@@ -426,16 +439,17 @@ kill "${invite_pid:-}" 2>/dev/null || true
 if [ "$case1" != pass ]; then
     skip "case 2 (M2 criterion 2): not run: needs case 1"
 else
-    # The agents' own account: the hub keeps the four flags of hpk0 and hpk-gw0 and reports no fault; box2,
-    # no gateway, wants none (DESIGN.md row 118).
-    hub_fwd=$(hub_status | json '"%s kept, %d faults, refused %s" % (len(d["forwarding"]["kept"] or []), len(d["forwarding"]["faults"]), d["forwarding"]["refused"])' 2>/dev/null || echo "no status")
-    box2_fwd=$(box2_status | json 'len(d["forwarding"]["wanted"])' 2>/dev/null || echo "no status")
+    # The agents' own account: each keeps the four flags of hpk0 and hpk-gw0 and reports no fault; box2 is a
+    # gateway too, for case S (DESIGN.md row 118).
+    fwd='"%s kept, %d faults, refused %s" % (len(d["forwarding"]["kept"] or []), len(d["forwarding"]["faults"]), d["forwarding"]["refused"])'
+    hub_fwd=$(hub_status | json "$fwd" 2>/dev/null || echo "no status")
+    box2_fwd=$(box2_status | json "$fwd" 2>/dev/null || echo "no status")
     if ! { phone ping -c 3 -W 2 "$box2_v4" >/dev/null 2>&1 && phone ping -c 3 -W 2 "$box2_v6" >/dev/null 2>&1; }; then
         fail "case 2: the stock spoke does not reach box2 at $box2_v4 / $box2_v6 through the gateway (hub forwarding: $hub_fwd)"
-    elif [ "$hub_fwd" != "4 kept, 0 faults, refused None" ] || [ "$box2_fwd" != 0 ]; then
-        fail "case 2: the spoke reaches box2, but the agents' forwarding is off: hub $hub_fwd; box2 wants $box2_fwd flag(s)"
+    elif [ "$hub_fwd" != "4 kept, 0 faults, refused None" ] || [ "$box2_fwd" != "4 kept, 0 faults, refused None" ]; then
+        fail "case 2: the spoke reaches box2, but the agents' forwarding is off: hub $hub_fwd; box2 $box2_fwd"
     else
-        pass "case 2: the stock spoke pings box2 at $box2_v4 and $box2_v6 through the hub's gateway; the hub's agent keeps its 4 forwarding flags with no fault, box2 wants none"
+        pass "case 2: the stock spoke pings box2 at $box2_v4 and $box2_v6 through the hub's gateway; each agent, box2 a gateway too, keeps its 4 forwarding flags with no fault"
     fi
 fi
 
@@ -943,6 +957,165 @@ EOF
         fi
     fi
     kill "$echo22_pid" 2>/dev/null || true
+fi
+
+# ----- case S: a device made by the split flow on box2's gateway (DESIGN.md section 9.1, shape 2) -----
+# psk_files <base64> <path>...: the regular files among <path>s and under those that are directories that
+# hold the preshared key, as raw bytes or as its base64 text, one per line.
+psk_files() {
+    python3 -c '
+import base64, os, sys
+raw = base64.b64decode(sys.argv[1]); text = sys.argv[1].encode()
+def files(top):
+    if os.path.isfile(top):
+        yield top
+    for root, _, names in os.walk(top):
+        yield from (os.path.join(root, name) for name in names)
+for top in sys.argv[2:]:
+    for path in files(top):
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        data = open(path, "rb").read()
+        if raw in data or text in data:
+            print(path)
+' "$@"
+}
+case_s=fail
+box2_at_serial() { [ "$(box2_status | json 'd["roster"]["serial"]')" = "$serial" ]; }
+if [ "$case1" != pass ]; then
+    skip "case S (DESIGN.md section 9.1, shape 2): not run: needs case 1"
+elif ! hub_cli admin node set box2 --device-endpoint "$box2_lan" --passphrase-file "$work/passphrase" \
+    >"$work/node-set.out" 2>"$work/node-set.err"; then
+    fail "case S: admin node set box2 --device-endpoint $box2_lan: $(tr '\n' ' ' <"$work/node-set.err")"
+else
+    serial=$(hub_status | json 'd["roster"]["serial"]')
+    wait_for 30 box2_at_serial || note "box2 is not at roster $serial 30 s after node set"
+    nsenter -t "${ns[box2]}" -n "$bin/hopak" "${box2_paths[@]}" device prepare phone-b2 --lan-endpoint "$box2_lan" \
+        </dev/null >"$work/prepare.out" 2>"$work/prepare.err" &
+    prepare_pid=$!; pids+=("$prepare_pid")
+    if ! wait_for 15 grep -q '^  sudo hopak admin device add ' "$work/prepare.out"; then
+        fail "case S: hopak device prepare on box2 printed no line for the hub: $(tr '\n' ' ' <"$work/prepare.err")"
+    else
+        sed -n '/^prepared:/,/^Waiting/p' "$work/prepare.out" | sed 's/^/      prepare: /'
+        waiting=$(box2_status | json 'len([p for p in d["prepared"] if p["state"] == "waiting"])')
+        read -ra line <<<"$(grep -m 1 '^  sudo hopak admin device add ' "$work/prepare.out")"
+        add_status=0
+        hub_cli "${line[@]:2}" --passphrase-file "$work/passphrase" >"$work/split-add.out" 2>"$work/split-add.err" \
+            || add_status=$?
+        sed 's/^/      device add: /' "$work/split-add.out" | grep -v 'Key' || true
+        prepare_status=0
+        if [ "$add_status" = 0 ] && wait_for 30 bash -c "! kill -0 $prepare_pid"; then
+            wait "$prepare_pid" 2>/dev/null || prepare_status=$?
+        fi
+        if [ "$add_status" != 0 ]; then
+            kill -INT "$prepare_pid" 2>/dev/null || true
+            fail "case S: the line prepare printed failed on the hub (exit $add_status): $(tr '\n' ' ' <"$work/split-add.err")"
+        elif kill -0 "$prepare_pid" 2>/dev/null; then
+            fail "case S: hopak device prepare still waits 30 s after the hub signed the device"
+        elif [ "$prepare_status" != 0 ]; then
+            fail "case S: hopak device prepare exit $prepare_status: $(tr '\n' ' ' <"$work/prepare.err")"
+        else
+            sed -n '/^agent: installed/p' "$work/prepare.out" | sed 's/^/      prepare: /'
+            sed -n '/^\[Interface\]$/,/^PersistentKeepalive = 25$/p' "$work/prepare.out" | head -n 11 >"$work/phone2.conf"
+            psk=$(sed -n 's/^PresharedKey = //p' "$work/phone2.conf")
+            phone2 "$bin/examples/stock-phone" "$work/phone2.conf" 51901 >"$work/phone2.plan"
+            phone2 ip link set hpk0 up
+            while read -r what value; do
+                case $what in
+                    address) phone2 ip addr add "$value" dev hpk0 ;;
+                    route) phone2 ip route add "$value" dev hpk0 ;;
+                esac
+            done <"$work/phone2.plan"
+            device_id=$(hub_status | json '[s["node_id"] for s in d["spokes"] if s["name"] == "phone-b2"][0]')
+            phone2_v4=$(mesh_addr "$hub_json" "$device_id" 4)
+            hub_view=$(hub_status | json '[(s["gateway_name"], s["psk_held"]) for s in d["spokes"] if s["name"] == "phone-b2"]')
+            box2_view=$(box2_status | json '[(s["psk_held"], s["installed"]) for s in d["spokes"] if s["name"] == "phone-b2"] + [len([p for p in d["prepared"] if p["state"] == "waiting"])]')
+            on_box2=$(psk_files "$psk" "$work/box2/state")
+            # The hub's agent state, coordinator store (with its WAL) and admin directory, its two logs and
+            # the output of the commands run on it.
+            on_hub=$(psk_files "$psk" "$work/hub" "$work/hub-agent.log" "$work/coord.log" "$work"/split-add.* \
+                "$work"/node-set.* | tr '\n' ' ')
+            problems=()
+            [ "$waiting" = 1 ] || problems+=("while prepare waited, box2's status showed $waiting device(s) waiting")
+            [ "$on_box2" = "$work/box2/state/spokes/$device_id.psk" ] || problems+=("box2's state holds the key in [$on_box2], not in spokes/$device_id.psk alone")
+            [ -z "$on_hub" ] || problems+=("files of the hub hold the preshared key: $on_hub")
+            [ "$hub_view" = "[('box2', False)]" ] || problems+=("the hub lists the device as $hub_view")
+            [ "$box2_view" = "[(True, True), 0]" ] || problems+=("box2 lists the device as $box2_view")
+            grep -q '^Endpoint = 192.0.2.2:51820$' "$work/phone2.conf" || problems+=("the configuration's endpoint is not box2's: $(grep '^Endpoint' "$work/phone2.conf")")
+            if ! { phone2 ping -c 3 -W 2 "$box2_v4" >/dev/null 2>&1 && phone2 ping -c 3 -W 2 "$box2_v6" >/dev/null 2>&1; }; then
+                problems+=("phone2 does not ping box2 at $box2_v4 / $box2_v6 through box2's gateway")
+            fi
+            if ! { phone2 ping -c 3 -W 2 "$hub_v4" >/dev/null 2>&1 && phone2 ping -c 3 -W 2 "$hub_v6" >/dev/null 2>&1; }; then
+                problems+=("phone2 does not ping the hub at $hub_v4 / $hub_v6 over box2's mesh tunnel")
+            fi
+            if [ "${#problems[@]}" = 0 ]; then
+                case_s=pass
+                pass "case Sa (DESIGN.md section 9.1, shape 2): device phone-b2 ($phone2_v4) made by prepare on box2 and the line it printed run on the hub pings box2 at $box2_v4, $box2_v6 and the hub at $hub_v4, $hub_v6 through box2's gateway; its preshared key is in box2's spokes/$device_id.psk and in no file of the hub (agent state, coordinator store, admin directory, logs, command output)"
+            else
+                fail "case Sa: $(IFS=';'; echo "${problems[*]}")"
+            fi
+        fi
+    fi
+fi
+
+# ----- case Sb: a prepare that is interrupted leaves nothing on box2 -----
+# The command watches SIGINT, SIGTERM and SIGHUP; bash starts a script's background jobs with SIGINT ignored,
+# so the rig sends SIGTERM, as a closing session or `kill` does.
+if [ "$case_s" != pass ]; then
+    skip "case Sb (DESIGN.md section 9.1, shape 2, row 161): not run: needs case Sa"
+else
+    nsenter -t "${ns[box2]}" -n "$bin/hopak" "${box2_paths[@]}" device prepare tablet-b2 \
+        </dev/null >"$work/prepare2.out" 2>"$work/prepare2.err" &
+    prepare_pid=$!; pids+=("$prepare_pid")
+    waiting_now() { [ "$(box2_status | json 'len([p for p in d["prepared"] if p["state"] == "waiting"])')" = "$1" ]; }
+    if ! wait_for 15 grep -q '^  sudo hopak admin device add tablet-b2 ' "$work/prepare2.out" || ! waiting_now 1; then
+        kill -TERM "$prepare_pid" 2>/dev/null || true
+        fail "case Sb: the second prepare did not wait: $(tr '\n' ' ' <"$work/prepare2.err")"
+    else
+        kill -TERM "$prepare_pid"
+        prepare_status=0
+        wait_for 10 bash -c "! kill -0 $prepare_pid" && { wait "$prepare_pid" 2>/dev/null || prepare_status=$?; }
+        keys=$(find "$work/box2/state/spokes" -type f -name '*.psk' -printf '%f ')
+        if kill -0 "$prepare_pid" 2>/dev/null; then
+            fail "case Sb: hopak device prepare still runs 10 s after SIGTERM"
+        elif [ "$prepare_status" = 0 ] || ! grep -q '^hopak: cancelled' "$work/prepare2.err"; then
+            fail "case Sb: after SIGTERM prepare exit $prepare_status: $(tr '\n' ' ' <"$work/prepare2.err")"
+        elif ! waiting_now 0 || [ "$(box2_status | json 'len(d["prepared"])')" != 0 ]; then
+            fail "case Sb: box2's agent still lists the interrupted device: $(box2_status | json 'd["prepared"]')"
+        elif [ "$keys" != "$device_id.psk " ]; then
+            fail "case Sb: box2 keeps the preshared keys [$keys], not $device_id.psk alone"
+        else
+            pass "case Sb (row 161): SIGTERM to a waiting hopak device prepare on box2 ends it with exit $prepare_status ('$(head -n 1 "$work/prepare2.err")'), box2's agent lists no prepared device, and its only preshared key file is still $device_id.psk"
+        fi
+    fi
+fi
+
+# ----- case Sc: device rm on the hub cuts off a device of box2 -----
+# The way out that every dead end of the split flow names: box2 drops the peer and the preshared key.
+if [ "$case_s" != pass ]; then
+    skip "case Sc (DESIGN.md section 9.1, shape 2): not run: needs case Sa"
+else
+    rm_status=0
+    hub_cli admin device rm phone-b2 --passphrase-file "$work/passphrase" >"$work/split-rm.out" 2>"$work/split-rm.err" \
+        || rm_status=$?
+    gone_on_box2() {
+        [ "$(box2_status | json 'len([s for s in d["spokes"] if s["name"] == "phone-b2"])')" = 0 ] &&
+            [ ! -e "$work/box2/state/spokes/$device_id.psk" ]
+    }
+    if [ "$rm_status" != 0 ]; then
+        fail "case Sc: admin device rm phone-b2 exit $rm_status: $(tr '\n' ' ' <"$work/split-rm.err")"
+    elif ! wait_for 30 gone_on_box2; then
+        fail "case Sc: 30 s after device rm box2 still lists phone-b2 or keeps spokes/$device_id.psk"
+    elif phone2 ping -c 2 -W 2 "$box2_v4" >/dev/null 2>&1; then
+        fail "case Sc: after device rm phone2 still pings box2 at $box2_v4"
+    else
+        pass "case Sc: admin device rm phone-b2 on the hub: box2's agent dropped the device and deleted spokes/$device_id.psk, and phone2 no longer pings box2 at $box2_v4"
+    fi
+fi
+if [ "$case1" = pass ]; then
+    # Case 3 compares box2's serial, so box2 must hold the hub's roster before it starts.
+    serial=$(hub_status | json 'd["roster"]["serial"]')
+    wait_for 30 box2_at_serial || note "box2 is not at roster $serial 30 s after case S"
 fi
 
 # ----- case 3: a member row forged into coord.db -----
