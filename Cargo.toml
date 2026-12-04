@@ -21,7 +21,9 @@ hopak-core = { path = "crates/hopak-core", version = "0.1.0" }
 hopak-kernel = { path = "crates/hopak-kernel", version = "0.1.0" }
 hopak-host = { path = "crates/hopak-host", version = "0.1.0" }
 hopak-quinn = { path = "crates/hopak-quinn", version = "0.1.0" }
+hopak-engine = { path = "crates/hopak-engine", version = "0.1.0" }
 hopak-coord = { path = "crates/hopak-coord", version = "0.1.0" }
+hopak-ffi = { path = "crates/hopak-ffi", version = "0.1.0" }
 hopak-sim = { path = "crates/hopak-sim", version = "0.1.0" }
 hopakd = { path = "bin/hopakd", version = "0.1.0", default-features = false }
 

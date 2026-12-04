@@ -1,0 +1,23 @@
+[package]
+name = "hopak-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "hopak: safe C ABI static library for the iOS full mesh member engine"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+getrandom.workspace = true
+hopak-core.workspace = true
+hopak-engine.workspace = true
+hopak-proto.workspace = true
+hopak-trust.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

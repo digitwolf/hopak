@@ -7,6 +7,7 @@
 #                                      # the minimum version, which clippy's incompatible_msrv does not check
 #   gate.sh --miri hopak-ffi           # add Miri (nightly, tree borrows, strict provenance) for the named crates;
 #                                      # without crate names, for every crate that does not forbid unsafe code
+#   gate.sh --workspace --offline      # pass --offline to cargo invocations (including ios/spoke-engine)
 #
 # The target check, the ring check and cargo-deny cover the whole workspace on every run. With --workspace, crate
 # names only choose the Miri targets.
@@ -76,14 +77,15 @@ for p in sorted(json.load(sys.stdin)["packages"], key=lambda p: p["name"]):
 ' 2>/dev/null
 }
 
-miri=0; msrv=0; workspace=0; crates=()
+miri=0; msrv=0; workspace=0; offline=(); crates=()
 for a in "$@"; do
     case "$a" in
         --miri) miri=1 ;;
         --msrv) msrv=1 ;;
         --workspace) workspace=1 ;;
+        --offline) offline=(--offline) ;;
         -h|--help) sed -n '2,/^set -uo/p' "$self" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
-        -*) echo "gate.sh: unknown flag $a (flags: --workspace --msrv --miri)" >&2; exit 2 ;;
+        -*) echo "gate.sh: unknown flag $a (flags: --workspace --msrv --miri --offline)" >&2; exit 2 ;;
         *) crates+=("$a") ;;
     esac
 done
@@ -110,23 +112,31 @@ else
     scope=(); for c in "${crates[@]}"; do scope+=(-p "$c"); done; what="${crates[*]}"
     run "rustfmt ($what)" cargo fmt "${scope[@]}" -- --check --color never
 fi
-run "clippy ($what, all targets, -D warnings)" cargo clippy "${scope[@]}" --all-targets -- -D warnings
+run "clippy ($what, all targets, -D warnings)" cargo clippy "${offline[@]}" "${scope[@]}" --all-targets -- -D warnings
 # Cargo refuses --lib and --doc when none of the chosen packages has a library (a run on binaries only).
 any_lib=0
 while read -r name _ has_lib; do
     [[ "$has_lib" == 1 ]] && { [[ $workspace == 1 ]] || [[ " ${crates[*]} " == *" $name "* ]]; } && any_lib=1
 done <<<"$member_list"
 if [[ $any_lib == 1 || -z "$member_list" ]]; then
-    run "tests ($what)" cargo test "${scope[@]}" --lib --bins --tests
-    run "doctests ($what)" cargo test "${scope[@]}" --doc
+    run "tests ($what)" cargo test "${offline[@]}" "${scope[@]}" --lib --bins --tests
+    run "doctests ($what)" cargo test "${offline[@]}" "${scope[@]}" --doc
 else
-    run "tests ($what)" cargo test "${scope[@]}" --bins --tests
+    run "tests ($what)" cargo test "${offline[@]}" "${scope[@]}" --bins --tests
     skip "doctests ($what)" "no library target: nothing to run"
 fi
-run "rustdoc ($what, -D warnings)" env RUSTDOCFLAGS="-D warnings" cargo doc "${scope[@]}" --no-deps
+run "rustdoc ($what, -D warnings)" env RUSTDOCFLAGS="-D warnings" cargo doc "${offline[@]}" "${scope[@]}" --no-deps
+# ISSUES #60: ios/spoke-engine is a standalone Cargo project outside the root workspace, so gate it on --workspace.
+if [[ $workspace == 1 && -f ios/spoke-engine/Cargo.toml ]]; then
+    run "rustfmt (ios/spoke-engine)" cargo fmt --manifest-path ios/spoke-engine/Cargo.toml -- --check --color never
+    run "clippy (ios/spoke-engine, all targets, -D warnings)" \
+        cargo clippy "${offline[@]}" --manifest-path ios/spoke-engine/Cargo.toml --all-targets -- -D warnings
+    run "tests (ios/spoke-engine)" \
+        cargo test "${offline[@]}" --manifest-path ios/spoke-engine/Cargo.toml --lib --tests
+fi
 # Licences and advisories are workspace-wide and quick, so a new dependency cannot slip by a per-crate run.
 if command -v cargo-deny >/dev/null 2>&1; then
-    run "cargo-deny (licences, advisories, bans, sources)" cargo deny check
+    run "cargo-deny (licences, advisories, bans, sources)" cargo deny "${offline[@]}" check
 else
     skip "cargo-deny (licences, advisories, bans, sources)" "not installed: cargo install cargo-deny --locked"
 fi
@@ -139,7 +149,7 @@ if [[ $msrv == 1 ]]; then
         skip "MSRV $ver (cargo +$ver check: $what, all targets)" \
             "toolchain not installed: rustup toolchain install $ver --profile minimal"
     else
-        run "MSRV $ver (cargo +$ver check: $what, all targets)" cargo "+$ver" check "${scope[@]}" --all-targets
+        run "MSRV $ver (cargo +$ver check: $what, all targets)" cargo "+$ver" check "${offline[@]}" "${scope[@]}" --all-targets
     fi
 fi
 
@@ -161,7 +171,7 @@ if [[ $miri == 1 ]]; then
     else
         for c in "${targets[@]}"; do
             run "miri ($c)" env MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" \
-                cargo +nightly miri test -p "$c"
+                cargo +nightly miri test "${offline[@]}" -p "$c"
         done
     fi
 fi

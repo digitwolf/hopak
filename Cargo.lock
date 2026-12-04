@@ -739,6 +739,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "hopak-engine"
+version = "0.1.0"
+dependencies = [
+ "hopak-core",
+ "hopak-policy",
+ "hopak-proto",
+ "hopak-quinn",
+ "hopak-trust",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hopak-ffi"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "hopak-core",
+ "hopak-engine",
+ "hopak-proto",
+ "hopak-trust",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "hopak-host"
 version = "0.1.0"
 dependencies = [

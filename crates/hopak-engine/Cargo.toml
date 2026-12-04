@@ -1,0 +1,28 @@
+[package]
+name = "hopak-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "hopak: userspace mesh member engine composing hopak-core over a generic WgBackend"
+
+[features]
+# Concrete post-quantum QUIC + rustls mTLS backend wiring (`hopak-quinn`).
+backend-quinn = ["dep:hopak-quinn"]
+
+[dependencies]
+hopak-core.workspace = true
+hopak-policy.workspace = true
+hopak-proto.workspace = true
+hopak-quinn = { workspace = true, optional = true }
+hopak-trust.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true
