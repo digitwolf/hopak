@@ -15,12 +15,12 @@ use std::time::Duration;
 
 use clap::Parser;
 use hopak_core::{BackendKind, CertMode, CongestionKind, PqKem, PqSig, SupportedProtocols};
-use hopak_host::{Nft, Resolvectl};
+use hopak_host::{LinkMonitor, Nft, Resolvectl};
 use hopak_proto::chain;
 use hopakd::record::Ports;
 use hopakd::{
-    Agent, AgentConfig, AgentError, AgentFiles, Devices, Notifier, StateDir, TunnelOverrides, TunnelSettings,
-    listen, notify,
+    Agent, AgentConfig, AgentError, AgentFiles, Devices, NetlinkPinDriver, Notifier, StateDir,
+    TunnelOverrides, TunnelSettings, listen, notify,
 };
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
@@ -234,7 +234,19 @@ async fn run(
     cli_uid: u32,
 ) -> Result<(), AgentError> {
     let devices = Devices::open_with(host.nft, &StateDir::new(&config.state_dir), &tunnel)?;
-    let mut agent = Agent::new(files, &config, Some(devices)).with_tunnel_settings(tunnel);
+    let agent = Agent::new(files, &config, Some(devices))
+        .with_tunnel_settings(tunnel)
+        .with_pin_driver(NetlinkPinDriver::new());
+    let mut agent = match LinkMonitor::connect(agent.address_plan()) {
+        Ok((monitor, connection)) => agent.with_link_monitor(monitor, tokio::spawn(connection)),
+        Err(error) => {
+            tracing::warn!(
+                error = %chain(&error),
+                "rtnetlink link monitor unavailable; falling back to periodic interface scans"
+            );
+            agent
+        }
+    };
     if let Some(resolvectl) = host.resolvectl {
         agent = agent.with_resolvectl(resolvectl);
     }

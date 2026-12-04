@@ -1,7 +1,7 @@
 # Hand-kept project status for tools/dashboard.py. Everything else on the dashboard is read from the repository.
 # Status values: done, in_progress, not_started, blocked, waiting_owner.
 
-updated = "2026-12-03"
+updated = "2026-12-04"
 
 [[milestone]]
 id = "M0"
@@ -29,21 +29,21 @@ id = "M3"
 title = "Blind relay and direct paths"
 weeks = "12-15"
 status = "in_progress"
-note = "Path manager (hopak-core::path) and simulator (hopak-sim) built; 10,000 seeds pass (criterion 6). Next: the agent drives it (ISSUES #97), the relay role, netcheck, the namespace matrix (criteria 1 to 5)."
+note = "Path manager (hopak-core::path), simulator (hopak-sim, 10,000 seeds), hopak-host non-destructive nft reloads + NETLINK_NETFILTER @pinned + @relay_pairs + LinkMonitor, hopakd PathManager/in-band/PinDriver/LinkMonitor wiring, and hopak netcheck are all built. Open: multi-node namespace matrix for criteria 1 to 5 on real kernels."
 
 [[milestone]]
 id = "M4"
 title = "The iPhone as a mesh member (R1 complete)"
 weeks = "16-21"
 status = "in_progress"
-note = "Spoke mode runs on the iPhone: the hopak app carries SSH to the hub over its own GotaTun tunnel. Next: on-phone roaming, sleep and memory tests (S6), then full membership."
+note = "Spoke mode runs on the iPhone (GotaTun + optional PQC QUIC); hopak-engine (userspace mesh engine, PacketFilter, DNS responder, Quinn wiring) and hopak-ffi (C ABI + hopak_ffi.h, Miri clean under Tree Borrows + Strict Provenance) are built and gated alongside ios/spoke-engine. Open: on-phone roaming, sleep and memory tests (S6), and SwiftUI full-member wiring."
 
 [[milestone]]
 id = "M5"
 title = "Hardening and operations"
 weeks = "22-23"
-status = "not_started"
-note = ""
+status = "in_progress"
+note = "Built: hopak-coord backup/restore + bounded deduplicated audit (#28) + Prometheus metrics (#80), hopakd core-dump disable (#50) + zeroized local frame decoder (#34) + gateway teardown (#55) + listener re-handover (#78) + witness freshness, hopak-kernel zero-secret dump parser (#39), hopak-host exit/LAN firewall hardening (#82, #83), and hopak admin backup/restore/log/authority/node set/bugreport + pre-sign policy safety (#11). Open: fuzz runs (ISSUES #4) and real-hardware soak/drill."
 
 [[spike]]
 id = "S1"
@@ -84,20 +84,20 @@ note = ""
 [[spike]]
 id = "S7"
 question = "QUIC backend (hopak-quinn) against kernel WireGuard on hpk0: contract C1-C5, throughput, CPU, handshake, goal 4"
-status = "in_progress"
-note = "Loopback benchmark & C1-C5 contract tests passing (spikes/s7-quinn-vs-wg/RESULTS.md): CNSA 2.0 ML-KEM-1024 + ML-DSA-87 cold handshake 1.04 ms (SelfIssued) / 1.42 ms (OwnerCa), 1.55-1.69 Gbit/s goodput, 12-14 µs RTT, 53 B wire overhead, ~213 KiB/node heap. Multi-namespace kernel comparison and goal-4 daemon split open."
+status = "done"
+note = "Loopback benchmark, C1-C5 contract tests, and Docker TUN lab passing (spikes/s7-quinn-vs-wg/RESULTS.md): CNSA 2.0 ML-KEM-1024 + ML-DSA-87 cold handshake 1.04 ms (SelfIssued) / 1.42 ms (OwnerCa), 2.82-2.90 Gbit/s loopback / 2.55-2.58 Gbit/s Docker TUN goodput, 12-14 µs RTT, 53 B wire overhead, ~213 KiB/node heap."
 
 [[spike]]
 id = "S8"
 question = "QUIC port silent to anyone without a member key (tag before quinn answers anything)"
-status = "in_progress"
-note = "Built in crates/hopak-quinn/src/mux.rs: 24-byte zero-fingerprint X25519 static-DH header + 128-pkt anti-replay + MacCidGenerator + Incoming::ignore(); loopback scanner, roster-reader, and cold-Initial replay tests pass. External namespace scan rig pending."
+status = "done"
+note = "Built in crates/hopak-quinn/src/mux.rs and verified in crates/hopak-quinn/tests/s8_s9.rs + tests/docker/quic-s9.sh: 24-byte zero-fingerprint X25519 static-DH header + 128-pkt anti-replay + MacCidGenerator + Incoming::ignore(); 0 bytes replied across all §16.1 S8 vectors (random/zero/0xFF, unsupported versions, random CIDs, untagged/wrong-tag/stale-tag/replayed Initials)."
 
 [[spike]]
 id = "S9"
 question = "QUIC backend: both ends roam, nested relay through hpk0, pinned upgrade, MTU measured"
-status = "not_started"
-note = ""
+status = "done"
+note = "Verified in crates/hopak-quinn/tests/s8_s9.rs and tests/docker/quic-s9.sh: hitless C1/C2 dual-end roaming without re-handshake, spoof/replay immunity, 3-node C6 nested relay + C7 pinned direct upgrade, QUIC_FRAMING_HEADROOM=48 B; 1280 B payload wire sizes: direct outer UDP 1331-1334 B (IPv4 1359 B, IPv6 1379 B), nested inner inside hpk0 1379-1382 B (<1400 MTU), relayed outer UDP 1430-1436 B (IPv4 1458 B, IPv6 1478 B <= 1492 B PPPoE)."
 
 [[spike]]
 id = "S10"
@@ -150,7 +150,11 @@ what = "hopakd and hopak binaries (built and reviewed; M1 exit criteria 1-4 pass
 status = "done"
 
 [[work]]
-what = "hopak-quinn: sibling PQC QUIC + rustls mTLS backend (ML-KEM-1024 + ML-DSA-87 SelfIssued & OwnerCa, compile-time backend-kernel/backend-quinn Cargo features, protocols setting, separate UDP 51822 socket, hopak admin quic-ca, 2.82-2.90 Gbps Spike S7 & 2.55-2.58 Gbps Docker TUN lab; uncommitted, ready for review)"
+what = "hopak-quinn: sibling PQC QUIC + rustls mTLS backend (ML-KEM-1024 + ML-DSA-87 SelfIssued & OwnerCa, compile-time backend-kernel/backend-quinn Cargo features, protocols setting, separate UDP 51822 socket, hopak admin quic-ca, S7/S8/S9 suites and Docker TUN/S9 rigs)"
+status = "done"
+
+[[work]]
+what = "M3/M4/M5 core completion: hopak-engine + hopak-ffi (Miri clean), hopak-host non-destructive nft/netlink @pinned/LinkMonitor/firewall hardening, hopakd PathManager/PinDriver/LinkMonitor/witness freshness/security fixes, hopak-coord backup/restore/bounded audit/metrics, hopak M5 ops CLI"
 status = "done"
 
 [[decision]]
@@ -175,7 +179,7 @@ question = "Review the detail decisions agents made (DESIGN.md decision-log rows
 item = "M1 criteria 2 (reboot with disk unlock) and 5 (cutover from the interim star) have not been run on the hub."
 
 [[not_verified]]
-item = "No fuzz target run yet (cargo-fuzz not installed); Miri now installed and passes on hopak-host (-Zmiri-tree-borrows -Zmiri-strict-provenance)."
+item = "No fuzz target run yet (cargo-fuzz not installed); Miri is installed and passes on hopak-host and hopak-ffi (-Zmiri-tree-borrows -Zmiri-strict-provenance)."
 
 [[not_verified]]
 item = "Cryptographic code has had no external review."

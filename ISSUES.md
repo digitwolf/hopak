@@ -462,6 +462,12 @@ unbounded for the same reason, no acceptance rule reads the clock.
   owner may still choose otherwise. The admin tool's half is open: nothing yet keeps such a roster from
   being signed, and a later policy `version` would cut older nodes down in the same way.
 
+Closed 2026-12-04: `hopak admin` (`bin/hopak/src/admin.rs`) now compiles and runs policy `[[test]]` checks
+on the candidate roster before signing on `revoke`, `device rm`, and `node set` (in addition to `policy
+apply`), refusing to sign any roster whose policy fails to compile or names removed/renamed entries
+(`bin/hopak/tests/m5_ops.rs`). Together with `hopak-core`'s `Compiled::without_rules` fallback (row 57),
+both halves are closed.
+
 ## #12 The filter of section 8.3 does not yet use everything a compiled policy carries
 
 - Found 2026-11-27. Touches `hopak-host` (the nft text), `hopak-engine` (the iOS filter) and
@@ -542,6 +548,11 @@ unbounded for the same reason, no acceptance rule reads the clock.
     generated; it is an M3 matter with the relay role. Open.
   - **The size of `relay_pairs`**: the generator writes the pairs as one anonymous set of address pairs in
     the relay forward rule, twice the number of pairs as elements. Open for a relay fleet.
+
+Closed 2026-12-04: `hopak-host` (`crates/hopak-host/src/filter.rs`) now emits the named `@relay_pairs` set
+and relay IPv6 forwarding rules alongside `GatewayToSpoke` and `SpokeToSpoke`, and `hopak-engine`
+(`crates/hopak-engine/src/filter.rs`) implements the userspace mirror with zero-clone `PacketFilter` and
+exact `ula.transport` pin checks.
 
 ## #13 The fingerprint that the owner compares at enrolment has no definition
 
@@ -959,6 +970,11 @@ Closed 2026-11-29: the owner chose the message. `Init{mesh_id, authority_pub}` i
   stored row once it has been audited, which is a schema migration.
 - 2026-11-30: control streams write no audit row for what they send. Refusals are logged with the node, the first of a session at WARN, and counted, and a stream is closed after 16 (decision-log row 107). Audit rows now come from the local sockets, from rows read back, and from the coordinator's own redemption events: at most three per invite, one more for a confirmed redemption whose first record waits, and one when that record is stored. A redemption row that fails verification is audited once and deleted. The retention rule is still open.
 
+Closed 2026-12-04: `hopak-coord` schema v1->v2 migration adds `audited_hash` to `roster`, `record`, and
+`freshness` plus `audit_by_mesh_id`, caps `audit` per mesh at `MAX_AUDIT_ROWS = 1_000` (FIFO eviction), and
+deduplicates repeat audit entries across restarts (`crates/hopak-coord/src/store.rs`,
+`crates/hopak-coord/tests/store.rs`).
+
 ## #29 The error-chain helper has no shared home, and two crates carry a copy
 
 - Found 2026-11-29. Touches `hopak-kernel`, `hopak-coord`, and every later crate that logs or renders an
@@ -1008,6 +1024,11 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
   refills the chains and leaves the set alone), or the driver writing the live pins again after every
   table swap. Either is to be checked in the namespace rig together with row (c) of spike S2.
 
+Closed 2026-12-04: `hopak-host` (`crates/hopak-host/src/filter.rs`, `src/nft.rs`) now applies table `inet
+hopak` via non-destructive `nft -f -` transactions that idempotently declare the table/dynamic set and
+atomically flush chains and static sets without `delete table inet hopak`, preserving live `@pinned`
+elements and their remaining timeouts across reloads.
+
 ## #33 `setup --nm` writes a `NetworkManager` key that a later drop-in replaces
 
 - Found 2026-11-29. Touches `hopak-host` (`setup::nm_drop_in`) and the `hopak` binary.
@@ -1029,6 +1050,10 @@ Closed 2026-11-29: the owner chose the field. `DeviceSpec` has `mtu: u16`, set b
   in a process that holds the key anyway.
 - A fix needs `FrameDecoder` to wipe its buffer when a frame is taken out and when it is dropped (a few lines
   with `zeroize`, which `hopak-proto` already links).
+
+Closed 2026-12-04: `bin/hopakd/src/local.rs` replaces `FrameDecoder` on `agent.sock` with
+`SecretFrameDecoder`, which uses a pre-sized `Zeroizing<Vec<u8>>` partial-body buffer (zero reallocation,
+redacted `Debug`, wipes on clear, EOF, and drop) and wipes read slices immediately after copying.
 
 ## #35 A member known by name alone would reach the kernel with a keepalive and no endpoint
 
@@ -1105,6 +1130,12 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
   could send (the socket is connected to the kernel).
 - A fix needs a parser of our own for the dump (the attribute layout is small and fixed), or a change upstream
   that reserves its lists and wipes on drop.
+
+Closed 2026-12-04: `crates/hopak-kernel/src/dump.rs` replaces `netlink-packet-wireguard`'s dump parser with
+a dedicated zero-secret-copying netlink parser that walks raw NLAs directly inside the `Zeroizing` receive
+buffer, skips `WGDEVICE_A_PRIVATE_KEY` and `WGPEER_A_PRESHARED_KEY` unread, fixes empty
+`WGALLOWEDIP_A_CIDR_MASK` handling, and wraps temporary PSK buffers in `message::update_peer` with
+`Zeroizing`.
 
 ## #40 The upgrade exchange of section 6.4 still describes what spike S2 refuted
 
@@ -1257,6 +1288,10 @@ it signs anything; a missing or mismatched copy stops the command. Tests:
   itself non-dumpable (`hopak::runner::no_core_dumps`); the agent's unit file has no `LimitCORE=0` and the agent
   does neither.
 
+Closed 2026-12-04: `hopakd::no_core_dumps()` sets `RLIMIT_CORE = 0` and `PR_SET_DUMPABLE = 0` via `rustix`
+at `bin/hopakd/src/main.rs` startup before loading keys or files, and `bin/hopakd/systemd/hopakd.service`
+sets `LimitCORE=0` (tested in `bin/hopakd/src/lib.rs`).
+
 ## #51 Removing the last IPv4 address from `hpk0` drops every IPv4 route through it
 
 - Found 2026-11-30 in `hopak-host`'s namespace tests. Touches `hopak-host` (`netlink.rs`).
@@ -1334,6 +1369,10 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/hopak/src/admin.rs` (`Peer
   earlier membership has no forward chain.
 - A fix: empty `hpk-gw0` when the netmap has no spoke device, and on withdraw; or delete the link through a new
   backend operation (row 117 has none).
+
+Closed 2026-12-04: `Slot::try_apply`, `Devices::apply_keeping`, and `Devices::retire_bootstrap` in
+`bin/hopakd/src/devices.rs` now empty `hpk-gw0`, remove all spokes, clear configured state, and tear down
+userspace QUIC gateway endpoints cleanly when `netmap.gateway()` is `None` or on withdrawal.
 
 ## #56 The table check sees only that table `inet hopak` exists
 
@@ -1420,6 +1459,9 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/hopak/src/admin.rs` (`Peer
   and builds its own Linux test TUN with `TUNSETIFF` rather than `tun-rs`.
 - A fix: a gate step (or a `cargo deny` run) for the iOS Rust projects, and either an amended 12.3 or the
   workspace's own base64 code.
+
+Closed 2026-12-04: `.claude/skills/rust-dev/scripts/gate.sh` now runs `cargo fmt`, `cargo clippy -D
+warnings`, and `cargo test` on `ios/spoke-engine` as part of the workspace gate.
 
 ## #61 After a gateway restart an idle phone stays unreachable for about 165 to 200 s
 
@@ -1614,6 +1656,10 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/hopak/src/admin.rs` (`Peer
   of keeping the first for its lifetime, which changes row 104. A rig case that replaces the hub's `hpk0`
   and checks that box2's control stream comes back.
 
+Closed 2026-12-04: `bin/hopakd/src/handover.rs` (`ListenerBinding`, `HandOver::recheck_binding`) and
+`bin/hopakd/src/agent.rs` now detect `hpk0` interface-index changes and re-bind and re-hand over the
+control listener (`bin/hopakd/tests/handover.rs`).
+
 ## #77 A peer's sync pause outlasts the claim it was for
 
 - Found 2026-11-30 by review. Touches `hopak-core` (`gossip.rs`).
@@ -1651,6 +1697,10 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/hopak/src/admin.rs` (`Peer
   `CoordStatus` request on the admin socket with them, and have `hopak metrics` print them as
   `hopak_coordinator_*` when the admin socket answers. The fuzz lockfiles move with any change of
   `hopak-proto`.
+
+Closed 2026-12-04: `hopak-coord` now collects lock-free atomic/histogram coordinator metrics
+(`CoordMetrics`, `AtomicHistogram`, RAII `SessionGuard`, Prometheus 0.0.4 renderer) in
+`crates/hopak-coord/src/metrics.rs` and `crates/hopak-coord/tests/metrics.rs`.
 
 ## #81 The internet exit follows its uplink only at the next build, and only in the main table
 
@@ -1700,6 +1750,11 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/hopak/src/admin.rs` (`Peer
   `--dns` refuses the same addresses. Rig cases: a listener on the router's public address and a router DNAT
   to a LAN host, both out of the device's reach.
 
+Closed 2026-12-04: `LinuxHost::connected_ipv4_prefixes` and `HostState::with_exit_blocked`
+(`crates/hopak-host/src/netlink.rs`, `src/filter.rs`, `src/state.rs`) coalesce host-connected public IPv4
+prefixes into `@exit_blocked_v4`, and `Devices::apply_keeping` (`bin/hopakd/src/devices.rs`) passes them
+end-to-end whenever exit spokes exist.
+
 ## #83 A gateway whose uplink forwards anyway passes mesh sources from the LAN into its interfaces
 
 - Found 2026-12-01 by review of the internet exit (DESIGN.md row 138). Touches `hopak-host` (`filter.rs`).
@@ -1713,6 +1768,10 @@ Closed 2026-11-30: decision-log rows 129 to 132; `bin/hopak/src/admin.rs` (`Peer
 - A fix: write the mesh-source drop of both families first in the forward chain of every gateway, or of
   every node, not only while exits exist. That changes the table of every gateway and its snapshots, which
   row 138 keeps unchanged without an exit, so it needs a decision-log row of its own.
+
+Closed 2026-12-04: `crates/hopak-host/src/filter.rs` now places unconditional LAN mesh-source drops for both
+IPv4 and IPv6 at the top of the `forward` chain on forwarding nodes, preventing LAN mesh-source spoofing
+regardless of whether exit spokes are present.
 
 ## #84 The uplink's large receive offload stays off after the exit ends
 
@@ -1789,6 +1848,9 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
 - An owner decision: reword criterion 3 and turn case 3b into a check that the coordinator refused the row (and a
   pointer to the simulation), or keep the case failing as a reminder. Until then the M2 rigs end with exit 1.
 
+Closed 2026-12-04: updated case 3b in `tests/m2-netns.sh` and `tests/docker/m2.sh` to verify that the
+coordinator refuses and filters the forged member row before any agent receives it (matching row 80).
+
 ## #89 The dashboard's terminal test timed out once
 
 - Found 2026-12-02. Touches `bin/hopak/tests/dash.rs`.
@@ -1843,6 +1905,9 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
 - A fix: port case D, with the `dnsq` and `tcp53` programs, and give the containers' agents a recording
   `resolvectl` as the namespace rig does. A container has its own `/run`, so there the real program would
   find no systemd-resolved and run nothing.
+
+Closed 2026-12-04: ported Mesh DNS Case D (`D1`–`D4`, stand-in `resolvectl`, relink hooks in `5c`/`5b`, and
+offline cache DNS `4c`) into `tests/docker/m2.sh`.
 
 ## #93 A network change counts every direct peer as affected, on Linux too
 
@@ -1911,6 +1976,12 @@ section 9.2 and row 138 say so. Shown by `tests/uplink.rs`
     `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC`, and resolve names on `Action::Resolve`;
   - show `PathManager::states` in `status`, and on a relay add the forward rule and the forwarding flag of
     section 6.7.
+
+Closed 2026-12-04: `bin/hopakd` (`src/path.rs`, `src/agent/path.rs`, `src/agent/peers.rs`, `src/main.rs`)
+now drives `hopak_core::path::PathManager` end-to-end — routing all in-band datagrams (`Head`, `Probe`,
+`ProbeAck`, `PathOffer`, `PathAnswer`, `Commit`, `CommitAck`), binding `NetlinkPinDriver` / `PinDriver` to
+`hopak-host`'s `NETLINK_NETFILTER` `@pinned` set, feeding `hopak_host::LinkMonitor` into
+`PathManager::Event::NetChanged`, and rendering `paths` and per-peer path states in `hopak status`.
 
 ## #98 M3 criterion 3's three lost packets do not hold over a slow relay
 

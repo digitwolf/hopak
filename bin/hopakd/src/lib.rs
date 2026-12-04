@@ -117,7 +117,7 @@ pub use join::{JOIN_CLOCK_MARGIN, LAST_CALL, REDEMPTION_HOLD, join_deadline};
 pub use listen::LocalCall;
 pub use local::LocalClient;
 pub use notify::Notifier;
-pub use path::{NoopPinDriver, PIN_TTL, PinDriver};
+pub use path::{NetlinkPinDriver, NoopPinDriver, PIN_TTL, PinDriver};
 pub use peers::{InBandSocket, KernelPeers, PeerNet, SyncListener, SyncTarget};
 pub use prepare::{
     LEASE as PREPARE_LEASE, MAX_PREPARED, PENDING_GONE, PENDING_INSTALLED, PENDING_WAITING, PREPARE_TTL,

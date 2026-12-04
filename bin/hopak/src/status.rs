@@ -113,9 +113,11 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         }
         roster_from(&roster["from"], now, out)?;
     }
+    freshness(&status["freshness"], now, out)?;
     invites(status, now, out)?;
     coordinator(&status["coordinator"], now, out)?;
     gossip(&status["gossip"], now, out)?;
+    paths(&status["paths"], out)?;
     enrolment(&status["enrolment"], now, out)?;
     let cache = &status["cache"];
     cache_line(cache, now, out)?;
@@ -151,9 +153,10 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
             } else {
                 ""
             };
+            let peer_path = format_peer_path(&peer["path"], &peer["relay"]);
             writeln!(
                 out,
-                "  {} {} (node {}): endpoint {}, handshake {} s ago, rx {} tx {}{visible}",
+                "  {} {} (node {}): endpoint {}, handshake {} s ago, rx {} tx {}{peer_path}{visible}",
                 // A spoke is a device where a user reads it (decision-log row 136).
                 match peer["kind"].as_str() {
                     Some("spoke") => "device".to_owned(),
@@ -172,6 +175,94 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     let refused = status["refused"].as_u64().unwrap_or(0);
     if refused > 0 {
         writeln!(out, "refused signed objects since start: {refused}")?;
+    }
+    Ok(())
+}
+
+/// Formats a peer's optional path summary (`", path direct"` or `", path relayed via node 1"`).
+fn format_peer_path(path: &Value, relay: &Value) -> String {
+    let Some(state) = path.as_str() else {
+        return String::new();
+    };
+    let via = relay
+        .as_u64()
+        .map_or_else(String::new, |node| format!(" via node {node}"));
+    format!(", path {}{via}", printable(state))
+}
+
+/// Roster freshness and local witness state (DESIGN.md section 10.3). Nothing when absent or null.
+fn freshness(fresh: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<()> {
+    if !fresh.is_object() {
+        return Ok(());
+    }
+    let state = text(&fresh["state"]);
+    let mode = text(&fresh["mode"]);
+    let witnesses = text(&fresh["witnesses"]);
+    let quorum = text(&fresh["quorum"]);
+    let cut_down = if fresh["cut_down"] == Value::Bool(true) {
+        ", cut down to relays and coordinator"
+    } else {
+        ""
+    };
+    let horizon = match fresh["fresh_until"].as_u64() {
+        Some(until) if until > now => format!(", fresh for {} s", until.saturating_sub(now)),
+        Some(until) => format!(", expired {} s ago", now.saturating_sub(until)),
+        None => String::new(),
+    };
+    let witness_note = if fresh["is_witness"] == Value::Bool(true) {
+        match age(&fresh["own_statement_at"], now) {
+            Some(secs) => format!("; witness (signed {secs} s ago)"),
+            None => "; witness (no statement signed yet)".to_owned(),
+        }
+    } else {
+        String::new()
+    };
+    writeln!(
+        out,
+        "freshness: {state} (mode {mode}{cut_down}, {witnesses}/{quorum} witness(es){horizon}){witness_note}"
+    )?;
+    Ok(())
+}
+
+/// Path-manager candidates and per-peer path states (DESIGN.md section 6.6, ISSUES #97). Nothing when
+/// absent or empty.
+fn paths(paths: &Value, out: &mut impl Write) -> anyhow::Result<()> {
+    if !paths.is_object() {
+        return Ok(());
+    }
+    let peers = paths["peers"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let candidates = paths["candidates"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if peers.is_empty() && candidates.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "paths: epoch {}, {} candidate(s), {} peer(s)",
+        text(&paths["epoch"]),
+        candidates.len(),
+        peers.len()
+    )?;
+    for peer in peers {
+        let state = text(&peer["state"]);
+        let detail = peer["detail"]
+            .as_str()
+            .filter(|detail| *detail != state)
+            .map_or_else(String::new, |detail| format!(" ({})", printable(detail)));
+        let via = peer["relay"]
+            .as_u64()
+            .map_or_else(String::new, |node| format!(" via node {node}"));
+        let round = peer["round"]
+            .as_u64()
+            .map_or_else(String::new, |round| format!(" round {round}"));
+        writeln!(
+            out,
+            "  {} (node {}): {state}{detail}{via}{round}",
+            text(&peer["name"]),
+            text(&peer["node_id"])
+        )?;
     }
     Ok(())
 }
@@ -1432,5 +1523,75 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "tunnel: quinn (cert-mode owner-ca, kem mlkem1024, sig mldsa87, cc unconstrained)\n"
         );
+    }
+
+    #[test]
+    fn freshness_and_paths_are_rendered_cleanly_and_escaped() {
+        let doc = serde_json::json!({
+            "now": 2_000,
+            "node": { "initialised": true, "name": "hub", "node_id": 1, "roles": "relay", "mesh_id": "aa" },
+            "freshness": {
+                "state": "stale",
+                "verdict": "cut_down",
+                "stale": true,
+                "cut_down": true,
+                "mode": "enforce",
+                "as_of": 1_000,
+                "fresh_until": 1_900,
+                "witnesses": 1,
+                "quorum": 2,
+                "is_witness": true,
+                "own_statement_at": 1_970,
+            },
+            "paths": {
+                "epoch": 3,
+                "candidates": [{ "class": "Local", "addr": "192.0.2.1:51821" }],
+                "peers": [
+                    {
+                        "node_id": 2,
+                        "name": "box2",
+                        "state": "direct",
+                        "detail": "static",
+                        "relay": null,
+                        "round": null,
+                    },
+                    {
+                        "node_id": 3,
+                        "name": "box3",
+                        "state": "probing",
+                        "detail": "probing",
+                        "relay": 1,
+                        "round": 4,
+                    },
+                ],
+            },
+            "devices": [{
+                "device": "hpk0",
+                "peers": [{
+                    "kind": "member",
+                    "name": "box3",
+                    "node_id": 3,
+                    "endpoint": "198.51.100.3:51821",
+                    "handshake_age_s": 5,
+                    "rx_bytes": 100,
+                    "tx_bytes": 200,
+                    "gateway_visible": false,
+                    "path": "relayed",
+                    "relay": 1,
+                }],
+            }],
+        });
+        let out = rendered(&doc);
+        for expected in [
+            "freshness: stale (mode enforce, cut down to relays and coordinator, 1/2 witness(es), \
+             expired 100 s ago); witness (signed 30 s ago)\n",
+            "paths: epoch 3, 1 candidate(s), 2 peer(s)\n",
+            "  box2 (node 2): direct (static)\n",
+            "  box3 (node 3): probing via node 1 round 4\n",
+            "  member box3 (node 3): endpoint 198.51.100.3:51821, handshake 5 s ago, rx 100 tx 200, \
+             path relayed via node 1\n",
+        ] {
+            assert!(out.contains(expected), "{expected:?} missing from:\n{out}");
+        }
     }
 }

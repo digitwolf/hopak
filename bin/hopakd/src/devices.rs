@@ -40,7 +40,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use hopak_core::{
-    BackendCaps, BackendKind, DeviceId, DeviceSpec, DeviceSync, Netmap, PeerOp, PeerStats, WgBackend, WgError,
+    BackendCaps, BackendKind, DeviceId, DeviceSpec, DeviceSync, IpNet, Netmap, PeerOp, PeerStats, WgBackend,
+    WgError,
 };
 #[cfg(feature = "backend-quinn")]
 use hopak_host::open_linux_tun;
@@ -610,21 +611,29 @@ pub(crate) fn keep_bootstrap(
 }
 
 /// What the host holds for `netmap`, with the ports `params`: the netmap's state, with the `uplinks` of
-/// the internet exit while the netmap lists an exit spoke (DESIGN.md section 9.2, decision-log row 138), and
-/// the bootstrap tunnel `kept` beside it while its peer is kept on `hpk0` (section 3.4, ISSUES #43). The
+/// the internet exit while the netmap lists an exit spoke (DESIGN.md section 9.2, decision-log row 138),
+/// host-connected public IPv4 prefixes blocked for exit spokes (`exit_blocked`, ISSUES #82), and the
+/// bootstrap tunnel `kept` beside it while its peer is kept on `hpk0` (section 3.4, ISSUES #43). The
 /// netmap's own filter already lets the agent's control stream out and its replies in. Without an exit
-/// spoke the uplinks are dropped, and the state is the one of a node without the exit. Uplinks that are not
-/// known (`None`) keep the uplink flags the host owns as they are ([`HostState::with_uplinks_unknown`]).
+/// spoke the uplinks and blocked prefixes are dropped, and the state is the one of a node without the exit.
+/// Uplinks that are not known (`None`) keep the uplink flags the host owns as they are
+/// ([`HostState::with_uplinks_unknown`]).
 pub(crate) fn host_state(
     netmap: &Netmap,
     params: FilterParams,
     kept: Option<&Bootstrap>,
     uplinks: Option<&[IfName]>,
+    exit_blocked: &[IpNet],
 ) -> HostState {
     let state = HostState::from_netmap(netmap, params);
     let state = match uplinks {
         Some(uplinks) => state.with_uplinks(uplinks),
         None => state.with_uplinks_unknown(),
+    };
+    let state = if exit_blocked.is_empty() {
+        state
+    } else {
+        state.with_exit_blocked(exit_blocked)
     };
     match kept {
         Some(plan) => state.with_bootstrap(&plan.host),
@@ -879,7 +888,15 @@ impl Devices {
             gateway.map_err(failed(DeviceId::Gateway))?,
         ];
         let kept = keep.filter(|_| self.mesh.kept.is_some());
-        let state = host_state(netmap, params, kept, beside.uplinks);
+        let exit_blocked = if netmap.exits().is_empty() {
+            Vec::new()
+        } else {
+            self.host
+                .connected_ipv4_prefixes()
+                .await
+                .map_err(|source| DeviceError::Host { source })?
+        };
+        let state = host_state(netmap, params, kept, beside.uplinks, &exit_blocked);
         let report = self.host.apply(&state).await;
         self.took.host = Some(tokio::time::Instant::now().saturating_duration_since(host_started));
         let report = report.map_err(|source| DeviceError::Host { source })?;
@@ -1065,7 +1082,7 @@ async fn snapshot_slot<B: WgBackend>(slot: &mut Slot<B>) -> Result<Vec<PeerStats
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use hopak_core::{IpNet, build_netmap};
+    use hopak_core::build_netmap;
     use hopak_host::BootstrapHost;
     use hopak_proto::signed::encode_payload;
     use hopak_proto::{Roles, Roster, Ula, WallTime, wire};
@@ -1219,12 +1236,12 @@ pub(crate) mod tests {
         let netmap = netmap(&state, 3);
         let plain = HostState::from_netmap(&netmap, FilterParams::default());
         assert_eq!(
-            host_state(&netmap, FilterParams::default(), None, Some(&[])),
+            host_state(&netmap, FilterParams::default(), None, Some(&[]), &[]),
             plain
         );
         // The netmap's app IPv6 route covers the hub's app address, and its filter lets the control stream
         // through: nothing is added.
-        let kept = host_state(&netmap, FilterParams::default(), Some(&plan()), Some(&[]));
+        let kept = host_state(&netmap, FilterParams::default(), Some(&plan()), Some(&[]), &[]);
         assert_eq!(kept, plain);
         assert_eq!(kept.bootstrap_route(), None);
         // A tunnel whose host no route of the netmap covers keeps its route.
@@ -1235,7 +1252,7 @@ pub(crate) mod tests {
             node(1),
             None,
         );
-        let beside = host_state(&netmap, FilterParams::default(), Some(&elsewhere), Some(&[]));
+        let beside = host_state(&netmap, FilterParams::default(), Some(&elsewhere), Some(&[]), &[]);
         assert_eq!(
             beside.bootstrap_route(),
             Some(IpNet::from(elsewhere.host.coordinator()))
@@ -1291,16 +1308,16 @@ pub(crate) mod tests {
         let granted = hub_with_a_spoke(true);
         assert_eq!(granted.exits().len(), 1, "{:?}", granted.exits());
         let plain_state = HostState::from_netmap(&granted, params);
-        let state = host_state(&granted, params, None, Some(&eth0));
+        let state = host_state(&granted, params, None, Some(&eth0), &[]);
         assert_eq!(state.uplinks(), eth0);
         assert_eq!(state.forwarding(), plain_state.forwarding());
         assert_eq!(state.forwarding().len(), 4, "{:?}", state.forwarding());
         assert_eq!(state.filter(), plain_state.filter(), "no line names the uplink");
         assert_eq!(
-            host_state(&granted, params, Some(&plan()), Some(&eth0)).uplinks(),
+            host_state(&granted, params, Some(&plan()), Some(&eth0), &[]).uplinks(),
             eth0
         );
-        let none = host_state(&granted, params, None, Some(&[]));
+        let none = host_state(&granted, params, None, Some(&[]), &[]);
         assert_eq!(none.uplinks(), []);
         assert!(
             !none.uplinks_unknown(),
@@ -1308,12 +1325,22 @@ pub(crate) mod tests {
         );
         // Uplinks not known, as when no reading of the default route has succeeded yet: the host keeps the
         // flags it owns rather than clear them.
-        let unknown = host_state(&granted, params, None, None);
+        let unknown = host_state(&granted, params, None, None, &[]);
         assert_eq!(unknown.uplinks(), []);
         assert!(unknown.uplinks_unknown());
         assert_eq!(unknown.filter(), state.filter());
-        assert!(host_state(&granted, params, Some(&plan()), None).uplinks_unknown());
+        assert!(host_state(&granted, params, Some(&plan()), None, &[]).uplinks_unknown());
         assert!(Beside::default().uplinks.is_some_and(<[IfName]>::is_empty));
+
+        // Connected public IPv4 prefixes reach `@exit_blocked_v4` when an exit spoke exists (ISSUES #82).
+        let public_lan = IpNet::new(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap();
+        let blocked = host_state(&granted, params, None, Some(&eth0), &[public_lan]);
+        assert_eq!(blocked.exit_blocked(), [public_lan]);
+        assert!(
+            blocked.filter().as_str().contains("198.51.100.0/24"),
+            "{}",
+            blocked.filter().as_str()
+        );
 
         let ungranted = hub_with_a_spoke(false);
         assert_eq!(ungranted.exits(), []);
@@ -1323,9 +1350,19 @@ pub(crate) mod tests {
                 .is_some_and(|device| device.peer_of(node(20)).is_some())
         );
         let plain = HostState::from_netmap(&ungranted, params);
-        assert_eq!(host_state(&ungranted, params, None, Some(&eth0)), plain);
-        assert_eq!(host_state(&ungranted, params, None, Some(&eth0)).uplinks(), []);
-        assert_eq!(host_state(&ungranted, params, None, None), plain);
+        assert_eq!(
+            host_state(&ungranted, params, None, Some(&eth0), &[public_lan]),
+            plain
+        );
+        assert_eq!(
+            host_state(&ungranted, params, None, Some(&eth0), &[public_lan]).exit_blocked(),
+            []
+        );
+        assert_eq!(
+            host_state(&ungranted, params, None, Some(&eth0), &[]).uplinks(),
+            []
+        );
+        assert_eq!(host_state(&ungranted, params, None, None, &[]), plain);
         assert_ne!(
             plain.filter(),
             plain_state.filter(),

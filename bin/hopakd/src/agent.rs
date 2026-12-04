@@ -51,7 +51,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hopak_core::path::LocalNet;
 use hopak_core::{DeviceId, Mono, Netmap, NetmapBuilder, NetmapError, PeerOp, PeerStats, Seed};
-use hopak_host::{FilterParams, IfName, Resolvectl};
+use hopak_host::{FilterParams, IfName, LinkMonitor, Resolvectl};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
     AddressPlan, MeshId, NodeId, NodeRecord, NoticeCode, Roster, Serial, SigPublicKey, Ula, WallTime,
@@ -809,6 +809,25 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
         self.path.net_changes = Some(net_changes);
         self.path.active = true;
         self
+    }
+
+    /// Attaches a live [`LinkMonitor`] and its spawned rtnetlink connection task so OS link, address, and
+    /// route changes drive [`hopak_core::path::Event::NetChanged`] (DESIGN.md section 6.8, ISSUES #97).
+    #[must_use]
+    pub fn with_link_monitor(
+        mut self,
+        monitor: LinkMonitor,
+        connection: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        self.path.set_link_monitor(monitor, connection);
+        self
+    }
+
+    /// The mesh [`AddressPlan`] of the roster currently in force, if any.
+    pub fn address_plan(&self) -> Option<AddressPlan> {
+        let anchor = self.anchor?;
+        let roster = self.state.as_ref()?.roster()?;
+        Some(AddressPlan::new(roster.object().params().mesh4(), &anchor.mesh))
     }
 
     /// Supplies synthetic `hpk0` [`PeerStats`] snapshots for driving `PathManager` ticks in tests without
@@ -1786,7 +1805,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
                 });
             }
         }
-        if feed_path {
+        if feed_path && self.path.net_changes.is_none() && self.path.link_monitor.is_none() {
             self.path_from_interfaces(&found).await;
         }
     }

@@ -7,14 +7,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Hopak: a managed WireGuard mesh VPN in Rust that connects Linux and iOS devices. `DESIGN.md` is the source of
 truth; `docs/architecture.md` is a short overview of it, with diagrams and pointers into its sections.
 
-Milestone 1 (DESIGN.md section 16.2) is written: a coordinator, a Linux agent that drives kernel WireGuard and the
-host's addresses, routes and nftables table, and a command line that signs rosters, so that a home hub serves stock
-WireGuard app spokes from signed state. Its exit criteria 1 to 4 pass end to end in unprivileged network namespaces
-(`tests/m1-netns.sh`). Spike S2 passed (decision-log row 101). `ios/` holds the app and packet-tunnel extension
-skeleton for spikes S3 and S4. M2 is built: joining, gossip and peer sync, policy with port rules, the internet
-exit for devices and mesh DNS (`tests/m2-netns.sh`). M3's path manager and its simulator (`crates/hopak-sim`, 10,000
-seeds) are built, but the agent does not drive them yet (ISSUES #97). Not built yet: the relay role, `netcheck`,
-the userspace engine and the C ABI.
+Milestone 1 (DESIGN.md section 16.2) is built and running on the hub (`tests/m1-netns.sh`). Spike S2 passed
+(decision-log row 101), and spikes S7, S8, and S9 pass for the sibling CNSA 2.0 PQC QUIC backend
+(`crates/hopak-quinn`, `tests/docker/quic-s9.sh`). M2 is built: joining, gossip and peer sync, policy with
+port rules, the internet exit for devices, and mesh DNS (`tests/m2-netns.sh`, `tests/docker/m2.sh`). M3 is
+wired end-to-end: `hopak-core::path`, `hopak-sim` (10,000 seeds), `hopak-host` non-destructive `nft` reloads
++ `NETLINK_NETFILTER` `@pinned` + `@relay_pairs` + `LinkMonitor`, `hopakd` `PathManager`/`NetlinkPinDriver`/
+`LinkMonitor` integration, and `hopak netcheck`. M4's userspace engine (`hopak-engine`) and C ABI (`hopak-ffi`,
+Miri clean) are built alongside `ios/spoke-engine` (now gated in `gate.sh`). M5 hardening and ops are built
+across `hopak-coord` (backup/restore, bounded audit, metrics), `hopakd` (witness freshness, core-dump disable,
+zeroized local frames, gateway teardown, listener re-handover), `hopak-kernel` (zero-secret dump parser),
+`hopak-host` (exit/LAN firewall hardening), and `hopak` (admin backup/restore/log/authority/node set/bugreport
+and pre-sign policy safety).
 
 Status lives in `README.md` (per crate), `tools/status.toml` (per milestone and spike) and `docs/architecture.md`
 section 13, which also lists where the documents and the code disagree. They go stale quickly: check the code and
@@ -29,7 +33,7 @@ section 13, which also lists where the documents and the code disagree. They go 
 - `designs/`: the four proposals and three judge critiques the design was merged from. Historical; do not edit.
 - `interim-star/`: shell scripts for a plain kernel-WireGuard star (hub plus stock-app spokes) that carries the phone until milestone 1.
 - `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`: the workspace, its lint wall and its licence policy.
-- `crates/`: the library crates: the four sans-IO crates, `hopak-kernel`, `hopak-host` and `hopak-coord`. `hopak-proto`, `hopak-trust` and `hopak-policy` each have a `fuzz/` package outside the workspace.
+- `crates/`: the library crates: the four sans-IO crates, `hopak-kernel`, `hopak-quinn`, `hopak-host`, `hopak-engine`, `hopak-ffi`, `hopak-sim`, and `hopak-coord`. `hopak-proto`, `hopak-trust` and `hopak-policy` each have a `fuzz/` package outside the workspace.
 - `bin/`: the agent `hopakd` (with a `fuzz/` package and its unit file) and the command line `hopak`.
 - `tests/m1-netns.sh`: milestone 1's exit criteria 1 to 4 inside `unshare -Urn`; not part of the gate.
 - `ios/`: the iOS app and packet-tunnel extension (see iOS below).
@@ -48,9 +52,9 @@ Hopak crate points to the same ring or an inner one; `check-layers.py` enforces 
 | Ring | Crates | Holds |
 |---|---|---|
 | 0, pure kernel | `hopak-proto`, `hopak-trust`, `hopak-policy` | wire schemas and bounded codecs; keys, signatures, sealed files and `TrustState`; the policy compiler. `trust` and `policy` depend on `proto` only. |
-| 1, sans-IO core | `hopak-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync` |
-| 2, adapters | `hopak-kernel`, `hopak-host` | kernel WireGuard over its own generic netlink socket; links, addresses, routes, nftables, doctor |
-| 3, composition | `hopak-coord`, `hopakd`, `hopak` | the coordinator, the agent, the command line |
+| 1, sans-IO core | `hopak-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync`, control client, gossip, DNS codec, path manager |
+| 2, adapters | `hopak-kernel`, `hopak-quinn`, `hopak-host`, `hopak-engine` | kernel WireGuard over generic netlink; PQC QUIC + rustls mTLS backend; Linux links, addresses, routes, nftables, netlink `@pinned`, `LinkMonitor`, doctor; userspace iOS mesh engine |
+| 3, composition | `hopak-coord`, `hopak-ffi`, `hopak-sim`, `hopakd`, `hopak` | the coordinator, the iOS C ABI, the deterministic simulator, the agent, the command line |
 
 - Rings 0 and 1 are sans-IO: no runtime, clock, socket, file, thread or OS randomness. Time and seeds are parameters
   (`step(now, Event) -> Vec<Action>`) and output order is deterministic, so one core serves Linux, iOS and the
@@ -69,8 +73,9 @@ Hopak crate points to the same ring or an inner one; `check-layers.py` enforces 
   sockets only. Signed objects are verified before they are decoded, and stored and forwarded as received.
 - `crates/hopak-proto/build.rs` generates the protobuf types from `crates/hopak-proto/proto/` with prost-build, so
   building needs `protoc`.
-- The gate does not build the `fuzz/` packages. Nightly, cargo-fuzz and Miri are not installed here (ISSUES #4), so
-  no fuzz or Miri run has happened; say so rather than claim one.
+- The gate does not build the `fuzz/` packages, and `cargo-fuzz` is not installed here (ISSUES #4), so no
+  fuzz run has happened. Nightly + Miri are installed and pass on `hopak-host` and `hopak-ffi`
+  (`MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" cargo +nightly miri test -p hopak-ffi`).
 
 ## iOS
 
@@ -114,7 +119,7 @@ library, a Cargo project of its own outside the workspace and the gate; the engi
 ```
 .claude/skills/rust-dev/scripts/gate.sh --workspace --msrv   # the Rust gate: targets, rings, fmt, clippy, tests, docs, cargo-deny, MSRV
 .claude/skills/rust-dev/scripts/gate.sh <crate>...           # the same for the crates you touched
-.claude/skills/rust-dev/scripts/gate.sh --miri <crate>       # adds Miri for a crate with unsafe code (SKIPs: no nightly here)
+.claude/skills/rust-dev/scripts/gate.sh --miri <crate>       # adds Miri for a crate with unsafe code (nightly + Miri installed)
 cargo check -p <crate>                                       # fast loop while editing
 cargo test -p <crate> --test <file> <name>                   # one integration test file (tests/<file>.rs), filtered by name
 cargo test -p <crate> --lib <name>                           # unit tests, filtered by name

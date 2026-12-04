@@ -29,6 +29,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
     /// Feeds a freshly built `netmap` into [`PathManager`](hopak_core::path::PathManager) before the
     /// device lists are applied, returning the actions to execute once the peers exist on `hpk0`.
     pub(super) fn path_on_netmap(&mut self, netmap: &Netmap) -> Vec<Action> {
+        self.path.set_address_plan(Some(netmap.address_plan()));
         let own = self.own_path();
         let config = PathConfig::from_netmap(netmap, own);
         let now = mono(self.origin, Instant::now());
