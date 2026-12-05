@@ -8,7 +8,8 @@
 //!
 //! What exists today: the backend contract, the netmap and its differ, the control client of the control and
 //! sync streams and the sync server ([`control`]), roster gossip ([`gossip`]), the mesh's names with their
-//! DNS codec ([`dns`]) and the path manager ([`path`]).
+//! DNS codec ([`dns`]), the path manager ([`path`]), and the adaptive UDP port defense state machine
+//! ([`defense`]).
 //!
 //! | Need | Use |
 //! |---|---|
@@ -31,6 +32,7 @@
 //! | Choose and keep the path of each peer | [`path::PathManager`], with [`path::PathConfig`] |
 //! | Pause before a stream is opened again | [`control::Backoff`], [`control::backoff_delay`] |
 //! | Answer DNS queries for the mesh's names | [`dns::Zone`], with [`dns::decode`] and [`dns::Answer`] |
+//! | Defend outer UDP tunnel ports from floods | [`defense::UdpDefense`], with [`defense::DefenseConfig`] |
 //!
 //! # From the state to the device
 //!
@@ -187,6 +189,7 @@
 #![forbid(unsafe_code)]
 
 pub mod control;
+pub mod defense;
 pub mod dns;
 pub mod gossip;
 pub mod path;
