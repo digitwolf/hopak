@@ -233,6 +233,11 @@ impl Drop for SpokePrepare {
     }
 }
 
+/// Maximum number of active UDP port defense ban entries returned per `DefenseBansReply` page
+/// (`designs/udp-port-defense-firewall.md` section 3.3). Keeps every local-socket reply well under
+/// [`MAX_FRAME_LEN`](crate::frame::MAX_FRAME_LEN).
+pub const MAX_DEFENSE_BANS_PAGE: usize = 256;
+
 impl From<local_request::Req> for LocalRequest {
     fn from(req: local_request::Req) -> Self {
         Self { req: Some(req) }

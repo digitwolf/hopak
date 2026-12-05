@@ -30,6 +30,14 @@ message LocalRequest {
     SpokePrepare spoke_prepare = 7;
     // How a prepared device stands, which also keeps it prepared a while longer, or its cancellation.
     SpokePending spoke_pending = 8;
+    // Asks for the UDP port defense status summary: `hopak defense status`.
+    DefenseStatus defense_status = 9;
+    // Asks for a bounded list of active UDP port defense bans: `hopak defense bans`.
+    DefenseBans defense_bans = 10;
+    // Installs a manual UDP port defense ban: `hopak defense ban`.
+    DefenseBan defense_ban = 11;
+    // Removes an active UDP port defense ban: `hopak defense unban`.
+    DefenseUnban defense_unban = 12;
   }
 }
 
@@ -88,6 +96,30 @@ message LocalJoin {
   string token = 1;
 }
 
+// Asks for the UDP port defense status summary (`hopak defense status`).
+message DefenseStatus {}
+
+// Asks for a bounded page of active UDP port defense bans (`hopak defense bans`).
+message DefenseBans {
+  // Maximum number of ban entries to return; 0 uses the agent default, capped at 256 per page.
+  uint32 limit = 1;
+}
+
+// Installs a manual UDP port defense ban (`hopak defense ban`). The agent refuses allowlisted or active
+// known-peer targets with a `Notice` explaining why.
+message DefenseBan {
+  // The target IPv4 address, IPv6 address, or IPv6 `/64` prefix to ban.
+  string target = 1;
+  // Ban lifetime in seconds; 0 uses the agent default and the agent enforces an upper bound.
+  uint64 ttl_s = 2;
+}
+
+// Removes an active UDP port defense ban from userspace and kernel sets (`hopak defense unban`).
+message DefenseUnban {
+  // The target IPv4 address, IPv6 address, or IPv6 `/64` prefix to unban.
+  string target = 1;
+}
+
 // The answer to one `LocalRequest`.
 message LocalReply {
   // The answer.
@@ -108,6 +140,14 @@ message LocalReply {
     SpokePrepared spoke_prepared = 7;
     // The answer to `SpokePending`.
     SpokePendingState spoke_pending_state = 8;
+    // The answer to `DefenseStatus`.
+    DefenseStatusReply defense_status = 9;
+    // The answer to `DefenseBans`.
+    DefenseBansReply defense_bans = 10;
+    // The answer to `DefenseBan`: the manual ban was installed.
+    DefenseBanReply defense_ban = 11;
+    // The answer to `DefenseUnban`.
+    DefenseUnbanReply defense_unban = 12;
   }
 }
 
@@ -164,4 +204,50 @@ message SpokePendingState {
 message LocalStatusReply {
   // The document. Its fields are those `hopak status --json` prints.
   string json = 1;
+}
+
+// The UDP port defense status, as one JSON document.
+message DefenseStatusReply {
+  // The document. Its fields match the `defense` section of `hopak status --json`.
+  string json = 1;
+}
+
+// One active UDP port defense ban entry returned by `DefenseBansReply`.
+message DefenseBanEntry {
+  // Canonical target key: an IPv4 address, an IPv6 address, or an IPv6 `/64` CIDR.
+  string key = 1;
+  // Provenance of the ban: `"quinn_crypto"`, `"kernel_meter"`, `"engine_userspace"`, or `"manual"`.
+  string origin = 2;
+  // Remaining ban lifetime in seconds.
+  uint64 remaining_s = 3;
+  // Repeat-offender strike count for this source.
+  uint32 strikes = 4;
+  // Observed hits or drops attributed to this ban entry.
+  uint64 hits = 5;
+  // Scope of the ban target: `"v4"`, `"v6"`, or `"v6_net"`.
+  string scope = 6;
+}
+
+// A bounded page of active UDP port defense bans (at most 256 entries per page).
+message DefenseBansReply {
+  // Active ban entries, up to the requested limit (at most 256).
+  repeated DefenseBanEntry bans = 1;
+  // Total number of active bans held by the agent at snapshot time.
+  uint32 total = 2;
+}
+
+// The answer to `DefenseBan`: the manual ban was installed.
+message DefenseBanReply {
+  // Canonical target key that was banned.
+  string target = 1;
+  // Effective ban lifetime in seconds applied by the agent.
+  uint64 ttl_s = 2;
+}
+
+// The answer to `DefenseUnban`.
+message DefenseUnbanReply {
+  // Canonical target key that was unbanned.
+  string target = 1;
+  // Whether an active ban matching `target` was present and removed.
+  bool removed = 2;
 }

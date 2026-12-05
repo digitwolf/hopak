@@ -739,6 +739,235 @@ fn the_prepare_messages_of_the_local_socket_have_the_layout_of_section_13_6() {
     );
 }
 
+/// The number of a request in `LocalRequest { oneof req { LocalInit init = 1; LocalFetch fetch = 2;
+/// SubmitRoster submit_roster = 3; SpokePsk spoke_psk = 4; LocalStatus status = 5; LocalJoin join = 6;
+/// SpokePrepare spoke_prepare = 7; SpokePending spoke_pending = 8; DefenseStatus defense_status = 9;
+/// DefenseBans defense_bans = 10; DefenseBan defense_ban = 11; DefenseUnban defense_unban = 12; } }`.
+fn local_request_number(req: &wire::local_request::Req) -> u32 {
+    use hopak_proto::wire::local_request::Req;
+
+    match req {
+        Req::Init(_) => 1,
+        Req::Fetch(_) => 2,
+        Req::SubmitRoster(_) => 3,
+        Req::SpokePsk(_) => 4,
+        Req::Status(_) => 5,
+        Req::Join(_) => 6,
+        Req::SpokePrepare(_) => 7,
+        Req::SpokePending(_) => 8,
+        Req::DefenseStatus(_) => 9,
+        Req::DefenseBans(_) => 10,
+        Req::DefenseBan(_) => 11,
+        Req::DefenseUnban(_) => 12,
+    }
+}
+
+/// The number of a reply in `LocalReply { oneof reply { LocalInitDone init_done = 1; LocalState state = 2;
+/// Ack ack = 3; Notice notice = 4; LocalStatusReply status = 5; LocalJoinStarted join_started = 6;
+/// SpokePrepared spoke_prepared = 7; SpokePendingState spoke_pending_state = 8;
+/// DefenseStatusReply defense_status = 9; DefenseBansReply defense_bans = 10;
+/// DefenseBanReply defense_ban = 11; DefenseUnbanReply defense_unban = 12; } }`.
+fn local_reply_number(reply: &wire::local_reply::Reply) -> u32 {
+    use hopak_proto::wire::local_reply::Reply;
+
+    match reply {
+        Reply::InitDone(_) => 1,
+        Reply::State(_) => 2,
+        Reply::Ack(_) => 3,
+        Reply::Notice(_) => 4,
+        Reply::Status(_) => 5,
+        Reply::JoinStarted(_) => 6,
+        Reply::SpokePrepared(_) => 7,
+        Reply::SpokePendingState(_) => 8,
+        Reply::DefenseStatus(_) => 9,
+        Reply::DefenseBans(_) => 10,
+        Reply::DefenseBan(_) => 11,
+        Reply::DefenseUnban(_) => 12,
+    }
+}
+
+/// `LocalRequest { oneof req { ...; DefenseStatus defense_status = 9; DefenseBans defense_bans = 10;
+/// DefenseBan defense_ban = 11; DefenseUnban defense_unban = 12; } }` and
+/// `LocalReply { oneof reply { ...; DefenseStatusReply defense_status = 9;
+/// DefenseBansReply defense_bans = 10; DefenseBanReply defense_ban = 11;
+/// DefenseUnbanReply defense_unban = 12; } }` (`designs/udp-port-defense-firewall.md` section 3.3).
+#[test]
+fn the_defense_messages_of_the_local_socket_have_the_layout_of_defense_design() {
+    use hopak_proto::wire::local_reply::Reply;
+    use hopak_proto::wire::local_request::Req;
+
+    let status_req = wire::DefenseStatus {};
+    check(&status_req, &[]);
+    let variant = Req::DefenseStatus(status_req);
+    assert_eq!(local_request_number(&variant), 9);
+    check(&wire::LocalRequest::from(variant), &delimited(9, &[]));
+
+    let list_req = wire::DefenseBans { limit: 101_u32 };
+    let body = varint(1, 101);
+    check(&list_req, &body);
+    let variant = Req::DefenseBans(list_req);
+    assert_eq!(local_request_number(&variant), 10);
+    check(&wire::LocalRequest::from(variant), &delimited(10, &body));
+
+    let manual_ban_req = wire::DefenseBan {
+        target: String::from("f1"),
+        ttl_s: WIDE + 2,
+    };
+    let body = [delimited(1, b"f1"), varint(2, WIDE + 2)].concat();
+    check(&manual_ban_req, &body);
+    let variant = Req::DefenseBan(manual_ban_req);
+    assert_eq!(local_request_number(&variant), 11);
+    check(&wire::LocalRequest::from(variant), &delimited(11, &body));
+
+    let unban_req = wire::DefenseUnban {
+        target: String::from("f1"),
+    };
+    let body = delimited(1, b"f1");
+    check(&unban_req, &body);
+    let variant = Req::DefenseUnban(unban_req);
+    assert_eq!(local_request_number(&variant), 12);
+    check(&wire::LocalRequest::from(variant), &delimited(12, &body));
+
+    let status_reply = wire::DefenseStatusReply {
+        json: String::from("f1"),
+    };
+    let body = delimited(1, b"f1");
+    check(&status_reply, &body);
+    let variant = Reply::DefenseStatus(status_reply);
+    assert_eq!(local_reply_number(&variant), 9);
+    check(&wire::LocalReply::from(variant), &delimited(9, &body));
+
+    let entry = wire::DefenseBanEntry {
+        key: String::from("f1"),
+        origin: String::from("f2"),
+        remaining_s: WIDE + 3,
+        strikes: 104_u32,
+        hits: WIDE + 5,
+        scope: String::from("f6"),
+    };
+    let entry_bytes = [
+        delimited(1, b"f1"),
+        delimited(2, b"f2"),
+        varint(3, WIDE + 3),
+        varint(4, 104),
+        varint(5, WIDE + 5),
+        delimited(6, b"f6"),
+    ]
+    .concat();
+    check(&entry, &entry_bytes);
+
+    let page_reply = wire::DefenseBansReply {
+        bans: vec![entry.clone(), entry],
+        total: 102_u32,
+    };
+    let body = [
+        delimited(1, &entry_bytes),
+        delimited(1, &entry_bytes),
+        varint(2, 102),
+    ]
+    .concat();
+    check(&page_reply, &body);
+    let variant = Reply::DefenseBans(page_reply);
+    assert_eq!(local_reply_number(&variant), 10);
+    check(&wire::LocalReply::from(variant), &delimited(10, &body));
+
+    let installed_reply = wire::DefenseBanReply {
+        target: String::from("f1"),
+        ttl_s: WIDE + 2,
+    };
+    let body = [delimited(1, b"f1"), varint(2, WIDE + 2)].concat();
+    check(&installed_reply, &body);
+    let variant = Reply::DefenseBan(installed_reply);
+    assert_eq!(local_reply_number(&variant), 11);
+    check(&wire::LocalReply::from(variant), &delimited(11, &body));
+
+    let removed_reply = wire::DefenseUnbanReply {
+        target: String::from("f1"),
+        removed: true,
+    };
+    let body = [delimited(1, b"f1"), varint(2, 1)].concat();
+    check(&removed_reply, &body);
+    let variant = Reply::DefenseUnban(removed_reply);
+    assert_eq!(local_reply_number(&variant), 12);
+    check(&wire::LocalReply::from(variant), &delimited(12, &body));
+}
+
+#[test]
+fn every_existing_local_request_and_reply_keeps_its_wire_field_number() {
+    use hopak_proto::wire::local_reply::Reply;
+    use hopak_proto::wire::local_request::Req;
+
+    let (signed_obj, signed_bytes) = signed(1);
+    let init = wire::LocalInit {
+        mesh_id: vec![1; 32],
+        node_id: 102_u32,
+        authority_pub: vec![3; 33],
+    };
+    let init_bytes = [delimited(1, &[1; 32]), varint(2, 102), delimited(3, &[3; 33])].concat();
+    let spoke_psk = wire::SpokePsk {
+        node_id: 101_u32,
+        psk: vec![2; 32],
+    };
+    let spoke_psk_bytes = [varint(1, 101), delimited(2, &[2; 32])].concat();
+    let requests: [(Req, Vec<u8>); 5] = [
+        (Req::Init(init), init_bytes),
+        (Req::Fetch(wire::LocalFetch {}), Vec::new()),
+        (
+            Req::SubmitRoster(wire::SubmitRoster {
+                roster: Some(signed_obj.clone()),
+            }),
+            delimited(1, &signed_bytes),
+        ),
+        (Req::SpokePsk(spoke_psk), spoke_psk_bytes),
+        (Req::Status(wire::LocalStatus {}), Vec::new()),
+    ];
+    let mut req_numbers = Vec::new();
+    for (req, body) in requests {
+        let number = local_request_number(&req);
+        req_numbers.push(number);
+        check(&wire::LocalRequest::from(req), &delimited(number, &body));
+    }
+    assert_eq!(req_numbers, [1, 2, 3, 4, 5]);
+
+    let init_done = wire::LocalInitDone {
+        identity_pub: vec![1; 33],
+        record: Some(signed_obj),
+    };
+    let init_done_bytes = [delimited(1, &[1; 33]), delimited(2, &signed_bytes)].concat();
+    let state = wire::LocalState {
+        mesh_id: vec![1; 32],
+        node_id: 102_u32,
+        update: None,
+    };
+    let state_bytes = [delimited(1, &[1; 32]), varint(2, 102)].concat();
+    let ack = wire::Ack {
+        stored: Some(wire::ack::Stored::RosterSerial(WIDE + 1)),
+    };
+    let notice = wire::Notice {
+        code: 101_u32,
+        retry_after_s: 102_u32,
+        text: String::from("f3"),
+    };
+    let notice_bytes = [varint(1, 101), varint(2, 102), delimited(3, b"f3")].concat();
+    let status = wire::LocalStatusReply {
+        json: String::from("f1"),
+    };
+    let replies: [(Reply, Vec<u8>); 5] = [
+        (Reply::InitDone(init_done), init_done_bytes),
+        (Reply::State(state), state_bytes),
+        (Reply::Ack(ack), varint(1, WIDE + 1)),
+        (Reply::Notice(notice), notice_bytes),
+        (Reply::Status(status), delimited(1, b"f1")),
+    ];
+    let mut reply_numbers = Vec::new();
+    for (reply, body) in replies {
+        let number = local_reply_number(&reply);
+        reply_numbers.push(number);
+        check(&wire::LocalReply::from(reply), &delimited(number, &body));
+    }
+    assert_eq!(reply_numbers, [1, 2, 3, 4, 5]);
+}
+
 /// `Probe { fixed64 txid = 1; fixed64 round = 2; uint32 step = 3 }`,
 /// `ProbeAck { fixed64 txid = 1; bytes observed_ip = 2; uint32 observed_port = 3 }`,
 /// `Commit { fixed64 txid = 1 }`, `CommitAck { fixed64 txid = 1 }` and

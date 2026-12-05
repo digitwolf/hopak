@@ -927,16 +927,25 @@ proptest! {
         body in common::bytes(400),
         inner in common::bytes(80),
     ) {
-        // Fields 6, 7 and 8 of either message (the join request and its answer, a device to prepare and
-        // its commitment, a look at it and its state: DESIGN.md section 13.6) around arbitrary bytes, and
-        // bytes that are anything at all.
+        // Fields 6 to 12 of either message (join, prepare, pending, and UDP port defense requests and
+        // replies: DESIGN.md section 13.6 and `designs/udp-port-defense-firewall.md` section 3.3) around
+        // arbitrary bytes, and bytes that are anything at all.
         let wrapped = |tag: u8| {
             let mut bytes = vec![tag, u8::try_from(inner.len()).expect("short")];
             bytes.extend(&inner);
             bytes
         };
-        let (join, prepare, pending) = (wrapped(0x32), wrapped(0x3A), wrapped(0x42));
-        for bytes in [&body, &join, &prepare, &pending] {
+        let cases = [
+            body,
+            wrapped(0x32),
+            wrapped(0x3A),
+            wrapped(0x42),
+            wrapped(0x4A),
+            wrapped(0x52),
+            wrapped(0x5A),
+            wrapped(0x62),
+        ];
+        for bytes in &cases {
             if let Ok(request) = wire::LocalRequest::decode(bytes.as_slice()) {
                 let again = wire::LocalRequest::decode(request.encode_to_vec().as_slice()).ok();
                 prop_assert_eq!(again, Some(request));
