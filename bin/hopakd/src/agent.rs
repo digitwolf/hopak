@@ -2303,6 +2303,9 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             }
             // The token is wiped when the request is dropped, whatever the answer.
             Some(Req::Join(join)) => self.join(join).await,
+            Some(Req::DefenseStatus(_) | Req::DefenseBans(_) | Req::DefenseBan(_) | Req::DefenseUnban(_)) => {
+                notice("UDP port defense is not yet enabled")
+            }
             None => notice("the agent knows no such request"),
         };
         self.metrics.since(Step::LocalRequest, started);
