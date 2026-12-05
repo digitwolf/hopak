@@ -14,9 +14,14 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use hopak_core::{BackendKind, CertMode, CongestionKind, PqKem, PqSig, SupportedProtocols};
+use hopak_core::defense::{DefenseMode, NotrackPolicy};
+use hopak_core::{BackendKind, CertMode, CongestionKind, IpNet, PqKem, PqSig, SupportedProtocols};
 use hopak_host::{LinkMonitor, Nft, Resolvectl};
 use hopak_proto::chain;
+use hopakd::defense::{
+    DefenseOverrides, MAX_BAN_THRESHOLD, MAX_BAN_TTL_S, MAX_FLOOD_SOURCES, MIN_BAN_THRESHOLD, MIN_BAN_TTL_S,
+    MIN_FLOOD_SOURCES, NetlinkDefenseBackend, parse_cidr,
+};
 use hopakd::record::Ports;
 use hopakd::{
     Agent, AgentConfig, AgentError, AgentFiles, Devices, NetlinkPinDriver, Notifier, StateDir,
@@ -101,6 +106,36 @@ struct Args {
     /// Path to DER-encoded participant certificate signed by Owner Root CA (`--cert-mode owner-ca`).
     #[arg(long, value_name = "PATH")]
     participant_cert: Option<PathBuf>,
+    /// Adaptive UDP port defense posture: `enforce` (default), `monitor`, or `off`.
+    /// Overrides `defense` in `<state_dir>/settings`.
+    #[arg(long, value_name = "MODE")]
+    defense: Option<DefenseMode>,
+    /// Per-port symmetric `notrack` policy: `auto` (default), `always`, or `never`.
+    /// Overrides `defense_notrack` in `<state_dir>/settings`.
+    #[arg(long, value_name = "POLICY")]
+    defense_notrack: Option<NotrackPolicy>,
+    /// Whether to include RFC 1918 LAN prefixes in the non-bannable defense allowlist (`true` or `false`).
+    /// Overrides `defense_allow_lan` in `<state_dir>/settings`.
+    #[arg(long, value_name = "BOOL")]
+    defense_allow_lan: Option<bool>,
+    /// Repeatable IPv4/IPv6 CIDR prefix added to the non-bannable defense allowlist.
+    #[arg(long, value_name = "CIDR", value_parser = parse_cidr)]
+    defense_allow: Vec<IpNet>,
+    /// Initial strike auto-ban TTL in seconds (`15..=3600`, default `60`).
+    /// Overrides `defense_ban_ttl_s` in `<state_dir>/settings`.
+    #[arg(
+        long,
+        alias = "defense-ban-ttl-s",
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u32).range(i64::from(MIN_BAN_TTL_S)..=i64::from(MAX_BAN_TTL_S))
+    )]
+    defense_ban_ttl: Option<u32>,
+    /// Score threshold triggering an automatic ban (`10..=1000`, default `30`).
+    #[arg(long, value_name = "SCORE", value_parser = defense_threshold())]
+    defense_ban_threshold: Option<u32>,
+    /// Unique unknown offending sources in 5 s triggering Flood Mode (`16..=4096`, default `128`).
+    #[arg(long, value_name = "COUNT", value_parser = defense_flood_sources())]
+    defense_flood_sources: Option<u32>,
     /// The uid the local socket serves: root's, 0. Only tests set another.
     #[arg(long, value_name = "UID", default_value_t = 0, hide = true)]
     cli_uid: u32,
@@ -112,6 +147,16 @@ struct Args {
 /// A UDP port: 1 to 65535.
 fn port() -> clap::builder::RangedI64ValueParser<u16> {
     clap::value_parser!(u16).range(1..)
+}
+
+/// Validated defense ban score threshold (`10..=1000`).
+fn defense_threshold() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(i64::from(MIN_BAN_THRESHOLD)..=i64::from(MAX_BAN_THRESHOLD))
+}
+
+/// Validated defense Flood Mode unique-source threshold (`16..=4096`).
+fn defense_flood_sources() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(i64::from(MIN_FLOOD_SOURCES)..=i64::from(MAX_FLOOD_SOURCES))
 }
 
 fn main() -> ExitCode {
@@ -141,6 +186,15 @@ fn main() -> ExitCode {
         congestion: args.quic_congestion,
         owner_ca_cert: args.owner_ca_cert,
         participant_cert: args.participant_cert,
+        defense: DefenseOverrides {
+            mode: args.defense,
+            notrack: args.defense_notrack,
+            allow_lan: args.defense_allow_lan,
+            allow: args.defense_allow,
+            ban_ttl_s: args.defense_ban_ttl,
+            ban_threshold: args.defense_ban_threshold,
+            flood_sources: args.defense_flood_sources,
+        },
     };
     let state_handle = StateDir::new(&state_dir);
     // Files and persistent settings are read before the runtime serves anything.
@@ -236,7 +290,8 @@ async fn run(
     let devices = Devices::open_with(host.nft, &StateDir::new(&config.state_dir), &tunnel)?;
     let agent = Agent::new(files, &config, Some(devices))
         .with_tunnel_settings(tunnel)
-        .with_pin_driver(NetlinkPinDriver::new());
+        .with_pin_driver(NetlinkPinDriver::new())
+        .with_defense_backend(NetlinkDefenseBackend::new());
     let mut agent = match LinkMonitor::connect(agent.address_plan()) {
         Ok((monitor, connection)) => agent.with_link_monitor(monitor, tokio::spawn(connection)),
         Err(error) => {

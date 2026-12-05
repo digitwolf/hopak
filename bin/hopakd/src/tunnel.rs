@@ -10,11 +10,13 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use hopak_core::defense::DefenseSettingError;
 use hopak_core::{
     BackendKind, CertMode, CongestionKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT, PqKem, PqSig,
     SupportedProtocols, TunnelSettingError,
 };
 
+use crate::defense::{DefenseOverrides, DefenseSettings, parse_allow_list, resolve_defense_settings};
 use crate::error::StateError;
 use crate::files::{self, Bounded};
 use crate::state::StateDir;
@@ -73,6 +75,8 @@ pub struct TunnelSettings {
     pub owner_ca_cert_der: Option<Vec<u8>>,
     /// DER-encoded participant leaf certificate signed by the Owner Root CA (`owner-ca` mode).
     pub participant_cert_der: Option<Vec<u8>>,
+    /// Adaptive UDP port defense firewall settings (`designs/udp-port-defense-firewall.md` §3.3).
+    pub defense: DefenseSettings,
 }
 
 impl Default for TunnelSettings {
@@ -89,6 +93,7 @@ impl Default for TunnelSettings {
             congestion: CongestionKind::Unconstrained,
             owner_ca_cert_der: None,
             participant_cert_der: None,
+            defense: DefenseSettings::default(),
         }
     }
 }
@@ -118,6 +123,8 @@ pub struct TunnelOverrides {
     pub owner_ca_cert: Option<PathBuf>,
     /// Path to this node's DER-encoded participant certificate (`owner-ca` mode).
     pub participant_cert: Option<PathBuf>,
+    /// Overrides for adaptive UDP port defense settings.
+    pub defense: DefenseOverrides,
 }
 
 impl TunnelSettings {
@@ -156,9 +163,19 @@ impl TunnelSettings {
     pub fn resolve(dir: &StateDir, cli: &TunnelOverrides) -> Result<Self, StateError> {
         let settings_path = dir.root().join(SETTINGS_FILE);
         let from_disk = load_overrides_file(&settings_path)?;
+        let defense = resolve_defense_settings(&from_disk.defense, &cli.defense).map_err(|err| {
+            StateError::SettingsSyntax {
+                path: settings_path.clone(),
+                line: 0,
+                detail: err.to_string(),
+            }
+        })?;
         let merged = merge_overrides(from_disk, cli);
 
-        let mut out = Self::default();
+        let mut out = Self {
+            defense,
+            ..Self::default()
+        };
         apply_merged_overrides(&mut out, &merged, &settings_path)?;
         validate_backends_and_protocols(&out, &settings_path)?;
         load_owner_ca_material(&mut out, &merged, &settings_path)?;
@@ -182,6 +199,16 @@ impl TunnelSettings {
             let _infallible = writeln!(text, "owner_ca_cert = {}", ca.display());
             let _infallible = writeln!(text, "participant_cert = {}", leaf.display());
         }
+        let _infallible = writeln!(text, "defense = {}", self.defense.mode);
+        let _infallible = writeln!(text, "defense_notrack = {}", self.defense.notrack);
+        let _infallible = writeln!(text, "defense_allow_lan = {}", self.defense.allow_lan);
+        if !self.defense.allow.is_empty() {
+            let joined: Vec<String> = self.defense.allow.iter().map(ToString::to_string).collect();
+            let _infallible = writeln!(text, "defense_allow = {}", joined.join(", "));
+        }
+        let _infallible = writeln!(text, "defense_ban_ttl_s = {}", self.defense.ban_ttl_s);
+        let _infallible = writeln!(text, "defense_ban_threshold = {}", self.defense.ban_threshold);
+        let _infallible = writeln!(text, "defense_flood_sources = {}", self.defense.flood_sources);
         text
     }
 
@@ -214,6 +241,7 @@ fn merge_overrides(base: TunnelOverrides, high: &TunnelOverrides) -> TunnelOverr
         congestion: high.congestion.or(base.congestion),
         owner_ca_cert: high.owner_ca_cert.clone().or(base.owner_ca_cert),
         participant_cert: high.participant_cert.clone().or(base.participant_cert),
+        defense: high.defense.clone(),
     }
 }
 
@@ -401,22 +429,8 @@ fn parse_overrides_text(path: &Path, text: &str) -> Result<TunnelOverrides, Stat
             "backend" => out.backend = Some(val.parse().map_err(bad)?),
             "gw_backend" => out.gw_backend = Some(val.parse().map_err(bad)?),
             "protocols" => out.protocols = Some(val.parse().map_err(bad)?),
-            "quic_port" => {
-                let port: u16 = val.parse().map_err(|_err| StateError::SettingsSyntax {
-                    path: path.to_owned(),
-                    line: line_no,
-                    detail: format!("invalid quic_port `{val}`"),
-                })?;
-                out.quic_port = Some(port);
-            }
-            "gw_quic_port" => {
-                let port: u16 = val.parse().map_err(|_err| StateError::SettingsSyntax {
-                    path: path.to_owned(),
-                    line: line_no,
-                    detail: format!("invalid gw_quic_port `{val}`"),
-                })?;
-                out.gw_quic_port = Some(port);
-            }
+            "quic_port" => out.quic_port = Some(parse_u16_setting(path, line_no, "quic_port", val)?),
+            "gw_quic_port" => out.gw_quic_port = Some(parse_u16_setting(path, line_no, "gw_quic_port", val)?),
             "cert_mode" => out.cert_mode = Some(val.parse().map_err(bad)?),
             "pq_kem" => out.pq_kem = Some(val.parse().map_err(bad)?),
             "pq_sig" => out.pq_sig = Some(val.parse().map_err(bad)?),
@@ -424,15 +438,72 @@ fn parse_overrides_text(path: &Path, text: &str) -> Result<TunnelOverrides, Stat
             "owner_ca_cert" => out.owner_ca_cert = Some(PathBuf::from(val)),
             "participant_cert" => out.participant_cert = Some(PathBuf::from(val)),
             other => {
-                return Err(StateError::SettingsSyntax {
-                    path: path.to_owned(),
-                    line: line_no,
-                    detail: format!("unknown setting key `{other}`"),
-                });
+                if !parse_defense_key(path, line_no, other, val, &mut out.defense)? {
+                    return Err(StateError::SettingsSyntax {
+                        path: path.to_owned(),
+                        line: line_no,
+                        detail: format!("unknown setting key `{other}`"),
+                    });
+                }
             }
         }
     }
     Ok(out)
+}
+
+fn parse_u16_setting(path: &Path, line: usize, key: &str, val: &str) -> Result<u16, StateError> {
+    val.parse().map_err(|_err| StateError::SettingsSyntax {
+        path: path.to_owned(),
+        line,
+        detail: format!("invalid {key} `{val}`"),
+    })
+}
+
+fn parse_u32_setting(path: &Path, line: usize, key: &str, val: &str) -> Result<u32, StateError> {
+    val.parse().map_err(|_err| StateError::SettingsSyntax {
+        path: path.to_owned(),
+        line,
+        detail: format!("invalid {key} `{val}`"),
+    })
+}
+
+fn parse_defense_key(
+    path: &Path,
+    line: usize,
+    key: &str,
+    val: &str,
+    out: &mut DefenseOverrides,
+) -> Result<bool, StateError> {
+    let bad_defense = |err: DefenseSettingError| StateError::SettingsSyntax {
+        path: path.to_owned(),
+        line,
+        detail: err.to_string(),
+    };
+    match key {
+        "defense" => out.mode = Some(val.parse().map_err(bad_defense)?),
+        "defense_notrack" => out.notrack = Some(val.parse().map_err(bad_defense)?),
+        "defense_allow_lan" => {
+            let allow_lan: bool = val.parse().map_err(|_err| StateError::SettingsSyntax {
+                path: path.to_owned(),
+                line,
+                detail: format!("invalid defense_allow_lan `{val}` (expected true or false)"),
+            })?;
+            out.allow_lan = Some(allow_lan);
+        }
+        "defense_allow" => {
+            let parsed = parse_allow_list(val).map_err(|err| StateError::SettingsSyntax {
+                path: path.to_owned(),
+                line,
+                detail: err.to_string(),
+            })?;
+            out.allow.extend(parsed);
+        }
+        "defense_ban_ttl_s" => out.ban_ttl_s = Some(parse_u32_setting(path, line, key, val)?),
+        "defense_ban_threshold" => out.ban_threshold = Some(parse_u32_setting(path, line, key, val)?),
+        "defense_flood_sources" => out.flood_sources = Some(parse_u32_setting(path, line, key, val)?),
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn read_cert_der(path: &Path) -> Result<Vec<u8>, StateError> {
@@ -491,6 +562,7 @@ mod tests {
                 congestion: CongestionKind::Bbr,
                 owner_ca_cert_der: None,
                 participant_cert_der: None,
+                defense: DefenseSettings::default(),
             };
             custom.store(&dir, None).expect("store");
 
@@ -545,5 +617,64 @@ mod tests {
             };
             let _err = TunnelSettings::resolve(&dir, &disabled).unwrap_err();
         }
+    }
+
+    #[test]
+    fn defense_settings_roundtrip_cli_override_and_validation() {
+        use hopak_core::defense::{DefenseMode, NotrackPolicy};
+
+        use crate::defense::parse_cidr;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = StateDir::new(tmp.path());
+        dir.ensure().expect("ensure dir");
+
+        let custom = TunnelSettings {
+            defense: DefenseSettings {
+                mode: DefenseMode::Monitor,
+                notrack: NotrackPolicy::Always,
+                allow_lan: false,
+                allow: vec![
+                    parse_cidr("192.0.2.0/24").expect("cidr"),
+                    parse_cidr("2001:db8::/32").expect("cidr6"),
+                ],
+                ban_ttl_s: 120,
+                ban_threshold: 45,
+                flood_sources: 256,
+            },
+            ..TunnelSettings::default()
+        };
+        custom.store(&dir, None).expect("store settings");
+
+        let loaded = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).expect("reload settings");
+        assert_eq!(loaded.defense, custom.defense);
+
+        let cli = TunnelOverrides {
+            defense: DefenseOverrides {
+                mode: Some(DefenseMode::Off),
+                notrack: Some(NotrackPolicy::Never),
+                allow_lan: Some(true),
+                allow: vec![parse_cidr("198.51.100.0/24").expect("cidr")],
+                ban_ttl_s: Some(90),
+                ..DefenseOverrides::default()
+            },
+            ..TunnelOverrides::default()
+        };
+        let merged = TunnelSettings::resolve(&dir, &cli).expect("cli override");
+        assert_eq!(merged.defense.mode, DefenseMode::Off);
+        assert_eq!(merged.defense.notrack, NotrackPolicy::Never);
+        assert!(merged.defense.allow_lan);
+        assert_eq!(merged.defense.ban_ttl_s, 90);
+        assert_eq!(merged.defense.allow.len(), 3);
+
+        // Out-of-range TTL fails validation cleanly without panicking.
+        let bad_ttl = TunnelOverrides {
+            defense: DefenseOverrides {
+                ban_ttl_s: Some(5),
+                ..DefenseOverrides::default()
+            },
+            ..TunnelOverrides::default()
+        };
+        let _err = TunnelSettings::resolve(&dir, &bad_ttl).unwrap_err();
     }
 }

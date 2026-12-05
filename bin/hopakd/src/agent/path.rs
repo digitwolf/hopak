@@ -5,18 +5,19 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-use hopak_core::path::{Action, Event, LocalAddr, LocalNet, OwnPath, PathConfig};
-use hopak_core::{Netmap, PeerKind, Seed};
+use hopak_core::path::{Action, Event, LocalAddr, LocalNet, OwnPath, PathConfig, PathState};
+use hopak_core::{DeviceId, Netmap, PeerKind, Seed};
 use hopak_proto::{Endpoint, Host, InBand, NodeId, WgPublicKey, chain};
 use tokio::time::Instant;
 
 use super::Agent;
 use crate::control::{Connector, mono};
+use crate::defense::DefenseBackend;
 use crate::path::{PIN_TTL, PathEvent, PinDriver, RESOLVE_TIMEOUT};
 use crate::peers::PeerNet;
 use crate::status::{PathPeerView, PathsView};
 
-impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
+impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F> {
     /// Reseeds the path manager from `self.random` and `self.wall` before the driver starts.
     pub(super) fn path_reseed(&mut self) {
         let mut bytes = [0_u8; Seed::LEN];
@@ -83,9 +84,12 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
     /// `CommitAck`) by feeding it into the path manager and executing the returned actions in order.
     pub(super) async fn path_on_in_band(&mut self, from: NodeId, msg: InBand) {
         self.path.active = true;
+        self.defense_on_path_in_band(from, &msg).await;
+        let prev_states: Vec<(NodeId, PathState)> = self.path.manager.states().collect();
         let now = mono(self.origin, Instant::now());
         let actions = self.path.manager.step(now, Event::InBand { from, msg });
         self.path_execute(actions).await;
+        self.defense_reconcile_probe_states(&prev_states).await;
     }
 
     /// Handles a background [`PathEvent`] (network change or completed hostname lookup).
@@ -169,9 +173,14 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             (None, Some(given)) => given.borrow().clone(),
             (None, None) => Vec::new(),
         };
+        let mesh_port = self.active_mesh_port();
+        self.defense_observe_stats(DeviceId::Mesh, mesh_port, &stats)
+            .await;
+        let prev_states: Vec<(NodeId, PathState)> = self.path.manager.states().collect();
         let at = mono(self.origin, now);
         let actions = self.path.manager.step(at, Event::Tick(stats));
         self.path_execute(actions).await;
+        self.defense_reconcile_probe_states(&prev_states).await;
     }
 
     /// Executes `actions` returned by one `PathManager::step` in strict order (DESIGN.md section 12.2).

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV6};
 use std::path::Path;
 
+use hopak_core::defense::{DefenseMode, NotrackPolicy};
 use hopak_core::dns::Zone;
 use hopak_core::path::PathState;
 use hopak_core::{DeviceId, Netmap, NetmapError, Peer, PeerKind, PeerStats, WgError};
@@ -19,7 +20,7 @@ use crate::cache::Generation;
 use crate::endpoints::first_endpoint;
 use crate::freshness;
 use crate::join::{Bootstrap, EnrolmentView, KeyInUse};
-use crate::metrics::Metrics;
+use crate::metrics::{DefenseMetrics, DefensePortRole, Metrics};
 use crate::path::{path_state_detail, path_state_label, path_state_relay, path_state_round};
 use crate::prepare::PreparedView;
 use crate::record::Ports;
@@ -97,6 +98,32 @@ pub(crate) struct View<'a> {
     pub(crate) dns: DnsView<'a>,
     /// The active mesh tunnel backend and PQC certificate mode.
     pub(crate) tunnel: &'a TunnelSettings,
+    /// Aggregate adaptive UDP port defense telemetry (never exposes raw source IPs).
+    pub(crate) defense: DefenseView,
+}
+
+/// Aggregate snapshot of the UDP port defense subsystem for `status --json` and `DefenseStatusReply`
+/// (`designs/udp-port-defense-firewall.md` §3.3). Never includes raw source IP addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DefenseView {
+    /// Enforcement posture (`enforce`, `monitor`, or `off`).
+    pub(crate) mode: DefenseMode,
+    /// Configured `notrack` policy (`auto`, `always`, or `never`).
+    pub(crate) notrack: NotrackPolicy,
+    /// Active tunnel ports currently placed in `@defense_notrack_ports`.
+    pub(crate) notrack_effective: Vec<u16>,
+    /// Whether `nfnetlink_log` group 88 telemetry is active.
+    pub(crate) nflog_active: bool,
+    /// Whether RFC 1918 LAN prefixes are included in the allowlist.
+    pub(crate) allow_lan: bool,
+    /// Protected local UDP ports currently armed in Flood Mode.
+    pub(crate) flood_ports: Vec<u16>,
+    /// Active Tier-1 confirmed peer `(ip, port)` endpoints in `@known_peer_ep_*`.
+    pub(crate) known_peer_endpoints: usize,
+    /// Active Tier-2 known peer IP immunity entries in `@known_peer_*`.
+    pub(crate) known_peer_ips: usize,
+    /// Closed-label defense counts and stage totals.
+    pub(crate) metrics: DefenseMetrics,
 }
 
 /// What the status shows of the forwarding flags (DESIGN.md sections 6.7 and 9.2).
@@ -498,8 +525,66 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "congestion": view.tunnel.congestion.as_str(),
             "owner_ca_configured": view.tunnel.owner_ca_configured(),
         },
+        "defense": defense_json(&view.defense),
         "metrics": view.metrics.to_json(),
         "now": view.now.as_secs(),
+    })
+}
+
+/// Renders the aggregate `"defense"` section shared by `status --json` and `DefenseStatusReply`.
+///
+/// Strictly contains aggregate counts, modes, and port lists — never raw banned IP addresses
+/// (`designs/udp-port-defense-firewall.md` §3.3).
+pub(crate) fn defense_json(view: &DefenseView) -> Value {
+    let m = &view.metrics;
+    let total_drops = m.drops.total();
+    json!({
+        "mode": view.mode.as_str(),
+        "notrack": view.notrack.as_str(),
+        "notrack_effective": view.notrack_effective,
+        "nflog_active": view.nflog_active,
+        "allow_lan": view.allow_lan,
+        "active_bans": m.active_bans_total(),
+        "active_bans_v4": m.active_bans_v4,
+        "active_bans_v6": m.active_bans_v6,
+        "active_bans_v6_net": m.active_bans_v6_net,
+        "flood_ports": view.flood_ports,
+        "tracked_sources": m.tracked_sources,
+        "known_peer_endpoints": view.known_peer_endpoints,
+        "known_peer_ips": view.known_peer_ips,
+        "total_drops": total_drops,
+        "dropped_total": total_drops,
+        "bans_issued": m.bans_issued,
+        "bans_evicted": m.bans_evicted,
+        "bans_expired": m.bans_expired,
+        "telemetry_dropped": m.telemetry_dropped,
+        "fast_drop_total": m.drops.fast_drop,
+        "drops_by_stage": {
+            "ban_v4": m.drops.ban_v4,
+            "ban_v6": m.drops.ban_v6,
+            "ban_v6_net": m.drops.ban_v6_net,
+            "autoban_v4": m.drops.autoban_v4,
+            "autoban_v6": m.drops.autoban_v6,
+            "autoban_v6_net": m.drops.autoban_v6_net,
+            "soft_cap": m.drops.soft_cap,
+            "flood_cap": m.drops.flood_cap,
+            "fast_drop": m.drops.fast_drop,
+        },
+        "rejects_by_reason": {
+            "size": m.rejects.size,
+            "bad_tag": m.rejects.bad_tag,
+            "replay": m.rejects.replay,
+            "malformed_initial": m.rejects.malformed_initial,
+            "unknown_peer": m.rejects.unknown_peer,
+            "kernel_autoban": m.rejects.kernel_autoban,
+            "kernel_global_cap": m.rejects.kernel_global_cap,
+        },
+        "flood_port_roles": {
+            "mesh_wg": u8::from(m.flood_roles.is_armed(DefensePortRole::MeshWg)),
+            "gw_wg": u8::from(m.flood_roles.is_armed(DefensePortRole::GwWg)),
+            "mesh_quic": u8::from(m.flood_roles.is_armed(DefensePortRole::MeshQuic)),
+            "gw_quic": u8::from(m.flood_roles.is_armed(DefensePortRole::GwQuic)),
+        },
     })
 }
 

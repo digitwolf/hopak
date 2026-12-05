@@ -97,6 +97,7 @@ mod upstream;
 
 pub mod cache;
 pub mod control;
+pub mod defense;
 pub mod freshness;
 pub mod listen;
 pub mod local;
@@ -110,6 +111,10 @@ pub mod text;
 pub use agent::{Agent, AgentConfig, AgentFiles, CacheStatus, WallClock, wall_now};
 pub use control::{Connector, ControlTarget, TcpConnector};
 pub use coord::LinkError;
+pub use defense::{
+    DefenseBackend, DefenseConfigError, DefenseOverrides, DefenseRuntime, DefenseSettings, ManualBanRefusal,
+    NetlinkDefenseBackend, NoopDefenseBackend,
+};
 pub use devices::{Applied, Devices, Took};
 pub use error::{AgentError, CacheError, JoinError, LocalError, PrepareRefusal, PskError, StateError};
 pub use files::{DIR_MODE, FILE_MODE};

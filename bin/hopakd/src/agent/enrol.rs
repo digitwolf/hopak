@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use super::{Agent, Anchored, Upstream, lists_member};
 use crate::control::Connector;
+use crate::defense::DefenseBackend;
 use crate::error::JoinError;
 use crate::join::{self, Enrolment, Expiry, InviteKeys, KeyInUse, Next};
 use crate::listen::notice;
@@ -21,7 +22,7 @@ use crate::record;
 use crate::state::{JoinAnchor, JoinProgress, NodeKeys};
 use crate::upstream::{self, RemoteTarget};
 
-impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
+impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F> {
     /// `LocalJoin` (DESIGN.md sections 3.4 and 13.6, decision-log row 106): checks the token, makes the
     /// node's keys, writes them and the join file, and starts the enrolment. The answer is
     /// `LocalJoinStarted` with the new identity key, or a `Notice` of code 0 that holds nothing of the

@@ -37,6 +37,7 @@ use tokio::time::Instant;
 
 use super::{Agent, Hpk0, Origin, RETRY_AFTER_FAILURE};
 use crate::control::{Connector, mono};
+use crate::defense::DefenseBackend;
 use crate::error::SyncError;
 use crate::handover::{self, Holder};
 use crate::path::PinDriver;
@@ -246,7 +247,7 @@ fn holder_text(holder: Holder, proto: Proto) -> String {
 const UNSEEN_TCP: &str = "no listening socket in the kernel's table: one bound without listening, a \
                           connected one bound to the port, one closed since, or the table could not be read";
 
-impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
+impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F> {
     // ----- binding -----
 
     /// After every rebuild: binds or rebinds the peer sockets as the netmap and the devices now say, and
@@ -432,6 +433,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             },
             (PeerMode::Devices, None) | (PeerMode::Given, _) => None,
         };
+        if let Some(stats) = &handshakes {
+            let mesh_port = self.active_mesh_port();
+            self.defense_observe_stats(DeviceId::Mesh, mesh_port, stats).await;
+        }
         let views: Vec<PeerView> = full
             .iter()
             .map(|(node, key)| PeerView {

@@ -11,7 +11,7 @@
 //! anything longer. The durations are measured on Tokio's clock, so a simulation under paused time sees
 //! the same numbers on every run.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -51,11 +51,13 @@ pub enum Step {
     CoordinatorHello,
     /// A request on the agent's socket, but `status`: from its arrival to its answer.
     LocalRequest,
+    /// One UDP port defense kernel/cache update batch (`BanHandle`).
+    DefenseApply,
 }
 
 impl Step {
     /// Every step, in the order the document lists them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Apply,
         Self::NetmapBuild,
         Self::MeshDevice,
@@ -66,6 +68,7 @@ impl Step {
         Self::Status,
         Self::CoordinatorHello,
         Self::LocalRequest,
+        Self::DefenseApply,
     ];
 
     /// The step's name in the document and in Prometheus' text format.
@@ -81,6 +84,7 @@ impl Step {
             Self::Status => "status",
             Self::CoordinatorHello => "coordinator_hello",
             Self::LocalRequest => "local_request",
+            Self::DefenseApply => "defense_apply",
         }
     }
 
@@ -97,6 +101,7 @@ impl Step {
             Self::Status => "answer a status request",
             Self::CoordinatorHello => "round trip to the coordinator",
             Self::LocalRequest => "answer an admin command",
+            Self::DefenseApply => "apply UDP defense updates to kernel sets",
         }
     }
 
@@ -326,6 +331,282 @@ impl Metrics {
     }
 }
 
+/// Cumulative UDP port defense packet drops broken down by closed enforcement stage
+/// (`designs/udp-port-defense-firewall.md` §3.3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DefenseDropCounts {
+    /// Drops in `@udp_ban_v4` (`defense_ban_drop_v4`).
+    pub ban_v4: u64,
+    /// Drops in `@udp_ban_v6` (`defense_ban_drop_v6`).
+    pub ban_v6: u64,
+    /// Drops in `@udp_ban_v6_net` (`defense_ban_drop_v6_net`).
+    pub ban_v6_net: u64,
+    /// Auto-ban drops for IPv4 `/32` (`defense_autoban_v4`).
+    pub autoban_v4: u64,
+    /// Auto-ban drops for IPv6 `/128` (`defense_autoban_v6`).
+    pub autoban_v6: u64,
+    /// Auto-ban drops for IPv6 `/64` (`defense_autoban_v6_net`).
+    pub autoban_v6_net: u64,
+    /// Tier-2 known-peer CGNAT soft-cap drops (`defense_soft_drop`).
+    pub soft_cap: u64,
+    /// Per-port Flood Mode and global unknown-source safety ceiling drops (`defense_flood_drop_*`).
+    pub flood_cap: u64,
+    /// Userspace pre-GMAC `FastDropCache` drops in `hopak-quinn`.
+    pub fast_drop: u64,
+}
+
+impl DefenseDropCounts {
+    /// Sum of drops across all kernel and userspace defense stages.
+    #[inline]
+    pub const fn total(self) -> u64 {
+        self.ban_v4
+            .saturating_add(self.ban_v6)
+            .saturating_add(self.ban_v6_net)
+            .saturating_add(self.autoban_v4)
+            .saturating_add(self.autoban_v6)
+            .saturating_add(self.autoban_v6_net)
+            .saturating_add(self.soft_cap)
+            .saturating_add(self.flood_cap)
+            .saturating_add(self.fast_drop)
+    }
+
+    /// Closed-label stage rows for Prometheus exposition.
+    pub const fn stages(self) -> [(&'static str, u64); 9] {
+        [
+            ("ban_v4", self.ban_v4),
+            ("ban_v6", self.ban_v6),
+            ("ban_v6_net", self.ban_v6_net),
+            ("autoban_v4", self.autoban_v4),
+            ("autoban_v6", self.autoban_v6),
+            ("autoban_v6_net", self.autoban_v6_net),
+            ("soft_cap", self.soft_cap),
+            ("flood_cap", self.flood_cap),
+            ("fast_drop", self.fast_drop),
+        ]
+    }
+}
+
+/// Cumulative UDP port defense rejections broken down by closed [`hopak_core::defense::RejectReason`] label.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DefenseRejectCounts {
+    /// Framing size violations (`size`).
+    pub size: u64,
+    /// Failed outer AES-256-GMAC stealth tags (`bad_tag`).
+    pub bad_tag: u64,
+    /// Duplicate or stale sequence numbers (`replay`).
+    pub replay: u64,
+    /// Malformed QUIC Initial/Long-Header framing (`malformed_initial`).
+    pub malformed_initial: u64,
+    /// Unauthorized/revoked peer identity at mTLS (`unknown_peer`).
+    pub unknown_peer: u64,
+    /// Kernel `nflog` auto-ban notifications (`kernel_autoban`).
+    pub kernel_autoban: u64,
+    /// Kernel `nflog` per-port global safety ceiling hints (`kernel_global_cap`).
+    pub kernel_global_cap: u64,
+}
+
+impl DefenseRejectCounts {
+    /// Closed-label rejection rows for Prometheus exposition.
+    pub const fn reasons(self) -> [(&'static str, u64); 7] {
+        [
+            ("size", self.size),
+            ("bad_tag", self.bad_tag),
+            ("replay", self.replay),
+            ("malformed_initial", self.malformed_initial),
+            ("unknown_peer", self.unknown_peer),
+            ("kernel_autoban", self.kernel_autoban),
+            ("kernel_global_cap", self.kernel_global_cap),
+        ]
+    }
+}
+
+/// Closed tunnel port-role label used by `hopak_defense_flood_mode{port_role=...}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefensePortRole {
+    /// Mesh WireGuard port (`hpk0`).
+    MeshWg,
+    /// Spoke-gateway WireGuard port (`hpk-gw0`).
+    GwWg,
+    /// Mesh QUIC port (`hpk0`).
+    MeshQuic,
+    /// Spoke-gateway QUIC port (`hpk-gw0`).
+    GwQuic,
+}
+
+impl DefensePortRole {
+    /// All four closed tunnel port roles in deterministic exposition order.
+    pub const ALL: [Self; 4] = [Self::MeshWg, Self::GwWg, Self::MeshQuic, Self::GwQuic];
+
+    /// Closed Prometheus label value for this port role.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MeshWg => "mesh_wg",
+            Self::GwWg => "gw_wg",
+            Self::MeshQuic => "mesh_quic",
+            Self::GwQuic => "gw_quic",
+        }
+    }
+
+    #[inline]
+    const fn bit(self) -> u8 {
+        match self {
+            Self::MeshWg => 1 << 0,
+            Self::GwWg => 1 << 1,
+            Self::MeshQuic => 1 << 2,
+            Self::GwQuic => 1 << 3,
+        }
+    }
+}
+
+/// Bitmask of tunnel port roles currently armed in Flood Mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DefenseFloodRoles(u8);
+
+impl DefenseFloodRoles {
+    /// Returns a copy with `role` armed when `armed` is `true`, or cleared otherwise.
+    #[inline]
+    #[must_use]
+    pub const fn with_armed(self, role: DefensePortRole, armed: bool) -> Self {
+        if armed {
+            Self(self.0 | role.bit())
+        } else {
+            Self(self.0 & !role.bit())
+        }
+    }
+
+    /// Returns whether `role` is currently armed in Flood Mode.
+    #[inline]
+    pub const fn is_armed(self, role: DefensePortRole) -> bool {
+        (self.0 & role.bit()) != 0
+    }
+}
+
+/// Closed-label UDP port defense metrics snapshot (`designs/udp-port-defense-firewall.md` §3.3).
+///
+/// Strictly forbids unbounded labels: no source IP, CIDR, or peer identifier ever appears in any
+/// metric label.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DefenseMetrics {
+    /// Cumulative drops by closed enforcement stage.
+    pub drops: DefenseDropCounts,
+    /// Cumulative rejections by closed reason label.
+    pub rejects: DefenseRejectCounts,
+    /// Active IPv4 `/32` bans (`scope="v4"`).
+    pub active_bans_v4: u64,
+    /// Active IPv6 `/128` bans (`scope="v6"`).
+    pub active_bans_v6: u64,
+    /// Active IPv6 `/64` prefix bans (`scope="v6_net"`).
+    pub active_bans_v6_net: u64,
+    /// Currently tracked unknown offending source IPs.
+    pub tracked_sources: u64,
+    /// Cumulative bans issued across all scopes.
+    pub bans_issued: u64,
+    /// Cumulative bans evicted under capacity pressure.
+    pub bans_evicted: u64,
+    /// Cumulative bans expired naturally.
+    pub bans_expired: u64,
+    /// Cumulative telemetry events dropped by bounded `hopak-quinn`/`nflog` channels.
+    pub telemetry_dropped: u64,
+    /// Tunnel port roles currently armed in Flood Mode.
+    pub flood_roles: DefenseFloodRoles,
+}
+
+impl DefenseMetrics {
+    /// Total currently active bans across IPv4 `/32`, IPv6 `/128`, and IPv6 `/64` scopes.
+    #[inline]
+    pub const fn active_bans_total(self) -> u64 {
+        self.active_bans_v4
+            .saturating_add(self.active_bans_v6)
+            .saturating_add(self.active_bans_v6_net)
+    }
+
+    /// Appends all closed-label `hopak_defense_*` metrics in Prometheus text exposition format 0.0.4.
+    pub fn write_prometheus(&self, out: &mut String) {
+        let _infallible = writeln!(
+            out,
+            "# HELP hopak_defense_drops_total UDP defense packet drops by enforcement stage."
+        );
+        let _infallible = writeln!(out, "# TYPE hopak_defense_drops_total counter");
+        for (stage, count) in self.drops.stages() {
+            let _infallible = writeln!(out, "hopak_defense_drops_total{{stage=\"{stage}\"}} {count}");
+        }
+
+        let _infallible = writeln!(
+            out,
+            "# HELP hopak_defense_rejects_total UDP defense rejected packet observations by reason."
+        );
+        let _infallible = writeln!(out, "# TYPE hopak_defense_rejects_total counter");
+        for (reason, count) in self.rejects.reasons() {
+            let _infallible = writeln!(out, "hopak_defense_rejects_total{{reason=\"{reason}\"}} {count}");
+        }
+
+        let _infallible = writeln!(
+            out,
+            "# HELP hopak_defense_active_bans Currently active UDP defense bans by scope."
+        );
+        let _infallible = writeln!(out, "# TYPE hopak_defense_active_bans gauge");
+        for (scope, count) in [
+            ("v4", self.active_bans_v4),
+            ("v6", self.active_bans_v6),
+            ("v6_net", self.active_bans_v6_net),
+        ] {
+            let _infallible = writeln!(out, "hopak_defense_active_bans{{scope=\"{scope}\"}} {count}");
+        }
+
+        let _infallible = writeln!(
+            out,
+            "# HELP hopak_defense_flood_mode 1 while Flood Mode is armed on the tunnel port role."
+        );
+        let _infallible = writeln!(out, "# TYPE hopak_defense_flood_mode gauge");
+        for role in DefensePortRole::ALL {
+            let port_role = role.as_str();
+            let val = u8::from(self.flood_roles.is_armed(role));
+            let _infallible = writeln!(out, "hopak_defense_flood_mode{{port_role=\"{port_role}\"}} {val}");
+        }
+
+        let _infallible = writeln!(
+            out,
+            "# HELP hopak_defense_tracked_sources Currently tracked unknown offending UDP sources."
+        );
+        let _infallible = writeln!(out, "# TYPE hopak_defense_tracked_sources gauge");
+        let _infallible = writeln!(out, "hopak_defense_tracked_sources {}", self.tracked_sources);
+
+        let _infallible = writeln!(
+            out,
+            "# HELP hopak_defense_bans_issued_total Total UDP defense bans issued since start."
+        );
+        let _infallible = writeln!(out, "# TYPE hopak_defense_bans_issued_total counter");
+        let _infallible = writeln!(out, "hopak_defense_bans_issued_total {}", self.bans_issued);
+
+        let _infallible = writeln!(
+            out,
+            "# HELP hopak_defense_bans_evicted_total Total UDP defense bans evicted under capacity pressure."
+        );
+        let _infallible = writeln!(out, "# TYPE hopak_defense_bans_evicted_total counter");
+        let _infallible = writeln!(out, "hopak_defense_bans_evicted_total {}", self.bans_evicted);
+
+        let _infallible = writeln!(
+            out,
+            "# HELP hopak_defense_telemetry_dropped_total \
+             Defense telemetry events dropped when bounded queues filled."
+        );
+        let _infallible = writeln!(out, "# TYPE hopak_defense_telemetry_dropped_total counter");
+        let _infallible = writeln!(
+            out,
+            "hopak_defense_telemetry_dropped_total {}",
+            self.telemetry_dropped
+        );
+    }
+
+    /// Renders all closed-label `hopak_defense_*` metrics as Prometheus text.
+    pub fn to_prometheus(&self) -> String {
+        let mut out = String::with_capacity(1536);
+        self.write_prometheus(&mut out);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +693,67 @@ mod tests {
             .collect();
         for name in names {
             assert!(keys.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn defense_prometheus_metrics_use_closed_labels_only() {
+        let metrics = DefenseMetrics {
+            drops: DefenseDropCounts {
+                ban_v4: 10,
+                ban_v6: 2,
+                ban_v6_net: 3,
+                autoban_v4: 4,
+                autoban_v6: 1,
+                autoban_v6_net: 0,
+                soft_cap: 5,
+                flood_cap: 500,
+                fast_drop: 9,
+            },
+            rejects: DefenseRejectCounts {
+                size: 1,
+                bad_tag: 12,
+                replay: 2,
+                malformed_initial: 3,
+                unknown_peer: 4,
+                kernel_autoban: 5,
+                kernel_global_cap: 6,
+            },
+            active_bans_v4: 7,
+            active_bans_v6: 2,
+            active_bans_v6_net: 1,
+            tracked_sources: 14,
+            bans_issued: 11,
+            bans_evicted: 1,
+            bans_expired: 2,
+            telemetry_dropped: 3,
+            flood_roles: DefenseFloodRoles::default()
+                .with_armed(DefensePortRole::MeshWg, true)
+                .with_armed(DefensePortRole::GwQuic, true),
+        };
+        assert_eq!(metrics.drops.total(), 534);
+        assert_eq!(metrics.active_bans_total(), 10);
+        let text = metrics.to_prometheus();
+        for expected in [
+            "hopak_defense_drops_total{stage=\"ban_v4\"} 10",
+            "hopak_defense_drops_total{stage=\"flood_cap\"} 500",
+            "hopak_defense_drops_total{stage=\"fast_drop\"} 9",
+            "hopak_defense_rejects_total{reason=\"bad_tag\"} 12",
+            "hopak_defense_rejects_total{reason=\"kernel_global_cap\"} 6",
+            "hopak_defense_active_bans{scope=\"v4\"} 7",
+            "hopak_defense_active_bans{scope=\"v6_net\"} 1",
+            "hopak_defense_flood_mode{port_role=\"mesh_wg\"} 1",
+            "hopak_defense_flood_mode{port_role=\"gw_wg\"} 0",
+            "hopak_defense_flood_mode{port_role=\"gw_quic\"} 1",
+            "hopak_defense_tracked_sources 14",
+            "hopak_defense_bans_issued_total 11",
+            "hopak_defense_bans_evicted_total 1",
+            "hopak_defense_telemetry_dropped_total 3",
+        ] {
+            assert!(
+                text.lines().any(|line| line == expected),
+                "missing line {expected:?} in:\n{text}"
+            );
         }
     }
 }

@@ -35,6 +35,7 @@ use tokio::time::Instant;
 
 use super::{Agent, RETRY_AFTER_FAILURE};
 use crate::control::Connector;
+use crate::defense::DefenseBackend;
 use crate::path::PinDriver;
 use crate::peers::{self as transport, PeerNet};
 use crate::status::{DnsCounters, DnsView, ResolverView};
@@ -193,7 +194,7 @@ fn bind(at: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket)
 }
 
-impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
+impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F> {
     /// After every rebuild: the zone follows the roster in force, the sockets the netmap and the mode, and
     /// systemd-resolved the sockets.
     pub(super) async fn dns_after_rebuild(&mut self) {

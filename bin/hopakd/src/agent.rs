@@ -37,6 +37,7 @@
 //! redemption and the hello of its enrolment stream with the invite's credential key, and nothing else; it
 //! never sees the authority key (section 4.6). Every wall-clock read goes through its [`WallClock`].
 
+mod defense;
 mod dns;
 mod enrol;
 mod path;
@@ -49,8 +50,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hopak_core::defense::DefenseEvent;
 use hopak_core::path::LocalNet;
-use hopak_core::{DeviceId, Mono, Netmap, NetmapBuilder, NetmapError, PeerOp, PeerStats, Seed};
+use hopak_core::{BackendKind, DeviceId, Mono, Netmap, NetmapBuilder, NetmapError, PeerOp, PeerStats, Seed};
 use hopak_host::{FilterParams, IfName, LinkMonitor, Resolvectl};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
@@ -66,8 +68,9 @@ use tokio::time::Instant;
 use zeroize::Zeroize;
 
 use crate::cache::{self, Generation, Loaded};
-use crate::control::{Connector, ControlLink, LinkEvent, TcpConnector};
+use crate::control::{Connector, ControlLink, LinkEvent, TcpConnector, mono};
 use crate::coord::{self, Asked, CoordLink, LinkError, Unanswered};
+use crate::defense::{DefenseBackend, DefenseRuntime, DefenseSettings, NoopDefenseBackend};
 use crate::devices::{Beside, Devices};
 use crate::endpoints;
 use crate::error::{AgentError, CacheError, StateError};
@@ -397,7 +400,12 @@ struct StatusWait {
 /// opens the in-band socket, the sync listener and the sync streams to other agents: [`KernelPeers`] in
 /// the daemon, in-process transports in the tests ([`Agent::with_peer_net`], [`PeerNet`]).
 #[derive(Debug)]
-pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers, D: PinDriver = NoopPinDriver> {
+pub struct Agent<
+    C: Connector = TcpConnector,
+    P: PeerNet = KernelPeers,
+    D: PinDriver = NoopPinDriver,
+    F: DefenseBackend = NoopDefenseBackend,
+> {
     dir: StateDir,
     keys: NodeKeys,
     ports: Ports,
@@ -489,6 +497,8 @@ pub struct Agent<C: Connector = TcpConnector, P: PeerNet = KernelPeers, D: PinDr
     dns: DnsState,
     /// Active tunnel backend and post-quantum certificate settings reported in `status`.
     tunnel: TunnelSettings,
+    /// Adaptive UDP port defense state machine, kernel netlink driver, and telemetry channels.
+    defense: DefenseRuntime<F>,
 }
 
 /// Where a signed object came from, for the log, the refusal counters and `status` (decision-log row 131).
@@ -598,6 +608,7 @@ enum Event<S, T> {
     Control(LinkEvent<S>),
     Peer(PeerEvent<T>),
     Path(PathEvent),
+    Defense(DefenseEvent),
     IfIndex,
     Dns(DnsEvent),
     Timer,
@@ -627,7 +638,7 @@ impl<C: Connector> Agent<C> {
     }
 }
 
-impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver> {
+impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
     /// [`Agent::with_connector`], with the in-band socket, the sync listener and the sync streams opened
     /// through `peers` (see [`PeerNet`]): the seam of the tests and the simulator. Such an agent binds its
     /// peer sockets as soon as it holds a netmap, at its app address and to no device, also without
@@ -645,7 +656,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver> {
     fn with_parts(
         files: AgentFiles,
         config: &AgentConfig,
-        devices: Option<Devices>,
+        mut devices: Option<Devices>,
         connector: C,
         peers: P,
         mode: PeerMode,
@@ -687,6 +698,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver> {
             NoopPinDriver,
             path_active,
         );
+        let defense = init_defense(&mut devices, now);
         let mut agent = Self {
             psk_store: PskStore::new(dir.spokes()),
             prepared: Prepared::default(),
@@ -737,6 +749,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver> {
             metrics: Metrics::new(Instant::now()),
             dns: DnsState::new(),
             tunnel: TunnelSettings::default(),
+            defense,
         };
         agent.publishing = agent.publishes();
         agent.follow_upstream();
@@ -744,11 +757,11 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver> {
     }
 }
 
-impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
+impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F> {
     /// Installs a custom [`PinDriver`] (for example, a `hopak-host` netlink `@pinned` adapter or a test
     /// spy) in place of [`NoopPinDriver`] (DESIGN.md section 6.4, ISSUES #97).
     #[must_use]
-    pub fn with_pin_driver<D2: PinDriver>(self, pin: D2) -> Agent<C, P, D2> {
+    pub fn with_pin_driver<D2: PinDriver>(self, pin: D2) -> Agent<C, P, D2, F> {
         Agent {
             dir: self.dir,
             keys: self.keys,
@@ -799,7 +812,84 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             metrics: self.metrics,
             dns: self.dns,
             tunnel: self.tunnel,
+            defense: self.defense,
         }
+    }
+
+    /// Installs a custom [`DefenseBackend`] (for example, [`crate::NetlinkDefenseBackend`] in
+    /// production or a recording spy in tests) in place of [`NoopDefenseBackend`].
+    #[must_use]
+    pub fn with_defense_backend<F2: DefenseBackend>(self, backend: F2) -> Agent<C, P, D, F2> {
+        let periodic = self.devices.is_some();
+        Agent {
+            dir: self.dir,
+            keys: self.keys,
+            ports: self.ports,
+            anchor: self.anchor,
+            join_anchor: self.join_anchor,
+            join_saved: self.join_saved,
+            enrolment: self.enrolment,
+            wall: self.wall,
+            random: self.random,
+            hpk0: self.hpk0,
+            state: self.state,
+            builder: self.builder,
+            own_record: self.own_record,
+            psks: self.psks,
+            psk_store: self.psk_store,
+            prepared: self.prepared,
+            cache: self.cache,
+            cache_file: self.cache_file,
+            cache_error: self.cache_error,
+            devices: self.devices,
+            netmap: self.netmap,
+            netmap_error: self.netmap_error,
+            apply_error: self.apply_error,
+            next_expiry: self.next_expiry,
+            rebuild_at: self.rebuild_at,
+            coord: self.coord,
+            upstream: self.upstream,
+            handover: self.handover,
+            handover_binding: self.handover_binding,
+            given_ifindex: self.given_ifindex,
+            control: self.control,
+            connector: self.connector,
+            origin: self.origin,
+            given_interfaces: self.given_interfaces,
+            seen: self.seen,
+            given_uplinks: self.given_uplinks,
+            uplinks: self.uplinks,
+            publishing: self.publishing,
+            listener_at: self.listener_at,
+            refused: self.refused,
+            refused_from: self.refused_from,
+            roster_from: self.roster_from,
+            resets: self.resets,
+            peers: self.peers,
+            path: self.path,
+            last_freshness: self.last_freshness,
+            metrics: self.metrics,
+            dns: self.dns,
+            tunnel: self.tunnel,
+            defense: self.defense.with_backend(backend, periodic),
+        }
+    }
+
+    /// Attaches a stream of synthetic [`DefenseEvent`]s (for tests driving UDP defense without
+    /// kernel devices).
+    #[must_use]
+    pub fn with_defense_events(mut self, events: mpsc::Receiver<DefenseEvent>) -> Self {
+        self.defense.set_external_events(events);
+        self
+    }
+
+    /// Overrides the active [`DefenseSettings`] directly (for tests and programmatic setup).
+    #[must_use]
+    pub fn with_defense_settings(mut self, settings: DefenseSettings) -> Self {
+        let now = mono(self.origin, Instant::now());
+        self.tunnel.defense = settings.clone();
+        self.defense.reconfigure(settings, now);
+        self
     }
 
     /// Attaches a stream of [`LocalNet`] network-change notifications (from a link monitor or test) to
@@ -852,8 +942,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
     /// stay aligned.
     #[must_use]
     pub fn with_tunnel_settings(mut self, tunnel: TunnelSettings) -> Self {
+        let now = mono(self.origin, Instant::now());
         self.ports.quic = tunnel.quic_port;
         self.ports.gw_quic = tunnel.gw_quic_port;
+        self.defense.reconfigure(tunnel.defense.clone(), now);
         self.tunnel = tunnel;
         self
     }
@@ -985,6 +1077,9 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
         self.check_joined();
         self.save_join().await;
         self.reconcile(true).await;
+        if self.devices.is_some() {
+            self.defense.start_nflog().await;
+        }
         self.peers.since = Some(self.wall());
         tell(notifier.as_ref(), notify::READY);
         tracing::info!(
@@ -995,6 +1090,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
         );
         let mut watchdog_at = Instant::now();
         if *stop.borrow_and_update() {
+            self.defense.stop();
             self.peers.stop_sessions();
             self.path_stop().await;
             self.dns_stop().await;
@@ -1017,6 +1113,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
                 event = self.control.next_event() => Event::Control(event),
                 event = self.peers.next_event() => Event::Peer(event),
                 event = self.path.next_event() => Event::Path(event),
+                event = self.defense.next_event() => Event::Defense(event),
                 () = next_ifindex(&mut self.given_ifindex) => Event::IfIndex,
                 event = self.dns.next_event() => Event::Dns(event),
                 () = tokio::time::sleep_until(wake) => Event::Timer,
@@ -1029,6 +1126,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
                 Event::Control(event) => self.on_control(event).await,
                 Event::Peer(event) => self.on_peer(event).await,
                 Event::Path(event) => self.on_path_event(event).await,
+                Event::Defense(event) => self.on_defense_event(event).await,
                 Event::IfIndex => self.try_hand_over().await,
                 Event::Dns(event) => self.on_dns(event),
                 Event::Timer => self.on_timer().await,
@@ -1042,6 +1140,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             self.answer_status_waiters(false).await;
         }
         self.answer_status_waiters(true).await;
+        self.defense.stop();
         self.peers.stop_sessions();
         self.path_stop().await;
         self.dns_stop().await;
@@ -1065,6 +1164,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             .unwrap_or(self.rebuild_at);
         let peers = self.peers_wake().unwrap_or(self.rebuild_at);
         let path = self.path_wake().unwrap_or(self.rebuild_at);
+        let defense = self.defense_wake().unwrap_or(self.rebuild_at);
         let prepared = self.prepared.next_wake().unwrap_or(self.rebuild_at);
         self.rebuild_at
             .min(coord)
@@ -1072,6 +1172,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             .min(status)
             .min(peers)
             .min(path)
+            .min(defense)
             .min(prepared)
     }
 
@@ -1091,6 +1192,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
         self.control_timer(now).await;
         self.peers_timer(now).await;
         self.path_timer(now).await;
+        self.defense_timer(now).await;
         for expired in self.prepared.expire(now) {
             if expired.timed_out {
                 tracing::info!(device = %expired.name, "prepared device forgotten: its wait ran out");
@@ -1941,14 +2043,12 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
                 }
                 let netmap = Arc::new(netmap);
                 self.netmap = Some(Arc::clone(&netmap));
-                let params = state.roster().map(|roster| {
-                    let base = FilterParams::new(roster.object().params(), self.ports.wg);
-                    if self.tunnel.protocols.supports_quinn() {
-                        base.with_quic_port(self.ports.quic)
-                    } else {
-                        base
-                    }
-                });
+                let params = state.roster().map(|roster| self.filter_params(roster.object()));
+                self.defense_on_netmap(&netmap).await;
+                let defense_cfg = match (self.devices.is_some(), params) {
+                    (true, Some(params)) => self.defense_filter_config(&netmap, params).await,
+                    _ => None,
+                };
                 // Feed the new netmap to `PathManager` before applying ops so `initial_endpoint` is ready.
                 let path_actions = self.path_on_netmap(&netmap);
                 let initial_endpoints = self.path_initial_endpoints(&netmap);
@@ -1957,6 +2057,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
                     bootstrap: bootstrap.as_ref(),
                     uplinks: uplinks.as_deref(),
                     initial_endpoints: Some(&initial_endpoints),
+                    defense: defense_cfg.as_ref(),
                 };
                 if let (Some(devices), Some(params)) = (self.devices.as_mut(), params) {
                     let outcome = devices
@@ -2303,9 +2404,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             }
             // The token is wiped when the request is dropped, whatever the answer.
             Some(Req::Join(join)) => self.join(join).await,
-            Some(Req::DefenseStatus(_) | Req::DefenseBans(_) | Req::DefenseBan(_) | Req::DefenseUnban(_)) => {
-                notice("UDP port defense is not yet enabled")
-            }
+            Some(Req::DefenseStatus(_)) => self.defense_status_reply(),
+            Some(Req::DefenseBans(req)) => self.defense_bans_reply(req),
+            Some(Req::DefenseBan(req)) => self.defense_ban_reply(&req).await,
+            Some(Req::DefenseUnban(req)) => self.defense_unban_reply(&req).await,
             None => notice("the agent knows no such request"),
         };
         self.metrics.since(Step::LocalRequest, started);
@@ -2660,6 +2762,17 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             Some(devices) => Some(devices.snapshots().await),
             None => None,
         };
+        if let Some(snaps) = &snapshots {
+            for (device, outcome) in snaps {
+                if let Ok(stats) = outcome {
+                    let port = match device {
+                        DeviceId::Mesh => self.active_mesh_port(),
+                        DeviceId::Gateway => self.ports.gateway_port(self.tunnel.gw_backend),
+                    };
+                    self.defense_observe_stats(*device, port, stats).await;
+                }
+            }
+        }
         let view = status::View {
             keys: &self.keys,
             ports: self.ports,
@@ -2699,6 +2812,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             metrics: &self.metrics,
             dns: self.dns_view(),
             tunnel: &self.tunnel,
+            defense: self.defense_view(),
         };
         let json = status::render(&view).to_string();
         self.metrics.since(Step::Status, started);
@@ -2706,7 +2820,28 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
     }
 }
 
-impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
+impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F> {
+    /// Builds [`FilterParams`] for `inet hopak` from `roster` and this node's active backend ports.
+    fn filter_params(&self, roster: &Roster) -> FilterParams {
+        let wg_port = if self.tunnel.protocols.supports(BackendKind::Kernel) {
+            self.ports.wg
+        } else {
+            0
+        };
+        let mut base = FilterParams::new(roster.params(), wg_port);
+        if self.tunnel.protocols.supports_quinn() {
+            base = base.with_quic_port(self.ports.quic);
+        }
+        if self.tunnel.gw_backend == BackendKind::Kernel
+            && self.tunnel.protocols.supports(BackendKind::Kernel)
+        {
+            base = base.with_gw_wg_port(self.ports.gw);
+        } else if self.tunnel.gw_backend == BackendKind::Quinn && self.tunnel.protocols.supports_quinn() {
+            base = base.with_gw_quic_port(self.ports.gw_quic);
+        }
+        base
+    }
+
     /// What `status` shows of the coordinator: the stream of this host's agent socket, the TCP control
     /// stream, or why there is none.
     fn coord_view(&self) -> status::CoordView<'_> {
@@ -2759,6 +2894,37 @@ impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
             }
         }
         view
+    }
+}
+
+/// Constructs the default [`DefenseRuntime`] and wires any `hopak-quinn` telemetry channel and
+/// pre-GMAC `FastDropCache` handed off by `devices`.
+fn init_defense(devices: &mut Option<Devices>, now: Instant) -> DefenseRuntime<NoopDefenseBackend> {
+    #[cfg(feature = "backend-quinn")]
+    {
+        let mut defense = DefenseRuntime::new(
+            DefenseSettings::default(),
+            NoopDefenseBackend,
+            Mono::ZERO,
+            now,
+            devices.is_some(),
+        );
+        if let Some(dev) = devices.as_mut()
+            && let Some((tx, rx, cache)) = dev.take_quinn_defense()
+        {
+            defense.attach_quinn(tx, rx, cache);
+        }
+        defense
+    }
+    #[cfg(not(feature = "backend-quinn"))]
+    {
+        DefenseRuntime::new(
+            DefenseSettings::default(),
+            NoopDefenseBackend,
+            Mono::ZERO,
+            now,
+            devices.is_some(),
+        )
     }
 }
 

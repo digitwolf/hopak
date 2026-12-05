@@ -45,12 +45,17 @@ use hopak_core::{
 };
 #[cfg(feature = "backend-quinn")]
 use hopak_host::open_linux_tun;
-use hopak_host::{FilterParams, Forwarding, HostError, HostState, IfName, LinuxHost, Nft, Uplinks};
+use hopak_host::{
+    DefenseFilterConfig, FilterParams, Forwarding, HostError, HostState, IfName, LinuxHost, Nft, Uplinks,
+};
 #[cfg(feature = "backend-kernel")]
 use hopak_kernel::KernelBackend;
 use hopak_proto::{AddressPlan, WgPublicKey};
 #[cfg(feature = "backend-quinn")]
-use hopak_quinn::{Framing, QuinnBackend, TunOpener};
+use hopak_quinn::{
+    DEFAULT_DEFENSE_CHANNEL_CAPACITY, DefenseTelemetry, DefenseTelemetryReceiver, FastDropCache, Framing,
+    QuinnBackend, TunOpener,
+};
 use hopak_trust::WgSecretKey;
 
 use crate::endpoints;
@@ -624,8 +629,9 @@ pub(crate) fn host_state(
     kept: Option<&Bootstrap>,
     uplinks: Option<&[IfName]>,
     exit_blocked: &[IpNet],
+    defense: Option<&DefenseFilterConfig>,
 ) -> HostState {
-    let state = HostState::from_netmap(netmap, params);
+    let state = HostState::from_netmap_with_defense(netmap, params, defense);
     let state = match uplinks {
         Some(uplinks) => state.with_uplinks(uplinks),
         None => state.with_uplinks_unknown(),
@@ -677,6 +683,8 @@ pub(crate) struct Beside<'a> {
     /// Initial endpoints chosen by `PathManager::initial_endpoint` for creating `Upsert`s on `hpk0`
     /// (DESIGN.md section 6.1, case a; ISSUES #97).
     pub(crate) initial_endpoints: Option<&'a BTreeMap<WgPublicKey, SocketAddr>>,
+    /// Optional pre-conntrack UDP port defense `nftables` configuration (`None` when `Off`).
+    pub(crate) defense: Option<&'a DefenseFilterConfig>,
 }
 
 impl Default for Beside<'_> {
@@ -685,6 +693,7 @@ impl Default for Beside<'_> {
             bootstrap: None,
             uplinks: Some(&[]),
             initial_endpoints: None,
+            defense: None,
         }
     }
 }
@@ -708,6 +717,9 @@ pub struct Devices {
     host: LinuxHost,
     /// How long the steps of the last apply took (decision-log row 137).
     took: Took,
+    /// Shared `hopak-quinn` defense telemetry channel and `FastDropCache` handed off to `Agent`.
+    #[cfg(feature = "backend-quinn")]
+    quinn_defense: Option<(DefenseTelemetry, DefenseTelemetryReceiver, FastDropCache)>,
     /// The host adapter's netlink connection, which runs until the host is dropped.
     connection: tokio::task::JoinHandle<()>,
 }
@@ -736,6 +748,15 @@ impl Devices {
     pub fn open_with(nft: Nft, dir: &StateDir, tunnel: &TunnelSettings) -> Result<Self, AgentError> {
         let (host, connection) = LinuxHost::connect(nft)?;
         let host = host.with_uplink_record(dir.root().join(UPLINK_RECORD));
+        #[cfg(feature = "backend-quinn")]
+        let quinn_defense = if tunnel.backend == BackendKind::Quinn || tunnel.gw_backend == BackendKind::Quinn
+        {
+            let (tx, rx) = DefenseTelemetry::channel(DEFAULT_DEFENSE_CHANNEL_CAPACITY);
+            let cache = FastDropCache::new();
+            Some((tx, rx, cache))
+        } else {
+            None
+        };
         let mesh_backend = match tunnel.backend {
             BackendKind::Kernel => {
                 #[cfg(feature = "backend-kernel")]
@@ -754,7 +775,13 @@ impl Devices {
                 {
                     let opener: TunOpener =
                         Arc::new(|ifname, mtu| open_linux_tun(ifname, mtu).map(|fd| (fd, Framing::Plain)));
-                    let quinn = QuinnBackend::open(DeviceId::Mesh, tunnel.to_quinn_settings(), Some(opener))?;
+                    let mut quinn =
+                        QuinnBackend::open(DeviceId::Mesh, tunnel.to_quinn_settings(), Some(opener))?;
+                    if let Some((tx, _, cache)) = &quinn_defense {
+                        quinn = quinn
+                            .with_defense_channel(tx.clone())
+                            .with_fast_drop_cache(cache.clone());
+                    }
                     MeshBackend::Quinn(Box::new(quinn))
                 }
                 #[cfg(not(feature = "backend-quinn"))]
@@ -783,8 +810,13 @@ impl Devices {
                 {
                     let opener: TunOpener =
                         Arc::new(|ifname, mtu| open_linux_tun(ifname, mtu).map(|fd| (fd, Framing::Plain)));
-                    let quinn =
+                    let mut quinn =
                         QuinnBackend::open(DeviceId::Gateway, tunnel.to_quinn_settings(), Some(opener))?;
+                    if let Some((tx, _, cache)) = &quinn_defense {
+                        quinn = quinn
+                            .with_defense_channel(tx.clone())
+                            .with_fast_drop_cache(cache.clone());
+                    }
                     GatewayBackend::Quinn(Box::new(quinn))
                 }
                 #[cfg(not(feature = "backend-quinn"))]
@@ -800,8 +832,25 @@ impl Devices {
             gateway: Slot::new(DeviceId::Gateway, gateway_backend),
             host,
             took: Took::default(),
+            #[cfg(feature = "backend-quinn")]
+            quinn_defense,
             connection: tokio::spawn(connection),
         })
+    }
+
+    /// Takes the shared `hopak-quinn` defense telemetry channel and pre-GMAC [`FastDropCache`],
+    /// if a QUIC backend was opened for `hpk0` or `hpk-gw0`.
+    #[cfg(feature = "backend-quinn")]
+    pub(crate) fn take_quinn_defense(
+        &mut self,
+    ) -> Option<(DefenseTelemetry, DefenseTelemetryReceiver, FastDropCache)> {
+        self.quinn_defense.take()
+    }
+
+    /// Whether the kernel accepted `nfnetlink_log` group 88 on the last defense filter apply.
+    #[inline]
+    pub(crate) fn host_nflog_available(&self) -> Option<bool> {
+        self.host.nflog_available()
     }
 
     /// How long the steps of the last [`Self::apply`] took, for the agent's metrics.
@@ -896,7 +945,14 @@ impl Devices {
                 .await
                 .map_err(|source| DeviceError::Host { source })?
         };
-        let state = host_state(netmap, params, kept, beside.uplinks, &exit_blocked);
+        let state = host_state(
+            netmap,
+            params,
+            kept,
+            beside.uplinks,
+            &exit_blocked,
+            beside.defense,
+        );
         let report = self.host.apply(&state).await;
         self.took.host = Some(tokio::time::Instant::now().saturating_duration_since(host_started));
         let report = report.map_err(|source| DeviceError::Host { source })?;
@@ -1050,6 +1106,18 @@ impl Devices {
     pub(crate) async fn mesh_stats(&mut self) -> Result<Vec<PeerStats>, WgError> {
         let live = self.mesh.backend.snapshot().await?;
         self.mesh.live.clone_from(&live);
+        Ok(live)
+    }
+
+    /// A fresh snapshot of `hpk-gw0` alone, for UDP port defense peer-authentication tracking on
+    /// gateway ports (`51820` / `51823`).
+    ///
+    /// # Errors
+    ///
+    /// The backend's, when the gateway device cannot be read.
+    pub(crate) async fn gateway_stats(&mut self) -> Result<Vec<PeerStats>, WgError> {
+        let live = self.gateway.backend.snapshot().await?;
+        self.gateway.live.clone_from(&live);
         Ok(live)
     }
 
@@ -1236,12 +1304,19 @@ pub(crate) mod tests {
         let netmap = netmap(&state, 3);
         let plain = HostState::from_netmap(&netmap, FilterParams::default());
         assert_eq!(
-            host_state(&netmap, FilterParams::default(), None, Some(&[]), &[]),
+            host_state(&netmap, FilterParams::default(), None, Some(&[]), &[], None),
             plain
         );
         // The netmap's app IPv6 route covers the hub's app address, and its filter lets the control stream
         // through: nothing is added.
-        let kept = host_state(&netmap, FilterParams::default(), Some(&plan()), Some(&[]), &[]);
+        let kept = host_state(
+            &netmap,
+            FilterParams::default(),
+            Some(&plan()),
+            Some(&[]),
+            &[],
+            None,
+        );
         assert_eq!(kept, plain);
         assert_eq!(kept.bootstrap_route(), None);
         // A tunnel whose host no route of the netmap covers keeps its route.
@@ -1252,7 +1327,14 @@ pub(crate) mod tests {
             node(1),
             None,
         );
-        let beside = host_state(&netmap, FilterParams::default(), Some(&elsewhere), Some(&[]), &[]);
+        let beside = host_state(
+            &netmap,
+            FilterParams::default(),
+            Some(&elsewhere),
+            Some(&[]),
+            &[],
+            None,
+        );
         assert_eq!(
             beside.bootstrap_route(),
             Some(IpNet::from(elsewhere.host.coordinator()))
@@ -1308,16 +1390,16 @@ pub(crate) mod tests {
         let granted = hub_with_a_spoke(true);
         assert_eq!(granted.exits().len(), 1, "{:?}", granted.exits());
         let plain_state = HostState::from_netmap(&granted, params);
-        let state = host_state(&granted, params, None, Some(&eth0), &[]);
+        let state = host_state(&granted, params, None, Some(&eth0), &[], None);
         assert_eq!(state.uplinks(), eth0);
         assert_eq!(state.forwarding(), plain_state.forwarding());
         assert_eq!(state.forwarding().len(), 4, "{:?}", state.forwarding());
         assert_eq!(state.filter(), plain_state.filter(), "no line names the uplink");
         assert_eq!(
-            host_state(&granted, params, Some(&plan()), Some(&eth0), &[]).uplinks(),
+            host_state(&granted, params, Some(&plan()), Some(&eth0), &[], None).uplinks(),
             eth0
         );
-        let none = host_state(&granted, params, None, Some(&[]), &[]);
+        let none = host_state(&granted, params, None, Some(&[]), &[], None);
         assert_eq!(none.uplinks(), []);
         assert!(
             !none.uplinks_unknown(),
@@ -1325,16 +1407,16 @@ pub(crate) mod tests {
         );
         // Uplinks not known, as when no reading of the default route has succeeded yet: the host keeps the
         // flags it owns rather than clear them.
-        let unknown = host_state(&granted, params, None, None, &[]);
+        let unknown = host_state(&granted, params, None, None, &[], None);
         assert_eq!(unknown.uplinks(), []);
         assert!(unknown.uplinks_unknown());
         assert_eq!(unknown.filter(), state.filter());
-        assert!(host_state(&granted, params, Some(&plan()), None, &[]).uplinks_unknown());
+        assert!(host_state(&granted, params, Some(&plan()), None, &[], None).uplinks_unknown());
         assert!(Beside::default().uplinks.is_some_and(<[IfName]>::is_empty));
 
         // Connected public IPv4 prefixes reach `@exit_blocked_v4` when an exit spoke exists (ISSUES #82).
         let public_lan = IpNet::new(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap();
-        let blocked = host_state(&granted, params, None, Some(&eth0), &[public_lan]);
+        let blocked = host_state(&granted, params, None, Some(&eth0), &[public_lan], None);
         assert_eq!(blocked.exit_blocked(), [public_lan]);
         assert!(
             blocked.filter().as_str().contains("198.51.100.0/24"),
@@ -1351,23 +1433,36 @@ pub(crate) mod tests {
         );
         let plain = HostState::from_netmap(&ungranted, params);
         assert_eq!(
-            host_state(&ungranted, params, None, Some(&eth0), &[public_lan]),
+            host_state(&ungranted, params, None, Some(&eth0), &[public_lan], None),
             plain
         );
         assert_eq!(
-            host_state(&ungranted, params, None, Some(&eth0), &[public_lan]).exit_blocked(),
+            host_state(&ungranted, params, None, Some(&eth0), &[public_lan], None).exit_blocked(),
             []
         );
         assert_eq!(
-            host_state(&ungranted, params, None, Some(&eth0), &[]).uplinks(),
+            host_state(&ungranted, params, None, Some(&eth0), &[], None).uplinks(),
             []
         );
-        assert_eq!(host_state(&ungranted, params, None, None, &[]), plain);
+        assert_eq!(host_state(&ungranted, params, None, None, &[], None), plain);
         assert_ne!(
             plain.filter(),
             plain_state.filter(),
             "the grant writes the exit's lines"
         );
+
+        // Passing DefenseFilterConfig emits pre-conntrack raw_prerouting/raw_output rules.
+        let defense_cfg = DefenseFilterConfig {
+            notrack_ports: vec![51_820, 51_821],
+            ..DefenseFilterConfig::default()
+        };
+        let gw_params = FilterParams::default().with_gw_wg_port(51_820);
+        let defended = host_state(&granted, gw_params, None, Some(&eth0), &[], Some(&defense_cfg));
+        assert!(defended.has_defense());
+        let script = defended.filter().as_str();
+        assert!(script.contains("chain raw_prerouting"), "{script}");
+        assert!(script.contains("chain raw_output"), "{script}");
+        assert!(script.contains("51820"), "{script}");
     }
 
     #[test]
@@ -1955,6 +2050,7 @@ pub(crate) mod tests {
                     bootstrap: None,
                     uplinks: Some(&up0),
                     initial_endpoints: None,
+                    defense: None,
                 };
                 let (ports, params) = (Ports::default(), FilterParams::default());
                 let applied = devices

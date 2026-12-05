@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use super::{Agent, Hpk0, Origin, Upstream, Via};
 use crate::control::{self, Connector, LinkEvent, Session};
 use crate::coord;
+use crate::defense::DefenseBackend;
 use crate::freshness;
 use crate::join::Enrolment;
 use crate::path::PinDriver;
@@ -27,7 +28,7 @@ use crate::record;
 use crate::text;
 use crate::upstream;
 
-impl<C: Connector, P: PeerNet, D: PinDriver> Agent<C, P, D> {
+impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F> {
     /// Points the agent at the coordinator its state names now, and follows a change: the stream to the
     /// coordinator of this host when this node holds the role, the TCP stream when another does, none
     /// before a roster. A stream that no longer fits is closed, and the first attempt at the new one is
