@@ -30,7 +30,8 @@ use hopak_host::{
     ForwardFlag, HostError, HostState, IfName, KNOWN_PEER_EP_V4_SET, KNOWN_PEER_EP_V6_SET, KernelSupport,
     LinkMonitor, LinuxHost, NfSetKey, NflogError, NflogKind, NflogReader, NftTable, PINNED_SET, Proc,
     RouteChange, SysctlError, UDP_BAN_V4_SET, UDP_BAN_V6_NET_SET, UDP_BAN_V6_SET, UplinkChange, UplinkFault,
-    doctor, exit_table_text, read_defense_host, read_exit_table, read_nft_table,
+    VIRTIO_NET_HDR_LEN, doctor, exit_table_text, open_linux_tun, open_linux_tun_with_offload,
+    read_defense_host, read_exit_table, read_nft_table,
 };
 use hopak_proto::Roles;
 
@@ -4194,4 +4195,223 @@ fn defense_wg_garbage_auto_bans_and_nflog_reader_delivers_event() {
         task.abort();
     });
     drop(children);
+}
+
+fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for &chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(chunk));
+    }
+    if let Some(&odd) = remainder.first() {
+        sum += u32::from(odd) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !u16::try_from(sum).unwrap()
+}
+
+fn ipv4_icmp_echo_request(src: [u8; 4], dst: [u8; 4], id: u16, seq: u16) -> [u8; 28] {
+    let mut pkt = [0_u8; 28];
+    pkt[0] = 0x45; // IPv4, IHL = 5 (20 bytes)
+    pkt[2..4].copy_from_slice(&28_u16.to_be_bytes());
+    pkt[8] = 64; // TTL
+    pkt[9] = 1; // ICMP
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    let ip_csum = internet_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    pkt[20] = 8; // ICMP Echo Request
+    pkt[24..26].copy_from_slice(&id.to_be_bytes());
+    pkt[26..28].copy_from_slice(&seq.to_be_bytes());
+    let icmp_csum = internet_checksum(&pkt[20..28]);
+    pkt[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
+    pkt
+}
+
+fn assert_fd_has_nonblock_and_cloexec(fd: std::os::fd::BorrowedFd<'_>) {
+    use std::os::fd::AsRawFd as _;
+
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
+    let flags_line = fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .expect("fdinfo contains flags line")
+        .trim();
+    let flags = u32::from_str_radix(flags_line, 8).expect("octal fdinfo flags");
+    // Linux `O_NONBLOCK` (04000) and `O_CLOEXEC` (02000000) on x86_64/aarch64.
+    assert_ne!(flags & 0o0000_4000, 0, "expected O_NONBLOCK in fdinfo:\n{fdinfo}");
+    assert_ne!(flags & 0o0200_0000, 0, "expected O_CLOEXEC in fdinfo:\n{fdinfo}");
+}
+
+fn read_tun_matching(
+    queues: &mut [std::fs::File],
+    buf: &mut [u8],
+    mut matches: impl FnMut(&[u8]) -> bool,
+) -> usize {
+    use std::io::Read as _;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        for queue in queues.iter_mut() {
+            match queue.read(buf) {
+                Ok(n) if n > 0 && matches(&buf[..n]) => return n,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("unexpected TUN read error: {err}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for expected packet from TUN"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn verify_single_queue_vnet_hdr() {
+    use std::io::Read as _;
+    use std::os::fd::AsFd as _;
+
+    let mut vnet_tun = open_linux_tun_with_offload("hpk-vnet0", 1420, 1).unwrap();
+    assert!(vnet_tun.caps.vnet_hdr, "expected IFF_VNET_HDR on Linux kernel");
+    assert!(
+        !vnet_tun.caps.multi_queue,
+        "single queue must not set multi_queue"
+    );
+    assert_eq!(vnet_tun.queues.len(), 1);
+    assert_fd_has_nonblock_and_cloexec(vnet_tun.queues[0].as_fd());
+
+    let mut scratch = [0_u8; 256];
+    let idle_err = vnet_tun.queues[0].read(&mut scratch).unwrap_err();
+    assert_eq!(idle_err.kind(), std::io::ErrorKind::WouldBlock);
+
+    let link = sh(&["ip", "link", "show", "dev", "hpk-vnet0"]);
+    assert!(link.contains("mtu 1420"), "expected mtu 1420:\n{link}");
+
+    sh(&["ip", "addr", "add", "198.51.100.1/24", "dev", "hpk-vnet0"]);
+    sh(&["ip", "link", "set", "hpk-vnet0", "up"]);
+
+    // Inject a 10-byte `virtio_net_hdr` + IPv4 ICMP Echo Request and read back the kernel's
+    // 10-byte `virtio_net_hdr` + IPv4 ICMP Echo Reply (ignoring link-up IPv6 RS/MLD packets).
+    let icmp_req = ipv4_icmp_echo_request([198, 51, 100, 2], [198, 51, 100, 1], 0x1234, 7);
+    let mut tx_frame = [0_u8; VIRTIO_NET_HDR_LEN + 28];
+    tx_frame[VIRTIO_NET_HDR_LEN..].copy_from_slice(&icmp_req);
+    assert_eq!(vnet_tun.queues[0].write(&tx_frame).unwrap(), tx_frame.len());
+
+    let n = read_tun_matching(&mut vnet_tun.queues, &mut scratch, |frame| {
+        frame.len() >= VIRTIO_NET_HDR_LEN + 20 && frame[VIRTIO_NET_HDR_LEN] == 0x45
+    });
+    assert_eq!(
+        n,
+        VIRTIO_NET_HDR_LEN + 28,
+        "expected 10-byte vnet_hdr + 28-byte ICMP reply"
+    );
+    let reply = &scratch[VIRTIO_NET_HDR_LEN..n];
+    assert_eq!(reply[0], 0x45);
+    assert_eq!(reply[9], 1);
+    assert_eq!(&reply[12..16], &[198, 51, 100, 1]);
+    assert_eq!(&reply[16..20], &[198, 51, 100, 2]);
+    assert_eq!(reply[20], 0, "expected ICMP Echo Reply (type 0)");
+    assert_eq!(u16::from_be_bytes([reply[24], reply[25]]), 0x1234);
+    assert_eq!(u16::from_be_bytes([reply[26], reply[27]]), 7);
+
+    // Send a locally generated UDP datagram out `hpk-vnet0`: with `TUN_F_CSUM` enabled via
+    // `TUNSETOFFLOAD`, the kernel populates `VIRTIO_NET_HDR_F_NEEDS_CSUM` (0x01) with
+    // `csum_start = 20` (IPv4 header) and `csum_offset = 6` (UDP checksum field).
+    let udp = std::net::UdpSocket::bind("198.51.100.1:0").unwrap();
+    let payload = b"hopak-vnet-csum!";
+    udp.send_to(payload, "198.51.100.2:50000").unwrap();
+    let udp_n = read_tun_matching(&mut vnet_tun.queues, &mut scratch, |frame| {
+        frame.len() >= VIRTIO_NET_HDR_LEN + 20
+            && frame[VIRTIO_NET_HDR_LEN] == 0x45
+            && frame[VIRTIO_NET_HDR_LEN + 9] == 17
+    });
+    assert_eq!(udp_n, VIRTIO_NET_HDR_LEN + 20 + 8 + payload.len());
+    let vnet_hdr = &scratch[..VIRTIO_NET_HDR_LEN];
+    assert_ne!(
+        vnet_hdr[0] & 0x01,
+        0,
+        "expected VIRTIO_NET_HDR_F_NEEDS_CSUM from TUN_F_CSUM offload, hdr={vnet_hdr:02X?}"
+    );
+    assert_eq!(u16::from_ne_bytes([vnet_hdr[6], vnet_hdr[7]]), 20);
+    assert_eq!(u16::from_ne_bytes([vnet_hdr[8], vnet_hdr[9]]), 6);
+    assert_eq!(&scratch[VIRTIO_NET_HDR_LEN + 28..udp_n], payload);
+}
+
+fn verify_multi_queue_vnet_hdr() {
+    use std::io::Read as _;
+    use std::os::fd::AsFd as _;
+
+    let mut scratch = [0_u8; 256];
+    let mut mq_tun = open_linux_tun_with_offload("hpk-mq0", 1400, 2).unwrap();
+    assert!(mq_tun.caps.vnet_hdr, "expected IFF_VNET_HDR on multi-queue TUN");
+    assert!(
+        mq_tun.caps.multi_queue,
+        "expected IFF_MULTI_QUEUE on Linux kernel"
+    );
+    assert_eq!(mq_tun.queues.len(), 2);
+    for queue in &mut mq_tun.queues {
+        assert_fd_has_nonblock_and_cloexec(queue.as_fd());
+        let err = queue.read(&mut scratch).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    let mq_link = sh(&["ip", "link", "show", "dev", "hpk-mq0"]);
+    assert!(mq_link.contains("mtu 1400"), "expected mtu 1400:\n{mq_link}");
+
+    sh(&["ip", "addr", "add", "198.51.100.10/24", "dev", "hpk-mq0"]);
+    sh(&["ip", "link", "set", "hpk-mq0", "up"]);
+
+    let mq_icmp = ipv4_icmp_echo_request([198, 51, 100, 11], [198, 51, 100, 10], 0x5678, 2);
+    let mut mq_tx = [0_u8; VIRTIO_NET_HDR_LEN + 28];
+    mq_tx[VIRTIO_NET_HDR_LEN..].copy_from_slice(&mq_icmp);
+    assert_eq!(mq_tun.queues[0].write(&mq_tx).unwrap(), mq_tx.len());
+
+    let mq_n = read_tun_matching(&mut mq_tun.queues, &mut scratch, |frame| {
+        frame.len() >= VIRTIO_NET_HDR_LEN + 20 && frame[VIRTIO_NET_HDR_LEN] == 0x45
+    });
+    assert_eq!(mq_n, VIRTIO_NET_HDR_LEN + 28);
+    let mq_reply = &scratch[VIRTIO_NET_HDR_LEN..mq_n];
+    assert_eq!(mq_reply[20], 0, "expected ICMP Echo Reply on multi-queue TUN");
+    assert_eq!(u16::from_be_bytes([mq_reply[24], mq_reply[25]]), 0x5678);
+}
+
+fn verify_plain_tun() {
+    use std::os::fd::AsFd as _;
+
+    let mut scratch = [0_u8; 256];
+    let plain_fd = open_linux_tun("hpk-plain0", 1380).unwrap();
+    assert_fd_has_nonblock_and_cloexec(plain_fd.as_fd());
+    let mut plain_file = std::fs::File::from(plain_fd);
+    let plain_link = sh(&["ip", "link", "show", "dev", "hpk-plain0"]);
+    assert!(
+        plain_link.contains("mtu 1380"),
+        "expected mtu 1380:\n{plain_link}"
+    );
+    sh(&["ip", "addr", "add", "198.51.100.20/24", "dev", "hpk-plain0"]);
+    sh(&["ip", "link", "set", "hpk-plain0", "up"]);
+
+    let plain_icmp = ipv4_icmp_echo_request([198, 51, 100, 21], [198, 51, 100, 20], 0x9ABC, 3);
+    assert_eq!(plain_file.write(&plain_icmp).unwrap(), plain_icmp.len());
+    let plain_n = read_tun_matching(std::slice::from_mut(&mut plain_file), &mut scratch, |frame| {
+        frame.len() >= 20 && frame[0] == 0x45
+    });
+    assert_eq!(plain_n, 28, "plain TUN must omit 10-byte virtio_net_hdr");
+    assert_eq!(scratch[20], 0);
+    assert_eq!(u16::from_be_bytes([scratch[24], scratch[25]]), 0x9ABC);
+}
+
+/// Real-kernel verification of `open_linux_tun_with_offload` (`IFF_VNET_HDR` + 10-byte
+/// `virtio_net_hdr` v1 + `TUNSETOFFLOAD` checksum offload + `IFF_MULTI_QUEUE`) and backwards-compatible
+/// `open_linux_tun` inside an unprivileged network namespace.
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn linux_tun_vnet_hdr_offload_and_multi_queue() {
+    scratch_namespace();
+    verify_single_queue_vnet_hdr();
+    verify_multi_queue_vnet_hdr();
+    verify_plain_tun();
 }

@@ -34,6 +34,7 @@
 //! | Judge it | the functions of [`doctor`], each giving a [`Finding`]; an exit's by [`doctor::exit`] |
 //! | What `setup --ufw --nm` applies | [`setup::ufw_commands`], [`setup::nm_drop_in`] |
 //! | What `setup --ufw` leaves to the user | [`setup::ufw_rules_by_hand`] |
+//! | Open a Linux Layer-3 TUN device | [`open_linux_tun`], [`open_linux_tun_with_offload`], [`LinuxTun`] |
 //!
 //! # What is left out
 //!
@@ -93,8 +94,8 @@
 //!   touched.
 //! - **Panic-free, with audited `ioctl` only for Linux TUN.** Every function returns a value or a typed
 //!   error, and no call waits without a time-out. Unsafe code is denied across the crate except in `tun`,
-//!   where Linux's `TUNSETIFF` and `SIOCSIFMTU` `ioctl` calls on `/dev/net/tun` have no safe wrapper in
-//!   `rustix`.
+//!   where Linux's `TUNSETIFF`, `TUNSETVNETHDRSZ`, `TUNSETOFFLOAD`, and `SIOCSIFMTU` `ioctl` calls on
+//!   `/dev/net/tun` have no safe wrapper in `rustix`.
 //! - **The doctor and setup change nothing.** They read and return values; the binary runs the commands
 //!   after the user confirms.
 //! - **The flags wait on a blocking thread.** [`LinuxHost`] reads and writes them, and the uplinks'
@@ -153,7 +154,10 @@ pub use state::{
     DEFAULT_QUIC_PORT, DEFAULT_SYNC_PORT, DEFAULT_WG_PORT, DNS_PORT, DefenseFilterConfig, FilterParams,
     HostState, LinkState,
 };
-pub use tun::open_linux_tun;
+pub use tun::{
+    LinuxTun, MAX_TUN_QUEUES, TunCapabilities, VIRTIO_NET_HDR_LEN, open_linux_tun,
+    open_linux_tun_with_offload,
+};
 pub use uplink::{
     EXIT_TABLE, IfName, IfNameError, MAX_UPLINKS, RecordError, UplinkChange, UplinkFault, UplinkPlan,
     UplinkRecord, Uplinks, exit_table_text,
