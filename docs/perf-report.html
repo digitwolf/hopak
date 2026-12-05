@@ -1,0 +1,882 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hopak — Performance, CPU/Memory &amp; Flamegraph Profiling Report</title>
+  <meta name="description" content="Real iperf3 throughput, live /proc CPU and memory telemetry, SIGPROF CPU flamegraph, global-allocator heap flamegraph, and bottleneck optimization roadmap for Hopak Kernel WireGuard vs CNSA 2.0 Post-Quantum QUIC.">
+  <meta name="color-scheme" content="dark light">
+  <script>
+    (function () {
+      try {
+        var q = new URLSearchParams(window.location.search).get('theme');
+        var saved = localStorage.getItem('hopak-theme');
+        var theme = (q === 'light' || q === 'dark')
+          ? q
+          : ((saved === 'light' || saved === 'dark')
+            ? saved
+            : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    })();
+  </script>
+  <style>
+    :root {
+      --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      --radius-sm: 6px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --container-max: 1180px;
+      --bg: #0b1020;
+      --bg-alt: #0f162a;
+      --surface: #131c34;
+      --surface-raised: #182341;
+      --border: rgba(140, 174, 240, 0.16);
+      --border-strong: rgba(140, 174, 240, 0.30);
+      --text: #eaf0ff;
+      --text-secondary: #a1b0d1;
+      --text-muted: #7082a8;
+      --accent: #f27b38;
+      --accent-soft: rgba(242, 123, 56, 0.15);
+      --blue: #7aa2f7;
+      --blue-soft: rgba(122, 162, 247, 0.14);
+      --emerald: #4fd1a5;
+      --emerald-soft: rgba(79, 209, 165, 0.14);
+      --violet: #bb9af7;
+      --violet-soft: rgba(187, 154, 247, 0.14);
+      --gold: #e0af68;
+      --gold-soft: rgba(224, 175, 104, 0.14);
+      --red: #f7768e;
+      --red-soft: rgba(247, 118, 142, 0.16);
+      --shadow-card: 0 12px 32px -16px rgba(2, 6, 18, 0.72);
+      --header-bg: rgba(11, 16, 32, 0.86);
+    }
+    [data-theme="light"] {
+      --bg: #f6f8fc;
+      --bg-alt: #edf2fa;
+      --surface: #ffffff;
+      --surface-raised: #f8faff;
+      --border: rgba(19, 44, 96, 0.12);
+      --border-strong: rgba(19, 44, 96, 0.24);
+      --text: #0f172a;
+      --text-secondary: #3f4f6e;
+      --text-muted: #5f6f8f;
+      --accent: #d45a16;
+      --accent-soft: rgba(212, 90, 22, 0.10);
+      --blue: #1d4ed8;
+      --blue-soft: rgba(29, 78, 216, 0.10);
+      --emerald: #0d8a64;
+      --emerald-soft: rgba(13, 138, 100, 0.11);
+      --violet: #6d3cc7;
+      --violet-soft: rgba(109, 60, 199, 0.10);
+      --gold: #a96d12;
+      --gold-soft: rgba(169, 109, 18, 0.12);
+      --red: #c81e45;
+      --red-soft: rgba(200, 30, 69, 0.11);
+      --shadow-card: 0 10px 28px -16px rgba(15, 28, 64, 0.14);
+      --header-bg: rgba(246, 248, 252, 0.90);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: 76px; overflow-x: clip; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.58;
+      color: var(--text);
+      background: var(--bg);
+      overflow-x: clip;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.84em;
+      padding: 0.1em 0.34em;
+      border-radius: 5px;
+      background: var(--blue-soft);
+      color: var(--text);
+      border: 1px solid var(--border);
+      overflow-wrap: anywhere;
+    }
+    code.sym {
+      font-size: 0.78rem;
+      background: transparent;
+      border: none;
+      padding: 0;
+      word-break: break-word;
+    }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .container { width: 100%; max-width: var(--container-max); margin-inline: auto; padding-inline: 22px; }
+
+    /* Header */
+    .site-header {
+      position: sticky; top: 0; z-index: 40;
+      background: var(--header-bg); backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .header-inner {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 14px; min-height: 62px; padding-block: 8px;
+    }
+    .brand {
+      display: inline-flex; align-items: center; gap: 9px;
+      color: var(--text); font-weight: 800; font-size: 1.05rem; text-decoration: none; flex-shrink: 0;
+    }
+    .brand-mark {
+      display: inline-grid; place-items: center; width: 28px; height: 28px;
+      border-radius: 8px; background: var(--accent); color: #fff; font-weight: 900; font-size: 0.9rem;
+    }
+    .brand-tag {
+      font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600;
+      padding: 2px 8px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(242,123,56,0.3);
+    }
+    .site-nav { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+    .site-nav a { color: var(--text-secondary); font-size: 0.88rem; font-weight: 600; }
+    .site-nav a:hover { color: var(--text); text-decoration: none; }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .btn-back {
+      font-size: 0.82rem; font-weight: 600; color: var(--text-secondary);
+      padding: 6px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
+    }
+    .btn-back:hover { color: var(--text); border-color: var(--border-strong); text-decoration: none; }
+    .icon-btn {
+      display: inline-grid; place-items: center; width: 34px; height: 34px;
+      border-radius: 8px; border: 1px solid var(--border); background: var(--surface);
+      color: var(--text); cursor: pointer;
+    }
+    [data-theme="dark"] .icon-moon { display: none; }
+    [data-theme="light"] .icon-sun { display: none; }
+
+    /* Hero */
+    .hero {
+      position: relative; padding: 44px 0 36px;
+      background: radial-gradient(ellipse 80% 60% at 50% -10%, rgba(242,123,56,0.14), transparent 65%),
+                  radial-gradient(ellipse 60% 50% at 85% 0%, rgba(122,162,247,0.12), transparent 60%);
+      border-bottom: 1px solid var(--border);
+    }
+    .verdict-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-family: var(--font-mono); font-size: 0.74rem; font-weight: 700;
+      padding: 5px 12px; border-radius: 999px; margin-bottom: 14px;
+      background: var(--emerald-soft); color: var(--emerald); border: 1px solid rgba(79,209,165,0.34);
+    }
+    .hero h1 {
+      margin: 0 0 10px; font-size: clamp(1.75rem, 3.4vw, 2.65rem);
+      line-height: 1.12; letter-spacing: -0.03em; font-weight: 850;
+    }
+    .accent-text { color: var(--accent); }
+    .hero-lead { margin: 0 0 20px; max-width: 78ch; color: var(--text-secondary); font-size: 0.98rem; }
+    .env-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+    .env-chip {
+      font-family: var(--font-mono); font-size: 0.74rem; padding: 4px 10px; border-radius: 999px;
+      background: var(--surface); color: var(--text-secondary); border: 1px solid var(--border);
+    }
+
+    /* KPIs */
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+    .kpi-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md);
+      padding: 16px 18px; box-shadow: var(--shadow-card);
+    }
+    .kpi-label {
+      font-size: 0.72rem; font-family: var(--font-mono); text-transform: uppercase;
+      letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 5px;
+    }
+    .kpi-value {
+      font-family: var(--font-mono); font-size: 1.48rem; font-weight: 800;
+      letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: var(--text);
+    }
+    .kpi-unit { font-size: 0.86rem; font-weight: 600; color: var(--text-secondary); }
+    .kpi-sub { margin-top: 5px; font-size: 0.8rem; color: var(--text-secondary); }
+
+    /* Sections & Cards */
+    .section { padding: 46px 0; border-bottom: 1px solid var(--border); }
+    .section-alt { background: var(--bg-alt); }
+    .section-kicker {
+      display: inline-block; font-family: var(--font-mono); font-size: 0.74rem; font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); margin-bottom: 6px;
+    }
+    .section h2 { margin: 0 0 8px; font-size: 1.55rem; letter-spacing: -0.02em; }
+    .section-sub { margin: 0 0 22px; color: var(--text-secondary); max-width: 78ch; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md);
+      padding: 20px; box-shadow: var(--shadow-card); min-width: 0;
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 10px; margin-bottom: 12px;
+    }
+    .card h3 { margin: 0; font-size: 1.05rem; }
+
+    /* Chips / Buttons / Badges */
+    .chip-group { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      font-family: var(--font-mono); font-size: 0.74rem; font-weight: 600;
+      padding: 5px 10px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--surface-raised); color: var(--text-secondary); cursor: pointer;
+    }
+    .chip.is-active { background: var(--accent-soft); color: var(--accent); border-color: rgba(242,123,56,0.45); }
+    .badge {
+      display: inline-block; font-family: var(--font-mono); font-size: 0.71rem; font-weight: 700;
+      padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+    }
+    .badge-accent { background: var(--accent-soft); color: var(--accent); }
+    .badge-blue { background: var(--blue-soft); color: var(--blue); }
+    .badge-emerald { background: var(--emerald-soft); color: var(--emerald); }
+    .badge-gold { background: var(--gold-soft); color: var(--gold); }
+    .badge-red { background: var(--red-soft); color: var(--red); }
+    .badge-muted { background: var(--surface-raised); color: var(--text-secondary); border: 1px solid var(--border); }
+    .sub-pill {
+      display: inline-block; font-family: var(--font-mono); font-size: 0.7rem; font-weight: 700;
+      padding: 2px 7px; border-radius: 6px; color: var(--text);
+      border-left: 3px solid var(--pill); background: var(--surface-raised); white-space: nowrap;
+    }
+
+    /* Bars & Stacked Bar */
+    .stacked-bar {
+      display: flex; width: 100%; height: 18px; border-radius: 9px; overflow: hidden;
+      background: var(--surface-raised); border: 1px solid var(--border); margin-bottom: 14px;
+    }
+    .stack-seg { height: 100%; min-width: 2px; }
+    .bar-row { margin-bottom: 11px; }
+    .bar-top {
+      display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;
+      gap: 6px; font-size: 0.82rem; margin-bottom: 4px;
+    }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 7px; vertical-align: middle; }
+    .bar-track { height: 9px; border-radius: 999px; background: var(--surface-raised); overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; border-radius: 999px; }
+    .cmp-pair { margin-bottom: 14px; }
+    .cmp-label { font-weight: 700; font-size: 0.85rem; margin-bottom: 5px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .cmp-line { display: grid; grid-template-columns: 112px 1fr 86px; align-items: center; gap: 8px; margin-bottom: 4px; font-size: 0.78rem; }
+    .ba-line { grid-template-columns: 88px 1fr 104px; }
+    .ba-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+    /* Tables */
+    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th {
+      font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase;
+      letter-spacing: 0.04em; color: var(--text-muted); white-space: nowrap;
+    }
+    td.num, th.num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .cell-sub { font-size: 0.75rem; color: var(--text-muted); margin-top: 2px; }
+
+    /* Time-Series Boxes */
+    .ts-box {
+      background: var(--surface-raised); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 14px;
+    }
+    .ts-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; font-size: 0.84rem; }
+    .ts-meta { font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-secondary); }
+    .ts-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 6px; font-size: 0.75rem; color: var(--text-secondary); }
+    .ts-legend i { display: inline-block; width: 10px; height: 3px; margin-right: 5px; vertical-align: middle; border-radius: 2px; }
+
+    /* Flamegraph Embeds */
+    .fg-card { margin-bottom: 22px; }
+    .fg-toolbar {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 10px; margin-bottom: 12px;
+    }
+    .fg-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .fg-input {
+      background: var(--surface-raised); color: var(--text); border: 1px solid var(--border-strong);
+      border-radius: 7px; padding: 6px 10px; font-family: var(--font-mono); font-size: 0.8rem; width: 220px; max-width: 100%;
+    }
+    .fg-frame-wrap {
+      width: 100%; overflow-x: auto; border-radius: 10px; border: 1px solid var(--border);
+      background: #0f162a;
+    }
+    .fg-object { width: 100%; height: auto; aspect-ratio: 1200 / 1050; display: block; border: 0; }
+    .fg-object-mem { aspect-ratio: 1200 / 654; }
+
+    /* Optimization Roadmap */
+    .opt-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .opt-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md);
+      padding: 18px 20px; box-shadow: var(--shadow-card);
+    }
+    .opt-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+    .opt-rank {
+      display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 8px;
+      background: var(--accent-soft); color: var(--accent); font-family: var(--font-mono); font-weight: 800; font-size: 0.82rem; flex-shrink: 0;
+    }
+    .opt-head h3 { margin: 0; font-size: 0.98rem; flex: 1; min-width: 180px; }
+    .opt-ev, .opt-gain { margin: 0 0 8px; font-size: 0.85rem; color: var(--text-secondary); }
+    .opt-gain strong { color: var(--emerald); }
+    .opt-ptrs { margin: 8px 0 0; padding-left: 18px; font-size: 0.78rem; color: var(--text-muted); }
+    .opt-ptrs li { margin-bottom: 3px; }
+
+    /* Spec List */
+    .spec-list { list-style: none; margin: 0; padding: 0; }
+    .spec-list li {
+      display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;
+      gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 0.85rem;
+    }
+    .spec-list li:last-child { border-bottom: none; }
+    .spec-k { color: var(--text-secondary); }
+    .spec-v { font-family: var(--font-mono); font-weight: 700; }
+
+    .flood-callout {
+      margin-top: 16px; padding: 14px 16px; border-radius: 10px;
+      background: var(--emerald-soft); border: 1px solid rgba(79,209,165,0.34);
+      font-size: 0.86rem;
+    }
+
+    .site-footer { padding: 28px 0 42px; color: var(--text-muted); font-size: 0.82rem; }
+    .footer-inner { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+
+    .is-hidden { display: none; }
+
+    @media (max-width: 960px) {
+      .kpi-grid, .ba-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .opt-grid { grid-template-columns: 1fr; }
+      .site-nav { display: none; }
+    }
+    @media (max-width: 560px) {
+      .container { padding-inline: 14px; }
+      .kpi-grid, .ba-kpi-grid { grid-template-columns: 1fr; }
+      .cmp-line { grid-template-columns: 76px 1fr 66px; font-size: 0.74rem; }
+      .ba-line { grid-template-columns: 68px 1fr 84px; }
+      .brand-tag { display: none; }
+      .btn-back { padding: 5px 8px; font-size: 0.76rem; }
+      .fg-input { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./index.html">
+        <span class="brand-mark">H</span>
+        <span>Hopak</span>
+        <span class="brand-tag">Perf &amp; Flamegraphs</span>
+      </a>
+      <nav class="site-nav" aria-label="Report Sections">
+        <a href="#overview">Overview</a>
+        <a href="#before-after">Before vs. After</a>
+        <a href="#iperf">iperf3 Suite</a>
+        <a href="#cpu-mem">CPU &amp; Memory</a>
+        <a href="#flamegraphs">Flamegraphs</a>
+        <a href="#bottlenecks">Bottlenecks</a>
+        <a href="./defense-report.html">Defense Report</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn-back" href="./index.html">&larr; Hopak</a>
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" title="Toggle dark/light theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" id="overview">
+      <div class="container">
+        <div class="verdict-pill">REAL MEASUREMENTS · 9 DOCKER IPERF3 RUNS · 8,779 SIGPROF STACKS · 32,768 ALLOC STACKS</div>
+        <h1>Performance, CPU/Memory &amp; <span class="accent-text">Flamegraph Analysis</span></h1>
+        <p class="hero-lead">
+          Head-to-head <code>iperf3 -J</code> benchmarks of <strong>Kernel WireGuard</strong> (UDP 51821) vs.
+          <strong>CNSA 2.0 Post-Quantum QUIC</strong> (<code>ML-KEM-1024 + ML-DSA-87</code>, <code>AES-256-GCM</code> + outer
+          <code>AES-256-GMAC</code> stealth, UDP 51822) across live rootless Docker containers with 250 ms
+          <code>/proc</code> telemetry, paired with real <code>SIGPROF</code> CPU and <code>GlobalAlloc</code> heap flamegraphs.
+          Generated 2026-12-05 20:58 UTC.
+        </p>
+
+        <div class="env-strip">
+          <span class="env-chip">CPU: Intel(R) Core(TM) Ultra 9 185H (22 threads)</span>
+          <span class="env-chip">Kernel: Linux 7.3.6-11-omarchy (x86_64)</span>
+          <span class="env-chip">Lab: rootless Docker internal RFC 5737 LAN (192.0.2.0/24), MTU 1420</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Docker iperf3 TCP 1-Stream</div>
+            <div class="kpi-value">2,296 <span class="kpi-unit">Mbps</span></div>
+            <div class="kpi-sub">CNSA 2.0 QUIC (105.3% of Kernel WG 2,181 Mbps) · Bidir 3,497 Mbps</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">QUIC Under 99.7 kpps Flood</div>
+            <div class="kpi-value">100.9<span class="kpi-unit">%</span></div>
+            <div class="kpi-sub">2,316 Mbps · 1,342,705 flood pkts dropped in raw/FastDrop</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">hopakd CPU Cost (QUIC vs WG)</div>
+            <div class="kpi-value">69.9<span class="kpi-unit">% core</span></div>
+            <div class="kpi-sub">Hub 2,817 ms/GiB (56% kernel) · WG daemon: 0.0%</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">hopakd Live Memory (RSS / PSS)</div>
+            <div class="kpi-value">13.7 <span class="kpi-unit">MiB HWM</span></div>
+            <div class="kpi-sub">Idle 10.9 &rarr; Retained 12.6 MiB · PSS 7.3 MiB · PDirty 2.86 MiB</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">In-Process CNSA 2.0 Bidir (S9)</div>
+            <div class="kpi-value">6,230 <span class="kpi-unit">Mbps</span></div>
+            <div class="kpi-sub">608.4 kpps sustained (no TUN syscalls) · 3.65M packets profiled</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">#1 CPU Subsystem Hotspot</div>
+            <div class="kpi-value">46.77<span class="kpi-unit">%</span></div>
+            <div class="kpi-sub">Socket I/O (sendmmsg/recvmsg) · Top leaf: <code>sendmmsg</code> (32.08%)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Heap Alloc Churn / Packet</div>
+            <div class="kpi-value">0.53 <span class="kpi-unit">allocs</span></div>
+            <div class="kpi-sub">1,526 B/pkt · 86.0% from <code>quinn</code> RX <code>BytesMut</code></div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">S9 Heap Lifecycle (Zero Leak)</div>
+            <div class="kpi-value">6.17 <span class="kpi-unit">MiB pk</span></div>
+            <div class="kpi-sub">Idle 1.42 &rarr; Steady 1.48 &rarr; Teardown 0.37 MiB</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="before-after">
+      <div class="container">
+        <span class="section-kicker">Measured Optimization Impact · Baseline (2026-12-05 18:39 UTC) vs. Optimized</span>
+        <h2>Before vs. After: All 6 Dataplane Optimizations Landed &amp; Verified</h2>
+        <p class="section-sub">
+          Exact head-to-head deltas comparing pre-optimization baseline (<code>tools/perf-results-baseline.json</code>) against the optimized build
+          carrying Linux <code>IFF_VNET_HDR</code> TCP GSO/GRO (<code>Framing::VirtioNetV1</code>), 32&times; <code>recvmmsg</code>, zero-alloc 64-segment <code>sendmmsg</code>,
+          bounded <code>SlabPool</code>, single-block AES-256-ECB sequence masking, and lock-free egress. Userspace CNSA 2.0 Post-Quantum QUIC now
+          <strong>outperforms in-kernel WireGuard on every Docker TCP workload (+5.3% to +19.4%)</strong>.
+        </p>
+
+        <div class="kpi-grid ba-kpi-grid" style="margin-bottom:20px;">
+          <div class="kpi-card">
+            <div class="kpi-label">Docker TCP Bidir Gain</div>
+            <div class="kpi-value" style="color:var(--emerald)">+67.1<span class="kpi-unit">%</span></div>
+            <div class="kpi-sub">2,093 &rarr; <strong>3,497 Mbps</strong> · now <strong>119.4% of Kernel WG</strong></div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Docker TCP 1-Str &amp; 4-Str</div>
+            <div class="kpi-value" style="color:var(--emerald)">+21.4% <span class="kpi-unit">/ +31.2%</span></div>
+            <div class="kpi-sub">1-str: 1,891 &rarr; 2,296 Mbps (105.3% WG) · 4-str: 2,347 Mbps (115.3% WG)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Hub CPU Cost / GiB (Bidir)</div>
+            <div class="kpi-value" style="color:var(--emerald)">-46.0<span class="kpi-unit">%</span></div>
+            <div class="kpi-sub">3,304 &rarr; <strong>1,783 ms/GiB</strong> · 1-str: 3,925 &rarr; 2,817 (-28.2%)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Under-Flood Throughput</div>
+            <div class="kpi-value" style="color:var(--emerald)">+24.8<span class="kpi-unit">%</span></div>
+            <div class="kpi-sub">1,855 &rarr; <strong>2,316 Mbps</strong> (100.9% retention) · Hub sys 68.7% &rarr; 55.1%</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">S9 Heap Allocs / Packet</div>
+            <div class="kpi-value" style="color:var(--emerald)">-78.0<span class="kpi-unit">%</span></div>
+            <div class="kpi-sub">2.40 &rarr; <strong>0.53 allocs/pkt</strong> · 1,627 &rarr; 1,526 B/pkt (-6.2%)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">S9 Goodput &amp; Allocator CPU</div>
+            <div class="kpi-value" style="color:var(--emerald)">+7.4<span class="kpi-unit">% Gbps</span></div>
+            <div class="kpi-sub">5.80 &rarr; <strong>6.23 Gbps</strong> (608.4 kpps) · Alloc CPU 8.29% &rarr; 2.98%</div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:20px;">
+          <div class="card-head">
+            <h3>Docker CNSA 2.0 QUIC Throughput: Baseline vs. Optimized (<code>iperf3 -J</code>)</h3>
+            <span class="badge badge-emerald">Beats Kernel WG on all TCP runs</span>
+          </div>
+          <div class="cmp-pair"><div class="cmp-label"><span>TCP 1-Stream</span><span class="badge badge-emerald">+21.4% (+405 Mbps) · now 105.3% of Kernel WG</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--text-muted)">Baseline</span><div class="bar-track"><div class="bar-fill" style="width:54.1%;background:var(--text-muted);opacity:0.55"></div></div><span class="mono" style="text-align:right;white-space:nowrap">1,890.6 Mbps</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--emerald)">Optimized</span><div class="bar-track"><div class="bar-fill" style="width:65.6%;background:var(--emerald)"></div></div><span class="mono" style="text-align:right;white-space:nowrap"><strong>2,295.6 Mbps</strong></span></div></div><div class="cmp-pair"><div class="cmp-label"><span>TCP 4-Stream</span><span class="badge badge-emerald">+31.2% (+558 Mbps) · now 115.3% of Kernel WG</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--text-muted)">Baseline</span><div class="bar-track"><div class="bar-fill" style="width:51.2%;background:var(--text-muted);opacity:0.55"></div></div><span class="mono" style="text-align:right;white-space:nowrap">1,789.3 Mbps</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--emerald)">Optimized</span><div class="bar-track"><div class="bar-fill" style="width:67.1%;background:var(--emerald)"></div></div><span class="mono" style="text-align:right;white-space:nowrap"><strong>2,347.3 Mbps</strong></span></div></div><div class="cmp-pair"><div class="cmp-label"><span>TCP Bidirectional</span><span class="badge badge-emerald">+67.1% (+1,404 Mbps) · now 119.4% of Kernel WG</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--text-muted)">Baseline</span><div class="bar-track"><div class="bar-fill" style="width:59.8%;background:var(--text-muted);opacity:0.55"></div></div><span class="mono" style="text-align:right;white-space:nowrap">2,092.8 Mbps</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--emerald)">Optimized</span><div class="bar-track"><div class="bar-fill" style="width:100.0%;background:var(--emerald)"></div></div><span class="mono" style="text-align:right;white-space:nowrap"><strong>3,497.3 Mbps</strong></span></div></div><div class="cmp-pair"><div class="cmp-label"><span>UDP Unconstrained</span><span class="badge badge-emerald">+4.4% (+103 Mbps) · now 83.9% of Kernel WG</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--text-muted)">Baseline</span><div class="bar-track"><div class="bar-fill" style="width:66.7%;background:var(--text-muted);opacity:0.55"></div></div><span class="mono" style="text-align:right;white-space:nowrap">2,330.9 Mbps</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--emerald)">Optimized</span><div class="bar-track"><div class="bar-fill" style="width:69.6%;background:var(--emerald)"></div></div><span class="mono" style="text-align:right;white-space:nowrap"><strong>2,433.8 Mbps</strong></span></div></div><div class="cmp-pair"><div class="cmp-label"><span>TCP 1-Stream + Flood</span><span class="badge badge-emerald">+24.8% (+460 Mbps) · now 106.2% of Kernel WG</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--text-muted)">Baseline</span><div class="bar-track"><div class="bar-fill" style="width:53.0%;background:var(--text-muted);opacity:0.55"></div></div><span class="mono" style="text-align:right;white-space:nowrap">1,855.3 Mbps</span></div><div class="cmp-line ba-line"><span class="mono" style="color:var(--emerald)">Optimized</span><div class="bar-track"><div class="bar-fill" style="width:66.2%;background:var(--emerald)"></div></div><span class="mono" style="text-align:right;white-space:nowrap"><strong>2,315.8 Mbps</strong></span></div></div>
+        </div>
+
+        <div class="card" style="margin-bottom:20px;">
+          <div class="card-head">
+            <h3>Complete Docker Before vs. After Matrix (Throughput, CPU %, ms/GiB, Kernel Share)</h3>
+            <span class="badge badge-blue">5 CNSA 2.0 QUIC Scenarios</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Workload</th>
+                  <th class="num">Throughput (Mbps)</th>
+                  <th class="num">Hub Avg CPU</th>
+                  <th class="num">Hub ms/GiB</th>
+                  <th class="num">Node ms/GiB</th>
+                  <th class="num">Hub Kernel %</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>TCP 1-Stream</strong><div class='cell-sub'>vs WG: 76.9% &rarr; <strong>105.3%</strong></div></td><td class='num'><div>1,890.6 &rarr; <strong>2,295.6</strong></div><div class='cell-sub'><span class='badge badge-emerald'>+21.4%</span></div></td><td class='num'><div>81.8% &rarr; <strong>69.9%</strong></div><div class='cell-sub'>-12.0 pp</div></td><td class='num'><div>3,925 &rarr; <strong>2,817</strong></div><div class='cell-sub'><span class='badge badge-emerald'>-28.2%</span></div></td><td class='num'><div>3,193 &rarr; <strong>2,477</strong></div><div class='cell-sub'>-22.4%</div></td><td class='num'><div>68.1% &rarr; <strong>56.2%</strong></div><div class='cell-sub'>-11.9 pp</div></td></tr><tr><td><strong>TCP 4-Stream</strong><div class='cell-sub'>vs WG: 71.1% &rarr; <strong>115.3%</strong></div></td><td class='num'><div>1,789.3 &rarr; <strong>2,347.3</strong></div><div class='cell-sub'><span class='badge badge-emerald'>+31.2%</span></div></td><td class='num'><div>74.4% &rarr; <strong>68.5%</strong></div><div class='cell-sub'>-5.9 pp</div></td><td class='num'><div>3,850 &rarr; <strong>2,704</strong></div><div class='cell-sub'><span class='badge badge-emerald'>-29.8%</span></div></td><td class='num'><div>3,149 &rarr; <strong>2,437</strong></div><div class='cell-sub'>-22.6%</div></td><td class='num'><div>67.3% &rarr; <strong>57.1%</strong></div><div class='cell-sub'>-10.2 pp</div></td></tr><tr><td><strong>TCP Bidirectional</strong><div class='cell-sub'>vs WG: 57.8% &rarr; <strong>119.4%</strong></div></td><td class='num'><div>2,092.8 &rarr; <strong>3,497.3</strong></div><div class='cell-sub'><span class='badge badge-emerald'>+67.1%</span></div></td><td class='num'><div>74.7% &rarr; <strong>67.3%</strong></div><div class='cell-sub'>-7.4 pp</div></td><td class='num'><div>3,304 &rarr; <strong>1,783</strong></div><div class='cell-sub'><span class='badge badge-emerald'>-46.0%</span></div></td><td class='num'><div>3,136 &rarr; <strong>1,741</strong></div><div class='cell-sub'>-44.5%</div></td><td class='num'><div>74.5% &rarr; <strong>63.6%</strong></div><div class='cell-sub'>-10.9 pp</div></td></tr><tr><td><strong>UDP Unconstrained</strong><div class='cell-sub'>vs WG: 72.7% &rarr; <strong>83.9%</strong></div></td><td class='num'><div>2,330.9 &rarr; <strong>2,433.8</strong></div><div class='cell-sub'><span class='badge badge-emerald'>+4.4%</span></div></td><td class='num'><div>78.3% &rarr; <strong>76.0%</strong></div><div class='cell-sub'>-2.3 pp</div></td><td class='num'><div>3,182 &rarr; <strong>3,090</strong></div><div class='cell-sub'><span class='badge badge-emerald'>-2.9%</span></div></td><td class='num'><div>2,364 &rarr; <strong>2,307</strong></div><div class='cell-sub'>-2.4%</div></td><td class='num'><div>66.2% &rarr; <strong>64.6%</strong></div><div class='cell-sub'>-1.6 pp</div></td></tr><tr><td><strong>TCP 1-Stream + Flood</strong><div class='cell-sub'>vs WG: 75.5% &rarr; <strong>106.2%</strong></div></td><td class='num'><div>1,855.3 &rarr; <strong>2,315.8</strong></div><div class='cell-sub'><span class='badge badge-emerald'>+24.8%</span></div></td><td class='num'><div>82.2% &rarr; <strong>70.4%</strong></div><div class='cell-sub'>-11.8 pp</div></td><td class='num'><div>4,004 &rarr; <strong>2,815</strong></div><div class='cell-sub'><span class='badge badge-emerald'>-29.7%</span></div></td><td class='num'><div>3,272 &rarr; <strong>2,444</strong></div><div class='cell-sub'>-25.3%</div></td><td class='num'><div>68.7% &rarr; <strong>55.1%</strong></div><div class='cell-sub'>-13.6 pp</div></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Spike S9 &amp; Flamegraph Hotspot Shifts (<code>SIGPROF</code> + <code>GlobalAlloc</code>)</h3>
+            <span class="badge badge-emerald">0 allocs in hopak-quinn::mux</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Measured Profiling Metric &amp; Optimization Driver</th>
+                  <th class="num">Baseline</th>
+                  <th class="num">Optimized</th>
+                  <th class="num">Delta</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>Allocator / Memory CPU Self-Share (SIGPROF)</strong><div class='cell-sub'>Target #3 (stack sendmmsg) + Target #4 (SlabPool) eliminated hopak-quinn heap churn</div></td><td class='num'>8.29%</td><td class='num'><strong>2.98%</strong></td><td class='num'><span class='badge badge-emerald'>-5.31 pp (-64.0%)</span></td></tr><tr><td><strong>Per-Datagram recvmsg() Self-Time (syscall3)</strong><div class='cell-sub'>Target #2: batched 32x recvmmsg() replaced per-datagram recvmsg() loop</div></td><td class='num'>10.23%</td><td class='num'><strong>0.00%</strong></td><td class='num'><span class='badge badge-emerald'>-10.23 pp (eliminated)</span></td></tr><tr><td><strong>Heap Allocs / Packet (GlobalAlloc)</strong><div class='cell-sub'>Target #3 + #4: SlabPool + stack-allocated sendmmsg headers (0 allocs in hopak-quinn::mux)</div></td><td class='num'>2.40 / pkt</td><td class='num'><strong>0.53 / pkt</strong></td><td class='num'><span class='badge badge-emerald'>-78.0%</span></td></tr><tr><td><strong>Vec&lt;MMsgHdr&gt; Heap Callsite Share</strong><div class='cell-sub'>Target #3: fixed stack arrays [MMsgHdr; 64] + MAX_TX_SEGMENTS 16 -&gt; 64</div></td><td class='num'>3.84%</td><td class='num'><strong>0.00%</strong></td><td class='num'><span class='badge badge-emerald'>-3.84 pp (eliminated)</span></td></tr><tr><td><strong>glibc __default_morecore / sbrk Self-Time</strong><div class='cell-sub'>Target #4: 78% lower heap allocation rate cuts allocator contention</div></td><td class='num'>3.13%</td><td class='num'><strong>1.09%</strong></td><td class='num'><span class='badge badge-emerald'>-2.04 pp (-65.2%)</span></td></tr><tr><td><strong>aws_lc_aes_hw_encrypt Self-Time</strong><div class='cell-sub'>Target #5: single-block AES-256-ECB sequence mask replaces second AES-GCM setup</div></td><td class='num'>4.83%</td><td class='num'><strong>3.98%</strong></td><td class='num'><span class='badge badge-emerald'>-0.85 pp (-17.6%)</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="iperf">
+      <div class="container">
+        <span class="section-kicker">Docker Rootless Lab · Real iperf3 -J + /proc Telemetry</span>
+        <h2>Kernel WireGuard vs. CNSA 2.0 PQC QUIC Throughput &amp; CPU Efficiency</h2>
+        <p class="section-sub">
+          Every run executes real <code>iperf3 -J</code> traffic between <code>box2</code> (<code>192.0.2.20</code>) and
+          <code>hub</code> (<code>192.0.2.10</code>) over <code>hpk0</code> (MTU 1420) while sampling <code>/proc/&lt;pid&gt;/stat</code>,
+          <code>status</code>, and <code>smaps_rollup</code> every 250 ms on both endpoints.
+        </p>
+
+        <div class="card" style="margin-bottom:20px;">
+          <div class="card-head">
+            <h3>Head-to-Head Comparison Across All 5 Workloads</h3>
+            <div class="chip-group">
+              <button type="button" class="chip is-active" data-cmp="mbps">Throughput (Mbps)</button>
+              <button type="button" class="chip" data-cmp="cpu_gib">Combined hopakd CPU (ms/GiB)</button>
+              <button type="button" class="chip" data-cmp="hub_cpu">Hub hopakd Avg CPU (%)</button>
+            </div>
+          </div>
+          <div id="cmp-bars"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Full 9-Scenario <code>iperf3</code> + Live <code>hopakd</code> Telemetry Matrix</h3>
+            <span class="badge badge-emerald">0 Failures</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Backend</th>
+                  <th>Scenario &amp; Flags</th>
+                  <th class="num">Mbps</th>
+                  <th class="num">RTT ms</th>
+                  <th class="num">Hub CPU</th>
+                  <th class="num">Hub U/S</th>
+                  <th class="num">Hub ms/GiB</th>
+                  <th class="num">Node CPU (ms/GiB)</th>
+                  <th class="num">Hub RSS/PSS MiB</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><span class="badge badge-blue">Kernel WG</span></td><td><strong>Kernel WG · TCP 1-stream</strong><div class='cell-sub'><code>iperf3 -t 10</code> · 0 retrans</div></td><td class='num'><strong>2,180.7</strong></td><td class='num'>0.568</td><td class='num'>0.0% <span class='cell-sub'>(0% pk)</span></td><td class='num'>0% / 0%</td><td class='num'>0</td><td class='num'>0.0% <span class='cell-sub'>(0)</span></td><td class='num'>9.0 / 4.6</td></tr><tr><td><span class="badge badge-blue">Kernel WG</span></td><td><strong>Kernel WG · TCP 4-stream</strong><div class='cell-sub'><code>iperf3 -P 4 -t 10</code> · 0 retrans</div></td><td class='num'><strong>2,035.4</strong></td><td class='num'>0.402</td><td class='num'>0.0% <span class='cell-sub'>(0% pk)</span></td><td class='num'>0% / 0%</td><td class='num'>0</td><td class='num'>0.0% <span class='cell-sub'>(0)</span></td><td class='num'>9.0 / 4.7</td></tr><tr><td><span class="badge badge-blue">Kernel WG</span></td><td><strong>Kernel WG · TCP Bidirectional</strong><div class='cell-sub'><code>iperf3 --bidir -t 10</code> · 0 retrans</div></td><td class='num'><strong>2,929.7</strong></td><td class='num'>0.575</td><td class='num'>0.1% <span class='cell-sub'>(4% pk)</span></td><td class='num'>100% / 0%</td><td class='num'>3</td><td class='num'>0.0% <span class='cell-sub'>(0)</span></td><td class='num'>9.0 / 4.6</td></tr><tr><td><span class="badge badge-blue">Kernel WG</span></td><td><strong>Kernel WG · UDP Unconstrained</strong><div class='cell-sub'><code>iperf3 -u -b 0 -l 1200 -t 5</code> · loss 0.00% · jit 0.003ms</div></td><td class='num'><strong>2,900.4</strong></td><td class='num'>0.514</td><td class='num'>0.0% <span class='cell-sub'>(0% pk)</span></td><td class='num'>0% / 0%</td><td class='num'>0</td><td class='num'>0.0% <span class='cell-sub'>(0)</span></td><td class='num'>9.0 / 4.6</td></tr><tr><td><span class="badge badge-accent">CNSA 2.0 QUIC</span></td><td><strong>CNSA 2.0 QUIC · TCP 1-stream</strong><div class='cell-sub'><code>iperf3 -t 10</code> · 0 retrans</div></td><td class='num'><strong>2,295.6</strong></td><td class='num'>0.348</td><td class='num'>69.9% <span class='cell-sub'>(80% pk)</span></td><td class='num'>44% / 56%</td><td class='num'>2,817</td><td class='num'>61.4% <span class='cell-sub'>(2,477)</span></td><td class='num'>12.1 / 6.7</td></tr><tr><td><span class="badge badge-accent">CNSA 2.0 QUIC</span></td><td><strong>CNSA 2.0 QUIC · TCP 4-stream</strong><div class='cell-sub'><code>iperf3 -P 4 -t 10</code> · 0 retrans</div></td><td class='num'><strong>2,347.3</strong></td><td class='num'>0.265</td><td class='num'>68.5% <span class='cell-sub'>(80% pk)</span></td><td class='num'>43% / 57%</td><td class='num'>2,704</td><td class='num'>63.2% <span class='cell-sub'>(2,437)</span></td><td class='num'>12.7 / 7.3</td></tr><tr><td><span class="badge badge-accent">CNSA 2.0 QUIC</span></td><td><strong>CNSA 2.0 QUIC · TCP Bidirectional</strong><div class='cell-sub'><code>iperf3 --bidir -t 10</code> · 0 retrans</div></td><td class='num'><strong>3,497.3</strong></td><td class='num'>0.240</td><td class='num'>67.3% <span class='cell-sub'>(80% pk)</span></td><td class='num'>36% / 64%</td><td class='num'>1,783</td><td class='num'>65.8% <span class='cell-sub'>(1,741)</span></td><td class='num'>12.6 / 7.2</td></tr><tr><td><span class="badge badge-accent">CNSA 2.0 QUIC</span></td><td><strong>CNSA 2.0 QUIC · UDP Unconstrained</strong><div class='cell-sub'><code>iperf3 -u -b 0 -l 1200 -t 5</code> · loss 79.00% · jit 0.004ms</div></td><td class='num'><strong>2,433.8</strong></td><td class='num'>0.360</td><td class='num'>76.0% <span class='cell-sub'>(96% pk)</span></td><td class='num'>35% / 65%</td><td class='num'>3,090</td><td class='num'>56.7% <span class='cell-sub'>(2,307)</span></td><td class='num'>13.7 / 8.3</td></tr><tr><td><span class="badge badge-emerald">QUIC + Flood</span></td><td><strong>CNSA 2.0 QUIC · TCP 1-stream Under UDP Flood</strong><div class='cell-sub'><code>iperf3 -t 10</code> · 0 retrans</div></td><td class='num'><strong>2,315.8</strong></td><td class='num'>0.242</td><td class='num'>70.4% <span class='cell-sub'>(80% pk)</span></td><td class='num'>45% / 55%</td><td class='num'>2,815</td><td class='num'>62.6% <span class='cell-sub'>(2,444)</span></td><td class='num'>12.7 / 7.3</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="flood-callout">
+            <strong>Live Under-Flood Verification (<code>quic_tcp_1_flood</code>):</strong>
+            Attacker container <code>phone</code> (<code>192.0.2.30</code>) blasted <strong>1,342,720 UDP datagrams</strong>
+            at <strong>99,671 pps</strong> into <code>hub:51822</code> throughout the 10-second <code>iperf3</code> run.
+            Hopak auto-banned <code>192.0.2.30</code> in Linux <code>nft raw @udp_ban_v4</code> (<strong>1,342,687</strong> kernel drops +
+            <strong>18</strong> pre-GMAC <code>FastDropCache</code> drops), sustaining
+            <strong>2,315.8 Mbps (100.9% retention)</strong> with only <strong>+0.55 pp</strong> hub CPU delta.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="cpu-mem">
+      <div class="container">
+        <span class="section-kicker">250 ms /proc Time-Series &amp; Resident Memory Footprint</span>
+        <h2>Live <code>hopakd</code> CPU (User vs. Kernel) &amp; Memory Lifecycle</h2>
+        <p class="section-sub">
+          Notice the dominant pattern on Linux: in userspace PQC QUIC mode, <strong>55%–76%</strong> of <code>hopakd</code> CPU time
+          is spent inside the Linux kernel (<code>read/write</code> on <code>/dev/net/tun</code> + <code>sendmmsg/recvmsg</code>),
+          while private resident memory stays flat at <strong>1.30 &rarr; 2.86 MiB</strong> across &gt;10 GiB transferred.
+        </p>
+
+        <div class="grid-2" style="margin-bottom:18px;">
+          <div class="ts-box"><div class="ts-head"><strong>Hub hopakd · CNSA 2.0 QUIC TCP 1-Stream (10s)</strong><span class="ts-meta">Avg 69.9% (user 44% / sys 56%) · Peak 79.9% · 2,817 ms/GiB</span></div><svg viewBox="0 0 540 200" width="100%" style="display:block;max-width:100%" role="img" aria-label="Hub hopakd · CNSA 2.0 QUIC TCP 1-Stream (10s)"><line x1="42" y1="172.0" x2="492" y2="172.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="175.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">0%</text><line x1="42" y1="134.5" x2="492" y2="134.5" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="138.0" text-anchor="end" font-size="9.5" fill="var(--text-muted)">25%</text><line x1="42" y1="97.0" x2="492" y2="97.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="100.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">50%</text><line x1="42" y1="59.5" x2="492" y2="59.5" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="63.0" text-anchor="end" font-size="9.5" fill="var(--text-muted)">75%</text><line x1="42" y1="22.0" x2="492" y2="22.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="25.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">100%</text><text x="498" y="175.5" text-anchor="start" font-size="9.5" fill="var(--emerald)">0M</text><text x="498" y="100.0" text-anchor="start" font-size="9.5" fill="var(--emerald)">8M</text><text x="498" y="25.6" text-anchor="start" font-size="9.5" fill="var(--emerald)">15M</text><polygon points="42.0,172.0 52.5,172.0 62.9,136.1 73.4,52.2 83.8,58.3 94.3,58.2 104.8,58.3 115.2,58.3 125.7,58.3 136.2,58.3 146.6,58.2 157.1,64.2 167.5,64.2 178.0,58.3 188.5,64.3 198.9,58.2 209.4,58.3 219.9,64.3 230.3,58.3 240.8,64.3 251.3,58.3 261.7,58.3 272.2,58.3 282.7,64.3 293.1,52.3 303.6,58.3 314.1,64.3 324.5,52.3 335.0,58.3 345.5,58.3 355.9,64.3 366.4,58.3 376.8,52.2 387.3,58.3 397.8,58.4 408.2,58.4 418.7,58.3 429.2,64.2 439.7,58.4 450.1,58.3 460.6,64.4 471.1,58.3 481.6,100.3 492.0,172.0 492.0,172.0" fill="rgba(242,123,56,0.18)"/><polygon points="42.0,172.0 52.5,172.0 62.9,154.0 73.4,100.1 83.8,106.2 94.3,106.1 104.8,106.2 115.2,112.2 125.7,118.2 136.2,106.2 146.6,106.2 157.1,106.1 167.5,118.1 178.0,106.2 188.5,112.2 198.9,106.1 209.4,106.2 219.9,112.2 230.3,112.2 240.8,106.2 251.3,106.2 261.7,112.2 272.2,100.2 282.7,112.2 293.1,106.2 303.6,106.2 314.1,112.2 324.5,94.2 335.0,106.2 345.5,112.2 355.9,112.2 366.4,112.1 376.8,106.1 387.3,112.2 397.8,112.2 408.2,112.2 418.7,106.2 429.2,106.1 439.7,106.2 450.1,106.2 460.6,118.2 471.1,106.2 481.6,136.1 492.0,172.0 492.0,172.0" fill="rgba(122,162,247,0.22)"/><polyline points="52.5,172.0 62.9,136.1 73.4,52.2 83.8,58.3 94.3,58.2 104.8,58.3 115.2,58.3 125.7,58.3 136.2,58.3 146.6,58.2 157.1,64.2 167.5,64.2 178.0,58.3 188.5,64.3 198.9,58.2 209.4,58.3 219.9,64.3 230.3,58.3 240.8,64.3 251.3,58.3 261.7,58.3 272.2,58.3 282.7,64.3 293.1,52.3 303.6,58.3 314.1,64.3 324.5,52.3 335.0,58.3 345.5,58.3 355.9,64.3 366.4,58.3 376.8,52.2 387.3,58.3 397.8,58.4 408.2,58.4 418.7,58.3 429.2,64.2 439.7,58.4 450.1,58.3 460.6,64.4 471.1,58.3 481.6,100.3 492.0,172.0" fill="none" stroke="var(--accent)" stroke-width="2"/><polyline points="52.5,172.0 62.9,154.0 73.4,100.1 83.8,106.2 94.3,106.1 104.8,106.2 115.2,112.2 125.7,118.2 136.2,106.2 146.6,106.2 157.1,106.1 167.5,118.1 178.0,106.2 188.5,112.2 198.9,106.1 209.4,106.2 219.9,112.2 230.3,112.2 240.8,106.2 251.3,106.2 261.7,112.2 272.2,100.2 282.7,112.2 293.1,106.2 303.6,106.2 314.1,112.2 324.5,94.2 335.0,106.2 345.5,112.2 355.9,112.2 366.4,112.1 376.8,106.1 387.3,112.2 397.8,112.2 408.2,112.2 418.7,106.2 429.2,106.1 439.7,106.2 450.1,106.2 460.6,118.2 471.1,106.2 481.6,136.1 492.0,172.0" fill="none" stroke="var(--blue)" stroke-width="1.6"/><polyline points="52.5,63.7 62.9,59.2 73.4,54.6 83.8,54.5 94.3,54.5 104.8,54.5 115.2,52.6 125.7,52.6 136.2,52.6 146.6,52.6 157.1,52.6 167.5,53.3 178.0,53.3 188.5,53.3 198.9,53.3 209.4,53.3 219.9,53.3 230.3,53.3 240.8,53.3 251.3,53.3 261.7,53.3 272.2,53.3 282.7,53.3 293.1,53.3 303.6,53.3 314.1,53.3 324.5,53.3 335.0,52.0 345.5,52.0 355.9,52.0 366.4,52.0 376.8,52.0 387.3,52.0 397.8,52.0 408.2,52.0 418.7,52.0 429.2,52.0 439.7,52.0 450.1,52.0 460.6,52.0 471.1,52.0 481.6,52.0 492.0,52.0" fill="none" stroke="var(--emerald)" stroke-width="1.6" stroke-dasharray="4,2"/><polyline points="52.5,116.1 62.9,111.8 73.4,107.2 83.8,107.1 94.3,107.1 104.8,107.1 115.2,105.2 125.7,105.2 136.2,105.2 146.6,105.2 157.1,105.2 167.5,105.8 178.0,105.8 188.5,105.8 198.9,105.8 209.4,105.8 219.9,105.8 230.3,105.8 240.8,105.8 251.3,105.8 261.7,105.8 272.2,105.8 282.7,105.8 293.1,105.8 303.6,105.8 314.1,105.8 324.5,105.8 335.0,105.5 345.5,105.5 355.9,105.6 366.4,105.6 376.8,105.6 387.3,105.6 397.8,105.6 408.2,105.6 418.7,105.6 429.2,105.6 439.7,105.6 450.1,105.6 460.6,105.6 471.1,105.6 481.6,105.0 492.0,105.0" fill="none" stroke="var(--violet)" stroke-width="1.3" stroke-dasharray="2,2"/><text x="42" y="194" font-size="9.5" fill="var(--text-muted)">0s</text><text x="267.0" y="194" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">Elapsed (10.8s @ 250ms cadence)</text><text x="492" y="194" text-anchor="end" font-size="9.5" fill="var(--text-muted)">10.8s</text></svg><div class="ts-legend"><span><i style="background:var(--accent)"></i>Total CPU %</span><span><i style="background:var(--blue)"></i>Kernel (sys) %</span><span><i style="background:var(--emerald)"></i>RSS MiB</span><span><i style="background:var(--violet)"></i>PSS MiB</span></div></div>
+          <div class="ts-box"><div class="ts-head"><strong>Node hopakd · CNSA 2.0 QUIC TCP 1-Stream (10s)</strong><span class="ts-meta">Avg 61.4% (user 26% / sys 74%) · Peak 67.9% · 2,477 ms/GiB</span></div><svg viewBox="0 0 540 200" width="100%" style="display:block;max-width:100%" role="img" aria-label="Node hopakd · CNSA 2.0 QUIC TCP 1-Stream (10s)"><line x1="42" y1="172.0" x2="492" y2="172.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="175.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">0%</text><line x1="42" y1="134.5" x2="492" y2="134.5" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="138.0" text-anchor="end" font-size="9.5" fill="var(--text-muted)">25%</text><line x1="42" y1="97.0" x2="492" y2="97.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="100.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">50%</text><line x1="42" y1="59.5" x2="492" y2="59.5" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="63.0" text-anchor="end" font-size="9.5" fill="var(--text-muted)">75%</text><line x1="42" y1="22.0" x2="492" y2="22.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="25.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">100%</text><text x="498" y="175.5" text-anchor="start" font-size="9.5" fill="var(--emerald)">0M</text><text x="498" y="100.4" text-anchor="start" font-size="9.5" fill="var(--emerald)">8M</text><text x="498" y="25.5" text-anchor="start" font-size="9.5" fill="var(--emerald)">15M</text><polygon points="42.0,172.0 52.4,172.0 62.9,100.2 73.4,76.2 83.8,70.2 94.3,70.2 104.7,76.2 115.2,70.3 125.7,70.3 136.2,76.3 146.6,70.2 157.1,76.2 167.5,70.3 178.0,76.3 188.5,70.3 199.0,76.3 209.5,70.4 219.9,70.2 230.4,76.2 240.8,70.2 251.3,70.3 261.7,76.2 272.2,70.2 282.6,76.2 293.1,70.3 303.6,70.4 314.1,76.3 324.5,70.3 335.0,76.3 345.5,76.2 355.9,70.3 366.4,70.3 376.9,76.2 387.3,70.3 397.8,76.3 408.3,70.3 418.7,76.2 429.2,70.3 439.6,70.3 450.1,70.4 460.6,76.3 471.1,76.2 481.5,148.1 492.0,172.0 492.0,172.0" fill="rgba(242,123,56,0.18)"/><polygon points="42.0,172.0 52.4,172.0 62.9,118.1 73.4,100.2 83.8,100.2 94.3,94.2 104.7,100.2 115.2,94.2 125.7,100.2 136.2,100.3 146.6,100.2 157.1,100.2 167.5,94.2 178.0,106.2 188.5,94.2 199.0,100.2 209.5,100.3 219.9,94.2 230.4,100.2 240.8,100.2 251.3,100.2 261.7,100.2 272.2,94.1 282.6,100.2 293.1,100.2 303.6,94.3 314.1,100.3 324.5,94.3 335.0,100.2 345.5,106.2 355.9,100.2 366.4,94.2 376.9,100.2 387.3,100.2 397.8,100.2 408.3,94.2 418.7,100.2 429.2,94.2 439.6,100.2 450.1,100.3 460.6,100.2 471.1,100.2 481.5,160.0 492.0,172.0 492.0,172.0" fill="rgba(122,162,247,0.22)"/><polyline points="52.4,172.0 62.9,100.2 73.4,76.2 83.8,70.2 94.3,70.2 104.7,76.2 115.2,70.3 125.7,70.3 136.2,76.3 146.6,70.2 157.1,76.2 167.5,70.3 178.0,76.3 188.5,70.3 199.0,76.3 209.5,70.4 219.9,70.2 230.4,76.2 240.8,70.2 251.3,70.3 261.7,76.2 272.2,70.2 282.6,76.2 293.1,70.3 303.6,70.4 314.1,76.3 324.5,70.3 335.0,76.3 345.5,76.2 355.9,70.3 366.4,70.3 376.9,76.2 387.3,70.3 397.8,76.3 408.3,70.3 418.7,76.2 429.2,70.3 439.6,70.3 450.1,70.4 460.6,76.3 471.1,76.2 481.5,148.1 492.0,172.0" fill="none" stroke="var(--accent)" stroke-width="2"/><polyline points="52.4,172.0 62.9,118.1 73.4,100.2 83.8,100.2 94.3,94.2 104.7,100.2 115.2,94.2 125.7,100.2 136.2,100.3 146.6,100.2 157.1,100.2 167.5,94.2 178.0,106.2 188.5,94.2 199.0,100.2 209.5,100.3 219.9,94.2 230.4,100.2 240.8,100.2 251.3,100.2 261.7,100.2 272.2,94.1 282.6,100.2 293.1,100.2 303.6,94.3 314.1,100.3 324.5,94.3 335.0,100.2 345.5,106.2 355.9,100.2 366.4,94.2 376.9,100.2 387.3,100.2 397.8,100.2 408.3,94.2 418.7,100.2 429.2,94.2 439.6,100.2 450.1,100.3 460.6,100.2 471.1,100.2 481.5,160.0 492.0,172.0" fill="none" stroke="var(--blue)" stroke-width="1.6"/><polyline points="52.4,67.2 62.9,55.5 73.4,53.8 83.8,53.8 94.3,53.8 104.7,53.8 115.2,53.8 125.7,53.8 136.2,53.8 146.6,53.8 157.1,53.8 167.5,53.8 178.0,53.8 188.5,53.8 199.0,53.8 209.5,53.8 219.9,53.8 230.4,53.8 240.8,53.8 251.3,53.8 261.7,53.8 272.2,53.8 282.6,53.8 293.1,53.8 303.6,53.8 314.1,53.8 324.5,53.8 335.0,53.8 345.5,52.0 355.9,52.0 366.4,52.0 376.9,52.0 387.3,52.0 397.8,52.0 408.3,52.0 418.7,52.0 429.2,52.0 439.6,52.0 450.1,52.0 460.6,52.0 471.1,52.0 481.5,52.0 492.0,52.0" fill="none" stroke="var(--emerald)" stroke-width="1.6" stroke-dasharray="4,2"/><polyline points="52.4,118.7 62.9,107.1 73.4,105.5 83.8,105.5 94.3,105.5 104.7,105.5 115.2,105.5 125.7,105.5 136.2,105.5 146.6,105.5 157.1,105.5 167.5,105.5 178.0,105.5 188.5,105.5 199.0,105.5 209.5,105.5 219.9,105.5 230.4,105.5 240.8,105.5 251.3,105.5 261.7,105.5 272.2,105.5 282.6,105.5 293.1,105.5 303.6,105.5 314.1,105.5 324.5,105.5 335.0,105.5 345.5,105.0 355.9,105.0 366.4,105.0 376.9,105.0 387.3,105.0 397.8,105.0 408.3,105.0 418.7,105.0 429.2,105.0 439.6,105.0 450.1,105.0 460.6,105.0 471.1,105.0 481.5,104.5 492.0,104.1" fill="none" stroke="var(--violet)" stroke-width="1.3" stroke-dasharray="2,2"/><text x="42" y="194" font-size="9.5" fill="var(--text-muted)">0s</text><text x="267.0" y="194" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">Elapsed (10.8s @ 250ms cadence)</text><text x="492" y="194" text-anchor="end" font-size="9.5" fill="var(--text-muted)">10.8s</text></svg><div class="ts-legend"><span><i style="background:var(--accent)"></i>Total CPU %</span><span><i style="background:var(--blue)"></i>Kernel (sys) %</span><span><i style="background:var(--emerald)"></i>RSS MiB</span><span><i style="background:var(--violet)"></i>PSS MiB</span></div></div>
+          <div class="ts-box"><div class="ts-head"><strong>Hub hopakd · CNSA 2.0 QUIC TCP Bidirectional (10s)</strong><span class="ts-meta">Avg 67.3% (user 36% / sys 64%) · Peak 79.8% · 1,783 ms/GiB</span></div><svg viewBox="0 0 540 200" width="100%" style="display:block;max-width:100%" role="img" aria-label="Hub hopakd · CNSA 2.0 QUIC TCP Bidirectional (10s)"><line x1="42" y1="172.0" x2="492" y2="172.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="175.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">0%</text><line x1="42" y1="134.5" x2="492" y2="134.5" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="138.0" text-anchor="end" font-size="9.5" fill="var(--text-muted)">25%</text><line x1="42" y1="97.0" x2="492" y2="97.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="100.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">50%</text><line x1="42" y1="59.5" x2="492" y2="59.5" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="63.0" text-anchor="end" font-size="9.5" fill="var(--text-muted)">75%</text><line x1="42" y1="22.0" x2="492" y2="22.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="25.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">100%</text><text x="498" y="175.5" text-anchor="start" font-size="9.5" fill="var(--emerald)">0M</text><text x="498" y="100.9" text-anchor="start" font-size="9.5" fill="var(--emerald)">8M</text><text x="498" y="25.5" text-anchor="start" font-size="9.5" fill="var(--emerald)">16M</text><polygon points="42.0,172.0 52.4,172.0 62.9,136.0 73.3,64.3 83.8,64.3 94.3,52.4 104.8,64.3 115.2,64.4 125.7,64.3 136.2,58.4 146.6,64.2 157.1,58.3 167.5,58.3 178.0,64.4 188.5,64.3 198.9,64.3 209.4,64.3 219.9,64.3 230.3,58.4 240.8,70.3 251.3,64.3 261.7,64.3 272.2,64.3 282.7,64.3 293.1,64.3 303.6,58.4 314.1,64.3 324.5,70.3 335.0,64.3 345.5,58.3 355.9,64.3 366.4,58.4 376.8,64.4 387.3,64.3 397.8,58.3 408.3,58.4 418.7,70.3 429.2,64.3 439.7,64.3 450.1,64.3 460.6,64.3 471.0,64.3 481.5,112.2 492.0,172.0 492.0,172.0" fill="rgba(242,123,56,0.18)"/><polygon points="42.0,172.0 52.4,172.0 62.9,148.0 73.3,100.2 83.8,100.2 94.3,100.2 104.8,94.2 115.2,100.3 125.7,100.2 136.2,100.2 146.6,106.2 157.1,94.2 167.5,100.2 178.0,100.2 188.5,106.2 198.9,106.2 209.4,106.2 219.9,100.2 230.3,106.2 240.8,106.2 251.3,106.2 261.7,106.2 272.2,100.2 282.7,106.2 293.1,100.2 303.6,100.3 314.1,106.2 324.5,100.2 335.0,112.2 345.5,106.2 355.9,106.2 366.4,100.2 376.8,100.3 387.3,94.2 397.8,106.2 408.3,100.2 418.7,106.2 429.2,106.2 439.7,100.2 450.1,106.2 460.6,106.2 471.0,106.2 481.5,130.2 492.0,172.0 492.0,172.0" fill="rgba(122,162,247,0.22)"/><polyline points="52.4,172.0 62.9,136.0 73.3,64.3 83.8,64.3 94.3,52.4 104.8,64.3 115.2,64.4 125.7,64.3 136.2,58.4 146.6,64.2 157.1,58.3 167.5,58.3 178.0,64.4 188.5,64.3 198.9,64.3 209.4,64.3 219.9,64.3 230.3,58.4 240.8,70.3 251.3,64.3 261.7,64.3 272.2,64.3 282.7,64.3 293.1,64.3 303.6,58.4 314.1,64.3 324.5,70.3 335.0,64.3 345.5,58.3 355.9,64.3 366.4,58.4 376.8,64.4 387.3,64.3 397.8,58.3 408.3,58.4 418.7,70.3 429.2,64.3 439.7,64.3 450.1,64.3 460.6,64.3 471.0,64.3 481.5,112.2 492.0,172.0" fill="none" stroke="var(--accent)" stroke-width="2"/><polyline points="52.4,172.0 62.9,148.0 73.3,100.2 83.8,100.2 94.3,100.2 104.8,94.2 115.2,100.3 125.7,100.2 136.2,100.2 146.6,106.2 157.1,94.2 167.5,100.2 178.0,100.2 188.5,106.2 198.9,106.2 209.4,106.2 219.9,100.2 230.3,106.2 240.8,106.2 251.3,106.2 261.7,106.2 272.2,100.2 282.7,106.2 293.1,100.2 303.6,100.3 314.1,106.2 324.5,100.2 335.0,112.2 345.5,106.2 355.9,106.2 366.4,100.2 376.8,100.3 387.3,94.2 397.8,106.2 408.3,100.2 418.7,106.2 429.2,106.2 439.7,100.2 450.1,106.2 460.6,106.2 471.0,106.2 481.5,130.2 492.0,172.0" fill="none" stroke="var(--blue)" stroke-width="1.6"/><polyline points="52.4,55.4 62.9,54.8 73.3,52.4 83.8,52.3 94.3,52.2 104.8,52.2 115.2,52.1 125.7,52.1 136.2,52.1 146.6,52.1 157.1,52.1 167.5,52.1 178.0,52.1 188.5,52.1 198.9,52.1 209.4,52.1 219.9,52.1 230.3,52.1 240.8,52.1 251.3,52.1 261.7,52.1 272.2,52.1 282.7,52.1 293.1,52.1 303.6,52.1 314.1,52.1 324.5,52.1 335.0,52.1 345.5,52.1 355.9,52.1 366.4,52.1 376.8,52.1 387.3,52.1 397.8,52.1 408.3,52.1 418.7,52.1 429.2,52.0 439.7,52.0 450.1,52.0 460.6,52.0 471.0,52.0 481.5,52.0 492.0,52.0" fill="none" stroke="var(--emerald)" stroke-width="1.6" stroke-dasharray="4,2"/><polyline points="52.4,106.8 62.9,106.4 73.3,104.0 83.8,103.9 94.3,103.8 104.8,103.8 115.2,103.7 125.7,103.7 136.2,103.7 146.6,103.7 157.1,103.7 167.5,103.7 178.0,103.7 188.5,103.7 198.9,103.7 209.4,103.7 219.9,103.7 230.3,103.7 240.8,103.7 251.3,103.7 261.7,103.7 272.2,103.7 282.7,103.7 293.1,103.7 303.6,103.7 314.1,103.7 324.5,103.7 335.0,103.7 345.5,103.7 355.9,103.7 366.4,103.7 376.8,103.7 387.3,103.7 397.8,103.7 408.3,103.7 418.7,103.7 429.2,103.6 439.7,103.6 450.1,103.6 460.6,103.6 471.0,103.6 481.5,103.0 492.0,103.0" fill="none" stroke="var(--violet)" stroke-width="1.3" stroke-dasharray="2,2"/><text x="42" y="194" font-size="9.5" fill="var(--text-muted)">0s</text><text x="267.0" y="194" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">Elapsed (10.8s @ 250ms cadence)</text><text x="492" y="194" text-anchor="end" font-size="9.5" fill="var(--text-muted)">10.8s</text></svg><div class="ts-legend"><span><i style="background:var(--accent)"></i>Total CPU %</span><span><i style="background:var(--blue)"></i>Kernel (sys) %</span><span><i style="background:var(--emerald)"></i>RSS MiB</span><span><i style="background:var(--violet)"></i>PSS MiB</span></div></div>
+          <div class="ts-box"><div class="ts-head"><strong>Hub hopakd · CNSA 2.0 QUIC Under 99.7 kpps UDP Flood (10s)</strong><span class="ts-meta">Avg 70.4% (user 45% / sys 55%) · Peak 79.9% · 2,815 ms/GiB</span></div><svg viewBox="0 0 540 200" width="100%" style="display:block;max-width:100%" role="img" aria-label="Hub hopakd · CNSA 2.0 QUIC Under 99.7 kpps UDP Flood (10s)"><line x1="42" y1="172.0" x2="492" y2="172.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="175.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">0%</text><line x1="42" y1="134.5" x2="492" y2="134.5" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="138.0" text-anchor="end" font-size="9.5" fill="var(--text-muted)">25%</text><line x1="42" y1="97.0" x2="492" y2="97.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="100.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">50%</text><line x1="42" y1="59.5" x2="492" y2="59.5" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="63.0" text-anchor="end" font-size="9.5" fill="var(--text-muted)">75%</text><line x1="42" y1="22.0" x2="492" y2="22.0" stroke="var(--border)" stroke-dasharray="3,3"/><text x="36" y="25.5" text-anchor="end" font-size="9.5" fill="var(--text-muted)">100%</text><text x="498" y="175.5" text-anchor="start" font-size="9.5" fill="var(--emerald)">0M</text><text x="498" y="100.6" text-anchor="start" font-size="9.5" fill="var(--emerald)">8M</text><text x="498" y="25.8" text-anchor="start" font-size="9.5" fill="var(--emerald)">16M</text><polygon points="42.0,172.0 52.5,172.0 62.9,148.1 73.4,58.4 83.9,58.4 94.3,52.4 104.8,58.3 115.3,58.4 125.7,52.3 136.2,64.3 146.7,58.3 157.1,52.3 167.6,58.3 178.0,58.3 188.5,52.3 199.0,58.4 209.4,52.3 219.9,58.3 230.4,64.3 240.8,52.2 251.3,64.3 261.7,64.3 272.2,52.3 282.7,58.3 293.1,58.3 303.6,58.4 314.1,58.4 324.6,64.3 335.0,58.4 345.5,52.3 356.0,52.3 366.4,58.3 376.9,64.3 387.3,58.3 397.8,52.4 408.3,58.3 418.7,58.3 429.2,64.3 439.7,64.2 450.1,64.2 460.6,52.4 471.0,58.4 481.5,100.2 492.0,172.0 492.0,172.0" fill="rgba(242,123,56,0.18)"/><polygon points="42.0,172.0 52.5,172.0 62.9,160.0 73.4,106.2 83.9,106.2 94.3,106.2 104.8,112.2 115.3,106.2 125.7,106.2 136.2,106.2 146.7,112.2 157.1,106.2 167.6,112.2 178.0,106.2 188.5,106.2 199.0,106.2 209.4,112.1 219.9,100.2 230.4,118.1 240.8,106.1 251.3,112.2 261.7,112.2 272.2,106.2 282.7,112.2 293.1,106.2 303.6,112.2 314.1,118.2 324.6,112.2 335.0,106.2 345.5,106.2 356.0,106.2 366.4,106.2 376.9,106.2 387.3,112.2 397.8,112.2 408.3,118.1 418.7,112.2 429.2,106.2 439.7,112.1 450.1,112.1 460.6,106.2 471.0,112.2 481.5,130.1 492.0,172.0 492.0,172.0" fill="rgba(122,162,247,0.22)"/><polyline points="52.5,172.0 62.9,148.1 73.4,58.4 83.9,58.4 94.3,52.4 104.8,58.3 115.3,58.4 125.7,52.3 136.2,64.3 146.7,58.3 157.1,52.3 167.6,58.3 178.0,58.3 188.5,52.3 199.0,58.4 209.4,52.3 219.9,58.3 230.4,64.3 240.8,52.2 251.3,64.3 261.7,64.3 272.2,52.3 282.7,58.3 293.1,58.3 303.6,58.4 314.1,58.4 324.6,64.3 335.0,58.4 345.5,52.3 356.0,52.3 366.4,58.3 376.9,64.3 387.3,58.3 397.8,52.4 408.3,58.3 418.7,58.3 429.2,64.3 439.7,64.2 450.1,64.2 460.6,52.4 471.0,58.4 481.5,100.2 492.0,172.0" fill="none" stroke="var(--accent)" stroke-width="2"/><polyline points="52.5,172.0 62.9,160.0 73.4,106.2 83.9,106.2 94.3,106.2 104.8,112.2 115.3,106.2 125.7,106.2 136.2,106.2 146.7,112.2 157.1,106.2 167.6,112.2 178.0,106.2 188.5,106.2 199.0,106.2 209.4,112.1 219.9,100.2 230.4,118.1 240.8,106.1 251.3,112.2 261.7,112.2 272.2,106.2 282.7,112.2 293.1,106.2 303.6,112.2 314.1,118.2 324.6,112.2 335.0,106.2 345.5,106.2 356.0,106.2 366.4,106.2 376.9,106.2 387.3,112.2 397.8,112.2 408.3,118.1 418.7,112.2 429.2,106.2 439.7,112.1 450.1,112.1 460.6,106.2 471.0,112.2 481.5,130.1 492.0,172.0" fill="none" stroke="var(--blue)" stroke-width="1.6"/><polyline points="52.5,52.0 62.9,52.0 73.4,52.0 83.9,52.0 94.3,52.0 104.8,52.0 115.3,52.0 125.7,52.8 136.2,52.8 146.7,52.8 157.1,52.8 167.6,52.8 178.0,52.8 188.5,52.8 199.0,52.8 209.4,52.8 219.9,52.8 230.4,52.8 240.8,52.8 251.3,52.8 261.7,52.8 272.2,52.8 282.7,52.8 293.1,52.8 303.6,52.8 314.1,52.8 324.6,52.8 335.0,52.8 345.5,52.8 356.0,52.8 366.4,52.8 376.9,52.8 387.3,52.8 397.8,52.8 408.3,52.8 418.7,52.8 429.2,52.8 439.7,52.8 450.1,52.8 460.6,52.7 471.0,52.7 481.5,52.7 492.0,52.7" fill="none" stroke="var(--emerald)" stroke-width="1.6" stroke-dasharray="4,2"/><polyline points="52.5,103.2 62.9,103.4 73.4,103.4 83.9,103.4 94.3,103.3 104.8,103.3 115.3,103.3 125.7,104.2 136.2,104.2 146.7,104.2 157.1,104.2 167.6,104.2 178.0,104.2 188.5,104.2 199.0,104.2 209.4,104.2 219.9,104.2 230.4,104.2 240.8,104.2 251.3,104.2 261.7,104.2 272.2,104.2 282.7,104.2 293.1,104.2 303.6,104.2 314.1,104.2 324.6,104.2 335.0,104.2 345.5,104.2 356.0,104.2 366.4,104.2 376.9,104.2 387.3,104.2 397.8,104.2 408.3,104.2 418.7,104.2 429.2,104.2 439.7,104.2 450.1,104.2 460.6,104.1 471.0,104.1 481.5,103.6 492.0,103.3" fill="none" stroke="var(--violet)" stroke-width="1.3" stroke-dasharray="2,2"/><text x="42" y="194" font-size="9.5" fill="var(--text-muted)">0s</text><text x="267.0" y="194" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">Elapsed (10.8s @ 250ms cadence)</text><text x="492" y="194" text-anchor="end" font-size="9.5" fill="var(--text-muted)">10.8s</text></svg><div class="ts-legend"><span><i style="background:var(--accent)"></i>Total CPU %</span><span><i style="background:var(--blue)"></i>Kernel (sys) %</span><span><i style="background:var(--emerald)"></i>RSS MiB</span><span><i style="background:var(--violet)"></i>PSS MiB</span></div></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h3>Docker <code>hopakd</code> Memory Snapshot Lifecycle (<code>/proc</code>)</h3>
+              <span class="badge badge-emerald">Zero Leak</span>
+            </div>
+            <ul class="spec-list">
+              <li><span class="spec-k">Kernel WG idle RSS / PSS / Private_Dirty (hub)</span><span class="spec-v">8.90 MiB / 4.62 MiB / 0.95 MiB</span></li>
+              <li><span class="spec-k">CNSA 2.0 QUIC idle RSS / PSS / Private_Dirty (hub)</span><span class="spec-v">10.91 MiB / 5.70 MiB / 1.30 MiB</span></li>
+              <li><span class="spec-k">CNSA 2.0 QUIC peak <code>VmHWM</code> across 5 load runs (hub)</span><span class="spec-v">13.70 MiB</span></li>
+              <li><span class="spec-k">CNSA 2.0 QUIC post-load retained RSS / PSS / Private_Dirty (hub)</span><span class="spec-v">12.59 MiB / 7.28 MiB / 2.86 MiB</span></li>
+              <li><span class="spec-k">CNSA 2.0 QUIC post-load retained RSS / PSS / Private_Dirty (node)</span><span class="spec-v">12.80 MiB / 7.45 MiB / 3.16 MiB</span></li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Spike S9 Heap Allocation Size-Class Histogram</h3>
+              <span class="badge badge-blue">1,928,534 allocs</span>
+            </div>
+            <p style="margin:0 0 12px;font-size:0.84rem;color:var(--text-secondary);">
+              Captured via <code>#[global_allocator]</code> during 6s bidirectional CNSA 2.0 transfer (3,650,640 packets, 6,229.8 Mbps).
+              Live heap returned from <strong>6.17 MiB</strong> peak to <strong>1.48 MiB</strong> steady-state and <strong>0.37 MiB</strong> post-teardown.
+            </p>
+            <div class="bar-row"><div class="bar-top"><span class="mono"><strong>&lt;=64B</strong></span><span class="mono">482,002 allocs (25.0%) · <strong>18.29 MiB</strong> (0.34%)</span></div><div class="bar-track"><div class="bar-fill" style="width:0.40%;background:var(--blue)"></div></div></div><div class="bar-row"><div class="bar-top"><span class="mono"><strong>65..256B</strong></span><span class="mono">412,537 allocs (21.4%) · <strong>65.91 MiB</strong> (1.24%)</span></div><div class="bar-track"><div class="bar-fill" style="width:1.24%;background:var(--blue)"></div></div></div><div class="bar-row"><div class="bar-top"><span class="mono"><strong>257..1500B</strong></span><span class="mono">609,422 allocs (31.6%) · <strong>681.63 MiB</strong> (12.83%)</span></div><div class="bar-track"><div class="bar-fill" style="width:12.83%;background:var(--blue)"></div></div></div><div class="bar-row"><div class="bar-top"><span class="mono"><strong>1501..4096B</strong></span><span class="mono">55,679 allocs (2.9%) · <strong>156.98 MiB</strong> (2.95%)</span></div><div class="bar-track"><div class="bar-fill" style="width:2.95%;background:var(--blue)"></div></div></div><div class="bar-row"><div class="bar-top"><span class="mono"><strong>4097..65536B</strong></span><span class="mono">368,894 allocs (19.1%) · <strong>4,391.57 MiB</strong> (82.64%)</span></div><div class="bar-track"><div class="bar-fill" style="width:82.64%;background:var(--blue)"></div></div></div><div class="bar-row"><div class="bar-top"><span class="mono"><strong>&gt;65536B</strong></span><span class="mono">0 allocs (0.0%) · <strong>0.00 MiB</strong> (0.00%)</span></div><div class="bar-track"><div class="bar-fill" style="width:0.00%;background:var(--blue)"></div></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="flamegraphs">
+      <div class="container">
+        <span class="section-kicker">Interactive Brendan-Gregg SVG Flamegraphs · DWARF Symbolized</span>
+        <h2>CPU Flamegraph (<code>SIGPROF</code> 997 Hz) &amp; Memory Allocation Flamegraph</h2>
+        <p class="section-sub">
+          Captured in <code>spikes/s9-perf-profile</code> with frame-pointer unwinding verified against registered thread stack bounds
+          and exact ELF <code>dl_iterate_phdr</code> load biases symbolized via <code>addr2line -a -C -f -i</code>.
+          Hover any frame for inclusive/self stats, click any frame to zoom, or search below.
+        </p>
+
+        <div class="card fg-card">
+          <div class="fg-toolbar">
+            <div>
+              <h3>CPU Flamegraph — Sustained 6.23 Gbps Bidirectional CNSA 2.0 QUIC</h3>
+              <div class="cell-sub">8,779 samples · 907 unique stacks · max depth 50 · warm subsystem palette</div>
+            </div>
+            <div class="fg-controls">
+              <input type="search" class="fg-input" id="cpu-search" placeholder="Search CPU frames (e.g. aesni, sendmmsg)..." aria-label="Search CPU flamegraph">
+              <button type="button" class="chip" onclick="fgReset('fg-cpu-obj', 'cpu-search')">Reset Zoom</button>
+              <a class="chip" href="./assets/flamegraph-cpu.svg" target="_blank" rel="noopener noreferrer">Open SVG &nearr;</a>
+            </div>
+          </div>
+          <div class="fg-frame-wrap">
+            <object id="fg-cpu-obj" class="fg-object" type="image/svg+xml" data="./assets/flamegraph-cpu.svg" aria-label="Interactive CPU Flamegraph"></object>
+          </div>
+        </div>
+
+        <div class="card fg-card">
+          <div class="fg-toolbar">
+            <div>
+              <h3>Memory Allocation Flamegraph — Sampled Heap Bytes by Callsite</h3>
+              <div class="cell-sub">373.21 MiB byte-weighted samples · 9 unique allocation paths · cool subsystem palette</div>
+            </div>
+            <div class="fg-controls">
+              <input type="search" class="fg-input" id="mem-search" placeholder="Search alloc frames (e.g. BytesMut, MMsgHdr)..." aria-label="Search Memory flamegraph">
+              <button type="button" class="chip" onclick="fgReset('fg-mem-obj', 'mem-search')">Reset Zoom</button>
+              <a class="chip" href="./assets/flamegraph-mem.svg" target="_blank" rel="noopener noreferrer">Open SVG &nearr;</a>
+            </div>
+          </div>
+          <div class="fg-frame-wrap">
+            <object id="fg-mem-obj" class="fg-object fg-object-mem" type="image/svg+xml" data="./assets/flamegraph-mem.svg" aria-label="Interactive Memory Allocation Flamegraph"></object>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="bottlenecks">
+      <div class="container">
+        <span class="section-kicker">Deep Systems Bottleneck Investigation</span>
+        <h2>Subsystem Breakdown, Top Hotspots &amp; Ranked Optimization Roadmap</h2>
+        <p class="section-sub">
+          Every hotspot and optimization below is backed directly by measured <code>SIGPROF</code> self/inclusive percentages,
+          <code>GlobalAlloc</code> callsite byte shares, and live Docker <code>/proc</code> kernel-vs-user splits.
+        </p>
+
+        <div class="grid-2" style="margin-bottom:20px;">
+          <div class="card">
+            <div class="card-head">
+              <h3>CPU Time by Subsystem (Self-Time Share)</h3>
+              <span class="badge badge-accent">8,779 samples</span>
+            </div>
+            <div class="stacked-bar"><div class="stack-seg" style="width:46.77%;background:var(--gold)" title="Socket I/O (sendmmsg/recvmsg): 46.77% self (4,106 samples)"></div><div class="stack-seg" style="width:24.72%;background:var(--accent)" title="Crypto / AEAD + GMAC: 24.72% self (2,170 samples)"></div><div class="stack-seg" style="width:14.20%;background:var(--blue)" title="QUIC Protocol (quinn-proto): 14.20% self (1,247 samples)"></div><div class="stack-seg" style="width:6.77%;background:var(--violet)" title="Tokio Runtime / Scheduling: 6.77% self (594 samples)"></div><div class="stack-seg" style="width:4.56%;background:var(--emerald)" title="TUN Framing / Packet Copy: 4.56% self (400 samples)"></div><div class="stack-seg" style="width:2.98%;background:var(--red)" title="Allocator / Memory: 2.98% self (262 samples)"></div></div>
+            <div class="bar-row"><div class="bar-top"><span><i class="dot" style="background:var(--gold)"></i>Socket I/O (sendmmsg/recvmsg)</span><span class="mono"><strong>46.77%</strong> self · 57.0% incl (4,106 samples)</span></div><div class="bar-track"><div class="bar-fill" style="width:46.77%;background:var(--gold)"></div></div></div><div class="bar-row"><div class="bar-top"><span><i class="dot" style="background:var(--accent)"></i>Crypto / AEAD + GMAC</span><span class="mono"><strong>24.72%</strong> self · 25.3% incl (2,170 samples)</span></div><div class="bar-track"><div class="bar-fill" style="width:24.72%;background:var(--accent)"></div></div></div><div class="bar-row"><div class="bar-top"><span><i class="dot" style="background:var(--blue)"></i>QUIC Protocol (quinn-proto)</span><span class="mono"><strong>14.20%</strong> self · 93.6% incl (1,247 samples)</span></div><div class="bar-track"><div class="bar-fill" style="width:14.20%;background:var(--blue)"></div></div></div><div class="bar-row"><div class="bar-top"><span><i class="dot" style="background:var(--violet)"></i>Tokio Runtime / Scheduling</span><span class="mono"><strong>6.77%</strong> self · 99.3% incl (594 samples)</span></div><div class="bar-track"><div class="bar-fill" style="width:6.77%;background:var(--violet)"></div></div></div><div class="bar-row"><div class="bar-top"><span><i class="dot" style="background:var(--emerald)"></i>TUN Framing / Packet Copy</span><span class="mono"><strong>4.56%</strong> self · 10.1% incl (400 samples)</span></div><div class="bar-track"><div class="bar-fill" style="width:4.56%;background:var(--emerald)"></div></div></div><div class="bar-row"><div class="bar-top"><span><i class="dot" style="background:var(--red)"></i>Allocator / Memory</span><span class="mono"><strong>2.98%</strong> self · 3.4% incl (262 samples)</span></div><div class="bar-track"><div class="bar-fill" style="width:2.98%;background:var(--red)"></div></div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Top Memory Allocation Callsites</h3>
+              <span class="badge badge-blue">0.53 allocs/pkt</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th class="num">#</th>
+                    <th>Allocation Callsite</th>
+                    <th class="num">Bytes %</th>
+                    <th class="num">Sampled</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td class='num'>1</td><td><code class='sym'>quinn::endpoint::RecvState::poll_socket → BytesMut::from(&amp;[u8])</code><div class='cell-sub'><span class='badge badge-muted' style='margin-right:6px'>quinn / Inbound Datagram Copy</span>Per-packet fresh Vec&lt;u8&gt; allocation inside upstream quinn for every received UDP datagram (~1,330 B).</div></td><td class='num'><strong>85.96%</strong></td><td class='num'>320.80 MiB</td></tr><tr><td class='num'>2</td><td><code class='sym'>quinn_proto::PacketSpace::sent → BTreeMap LeafNode&lt;u64, SentPacket&gt;::new</code><div class='cell-sub'><span class='badge badge-muted' style='margin-right:6px'>quinn-proto / Sent Packet Tracking</span>BTreeMap leaf node allocations tracking unacknowledged unreliable DATAGRAM packet numbers.</div></td><td class='num'><strong>10.67%</strong></td><td class='num'>39.81 MiB</td></tr><tr><td class='num'>3</td><td><code class='sym'>quinn::connection::State::drive_transmit (TX scratch buffer)</code><div class='cell-sub'><span class='badge badge-muted' style='margin-right:6px'>quinn / Connection Driver</span>Connection transmit buffer expansion during multi-segment bursts.</div></td><td class='num'><strong>1.21%</strong></td><td class='num'>4.50 MiB</td></tr><tr><td class='num'>4</td><td><code class='sym'>quinn_proto::PacketSpace::sent → BTreeMap InternalNode&lt;u64, SentPacket&gt;::new</code><div class='cell-sub'><span class='badge badge-muted' style='margin-right:6px'>quinn-proto / Sent Packet Tracking</span>BTreeMap internal node splits under sustained unreliable DATAGRAM flight.</div></td><td class='num'><strong>0.90%</strong></td><td class='num'>3.37 MiB</td></tr><tr><td class='num'>5</td><td><code class='sym'>quinn_proto::connection::Connection::poll_transmit</code><div class='cell-sub'><span class='badge badge-muted' style='margin-right:6px'>quinn-proto / Transmit Builder</span>QUIC datagram packet construction and frame serialization.</div></td><td class='num'><strong>0.63%</strong></td><td class='num'>2.34 MiB</td></tr><tr><td class='num'>6</td><td><code class='sym'>quinn::endpoint::RecvState::poll_socket (RX buffer growth)</code><div class='cell-sub'><span class='badge badge-muted' style='margin-right:6px'>quinn / Socket Receive</span>Inbound socket receive metadata / buffer scratch allocation.</div></td><td class='num'><strong>0.34%</strong></td><td class='num'>1.28 MiB</td></tr><tr><td class='num'>7</td><td><code class='sym'>hopak_quinn::tun::PacketSink::write_ip → tokio::sync::mpsc::list::Tx::push</code><div class='cell-sub'><span class='badge badge-muted' style='margin-right:6px'>hopak-quinn / In-Memory Tap Queue</span>Bounded mpsc channel block allocation on in-memory PacketTap ingress.</div></td><td class='num'><strong>0.23%</strong></td><td class='num'>874.5 KiB</td></tr><tr><td class='num'>8</td><td><code class='sym'>&lt;quinn::endpoint::State&gt;::drive_recv</code><div class='cell-sub'><span class='badge badge-muted' style='margin-right:6px'>QUIC Protocol (quinn-proto)</span>Caller: &lt;…&gt;::poll</div></td><td class='num'><strong>0.07%</strong></td><td class='num'>261.2 KiB</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:22px;">
+          <div class="card-head">
+            <h3>Top 15 CPU Hotspots (<code>s9-perf-profile</code> · <code>SIGPROF</code> 997 Hz)</h3>
+            <div class="chip-group">
+              <button type="button" class="chip is-active" data-hot="self">Top 15 Self-Time (Leaf)</button>
+              <button type="button" class="chip" data-hot="incl">Top 15 Inclusive (Domain)</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th>Demangled Symbol</th>
+                  <th>Subsystem</th>
+                  <th class="num">Share</th>
+                  <th class="num">Samples</th>
+                  <th class="num">Inclusive %</th>
+                </tr>
+              </thead>
+              <tbody id="hot-self"><tr><td class='num'>1</td><td><code class='sym'>rustix::backend::arch::asm::syscall4</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.08%</strong></td><td class='num'>2,816 samples</td><td class='num'>32.08%</td></tr><tr><td class='num'>2</td><td><code class='sym'>sem_trywait</code></td><td><span class='sub-pill' style='--pill:var(--text-muted)'>Other / Harness</span></td><td class='num'><strong>10.13%</strong></td><td class='num'>889 samples</td><td class='num'>10.13%</td></tr><tr><td class='num'>3</td><td><code class='sym'>_aesni_ctr32_ghash_6x</code></td><td><span class='sub-pill' style='--pill:var(--accent)'>Crypto / AEAD + GMAC</span></td><td class='num'><strong>10.04%</strong></td><td class='num'>881 samples</td><td class='num'>10.04%</td></tr><tr><td class='num'>4</td><td><code class='sym'>_dl_mcount_wrapper</code></td><td><span class='sub-pill' style='--pill:var(--text-muted)'>Other / Harness</span></td><td class='num'><strong>4.72%</strong></td><td class='num'>414 samples</td><td class='num'>4.72%</td></tr><tr><td class='num'>5</td><td><code class='sym'>aws_lc_0_46_0_aes_hw_encrypt</code></td><td><span class='sub-pill' style='--pill:var(--accent)'>Crypto / AEAD + GMAC</span></td><td class='num'><strong>3.98%</strong></td><td class='num'>349 samples</td><td class='num'>3.98%</td></tr><tr><td class='num'>6</td><td><code class='sym'>aws_lc_0_46_0_gcm_gmult_clmul</code></td><td><span class='sub-pill' style='--pill:var(--accent)'>Crypto / AEAD + GMAC</span></td><td class='num'><strong>2.97%</strong></td><td class='num'>261 samples</td><td class='num'>2.97%</td></tr><tr><td class='num'>7</td><td><code class='sym'>__default_morecore</code></td><td><span class='sub-pill' style='--pill:var(--red)'>Allocator / Memory</span></td><td class='num'><strong>1.09%</strong></td><td class='num'>96 samples</td><td class='num'>1.21%</td></tr><tr><td class='num'>8</td><td><code class='sym'>core::sync::atomic::atomic_load::&lt;u32, false&gt;</code></td><td><span class='sub-pill' style='--pill:var(--text-muted)'>Other / Harness</span></td><td class='num'><strong>1.00%</strong></td><td class='num'>88 samples</td><td class='num'>1.00%</td></tr><tr><td class='num'>9</td><td><code class='sym'>&lt;…&gt;::unlock</code></td><td><span class='sub-pill' style='--pill:var(--violet)'>Tokio Runtime / Scheduling</span></td><td class='num'><strong>0.92%</strong></td><td class='num'>81 samples</td><td class='num'>0.95%</td></tr><tr><td class='num'>10</td><td><code class='sym'>core::sync::atomic::atomic_or::&lt;usize, usize&gt;</code></td><td><span class='sub-pill' style='--pill:var(--text-muted)'>Other / Harness</span></td><td class='num'><strong>0.90%</strong></td><td class='num'>79 samples</td><td class='num'>0.90%</td></tr><tr><td class='num'>11</td><td><code class='sym'>&lt;…&gt;::lock</code></td><td><span class='sub-pill' style='--pill:var(--violet)'>Tokio Runtime / Scheduling</span></td><td class='num'><strong>0.72%</strong></td><td class='num'>63 samples</td><td class='num'>2.02%</td></tr><tr><td class='num'>12</td><td><code class='sym'>bytes::bytes::release_shared</code></td><td><span class='sub-pill' style='--pill:var(--emerald)'>TUN Framing / Packet Copy</span></td><td class='num'><strong>0.67%</strong></td><td class='num'>59 samples</td><td class='num'>0.67%</td></tr><tr><td class='num'>13</td><td><code class='sym'>aws_lc_0_46_0_aes_hw_ctr32_encrypt_blocks</code></td><td><span class='sub-pill' style='--pill:var(--accent)'>Crypto / AEAD + GMAC</span></td><td class='num'><strong>0.67%</strong></td><td class='num'>59 samples</td><td class='num'>0.67%</td></tr><tr><td class='num'>14</td><td><code class='sym'>syscall</code></td><td><span class='sub-pill' style='--pill:var(--text-muted)'>Other / Harness</span></td><td class='num'><strong>0.65%</strong></td><td class='num'>57 samples</td><td class='num'>0.65%</td></tr><tr><td class='num'>15</td><td><code class='sym'>&lt;…&gt;::populate_packet</code></td><td><span class='sub-pill' style='--pill:var(--blue)'>QUIC Protocol</span></td><td class='num'><strong>0.56%</strong></td><td class='num'>49 samples</td><td class='num'>1.65%</td></tr></tbody>
+              <tbody id="hot-incl" class="is-hidden"><tr><td class='num'>1</td><td><code class='sym'>tokio::runtime::worker</code></td><td><span class='sub-pill' style='--pill:var(--violet)'>Tokio Runtime / Scheduling</span></td><td class='num'><strong>99.33%</strong></td><td class='num'>8,720 samples</td><td class='num'>99.33%</td></tr><tr><td class='num'>2</td><td><code class='sym'>&lt;…&gt;::new::{closure#0}&gt; as core::future::future::Future&gt;::poll</code></td><td><span class='sub-pill' style='--pill:var(--blue)'>QUIC Protocol</span></td><td class='num'><strong>71.49%</strong></td><td class='num'>6,276 samples</td><td class='num'>71.49%</td></tr><tr><td class='num'>3</td><td><code class='sym'>&lt;…&gt;::new::{closure#0}</code></td><td><span class='sub-pill' style='--pill:var(--blue)'>QUIC Protocol</span></td><td class='num'><strong>71.44%</strong></td><td class='num'>6,272 samples</td><td class='num'>71.44%</td></tr><tr><td class='num'>4</td><td><code class='sym'>&lt;…&gt;::poll</code></td><td><span class='sub-pill' style='--pill:var(--blue)'>QUIC Protocol</span></td><td class='num'><strong>70.82%</strong></td><td class='num'>6,217 samples</td><td class='num'>70.82%</td></tr><tr><td class='num'>5</td><td><code class='sym'>&lt;quinn::connection::State&gt;::drive_transmit</code></td><td><span class='sub-pill' style='--pill:var(--blue)'>QUIC Protocol</span></td><td class='num'><strong>53.53%</strong></td><td class='num'>4,699 samples</td><td class='num'>53.53%</td></tr><tr><td class='num'>6</td><td><code class='sym'>&lt;…&gt;::try_send</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>36.43%</strong></td><td class='num'>3,198 samples</td><td class='num'>36.43%</td></tr><tr><td class='num'>7</td><td><code class='sym'>&lt;…&gt;::send_segments</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>35.66%</strong></td><td class='num'>3,131 samples</td><td class='num'>35.66%</td></tr><tr><td class='num'>8</td><td><code class='sym'>&lt;tokio::net::udp::UdpSocket&gt;::try_io::&lt;…&gt;::send_segments::{closure#2}&gt;</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.10%</strong></td><td class='num'>2,818 samples</td><td class='num'>32.10%</td></tr><tr><td class='num'>9</td><td><code class='sym'>&lt;…&gt;::try_io::&lt;…&gt;::try_io&lt;…&gt;::send_segments::{closure#2}&gt;::{closure#0}&gt;</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.10%</strong></td><td class='num'>2,818 samples</td><td class='num'>32.10%</td></tr><tr><td class='num'>10</td><td><code class='sym'>&lt;tokio::net::udp::UdpSocket&gt;::try_io::&lt;…&gt;::send_segments::{closure#2}&gt;::{clos…</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.10%</strong></td><td class='num'>2,818 samples</td><td class='num'>32.10%</td></tr><tr><td class='num'>11</td><td><code class='sym'>&lt;mio::net::udp::UdpSocket&gt;::try_io::&lt;…&gt;::send_segments::{closure#2}, usize&gt;</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.10%</strong></td><td class='num'>2,818 samples</td><td class='num'>32.10%</td></tr><tr><td class='num'>12</td><td><code class='sym'>&lt;…&gt;&gt;::do_io::&lt;&lt;mio::net::udp::UdpSocket&gt;::try_io&lt;…&gt;::send_segments::{closure#…</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.10%</strong></td><td class='num'>2,818 samples</td><td class='num'>32.10%</td></tr><tr><td class='num'>13</td><td><code class='sym'>&lt;…&gt;::do_io::&lt;…&gt;::try_io&lt;…&gt;::send_segments::{closure#2}, usize&gt;::{closure#0}, …</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.10%</strong></td><td class='num'>2,818 samples</td><td class='num'>32.10%</td></tr><tr><td class='num'>14</td><td><code class='sym'>&lt;mio::net::udp::UdpSocket&gt;::try_io::&lt;…&gt;::send_segments::{closure#2}, usize&gt;::…</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.10%</strong></td><td class='num'>2,818 samples</td><td class='num'>32.10%</td></tr><tr><td class='num'>15</td><td><code class='sym'>&lt;…&gt;::send_segments::{closure#2}</code></td><td><span class='sub-pill' style='--pill:var(--gold)'>Socket I/O</span></td><td class='num'><strong>32.10%</strong></td><td class='num'>2,818 samples</td><td class='num'>32.10%</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <h3 style="margin:26px 0 14px;font-size:1.22rem;">Implemented Dataplane Optimizations (All 6 Verified)</h3>
+        <div class="opt-grid">
+          <article class="opt-card"><div class="opt-head"><span class="opt-rank">#1</span><h3>Linux TUN GSO/GRO (IFF_VNET_HDR) + Multi-Queue TUN</h3><span class="badge badge-emerald">Implemented ✓</span></div><p class="opt-ev"><strong>Measured evidence:</strong> Enabled IFF_VNET_HDR + TUNSETVNETHDRSZ (10B) + TUNSETOFFLOAD (CSUM|TSO4|TSO6) with pure-Rust TCP GSO segmentation &amp; bounded TCP GRO coalescing. Hub kernel CPU share dropped from 68.1% to 56.2% (1-stream) and 74.5% to 63.6% (bidir).</p><p class="opt-gain"><strong>Measured outcome:</strong> VERIFIED: TCP 1-str 1,891 -&gt; 2,296 Mbps (+21.4%), 4-str +31.2%, Bidir 2,093 -&gt; 3,497 Mbps (+67.1%, 119.4% of WG); Hub ms/GiB -46.0%!</p><ul class="opt-ptrs"><li><code>crates/hopak-host/src/tun.rs (open_linux_tun_with_offload + capability fallback)</code></li><li><code>crates/hopak-quinn/src/tun/virtio.rs &amp; gro.rs (Framing::VirtioNetV1 GSO/GRO)</code></li><li><code>bin/hopakd/src/devices.rs (open_quinn_tun wiring with Plain fallback)</code></li></ul></article><article class="opt-card"><div class="opt-head"><span class="opt-rank">#2</span><h3>Replace Per-Datagram recvmsg Loop with Batched recvmmsg (32×)</h3><span class="badge badge-emerald">Implemented ✓</span></div><p class="opt-ev"><strong>Measured evidence:</strong> Replaced up-to-32 per-datagram recvmsg() calls per epoll wake with a single batched recvmmsg() syscall in PeerMuxSocket::drain_rx_batch. Per-datagram syscall3 self-time dropped from 10.23% to 0.00% (Socket I/O now 46.77% at higher packet rate).</p><p class="opt-gain"><strong>Measured outcome:</strong> VERIFIED: syscall3 (recvmsg) 10.23% -&gt; 0.00%; S9 bidir goodput 5,803 -&gt; 6,230 Mbps (+7.4%)</p><ul class="opt-ptrs"><li><code>crates/hopak-quinn/src/mux/mod.rs (PeerMuxSocket::drain_rx_batch recvmmsg)</code></li></ul></article><article class="opt-card"><div class="opt-head"><span class="opt-rank">#3</span><h3>Eliminate Vec&lt;MMsgHdr&gt; Heap Alloc &amp; Raise MAX_TX_SEGMENTS 16 → 64</h3><span class="badge badge-emerald">Implemented ✓</span></div><p class="opt-ev"><strong>Measured evidence:</strong> Replaced per-batch Vec&lt;MMsgHdr&gt;::with_capacity heap allocation with fixed stack-allocated segment slots and raised MAX_TX_SEGMENTS 16 -&gt; 64 (sendmmsg leaf now 32.08% at 608 kpps).</p><p class="opt-gain"><strong>Measured outcome:</strong> VERIFIED: Vec&lt;MMsgHdr&gt; heap callsite 3.84% (13.27 MiB) -&gt; 0.00% (0 allocs in hopak-quinn::mux)</p><ul class="opt-ptrs"><li><code>crates/hopak-quinn/src/mux/mod.rs (MAX_TX_SEGMENTS = 64, zero-alloc sendmmsg)</code></li></ul></article><article class="opt-card"><div class="opt-head"><span class="opt-rank">#4</span><h3>Reusable SlabPool Arena for Inbound/TUN Packet Buffers</h3><span class="badge badge-emerald">Implemented ✓</span></div><p class="opt-ev"><strong>Measured evidence:</strong> Added bounded SlabPool in hopak-quinn/src/slab.rs for TUN &amp; virtio segmentation buffers; Allocator/Memory CPU share fell from 8.29% to 2.98% (-64.1%) and remaining heap churn (0.53 allocs/pkt) is now almost solely upstream quinn.</p><p class="opt-gain"><strong>Measured outcome:</strong> VERIFIED: Heap allocs/pkt 2.40 -&gt; 0.53 (-78.0%); Allocator CPU 8.29% -&gt; 2.98%</p><ul class="opt-ptrs"><li><code>crates/hopak-quinn/src/slab.rs (bounded SlabPool)</code></li><li><code>crates/hopak-quinn/src/backend/dataplane.rs (pooled TUN/GSO slices)</code></li></ul></article><article class="opt-card"><div class="opt-head"><span class="opt-rank">#5</span><h3>Single-Block AES-256-ECB Sequence Mask in PeerStealthCipher</h3><span class="badge badge-emerald">Implemented ✓</span></div><p class="opt-ev"><strong>Measured evidence:</strong> Replaced the second AES-256-GCM setup for the 4-byte sequence mask with a single-block AES-256-ECB encryption over the stealth tag (full CNSA 2.0 AES-256 strength preserved). Crypto self-share: 24.72% (aws_lc_aes_hw_encrypt 4.83% -&gt; 3.98%).</p><p class="opt-gain"><strong>Measured outcome:</strong> VERIFIED: ~50% fewer outer stealth cipher setups; aws_lc_aes_hw_encrypt 4.83% -&gt; 3.98% (-17.6%)</p><ul class="opt-ptrs"><li><code>crates/hopak-quinn/src/mux/stealth.rs (PeerStealthCipher::compute_seq_mask)</code></li></ul></article><article class="opt-card"><div class="opt-head"><span class="opt-rank">#6</span><h3>Remove Redundant conn.close_reason() Mutex Lock on Egress Fast Path</h3><span class="badge badge-emerald">Implemented ✓</span></div><p class="opt-ev"><strong>Measured evidence:</strong> Removed the redundant conn.close_reason() Mutex&lt;quinn::connection::State&gt; lock on every egress packet before send_datagram() (Tokio/Mutex self-time: 6.97% -&gt; 6.77%).</p><p class="opt-gain"><strong>Measured outcome:</strong> VERIFIED: 50% fewer egress connection-state mutex locks; zero extra hot-path contention</p><ul class="opt-ptrs"><li><code>crates/hopak-quinn/src/backend/dataplane.rs (handle_egress_packet fast path)</code></li></ul></article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Hopak · Zero-Trust Managed Mesh VPN · Performance &amp; Flamegraph Report (2026-12-05 20:58 UTC)</span>
+      <span><a href="./index.html">Landing Page</a> · <a href="./defense-report.html">UDP Defense Report</a> · Zero CDN · RFC 5737 Lab Only</span>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      // Theme toggle (shared hopak-theme key)
+      var btn = document.getElementById('theme-toggle');
+      if (btn) {
+        btn.addEventListener('click', function () {
+          var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+          var next = cur === 'dark' ? 'light' : 'dark';
+          document.documentElement.setAttribute('data-theme', next);
+          try { localStorage.setItem('hopak-theme', next); } catch (e) {}
+        });
+      }
+
+      // Comparison bar chart switcher
+      var cmpData = [{"label": "TCP 1-Stream", "wg_mbps": 2180.68, "quic_mbps": 2295.63, "wg_cpu_gib": 0.0, "quic_cpu_gib": 5294.21, "wg_hub_cpu": 0.0, "quic_hub_cpu": 69.86}, {"label": "TCP 4-Stream", "wg_mbps": 2035.38, "quic_mbps": 2347.31, "wg_cpu_gib": 0.0, "quic_cpu_gib": 5140.35, "wg_hub_cpu": 0.0, "quic_hub_cpu": 68.54}, {"label": "TCP Bidir", "wg_mbps": 2929.7, "quic_mbps": 3497.27, "wg_cpu_gib": 2.93, "quic_cpu_gib": 3524.05, "wg_hub_cpu": 0.09, "quic_hub_cpu": 67.33}, {"label": "UDP Unconstrained", "wg_mbps": 2900.36, "quic_mbps": 2433.84, "wg_cpu_gib": 0.0, "quic_cpu_gib": 5396.71, "wg_hub_cpu": 0.0, "quic_hub_cpu": 75.97}, {"label": "TCP 1-Str + 100 kpps Flood", "wg_mbps": null, "quic_mbps": 2315.76, "wg_cpu_gib": null, "quic_cpu_gib": 5259.32, "wg_hub_cpu": null, "quic_hub_cpu": 70.41}];
+      var cmpRoot = document.getElementById('cmp-bars');
+      function renderCmp(mode) {
+        if (!cmpRoot) return;
+        var maxVal = 1;
+        cmpData.forEach(function (d) {
+          var a = mode === 'mbps' ? d.wg_mbps : (mode === 'cpu_gib' ? d.wg_cpu_gib : d.wg_hub_cpu);
+          var b = mode === 'mbps' ? d.quic_mbps : (mode === 'cpu_gib' ? d.quic_cpu_gib : d.quic_hub_cpu);
+          if (a != null) maxVal = Math.max(maxVal, a);
+          if (b != null) maxVal = Math.max(maxVal, b);
+        });
+        var unit = mode === 'mbps' ? ' Mbps' : (mode === 'cpu_gib' ? ' ms/GiB' : '%');
+        var dec = mode === 'hub_cpu' ? 1 : 0;
+        var html = '';
+        cmpData.forEach(function (d) {
+          var a = mode === 'mbps' ? d.wg_mbps : (mode === 'cpu_gib' ? d.wg_cpu_gib : d.wg_hub_cpu);
+          var b = mode === 'mbps' ? d.quic_mbps : (mode === 'cpu_gib' ? d.quic_cpu_gib : d.quic_hub_cpu);
+          html += '<div class="cmp-pair"><div class="cmp-label"><span>' + d.label + '</span></div>';
+          if (a != null) {
+            var wa = Math.max((a / maxVal) * 100, a > 0 ? 1.2 : 0.4);
+            html += '<div class="cmp-line"><span class="mono" style="color:var(--blue)">Kernel WG</span>'
+              + '<div class="bar-track"><div class="bar-fill" style="width:' + wa.toFixed(1) + '%;background:var(--blue)"></div></div>'
+              + '<span class="mono" style="text-align:right">' + a.toLocaleString(undefined, {maximumFractionDigits: dec}) + unit + '</span></div>';
+          }
+          if (b != null) {
+            var wb = Math.max((b / maxVal) * 100, b > 0 ? 1.2 : 0.4);
+            var col = d.wg_mbps == null ? 'var(--emerald)' : 'var(--accent)';
+            html += '<div class="cmp-line"><span class="mono" style="color:' + col + '">CNSA 2.0 QUIC</span>'
+              + '<div class="bar-track"><div class="bar-fill" style="width:' + wb.toFixed(1) + '%;background:' + col + '"></div></div>'
+              + '<span class="mono" style="text-align:right">' + b.toLocaleString(undefined, {maximumFractionDigits: dec}) + unit + '</span></div>';
+          }
+          html += '</div>';
+        });
+        cmpRoot.innerHTML = html;
+      }
+      renderCmp('mbps');
+      document.querySelectorAll('[data-cmp]').forEach(function (el) {
+        el.addEventListener('click', function () {
+          document.querySelectorAll('[data-cmp]').forEach(function (b) { b.classList.remove('is-active'); });
+          el.classList.add('is-active');
+          renderCmp(el.getAttribute('data-cmp'));
+        });
+      });
+
+      // Hotspot Self vs Inclusive toggle
+      document.querySelectorAll('[data-hot]').forEach(function (el) {
+        el.addEventListener('click', function () {
+          document.querySelectorAll('[data-hot]').forEach(function (b) { b.classList.remove('is-active'); });
+          el.classList.add('is-active');
+          var m = el.getAttribute('data-hot');
+          document.getElementById('hot-self').classList.toggle('is-hidden', m !== 'self');
+          document.getElementById('hot-incl').classList.toggle('is-hidden', m !== 'incl');
+        });
+      });
+
+      // Flamegraph search & reset wiring
+      function bindSearch(inputId, objId) {
+        var inp = document.getElementById(inputId);
+        if (!inp) return;
+        inp.addEventListener('input', function () {
+          var obj = document.getElementById(objId);
+          if (obj && obj.contentWindow) {
+            obj.contentWindow.postMessage({ type: 'fg-search', query: inp.value }, '*');
+          }
+        });
+      }
+      bindSearch('cpu-search', 'fg-cpu-obj');
+      bindSearch('mem-search', 'fg-mem-obj');
+
+      window.fgReset = function (objId, inputId) {
+        var inp = document.getElementById(inputId);
+        if (inp) inp.value = '';
+        var obj = document.getElementById(objId);
+        if (obj && obj.contentWindow) {
+          obj.contentWindow.postMessage({ type: 'fg-search', query: '' }, '*');
+          obj.contentWindow.postMessage({ type: 'fg-reset' }, '*');
+        }
+      };
+    })();
+  </script>
+</body>
+</html>

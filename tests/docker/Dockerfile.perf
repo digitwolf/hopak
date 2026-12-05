@@ -1,0 +1,6 @@
+# Performance & profiling Docker rig image extending hopak-rig-node with iperf3 and binutils/gdb
+# for real TCP/UDP goodput, /proc CPU/memory telemetry, and symbol inspection.
+FROM hopak-rig-node
+
+RUN pacman -Sy --noconfirm --needed iperf3 binutils gdb \
+    && pacman -Scc --noconfirm

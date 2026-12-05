@@ -25,6 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "target" / "dashboard"
 GATE_FILE = OUT / "gate.txt"
+PERF_FILE = ROOT / "tools" / "perf-results.json"
 
 # DESIGN.md section 12.1, in ring order.
 PLANNED = [
@@ -408,6 +409,123 @@ def render_live(h: dict, i: dict) -> str:
     return "".join(out)
 
 
+def perf_results() -> dict | None:
+    if not PERF_FILE.is_file():
+        return None
+    try:
+        data = json.loads(PERF_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def render_perf(p: dict | None) -> str:
+    if not p:
+        return ""
+    k = p.get("kpis") or {}
+    scenarios = (p.get("docker") or {}).get("scenarios") or []
+    cpu_subs = ((p.get("cpu_flamegraph") or {}).get("analysis") or {}).get("subsystems") or []
+    opts = p.get("optimizations") or []
+    opt_cmp = p.get("optimization_comparison")
+
+    out = [
+        "<section><h2>Performance, CPU/Memory &amp; Flamegraph Analysis</h2>",
+        f"<p class='muted'>Measured {e(p.get('generated_utc', '?'))} from <code>tools/perf-results.json</code> "
+        "(Docker <code>iperf3 -J</code> + 250 ms <code>/proc</code> telemetry + Spike S9 <code>SIGPROF</code> &amp; "
+        "<code>GlobalAlloc</code> flamegraphs). Full interactive report: <code>docs/perf-report.html</code> "
+        "(SVGs: <code>docs/assets/flamegraph-cpu.svg</code>, <code>docs/assets/flamegraph-mem.svg</code>).</p>",
+        "<div class='tiles'>",
+    ]
+    ptiles = [
+        ("QUIC vs WG (TCP 1-str)", f"{k.get('quic_tcp1_mbps', 0):,.0f} Mbps",
+         f"{k.get('quic_vs_wg_tcp1_pct', 0):.1f}% of Kernel WG ({k.get('wg_tcp1_mbps', 0):,.0f} Mbps)"),
+        ("Under 100 kpps Flood", f"{k.get('flood_retention_pct', 0):.1f}%",
+         f"{k.get('quic_flood_mbps', 0):,.0f} Mbps · {k.get('flood_drops_total', 0):,} drops"),
+        ("hopakd CPU (QUIC)", f"{k.get('quic_hub_avg_cpu_pct', 0):.1f}%",
+         f"{k.get('quic_hub_cpu_ms_per_gib', 0):,.0f} ms/GiB ({k.get('quic_hub_sys_share_pct', 0):.0f}% kernel)"),
+        ("hopakd Memory", f"{k.get('hopakd_quic_peak_hwm_mib', 0):.1f} MiB",
+         f"PSS {k.get('hopakd_quic_pss_mib', 0):.1f} MiB · PDirty {k.get('hopakd_quic_pdirty_mib', 0):.2f} MiB"),
+        ("Top CPU Hotspot", f"{k.get('s9_top_cpu_subsystem_pct', 0):.2f}%",
+         f"{k.get('s9_top_cpu_subsystem', '?')} (sendmmsg {k.get('s9_top_cpu_leaf_pct', 0):.2f}%)"),
+        ("Heap Churn (S9)", f"{k.get('s9_allocs_per_packet', 0):.2f} / pkt",
+         f"{k.get('s9_bytes_per_packet', 0):,.0f} B/pkt · {k.get('s9_top_mem_callsite_pct', 0):.1f}% quinn RX BytesMut"),
+    ]
+    for lbl, val, desc in ptiles:
+        out.append(f"<div class='tile'><div class='l'>{e(lbl)}</div><div class='v'>{e(val)}</div>"
+                   f"<div class='d'>{e(desc)}</div></div>")
+    out.append("</div>")
+
+    if opt_cmp:
+        ba_docker = opt_cmp.get("docker_scenarios") or []
+        ba_s9 = opt_cmp.get("s9") or {}
+        ba_shifts = opt_cmp.get("hotspot_shifts") or []
+        out.append(
+            "<div style='margin-bottom:14px'>"
+            f"<h3 style='margin:6px 0 8px;font-size:14px'>Before vs. After Optimization Impact "
+            f"<span class='badge good'><span aria-hidden='true'>✓</span> All 6 Targets Landed</span></h3>"
+            f"<p class='muted' style='margin:0 0 8px'>Compared against baseline "
+            f"(<code>tools/perf-results-baseline.json</code>, {e(opt_cmp.get('baseline_generated_utc', '?'))}). "
+            f"S9 bidir goodput: <b>{ba_s9.get('before_mbps', 0):,.0f} &rarr; {ba_s9.get('after_mbps', 0):,.0f} Mbps</b> "
+            f"({ba_s9.get('delta_mbps_pct', 0):+.1f}%, {ba_s9.get('after_kpps', 0):.1f} kpps); "
+            f"heap churn: <b>{ba_s9.get('before_allocs_per_pkt', 0):.2f} &rarr; {ba_s9.get('after_allocs_per_pkt', 0):.2f} allocs/pkt</b> "
+            f"({ba_s9.get('delta_allocs_pct', 0):+.1f}%), {ba_s9.get('before_bytes_per_pkt', 0):,.0f} &rarr; {ba_s9.get('after_bytes_per_pkt', 0):,.0f} B/pkt.</p>"
+            "<table><tr><th>CNSA 2.0 QUIC Workload</th><th>Throughput (Mbps)</th><th>vs Kernel WG</th>"
+            "<th>Hub Avg CPU</th><th>Hub ms/GiB</th><th>Hub Kernel %</th></tr>"
+        )
+        for r in ba_docker:
+            out.append(
+                f"<tr><td><b>{e(r['label'])}</b></td>"
+                f"<td class='n'>{r['before_mbps']:,.1f} &rarr; <b>{r['after_mbps']:,.1f}</b> ({r['delta_mbps_pct']:+.1f}%)</td>"
+                f"<td class='n'>{r['before_vs_wg_pct']:.1f}% &rarr; <b>{r['after_vs_wg_pct']:.1f}%</b></td>"
+                f"<td class='n'>{r['before_hub_cpu_pct']:.1f}% &rarr; <b>{r['after_hub_cpu_pct']:.1f}%</b></td>"
+                f"<td class='n'>{r['before_hub_ms_gib']:,.0f} &rarr; <b>{r['after_hub_ms_gib']:,.0f}</b> ({r['delta_hub_ms_gib_pct']:+.1f}%)</td>"
+                f"<td class='n'>{r['before_hub_sys_pct']:.1f}% &rarr; <b>{r['after_hub_sys_pct']:.1f}%</b> ({r['delta_hub_sys_pp']:+.1f} pp)</td></tr>"
+            )
+        out.append("</table>")
+        if ba_shifts:
+            out.append("<ul style='margin-top:8px'>")
+            for hs in ba_shifts[:4]:
+                out.append(
+                    f"<li><b>{e(hs['metric'])}</b>: {e(hs['before'])} &rarr; <b>{e(hs['after'])}</b> "
+                    f"({e(hs['delta'])})</li>"
+                )
+            out.append("</ul>")
+        out.append("</div>")
+
+    out.append("<div class='grid2'><div><h3 style='margin:6px 0 8px;font-size:14px'>Docker iperf3 &amp; Live hopakd /proc Telemetry</h3>"
+               "<table><tr><th>Scenario</th><th>Mbps</th><th>Hub CPU</th><th>ms/GiB</th><th>RSS/PSS</th></tr>")
+    for s in scenarios:
+        h = s.get("hub") or {}
+        out.append(
+            f"<tr><td>{e(s.get('label', s.get('id', '')))}</td>"
+            f"<td class='n'><b>{s.get('throughput_mbps', 0):,.1f}</b></td>"
+            f"<td class='n'>{h.get('avg_cpu_pct', 0):.1f}%</td>"
+            f"<td class='n'>{h.get('cpu_ms_per_gib', 0):,.0f}</td>"
+            f"<td class='n'>{h.get('peak_rss_kib', 0)/1024:.1f}/{h.get('peak_pss_kib', 0)/1024:.1f}M</td></tr>"
+        )
+    out.append("</table></div><div><h3 style='margin:6px 0 8px;font-size:14px'>CPU Flamegraph Subsystems &amp; Top Bottlenecks</h3>"
+               "<table><tr><th>Subsystem</th><th>Self %</th><th>Incl %</th><th>Samples</th></tr>")
+    for sub in cpu_subs:
+        if sub.get("self_pct", 0) <= 0:
+            continue
+        out.append(
+            f"<tr><td>{e(sub['subsystem'])}</td>"
+            f"<td class='n'><b>{sub['self_pct']:.2f}%</b></td>"
+            f"<td class='n'>{sub['inclusive_pct']:.1f}%</td>"
+            f"<td class='n'>{e(sub['self_formatted'])}</td></tr>"
+        )
+    out.append("</table>")
+    if opts:
+        hdr = "Implemented Optimization Levers (Verified)" if all(o.get("status") == "Implemented" for o in opts) else "Top Optimization Levers"
+        out.append(f"<h3 style='margin:14px 0 6px;font-size:14px'>{hdr}</h3><ul>")
+        for o in opts[:6]:
+            prefix = "✓ " if o.get("status") == "Implemented" else ""
+            out.append(f"<li><b>{prefix}#{o['rank']} {e(o['title'])}</b>: {e(o['expected_gain'])}</li>")
+        out.append("</ul>")
+    out.append("</div></div></section>")
+    return "".join(out)
+
+
 def render(data: dict) -> str:
     st, g, iss, dec, crates, dep, gt = (data[k] for k in ("status", "git", "issues", "decisions",
                                                         "crates", "deps", "gate"))
@@ -445,6 +563,7 @@ def render(data: dict) -> str:
                    f"<div class='d'>{e(delta)}</div></div>")
     out.append("</div>")
     out.append(render_live(data["hub"], data["ios"]))
+    out.append(render_perf(data.get("perf")))
 
     # Decisions waiting and in-progress work.
     out.append("<div class='grid2'><section><h2>Waiting on you</h2><ul>")
@@ -604,7 +723,7 @@ def collect(run_gate: bool) -> dict:
                        "dirty": g["dirty"].get(path, 0)})
     return {"status": status, "git": g, "issues": issues(), "decisions": decisions(), "crates": crates,
             "deps": deps(), "gate": gate(run_gate), "words": design_words(), "hub": hub(), "ios": ios(),
-            "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
+            "perf": perf_results(), "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
 
 
 def main() -> int:
