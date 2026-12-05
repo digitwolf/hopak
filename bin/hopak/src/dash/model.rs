@@ -14,6 +14,7 @@ use hopak_proto::{Mesh4, MeshId, NodeId, Ula};
 use hopakd::text::parse_hex;
 use serde_json::Value;
 
+use crate::defense::DefenseView;
 use crate::doctor;
 use crate::untrusted::printable;
 
@@ -303,6 +304,75 @@ pub struct Snapshot {
     pub devices: Vec<DeviceSummary>,
     /// The agent's timings and counts; `None` from an agent that predates them.
     pub performance: Option<Performance>,
+    /// Adaptive UDP port defense summary; `None` when absent from status JSON.
+    pub defense: Option<DefenseSummary>,
+}
+
+/// Adaptive UDP port defense summary surfaced in the dashboard bar and overview card
+/// (`designs/udp-port-defense-firewall.md` section 3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenseSummary {
+    /// Enforcement posture (`enforce`, `monitor`, `off`), escaped.
+    pub mode: String,
+    /// Ports currently in Flood Mode.
+    pub flood_ports: Vec<u16>,
+    /// Total active bans across IPv4, IPv6, and IPv6 `/64`.
+    pub active_bans: u64,
+    /// Fields rendered in the Overview `Defense` card.
+    pub fields: Vec<Field>,
+}
+
+impl DefenseSummary {
+    /// Reads `status["defense"]`; returns `None` when absent or not an object.
+    pub fn read(status: &Value) -> Option<Self> {
+        let view = DefenseView::parse(&status["defense"])?;
+        let (posture_text, posture_tone) = if let Some(ports) = view.flood_ports_label() {
+            (format!("{} (FLOOD MODE: {ports})", view.mode), Tone::Bad)
+        } else {
+            let tone = match view.mode.as_str() {
+                "enforce" => Tone::Good,
+                "monitor" => Tone::Warn,
+                _ => Tone::Dim,
+            };
+            (view.mode.clone(), tone)
+        };
+        let mut fields = vec![Field::new("mode", posture_text, posture_tone)];
+        if let Some(notrack) = &view.notrack {
+            fields.push(Field::new("notrack", notrack.clone(), Tone::Plain));
+        }
+        let bans_text = match view.bans_by_scope {
+            Some((v4, v6, v6_net)) => {
+                format!("{} (v4 {v4}, v6 {v6}, v6/64 {v6_net})", view.active_bans)
+            }
+            None => view.active_bans.to_string(),
+        };
+        let bans_tone = if view.active_bans > 0 {
+            Tone::Warn
+        } else {
+            Tone::Accent
+        };
+        fields.push(Field::new("active bans", bans_text, bans_tone));
+        let mut traffic_summary = format!("{} dropped", view.total_drops);
+        if let Some(tracked) = view.tracked_sources {
+            let _infallible = write!(traffic_summary, ", {tracked} tracked");
+        }
+        fields.push(Field::new("traffic", traffic_summary, Tone::Accent));
+        Some(Self {
+            mode: view.mode,
+            flood_ports: view.flood_ports,
+            active_bans: view.active_bans,
+            fields,
+        })
+    }
+
+    /// Comma-separated Flood Mode ports, if any.
+    pub fn flood_ports_label(&self) -> Option<String> {
+        if self.flood_ports.is_empty() {
+            return None;
+        }
+        let ports: Vec<String> = self.flood_ports.iter().map(u16::to_string).collect();
+        Some(ports.join(", "))
+    }
 }
 
 /// A field's text, escaped, or `-`.
@@ -427,6 +497,7 @@ impl Snapshot {
             prepared: prepared(status),
             devices: devices(status),
             performance: Performance::read(status),
+            defense: DefenseSummary::read(status),
         }
     }
 }

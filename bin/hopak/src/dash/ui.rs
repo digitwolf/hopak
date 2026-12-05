@@ -191,6 +191,30 @@ fn draw_bar(frame: &mut Frame<'_>, app: &App, now: Instant, area: Rect) {
             right.push(toned("   ● ", tone));
             right.push(toned("coordinator", Tone::Plain));
         }
+        if let Some(defense) = &snapshot.defense {
+            if let Some(ports) = defense.flood_ports_label() {
+                right.push(toned("   ✗ ", Tone::Bad));
+                right.push(span(
+                    format!("FLOOD MODE: {ports}"),
+                    theme::tone(Tone::Bad).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let (mark, label, tone) = match defense.mode.as_str() {
+                    "enforce" => {
+                        let label = if defense.active_bans > 0 {
+                            format!("ARMED ({} ban)", defense.active_bans)
+                        } else {
+                            "ARMED".to_owned()
+                        };
+                        ("   ● ", label, Tone::Good)
+                    }
+                    "monitor" => ("   ▲ ", "MONITOR".to_owned(), Tone::Warn),
+                    _ => ("   ○ ", "DEFENSE OFF".to_owned(), Tone::Dim),
+                };
+                right.push(toned(mark, tone));
+                right.push(toned(label, tone));
+            }
+        }
     }
     if let Some(updated) = app.updated {
         let age = now.saturating_duration_since(updated).as_secs();
@@ -369,16 +393,27 @@ fn draw_overview(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Re
 
     let [left, traffic] =
         Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(bottom);
-    let health_area = if snapshot.enrolment.is_empty() {
+    let left_after_enrolment = if snapshot.enrolment.is_empty() {
         left
     } else {
-        let [enrolment, health] = Layout::vertical([
+        let [enrolment, rest] = Layout::vertical([
             Constraint::Length(clamp(snapshot.enrolment.len()).saturating_add(2)),
             Constraint::Fill(1),
         ])
         .areas(left);
         fields_card(frame, "Enrolment", &snapshot.enrolment, enrolment);
+        rest
+    };
+    let health_area = if let Some(defense) = &snapshot.defense {
+        let [defense_area, health] = Layout::vertical([
+            Constraint::Length(clamp(defense.fields.len()).saturating_add(2)),
+            Constraint::Fill(1),
+        ])
+        .areas(left_after_enrolment);
+        fields_card(frame, "Defense", &defense.fields, defense_area);
         health
+    } else {
+        left_after_enrolment
     };
     let mut lines: Vec<Line<'_>> = snapshot
         .health

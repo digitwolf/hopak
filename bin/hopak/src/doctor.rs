@@ -12,25 +12,27 @@
 //! ufw's routed policy and route rules, and the forward chains of other tables; and `setup --ufw` offers the
 //! route rule to each uplink. Without exit devices it reads nothing more and prints nothing new.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use hopak_core::DeviceId;
+use hopak_core::defense::{DefenseMode, NotrackPolicy};
 use hopak_host::doctor::{
-    self, AgentExit, AgentForwarding, ExitHost, Finding, Flag, ForwardChains, NftTable, Status, UfwNeeds,
-    UfwRule, UfwStatus,
+    self, AgentDefense, AgentExit, AgentForwarding, ExitHost, Finding, Flag, ForwardChains, NftTable, Status,
+    UfwNeeds, UfwRule, UfwStatus,
 };
 use hopak_host::setup::{self, SetupCommand};
 use hopak_host::{
-    EXIT_TABLE, IfName, LinuxHost, Nft, NftError, Proc, UfwForwardPolicy, read_exit_table,
+    EXIT_TABLE, IfName, LinuxHost, Nft, NftError, Proc, UfwForwardPolicy, read_defense_host, read_exit_table,
     read_forward_chains, read_nft_table, read_ufw_forward_policy, read_ufw_status,
 };
 use hopak_proto::Roles;
 use serde_json::Value;
 
 use crate::args::SetupArgs;
+use crate::defense::DefenseView;
 
 /// ufw's defaults, where its routed policy is set (`DEFAULT_FORWARD_POLICY`).
 const UFW_DEFAULTS: &str = "/etc/default/ufw";
@@ -53,6 +55,9 @@ pub struct NodeFacts {
     /// uplinks and the uplink flags the agent owns and found on. No exit device on any other node, and
     /// from an agent that predates the exit.
     pub exit: AgentExit,
+    /// Adaptive UDP port defense posture reported by the agent (`designs/udp-port-defense-firewall.md`
+    /// section 3.3); `None` when absent from status JSON.
+    pub defense: Option<AgentDefense>,
 }
 
 impl NodeFacts {
@@ -90,6 +95,7 @@ impl NodeFacts {
                     .is_some_and(|faults| !faults.is_empty()),
             },
             exit: agent_exit(&status["exit"]),
+            defense: agent_defense(status, wg_port, gw_port, roles),
         }
     }
 
@@ -150,6 +156,54 @@ fn agent_exit(exit: &Value) -> AgentExit {
     }
 }
 
+/// Extracts [`AgentDefense`] from `status["defense"]` for [`doctor::defense`]. Returns `None` when the
+/// status document does not include a `defense` object.
+fn agent_defense(status: &Value, wg_port: Option<u16>, gw_port: u16, roles: Roles) -> Option<AgentDefense> {
+    let def = status.get("defense").filter(|val| val.is_object())?;
+    let mode = def
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<DefenseMode>().ok())
+        .unwrap_or(DefenseMode::Enforce);
+    let notrack = def
+        .get("notrack")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<NotrackPolicy>().ok())
+        .unwrap_or(NotrackPolicy::Auto);
+    let mut ports: BTreeSet<u16> = def
+        .get("active_ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .filter_map(|p| u16::try_from(p).ok())
+        .filter(|&p| p != 0)
+        .collect();
+    if ports.is_empty() {
+        if let Some(p) = wg_port.filter(|&p| p != 0) {
+            ports.insert(p);
+        }
+        if roles.contains(Roles::GATEWAY) && gw_port != 0 {
+            ports.insert(gw_port);
+        }
+        for ptr in ["/tunnel/quic_port", "/tunnel/gw_quic_port"] {
+            if let Some(p) = status
+                .pointer(ptr)
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p != 0)
+            {
+                ports.insert(p);
+            }
+        }
+    }
+    Some(AgentDefense {
+        mode,
+        notrack,
+        active_ports: ports.into_iter().collect(),
+    })
+}
+
 /// The findings of the host checks.
 pub async fn host_findings(facts: NodeFacts) -> Vec<Finding> {
     let proc = Proc::default();
@@ -169,12 +223,22 @@ pub async fn host_findings(facts: NodeFacts) -> Vec<Finding> {
     }
     if facts.exit.spokes > 0 {
         // ufw's error is the finding above; the exit's ufw finding then says that the rules cannot be read.
-        let ufw = ufw.unwrap_or(UfwStatus::Unreadable);
-        findings.extend(exit_findings(&facts.exit, &proc, &ufw).await);
+        let ufw_ref = ufw.as_ref().unwrap_or(&UfwStatus::Unreadable);
+        findings.extend(exit_findings(&facts.exit, &proc, ufw_ref).await);
     }
-    match read_nft_table(&Nft::default()).await {
+    let nft = Nft::default();
+    match read_nft_table(&nft).await {
         Ok(table) => findings.push(doctor::nft_table(table)),
         Err(error) => findings.push(unknown(doctor::Check::NftTable, &format!("{error}"))),
+    }
+    if let Some(agent_defense) = &facts.defense
+        && agent_defense.mode != DefenseMode::Off
+    {
+        let ufw_ref = ufw.as_ref().unwrap_or(&UfwStatus::Unreadable);
+        match read_defense_host(&nft).await {
+            Ok(host) => findings.extend(doctor::defense(agent_defense, &host, ufw_ref)),
+            Err(error) => findings.push(unknown(doctor::Check::Defense, &format!("{error}"))),
+        }
     }
     findings.push(doctor::ipv6(proc.ipv6_disabled(DeviceId::Mesh)));
     match LinuxHost::connect(Nft::default()) {
@@ -320,6 +384,7 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
         lines.push((Status::Fail, format!("exit: {}", fault.as_str().unwrap_or("-"))));
     }
     lines.extend(dns_findings(&status["dns"]));
+    lines.extend(defense_agent_findings(&status["defense"]));
     for spoke in status["spokes"].as_array().into_iter().flatten() {
         let name = spoke["name"].as_str().unwrap_or("-");
         if spoke["expiry_soon"] == Value::Bool(true) {
@@ -396,6 +461,31 @@ fn dns_findings(dns: &Value) -> Vec<(Status, String)> {
         // A text from the agent, not an enum: `off` (nothing bound yet, which the netmap and interface lines
         // explain), `unmanaged` without a listener, and a state a newer agent adds say nothing here.
         _ => {}
+    }
+    lines
+}
+
+/// What `doctor` surfaces from the agent's `defense` status object: active Flood Mode and degraded
+/// `nflog` telemetry. Nothing when absent.
+fn defense_agent_findings(defense: &Value) -> Vec<(Status, String)> {
+    let Some(view) = DefenseView::parse(defense) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if let Some(ports) = view.flood_ports_label() {
+        lines.push((
+            Status::Warn,
+            format!(
+                "defense: flood mode active on port(s) {ports} ({} active ban(s), {} dropped)",
+                view.active_bans, view.total_drops
+            ),
+        ));
+    }
+    if view.nflog_active == Some(false) && view.mode != "off" {
+        lines.push((
+            Status::Warn,
+            "defense: nflog group 88 telemetry is inactive (repeat-offender escalation degraded)".to_owned(),
+        ));
     }
     lines
 }
@@ -559,6 +649,7 @@ mod tests {
             wg_port: Some(51_821),
             forwarding: AgentForwarding::default(),
             exit: AgentExit::default(),
+            defense: None,
         }
     }
 
@@ -660,6 +751,7 @@ mod tests {
                 wg_port: None,
                 forwarding: AgentForwarding::default(),
                 exit: AgentExit::default(),
+                defense: None,
             }
         );
         // In a mesh, `hpk0`'s port is wanted open too.
@@ -1096,5 +1188,73 @@ mod tests {
         // Only `--ufw` offers it.
         let plan = setup_plan(args(false, true, false), &active_ufw(&[]), &needed);
         assert_eq!(plan.by_hand, []);
+    }
+
+    #[test]
+    fn defense_facts_and_agent_findings_surface_posture_and_warnings() {
+        let status = serde_json::json!({
+            "node": {
+                "initialised": true,
+                "roles_bits": 15,
+                "wg_port": 51_821,
+                "gw_port": 51_820,
+            },
+            "tunnel": {
+                "backend": "quinn",
+                "quic_port": 51_822,
+                "gw_quic_port": 51_823,
+            },
+            "defense": {
+                "mode": "enforce",
+                "notrack": "always",
+                "nflog_active": false,
+                "flood_ports": [51_821],
+                "active_bans": 4,
+                "total_drops": 900,
+            },
+        });
+        let facts = NodeFacts::from_status(&status);
+        assert_eq!(
+            facts.defense,
+            Some(AgentDefense {
+                mode: DefenseMode::Enforce,
+                notrack: NotrackPolicy::Always,
+                active_ports: vec![51_820, 51_821, 51_822, 51_823],
+            })
+        );
+
+        let host = hopak_host::DefenseHost {
+            raw_chains: NftTable::Present,
+            fib_inet: hopak_host::KernelSupport::Supported,
+            nflog: hopak_host::KernelSupport::Unsupported,
+        };
+        let ufw = UfwStatus::Active(Vec::new());
+        let host_findings = doctor::defense(facts.defense.as_ref().unwrap(), &host, &ufw);
+        assert!(
+            host_findings.iter().any(|f| f.check == doctor::Check::Defense
+                && f.status == Status::Warn
+                && f.summary.contains("nfnetlink_log")),
+            "{host_findings:?}"
+        );
+        assert!(
+            host_findings.iter().any(|f| f.check == doctor::Check::Defense
+                && f.status == Status::Warn
+                && f.summary.contains("defense_notrack = always")),
+            "{host_findings:?}"
+        );
+
+        let lines = agent_findings(&status);
+        assert!(
+            lines
+                .iter()
+                .any(|(st, line)| *st == Status::Warn && line.contains("flood mode active on port(s) 51821")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(st, line)| *st == Status::Warn && line.contains("nflog group 88")),
+            "{lines:?}"
+        );
     }
 }

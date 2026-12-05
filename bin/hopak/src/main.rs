@@ -21,8 +21,8 @@ use hopak::quic_ca;
 use hopak::runner::{self, Clock, Random, Runner, SystemConsole};
 use hopak::untrusted::printable;
 use hopak::{
-    admin, authority_ops, backup, bugreport, dash, device, doctor, enrol, join, log, metrics, netcheck,
-    policy, status,
+    admin, authority_ops, backup, bugreport, dash, defense, device, doctor, enrol, join, log, metrics,
+    netcheck, policy, status,
 };
 
 fn main() -> ExitCode {
@@ -134,6 +134,7 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
         }
         Command::Bugreport(args) => bugreport::run(paths, &args, out).await?,
         Command::Netcheck(args) => netcheck::run(paths, &args, out).await?,
+        Command::Defense(command) => defense::run(paths, command, out).await?,
         Command::Join(args) => join::join(paths, &args, &mut runner, out).await?,
         Command::Device(DeviceCommand::Prepare(args)) => {
             // The interrupts are watched before any key is made (DESIGN.md section 9.1, shape 2).

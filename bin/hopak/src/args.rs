@@ -11,6 +11,7 @@ use std::str::FromStr;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 #[cfg(feature = "backend-quinn")]
 use hopak_core::PqSig;
+use hopak_core::defense::BanKey;
 use hopak_proto::{KeyId, PskCommit, Roles, SigPublicKey, WgPublicKey};
 
 use crate::policy::PlanHash;
@@ -118,6 +119,9 @@ pub enum Command {
     Bugreport(BugreportArgs),
     /// Probe local interfaces, IPv4/IPv6 reachability, MTU, and UDP NAT/endpoint diagnostics.
     Netcheck(NetcheckArgs),
+    /// Inspect and manage the adaptive UDP port defense firewall (`status`, `bans`, `ban`, `unban`).
+    #[command(subcommand)]
+    Defense(DefenseCommand),
     /// Change the mesh: everything that is signed with the authority key. Without a command, the
     /// dashboard opens with its menu of these commands.
     Admin(AdminArgs),
@@ -228,6 +232,109 @@ pub struct NetcheckArgs {
 impl NetcheckArgs {
     /// Default per-probe timeout in seconds.
     pub const TIMEOUT_S: u64 = 2;
+}
+
+/// `defense` (`designs/udp-port-defense-firewall.md` section 3.3): inspect and control the agent's
+/// adaptive UDP port defense firewall.
+#[derive(Debug, Clone, Subcommand)]
+pub enum DefenseCommand {
+    /// Show UDP defense posture, active ban counts, flood mode ports, and drop counters.
+    Status(DefenseStatusArgs),
+    /// List active UDP defense bans (bounded page, up to 256 entries).
+    Bans(DefenseBansArgs),
+    /// Manually ban an IPv4 address, IPv6 address, or IPv6 `/64` prefix (refuses allowlisted and
+    /// active known-peer IPs).
+    Ban(DefenseBanArgs),
+    /// Immediately remove an active ban from userspace and kernel sets.
+    Unban(DefenseUnbanArgs),
+}
+
+/// `defense status`.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct DefenseStatusArgs {
+    /// Print the agent's defense status document as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `defense bans`.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct DefenseBansArgs {
+    /// Print the active bans page as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Maximum number of active bans to return (capped at 256 per page).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub limit: Option<u32>,
+}
+
+/// `defense ban`.
+#[derive(Debug, Clone, Args)]
+pub struct DefenseBanArgs {
+    /// Target IPv4 address, IPv6 address, or IPv6 `/64` CIDR prefix to ban.
+    #[arg(value_name = "IP_OR_CIDR")]
+    pub target: BanKey,
+    /// How long the manual ban lasts: seconds (`60s`), minutes (`10m`), hours (`1h`), or `1d`
+    /// (1 s to 24 h; omit for the agent default).
+    #[arg(long, value_name = "DURATION")]
+    pub ttl: Option<BanTtl>,
+    /// Optional human note printed with the confirmation (not stored in kernel sets).
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+}
+
+/// `defense unban`.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct DefenseUnbanArgs {
+    /// Target IPv4 address, IPv6 address, or IPv6 `/64` CIDR prefix to unban.
+    #[arg(value_name = "IP_OR_CIDR")]
+    pub target: BanKey,
+}
+
+/// Manual UDP defense ban lifetime (`1 s` to `24 h`, matching `hopak_core::defense::MAX_MANUAL_BAN_TTL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BanTtl(u64);
+
+impl BanTtl {
+    /// Minimum manual ban lifetime in seconds (`1 s`).
+    pub const MIN_S: u64 = 1;
+    /// Maximum manual ban lifetime in seconds (`24 h`).
+    pub const MAX_S: u64 = DAY;
+
+    /// The duration in seconds.
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+}
+
+impl FromStr for BanTtl {
+    type Err = String;
+
+    /// A whole number of seconds (`60s`), minutes (`10m`), hours (`1h`), or days (`1d`), from 1 s to 24 h.
+    fn from_str(text: &str) -> Result<Self, String> {
+        let refused =
+            || format!("{text:?} is no duration: write seconds (60s), minutes (10m), hours (1h), or 1d");
+        let (number, unit) = text
+            .split_at_checked(text.len().saturating_sub(1))
+            .ok_or_else(refused)?;
+        let unit_s = match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            "d" => DAY,
+            _ => return Err(refused()),
+        };
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) || number.starts_with('0') {
+            return Err(refused());
+        }
+        let secs = number
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(unit_s))
+            .filter(|secs| (Self::MIN_S..=Self::MAX_S).contains(secs))
+            .ok_or_else(|| format!("{text:?} is outside 1s to 24h"))?;
+        Ok(Self(secs))
+    }
 }
 
 /// What `setup` applies.
@@ -1645,5 +1752,82 @@ mod tests {
         assert!(net.json && net.timeout == 3 && net.probes == ["192.0.2.1:51820"]);
         let _err = parse(&["netcheck", "--timeout", "0"]).unwrap_err();
         let _err = parse(&["netcheck", "--timeout", "11"]).unwrap_err();
+    }
+
+    #[test]
+    fn defense_subcommands_validate_targets_limits_and_ttls() {
+        let cli = parse(&["defense", "status", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Defense(DefenseCommand::Status(DefenseStatusArgs { json: true }))
+        ));
+
+        let cli = parse(&["defense", "bans", "--json", "--limit", "50"]).unwrap();
+        let Command::Defense(DefenseCommand::Bans(bans)) = cli.command else {
+            panic!("defense bans");
+        };
+        assert!(bans.json && bans.limit == Some(50));
+        let _err = parse(&["defense", "bans", "--limit", "0"]).unwrap_err();
+
+        let cli = parse(&[
+            "defense",
+            "ban",
+            "198.51.100.42",
+            "--ttl",
+            "10m",
+            "--reason",
+            "udp flood",
+        ])
+        .unwrap();
+        let Command::Defense(DefenseCommand::Ban(ban)) = cli.command else {
+            panic!("defense ban");
+        };
+        assert_eq!(ban.target, BanKey::V4(Ipv4Addr::new(198, 51, 100, 42)));
+        assert_eq!(ban.ttl.map(BanTtl::secs), Some(600));
+        assert_eq!(ban.reason.as_deref(), Some("udp flood"));
+
+        let cli = parse(&["defense", "ban", "2001:db8:cafe:1::99/64", "--ttl", "1h"]).unwrap();
+        let Command::Defense(DefenseCommand::Ban(v6_net_ban)) = cli.command else {
+            panic!("defense ban /64");
+        };
+        assert_eq!(v6_net_ban.target.to_string(), "2001:db8:cafe:1::/64");
+        assert_eq!(v6_net_ban.ttl.map(BanTtl::secs), Some(3600));
+
+        let cli = parse(&["defense", "ban", "2001:db8::99", "--ttl", "60s"]).unwrap();
+        let Command::Defense(DefenseCommand::Ban(v6_host_ban)) = cli.command else {
+            panic!("defense ban v6");
+        };
+        assert_eq!(v6_host_ban.target.to_string(), "2001:db8::99");
+        assert_eq!(v6_host_ban.ttl.map(BanTtl::secs), Some(60));
+
+        let cli = parse(&["defense", "ban", "198.51.100.42", "--ttl", "1d"]).unwrap();
+        let Command::Defense(DefenseCommand::Ban(full_day_ban)) = cli.command else {
+            panic!("defense ban 1d");
+        };
+        assert_eq!(full_day_ban.ttl.map(BanTtl::secs), Some(DAY));
+
+        for bad_target in ["198.51.100.0/24", "2001:db8::/48", "not-an-ip"] {
+            assert!(
+                parse(&["defense", "ban", bad_target]).is_err(),
+                "expected invalid target rejection for {bad_target}"
+            );
+            assert!(
+                parse(&["defense", "unban", bad_target]).is_err(),
+                "expected invalid unban target rejection for {bad_target}"
+            );
+        }
+
+        for bad_ttl in ["0s", "0m", "25h", "2d", "86401s", "05m", "10x", "abc", ""] {
+            assert!(
+                parse(&["defense", "ban", "198.51.100.42", "--ttl", bad_ttl]).is_err(),
+                "expected invalid ttl rejection for {bad_ttl:?}"
+            );
+        }
+
+        let cli = parse(&["defense", "unban", "2001:db8:cafe:1::/64"]).unwrap();
+        let Command::Defense(DefenseCommand::Unban(unban)) = cli.command else {
+            panic!("defense unban");
+        };
+        assert_eq!(unban.target.to_string(), "2001:db8:cafe:1::/64");
     }
 }

@@ -10,6 +10,7 @@
 //! alone.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 
@@ -18,6 +19,7 @@ use hopak_proto::wire::{self, local_reply::Reply, local_request::Req};
 use hopakd::LocalClient;
 use serde_json::Value;
 
+use crate::defense::DefenseView;
 use crate::untrusted::printable;
 
 /// The agent's status document.
@@ -62,6 +64,39 @@ fn tunnel(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         field("pq_sig"),
         field("congestion"),
     )?;
+    Ok(())
+}
+
+/// Optional adaptive UDP port defense summary (`designs/udp-port-defense-firewall.md` section 3.3).
+/// Omitted when the agent does not include a `defense` object.
+fn defense(value: &Value, out: &mut impl Write) -> anyhow::Result<()> {
+    let Some(view) = DefenseView::parse(value) else {
+        return Ok(());
+    };
+    let mut line = format!("defense: {}", view.mode);
+    if let Some(ports) = view.flood_ports_label() {
+        let _infallible = write!(line, " [FLOOD MODE: {ports}]");
+    }
+    if let Some(notrack) = &view.notrack {
+        let _infallible = write!(line, " (notrack {notrack})");
+    }
+    if view.nflog_active == Some(false) {
+        line.push_str(", nflog inactive");
+    }
+    if let Some((v4, v6, v6_net)) = view.bans_by_scope {
+        let _infallible = write!(
+            line,
+            ", {} active ban(s) (v4 {v4}, v6 {v6}, v6/64 {v6_net})",
+            view.active_bans
+        );
+    } else {
+        let _infallible = write!(line, ", {} active ban(s)", view.active_bans);
+    }
+    if let Some(tracked) = view.tracked_sources {
+        let _infallible = write!(line, ", {tracked} tracked source(s)");
+    }
+    let _infallible = write!(line, ", {} dropped", view.total_drops);
+    writeln!(out, "{line}")?;
     Ok(())
 }
 
@@ -136,7 +171,19 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     exit(&status["exit"], out)?;
     mesh_names(&status["dns"], out)?;
     tunnel(status, out)?;
-    for device in status["devices"].as_array().into_iter().flatten() {
+    defense(&status["defense"], out)?;
+    devices(&status["devices"], out)?;
+    spokes(status, out)?;
+    let refused = status["refused"].as_u64().unwrap_or(0);
+    if refused > 0 {
+        writeln!(out, "refused signed objects since start: {refused}")?;
+    }
+    Ok(())
+}
+
+/// Live peers on each tunnel device (`hpk0`, `hpk-gw0`).
+fn devices(devices: &Value, out: &mut impl Write) -> anyhow::Result<()> {
+    for device in devices.as_array().into_iter().flatten() {
         let peers = device["peers"].as_array();
         writeln!(
             out,
@@ -170,11 +217,6 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
                 text(&peer["tx_bytes"])
             )?;
         }
-    }
-    spokes(status, out)?;
-    let refused = status["refused"].as_u64().unwrap_or(0);
-    if refused > 0 {
-        writeln!(out, "refused signed objects since start: {refused}")?;
     }
     Ok(())
 }
@@ -1593,5 +1635,54 @@ mod tests {
         ] {
             assert!(out.contains(expected), "{expected:?} missing from:\n{out}");
         }
+    }
+
+    #[test]
+    fn defense_section_renders_when_present_and_is_omitted_when_absent() {
+        let base = serde_json::json!({
+            "now": 2_000,
+            "node": { "initialised": true, "name": "hub", "node_id": 1, "roles": "coordinator,gateway", "mesh_id": "AA" },
+            "roster": { "serial": 1, "members": 1, "spokes": 0, "mesh4": "100.80.7.0/24", "mtu": 1280 },
+            "coordinator": { "connected": true },
+            "cache": { "state": "loaded" },
+        });
+        let without = rendered(&base);
+        assert!(!without.contains("defense:"), "{without}");
+
+        let mut with_defense = base.clone();
+        with_defense["defense"] = serde_json::json!({
+            "mode": "enforce",
+            "notrack": "auto",
+            "active_bans": 2,
+            "flood_ports": [51821],
+            "tracked_sources": 9,
+            "total_drops": 412,
+        });
+        let text = rendered(&with_defense);
+        assert!(
+            text.contains(
+                "defense: enforce [FLOOD MODE: 51821] (notrack auto), 2 active ban(s), 9 tracked source(s), 412 dropped\n"
+            ),
+            "{text}"
+        );
+
+        let mut with_escape = base;
+        with_escape["defense"] = serde_json::json!({
+            "mode": "monitor\x1b[31m\nfake",
+            "notrack_effective": [51820, 51821],
+            "nflog_active": false,
+            "active_bans_v4": 1,
+            "active_bans_v6": 2,
+            "active_bans_v6_net": 0,
+            "dropped_total": 7,
+        });
+        let escaped = rendered(&with_escape);
+        assert!(!escaped.contains('\x1b'), "escape sequence leaked:\n{escaped}");
+        assert!(
+            escaped.contains(
+                "defense: monitor\\u{1b}[31m\\nfake (notrack 51820, 51821), nflog inactive, 3 active ban(s) (v4 1, v6 2, v6/64 0), 7 dropped\n"
+            ),
+            "{escaped}"
+        );
     }
 }

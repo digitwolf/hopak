@@ -13,8 +13,40 @@ use std::io::Write;
 use anyhow::bail;
 use serde_json::Value;
 
+use crate::defense::DefenseView;
+
 /// The prefix of every metric.
 const PREFIX: &str = "hopak";
+
+/// Closed allowlist of `hopak_defense_drops_total{stage=...}` label values
+/// (`designs/udp-port-defense-firewall.md` section 3.3).
+const DEFENSE_DROP_STAGES: [&str; 9] = [
+    "ban_v4",
+    "ban_v6",
+    "ban_v6_net",
+    "autoban_v4",
+    "autoban_v6",
+    "autoban_v6_net",
+    "soft_cap",
+    "flood_cap",
+    "fast_drop",
+];
+
+/// Closed allowlist of `hopak_defense_rejects_total{reason=...}` label values
+/// (`designs/udp-port-defense-firewall.md` section 3.3).
+const DEFENSE_REJECT_REASONS: [&str; 7] = [
+    "size",
+    "bad_tag",
+    "replay",
+    "malformed_initial",
+    "unknown_peer",
+    "kernel_autoban",
+    "kernel_global_cap",
+];
+
+/// Closed allowlist of `hopak_defense_flood_mode{port_role=...}` label values
+/// (`designs/udp-port-defense-firewall.md` section 3.3).
+const DEFENSE_FLOOD_PORT_ROLES: [&str; 4] = ["mesh_wg", "gw_wg", "mesh_quic", "gw_quic"];
 
 /// Whether `name` may stand in a metric name or a label value as it is.
 fn plain(name: &str) -> bool {
@@ -174,6 +206,174 @@ fn gauges(status: &Value, metrics: &Value, text: &mut String) {
         status["refused"].as_u64(),
     );
     interfaces(status, text);
+    defense_metrics(status, text);
+}
+
+/// Adaptive UDP port defense metrics (`designs/udp-port-defense-firewall.md` section 3.3).
+/// Omitted when `status["defense"]` is absent. Strictly preserves closed labels: no source IP,
+/// peer name, or untrusted string ever enters a metric name or label.
+fn defense_metrics(status: &Value, text: &mut String) {
+    let raw = &status["defense"];
+    let Some(view) = DefenseView::parse(raw) else {
+        return;
+    };
+    if let Some((v4, v6, v6_net)) = view.bans_by_scope {
+        let _infallible = writeln!(
+            text,
+            "# HELP {PREFIX}_defense_active_bans Active UDP port defense bans by scope."
+        );
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_defense_active_bans gauge");
+        let _infallible = writeln!(text, "{PREFIX}_defense_active_bans{{scope=\"v4\"}} {v4}");
+        let _infallible = writeln!(text, "{PREFIX}_defense_active_bans{{scope=\"v6\"}} {v6}");
+        let _infallible = writeln!(text, "{PREFIX}_defense_active_bans{{scope=\"v6_net\"}} {v6_net}");
+    } else {
+        let _infallible = writeln!(
+            text,
+            "# HELP {PREFIX}_defense_active_bans Active UDP port defense bans."
+        );
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_defense_active_bans gauge");
+        let _infallible = writeln!(text, "{PREFIX}_defense_active_bans {}", view.active_bans);
+    }
+
+    defense_drops_metrics(raw, view.total_drops, text);
+    defense_rejects_metrics(raw, text);
+    defense_flood_role_metrics(raw, text);
+
+    let flood_ports = u64::try_from(view.flood_ports.len()).unwrap_or(u64::MAX);
+    let _infallible = writeln!(
+        text,
+        "# HELP {PREFIX}_defense_flood_mode_ports Outer UDP tunnel ports currently in Flood Mode."
+    );
+    let _infallible = writeln!(text, "# TYPE {PREFIX}_defense_flood_mode_ports gauge");
+    let _infallible = writeln!(text, "{PREFIX}_defense_flood_mode_ports {flood_ports}");
+
+    let mut optional = |name: &str, kind: &str, help: &str, value: Option<u64>| {
+        if let Some(value) = value {
+            let _infallible = writeln!(text, "# HELP {PREFIX}_{name} {help}");
+            let _infallible = writeln!(text, "# TYPE {PREFIX}_{name} {kind}");
+            let _infallible = writeln!(text, "{PREFIX}_{name} {value}");
+        }
+    };
+    optional(
+        "defense_tracked_sources",
+        "gauge",
+        "Unknown offending sources currently tracked by UDP defense.",
+        view.tracked_sources,
+    );
+    optional(
+        "defense_bans_issued_total",
+        "counter",
+        "Total UDP defense bans issued since the agent started.",
+        view.bans_issued,
+    );
+    optional(
+        "defense_bans_evicted_total",
+        "counter",
+        "Total UDP defense bans evicted due to table capacity limits.",
+        view.bans_evicted,
+    );
+    optional(
+        "defense_telemetry_dropped_total",
+        "counter",
+        "UDP defense telemetry events dropped due to full bounded channels.",
+        view.telemetry_dropped,
+    );
+}
+
+/// Emits `hopak_defense_drops_total{stage=...}` over the closed stage allowlist when
+/// `drops_by_stage` is present, falling back to unlabeled `hopak_defense_drops_total`.
+fn defense_drops_metrics(raw: &Value, total_drops: u64, text: &mut String) {
+    let staged: Vec<(&str, u64)> = raw
+        .get("drops_by_stage")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            DEFENSE_DROP_STAGES
+                .iter()
+                .filter_map(|&stage| obj.get(stage).and_then(Value::as_u64).map(|val| (stage, val)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if staged.is_empty() {
+        let _infallible = writeln!(
+            text,
+            "# HELP {PREFIX}_defense_drops_total Packets dropped by adaptive UDP port defense."
+        );
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_defense_drops_total counter");
+        let _infallible = writeln!(text, "{PREFIX}_defense_drops_total {total_drops}");
+    } else {
+        let _infallible = writeln!(
+            text,
+            "# HELP {PREFIX}_defense_drops_total Packets dropped by adaptive UDP port defense, by stage."
+        );
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_defense_drops_total counter");
+        for (stage, val) in staged {
+            let _infallible = writeln!(text, "{PREFIX}_defense_drops_total{{stage=\"{stage}\"}} {val}");
+        }
+    }
+}
+
+/// Emits `hopak_defense_rejects_total{reason=...}` over the closed rejection-reason allowlist.
+fn defense_rejects_metrics(raw: &Value, text: &mut String) {
+    let reasons: Vec<(&str, u64)> = raw
+        .get("rejects_by_reason")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            DEFENSE_REJECT_REASONS
+                .iter()
+                .filter_map(|&reason| obj.get(reason).and_then(Value::as_u64).map(|val| (reason, val)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if reasons.is_empty() {
+        return;
+    }
+    let _infallible = writeln!(
+        text,
+        "# HELP {PREFIX}_defense_rejects_total Outer UDP packets rejected by adaptive UDP port defense, by \
+         reason."
+    );
+    let _infallible = writeln!(text, "# TYPE {PREFIX}_defense_rejects_total counter");
+    for (reason, val) in reasons {
+        let _infallible = writeln!(
+            text,
+            "{PREFIX}_defense_rejects_total{{reason=\"{reason}\"}} {val}"
+        );
+    }
+}
+
+/// Emits `hopak_defense_flood_mode{port_role=...}` (`0` or `1`) over the closed port-role allowlist.
+fn defense_flood_role_metrics(raw: &Value, text: &mut String) {
+    let roles: Vec<(&str, u64)> = raw
+        .get("flood_port_roles")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            DEFENSE_FLOOD_PORT_ROLES
+                .iter()
+                .filter_map(|&role| {
+                    let active = match obj.get(role) {
+                        Some(Value::Bool(flag)) => Some(u64::from(*flag)),
+                        Some(Value::Number(num)) => num.as_u64().map(|v| u64::from(v > 0)),
+                        _ => None,
+                    }?;
+                    Some((role, active))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if roles.is_empty() {
+        return;
+    }
+    let _infallible = writeln!(
+        text,
+        "# HELP {PREFIX}_defense_flood_mode Whether Flood Mode is active on each tunnel port role (0 or 1)."
+    );
+    let _infallible = writeln!(text, "# TYPE {PREFIX}_defense_flood_mode gauge");
+    for (role, active) in roles {
+        let _infallible = writeln!(
+            text,
+            "{PREFIX}_defense_flood_mode{{port_role=\"{role}\"}} {active}"
+        );
+    }
 }
 
 /// Per interface: its peers, and the bytes they moved as the kernel counts them.
@@ -320,5 +520,154 @@ mod tests {
         assert_eq!(seconds(1_048_576), "1.048576");
         assert_eq!(seconds(2_000_000), "2");
         assert_eq!(seconds(u64::MAX), "18446744073709.551615");
+    }
+
+    #[test]
+    fn defense_metrics_use_closed_labels_and_are_omitted_when_absent() {
+        let without = printed(&status());
+        assert!(!without.contains("hopak_defense_"), "{without}");
+
+        let mut scoped = status();
+        scoped["defense"] = json!({
+            "mode": "enforce",
+            "notrack": "auto",
+            "flood_ports": [51_821, 51_822],
+            "active_bans_v4": 3,
+            "active_bans_v6": 1,
+            "active_bans_v6_net": 2,
+            "tracked_sources": 14,
+            "total_drops": 4200,
+            "bans_issued": 9,
+            "bans_evicted": 1,
+            "telemetry_dropped": 2,
+            "attacker_ip": "198.51.100.42",
+        });
+        let text = printed(&scoped);
+        for line in [
+            "hopak_defense_active_bans{scope=\"v4\"} 3",
+            "hopak_defense_active_bans{scope=\"v6\"} 1",
+            "hopak_defense_active_bans{scope=\"v6_net\"} 2",
+            "hopak_defense_drops_total 4200",
+            "hopak_defense_flood_mode_ports 2",
+            "hopak_defense_tracked_sources 14",
+            "hopak_defense_bans_issued_total 9",
+            "hopak_defense_bans_evicted_total 1",
+            "hopak_defense_telemetry_dropped_total 2",
+        ] {
+            assert!(text.lines().any(|printed| printed == line), "{line:?} in\n{text}");
+        }
+        assert!(
+            !text.contains("198.51.100.42"),
+            "raw IP leaked into metrics:\n{text}"
+        );
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            assert_eq!(line.split(' ').count(), 2, "one name and one value: {line:?}");
+        }
+
+        let mut aggregate = status();
+        aggregate["defense"] = json!({
+            "mode": "monitor",
+            "active_bans": 5,
+            "flood_ports": [],
+            "total_drops": 77,
+        });
+        let text = printed(&aggregate);
+        assert!(
+            text.lines().any(|line| line == "hopak_defense_active_bans 5"),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|line| line == "hopak_defense_drops_total 77"),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line == "hopak_defense_flood_mode_ports 0"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn defense_metrics_emit_closed_label_stage_reason_and_port_role_subobjects() {
+        // Closed-label sub-objects from `hopakd`: allowlisted labels emit cleanly; unknown/hostile
+        // keys are silently dropped and flood role counts clamp strictly to 0 or 1.
+        let mut detailed = status();
+        detailed["defense"] = json!({
+            "mode": "enforce",
+            "active_bans_v4": 1,
+            "active_bans_v6": 0,
+            "active_bans_v6_net": 2,
+            "flood_ports": [51_821],
+            "total_drops": 500,
+            "drops_by_stage": {
+                "ban_v4": 100,
+                "ban_v6": 20,
+                "ban_v6_net": 30,
+                "autoban_v4": 40,
+                "autoban_v6": 5,
+                "autoban_v6_net": 6,
+                "soft_cap": 7,
+                "flood_cap": 8,
+                "fast_drop": 284,
+                "198.51.100.42": 999,
+                "evil\"} 1\nx": 777,
+            },
+            "rejects_by_reason": {
+                "size": 11,
+                "bad_tag": 22,
+                "replay": 33,
+                "malformed_initial": 44,
+                "unknown_peer": 55,
+                "kernel_autoban": 66,
+                "kernel_global_cap": 77,
+                "2001:db8::1": 888,
+            },
+            "flood_port_roles": {
+                "mesh_wg": 1,
+                "gw_wg": 0,
+                "mesh_quic": 5,
+                "gw_quic": false,
+                "198.51.100.99": 1,
+            },
+        });
+        let text = printed(&detailed);
+        for line in [
+            "hopak_defense_drops_total{stage=\"ban_v4\"} 100",
+            "hopak_defense_drops_total{stage=\"ban_v6\"} 20",
+            "hopak_defense_drops_total{stage=\"ban_v6_net\"} 30",
+            "hopak_defense_drops_total{stage=\"autoban_v4\"} 40",
+            "hopak_defense_drops_total{stage=\"autoban_v6\"} 5",
+            "hopak_defense_drops_total{stage=\"autoban_v6_net\"} 6",
+            "hopak_defense_drops_total{stage=\"soft_cap\"} 7",
+            "hopak_defense_drops_total{stage=\"flood_cap\"} 8",
+            "hopak_defense_drops_total{stage=\"fast_drop\"} 284",
+            "hopak_defense_rejects_total{reason=\"size\"} 11",
+            "hopak_defense_rejects_total{reason=\"bad_tag\"} 22",
+            "hopak_defense_rejects_total{reason=\"replay\"} 33",
+            "hopak_defense_rejects_total{reason=\"malformed_initial\"} 44",
+            "hopak_defense_rejects_total{reason=\"unknown_peer\"} 55",
+            "hopak_defense_rejects_total{reason=\"kernel_autoban\"} 66",
+            "hopak_defense_rejects_total{reason=\"kernel_global_cap\"} 77",
+            "hopak_defense_flood_mode{port_role=\"mesh_wg\"} 1",
+            "hopak_defense_flood_mode{port_role=\"gw_wg\"} 0",
+            "hopak_defense_flood_mode{port_role=\"mesh_quic\"} 1",
+            "hopak_defense_flood_mode{port_role=\"gw_quic\"} 0",
+            "hopak_defense_flood_mode_ports 1",
+        ] {
+            assert!(text.lines().any(|printed| printed == line), "{line:?} in\n{text}");
+        }
+        assert!(
+            !text.lines().any(|line| line == "hopak_defense_drops_total 500"),
+            "staged drops should replace unlabeled fallback:\n{text}"
+        );
+        for forbidden in ["198.51.100.42", "198.51.100.99", "2001:db8::1", "evil"] {
+            assert!(
+                !text.contains(forbidden),
+                "untrusted label {forbidden} leaked:\n{text}"
+            );
+        }
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            assert_eq!(line.split(' ').count(), 2, "one name and one value: {line:?}");
+        }
     }
 }

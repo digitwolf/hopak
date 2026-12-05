@@ -26,6 +26,7 @@
 //! | Create or restore an encrypted backup (`admin backup`) | [`backup::create`], [`backup::restore`] |
 //! | Collect a redacted diagnostic bundle (`bugreport`) | [`bugreport::run`] |
 //! | Probe interfaces, IPv4/IPv6 reachability and UDP endpoints (`netcheck`) | [`netcheck::run`] |
+//! | Inspect and manage adaptive UDP port defense (`defense`) | [`defense::run`] |
 //! | Print a stock spoke's configuration | [`stock::render`], [`stock::qr`] |
 //! | Keep the authority key and `last-signed` | [`authority::AdminDir`] |
 //! | Read the agent's status | [`status::fetch`], [`status::render`] |
@@ -61,6 +62,7 @@ pub mod backup;
 pub mod bugreport;
 pub mod coord;
 pub mod dash;
+pub mod defense;
 pub mod device;
 pub mod doctor;
 pub mod enrol;
