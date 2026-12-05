@@ -18,7 +18,12 @@ Miri clean) are built alongside `ios/spoke-engine` (now gated in `gate.sh`). M5 
 across `hopak-coord` (backup/restore, bounded audit, metrics), `hopakd` (witness freshness, core-dump disable,
 zeroized local frames, gateway teardown, listener re-handover), `hopak-kernel` (zero-secret dump parser),
 `hopak-host` (exit/LAN firewall hardening), and `hopak` (admin backup/restore/log/authority/node set/bugreport
-and pre-sign policy safety).
+and pre-sign policy safety). The adaptive UDP port defense firewall (`DESIGN.md` §5.9,
+`designs/udp-port-defense-firewall.md`) is implemented and verified end-to-end across Rings 0–3
+(`hopak-core::defense`, `hopak-host` `raw_prerouting`/`raw_output` + `BanHandle` + `NflogReader`, `hopak-quinn`
+`FastDropCache`, `hopak-engine` mobile `ShedMemory`, `hopakd` `DefenseRuntime`, and `hopak defense` CLI),
+with full real-kernel `netns` (41/41), Docker attack lab (`tests/docker/defense.sh`, 19/19), sustained load
+(`spikes/s8-defense-load`), and interactive HTML dashboard (`docs/defense-report.html`).
 
 Status lives in `README.md` (per crate), `tools/status.toml` (per milestone and spike) and `docs/architecture.md`
 section 13, which also lists where the documents and the code disagree. They go stale quickly: check the code and
@@ -36,9 +41,12 @@ section 13, which also lists where the documents and the code disagree. They go 
 - `crates/`: the library crates: the four sans-IO crates, `hopak-kernel`, `hopak-quinn`, `hopak-host`, `hopak-engine`, `hopak-ffi`, `hopak-sim`, and `hopak-coord`. `hopak-proto`, `hopak-trust` and `hopak-policy` each have a `fuzz/` package outside the workspace.
 - `bin/`: the agent `hopakd` (with a `fuzz/` package and its unit file) and the command line `hopak`.
 - `tests/m1-netns.sh`: milestone 1's exit criteria 1 to 4 inside `unshare -Urn`; not part of the gate.
+- `tests/docker/defense.sh`: five-scenario rootless Docker E2E UDP attack simulation lab (`--json` output).
 - `ios/`: the iOS app and packet-tunnel extension (see iOS below).
 - `spikes/s2-nested/`: spike S2's harness (Python standard library, in unprivileged namespaces). Findings in `RESULTS.md`, raw output in `results/`.
+- `spikes/s8-defense-load/`: standalone sustained high-PPS UDP defense load benchmark (`--json` output).
 - `tools/dashboard.py`, `tools/status.toml`: a status page built from the repository and the hand-kept milestone and spike status.
+- `tools/defense_report.py`, `docs/defense-report.html`: self-contained interactive HTML report generator and rendered UDP defense verification report.
 - `ISSUES.md`: open cross-crate problems, numbered. It takes the place of TODO comments.
 - `.claude/`: the `rust-dev` agent and skill, with the gate scripts.
 
@@ -52,8 +60,8 @@ Hopak crate points to the same ring or an inner one; `check-layers.py` enforces 
 | Ring | Crates | Holds |
 |---|---|---|
 | 0, pure kernel | `hopak-proto`, `hopak-trust`, `hopak-policy` | wire schemas and bounded codecs; keys, signatures, sealed files and `TrustState`; the policy compiler. `trust` and `policy` depend on `proto` only. |
-| 1, sans-IO core | `hopak-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync`, control client, gossip, DNS codec, path manager |
-| 2, adapters | `hopak-kernel`, `hopak-quinn`, `hopak-host`, `hopak-engine` | kernel WireGuard over generic netlink; PQC QUIC + rustls mTLS backend; Linux links, addresses, routes, nftables, netlink `@pinned`, `LinkMonitor`, doctor; userspace iOS mesh engine |
+| 1, sans-IO core | `hopak-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync`, control client, gossip, DNS codec, path manager, adaptive UDP port defense (`defense`) |
+| 2, adapters | `hopak-kernel`, `hopak-quinn`, `hopak-host`, `hopak-engine` | kernel WireGuard over generic netlink; PQC QUIC + rustls mTLS backend + `FastDropCache`; Linux links, addresses, routes, nftables (`raw_prerouting`/`raw_output`), netlink `@pinned`/`BanHandle`/`NflogReader`, `LinkMonitor`, doctor; userspace iOS mesh engine + mobile `ShedMemory` |
 | 3, composition | `hopak-coord`, `hopak-ffi`, `hopak-sim`, `hopakd`, `hopak` | the coordinator, the iOS C ABI, the deterministic simulator, the agent, the command line |
 
 - Rings 0 and 1 are sans-IO: no runtime, clock, socket, file, thread or OS randomness. Time and seeds are parameters
@@ -127,6 +135,9 @@ python3 .claude/skills/rust-dev/scripts/lint-edit.py <files> # the lint wall's q
 crates/hopak-kernel/tests/run-netns.sh [<test>]              # backend contract C1 to C5 on real kernel WireGuard, in unshare -Urn
 crates/hopak-host/netns-test.sh                              # the host adapter's tests, each in its own unshare -Urn
 tests/m1-netns.sh                                            # M1 exit criteria 1 to 4 end to end; KEEP=1 keeps the work directory
+tests/docker/defense.sh --json /tmp/defense-docker.json      # 5-scenario rootless Docker UDP defense attack lab
+cargo run --manifest-path spikes/s8-defense-load/Cargo.toml --release -- --json /tmp/defense-load.json  # sustained UDP defense load suite
+python3 tools/defense_report.py --load /tmp/defense-load.json --docker /tmp/defense-docker.json --netns /tmp/defense-netns-host.log --gates /tmp/defense-gates.json --out docs/defense-report.html
 bash -n interim-star/setup-wg.sh interim-star/add-peer.sh    # syntax check after editing the scripts
 python3 tools/dashboard.py [--gate | --serve]                # writes the status page to target/dashboard/index.html
 ```

@@ -264,7 +264,7 @@ Policy is TOML inside the roster, so it is owner-signed: default deny, allow-onl
 
 `compile(roster, me)` is pure and runs on every node; the coordinator never produces a filter, so it cannot widen one. Output (§8.2, §8.3): **visibility** (peer entries only where a flow exists, plus relays, coordinator host and gateways); the authoritative **destination filter** (`inet hopak` via `nft -f -`; on iOS an engine filter), where only reply-direction packets take the stateful shortcut, so narrowing stops open flows; **gateway forward and output chains** for spokes; and the **relay forward rule** for `relay_pairs`. Ports 8765, 8766, 8767 and 53 are implicit rules closed to spokes, and an output rule keeps non-root processes off them.
 
-**Verified:** reply-direction, destination and mesh-source rules with packets in a namespace pair (`crates/hopak-host/tests/netns.rs`); compiler covered by unit, property and differential tests; a maximal roster compiles in about 40 ms. Port rules on a live mesh are M2. The price: every member sees the whole roster, policy and records, and `relay_pairs` grows as n(n-1)/2 (ISSUES #12).
+**Verified:** reply-direction, destination, mesh-source, and pre-conntrack UDP defense rules with packets in namespace pairs (`crates/hopak-host/tests/netns.rs`, 41/41 PASS); compiler covered by unit, property and differential tests; a maximal roster compiles in about 40 ms. Outer UDP port defense (`DESIGN.md` §5.9, `designs/udp-port-defense-firewall.md`) adds `raw_prerouting`/`raw_output` hooks (`priority raw`, ahead of `nf_conntrack`) with non-destructive reloads, `NETLINK_NETFILTER` `BanHandle` / `NFT_MSG_GETOBJ` counter polling, `NflogReader` group 88, pre-GMAC `FastDropCache`, two-tier CGNAT-safe peer immunity, per-port Flood Mode, and `hopak defense` CLI — verified in `tests/docker/defense.sh` (19/19) and `spikes/s8-defense-load` (`docs/defense-report.html`). The price of local compilation: every member sees the whole roster, policy and records, and `relay_pairs` grows as n(n-1)/2 (ISSUES #12).
 
 ## 9. Stock app spoke (R2)
 
@@ -444,7 +444,7 @@ flowchart LR
 | One-page summary | §0 |
 | Roster, records, rivals, anchors; token and enrolment | §3.2 to §3.4, §13.1 |
 | Coordinator, sync, cache, store, admin sequence | §4 |
-| Backend contract, packet flow, MTU, timers | §5 |
+| Backend contract, packet flow, MTU, timers, UDP port defense | §5 (§5.9) |
 | Candidates, pins, upgrade exchange, state machine | §6 |
 | Addresses, routes, DNS | §7 |
 | Policy language, compiler, nftables outline | §8 |

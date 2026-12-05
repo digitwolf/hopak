@@ -18,6 +18,8 @@ computers and phones in one private network, wherever they are.
 | Path | What it is |
 |---|---|
 | `DESIGN.md` | The design to build from (about 35,000 words), and the specification of the wire formats. |
+| `designs/udp-port-defense-firewall.md` | Design specification and measured E2E/load results for the adaptive UDP port defense firewall (`DESIGN.md` §5.9). |
+| `docs/defense-report.html` | Self-contained interactive HTML report generated from real `s8-defense-load`, `netns`, Docker E2E, and workspace gate runs (`tools/defense_report.py`). |
 | `research/` | Five research reports, each fact-checked against primary sources on 2026-11-26. |
 | `designs/` | The four competing proposals and three judge critiques the design was merged from. |
 | `interim-star/` | Shell scripts for a plain kernel-WireGuard star (hub plus stock-app spokes) that carries the phone until the milestone 1 cutover. They need sudo. |
@@ -25,28 +27,30 @@ computers and phones in one private network, wherever they are.
 | `crates/` | The library crates: the four sans-IO crates, the Linux/QUIC/engine adapters, `hopak-ffi`, `hopak-sim`, and the coordinator. |
 | `bin/` | The agent `hopakd` and the command line `hopak`. |
 | `tests/m1-netns.sh` | Milestone 1's exit criteria 1 to 4, end to end inside `unshare -Urn`, without root. |
+| `tests/docker/defense.sh` | Five-scenario rootless Docker E2E UDP attack simulation lab (WG/QUIC floods, CGNAT spoof immunity, Flood Mode, CLI/metrics/bugreport, non-destructive `nft` reloads). |
+| `spikes/s8-defense-load/` | Sustained high-PPS UDP defense load benchmark (`100k` spray, `FastDropCache` Mpps, live CNSA 2.0 flood, spoof resilience, mobile `ShedMemory`). |
 | `ISSUES.md` | Open cross-crate problems, numbered. It takes the place of to-do comments. |
 | `.claude/` | The `rust-dev` agent and skill for Claude Code, with the gate scripts. |
 | `CLAUDE.md` | Working rules for Claude Code in this repository. |
 
-## What exists, as of 2026-12-04
+## What exists, as of 2026-12-05
 
 | Crate | Holds | Still to come in it |
 |---|---|---|
-| `hopak-proto` | The shared types for ids, keys and times; the address plan; the protobuf schemas of DESIGN.md section 13 with bounded codecs for signed objects, control frames, in-band datagrams, the join token and the agent's local socket; the validated model of roster, node record, redemption, freshness statement and join token; the error-chain helper. | Nothing the design names. |
+| `hopak-proto` | The shared types for ids, keys and times; the address plan; the protobuf schemas of DESIGN.md section 13 with bounded codecs for signed objects, control frames, in-band datagrams, the join token and the agent's local socket (including `Defense*` RPCs); the validated model of roster, node record, redemption, freshness statement and join token; the error-chain helper. | Nothing the design names. |
 | `hopak-trust` | The secret key types; signing and strict verification (`Signed<T>`, `Verified<T>`); the hello signature; the invite keys, `EnrolFingerprint`, the PSK commitment and the roster hash; sealed files; `TrustState`, which holds the roster, record, enrolment, spoke and freshness rules. | Nothing the design names. |
 | `hopak-policy` | The policy parser, the compiler, the `[[test]]` runner and the reachability difference. | Nothing the design names. |
-| `hopak-core` | The backend contract (`WgBackend` and its types), the netmap builder, the differ, `DeviceSync`, the candidate sanitiser, the control client and the peer-sync server (`control`), gossip (`gossip`, M2), the mesh's names with their DNS codec (`dns`, M2), and the path manager (`path`, M3). | Path-state persistence across restart (ISSUES #94), per-peer route filtering (#93). |
+| `hopak-core` | The backend contract (`WgBackend` and its types), the netmap builder, the differ, `DeviceSync`, the candidate sanitiser, the control client and the peer-sync server (`control`), gossip (`gossip`, M2), the mesh's names with their DNS codec (`dns`, M2), the path manager (`path`, M3), and the sans-IO adaptive UDP port defense state machine (`defense`, §5.9). | Path-state persistence across restart (ISSUES #94), per-peer route filtering (#93). |
 | `hopak-kernel` | The kernel WireGuard backend over its own generic netlink socket, zero-secret-copying dump parser (ISSUES #39), and the link over route netlink. | Nothing the design names. |
-| `hopak-quinn` | Sibling CNSA 2.0 post-quantum QUIC + rustls mTLS backend (`ML-KEM-1024` + `ML-DSA-87`, `SelfIssued` and `OwnerCa`), zero-fingerprint stealth mux (S8), hitless dual-end roaming and `C6`/`C7` nested relay/MTU support (S9). | iOS cross-compile & 64-peer extension memory spike (S10). |
-| `hopak-host` | Links up, addresses, routes under protocol 87, non-destructive `nft -f -` reloads of table `inet hopak` preserving `@pinned` (ISSUES #32), `NETLINK_NETFILTER` `PinHandle` / `pin_add` / `pin_del` (M3), `@relay_pairs`, exit `@exit_blocked_v4` and unconditional LAN mesh-source drops (#12, #82, #83), rtnetlink `LinkMonitor` (M3), bootstrap tunnel and withdrawal, forwarding flags, doctor checks, `setup --ufw --nm`, and `resolvectl` for mesh DNS (M2). | Nothing for M1–M3/M5. |
-| `hopak-engine` | Userspace mesh engine for iOS (M4): zero-clone `PacketFilter` with exact `ula.transport` pin checks, in-engine mesh DNS responder, enrolment driver, status snapshot, memory backend, and optional `hopak-quinn` wiring. | On-device integration and S6/S10 measurements. |
+| `hopak-quinn` | Sibling CNSA 2.0 post-quantum QUIC + rustls mTLS backend (`ML-KEM-1024` + `ML-DSA-87`, `SelfIssued` and `OwnerCa`), zero-fingerprint stealth mux (S8), pre-GMAC `FastDropCache` & coalesced reject telemetry (§5.9), hitless dual-end roaming and `C6`/`C7` nested relay/MTU support (S9). | iOS cross-compile & 64-peer extension memory spike (S10). |
+| `hopak-host` | Links up, addresses, routes under protocol 87, non-destructive `nft -f -` reloads of table `inet hopak` preserving `@pinned` and dynamic UDP defense sets (ISSUES #32, §5.9), `raw_prerouting`/`raw_output` pre-conntrack UDP defense, `NETLINK_NETFILTER` `PinHandle`/`BanHandle`/`NFT_MSG_GETOBJ` counter polling & `NflogReader` group 88, `@relay_pairs`, exit `@exit_blocked_v4` and unconditional LAN mesh-source drops (#12, #82, #83), rtnetlink `LinkMonitor` (M3), bootstrap tunnel and withdrawal, forwarding flags, doctor checks, `setup --ufw --nm`, and `resolvectl` for mesh DNS (M2). | Nothing for M1–M3/M5. |
+| `hopak-engine` | Userspace mesh engine for iOS (M4): zero-clone `PacketFilter` with exact `ula.transport` pin checks, in-engine mesh DNS responder, enrolment driver, status snapshot, memory backend, optional `hopak-quinn` wiring, and `DefenseConfig::mobile()` + `ShedMemory` (< 40 KiB peak heap). | On-device integration and S6/S10 measurements. |
 | `hopak-ffi` | Hand-written C ABI (`include/hopak_ffi.h`) and Tokio runtime host for `hopak-engine` on iOS (M4), verified under Miri (`-Zmiri-tree-borrows -Zmiri-strict-provenance`). | SwiftUI full-member extension wiring. |
 | `hopak-coord` | The coordinator: SQLite store with schema v2 bounded deduplicated `audit` (#28), atomic `VACUUM INTO` `backup` and `TrustState::restore`-verified `restore` (M5), lock-free Prometheus `CoordMetrics` (#80), admin and agent sockets, distribution, `Init`, control stream with enrolment and listener hand-over (M2), its daemon and unit. | Nothing for M1–M5. |
-| `hopakd` | The agent: core-dump disable (#50), keys, anchor, cache with previous generation, spoke keys, zeroized local socket decoder (#34), coordinator streams, newcomer join and bootstrap tunnel (M2), dual `kernel`/`quinn` device driver with gateway teardown (#55) and listener re-handover (#78), `PathManager` driving all in-band datagrams, `NetlinkPinDriver`, and `LinkMonitor` (M3, #97), witness `FreshnessStmt` signing/publishing (M5), gossip/peer sync, mesh DNS, `sd_notify`, and systemd unit. | Wake gap detection (`CLOCK_BOOTTIME`), path cache persistence (#94). |
-| `hopak` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (`spoke` alias), `device prepare` + `admin device add --gateway`, `admin revoke`, `admin node set` (roles, tags, static & device endpoints), `admin authority add \| rm \| ls`, `admin policy check \| plan \| apply` with pre-sign safety (#11), `admin backup \| restore`, `admin log`, `admin quic-ca`, `status [--json]` (with `paths` and `freshness`), `metrics`, `doctor`, `netcheck`, `bugreport`, `setup --ufw --nm`, `dash`; stock-app config + QR; stale-base check. | `rekey` drill automation. |
+| `hopakd` | The agent: core-dump disable (#50), keys, anchor, cache with previous generation, spoke keys, zeroized local socket decoder (#34), coordinator streams, newcomer join and bootstrap tunnel (M2), dual `kernel`/`quinn` device driver with gateway teardown (#55) and listener re-handover (#78), `DefenseRuntime` adaptive UDP port defense firewall (§5.9), `PathManager` driving all in-band datagrams, `NetlinkPinDriver`, and `LinkMonitor` (M3, #97), witness `FreshnessStmt` signing/publishing (M5), gossip/peer sync, mesh DNS, `sd_notify`, and systemd unit. | Wake gap detection (`CLOCK_BOOTTIME`), path cache persistence (#94). |
+| `hopak` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (`spoke` alias), `device prepare` + `admin device add --gateway`, `admin revoke`, `admin node set` (roles, tags, static & device endpoints), `admin authority add \| rm \| ls`, `admin policy check \| plan \| apply` with pre-sign safety (#11), `admin backup \| restore`, `admin log`, `admin quic-ca`, `defense status \| bans \| ban \| unban` (§5.9), `status [--json]` (with `paths`, `freshness`, and aggregate `defense`), `metrics` (including closed-label `hopak_defense_*`), `doctor`, `netcheck`, `bugreport` (with `/24`/`/48` + salted-hash IP redaction), `setup --ufw --nm`, `dash`; stock-app config + QR; stale-base check. | `rekey` drill automation. |
 
-`hopak-sim` is the deterministic simulator of section 14: a pair of path managers and a relay on model WireGuard devices and NATs, one seed per run (`HOPAK_SIM_SEEDS=10000 cargo test -p hopak-sim --release --test seeds -- many_seeds`). The join has an in-process simulation (`bin/hopak/tests/sim.rs`), and the milestones' exit criteria run in unprivileged namespaces (`tests/m1-netns.sh`, `tests/m2-netns.sh`) and in rootless Docker (`tests/docker/m2.sh`, `tests/docker/quic-s9.sh`).
+`hopak-sim` is the deterministic simulator of section 14: a pair of path managers and a relay on model WireGuard devices and NATs, one seed per run (`HOPAK_SIM_SEEDS=10000 cargo test -p hopak-sim --release --test seeds -- many_seeds`). The join has an in-process simulation (`bin/hopak/tests/sim.rs`), the milestones' exit criteria run in unprivileged namespaces (`tests/m1-netns.sh`, `tests/m2-netns.sh`, `crates/hopak-host/netns-test.sh`) and in rootless Docker (`tests/docker/m2.sh`, `tests/docker/quic-s9.sh`, `tests/docker/defense.sh`), and sustained UDP defense load runs via `spikes/s8-defense-load` (`docs/defense-report.html`).
 The interim star scripts still carry the phone until the cutover of section 15.1.
 
 ## Install and try milestone 1 on the hub
@@ -121,8 +125,13 @@ opens the dashboard with its menu up.
   what fails.
 - How fast is it? The dashboard's Performance tab (`5`) shows how long the agent's work takes: an apply and
   its parts, saving the roster, the round trip to the coordinator. `sudo hopak metrics` prints the same in
-  Prometheus' text format, for example every minute into a node exporter's textfile collector. Nothing listens
-  for it and nothing leaves the computer.
+  Prometheus' text format (including closed-label `hopak_defense_*` counters), for example every minute into a
+  node exporter's textfile collector. Nothing listens for it and nothing leaves the computer.
+- Adaptive UDP port defense (`DESIGN.md` §5.9) protects all outer UDP tunnel ports (`51820`–`51823`) pre-conntrack
+  by default (`defense = enforce`, `defense_notrack = auto`). Inspect or manage active bans locally with
+  `sudo hopak defense status`, `sudo hopak defense bans`, `sudo hopak defense ban <IP|CIDR> --ttl 5m`, and
+  `sudo hopak defense unban <IP|CIDR>`. See [`docs/defense-report.html`](docs/defense-report.html) for full
+  E2E and load verification metrics.
 
 If `admin init` reports that the coordinator did not record the mesh (it was not running), it prints the
 `runuser -u hopak-coord -- hopak-coord init …` command that records it. Run that once the coordinator is

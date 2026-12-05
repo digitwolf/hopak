@@ -1,7 +1,7 @@
 # Hopak Adaptive Tunnel-Integrated UDP Port Defense Firewall
 
-Date: 2026-12-04
-Status: Proposed (ready for owner review; no Rust code or `DESIGN.md` changes yet)
+Date: 2026-12-05
+Status: Implemented & Verified (Waves 1–3 landed on `master`; full E2E, real-kernel `netns`, Docker attack lab, and sustained load benchmark verified — see §7 and `docs/defense-report.html`)
 Scope: Adaptive, tunnel-aware UDP port defense across all four Hopak tunnel ports (`51820` `hpk-gw0` WireGuard, `51821` `hpk0` WireGuard, `51822` `hpk0` PQC QUIC, `51823` `hpk-gw0` PQC QUIC), spanning Ring 0 (`hopak-proto`), Ring 1 (`hopak-core::defense`), Ring 2 (`hopak-host`, `hopak-quinn`, `hopak-engine`), and Ring 3 (`hopakd`, `hopak`).
 
 > [!NOTE]
@@ -1228,3 +1228,56 @@ Before any implementation begins (and before recording rows in `DESIGN.md` §18)
    - *Alternative:* Add an intermediate `1 pkt / 2 s` throttle set before hard-banning.
 5. **Bugreport IP redaction default:**
    - **Recommended:** Truncate public IPs to `/24` (IPv4) / `/48` (IPv6) + ephemeral salted hash tag in `hopak bugreport` (raw IPs visible only via local root-only `hopak defense bans`).
+
+---
+
+## 7. Measured E2E & Sustained Load Verification Results (2026-12-05)
+
+All four verification layers specified in §5.1 have been implemented and executed on Linux `x86_64` (kernel 7.2, `nftables`, Rust 1.95 MSRV + nightly Miri). The interactive visual dashboard generated from the raw JSON artifacts lives at [`docs/defense-report.html`](../docs/defense-report.html) (`python3 tools/defense_report.py`).
+
+### 7.1 Workspace Gates, Feature Matrices & Safety
+
+| Verification Step | Result | Details |
+|---|---|---|
+| `check-targets.py` & `check-layers.py` | **PASS** | All declared Cargo targets exist; 4-ring sans-IO boundaries (Rings 0–3) clean |
+| `rustfmt`, `clippy --all-targets -D warnings`, `rustdoc -D warnings` | **PASS** | Full workspace + standalone `ios/spoke-engine` clean |
+| Workspace unit/integration tests + doctests | **PASS** | All workspace tests + `hopak-host` lib (68/68) passed |
+| `cargo deny check` | **PASS** | `advisories ok, bans ok, licenses ok, sources ok` (zero new external crates) |
+| `cargo +1.95 check --workspace --all-targets` | **PASS** | MSRV 1.95 verified across all workspace crates and targets |
+| `hopakd` single-backend feature matrices | **PASS** | `backend-kernel` and `backend-quinn` both pass `clippy -D warnings` + MSRV 1.95 `check` |
+| `ios/spoke-engine` feature matrices | **PASS** | `default` (56), `backend-gotatun` (51), `backend-quinn` (48) — 155/155 tests passed |
+| Miri (`-Zmiri-tree-borrows -Zmiri-strict-provenance`) | **PASS** | `hopak-ffi`: 6/6 tests passed (118 s) |
+
+### 7.2 Real-Kernel Namespace Suites (`unshare -Urn`)
+
+| Suite | Result | Timing | Notes |
+|---|---:|---:|---|
+| `crates/hopak-host/netns-test.sh` | **41 / 41 PASS** | 77 s | Includes all 5 real-kernel `defense_*` nftables/netlink/NFLOG tests |
+| `crates/hopak-kernel/tests/run-netns.sh` | **13 / 13 PASS** | 23.0 s | Kernel WireGuard C1–C5 contract |
+| `tests/m1-netns.sh` | **9 / 9 PASS** | 92 s | Milestone 1 criteria 1–4 end-to-end |
+
+### 7.3 Rootless Docker E2E Attack Simulation Lab (`tests/docker/defense.sh`)
+
+All **19 / 19** checks passed (`0` failures, `129 s` total duration, `defense = enforce`, `defense_allow_lan = false`, RFC 5737 subnets `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`):
+
+| Scenario | Baseline | Under Live Attack | Kernel Defense Counters | Result |
+|---|---:|---:|---:|---|
+| **S1a: Kernel WireGuard (`51821`) single-IP flood** | 2,645.3 Mbps · 0.693 ms RTT | 2,484.7 Mbps (93.9%) · 0.611 ms RTT | `defense_ban_drop_v4` +23,987 pkts | **PASS** (auto-banned in `@udp_ban_v4`) |
+| **S1b: PQC QUIC CNSA 2.0 (`51822`) single-IP flood** | 2,188.0 Mbps · 0.455 ms RTT | 2,175.1 Mbps (99.4%) · 0.301 ms RTT | `defense_ban_drop_v4` +12,266 pkts | **PASS** (auto-banned in `@udp_ban_v4`) |
+| **S2: Spoofed active-peer IP / shared CGNAT** | — | 0% ping loss, peer never banned | `defense_soft_drop` +509 pkts | **PASS** (zero self-DoS) |
+| **S3: 240-source RFC 5737 random-IP spray** | — | Peer 0 drops while Flood Mode armed | `defense_flood_drop_51822` +109,740 pkts | **PASS** (armed & disarmed cleanly) |
+| **S4: CLI, Status, Metrics & Bugreport Hygiene** | — | 7/7 checks | Zero raw IP labels in metrics/status/bugreport | **PASS** (`status`/`bans`/`ban`/`unban`) |
+| **S5: Non-destructive `nft` reload + panic audit** | — | `@udp_ban_v4` preserved across `device add/rm` | Zero daemon panics across `hub` & `box2` | **PASS** |
+
+### 7.4 Sustained High-PPS Load Benchmark (`spikes/s8-defense-load`, `--release` full mode)
+
+| Benchmark | Measured Result | Gate / Budget | Status |
+|---|---|---|---:|
+| **Ring-1 100,000-source random-IP spray** | **14,852 ops/s** · p50 `69.6 µs` / p95 `73.8 µs` / p99 `86.3 µs` · Flood Mode armed at source **#128 (`87 µs`)** · peak tracked `4,096 / 4,096` · heap delta `348.41 KiB` (peak `404.84 KiB`) · IPv6 `/64` escalation + clean disarm | Bounded O(1) cap `4,096` | **PASS** |
+| **`FastDropCache` banned IPv4 `/32` drop (1,024 entries)** | **58.05 Mpps** (`17.23 ns/pkt`, 2,000,000 / 2,000,000 drops) | Pre-GMAC drop path | **PASS** |
+| **`FastDropCache` banned IPv6 `/128` drop (1,024 entries)** | **43.30 Mpps** (`23.10 ns/pkt`, 2,000,000 / 2,000,000 drops) | Pre-GMAC drop path | **PASS** |
+| **`FastDropCache` banned IPv6 `/64` IID-rotation drop** | **24.59 Mpps** (`40.67 ns/pkt`, 2,000,000 / 2,000,000 drops) | Pre-GMAC drop path | **PASS** |
+| **`FastDropCache` clean IPv4 / IPv6 pass-through** | **36.21 Mpps** (`27.62 ns/pkt`) IPv4 · **22.69 Mpps** (`44.07 ns/pkt`) IPv6 | Zero false drops | **PASS** |
+| **Live CNSA 2.0 (`ML-KEM-1024 + ML-DSA-87`) tunnel under 4-socket flood** | Baseline **1,934.7 Mbps** (`188.9 kpps`, RTT p50 `35 µs` / p99 `317 µs`) -> Under **2,215,264-pkt** flood: **969.2 Mbps** (`94.6 kpps`, **6,000 / 6,000** delivered, RTT p50 `1,553 µs` / p99 `1,671 µs`); **4/4** attackers auto-banned in **1 ms**; **2,211,161** pre-GMAC drops (`99.81%`); peer never banned | 100% peer delivery, zero self-DoS | **PASS** |
+| **Spoofed active-peer IP resilience** | **84,192** spoofed packets -> **25,665** known-peer reject batches ignored, **0** bans installed, **200 / 200** peer probes delivered (RTT p50 `29 µs` / p99 `43 µs`) | 0 bans, 100% probes | **PASS** |
+| **Mobile `DefenseConfig::mobile()` + `ShedMemory` (10,000-IP flood)** | Idle `0.13 KiB` -> Under flood **`36.14 KiB`** (peak **`39.02 KiB`**) -> Post-shed **`23.34 KiB`**; tracked `256 -> 64`, active bans preserved `32 -> 32` | `< 128 KiB` gate (`0.25%` of 50 MiB iOS limit) | **PASS** |

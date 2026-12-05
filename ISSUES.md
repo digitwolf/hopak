@@ -2024,3 +2024,25 @@ now drives `hopak_core::path::PathManager` end-to-end — routing all in-band da
   the WireGuard app on a phone, and check that it reaches both members over cellular data; record it in
   `tools/status.toml`.
 
+## #101 `tests/m2-netns.sh` case 5 invokes `admin revoke phone-stock` without `--prune-policy`
+
+- Found 2026-12-05 during full real-kernel namespace verification. Touches `tests/m2-netns.sh` (line 1261) and
+  M5 pre-sign policy safety (`34068b1`, ISSUES #11).
+- Case P installs a policy whose `[[test]]` block directly names `phone-stock`. After M5 added pre-sign policy
+  validation, case 5's `hopak admin revoke phone-stock` (without `--prune-policy`) is refused as designed so an
+  unusable policy cannot be signed; all other 21 active checks in `tests/m2-netns.sh` pass.
+- A fix: pass `--prune-policy` on case 5's revoke command (or update the policy fixture before revoking) and
+  re-run `tests/m2-netns.sh`.
+
+## #102 `tests/docker/quic.sh` case 4b sets `protocols = quinn` with `owner-ca` without a separate `hpk-gw0` participant cert
+
+- Found 2026-12-05 during Docker E2E verification. Touches `tests/docker/quic.sh` (lines 270–282, commit
+  `c86937e`).
+- Case 4 writes `backend = quinn`, `protocols = quinn`, and `cert_mode = owner-ca` into `/var/lib/hopak/settings`
+  without setting `gw_backend = kernel` (or issuing a gateway-key certificate for `hpk-gw0`). `hpk0` establishes
+  its OwnerCa CNSA 2.0 session cleanly, while `hpk-gw0` fails SPKI validation against `hpk0`'s participant cert
+  and blocks full netmap apply. Cases 1, 2a–2d (SelfIssued CNSA 2.0 at 2,151.6 Mbps), 3 (dual-protocol hub), and
+  4a all pass.
+- A fix: keep `gw_backend = kernel` + `protocols = both` for the spoke gateway in case 4 (or support a separate
+  gateway participant certificate when `gw_backend = quinn` uses `owner-ca`) and re-run `tests/docker/quic.sh`.
+

@@ -272,7 +272,6 @@ write_hub_settings() {
     on hub sh -c "install -d -m 0700 /var/lib/hopak && cat >/var/lib/hopak/settings <<'EOF'
 backend = ${backend}
 protocols = ${protocols}
-wg_port = 51821
 quic_port = 51822
 cert_mode = self-issued
 pq_kem = mlkem1024
@@ -293,7 +292,7 @@ chmod 0600 /var/lib/hopak/settings"
 # ==============================================================================
 start_coord hub
 write_hub_settings kernel both
-start_agent hub
+start_agent hub --wg-port 51821
 cli hub admin init --name hub --endpoint 192.0.2.10 --passphrase-file /root/passphrase >"$rig_logs/init.out"
 
 start_agent box2 --backend kernel --protocols both --wg-port 51821 --quic-port 51822
@@ -325,7 +324,7 @@ ban_drops_before=$(nft_counter_pkts defense_ban_drop_v4)
 ban_drops_before=${ban_drops_before:-0}
 
 # Start continuous flood from phone (192.0.2.30) toward hub:51821 (garbage + fake 148B WG Type-1).
-compose exec -d phone python3 - 192.0.2.10 51821 <<'PY'
+on phone sh -c 'cat >/tmp/flood_wg.py' <<'PY'
 import os, socket, struct, sys, time
 target = (sys.argv[1], int(sys.argv[2]))
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -338,6 +337,7 @@ while time.monotonic() < end:
         s.sendto(fake_wg_init, target)
     time.sleep(0.005)
 PY
+compose exec -d phone python3 /tmp/flood_wg.py 192.0.2.10 51821
 
 if wait_for 5 kernel_v4_banned "192.0.2.30"; then
     record_check "s1-wg-autoban" 1 pass "phone (192.0.2.30) auto-banned in kernel @udp_ban_v4 on UDP 51821"
@@ -368,7 +368,7 @@ cli hub defense unban 192.0.2.30 >/dev/null 2>&1 || true
 reset_mesh_link hub
 reset_mesh_link box2
 write_hub_settings quinn both
-start_agent hub
+start_agent hub --wg-port 51821
 start_agent box2 --backend quinn --protocols both --wg-port 51821 --quic-port 51822 \
     --cert-mode self-issued --quic-kem mlkem1024 --quic-sig mldsa87 --quic-congestion unconstrained
 
@@ -383,7 +383,7 @@ read -r quic_base_mbps quic_base_rtt <<<"$(measure_tunnel_pair "S1b PQC QUIC Bas
 quic_drops_before=$(nft_counter_pkts defense_ban_drop_v4)
 quic_drops_before=${quic_drops_before:-0}
 
-compose exec -d phone python3 - 192.0.2.10 51822 <<'PY'
+on phone sh -c 'cat >/tmp/flood_quic.py' <<'PY'
 import os, socket, sys, time
 target = (sys.argv[1], int(sys.argv[2]))
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -394,6 +394,7 @@ while time.monotonic() < end:
         s.sendto(payload, target)
     time.sleep(0.005)
 PY
+compose exec -d phone python3 /tmp/flood_quic.py 192.0.2.10 51822
 
 if wait_for 5 kernel_v4_banned "192.0.2.30"; then
     record_check "s1-quic-autoban" 1 pass "phone (192.0.2.30) auto-banned in kernel @udp_ban_v4 on PQC QUIC 51822"
@@ -478,7 +479,7 @@ flood_drops_before=$(nft_counter_pkts defense_flood_drop_51822)
 flood_drops_before=${flood_drops_before:-0}
 
 # Spray 240 distinct RFC 5737 source IPs at >1000 pps toward hub:51822 for 5 seconds.
-compose exec -d phone python3 - 192.0.2.10 51822 <<'PY'
+on phone sh -c 'cat >/tmp/flood_spray.py' <<'PY'
 import os, socket, sys, time
 target = (sys.argv[1], int(sys.argv[2]))
 srcs = [f"198.51.100.{i}" for i in range(1, 161)] + [f"203.0.113.{i}" for i in range(1, 81)]
@@ -496,6 +497,7 @@ while time.monotonic() < end:
 for s in socks:
     s.close()
 PY
+compose exec -d phone python3 /tmp/flood_spray.py 192.0.2.10 51822
 
 if wait_for 12 kernel_port_flooding 51822; then
     record_check "s3-flood-arm" 3 pass "random-source RFC 5737 spray armed Flood Mode on UDP 51822 (@flood_ports)"
@@ -512,7 +514,7 @@ fi
 
 # Wait for spray to finish, then verify Flood Mode disarms cleanly after min_hold + quiet.
 sleep 5
-on phone pkill -f '198\.51\.100' 2>/dev/null || true
+on phone pkill -f 'flood_spray\.py' 2>/dev/null || true
 flood_drops_after=$(nft_counter_pkts defense_flood_drop_51822)
 flood_drops_after=${flood_drops_after:-0}
 s3_flood_delta=$((flood_drops_after - flood_drops_before))

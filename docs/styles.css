@@ -985,6 +985,27 @@ button:focus-visible,
   gap: 12px;
 }
 
+.defense-callout {
+  margin-top: 22px;
+}
+
+.defense-callout-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.defense-callout-facts {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
 .wire-fact {
   background: var(--bg-alt);
   border: 1px solid var(--border);
@@ -1590,7 +1611,8 @@ button:focus-visible,
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .kpi-strip {
+  .kpi-strip,
+  .defense-callout-facts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1660,7 +1682,8 @@ button:focus-visible,
     flex: 1 1 200px;
   }
 
-  .wire-facts {
+  .wire-facts,
+  .defense-callout-facts {
     grid-template-columns: minmax(0, 1fr);
   }
 

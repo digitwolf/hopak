@@ -1,7 +1,7 @@
 # Hand-kept project status for tools/dashboard.py. Everything else on the dashboard is read from the repository.
 # Status values: done, in_progress, not_started, blocked, waiting_owner.
 
-updated = "2026-12-04"
+updated = "2026-12-05"
 
 [[milestone]]
 id = "M0"
@@ -43,7 +43,7 @@ id = "M5"
 title = "Hardening and operations"
 weeks = "22-23"
 status = "in_progress"
-note = "Built: hopak-coord backup/restore + bounded deduplicated audit (#28) + Prometheus metrics (#80), hopakd core-dump disable (#50) + zeroized local frame decoder (#34) + gateway teardown (#55) + listener re-handover (#78) + witness freshness, hopak-kernel zero-secret dump parser (#39), hopak-host exit/LAN firewall hardening (#82, #83), and hopak admin backup/restore/log/authority/node set/bugreport + pre-sign policy safety (#11). Open: fuzz runs (ISSUES #4) and real-hardware soak/drill."
+note = "Built: adaptive UDP port defense firewall across Rings 0–3 (`hopak-core::defense`, `hopak-host` raw hooks/netlink/NFLOG, `hopak-quinn` FastDropCache, `hopak-engine` mobile ShedMemory, `hopakd` runtime, `hopak defense` CLI; verified in `netns-test.sh` 41/41, `tests/docker/defense.sh` 19/19, and `spikes/s8-defense-load`, see `docs/defense-report.html`), hopak-coord backup/restore + bounded deduplicated audit (#28) + Prometheus metrics (#80), hopakd core-dump disable (#50) + zeroized local frame decoder (#34) + gateway teardown (#55) + listener re-handover (#78) + witness freshness, hopak-kernel zero-secret dump parser (#39), hopak-host exit/LAN firewall hardening (#82, #83), and hopak admin backup/restore/log/authority/node set/bugreport + pre-sign policy safety (#11). Open: fuzz runs (ISSUES #4) and real-hardware soak/drill."
 
 [[spike]]
 id = "S1"
@@ -155,6 +155,10 @@ status = "done"
 
 [[work]]
 what = "M3/M4/M5 core completion: hopak-engine + hopak-ffi (Miri clean), hopak-host non-destructive nft/netlink @pinned/LinkMonitor/firewall hardening, hopakd PathManager/PinDriver/LinkMonitor/witness freshness/security fixes, hopak-coord backup/restore/bounded audit/metrics, hopak M5 ops CLI"
+status = "done"
+
+[[work]]
+what = "Adaptive UDP port defense firewall (DESIGN.md §5.9, designs/udp-port-defense-firewall.md): Ring-1 UdpDefense, Ring-2 raw_prerouting/raw_output + BanHandle + NflogReader + FastDropCache + mobile ShedMemory, hopakd runtime & hopak defense CLI; verified in hopak-host netns (41/41), Docker attack lab (tests/docker/defense.sh, 19/19), and spikes/s8-defense-load (58.05 Mpps FastDropCache, 39.02 KiB mobile peak) — report at docs/defense-report.html"
 status = "done"
 
 [[decision]]
