@@ -36,18 +36,22 @@
 //! and takes the tunnel's address, route and filter away ([`Devices::retire_bootstrap`]).
 
 use std::collections::BTreeMap;
+#[cfg(feature = "backend-quinn")]
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "backend-quinn")]
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use hopak_core::{
     BackendCaps, BackendKind, DeviceId, DeviceSpec, DeviceSync, IpNet, Netmap, PeerOp, PeerStats, WgBackend,
     WgError,
 };
-#[cfg(feature = "backend-quinn")]
-use hopak_host::open_linux_tun;
 use hopak_host::{
     DefenseFilterConfig, FilterParams, Forwarding, HostError, HostState, IfName, LinuxHost, Nft, Uplinks,
 };
+#[cfg(feature = "backend-quinn")]
+use hopak_host::{TunCapabilities, open_linux_tun_with_offload};
 #[cfg(feature = "backend-kernel")]
 use hopak_kernel::KernelBackend;
 use hopak_proto::{AddressPlan, WgPublicKey};
@@ -129,6 +133,40 @@ impl Configured {
             key,
         })
     }
+}
+
+/// Chooses the `hopak-quinn` TUN framing matching the capabilities negotiated with `/dev/net/tun`:
+/// 10-byte `virtio_net_hdr` v1 GSO/GRO framing when `IFF_VNET_HDR` + offload succeeded, or plain
+/// bare IP packets otherwise.
+#[cfg(feature = "backend-quinn")]
+const fn framing_for_tun_caps(caps: TunCapabilities) -> Framing {
+    if caps.vnet_hdr {
+        Framing::VirtioNetV1
+    } else {
+        Framing::Plain
+    }
+}
+
+/// Opens a Linux Layer-3 TUN device for `QuinnBackend`, requesting `IFF_VNET_HDR` GSO/GRO offload
+/// (`open_linux_tun_with_offload(ifname, mtu, 1)`) and falling back cleanly to `Framing::Plain` when
+/// the kernel or container refuses `IFF_VNET_HDR`.
+#[cfg(feature = "backend-quinn")]
+fn open_quinn_tun(ifname: &'static str, mtu: u16) -> io::Result<(OwnedFd, Framing)> {
+    let tun = open_linux_tun_with_offload(ifname, mtu, 1)?;
+    let Some(queue) = tun.queues.into_iter().next() else {
+        return Err(io::Error::other(
+            "open_linux_tun_with_offload returned no TUN queue",
+        ));
+    };
+    let framing = framing_for_tun_caps(tun.caps);
+    tracing::info!(
+        ifname,
+        mtu,
+        vnet_hdr = tun.caps.vnet_hdr,
+        ?framing,
+        "opened Linux TUN for QUIC backend"
+    );
+    Ok((OwnedFd::from(queue), framing))
 }
 
 /// Side-by-side adapter driving `hpk0` via either in-kernel WireGuard or userspace PQC QUIC (`hopak-quinn`).
@@ -773,8 +811,7 @@ impl Devices {
             BackendKind::Quinn => {
                 #[cfg(feature = "backend-quinn")]
                 {
-                    let opener: TunOpener =
-                        Arc::new(|ifname, mtu| open_linux_tun(ifname, mtu).map(|fd| (fd, Framing::Plain)));
+                    let opener: TunOpener = Arc::new(open_quinn_tun);
                     let mut quinn =
                         QuinnBackend::open(DeviceId::Mesh, tunnel.to_quinn_settings(), Some(opener))?;
                     if let Some((tx, _, cache)) = &quinn_defense {
@@ -808,8 +845,7 @@ impl Devices {
             BackendKind::Quinn => {
                 #[cfg(feature = "backend-quinn")]
                 {
-                    let opener: TunOpener =
-                        Arc::new(|ifname, mtu| open_linux_tun(ifname, mtu).map(|fd| (fd, Framing::Plain)));
+                    let opener: TunOpener = Arc::new(open_quinn_tun);
                     let mut quinn =
                         QuinnBackend::open(DeviceId::Gateway, tunnel.to_quinn_settings(), Some(opener))?;
                     if let Some((tx, _, cache)) = &quinn_defense {
@@ -1638,6 +1674,32 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(ops, 0);
         assert!(!slot.backend.exists, "hpk-gw0 was never created");
+    }
+
+    #[cfg(feature = "backend-quinn")]
+    #[test]
+    fn framing_for_tun_caps_selects_virtio_when_vnet_hdr_is_active_and_plain_otherwise() {
+        assert_eq!(
+            framing_for_tun_caps(TunCapabilities {
+                vnet_hdr: true,
+                multi_queue: false,
+            }),
+            Framing::VirtioNetV1,
+        );
+        assert_eq!(
+            framing_for_tun_caps(TunCapabilities {
+                vnet_hdr: true,
+                multi_queue: true,
+            }),
+            Framing::VirtioNetV1,
+        );
+        assert_eq!(
+            framing_for_tun_caps(TunCapabilities {
+                vnet_hdr: false,
+                multi_queue: false,
+            }),
+            Framing::Plain,
+        );
     }
 
     pub(crate) mod netns {
