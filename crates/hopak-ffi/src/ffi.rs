@@ -258,6 +258,24 @@ pub unsafe extern "C" fn hpk_member_status_json(member: *mut HpkMember) -> *mut 
     })
 }
 
+/// Shrinks non-essential UDP defense tracking tables under OS low-memory pressure (`< 8 MiB`
+/// headroom on iOS) while preserving active bans and known peers.
+///
+/// # Safety
+///
+/// `member` must be NULL or a live handle from [`hpk_member_create`] not concurrently destroyed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hpk_member_shed_memory(member: *mut HpkMember) -> i32 {
+    guard_code(|| {
+        if member.is_null() {
+            return HpkCode::NullArgument;
+        }
+        // SAFETY: `member` is a live `Box::into_raw` handle valid for shared access for this call.
+        let handle = unsafe { &*member };
+        handle.shed_memory()
+    })
+}
+
 /// Stops the member engine cleanly, removing active peers and clearing filter and DNS state.
 ///
 /// # Safety

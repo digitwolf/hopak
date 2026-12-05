@@ -89,8 +89,15 @@ int32_t hpk_member_sleep(HpkMember *member);
 int32_t hpk_member_wake(HpkMember *member, uint64_t slept_ms);
 
 /* Returns a newly allocated bounded JSON status snapshot (at most 64 peers, zero secrets).
+ * Includes compact UDP defense summary fields (`defense.mode`, `defense.active_bans`,
+ * `defense.flood_ports`, `defense.total_drops`) with zero raw IP lists.
  * Returns NULL if `member` is NULL or allocation fails. Free with `hpk_member_free_string`. */
 char *hpk_member_status_json(HpkMember *member);
+
+/* Shrinks non-essential UDP defense tracking tables under OS low-memory pressure (< 8 MiB
+ * headroom on iOS) while preserving active bans and known peers.
+ * Returns HPK_OK or HPK_ERR_NULL_ARGUMENT if `member` is NULL. */
+int32_t hpk_member_shed_memory(HpkMember *member);
 
 /* Stops the member engine cleanly, removing active peers and clearing filter/DNS state.
  * Idempotent if already stopped. Returns HPK_OK or a negative error code. */

@@ -6,6 +6,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hopak_core::defense::{
+    DefenseAction, DefenseConfig, DefenseEvent, DefenseMode, DefenseProfile, DefenseSnapshot, UdpDefense,
+};
 use hopak_core::gossip::{Gossip, GossipIn, GossipOut, PeerView, SESSION_LIMIT};
 use hopak_core::path::{Action, Event, LocalNet, OwnPath, PathConfig, PathManager};
 use hopak_core::{
@@ -18,11 +21,12 @@ use hopak_trust::{
 };
 use tracing::{info, warn};
 
+use crate::defense::{FastDropCache, sum_reject_counters};
 use crate::dns::MeshDns;
 use crate::enrol::{BOOTSTRAP_MTU, EnrolPhase, EnrolmentState, MemberKeys};
 use crate::error::EngineError;
 use crate::filter::{DropReason, FilterDecision, OutboundFilterDecision, PacketFilter};
-use crate::status::{EngineState, MAX_STATUS_PEERS, PeerStatus, StatusSnapshot};
+use crate::status::{DefenseStatusSummary, EngineState, MAX_STATUS_PEERS, PeerStatus, StatusSnapshot};
 
 /// Default UDP listen port for a userspace mesh member (DESIGN.md section 13.2).
 pub const DEFAULT_WG_PORT: u16 = 51_821;
@@ -95,6 +99,14 @@ pub struct MeshEngine<B: WgBackend> {
     gossip: Gossip,
     filter: PacketFilter,
     dns: MeshDns,
+    defense: UdpDefense,
+    fast_drop: FastDropCache,
+    last_now: Mono,
+    last_bans_expired: u64,
+    #[cfg(feature = "backend-quinn")]
+    quinn_fast_drop: Option<hopak_quinn::FastDropCache>,
+    #[cfg(feature = "backend-quinn")]
+    quinn_defense_rx: Option<hopak_quinn::DefenseTelemetryReceiver>,
     last_stats: BTreeMap<WgPublicKey, PeerStats>,
     network_changes: u64,
     sleep_count: u64,
@@ -153,6 +165,14 @@ impl<B: WgBackend> MeshEngine<B> {
             gossip: Gossip::new(),
             filter: PacketFilter::new(),
             dns,
+            defense: UdpDefense::new(DefenseConfig::for_profile(DefenseProfile::MobileConstrained), now),
+            fast_drop: FastDropCache::new(),
+            last_now: now,
+            last_bans_expired: 0,
+            #[cfg(feature = "backend-quinn")]
+            quinn_fast_drop: None,
+            #[cfg(feature = "backend-quinn")]
+            quinn_defense_rx: None,
             last_stats: BTreeMap::new(),
             network_changes: 0,
             sleep_count: 0,
@@ -198,6 +218,14 @@ impl<B: WgBackend> MeshEngine<B> {
             gossip: Gossip::new(),
             filter: PacketFilter::new(),
             dns: MeshDns::new(),
+            defense: UdpDefense::new(DefenseConfig::for_profile(DefenseProfile::MobileConstrained), now),
+            fast_drop: FastDropCache::new(),
+            last_now: now,
+            last_bans_expired: 0,
+            #[cfg(feature = "backend-quinn")]
+            quinn_fast_drop: None,
+            #[cfg(feature = "backend-quinn")]
+            quinn_defense_rx: None,
             last_stats: BTreeMap::new(),
             network_changes: 0,
             sleep_count: 0,
@@ -261,12 +289,94 @@ impl<B: WgBackend> MeshEngine<B> {
         &self.filter
     }
 
-    /// Returns the earliest monotonic deadline from [`PathManager`] and [`Gossip`].
-    pub fn next_deadline(&self) -> Option<Mono> {
-        match (self.path_manager.next_deadline(), self.gossip.next_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+    /// Replaces the mobile [`UdpDefense`] configuration (for example to set `Monitor` / `Off`
+    /// posture or a custom allowlist), resetting defense tables cleanly.
+    #[must_use]
+    pub fn with_defense_config(mut self, config: DefenseConfig, now: Mono) -> Self {
+        let cap = config.max_active_bans;
+        self.defense = UdpDefense::new(config, now);
+        self.fast_drop = FastDropCache::with_capacity(cap);
+        self.last_now = self.last_now.max(now);
+        self.last_bans_expired = 0;
+        #[cfg(feature = "backend-quinn")]
+        if let Some(cache) = &self.quinn_fast_drop {
+            cache.clear();
         }
+        self
+    }
+
+    /// Returns a reference to the embedded sans-IO [`UdpDefense`] state machine.
+    #[inline]
+    pub const fn defense(&self) -> &UdpDefense {
+        &self.defense
+    }
+
+    /// Returns a shared handle to the mobile pre-queue [`FastDropCache`] synced with [`UdpDefense`].
+    pub fn defense_fast_drop(&self) -> FastDropCache {
+        self.fast_drop.clone()
+    }
+
+    /// Returns a deterministic point-in-time [`DefenseSnapshot`] at monotonic time `now`.
+    pub fn defense_snapshot(&self, now: Mono) -> DefenseSnapshot {
+        self.defense.snapshot(now)
+    }
+
+    /// Feeds one [`DefenseEvent`] into [`UdpDefense`] at monotonic time `now`, synchronizing
+    /// `InstallBan` / `RemoveBan` (and expired bans) into [`FastDropCache`] and any attached
+    /// `hopak-quinn` pre-GMAC cache.
+    pub fn defense_event(&mut self, now: Mono, event: DefenseEvent) -> Vec<DefenseAction> {
+        self.last_now = self.last_now.max(now);
+        let actions = self.defense.step(now, event);
+        self.sync_defense_actions(now, &actions);
+        actions
+    }
+
+    /// Shrinks non-essential UDP defense tracking state under low-memory pressure (`< 8 MiB` iOS
+    /// headroom, `designs/udp-port-defense-firewall.md` §2.5) while keeping active bans intact.
+    pub fn shed_memory(&mut self, now: Mono) {
+        self.last_now = self.last_now.max(now);
+        let actions = self.defense.step(now, DefenseEvent::ShedMemory);
+        self.sync_defense_actions(now, &actions);
+    }
+
+    #[cfg(feature = "backend-quinn")]
+    pub(crate) fn attach_quinn_defense(
+        &mut self,
+        fast_drop: hopak_quinn::FastDropCache,
+        rx: hopak_quinn::DefenseTelemetryReceiver,
+    ) {
+        self.quinn_fast_drop = Some(fast_drop);
+        self.quinn_defense_rx = Some(rx);
+    }
+
+    /// Drains all queued non-blocking `hopak-quinn` telemetry events into [`UdpDefense`] and syncs
+    /// resulting ban updates back into both [`FastDropCache`] and `hopak-quinn`'s pre-GMAC cache.
+    #[cfg(feature = "backend-quinn")]
+    pub fn drain_quinn_defense(&mut self, now: Mono) -> Vec<DefenseAction> {
+        let mut drained = Vec::new();
+        if let Some(rx) = &mut self.quinn_defense_rx {
+            while let Some(ev) = rx.try_recv() {
+                drained.push(ev);
+            }
+        }
+        let mut all_actions = Vec::new();
+        for ev in drained {
+            let mut actions = self.defense_event(now, ev);
+            all_actions.append(&mut actions);
+        }
+        all_actions
+    }
+
+    /// Returns the earliest monotonic deadline from [`PathManager`], [`Gossip`], and [`UdpDefense`].
+    pub fn next_deadline(&self) -> Option<Mono> {
+        [
+            self.path_manager.next_deadline(),
+            self.gossip.next_deadline(),
+            self.defense.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Returns the next wall-clock expiry at which the netmap must be rebuilt (DESIGN.md section 12.2).
@@ -278,6 +388,7 @@ impl<B: WgBackend> MeshEngine<B> {
     /// Starts the mesh engine: configures the backend device and installs either bootstrap enrolment peers
     /// or the reconciled netmap peers.
     pub async fn start(&mut self, now: Mono, wall_now: WallTime) -> Result<StepEffects, EngineError> {
+        self.last_now = self.last_now.max(now);
         if !matches!(self.state, EngineState::Created | EngineState::Stopped) {
             return Err(EngineError::InvalidState {
                 action: "start",
@@ -435,10 +546,12 @@ impl<B: WgBackend> MeshEngine<B> {
         Ok((report, effects))
     }
 
-    /// Advances the periodic driver tick: snapshots backend stats, drives [`PathManager`] and [`Gossip`],
-    /// and rebuilds the netmap if an expiry was reached.
+    /// Advances the periodic driver tick: snapshots backend stats, drives [`PathManager`], [`Gossip`],
+    /// and [`UdpDefense`], and rebuilds the netmap if an expiry was reached.
     pub async fn tick(&mut self, now: Mono, wall_now: WallTime) -> Result<StepEffects, EngineError> {
+        self.last_now = self.last_now.max(now);
         if self.state != EngineState::Running {
+            let _ = self.defense_event(now, DefenseEvent::Tick);
             return Ok(StepEffects::default());
         }
         let mut effects = StepEffects::default();
@@ -446,9 +559,13 @@ impl<B: WgBackend> MeshEngine<B> {
             let rebuilt = self.reconcile_state(now, wall_now).await?;
             merge_effects(&mut effects, rebuilt);
             if self.state != EngineState::Running {
+                let _ = self.defense_event(now, DefenseEvent::Tick);
                 return Ok(effects);
             }
         }
+        #[cfg(feature = "backend-quinn")]
+        let _ = self.drain_quinn_defense(now);
+
         let stats = self
             .backend
             .snapshot()
@@ -457,7 +574,29 @@ impl<B: WgBackend> MeshEngine<B> {
                 action: "snapshot",
                 source,
             })?;
+        let auth_endpoints: Vec<SocketAddr> = stats
+            .iter()
+            .filter_map(|entry| {
+                let endpoint = entry.endpoint?;
+                let prev_rx = self
+                    .last_stats
+                    .get(&entry.key)
+                    .map(|prev| prev.rx_bytes)
+                    .unwrap_or(0);
+                (entry.rx_bytes > prev_rx).then_some(endpoint)
+            })
+            .collect();
         self.update_stats_cache(&stats);
+        for endpoint in auth_endpoints {
+            let _ = self.defense_event(
+                now,
+                DefenseEvent::PeerAuthenticated {
+                    endpoint,
+                    local_port: self.config.wg_port,
+                },
+            );
+        }
+        let _ = self.defense_event(now, DefenseEvent::Tick);
 
         let path_actions = self.path_manager.step(now, Event::Tick(stats));
         let path_effects = self.execute_path_actions(path_actions).await?;
@@ -672,6 +811,25 @@ impl<B: WgBackend> MeshEngine<B> {
             }
         }
 
+        let defense_snap = self.defense.snapshot(self.last_now);
+        let active_bans = defense_snap
+            .active_bans_v4
+            .saturating_add(defense_snap.active_bans_v6)
+            .saturating_add(defense_snap.active_bans_v6_net);
+        #[cfg(feature = "backend-quinn")]
+        let quinn_fast_drops = self
+            .quinn_fast_drop
+            .as_ref()
+            .map(hopak_quinn::FastDropCache::dropped_total)
+            .unwrap_or(0);
+        #[cfg(not(feature = "backend-quinn"))]
+        let quinn_fast_drops = 0_u64;
+        let total_drops = self
+            .fast_drop
+            .dropped_total()
+            .saturating_add(quinn_fast_drops)
+            .saturating_add(sum_reject_counters(&defense_snap.counters));
+
         StatusSnapshot {
             state: self.state,
             mesh_id: self.trust.mesh_id(),
@@ -685,6 +843,12 @@ impl<B: WgBackend> MeshEngine<B> {
             filter: self.filter.stats(),
             dns: self.dns.stats(),
             dns_zone_names: self.dns.zone_name_count(),
+            defense: DefenseStatusSummary {
+                mode: defense_snap.mode,
+                active_bans,
+                flood_ports: defense_snap.flood_ports,
+                total_drops,
+            },
             gossip_peers: self.gossip.peers().count(),
             network_changes: self.network_changes,
             sleep_count: self.sleep_count,
@@ -695,6 +859,38 @@ impl<B: WgBackend> MeshEngine<B> {
                 .and_then(|nm| nm.policy().fault())
                 .map(|fault| chain(fault).to_string()),
             last_error: self.last_error.clone(),
+        }
+    }
+
+    fn sync_defense_actions(&mut self, now: Mono, actions: &[DefenseAction]) {
+        if self.defense.config().mode != DefenseMode::Enforce {
+            if !self.fast_drop.is_empty() {
+                self.fast_drop.clear();
+            }
+            #[cfg(feature = "backend-quinn")]
+            if let Some(cache) = &self.quinn_fast_drop
+                && !cache.is_empty()
+            {
+                cache.clear();
+            }
+            return;
+        }
+        for action in actions {
+            self.fast_drop.apply_action(action);
+            #[cfg(feature = "backend-quinn")]
+            if let Some(cache) = &self.quinn_fast_drop {
+                cache.apply_action(action);
+            }
+        }
+        let snap = self.defense.snapshot(now);
+        if snap.counters.bans_expired != self.last_bans_expired {
+            self.last_bans_expired = snap.counters.bans_expired;
+            self.fast_drop
+                .sync_active_bans(snap.active_bans.iter().map(|b| b.key));
+            #[cfg(feature = "backend-quinn")]
+            if let Some(cache) = &self.quinn_fast_drop {
+                cache.sync_active_bans(snap.active_bans.iter().map(|b| b.key));
+            }
         }
     }
 
@@ -754,6 +950,7 @@ impl<B: WgBackend> MeshEngine<B> {
     }
 
     async fn reconcile_state(&mut self, now: Mono, wall_now: WallTime) -> Result<StepEffects, EngineError> {
+        self.last_now = self.last_now.max(now);
         self.dns.refresh(&self.trust, self.me);
         let empty_psks = BTreeMap::new();
         match self.netmap_builder.build(&self.trust, &empty_psks, wall_now) {
@@ -805,6 +1002,7 @@ impl<B: WgBackend> MeshEngine<B> {
                     action: "apply",
                     source,
                 })?;
+                self.notify_removed_peers(&ops, now);
 
                 // Refresh filter atomically from the newly applied netmap.
                 let (control_port, sync_port) = self
@@ -831,26 +1029,7 @@ impl<B: WgBackend> MeshEngine<B> {
                 Ok(effects)
             }
             Err(NetmapError::NoRoster) => Ok(StepEffects::default()),
-            Err(NetmapError::NotAMember { .. }) => {
-                // DESIGN.md section 12.2: if this node is revoked or not a member (once confirmed or
-                // non-enrolling), empty the device immediately and clear policy & DNS.
-                if self.state == EngineState::Enrolling {
-                    return Ok(StepEffects::default());
-                }
-                warn!(
-                    node = self.me.get(),
-                    "member revoked in verified roster; cutting all peers immediately"
-                );
-                self.clear_backend_peers().await?;
-                self.filter.clear();
-                self.dns.clear();
-                self.current_netmap = None;
-                self.next_netmap_expiry = None;
-                self.last_stats.clear();
-                self.device_sync = DeviceSync::new(DeviceId::Mesh);
-                self.state = EngineState::Revoked;
-                Ok(StepEffects::default())
-            }
+            Err(NetmapError::NotAMember { .. }) => self.handle_revoked_member().await,
             Err(NetmapError::Contested { .. }) => {
                 // DESIGN.md section 12.2: Contested keeps the last applied netmap and devices as they are
                 // until the next serial resolves equivocation.
@@ -865,6 +1044,27 @@ impl<B: WgBackend> MeshEngine<B> {
                 Err(EngineError::Netmap { source })
             }
         }
+    }
+
+    async fn handle_revoked_member(&mut self) -> Result<StepEffects, EngineError> {
+        // DESIGN.md section 12.2: if this node is revoked or not a member (once confirmed or
+        // non-enrolling), empty the device immediately and clear policy & DNS.
+        if self.state == EngineState::Enrolling {
+            return Ok(StepEffects::default());
+        }
+        warn!(
+            node = self.me.get(),
+            "member revoked in verified roster; cutting all peers immediately"
+        );
+        self.clear_backend_peers().await?;
+        self.filter.clear();
+        self.dns.clear();
+        self.current_netmap = None;
+        self.next_netmap_expiry = None;
+        self.last_stats.clear();
+        self.device_sync = DeviceSync::new(DeviceId::Mesh);
+        self.state = EngineState::Revoked;
+        Ok(StepEffects::default())
     }
 
     async fn clear_backend_peers(&mut self) -> Result<(), EngineError> {
@@ -910,6 +1110,27 @@ impl<B: WgBackend> MeshEngine<B> {
             }
         }
         Ok(effects)
+    }
+
+    fn notify_removed_peers(&mut self, ops: &[PeerOp], now: Mono) {
+        let removed_endpoints: Vec<SocketAddr> = ops
+            .iter()
+            .filter_map(|op| match op {
+                PeerOp::Remove { key } => self.last_stats.get(key).and_then(|s| s.endpoint),
+                PeerOp::Upsert { .. }
+                | PeerOp::SetKeepalive { .. }
+                | PeerOp::SetEndpoint { .. }
+                | PeerOp::SetEndpointIf { .. } => None,
+            })
+            .collect();
+        if !removed_endpoints.is_empty() {
+            let _ = self.defense_event(
+                now,
+                DefenseEvent::PeerRevoked {
+                    endpoints: removed_endpoints,
+                },
+            );
+        }
     }
 
     fn update_stats_cache(&mut self, stats: &[PeerStats]) {

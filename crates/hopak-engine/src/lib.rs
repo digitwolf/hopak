@@ -27,6 +27,7 @@
 //! - Apple-compatible (Ring 2): never depends on Linux-only netlink crates or builds a Tokio runtime.
 #![forbid(unsafe_code)]
 
+mod defense;
 mod dns;
 mod engine;
 mod enrol;
@@ -38,10 +39,11 @@ mod packet;
 pub mod quinn;
 mod status;
 
+pub use defense::FastDropCache;
 pub use dns::{DnsStats, MeshDns};
 pub use engine::{DEFAULT_WG_PORT, EngineConfig, MeshEngine, OutboundDecision, StepEffects};
 pub use enrol::{BOOTSTRAP_MTU, EnrolPhase, EnrolmentState, JoinTokenSummary, MemberKeys};
 pub use error::EngineError;
 pub use filter::{DropReason, FilterDecision, FilterStats, MAX_FLOWS, OutboundFilterDecision, PacketFilter};
 pub use memory_backend::{MAX_PEERS, MemoryBackend, MemoryPeer};
-pub use status::{EngineState, MAX_STATUS_PEERS, PeerStatus, StatusSnapshot};
+pub use status::{DefenseStatusSummary, EngineState, MAX_STATUS_PEERS, PeerStatus, StatusSnapshot};

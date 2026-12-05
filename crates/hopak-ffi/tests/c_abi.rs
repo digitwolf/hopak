@@ -15,8 +15,8 @@ use std::ptr;
 
 use hopak_ffi::{
     HpkCode, HpkMember, hpk_member_create, hpk_member_destroy, hpk_member_free_string,
-    hpk_member_join_token_summary, hpk_member_network_changed, hpk_member_sleep, hpk_member_start,
-    hpk_member_status_json, hpk_member_stop, hpk_member_wake,
+    hpk_member_join_token_summary, hpk_member_network_changed, hpk_member_shed_memory, hpk_member_sleep,
+    hpk_member_start, hpk_member_status_json, hpk_member_stop, hpk_member_wake,
 };
 use hopak_proto::token;
 use hopak_proto::{MeshId, wire};
@@ -114,6 +114,9 @@ fn null_invalid_utf8_and_oversized_inputs_return_typed_error_codes() {
     let rc = unsafe { hpk_member_wake(ptr::null_mut(), 100) };
     assert_eq!(rc, HpkCode::NullArgument as i32);
     // SAFETY: NULL handle.
+    let rc = unsafe { hpk_member_shed_memory(ptr::null_mut()) };
+    assert_eq!(rc, HpkCode::NullArgument as i32);
+    // SAFETY: NULL handle.
     let rc = unsafe { hpk_member_stop(ptr::null_mut()) };
     assert_eq!(rc, HpkCode::NullArgument as i32);
     // SAFETY: NULL handle.
@@ -187,6 +190,10 @@ fn full_member_lifecycle_via_join_token_passes_under_miri() {
     assert_eq!(st0["state"], "created");
     assert_eq!(st0["node_id"], 5);
     assert!(st0["enrol_fingerprint"].is_string());
+    assert_eq!(st0["defense"]["mode"], "enforce");
+    assert_eq!(st0["defense"]["active_bans"], 0);
+    assert_eq!(st0["defense"]["flood_ports"], serde_json::json!([]));
+    assert_eq!(st0["defense"]["total_drops"], 0);
     let st0_text = st0.to_string();
     assert!(!st0_text.contains("ababab"), "invite seed leaked");
     assert!(!st0_text.contains("222222"), "identity secret leaked");
@@ -228,8 +235,16 @@ fn full_member_lifecycle_via_join_token_passes_under_miri() {
     assert_eq!(st_wake["wake_count"], 1);
 
     // SAFETY: `member` is live.
+    let rc = unsafe { hpk_member_shed_memory(member) };
+    assert_eq!(rc, HpkCode::Ok as i32);
+
+    // SAFETY: `member` is live.
     let rc = unsafe { hpk_member_stop(member) };
     assert_eq!(rc, HpkCode::Ok as i32);
+    // SAFETY: `member` is live.
+    let rc = unsafe { hpk_member_shed_memory(member) };
+    assert_eq!(rc, HpkCode::Ok as i32);
+
     // SAFETY: `member` is live.
     let rc = unsafe { hpk_member_stop(member) };
     assert_eq!(rc, HpkCode::Ok as i32);

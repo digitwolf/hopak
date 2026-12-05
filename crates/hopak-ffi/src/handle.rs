@@ -151,6 +151,15 @@ impl HpkMember {
         guard.engine.status_snapshot().to_json()
     }
 
+    /// Shrinks non-essential UDP defense tracking state under OS low-memory pressure (`< 8 MiB`
+    /// headroom on iOS) while preserving active bans and known peers.
+    pub(crate) fn shed_memory(&self) -> HpkCode {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = guard.mono_now();
+        guard.engine.shed_memory(now);
+        HpkCode::Ok
+    }
+
     /// Stops the underlying mesh engine cleanly.
     pub(crate) fn stop(&self) -> HpkCode {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);

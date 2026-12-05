@@ -1,16 +1,31 @@
 //! Per-peer physical path, virtual slot, and stealth authentication table for [`super::PeerMuxSocket`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hopak_core::defense::RejectReason;
 use hopak_proto::WgPublicKey;
 use hopak_trust::WgSecretKey;
 use quinn::{Connection, ConnectionStats};
 
+use crate::defense::validate_quic_header;
 use crate::mux::stealth::{PeerStealthCipher, PeerStealthKeys, ReplayWindow, WIRE_HEADER_LEN};
+
+/// Bounded ring of recently removed `(slot, last_physical_addr)` pairs so an in-flight `Incoming`
+/// ignored right after `PeerOp::Remove` can still attribute `RejectReason::UnknownPeer` telemetry.
+const MAX_REMOVED_SLOT_HINTS: usize = 32;
+
+/// Result of [`PeerMuxState::confirm_authenticated_rx`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConfirmRxOutcome {
+    /// Current endpoint of the peer after checking for a roam promotion.
+    pub(crate) current: Option<SocketAddr>,
+    /// Newly promoted roamed endpoint, set only on the transition that committed the roam.
+    pub(crate) promoted: Option<SocketAddr>,
+}
 
 /// Synthetic `SocketAddr` inside `quinn` for peer slot `slot` (`[fd00:4850:4b00::slot]:1`).
 pub(crate) const fn virtual_peer_addr(slot: u32) -> SocketAddr {
@@ -91,6 +106,9 @@ pub(crate) struct PeerMuxState {
     by_slot: BTreeMap<u32, WgPublicKey>,
     /// Fast endpoint index mapping normalized active physical endpoints back to their `WgPublicKey`.
     by_addr: BTreeMap<SocketAddr, WgPublicKey>,
+    /// Bounded recent `(slot, physical_addr)` hints retained briefly after `remove()` so `Incoming::ignore`
+    /// can still report the physical source address in `UnknownPeer` defense telemetry.
+    removed_slots: VecDeque<(u32, SocketAddr)>,
 }
 
 impl PeerMuxState {
@@ -101,6 +119,7 @@ impl PeerMuxState {
             by_key: BTreeMap::new(),
             by_slot: BTreeMap::new(),
             by_addr: BTreeMap::new(),
+            removed_slots: VecDeque::new(),
         }
     }
 
@@ -199,6 +218,12 @@ impl PeerMuxState {
             {
                 self.by_addr.remove(&ep);
             }
+            if let Some(last_phys) = removed.pending_handshake.or(removed.endpoint) {
+                if self.removed_slots.len() >= MAX_REMOVED_SLOT_HINTS {
+                    let _ = self.removed_slots.pop_front();
+                }
+                self.removed_slots.push_back((removed.slot, last_phys));
+            }
             removed.has_pending_roam.store(false, Ordering::Release);
         }
     }
@@ -213,6 +238,21 @@ impl PeerMuxState {
 
     pub(crate) fn is_known_virtual_addr(&self, addr: SocketAddr) -> bool {
         slot_from_virtual(addr).is_some_and(|slot| self.by_slot.contains_key(&slot))
+    }
+
+    /// Resolves a synthetic virtual peer address back to its latest physical `SocketAddr` (checking
+    /// `pending_handshake`, active `endpoint`, and recently removed slot hints).
+    pub(crate) fn physical_addr_for_virtual(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        let slot = slot_from_virtual(addr)?;
+        if let Some(key) = self.by_slot.get(&slot)
+            && let Some(peer) = self.by_key.get(key)
+        {
+            return peer.pending_handshake.or(peer.endpoint);
+        }
+        self.removed_slots
+            .iter()
+            .rev()
+            .find_map(|&(removed_slot, phys)| (removed_slot == slot).then_some(phys))
     }
 
     pub(crate) fn clear_pending_handshake(&mut self, key: &WgPublicKey) {
@@ -244,7 +284,8 @@ impl PeerMuxState {
         Some((dest, Arc::clone(&stealth.tx), first_seq))
     }
 
-    /// Authenticates an inbound UDP packet against authorized peers' static-DH keys + anti-replay.
+    /// Authenticates an inbound UDP packet against authorized peers' static-DH keys, anti-replay
+    /// window, and pre-`quinn` QUIC header sanity checks (`designs/udp-port-defense-firewall.md` §2.3).
     ///
     /// Uses the `by_addr` index for `O(log n)` steady-state lookup, falling back to remaining
     /// authorized peers only on cold handshakes or address roams.
@@ -253,7 +294,7 @@ impl PeerMuxState {
         src_addr: SocketAddr,
         header: &[u8; WIRE_HEADER_LEN],
         quic_payload: &[u8],
-    ) -> Option<SocketAddr> {
+    ) -> Result<SocketAddr, RejectReason> {
         let fast_key = self.by_addr.get(&src_addr).copied().or_else(|| {
             self.by_key
                 .values()
@@ -263,27 +304,38 @@ impl PeerMuxState {
 
         if let Some(key) = fast_key
             && let Some(peer) = self.by_key.get_mut(&key)
-            && try_verify_and_record(peer, src_addr, header, quic_payload)
         {
-            return Some(virtual_peer_addr(peer.slot));
+            match try_verify_and_record(peer, src_addr, header, quic_payload, true) {
+                VerifyOutcome::Accepted => return Ok(virtual_peer_addr(peer.slot)),
+                VerifyOutcome::Replay => return Err(RejectReason::Replay),
+                VerifyOutcome::MalformedInitial => return Err(RejectReason::MalformedInitial),
+                VerifyOutcome::BadTag => {}
+            }
         }
 
         for (key, peer) in &mut self.by_key {
             if Some(*key) == fast_key {
                 continue;
             }
-            if try_verify_and_record(peer, src_addr, header, quic_payload) {
-                return Some(virtual_peer_addr(peer.slot));
+            match try_verify_and_record(peer, src_addr, header, quic_payload, false) {
+                VerifyOutcome::Accepted => return Ok(virtual_peer_addr(peer.slot)),
+                VerifyOutcome::MalformedInitial => return Err(RejectReason::MalformedInitial),
+                VerifyOutcome::Replay | VerifyOutcome::BadTag => {}
             }
         }
-        None
+        Err(RejectReason::BadStealthTag)
     }
 
     /// Commits a pending inbound roam once `conn`'s AEAD-authenticated `frame_rx` has risen past the
     /// baseline sampled when the packet arrived (`C1`).
-    pub(crate) fn confirm_authenticated_rx(&mut self, key: WgPublicKey) -> Option<SocketAddr> {
+    pub(crate) fn confirm_authenticated_rx(&mut self, key: WgPublicKey) -> ConfirmRxOutcome {
         let promoted = {
-            let peer = self.by_key.get_mut(&key)?;
+            let Some(peer) = self.by_key.get_mut(&key) else {
+                return ConfirmRxOutcome {
+                    current: None,
+                    promoted: None,
+                };
+            };
             if let (Some(conn), Some((roamed, baseline))) = (&peer.conn, peer.pending_roam)
                 && authenticated_rx_frames(&conn.stats()) > baseline
             {
@@ -298,20 +350,22 @@ impl PeerMuxState {
             self.set_peer_endpoint(key, Some(roamed));
             tracing::debug!(peer = %key, endpoint = %roamed, "committed authenticated peer roam");
         }
-        self.by_key.get(&key).and_then(|peer| peer.endpoint)
+        ConfirmRxOutcome {
+            current: self.by_key.get(&key).and_then(|peer| peer.endpoint),
+            promoted,
+        }
     }
 
-    /// Installs the live mTLS `quinn::Connection` into `MuxPeer` upon handshake completion.
+    /// Installs the live mTLS `quinn::Connection` into `MuxPeer` upon handshake completion and
+    /// returns the confirmed physical peer endpoint, if known.
     pub(crate) fn on_handshake_complete(
         &mut self,
         key: WgPublicKey,
         conn: Connection,
         initiated_by_peer: bool,
-    ) {
+    ) -> Option<SocketAddr> {
         let new_ep = {
-            let Some(peer) = self.by_key.get_mut(&key) else {
-                return;
-            };
+            let peer = self.by_key.get_mut(&key)?;
             let handshake_src = peer.pending_handshake.take();
             let roam_src = peer.pending_roam.take().map(|(addr, _)| addr);
             peer.has_pending_roam.store(false, Ordering::Release);
@@ -328,7 +382,16 @@ impl PeerMuxState {
         if let Some(addr) = new_ep {
             self.set_peer_endpoint(key, Some(addr));
         }
+        self.by_key.get(&key).and_then(|peer| peer.endpoint)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyOutcome {
+    Accepted,
+    BadTag,
+    Replay,
+    MalformedInitial,
 }
 
 fn try_verify_and_record(
@@ -336,23 +399,32 @@ fn try_verify_and_record(
     src_addr: SocketAddr,
     header: &[u8; WIRE_HEADER_LEN],
     quic_payload: &[u8],
-) -> bool {
+    check_replay_tag: bool,
+) -> VerifyOutcome {
     let Some(stealth) = peer.stealth.as_ref() else {
-        return false;
+        return VerifyOutcome::BadTag;
     };
     let Some((seq, got_tag)) = stealth.rx.unmask_seq(header) else {
-        return false;
+        return VerifyOutcome::BadTag;
     };
     // Fast-path replay rejection before full-payload AES-256-GMAC; `replay.record` runs ONLY after
-    // constant-time tag verification succeeds below.
+    // constant-time tag verification succeeds below. On a `fast_key` endpoint hit, verify the tag
+    // once so genuine replays are classified as `RejectReason::Replay` instead of `BadStealthTag`
+    // while random garbage from that endpoint stays `BadStealthTag` (§2.3).
     if !peer.replay.accepts(seq) {
-        return false;
+        if check_replay_tag && stealth.rx.verify_tag(seq, &got_tag, quic_payload) {
+            return VerifyOutcome::Replay;
+        }
+        return VerifyOutcome::BadTag;
     }
     if !stealth.rx.verify_tag(seq, &got_tag, quic_payload) {
-        return false;
+        return VerifyOutcome::BadTag;
     }
     if !peer.replay.record(seq) {
-        return false;
+        return VerifyOutcome::Replay;
+    }
+    if !validate_quic_header(quic_payload) {
+        return VerifyOutcome::MalformedInitial;
     }
     if quic_payload.first().is_some_and(|b| (b & 0x80) != 0) {
         peer.pending_handshake = Some(src_addr);
@@ -368,7 +440,7 @@ fn try_verify_and_record(
     } else if peer.pending_roam.take().is_some() {
         peer.has_pending_roam.store(false, Ordering::Release);
     }
-    true
+    VerifyOutcome::Accepted
 }
 
 fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
@@ -383,6 +455,8 @@ fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
     use super::*;
 
     #[test]
@@ -391,5 +465,53 @@ mod tests {
             let vaddr = virtual_peer_addr(slot);
             assert_eq!(slot_from_virtual(vaddr), Some(slot));
         }
+    }
+
+    #[test]
+    fn authenticate_inbound_classifies_bad_tag_replay_and_malformed_initial() {
+        let local_sk = WgSecretKey::from_bytes(&[0x11; 32]);
+        let peer_secret = WgSecretKey::from_bytes(&[0x22; 32]);
+        let peer_pub = peer_secret.public_key();
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 51_822);
+        let unknown_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)), 44_444);
+
+        let mut mux = PeerMuxState::new(&local_sk);
+        let (slot, _) = mux.upsert(peer_pub, Some(peer_addr));
+        let peer_keys = PeerStealthKeys::derive(&peer_secret, local_sk.public_key()).expect("dh");
+
+        // Valid 1-RTT Short Header (>= 18 bytes) succeeds.
+        let valid_short = [0x40_u8; 48];
+        let hdr_1 = peer_keys.tx.seal_header(10, &valid_short);
+        assert_eq!(
+            mux.authenticate_inbound(peer_addr, &hdr_1, &valid_short),
+            Ok(virtual_peer_addr(slot))
+        );
+
+        // Exact replay from known endpoint (`fast_key` match) -> Replay.
+        assert_eq!(
+            mux.authenticate_inbound(peer_addr, &hdr_1, &valid_short),
+            Err(RejectReason::Replay)
+        );
+
+        // Random garbage from known endpoint -> BadStealthTag (never misclassified as Replay).
+        let garbage_hdr = [0xFF_u8; WIRE_HEADER_LEN];
+        assert_eq!(
+            mux.authenticate_inbound(peer_addr, &garbage_hdr, &valid_short),
+            Err(RejectReason::BadStealthTag)
+        );
+
+        // Replay from an unknown IP -> BadStealthTag (avoids O(N) tag work for unknown-IP replays).
+        assert_eq!(
+            mux.authenticate_inbound(unknown_addr, &hdr_1, &valid_short),
+            Err(RejectReason::BadStealthTag)
+        );
+
+        // Valid stealth tag wrapping an unsupported-version QUIC Long Header -> MalformedInitial.
+        let malformed_initial = [0xC0, 0xDE, 0xAD, 0xBE, 0xEF, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+        let hdr_2 = peer_keys.tx.seal_header(11, &malformed_initial);
+        assert_eq!(
+            mux.authenticate_inbound(peer_addr, &hdr_2, &malformed_initial),
+            Err(RejectReason::MalformedInitial)
+        );
     }
 }

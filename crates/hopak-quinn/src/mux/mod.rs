@@ -14,15 +14,16 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
+use hopak_core::defense::RejectReason;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionbio};
 #[cfg(target_os = "linux")]
 use rustix::net::addr::SocketAddrArg as _;
 use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvFlags, SendAncillaryBuffer, SendFlags, SocketAddrAny,
-    SocketAddrV4, SocketAddrV6 as RustixV6, SocketType, bind as rustix_bind, recvmsg, sendmsg_addr,
-    socket as rustix_socket, sockopt,
+    AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendAncillaryBuffer, SendFlags,
+    SocketAddrAny, SocketAddrV4, SocketAddrV6 as RustixV6, SocketType, bind as rustix_bind, recvmsg,
+    sendmsg_addr, socket as rustix_socket, sockopt,
 };
 #[cfg(target_os = "linux")]
 use rustix::net::{MMsgHdr, sendmmsg};
@@ -32,6 +33,8 @@ use tokio::net::UdpSocket;
 pub(crate) use cid::MacCidGenerator;
 pub(crate) use state::PeerMuxState;
 pub use stealth::WIRE_HEADER_LEN;
+
+use crate::defense::{DefenseTelemetry, FastDropCache, RejectBatchCoalescer};
 
 /// Maximum outer UDP datagram buffered on the wire.
 pub(crate) const MAX_UDP_DATAGRAM: usize = 2048;
@@ -115,6 +118,8 @@ pub(crate) struct PeerMuxSocket {
     is_v6: bool,
     local_port: u16,
     state: Arc<Mutex<PeerMuxState>>,
+    fast_drop: FastDropCache,
+    telemetry: Option<DefenseTelemetry>,
 }
 
 impl fmt::Debug for PeerMuxSocket {
@@ -122,17 +127,26 @@ impl fmt::Debug for PeerMuxSocket {
         f.debug_struct("PeerMuxSocket")
             .field("local_port", &self.local_port)
             .field("is_v6", &self.is_v6)
+            .field("has_defense_telemetry", &self.telemetry.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl PeerMuxSocket {
-    pub(crate) fn new(udp: Arc<UdpSocket>, local_addr: SocketAddr, state: Arc<Mutex<PeerMuxState>>) -> Self {
+    pub(crate) fn new(
+        udp: Arc<UdpSocket>,
+        local_addr: SocketAddr,
+        state: Arc<Mutex<PeerMuxState>>,
+        fast_drop: FastDropCache,
+        telemetry: Option<DefenseTelemetry>,
+    ) -> Self {
         Self {
             udp,
             is_v6: local_addr.is_ipv6(),
             local_port: local_addr.port(),
             state,
+            fast_drop,
+            telemetry,
         }
     }
 
@@ -233,6 +247,152 @@ impl PeerMuxSocket {
             Ok(_) | Err(_) => Ok(()),
         }
     }
+
+    fn drain_rx_batch(
+        &self,
+        capacity: usize,
+        bufs: &mut [IoSliceMut<'_>],
+        raw_packets: &mut [RawRxPacket; MAX_RX_BATCH],
+    ) -> usize {
+        let mut raw_count = 0_usize;
+        while raw_count < capacity {
+            let Some(out_buf) = bufs.get_mut(raw_count) else {
+                break;
+            };
+            let mut header = [0_u8; WIRE_HEADER_LEN];
+            let recv_res = self.udp.try_io(Interest::READABLE, || {
+                let mut iov = [IoSliceMut::new(&mut header), IoSliceMut::new(out_buf)];
+                let mut control = RecvAncillaryBuffer::default();
+                recvmsg(&*self.udp, &mut iov, &mut control, RecvFlags::empty()).map_err(io::Error::from)
+            });
+            let msg = match recv_res {
+                Ok(msg) => msg,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    if raw_count > 0 {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let Some(src_addr) = msg.address.and_then(to_std_addr) else {
+                continue;
+            };
+            let truncated = msg.flags.contains(ReturnFlags::TRUNC);
+            let size_violation = truncated
+                || msg.bytes <= WIRE_HEADER_LEN
+                || msg.bytes > MAX_UDP_DATAGRAM
+                || msg.bytes.saturating_sub(WIRE_HEADER_LEN) > out_buf.len();
+            let payload_len = if size_violation {
+                0
+            } else {
+                msg.bytes.saturating_sub(WIRE_HEADER_LEN)
+            };
+            if let Some(slot) = raw_packets.get_mut(raw_count) {
+                *slot = RawRxPacket {
+                    header,
+                    src_addr,
+                    payload_len,
+                    size_violation,
+                    dropped: false,
+                };
+                raw_count += 1;
+            }
+        }
+        raw_count
+    }
+
+    /// Acquires `FastDropCache` read-lock once per drained batch, drops banned sources before
+    /// GMAC, and coalesces non-banned `SizeViolation` datagrams. Returns `true` iff at least one
+    /// packet survives to peer authentication.
+    fn prefilter_rx_batch(
+        &self,
+        raw_packets: &mut [RawRxPacket],
+        coalescer: &mut RejectBatchCoalescer,
+    ) -> bool {
+        let mut batch_fast_drops = 0_u64;
+        {
+            let drop_table = self.fast_drop.read_table();
+            if !drop_table.is_empty() {
+                for raw in raw_packets.iter_mut() {
+                    if drop_table.contains(raw.src_addr.ip()) {
+                        raw.dropped = true;
+                        batch_fast_drops = batch_fast_drops.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if batch_fast_drops > 0 {
+            self.fast_drop.record_drops(batch_fast_drops);
+        }
+
+        let mut any_to_auth = false;
+        for raw in raw_packets.iter_mut() {
+            if raw.dropped {
+                continue;
+            }
+            if raw.size_violation {
+                coalescer.push(
+                    raw.src_addr.ip(),
+                    raw.src_addr.port(),
+                    RejectReason::SizeViolation,
+                );
+                raw.dropped = true;
+                continue;
+            }
+            any_to_auth = true;
+        }
+        any_to_auth
+    }
+
+    fn authenticate_rx_batch(
+        &self,
+        raw_packets: &[RawRxPacket],
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+        coalescer: &mut RejectBatchCoalescer,
+    ) -> usize {
+        let mut accepted = 0_usize;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (src_idx, raw) in raw_packets.iter().enumerate() {
+            if raw.dropped {
+                continue;
+            }
+            let virtual_src = {
+                let Some(quic_payload) = bufs.get(src_idx).and_then(|b| b.get(..raw.payload_len)) else {
+                    continue;
+                };
+                match guard.authenticate_inbound(raw.src_addr, &raw.header, quic_payload) {
+                    Ok(vaddr) => vaddr,
+                    Err(reason) => {
+                        coalescer.push(raw.src_addr.ip(), raw.src_addr.port(), reason);
+                        continue;
+                    }
+                }
+            };
+            if src_idx != accepted
+                && let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([accepted, src_idx])
+                && let (Some(dst), Some(src)) =
+                    (dst_buf.get_mut(..raw.payload_len), src_buf.get(..raw.payload_len))
+            {
+                dst.copy_from_slice(src);
+            }
+            if let Some(out_meta) = meta.get_mut(accepted) {
+                *out_meta = RecvMeta {
+                    addr: virtual_src,
+                    len: raw.payload_len,
+                    stride: raw.payload_len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                accepted += 1;
+            }
+        }
+        accepted
+    }
 }
 
 /// Reusable write-readiness poller for [`PeerMuxSocket`].
@@ -270,6 +430,8 @@ struct RawRxPacket {
     header: [u8; WIRE_HEADER_LEN],
     src_addr: SocketAddr,
     payload_len: usize,
+    size_violation: bool,
+    dropped: bool,
 }
 
 impl RawRxPacket {
@@ -277,6 +439,8 @@ impl RawRxPacket {
         header: [0_u8; WIRE_HEADER_LEN],
         src_addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
         payload_len: 0,
+        size_violation: false,
+        dropped: false,
     };
 }
 
@@ -344,90 +508,23 @@ impl AsyncUdpSocket for PeerMuxSocket {
         loop {
             ready!(self.udp.poll_recv_ready(cx))?;
             let mut raw_packets = [RawRxPacket::EMPTY; MAX_RX_BATCH];
-            let mut raw_count = 0_usize;
-
-            while raw_count < capacity {
-                let Some(out_buf) = bufs.get_mut(raw_count) else {
-                    break;
-                };
-                let mut header = [0_u8; WIRE_HEADER_LEN];
-                let recv_res = self.udp.try_io(Interest::READABLE, || {
-                    let mut iov = [IoSliceMut::new(&mut header), IoSliceMut::new(out_buf)];
-                    let mut control = RecvAncillaryBuffer::default();
-                    recvmsg(&*self.udp, &mut iov, &mut control, RecvFlags::empty()).map_err(io::Error::from)
-                });
-                let msg = match recv_res {
-                    Ok(msg) => msg,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        if raw_count > 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                if msg.bytes <= WIRE_HEADER_LEN {
-                    continue;
-                }
-                let Some(src_addr) = msg.address.and_then(to_std_addr) else {
-                    continue;
-                };
-                let payload_len = msg.bytes - WIRE_HEADER_LEN;
-                if payload_len > out_buf.len() {
-                    continue;
-                }
-                if let Some(slot) = raw_packets.get_mut(raw_count) {
-                    *slot = RawRxPacket {
-                        header,
-                        src_addr,
-                        payload_len,
-                    };
-                    raw_count += 1;
-                }
-            }
-
-            if raw_count == 0 {
+            let raw_count = self.drain_rx_batch(capacity, bufs, &mut raw_packets);
+            let Some(batch) = raw_packets.get_mut(..raw_count) else {
+                continue;
+            };
+            if batch.is_empty() {
                 continue;
             }
 
-            // Authenticate the entire drained batch under one short `PeerMuxState` lock.
-            let mut accepted = 0_usize;
-            {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (src_idx, raw) in raw_packets.iter().take(raw_count).enumerate() {
-                    let virtual_src = {
-                        let Some(quic_payload) = bufs.get(src_idx).and_then(|b| b.get(..raw.payload_len))
-                        else {
-                            continue;
-                        };
-                        let Some(vaddr) = guard.authenticate_inbound(raw.src_addr, &raw.header, quic_payload)
-                        else {
-                            // Cryptographically silent drop: scanners, roster readers, and replays get zero reply.
-                            continue;
-                        };
-                        vaddr
-                    };
-                    if src_idx != accepted
-                        && let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([accepted, src_idx])
-                        && let (Some(dst), Some(src)) =
-                            (dst_buf.get_mut(..raw.payload_len), src_buf.get(..raw.payload_len))
-                    {
-                        dst.copy_from_slice(src);
-                    }
-                    if let Some(out_meta) = meta.get_mut(accepted) {
-                        *out_meta = RecvMeta {
-                            addr: virtual_src,
-                            len: raw.payload_len,
-                            stride: raw.payload_len,
-                            ecn: None,
-                            dst_ip: None,
-                        };
-                        accepted += 1;
-                    }
-                }
+            let mut coalescer = RejectBatchCoalescer::new();
+            let accepted = if self.prefilter_rx_batch(batch, &mut coalescer) {
+                self.authenticate_rx_batch(batch, bufs, meta, &mut coalescer)
+            } else {
+                0
+            };
+
+            if let Some(telemetry) = &self.telemetry {
+                coalescer.flush(telemetry, self.local_port);
             }
 
             if accepted > 0 {

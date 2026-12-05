@@ -3,15 +3,16 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use hopak_core::IpNet;
+use hopak_core::defense::RejectReason;
 use hopak_proto::WgPublicKey;
-use quinn::{Connection, Endpoint, VarInt};
+use quinn::{Connection, ConnectionError, Endpoint, VarInt};
 use rustls_pki_types::CertificateDer;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -19,6 +20,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use webpki::EndEntityCert;
 
 use crate::certs::{PEER_SAN_DNS, extract_peer_key};
+use crate::defense::DefenseTelemetry;
 use crate::mux::PeerMuxState;
 use crate::tun::{EgressSource, Framing, PacketSink, READ_BUF_LEN, READ_SLAB_LEN, parse_ip_endpoints};
 
@@ -127,11 +129,53 @@ pub(crate) struct SharedPipeline {
     /// Level-triggered signal set to `true` when an OS TUN egress reader exits unexpectedly
     /// (EOF or fatal fd error), avoiding missed edge wakeups in outer `select!` loops.
     pub(crate) egress_closed: watch::Sender<bool>,
+    /// Current bound local UDP port (updated atomically on `rebind_udp`).
+    pub(crate) local_port: Arc<AtomicU16>,
+    /// Optional bounded UDP defense telemetry channel (non-blocking `try_send`).
+    pub(crate) defense_tx: Option<DefenseTelemetry>,
 }
 
 impl SharedPipeline {
     pub(crate) fn bump_route_gen(&self) {
         self.route_gen.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn emit_peer_authenticated(&self, endpoint: SocketAddr) {
+        if let Some(telemetry) = &self.defense_tx {
+            let local_port = self.local_port.load(Ordering::Acquire);
+            telemetry.emit_peer_authenticated(endpoint, local_port);
+        }
+    }
+
+    pub(crate) fn emit_reject(&self, src_addr: SocketAddr, reason: RejectReason) {
+        if let Some(telemetry) = &self.defense_tx {
+            let local_port = self.local_port.load(Ordering::Acquire);
+            telemetry.emit_reject(src_addr.ip(), src_addr.port(), local_port, reason, 1);
+        }
+    }
+}
+
+/// Returns `true` if `err` represents a QUIC `CRYPTO_ERROR` (RFC 9000 §20.1, error codes
+/// `0x0100..=0x01FF`, which wrap TLS 1.3 alerts such as `bad_certificate`, `unknown_ca`,
+/// `certificate_revoked`, and `certificate_unknown`).
+fn is_tls_cert_rejection(err: &ConnectionError) -> bool {
+    const QUIC_CRYPTO_ERR_MIN: u64 = 0x0100;
+    const QUIC_CRYPTO_ERR_MAX: u64 = 0x01FF;
+    match err {
+        ConnectionError::TransportError(te) => {
+            let code = u64::from(te.code);
+            (QUIC_CRYPTO_ERR_MIN..=QUIC_CRYPTO_ERR_MAX).contains(&code)
+        }
+        ConnectionError::ConnectionClosed(frame) => {
+            let code = u64::from(frame.error_code);
+            (QUIC_CRYPTO_ERR_MIN..=QUIC_CRYPTO_ERR_MAX).contains(&code)
+        }
+        ConnectionError::LocallyClosed
+        | ConnectionError::VersionMismatch
+        | ConnectionError::ApplicationClosed(_)
+        | ConnectionError::Reset
+        | ConnectionError::TimedOut
+        | ConnectionError::CidsExhausted => false,
     }
 }
 
@@ -151,13 +195,22 @@ pub(crate) fn spawn_accept_loop(pipe: SharedPipeline) -> JoinHandle<()> {
                     let Some(incoming) = maybe_inc else {
                         break;
                     };
-                    let known_slot = pipe
-                        .mux
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_known_virtual_addr(incoming.remote_address());
+                    let virtual_addr = incoming.remote_address();
+                    let (known_slot, phys_addr) = {
+                        let mux_guard = pipe
+                            .mux
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (
+                            mux_guard.is_known_virtual_addr(virtual_addr),
+                            mux_guard.physical_addr_for_virtual(virtual_addr),
+                        )
+                    };
                     if !known_slot {
                         incoming.ignore();
+                        if let Some(addr) = phys_addr {
+                            pipe.emit_reject(addr, RejectReason::UnknownPeer);
+                        }
                         continue;
                     }
                     let Ok(connecting) = incoming.accept() else {
@@ -166,13 +219,30 @@ pub(crate) fn spawn_accept_loop(pipe: SharedPipeline) -> JoinHandle<()> {
                     let inner_pipe = pipe.clone();
                     let spawn_rt = pipe.runtime.clone();
                     handshakes.spawn_on(async move {
-                        let Ok(conn) = connecting.await else {
-                            tracing::debug!("inbound QUIC mTLS handshake failed");
-                            return;
+                        let conn = match connecting.await {
+                            Ok(conn) => conn,
+                            Err(err) => {
+                                tracing::debug!(error = %err, "inbound QUIC mTLS handshake failed");
+                                if is_tls_cert_rejection(&err) {
+                                    let src_addr = inner_pipe
+                                        .mux
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .physical_addr_for_virtual(virtual_addr)
+                                        .or(phys_addr);
+                                    if let Some(addr) = src_addr {
+                                        inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
+                                    }
+                                }
+                                return;
+                            }
                         };
                         let Some(peer_key) = verified_peer_key_of(&conn) else {
                             tracing::warn!("inbound QUIC peer certificate lacked hopak peer identity");
                             conn.close(VarInt::from_u32(1), b"missing peer identity");
+                            if let Some(addr) = phys_addr {
+                                inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
+                            }
                             return;
                         };
                         install_connection(&inner_pipe, peer_key, conn, false);
@@ -448,13 +518,17 @@ fn install_connection(pipe: &SharedPipeline, peer_key: WgPublicKey, conn: Connec
         handle.abort();
     }
 
-    let pending_roam_flag = {
+    let (pending_roam_flag, confirmed_ep) = {
         let mut mux_guard = pipe.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        mux_guard.on_handshake_complete(peer_key, conn.clone(), !initiated_by_me);
-        mux_guard
+        let confirmed_ep = mux_guard.on_handshake_complete(peer_key, conn.clone(), !initiated_by_me);
+        let flag = mux_guard
             .pending_roam_flag(&peer_key)
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        (flag, confirmed_ep)
     };
+    if let Some(endpoint) = confirmed_ep {
+        pipe.emit_peer_authenticated(endpoint);
+    }
 
     tracing::info!(
         peer = %peer_key,
@@ -506,11 +580,14 @@ fn spawn_peer_reader(
 
         while let Ok(datagram) = conn_for_reader.read_datagram().await {
             if pending_roam_flag.load(Ordering::Acquire) {
-                reader_pipe
+                let outcome = reader_pipe
                     .mux
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .confirm_authenticated_rx(peer_key);
+                if let Some(roamed) = outcome.promoted {
+                    reader_pipe.emit_peer_authenticated(roamed);
+                }
             }
 
             let Some((src_ip, _dst_ip)) = parse_ip_endpoints(&datagram) else {

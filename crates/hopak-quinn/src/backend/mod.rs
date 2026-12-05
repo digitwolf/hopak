@@ -6,7 +6,7 @@ mod dataplane;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ use crate::backend::dataplane::{
     PeerRuntime, SharedPipeline, ensure_connecting, rearm_keepalive, spawn_accept_loop, spawn_egress_loop,
 };
 use crate::certs::build_node_cert;
+use crate::defense::{DefenseTelemetry, FastDropCache};
 use crate::error::QuinnError;
 use crate::mux::{PeerMuxSocket, PeerMuxState, bind_udp_socket};
 use crate::settings::{QuicSpkiCommit, QuinnSettings};
@@ -80,6 +81,8 @@ pub struct QuinnBackend {
     tun_opener: Option<TunOpener>,
     pending_memory_tun: Option<TunEndpoint>,
     pinned_spkis: BTreeMap<WgPublicKey, QuicSpkiCommit>,
+    fast_drop: FastDropCache,
+    defense_tx: Option<DefenseTelemetry>,
     active: Option<ActiveDevice>,
 }
 
@@ -112,6 +115,8 @@ impl QuinnBackend {
             tun_opener,
             pending_memory_tun: None,
             pinned_spkis: BTreeMap::new(),
+            fast_drop: FastDropCache::new(),
+            defense_tx: None,
             active: None,
         })
     }
@@ -136,10 +141,44 @@ impl QuinnBackend {
                 tun_opener: None,
                 pending_memory_tun: Some(endpoint),
                 pinned_spkis: BTreeMap::new(),
+                fast_drop: FastDropCache::new(),
+                defense_tx: None,
                 active: None,
             },
             tap,
         ))
+    }
+
+    /// Attaches a non-blocking bounded [`DefenseTelemetry`] sender before [`WgBackend::configure`]
+    /// so `PeerMuxSocket` and the accept/roam loops emit coalesced rejections and immediate
+    /// `PeerAuthenticated` notifications.
+    #[must_use]
+    pub fn with_defense_channel(mut self, telemetry: DefenseTelemetry) -> Self {
+        self.defense_tx = Some(telemetry);
+        self
+    }
+
+    /// Replaces the backend's pre-GMAC [`FastDropCache`] (for example with a mobile-sized cache)
+    /// before [`WgBackend::configure`].
+    #[must_use]
+    pub fn with_fast_drop_cache(mut self, fast_drop: FastDropCache) -> Self {
+        self.fast_drop = fast_drop;
+        self
+    }
+
+    /// Sets or clears the [`DefenseTelemetry`] sender prior to [`WgBackend::configure`].
+    pub fn set_defense_telemetry(&mut self, telemetry: Option<DefenseTelemetry>) {
+        self.defense_tx = telemetry;
+    }
+
+    /// Returns a shared handle to this backend's pre-GMAC [`FastDropCache`].
+    pub fn fast_drop_cache(&self) -> FastDropCache {
+        self.fast_drop.clone()
+    }
+
+    /// Returns the attached [`DefenseTelemetry`] handle, if configured.
+    pub const fn defense_telemetry(&self) -> Option<&DefenseTelemetry> {
+        self.defense_tx.as_ref()
     }
 
     /// Returns the active settings of this backend.
@@ -201,6 +240,8 @@ impl QuinnBackend {
             Arc::new(udp),
             local_udp_addr,
             Arc::clone(&active.pipeline.mux),
+            self.fast_drop.clone(),
+            self.defense_tx.clone(),
         ));
         active
             .pipeline
@@ -211,6 +252,10 @@ impl QuinnBackend {
                 source: Box::new(source),
             })?;
         active.local_udp_addr = local_udp_addr;
+        active
+            .pipeline
+            .local_port
+            .store(local_udp_addr.port(), Ordering::Release);
 
         // Nudge every peer so the hub learns the new NAT port immediately instead of waiting for
         // the next 25 s keepalive tick.
@@ -314,6 +359,8 @@ impl QuinnBackend {
             Arc::new(udp),
             local_udp_addr,
             Arc::clone(&mux),
+            self.fast_drop.clone(),
+            self.defense_tx.clone(),
         ));
         let endpoint_cfg = build_endpoint_config()?;
         let runtime = quinn::default_runtime().ok_or(QuinnError::NoRuntime)?;
@@ -336,6 +383,8 @@ impl QuinnBackend {
             sink: tun.sink,
             route_gen: Arc::new(AtomicU64::new(1)),
             egress_closed: watch::channel(false).0,
+            local_port: Arc::new(AtomicU16::new(local_udp_addr.port())),
+            defense_tx: self.defense_tx.clone(),
         };
         let accept_task = spawn_accept_loop(pipeline.clone());
         let egress_task = Some(spawn_egress_loop(pipeline.clone(), tun.egress));
@@ -495,9 +544,14 @@ impl QuinnBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let mut stats = Vec::with_capacity(peers.len());
+        let mut promoted_endpoints = Vec::new();
         for (key, peer) in peers.iter() {
             let endpoint = if peer.connection.is_some() {
-                mux.confirm_authenticated_rx(*key)
+                let outcome = mux.confirm_authenticated_rx(*key);
+                if let Some(roamed) = outcome.promoted {
+                    promoted_endpoints.push(roamed);
+                }
+                outcome.current
             } else {
                 mux.endpoint_of(key)
             };
@@ -508,6 +562,11 @@ impl QuinnBackend {
                 rx_bytes: peer.rx_bytes.load(Ordering::Relaxed),
                 tx_bytes: peer.tx_bytes.load(Ordering::Relaxed),
             });
+        }
+        drop(mux);
+        drop(peers);
+        for roamed in promoted_endpoints {
+            active.pipeline.emit_peer_authenticated(roamed);
         }
         Ok(stats)
     }

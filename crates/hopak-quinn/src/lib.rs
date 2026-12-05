@@ -23,6 +23,7 @@
 mod backend;
 pub mod certs;
 mod congestion;
+pub mod defense;
 mod error;
 mod mux;
 mod settings;
@@ -32,6 +33,10 @@ mod verify;
 pub use backend::QuinnBackend;
 pub use certs::{NodeCertBundle, OwnerCaSigner, build_node_cert, derive_participant_spki, peer_uri};
 pub use congestion::UnconstrainedTunnelConfig;
+pub use defense::{
+    DEFAULT_DEFENSE_CHANNEL_CAPACITY, DEFAULT_FAST_DROP_CAP, DefenseTelemetry, DefenseTelemetryReceiver,
+    FastDropCache,
+};
 pub use error::{BoxError, QuinnError};
 pub use mux::WIRE_HEADER_LEN;
 pub use settings::{

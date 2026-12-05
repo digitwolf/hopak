@@ -5,6 +5,7 @@
 
 use std::net::SocketAddr;
 
+use hopak_core::defense::DefenseMode;
 use hopak_core::path::PathState;
 use hopak_proto::{MeshId, NodeId, RosterHash, Serial, WgPublicKey};
 use hopak_trust::EnrolFingerprint;
@@ -69,6 +70,21 @@ pub struct PeerStatus {
     pub live: bool,
 }
 
+/// Compact, secret-free UDP port defense summary included in [`StatusSnapshot`].
+///
+/// Carries only aggregate counts, posture, and active flood ports — never raw attacker or peer IPs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefenseStatusSummary {
+    /// Active defense enforcement posture (`enforce`, `monitor`, or `off`).
+    pub mode: DefenseMode,
+    /// Total currently active bans across IPv4 `/32`, IPv6 `/128`, and IPv6 `/64` scopes.
+    pub active_bans: usize,
+    /// Sorted list of local UDP ports currently in Flood Mode.
+    pub flood_ports: Vec<u16>,
+    /// Cumulative pre-crypto `FastDropCache` drops plus rejected invalid datagrams.
+    pub total_drops: u64,
+}
+
 /// Bounded operational status snapshot of a [`crate::MeshEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSnapshot {
@@ -96,6 +112,8 @@ pub struct StatusSnapshot {
     pub dns: DnsStats,
     /// Number of names currently loaded in the Mesh DNS zone.
     pub dns_zone_names: usize,
+    /// UDP port defense summary (counts and flood ports only; zero raw IPs or secrets).
+    pub defense: DefenseStatusSummary,
     /// Number of peers tracked by gossip.
     pub gossip_peers: usize,
     /// Total network change events handled.
@@ -156,6 +174,12 @@ impl StatusSnapshot {
                 "nxdomain": self.dns.nxdomain,
                 "refused": self.dns.refused,
                 "malformed": self.dns.malformed,
+            },
+            "defense": {
+                "mode": self.defense.mode.as_str(),
+                "active_bans": self.defense.active_bans,
+                "flood_ports": self.defense.flood_ports,
+                "total_drops": self.defense.total_drops,
             },
             "gossip_peers": self.gossip_peers,
             "network_changes": self.network_changes,
