@@ -1,5 +1,7 @@
 # Repository Engineering Rules (Hopak — Rust)
 
+> **Mandatory Skill Rule:** Every agent, subagent, and swarm worker MUST read and follow `/rust-engineering` (`.agents/skills/rust-engineering/SKILL.md`) — alongside `.claude/skills/rust-dev/SKILL.md` — for **all** Rust implementation, refactoring, debugging, review, manifest, and FFI tasks (see `.agents/rules/rust-engineering.md`).
+
 `DESIGN.md` is the authoritative specification for Hopak; see `CLAUDE.md` and `docs/architecture.md` for workspace layout, iOS build steps, and operational runbooks.
 
 ## Architecture
