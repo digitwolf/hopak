@@ -1,0 +1,53 @@
+[package]
+name = "s8-defense-load"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Spike S8: high-PPS UDP port defense load benchmark (Ring-1 UdpDefense, FastDropCache, live CNSA 2.0 QUIC flood resilience, spoof & mobile ShedMemory)"
+
+[dependencies]
+bytes = { version = "1", default-features = false, features = ["std"] }
+hopak-core = { path = "../../crates/hopak-core" }
+hopak-proto = { path = "../../crates/hopak-proto" }
+hopak-quinn = { path = "../../crates/hopak-quinn" }
+hopak-trust = { path = "../../crates/hopak-trust" }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1.54", default-features = false, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+redundant_imports = "warn"
+trivial_numeric_casts = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "deny", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_precision_loss = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "warn"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[workspace]
