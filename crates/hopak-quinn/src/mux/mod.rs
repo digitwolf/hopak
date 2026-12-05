@@ -9,13 +9,13 @@ pub(crate) mod stealth;
 
 use std::fmt;
 use std::io::{self, IoSlice, IoSliceMut};
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use hopak_core::defense::RejectReason;
-use quinn::udp::{RecvMeta, Transmit};
+use quinn::udp::{RecvMeta, Transmit, UdpSockRef, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionbio};
 #[cfg(target_os = "linux")]
@@ -38,13 +38,23 @@ use crate::defense::{DefenseTelemetry, FastDropCache, RejectBatchCoalescer};
 
 /// Maximum outer UDP datagram buffered on the wire.
 pub(crate) const MAX_UDP_DATAGRAM: usize = 2048;
-/// Maximum QUIC segments batched into one `sendmmsg` syscall on Linux.
+/// Maximum QUIC segments batched into one `sendmmsg` syscall on Linux (matches Linux `UDP_MAX_SEGMENTS`).
 #[cfg(target_os = "linux")]
-const MAX_TX_SEGMENTS: usize = 16;
+const MAX_TX_SEGMENTS: usize = 64;
 #[cfg(not(target_os = "linux"))]
 const MAX_TX_SEGMENTS: usize = 1;
-/// Maximum inbound datagrams drained before authenticating under a single `PeerMuxState` lock.
+/// Maximum inbound datagrams drained in one `recvmmsg`/`recvmsg_x` syscall and authenticated under a
+/// single `PeerMuxState` lock.
 const MAX_RX_BATCH: usize = 32;
+/// Maximum same-peer authenticated datagrams coalesced into one `RecvMeta` slot so `quinn`'s
+/// `RecvState::poll_socket` performs one `BytesMut` allocation per run instead of one per datagram
+/// (`512 KiB` endpoint receive buffer on Linux/servers; `128 KiB` on Apple mobile extensions).
+/// Keeping `>= 2` also guarantees every receive buffer exceeds `MAX_UDP_DATAGRAM` (2048 B) so
+/// oversized probes are detected as `RejectReason::SizeViolation` without truncation ambiguity.
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
+const RX_COALESCE_SEGMENTS: usize = 8;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+const RX_COALESCE_SEGMENTS: usize = 2;
 /// Requested OS UDP socket send/receive buffer size (`4 MiB` on Linux/servers to prevent bursts
 /// from dropping in kernel `sk_rmem_alloc`; `512 KiB` on Apple mobile extensions to respect the
 /// `NEPacketTunnelProvider` 50 MiB footprint budget and Darwin `maxsockbuf`).
@@ -92,8 +102,7 @@ pub(crate) fn tune_udp_socket(udp: &UdpSocket) {
     let _best_effort = sockopt::set_socket_send_buffer_size(udp, UDP_SOCKET_BUF_BYTES);
 }
 
-fn to_std_addr(any: SocketAddrAny) -> Option<SocketAddr> {
-    let mut addr = SocketAddr::try_from(any).ok()?;
+fn normalize_addr(mut addr: SocketAddr) -> SocketAddr {
     // Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) back to plain IPv4 so snapshots and
     // `SetEndpointIf` compare cleanly (`DESIGN.md` section 5.3).
     if let SocketAddr::V6(v6) = addr
@@ -101,7 +110,26 @@ fn to_std_addr(any: SocketAddrAny) -> Option<SocketAddr> {
     {
         addr = SocketAddr::from((v4, v6.port()));
     }
-    Some(addr)
+    addr
+}
+
+fn to_std_addr(any: SocketAddrAny) -> Option<SocketAddr> {
+    SocketAddr::try_from(any).ok().map(normalize_addr)
+}
+
+/// Process-wide stateless `quinn::udp::UdpSocketState` handle used strictly for batched
+/// `recvmmsg` (Linux) / `recvmsg_x` (Apple) receives without mutating `PeerMuxSocket`'s own socket
+/// options (`UDP_GRO` / `IP_PKTINFO`) and while preserving `#![forbid(unsafe_code)]`.
+fn batch_recv_state() -> Option<&'static UdpSocketState> {
+    static STATE: OnceLock<Option<UdpSocketState>> = OnceLock::new();
+    STATE
+        .get_or_init(|| {
+            let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .or_else(|_| std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)))
+                .ok()?;
+            UdpSocketState::new(UdpSockRef::from(&probe)).ok()
+        })
+        .as_ref()
 }
 
 #[cfg(target_os = "linux")]
@@ -224,23 +252,29 @@ impl PeerMuxSocket {
         }
 
         let addr_any = to_rustix_any(dest);
-        let mut iovs: [[IoSlice<'_>; 2]; MAX_TX_SEGMENTS] = std::array::from_fn(|i| {
-            let hdr = headers
-                .get(i)
-                .map(<[u8; WIRE_HEADER_LEN]>::as_slice)
-                .unwrap_or(&[]);
-            let pay = payloads.get(i).copied().unwrap_or(&[]);
-            [IoSlice::new(hdr), IoSlice::new(pay)]
-        });
-        let mut controls: [SendAncillaryBuffer<'_, '_, '_>; MAX_TX_SEGMENTS] =
-            std::array::from_fn(|_| SendAncillaryBuffer::default());
-        let mut msgs: Vec<MMsgHdr<'_>> = Vec::with_capacity(count);
-        for (iov, ctrl) in iovs.iter_mut().zip(controls.iter_mut()).take(count) {
-            msgs.push(MMsgHdr::new_with_addr(&addr_any, iov, ctrl));
-        }
+        // Build `iov` + `SendAncillaryBuffer` pairs and `MMsgHdr` descriptors entirely on the stack
+        // (zero heap allocation, zero `unsafe`) for up to `MAX_TX_SEGMENTS` (64) segments per `sendmmsg`.
+        let mut pairs: [([IoSlice<'_>; 2], SendAncillaryBuffer<'_, '_, '_>); MAX_TX_SEGMENTS] =
+            std::array::from_fn(|i| {
+                let hdr = headers
+                    .get(i)
+                    .map(<[u8; WIRE_HEADER_LEN]>::as_slice)
+                    .unwrap_or(&[]);
+                let pay = payloads.get(i).copied().unwrap_or(&[]);
+                (
+                    [IoSlice::new(hdr), IoSlice::new(pay)],
+                    SendAncillaryBuffer::default(),
+                )
+            });
+        let mut msgs: [MMsgHdr<'_>; MAX_TX_SEGMENTS] = pairs
+            .each_mut()
+            .map(|(iov, ctrl)| MMsgHdr::new_with_addr(&addr_any, iov, ctrl));
+        let Some(active_msgs) = msgs.get_mut(..count) else {
+            return Ok(());
+        };
 
         let send_result = self.udp.try_io(Interest::WRITABLE, || {
-            sendmmsg(&*self.udp, &mut msgs, SendFlags::empty()).map_err(io::Error::from)
+            sendmmsg(&*self.udp, active_msgs, SendFlags::empty()).map_err(io::Error::from)
         });
         match send_result {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(err),
@@ -254,44 +288,53 @@ impl PeerMuxSocket {
         bufs: &mut [IoSliceMut<'_>],
         raw_packets: &mut [RawRxPacket; MAX_RX_BATCH],
     ) -> usize {
+        if let Some(udp_state) = batch_recv_state() {
+            return self.drain_rx_batch_mmsg(udp_state, capacity, bufs, raw_packets);
+        }
+        self.drain_rx_batch_fallback(capacity, bufs, raw_packets)
+    }
+
+    /// Drains up to `capacity` (`<= 32`) inbound UDP datagrams in a single batched `recvmmsg` (Linux)
+    /// or `recvmsg_x` (Apple) syscall via `quinn::udp::UdpSocketState::recv`.
+    fn drain_rx_batch_mmsg(
+        &self,
+        udp_state: &UdpSocketState,
+        capacity: usize,
+        bufs: &mut [IoSliceMut<'_>],
+        raw_packets: &mut [RawRxPacket; MAX_RX_BATCH],
+    ) -> usize {
+        let mut rx_metas = [RecvMeta::default(); MAX_RX_BATCH];
+        let (Some(rx_bufs), Some(meta_slice)) = (bufs.get_mut(..capacity), rx_metas.get_mut(..capacity))
+        else {
+            return 0;
+        };
+        let received = match self.udp.try_io(Interest::READABLE, || {
+            udp_state.recv(UdpSockRef::from(&*self.udp), rx_bufs, meta_slice)
+        }) {
+            Ok(n) => n.min(capacity),
+            Err(_) => return 0,
+        };
+
         let mut raw_count = 0_usize;
-        while raw_count < capacity {
-            let Some(out_buf) = bufs.get_mut(raw_count) else {
-                break;
-            };
+        for (rx_meta, buf) in meta_slice.iter().zip(rx_bufs.iter()).take(received) {
+            let src_addr = normalize_addr(rx_meta.addr);
+            let raw_len = rx_meta.len;
+            let size_violation =
+                raw_len <= WIRE_HEADER_LEN || raw_len > MAX_UDP_DATAGRAM || raw_len > buf.len();
             let mut header = [0_u8; WIRE_HEADER_LEN];
-            let recv_res = self.udp.try_io(Interest::READABLE, || {
-                let mut iov = [IoSliceMut::new(&mut header), IoSliceMut::new(out_buf)];
-                let mut control = RecvAncillaryBuffer::default();
-                recvmsg(&*self.udp, &mut iov, &mut control, RecvFlags::empty()).map_err(io::Error::from)
-            });
-            let msg = match recv_res {
-                Ok(msg) => msg,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    if raw_count > 0 {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            let Some(src_addr) = msg.address.and_then(to_std_addr) else {
-                continue;
-            };
-            let truncated = msg.flags.contains(ReturnFlags::TRUNC);
-            let size_violation = truncated
-                || msg.bytes <= WIRE_HEADER_LEN
-                || msg.bytes > MAX_UDP_DATAGRAM
-                || msg.bytes.saturating_sub(WIRE_HEADER_LEN) > out_buf.len();
             let payload_len = if size_violation {
                 0
             } else {
-                msg.bytes.saturating_sub(WIRE_HEADER_LEN)
+                if let Some(hdr_src) = buf.get(..WIRE_HEADER_LEN) {
+                    header.copy_from_slice(hdr_src);
+                }
+                raw_len.saturating_sub(WIRE_HEADER_LEN)
             };
             if let Some(slot) = raw_packets.get_mut(raw_count) {
                 *slot = RawRxPacket {
                     header,
                     src_addr,
+                    payload_offset: WIRE_HEADER_LEN,
                     payload_len,
                     size_violation,
                     dropped: false,
@@ -299,6 +342,65 @@ impl PeerMuxSocket {
                 raw_count += 1;
             }
         }
+        raw_count
+    }
+
+    /// Safe `rustix::net::recvmsg` fallback used only if `UdpSocketState` initialization fails;
+    /// wraps the entire batch drain in a single `try_io(Interest::READABLE, ...)` registration touch.
+    fn drain_rx_batch_fallback(
+        &self,
+        capacity: usize,
+        bufs: &mut [IoSliceMut<'_>],
+        raw_packets: &mut [RawRxPacket; MAX_RX_BATCH],
+    ) -> usize {
+        let mut raw_count = 0_usize;
+        let _would_block_clears_readiness = self.udp.try_io(Interest::READABLE, || {
+            while raw_count < capacity {
+                let Some(out_buf) = bufs.get_mut(raw_count) else {
+                    break;
+                };
+                let mut header = [0_u8; WIRE_HEADER_LEN];
+                let mut iov = [IoSliceMut::new(&mut header), IoSliceMut::new(out_buf)];
+                let mut control = RecvAncillaryBuffer::default();
+                let msg = match recvmsg(&*self.udp, &mut iov, &mut control, RecvFlags::empty())
+                    .map_err(io::Error::from)
+                {
+                    Ok(msg) => msg,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Err(err),
+                    Err(_) => {
+                        if raw_count > 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Some(src_addr) = msg.address.and_then(to_std_addr) else {
+                    continue;
+                };
+                let truncated = msg.flags.contains(ReturnFlags::TRUNC);
+                let size_violation = truncated
+                    || msg.bytes <= WIRE_HEADER_LEN
+                    || msg.bytes > MAX_UDP_DATAGRAM
+                    || msg.bytes.saturating_sub(WIRE_HEADER_LEN) > out_buf.len();
+                let payload_len = if size_violation {
+                    0
+                } else {
+                    msg.bytes.saturating_sub(WIRE_HEADER_LEN)
+                };
+                if let Some(slot) = raw_packets.get_mut(raw_count) {
+                    *slot = RawRxPacket {
+                        header,
+                        src_addr,
+                        payload_offset: 0,
+                        payload_len,
+                        size_violation,
+                        dropped: false,
+                    };
+                    raw_count += 1;
+                }
+            }
+            Ok(())
+        });
         raw_count
     }
 
@@ -361,8 +463,14 @@ impl PeerMuxSocket {
             if raw.dropped {
                 continue;
             }
+            let Some(payload_end) = raw.payload_offset.checked_add(raw.payload_len) else {
+                continue;
+            };
             let virtual_src = {
-                let Some(quic_payload) = bufs.get(src_idx).and_then(|b| b.get(..raw.payload_len)) else {
+                let Some(quic_payload) = bufs
+                    .get(src_idx)
+                    .and_then(|b| b.get(raw.payload_offset..payload_end))
+                else {
                     continue;
                 };
                 match guard.authenticate_inbound(raw.src_addr, &raw.header, quic_payload) {
@@ -373,10 +481,41 @@ impl PeerMuxSocket {
                     }
                 }
             };
-            if src_idx != accepted
-                && let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([accepted, src_idx])
-                && let (Some(dst), Some(src)) =
-                    (dst_buf.get_mut(..raw.payload_len), src_buf.get(..raw.payload_len))
+
+            // Coalesce consecutive authenticated datagrams from the same virtual peer when the
+            // previous `RecvMeta` run has full-stride segments and room remains in `bufs[prev_idx]`.
+            // `quinn`'s `RecvState::poll_socket` slices `stride` chunks from one `BytesMut::from`,
+            // cutting per-packet RX heap allocations by up to `RX_COALESCE_SEGMENTS`x.
+            if let Some(prev_idx) = accepted.checked_sub(1)
+                && let Some(prev_meta) = meta.get_mut(prev_idx)
+                && prev_meta.addr == virtual_src
+                && prev_meta.stride > 0
+                && prev_meta.len % prev_meta.stride == 0
+                && raw.payload_len <= prev_meta.stride
+                && let Some(new_len) = prev_meta.len.checked_add(raw.payload_len)
+                && let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([prev_idx, src_idx])
+                && let (Some(dst), Some(src)) = (
+                    dst_buf.get_mut(prev_meta.len..new_len),
+                    src_buf.get(raw.payload_offset..payload_end),
+                )
+            {
+                dst.copy_from_slice(src);
+                prev_meta.len = new_len;
+                continue;
+            }
+
+            if src_idx == accepted {
+                if raw.payload_offset > 0
+                    && let Some(slot_buf) = bufs.get_mut(accepted)
+                    && payload_end <= slot_buf.len()
+                {
+                    slot_buf.copy_within(raw.payload_offset..payload_end, 0);
+                }
+            } else if let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([accepted, src_idx])
+                && let (Some(dst), Some(src)) = (
+                    dst_buf.get_mut(..raw.payload_len),
+                    src_buf.get(raw.payload_offset..payload_end),
+                )
             {
                 dst.copy_from_slice(src);
             }
@@ -429,6 +568,7 @@ impl UdpPoller for MuxUdpPoller {
 struct RawRxPacket {
     header: [u8; WIRE_HEADER_LEN],
     src_addr: SocketAddr,
+    payload_offset: usize,
     payload_len: usize,
     size_violation: bool,
     dropped: bool,
@@ -438,6 +578,7 @@ impl RawRxPacket {
     const EMPTY: Self = Self {
         header: [0_u8; WIRE_HEADER_LEN],
         src_addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        payload_offset: 0,
         payload_len: 0,
         size_violation: false,
         dropped: false,
@@ -454,6 +595,10 @@ impl AsyncUdpSocket for PeerMuxSocket {
 
     fn max_transmit_segments(&self) -> usize {
         MAX_TX_SEGMENTS
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        RX_COALESCE_SEGMENTS
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {

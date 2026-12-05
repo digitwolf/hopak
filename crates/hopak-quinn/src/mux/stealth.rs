@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::cipher::{AES_256, EncryptingKey, EncryptionContext, UnboundCipherKey};
 use hkdf::Hkdf;
 use hopak_proto::WgPublicKey;
 use hopak_trust::WgSecretKey;
@@ -33,10 +34,11 @@ const GMAC_NONCE_PREFIX: [u8; 4] = *b"HPK\x01";
 /// Width of the sliding anti-replay bitmap in packets (RFC 6479).
 const REPLAY_WINDOW_BITS: u64 = 128;
 
-/// Pre-expanded hardware AES-256-GMAC + sequence-mask cipher pair for one direction of a peer link.
+/// Pre-expanded hardware AES-256-GMAC + single-block AES-256 sequence-mask cipher pair for one
+/// direction of a peer link.
 pub(crate) struct PeerStealthCipher {
     mac_key: LessSafeKey,
-    mask_key: LessSafeKey,
+    mask_key: EncryptingKey,
 }
 
 impl fmt::Debug for PeerStealthCipher {
@@ -57,10 +59,11 @@ const SHORT_HDR_COMMIT_LEN: usize = 2 + SHORT_HDR_HEAD_LEN + SHORT_HDR_TAG_LEN;
 impl PeerStealthCipher {
     fn new(mac_bytes: &[u8; SECRET_LEN], mask_bytes: &[u8; SECRET_LEN]) -> Option<Self> {
         let mac_unbound = UnboundKey::new(&AES_256_GCM, mac_bytes).ok()?;
-        let mask_unbound = UnboundKey::new(&AES_256_GCM, mask_bytes).ok()?;
+        let mask_unbound = UnboundCipherKey::new(&AES_256, mask_bytes).ok()?;
+        let mask_key = EncryptingKey::ecb(mask_unbound).ok()?;
         Some(Self {
             mac_key: LessSafeKey::new(mac_unbound),
-            mask_key: LessSafeKey::new(mask_unbound),
+            mask_key,
         })
     }
 
@@ -109,21 +112,18 @@ impl PeerStealthCipher {
         }
     }
 
+    /// Derives the 8-byte sequence mask by encrypting the 16-byte GMAC tag with a single pre-expanded
+    /// hardware AES-256 block (RFC 9001 §5.4.3 style header-protection PRF, avoiding full AEAD/GHASH
+    /// overhead while preserving zero-fingerprint stealth).
     fn compute_seq_mask(&self, tag: &[u8; 16]) -> [u8; 8] {
-        let mut nonce_bytes = [0_u8; 12];
-        let mut aad_bytes = [0_u8; 4];
-        if let Some((n_src, a_src)) = tag.split_at_checked(12) {
-            nonce_bytes.copy_from_slice(n_src);
-            aad_bytes.copy_from_slice(a_src);
-        }
-        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-        let mut empty = [];
+        let mut block = *tag;
         let mut mask = [0_u8; 8];
-        if let Ok(prf) = self
+        if self
             .mask_key
-            .seal_in_place_separate_tag(nonce, Aad::from(&aad_bytes), &mut empty)
+            .less_safe_encrypt(&mut block, EncryptionContext::None)
+            .is_ok()
         {
-            for (dst, &src) in mask.iter_mut().zip(prf.as_ref().iter()) {
+            for (dst, &src) in mask.iter_mut().zip(block.iter()) {
                 *dst = src;
             }
         }

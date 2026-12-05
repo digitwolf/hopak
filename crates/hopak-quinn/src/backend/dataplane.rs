@@ -6,13 +6,14 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use hopak_core::IpNet;
 use hopak_core::defense::RejectReason;
 use hopak_proto::WgPublicKey;
-use quinn::{Connection, ConnectionError, Endpoint, VarInt};
+use quinn::{Connection, ConnectionError, Endpoint, SendDatagramError, VarInt};
 use rustls_pki_types::CertificateDer;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -22,12 +23,18 @@ use webpki::EndEntityCert;
 use crate::certs::{PEER_SAN_DNS, extract_peer_key};
 use crate::defense::DefenseTelemetry;
 use crate::mux::PeerMuxState;
-use crate::tun::{EgressSource, Framing, PacketSink, READ_BUF_LEN, READ_SLAB_LEN, parse_ip_endpoints};
+use crate::slab::BytesSlabPool;
+use crate::tun::{
+    EgressSource, Framing, GroCoalescer, PacketSink, READ_BUF_LEN, VIRTIO_READ_BUF_LEN,
+    decode_virtio_frame_with_pool, parse_ip_endpoints,
+};
 
 /// Maximum queued packets per peer while a lazy QUIC handshake is in flight (`C4`).
 const MAX_STAGED_PACKETS: usize = 64;
-/// Maximum number of packets drained per wake in [`spawn_egress_loop`] before yielding.
+/// Maximum number of TUN reads drained per wake in [`spawn_egress_loop`] before yielding.
 const EGRESS_BATCH_LIMIT: usize = 32;
+/// Maximum queued QUIC datagrams drained per wake into [`GroCoalescer`] before flushing to TUN.
+const INGRESS_GRO_BATCH_LIMIT: usize = 64;
 /// Maximum entries in the per-loop destination IP route cache before clearing to stay bounded.
 const MAX_ROUTE_CACHE_ENTRIES: usize = 256;
 
@@ -274,8 +281,12 @@ pub(crate) fn spawn_egress_loop(pipe: SharedPipeline, source: EgressSource) -> J
                 }
             }
             EgressSource::Fd { reader, framing } => {
-                let mut rx_buf = [0_u8; READ_BUF_LEN];
-                let mut slab = BytesMut::with_capacity(READ_SLAB_LEN);
+                let buf_len = match framing {
+                    Framing::VirtioNetV1 => VIRTIO_READ_BUF_LEN,
+                    Framing::Plain | Framing::Utun => READ_BUF_LEN,
+                };
+                let mut rx_buf = vec![0_u8; buf_len];
+                let mut slab_pool = BytesSlabPool::for_tun();
                 loop {
                     if reader.readable().await.is_err() {
                         pipe.egress_closed.send_replace(true);
@@ -294,23 +305,38 @@ pub(crate) fn spawn_egress_loop(pipe: SharedPipeline, source: EgressSource) -> J
                                 let Some(raw) = rx_buf.get(..n) else {
                                     continue;
                                 };
-                                let ip_slice = match framing {
-                                    Framing::Plain => Some(raw),
-                                    Framing::Utun => raw.get(4..),
-                                };
-                                let Some(ip) = ip_slice else {
-                                    continue;
-                                };
-                                if ip.is_empty() {
-                                    continue;
+                                match framing {
+                                    Framing::Plain => {
+                                        if raw.is_empty() {
+                                            continue;
+                                        }
+                                        let pkt = slab_pool.copy_slice(raw);
+                                        handle_egress_packet(&pipe, &mut cached_gen, &mut route_cache, pkt);
+                                        burst += 1;
+                                    }
+                                    Framing::Utun => {
+                                        let Some(ip) = raw.get(4..) else {
+                                            continue;
+                                        };
+                                        if ip.is_empty() {
+                                            continue;
+                                        }
+                                        let pkt = slab_pool.copy_slice(ip);
+                                        handle_egress_packet(&pipe, &mut cached_gen, &mut route_cache, pkt);
+                                        burst += 1;
+                                    }
+                                    Framing::VirtioNetV1 => {
+                                        decode_virtio_frame_with_pool(raw, &mut slab_pool, &mut |pkt| {
+                                            handle_egress_packet(
+                                                &pipe,
+                                                &mut cached_gen,
+                                                &mut route_cache,
+                                                pkt,
+                                            );
+                                        });
+                                        burst += 1;
+                                    }
                                 }
-                                if slab.capacity() < ip.len() {
-                                    slab = BytesMut::with_capacity(READ_SLAB_LEN);
-                                }
-                                slab.extend_from_slice(ip);
-                                let pkt = slab.split().freeze();
-                                handle_egress_packet(&pipe, &mut cached_gen, &mut route_cache, pkt);
-                                burst += 1;
                             }
                         }
                     }
@@ -344,14 +370,40 @@ fn handle_egress_packet(
     }
 
     if let Some(entry) = route_cache.get(&dst_ip) {
-        if entry.conn.close_reason().is_none() {
-            let len = u64::try_from(packet.len()).unwrap_or(0);
-            if entry.conn.send_datagram(packet).is_ok() {
+        let len = u64::try_from(packet.len()).unwrap_or(0);
+        match entry.conn.send_datagram(packet) {
+            Ok(()) => {
                 entry.tx_bytes.fetch_add(len, Ordering::Relaxed);
+                return;
             }
-            return;
+            Err(SendDatagramError::ConnectionLost(_)) => {
+                route_cache.remove(&dst_ip);
+                // Connection closed before `spawn_peer_reader` bumped `route_gen`; clear stale
+                // handle and trigger lazy reconnect without taking `close_reason()` on the hot path.
+                let mut guard = pipe
+                    .peers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(peer_key) = longest_prefix_peer(&guard, dst_ip) {
+                    if let Some(peer) = guard.get_mut(&peer_key)
+                        && peer
+                            .connection
+                            .as_ref()
+                            .is_some_and(|c| c.close_reason().is_some())
+                    {
+                        peer.connection = None;
+                        pipe.bump_route_gen();
+                    }
+                    ensure_connecting(pipe, peer_key, &mut guard);
+                }
+                return;
+            }
+            Err(
+                SendDatagramError::TooLarge
+                | SendDatagramError::Disabled
+                | SendDatagramError::UnsupportedByPeer,
+            ) => return,
         }
-        route_cache.remove(&dst_ip);
     }
 
     let action = {
@@ -559,6 +611,62 @@ fn install_connection(pipe: &SharedPipeline, peer_key: WgPublicKey, conn: Connec
     rearm_keepalive(&pipe.runtime, peer);
 }
 
+/// Non-blocking single-poll drain of an already-queued QUIC datagram for GRO batching.
+fn try_read_datagram_now(conn: &Connection) -> Option<Result<Bytes, ConnectionError>> {
+    let mut fut = std::pin::pin!(conn.read_datagram());
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(res) => Some(res),
+        Poll::Pending => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal ingress validation helper avoids per-packet wrapper allocation"
+)]
+fn validate_ingress_datagram(
+    reader_pipe: &SharedPipeline,
+    peer_key: WgPublicKey,
+    pending_roam_flag: &AtomicBool,
+    rx_counter: &AtomicU64,
+    allowed_snapshot: &RwLock<Arc<[IpNet]>>,
+    allowed_gen: &AtomicU64,
+    local_allowed_gen: &mut u64,
+    local_allowed: &mut Arc<[IpNet]>,
+    datagram: &[u8],
+) -> bool {
+    if pending_roam_flag.load(Ordering::Acquire) {
+        let outcome = reader_pipe
+            .mux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .confirm_authenticated_rx(peer_key);
+        if let Some(roamed) = outcome.promoted {
+            reader_pipe.emit_peer_authenticated(roamed);
+        }
+    }
+
+    let Some((src_ip, _dst_ip)) = parse_ip_endpoints(datagram) else {
+        return false;
+    };
+    let current_allowed_gen = allowed_gen.load(Ordering::Acquire);
+    if current_allowed_gen != *local_allowed_gen {
+        *local_allowed = Arc::clone(
+            &allowed_snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        *local_allowed_gen = current_allowed_gen;
+    }
+    if !local_allowed.iter().any(|net| net.contains(src_ip)) {
+        return false;
+    }
+    let len = u64::try_from(datagram.len()).unwrap_or(0);
+    rx_counter.fetch_add(len, Ordering::Relaxed);
+    true
+}
+
 fn spawn_peer_reader(
     reader_pipe: SharedPipeline,
     peer_key: WgPublicKey,
@@ -578,36 +686,70 @@ fn spawn_peer_reader(
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
 
-        while let Ok(datagram) = conn_for_reader.read_datagram().await {
-            if pending_roam_flag.load(Ordering::Acquire) {
-                let outcome = reader_pipe
-                    .mux
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .confirm_authenticated_rx(peer_key);
-                if let Some(roamed) = outcome.promoted {
-                    reader_pipe.emit_peer_authenticated(roamed);
+        if reader_pipe.sink.is_virtio_net_v1() {
+            let mut gro = GroCoalescer::new();
+            let mut closed = false;
+            while let Ok(first) = conn_for_reader.read_datagram().await {
+                if validate_ingress_datagram(
+                    &reader_pipe,
+                    peer_key,
+                    &pending_roam_flag,
+                    &rx_counter,
+                    &allowed_snapshot,
+                    &allowed_gen,
+                    &mut local_allowed_gen,
+                    &mut local_allowed,
+                    &first,
+                ) {
+                    gro.push(&first, &mut |frame| reader_pipe.sink.write_virtio_frame(frame));
+                }
+                for _ in 1..INGRESS_GRO_BATCH_LIMIT {
+                    match try_read_datagram_now(&conn_for_reader) {
+                        Some(Ok(datagram)) => {
+                            if validate_ingress_datagram(
+                                &reader_pipe,
+                                peer_key,
+                                &pending_roam_flag,
+                                &rx_counter,
+                                &allowed_snapshot,
+                                &allowed_gen,
+                                &mut local_allowed_gen,
+                                &mut local_allowed,
+                                &datagram,
+                            ) {
+                                gro.push(&datagram, &mut |frame| {
+                                    reader_pipe.sink.write_virtio_frame(frame);
+                                });
+                            }
+                        }
+                        Some(Err(_)) => {
+                            closed = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                gro.flush_all(&mut |frame| reader_pipe.sink.write_virtio_frame(frame));
+                if closed {
+                    break;
                 }
             }
-
-            let Some((src_ip, _dst_ip)) = parse_ip_endpoints(&datagram) else {
-                continue;
-            };
-            let current_allowed_gen = allowed_gen.load(Ordering::Acquire);
-            if current_allowed_gen != local_allowed_gen {
-                local_allowed = Arc::clone(
-                    &allowed_snapshot
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                local_allowed_gen = current_allowed_gen;
+        } else {
+            while let Ok(datagram) = conn_for_reader.read_datagram().await {
+                if validate_ingress_datagram(
+                    &reader_pipe,
+                    peer_key,
+                    &pending_roam_flag,
+                    &rx_counter,
+                    &allowed_snapshot,
+                    &allowed_gen,
+                    &mut local_allowed_gen,
+                    &mut local_allowed,
+                    &datagram,
+                ) {
+                    reader_pipe.sink.write_ip(datagram);
+                }
             }
-            if !local_allowed.iter().any(|net| net.contains(src_ip)) {
-                continue;
-            }
-            let len = u64::try_from(datagram.len()).unwrap_or(0);
-            rx_counter.fetch_add(len, Ordering::Relaxed);
-            reader_pipe.sink.write_ip(datagram);
         }
         let mut g = reader_pipe
             .peers

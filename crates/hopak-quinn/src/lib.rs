@@ -27,6 +27,7 @@ pub mod defense;
 mod error;
 mod mux;
 mod settings;
+mod slab;
 pub mod tun;
 mod verify;
 
@@ -43,4 +44,7 @@ pub use settings::{
     BackendKind, CaSecretSeed, CertMode, CongestionKind, DEFAULT_QUIC_PORT, OwnerCaMaterial, PqKem, PqSig,
     QuicSpkiCommit, QuinnSettings, SECRET_LEN, SupportedProtocols,
 };
-pub use tun::{Framing, PacketTap, TunOpener, parse_ip_endpoints, utun_header};
+pub use tun::{
+    Framing, GroCoalescer, PacketTap, TunOpener, VIRTIO_NET_HDR_LEN, VirtioNetHdr, parse_ip_endpoints,
+    utun_header,
+};

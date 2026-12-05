@@ -1,5 +1,9 @@
-//! Safe packet I/O side of `hopak-quinn`: OS tunnel descriptors (`Plain` Linux TUN and `Utun` Darwin
-//! framing) via `tokio::net::unix::pipe::Receiver` and in-memory packet taps for tests and Spike S7.
+//! Safe packet I/O side of `hopak-quinn`: OS tunnel descriptors (`Plain` Linux TUN, `Utun` Darwin
+//! framing, and `VirtioNetV1` Linux `IFF_VNET_HDR` GSO/GRO framing) via
+//! `tokio::net::unix::pipe::Receiver` and in-memory packet taps for tests and Spike S7.
+
+mod gro;
+mod virtio;
 
 use std::fs::File;
 use std::io::{self, IoSlice, Write as _};
@@ -11,14 +15,21 @@ use bytes::Bytes;
 use tokio::net::unix::pipe::Receiver as PipeReceiver;
 use tokio::sync::mpsc;
 
+pub use gro::{DEFAULT_MAX_GRO_FLOWS, GRO_MAX_PACKET_LEN, GroCoalescer};
+pub use virtio::{
+    VIRTIO_NET_HDR_F_DATA_VALID, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_ECN,
+    VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP,
+    VIRTIO_NET_HDR_LEN, VirtioNetHdr, decode_virtio_frame, finalize_partial_checksum,
+};
+pub(crate) use virtio::{VIRTIO_READ_BUF_LEN, decode_virtio_frame_with_pool};
+
 /// Darwin `AF_INET` value in `utun` 4-byte headers.
 pub const DARWIN_AF_INET: u8 = 2;
 /// Darwin `AF_INET6` value in `utun` 4-byte headers.
 pub const DARWIN_AF_INET6: u8 = 30;
-/// Maximum packet read slice size (accommodates 1420 MTU + 80 nesting + 4-byte `utun` header).
+/// Maximum packet read slice size for `Plain` and `Utun` framing (accommodates 1420 MTU + 80
+/// nesting + 4-byte `utun` header).
 pub(crate) const READ_BUF_LEN: usize = 4096;
-/// Pre-allocated non-zeroed slab capacity amortizing ~47 TUN reads per heap allocation.
-pub(crate) const READ_SLAB_LEN: usize = 64 * 1024;
 /// Bounded queue depth of an in-memory packet tap.
 pub(crate) const TUN_QUEUE_CAPACITY: usize = 1024;
 
@@ -29,6 +40,9 @@ pub enum Framing {
     Plain,
     /// 4-byte big-endian Darwin address family prefix (`utun` on iOS/macOS).
     Utun,
+    /// Linux 10-byte `virtio_net_hdr` prefix (`IFF_TUN | IFF_NO_PI | IFF_VNET_HDR`) supporting
+    /// pure-Rust TCP GSO segmentation on TUN reads and bounded TCP GRO coalescing on TUN writes.
+    VirtioNetV1,
 }
 
 impl Framing {
@@ -166,6 +180,24 @@ pub(crate) enum PacketSink {
 }
 
 impl PacketSink {
+    pub(crate) const fn is_virtio_net_v1(&self) -> bool {
+        matches!(
+            self,
+            Self::Fd {
+                framing: Framing::VirtioNetV1,
+                ..
+            }
+        )
+    }
+
+    /// Writes a pre-framed `[virtio_net_hdr(10B) || IP packet]` buffer in a single `write()` call.
+    pub(crate) fn write_virtio_frame(&self, frame: &[u8]) {
+        if let Self::Fd { writer, .. } = self {
+            let mut file: &File = writer.as_ref();
+            let _best_effort = file.write(frame);
+        }
+    }
+
     /// Writes a decrypted IP packet without blocking (`DESIGN.md` section 5.5: drop on `WouldBlock`).
     pub(crate) fn write_ip(&self, packet: Bytes) {
         match self {
@@ -184,6 +216,10 @@ impl PacketSink {
                             let _best_effort =
                                 file.write_vectored(&[IoSlice::new(&hdr), IoSlice::new(&packet)]);
                         }
+                    }
+                    Framing::VirtioNetV1 => {
+                        let hdr = [0_u8; VIRTIO_NET_HDR_LEN];
+                        let _best_effort = file.write_vectored(&[IoSlice::new(&hdr), IoSlice::new(&packet)]);
                     }
                 }
             }
