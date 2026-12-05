@@ -22,12 +22,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 use common::{BOX, HUB, KIOSK, NEWBOX, STOCK, Scene, T0, tunnel};
+use hopak_core::defense::{BanKey, DefenseMode};
 use hopak_core::{DeviceId, IpNet};
 use hopak_host::{
-    AddressChange, AgentForwarding, DEFAULT_PIN_TTL, ExitTableChange, FilterParams, Flag, FlagChange,
-    ForwardFlag, HostError, HostState, IfName, LinkMonitor, LinuxHost, NftTable, PINNED_SET, Proc,
-    RouteChange, SysctlError, UplinkChange, UplinkFault, doctor, exit_table_text, read_exit_table,
-    read_nft_table,
+    AddressChange, AgentForwarding, BanHandle, DEFAULT_GW_QUIC_PORT, DEFAULT_GW_WG_PORT, DEFAULT_PIN_TTL,
+    DEFAULT_QUIC_PORT, DefenseFilterConfig, ExitTableChange, FLOOD_PORTS_SET, FilterParams, Flag, FlagChange,
+    ForwardFlag, HostError, HostState, IfName, KNOWN_PEER_EP_V4_SET, KNOWN_PEER_EP_V6_SET, KernelSupport,
+    LinkMonitor, LinuxHost, NfSetKey, NflogError, NflogKind, NflogReader, NftTable, PINNED_SET, Proc,
+    RouteChange, SysctlError, UDP_BAN_V4_SET, UDP_BAN_V6_NET_SET, UDP_BAN_V6_SET, UplinkChange, UplinkFault,
+    doctor, exit_table_text, read_defense_host, read_exit_table, read_nft_table,
 };
 use hopak_proto::Roles;
 
@@ -3665,4 +3668,530 @@ fn link_monitor_yields_deduplicated_local_net_and_ignores_hopak_and_own_routes()
         drop(monitor);
         task.abort();
     });
+}
+
+fn defense_hub_state(cfg: &DefenseFilterConfig) -> HostState {
+    let netmap = Scene::home().with_invite().netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    let params = FilterParams::default()
+        .with_quic_port(DEFAULT_QUIC_PORT)
+        .with_gw_wg_port(DEFAULT_GW_WG_PORT)
+        .with_gw_quic_port(DEFAULT_GW_QUIC_PORT);
+    HostState::from_netmap_with_defense(&netmap, params, Some(cfg))
+}
+
+/// Sends `count` UDP datagrams of `payload` from `src` inside `sender_ns` to `dst`.
+fn send_udp_from(
+    sender_ns: &[String],
+    family: &str,
+    src: (&str, u16),
+    dst: (&str, u16),
+    payload: &str,
+    count: usize,
+) {
+    const PY: &str = concat!(
+        "import socket, sys; ",
+        "fam = socket.AF_INET6 if sys.argv[1] == '6' else socket.AF_INET; ",
+        "s = socket.socket(fam, socket.SOCK_DGRAM); ",
+        "s.bind((sys.argv[2], int(sys.argv[3]))); ",
+        "data = sys.argv[6].encode(); ",
+        "[s.sendto(data, (sys.argv[4], int(sys.argv[5]))) for _ in range(int(sys.argv[7]))]"
+    );
+    let sport = src.1.to_string();
+    let dport = dst.1.to_string();
+    let cnt = count.to_string();
+    sh_in(
+        sender_ns,
+        &[
+            "python3", "-c", PY, family, src.0, &sport, dst.0, &dport, payload, &cnt,
+        ],
+    );
+}
+
+/// Sets up a `wan0 <-> pwan0` veth pair between the hub namespace and a child sender namespace.
+fn setup_defense_veth(children: &mut Children, hub_addrs: &[&str], peer_addrs: &[&str]) -> Vec<String> {
+    let (peer_pid, peer_ns) = other_namespace(children);
+    sh(&[
+        "ip", "link", "add", "wan0", "type", "veth", "peer", "name", "pwan0", "netns", &peer_pid,
+    ]);
+    sh(&["ip", "link", "set", "lo", "up"]);
+    sh(&["ip", "link", "set", "wan0", "up"]);
+    for &addr in hub_addrs {
+        let mut args = vec!["ip", "address", "add", addr, "dev", "wan0"];
+        if addr.contains(':') {
+            args.push("nodad");
+        }
+        sh(&args);
+    }
+    sh_in(&peer_ns, &["ip", "link", "set", "lo", "up"]);
+    sh_in(&peer_ns, &["ip", "link", "set", "pwan0", "up"]);
+    for &addr in peer_addrs {
+        let mut args = vec!["ip", "address", "add", addr, "dev", "pwan0"];
+        if addr.contains(':') {
+            args.push("nodad");
+        }
+        sh_in(&peer_ns, &args);
+    }
+    peer_ns
+}
+
+/// Full dual-backend defense ruleset loads cleanly, `BanHandle` round-trips all 5 `NfSetKey` variants
+/// (including 8-byte IPv4+port and 20-byte IPv6+port concat keys verified via `nft list set`), and
+/// `NFT_MSG_GETOBJ` reads named counters with zero forks (§3.2, §5.1).
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn defense_ruleset_loads_ban_handle_concat_keys_and_counter_getobj() {
+    scratch_namespace();
+    create_links();
+    let nft = hopak_host::Nft::default();
+    let cfg = DefenseFilterConfig {
+        mode: DefenseMode::Enforce,
+        notrack_ports: vec![51_820, 51_821, 51_822, 51_823],
+        allow_lan: false,
+        ..DefenseFilterConfig::default()
+    };
+    let state = defense_hub_state(&cfg);
+
+    block_on(async {
+        let (mut host, connection) = LinuxHost::connect(nft.clone()).unwrap();
+        let task = tokio::spawn(connection);
+        host.apply(&state).await.unwrap();
+
+        let probe = read_defense_host(&nft).await.unwrap();
+        assert_eq!(probe.raw_chains, NftTable::Present);
+        assert_eq!(probe.fib_inet, KernelSupport::Supported);
+
+        let mut ban = BanHandle::open().unwrap();
+        let ttl = std::time::Duration::from_secs(60);
+
+        let v4: std::net::Ipv4Addr = "198.51.100.11".parse().unwrap();
+        let v6: std::net::Ipv6Addr = "2001:db8:cafe:1::11".parse().unwrap();
+        let v4_ep: std::net::Ipv4Addr = "198.51.100.22".parse().unwrap();
+        let v6_ep: std::net::Ipv6Addr = "2001:db8:cafe:1::22".parse().unwrap();
+
+        ban.upsert_elements(UDP_BAN_V4_SET, &[NfSetKey::Ipv4(v4)], ttl)
+            .await
+            .unwrap();
+        ban.upsert_elements(UDP_BAN_V6_SET, &[NfSetKey::Ipv6(v6)], ttl)
+            .await
+            .unwrap();
+        ban.upsert_elements(KNOWN_PEER_EP_V4_SET, &[NfSetKey::Ipv4Port(v4_ep, 41_928)], ttl)
+            .await
+            .unwrap();
+        ban.upsert_elements(KNOWN_PEER_EP_V6_SET, &[NfSetKey::Ipv6Port(v6_ep, 41_929)], ttl)
+            .await
+            .unwrap();
+        ban.upsert_elements(FLOOD_PORTS_SET, &[NfSetKey::Port(51_821)], ttl)
+            .await
+            .unwrap();
+
+        // Verify exact kernel representation via `nft list set` (proving 8 B and 20 B concat alignment).
+        let ban4 = nft.list_set(UDP_BAN_V4_SET).await.unwrap().unwrap();
+        assert!(ban4.contains("198.51.100.11"), "{ban4}");
+        let ban6 = nft.list_set(UDP_BAN_V6_SET).await.unwrap().unwrap();
+        assert!(ban6.contains("2001:db8:cafe:1::11"), "{ban6}");
+        let ep4 = nft.list_set(KNOWN_PEER_EP_V4_SET).await.unwrap().unwrap();
+        assert!(ep4.contains("198.51.100.22 . 41928"), "{ep4}");
+        let ep6 = nft.list_set(KNOWN_PEER_EP_V6_SET).await.unwrap().unwrap();
+        assert!(ep6.contains("2001:db8:cafe:1::22 . 41929"), "{ep6}");
+        let flood = nft.list_set(FLOOD_PORTS_SET).await.unwrap().unwrap();
+        assert!(flood.contains("51821"), "{flood}");
+
+        // Idempotent double-delete clears all 5 keys without error.
+        for (set, key) in [
+            (UDP_BAN_V4_SET, NfSetKey::Ipv4(v4)),
+            (UDP_BAN_V6_SET, NfSetKey::Ipv6(v6)),
+            (KNOWN_PEER_EP_V4_SET, NfSetKey::Ipv4Port(v4_ep, 41_928)),
+            (KNOWN_PEER_EP_V6_SET, NfSetKey::Ipv6Port(v6_ep, 41_929)),
+            (FLOOD_PORTS_SET, NfSetKey::Port(51_821)),
+        ] {
+            ban.delete_elements(set, &[key]).await.unwrap();
+            ban.delete_elements(set, &[key]).await.unwrap();
+        }
+        assert!(
+            !nft.list_set(KNOWN_PEER_EP_V4_SET)
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("198.51.100.22")
+        );
+
+        // Zero-fork `NFT_MSG_GETOBJ` counter reads return present counters and skip missing ones.
+        let counters = ban
+            .read_counters(&[
+                "defense_ban_drop_v4",
+                "defense_flood_drop_51821",
+                "defense_flood_drop_51822",
+                "defense_nonexistent_99999",
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            counters,
+            [
+                ("defense_ban_drop_v4".to_owned(), 0, 0),
+                ("defense_flood_drop_51821".to_owned(), 0, 0),
+                ("defense_flood_drop_51822".to_owned(), 0, 0),
+            ]
+        );
+
+        drop(host);
+        task.abort();
+    });
+}
+
+/// `raw_prerouting` drops IPv4 packets from `@udp_ban_v4` pre-conntrack (incrementing `defense_ban_drop_v4`
+/// readable via `NFT_MSG_GETOBJ`), while an exact `(ip, sport)` in `@known_peer_ep_v4` bypasses cleanly.
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn defense_raw_prerouting_drops_banned_v4_and_known_ep_bypasses() {
+    scratch_namespace();
+    create_links();
+    let mut children = Children::default();
+    let peer_ns = setup_defense_veth(
+        &mut children,
+        &["198.51.100.1/24"],
+        &["198.51.100.50/24", "198.51.100.60/24"],
+    );
+
+    let nft = hopak_host::Nft::default();
+    let cfg = DefenseFilterConfig {
+        mode: DefenseMode::Enforce,
+        notrack_ports: vec![51_822],
+        allow_lan: false,
+        ..DefenseFilterConfig::default()
+    };
+    let state = defense_hub_state(&cfg);
+
+    let sock = std::net::UdpSocket::bind("198.51.100.1:51822").unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(250)))
+        .unwrap();
+
+    block_on(async {
+        let (mut host, connection) = LinuxHost::connect(nft.clone()).unwrap();
+        let task = tokio::spawn(connection);
+        host.apply(&state).await.unwrap();
+
+        let mut ban = BanHandle::open().unwrap();
+        let banned_ip: std::net::Ipv4Addr = "198.51.100.50".parse().unwrap();
+        let known_ip: std::net::Ipv4Addr = "198.51.100.60".parse().unwrap();
+        ban.install_ban(BanKey::V4(banned_ip), std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        ban.upsert_known_peer(
+            std::net::SocketAddr::new(std::net::IpAddr::V4(known_ip), 41_900),
+            std::time::Duration::from_secs(180),
+            Some(std::time::Duration::from_mins(15)),
+        )
+        .await
+        .unwrap();
+
+        // 40-byte payload (> 32 B QUIC minimum) from banned IP must be dropped pre-conntrack.
+        let payload = "0123456789abcdef0123456789abcdef01234567";
+        send_udp_from(
+            &peer_ns,
+            "4",
+            ("198.51.100.50", 40_001),
+            ("198.51.100.1", 51_822),
+            payload,
+            5,
+        );
+        let mut buf = [0_u8; 128];
+        assert!(sock.recv_from(&mut buf).is_err(), "banned IP must be dropped");
+
+        let (pkts, bytes) = ban
+            .read_counter("defense_ban_drop_v4")
+            .await
+            .unwrap()
+            .expect("counter exists");
+        assert_eq!(pkts, 5, "all 5 banned packets counted via NFT_MSG_GETOBJ");
+        assert!(bytes > 0);
+
+        // Known peer exact `(ip, sport)` passes cleanly.
+        send_udp_from(
+            &peer_ns,
+            "4",
+            ("198.51.100.60", 41_900),
+            ("198.51.100.1", 51_822),
+            payload,
+            1,
+        );
+        let (n, from) = sock.recv_from(&mut buf).expect("known peer must pass");
+        assert_eq!(n, payload.len());
+        assert_eq!(from, "198.51.100.60:41900".parse().unwrap());
+
+        drop(host);
+        task.abort();
+    });
+    drop(children);
+}
+
+/// IPv6 `/128` ban isolates a single host without blocking `/64` neighbors, while `/64` ban blocks the
+/// whole prefix EXCEPT an exact `(ip, sport)` endpoint in `@known_peer_ep_v6`.
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn defense_ipv6_slash128_vs_slash64_ban_and_known_peer_ep_bypass() {
+    scratch_namespace();
+    create_links();
+    let mut children = Children::default();
+    let peer_ns = setup_defense_veth(
+        &mut children,
+        &["2001:db8:cafe:1::1/64"],
+        &[
+            "2001:db8:cafe:1::10/64",
+            "2001:db8:cafe:1::20/64",
+            "2001:db8:cafe:1::99/64",
+        ],
+    );
+    let nft = hopak_host::Nft::default();
+    let cfg = DefenseFilterConfig {
+        mode: DefenseMode::Enforce,
+        notrack_ports: vec![51_822],
+        allow_lan: false,
+        ..DefenseFilterConfig::default()
+    };
+    let state = defense_hub_state(&cfg);
+    let sock = std::net::UdpSocket::bind("[2001:db8:cafe:1::1]:51822").unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(250)))
+        .unwrap();
+
+    block_on(async {
+        let (mut host, connection) = LinuxHost::connect(nft.clone()).unwrap();
+        let task = tokio::spawn(connection);
+        host.apply(&state).await.unwrap();
+        let mut ban = BanHandle::open().unwrap();
+        let host_bad: std::net::Ipv6Addr = "2001:db8:cafe:1::10".parse().unwrap();
+        let known_peer: std::net::Ipv6Addr = "2001:db8:cafe:1::99".parse().unwrap();
+        let dst = ("2001:db8:cafe:1::1", 51_822);
+        let payload = "0123456789abcdef0123456789abcdef01234567";
+        let mut buf = [0_u8; 128];
+
+        // 1. `/128` ban on `::10` drops `::10` while neighbor `::20` passes cleanly.
+        ban.install_ban(BanKey::V6(host_bad), std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        send_udp_from(&peer_ns, "6", ("2001:db8:cafe:1::10", 40_010), dst, payload, 2);
+        assert!(sock.recv_from(&mut buf).is_err(), "/128 banned host must drop");
+        assert_eq!(
+            ban.read_counter("defense_ban_drop_v6").await.unwrap().unwrap().0,
+            2
+        );
+        send_udp_from(&peer_ns, "6", ("2001:db8:cafe:1::20", 40_020), dst, payload, 1);
+        let (_, from) = sock
+            .recv_from(&mut buf)
+            .expect("/64 neighbor must pass under /128 ban");
+        assert_eq!(from, "[2001:db8:cafe:1::20]:40020".parse().unwrap());
+
+        // 2. `/64` ban drops `::20`, while `(::99, 41999)` in `@known_peer_ep_v6` still bypasses.
+        ban.install_ban(BanKey::v6_net(host_bad), std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        ban.upsert_known_peer(
+            std::net::SocketAddr::new(std::net::IpAddr::V6(known_peer), 41_999),
+            std::time::Duration::from_secs(180),
+            None,
+        )
+        .await
+        .unwrap();
+        send_udp_from(&peer_ns, "6", ("2001:db8:cafe:1::20", 40_020), dst, payload, 3);
+        assert!(sock.recv_from(&mut buf).is_err(), "/64 banned neighbor must drop");
+        assert_eq!(
+            ban.read_counter("defense_ban_drop_v6_net")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            3
+        );
+        send_udp_from(&peer_ns, "6", ("2001:db8:cafe:1::99", 41_999), dst, payload, 1);
+        let (_, from) = sock
+            .recv_from(&mut buf)
+            .expect("known peer endpoint inside banned /64 must still pass");
+        assert_eq!(from, "[2001:db8:cafe:1::99]:41999".parse().unwrap());
+
+        drop(host);
+        task.abort();
+    });
+    drop(children);
+}
+
+/// Non-destructive `#32` reloads preserve `@pinned` and all live defense dynamic sets even when policy
+/// and `initial_ban_ttl_s` change (`60 -> 120`, zero `EEXIST`), and switching to `Off` after a simulated
+/// restart cleanly tears down `raw_prerouting`/`raw_output` and defense sets while preserving `@pinned`.
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn defense_reload_preserves_dynamic_sets_and_off_tears_down_cleanly() {
+    scratch_namespace();
+    create_links();
+    let nft = hopak_host::Nft::default();
+    let state1 = defense_hub_state(&DefenseFilterConfig {
+        mode: DefenseMode::Enforce,
+        initial_ban_ttl_s: 60,
+        ..DefenseFilterConfig::default()
+    });
+    let netmap2 = Scene::home()
+        .with_policy("version = 1\n[[allow]]\nsrc = [\"kind:node\"]\ndst = [\"*\"]\nports = [\"tcp/22\"]\n")
+        .netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    let params = FilterParams::default()
+        .with_quic_port(DEFAULT_QUIC_PORT)
+        .with_gw_wg_port(DEFAULT_GW_WG_PORT)
+        .with_gw_quic_port(DEFAULT_GW_QUIC_PORT);
+    let cfg120 = DefenseFilterConfig {
+        mode: DefenseMode::Enforce,
+        initial_ban_ttl_s: 120,
+        ..DefenseFilterConfig::default()
+    };
+    let state2 = HostState::from_netmap_with_defense(&netmap2, params, Some(&cfg120));
+    let state_off = HostState::from_netmap(&netmap2, params);
+
+    block_on(async {
+        let (mut host, connection) = LinuxHost::connect(nft.clone()).unwrap();
+        let task = tokio::spawn(connection);
+        host.apply(&state1).await.unwrap();
+        host.pin_add(
+            "fd63:dcd:2966:1002::3".parse().unwrap(),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let mut ban = BanHandle::open().unwrap();
+        ban.install_ban(
+            BanKey::V4("198.51.100.88".parse().unwrap()),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        ban.install_ban(
+            BanKey::v6_net("2001:db8:dead:beef::".parse().unwrap()),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        ban.upsert_known_peer(
+            "203.0.113.15:44000".parse().unwrap(),
+            std::time::Duration::from_secs(180),
+            None,
+        )
+        .await
+        .unwrap();
+        ban.set_flood_port(51_821, std::time::Duration::from_secs(120))
+            .await
+            .unwrap();
+
+        // Reload with new policy + `initial_ban_ttl_s = 120`: zero EEXIST and every live element survives.
+        assert!(host.apply(&state2).await.unwrap().filter_replaced);
+        for (set, needle) in [
+            (PINNED_SET, "fd63:dcd:2966:1002::3"),
+            (UDP_BAN_V4_SET, "198.51.100.88"),
+            (UDP_BAN_V6_NET_SET, "2001:db8:dead:beef::"),
+            (KNOWN_PEER_EP_V4_SET, "203.0.113.15 . 44000"),
+            (FLOOD_PORTS_SET, "51821"),
+        ] {
+            let text = nft.list_set(set).await.unwrap().unwrap();
+            assert!(text.contains(needle), "missing {needle} in @{set}:\n{text}");
+        }
+        drop(host);
+        task.abort();
+
+        // Simulated restart with `defense = off`: atomic teardown removes defense objects, keeps `@pinned`.
+        let (mut restarted, connection2) = LinuxHost::connect(nft.clone()).unwrap();
+        let task2 = tokio::spawn(connection2);
+        restarted.apply(&state_off).await.unwrap();
+        let listed = nft.list_table().await.unwrap().unwrap();
+        for gone in [
+            "chain raw_prerouting",
+            "chain raw_output",
+            "set udp_ban_v4",
+            "counter defense_ban_drop_v4",
+        ] {
+            assert!(!listed.contains(gone), "leftover {gone}:\n{listed}");
+        }
+        assert!(
+            nft.list_set(PINNED_SET)
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("fd63:dcd:2966:1002::3"),
+            "@pinned must survive enforce -> off teardown"
+        );
+        drop(restarted);
+        task2.abort();
+    });
+}
+
+/// Garbage non-WireGuard UDP flood to port `51821` trips `@udp_strict_v4` -> kernel auto-ban into
+/// `@udp_ban_v4` (`defense_autoban_v4` > 0 via `NFT_MSG_GETOBJ`), and delivers an `AutobanV4` event over
+/// `NflogReader` group 88 when `nfnetlink_log` is available.
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn defense_wg_garbage_auto_bans_and_nflog_reader_delivers_event() {
+    scratch_namespace();
+    create_links();
+    let mut children = Children::default();
+    let peer_ns = setup_defense_veth(&mut children, &["198.51.100.1/24"], &["198.51.100.77/24"]);
+
+    let nft = hopak_host::Nft::default();
+    let cfg = DefenseFilterConfig {
+        mode: DefenseMode::Enforce,
+        notrack_ports: vec![51_821],
+        allow_lan: false,
+        ..DefenseFilterConfig::default()
+    };
+    let state = defense_hub_state(&cfg);
+
+    block_on(async {
+        let (mut host, connection) = LinuxHost::connect(nft.clone()).unwrap();
+        let task = tokio::spawn(connection);
+        host.apply(&state).await.unwrap();
+
+        let mut nflog = match NflogReader::bind_default().await {
+            Ok(reader) => Some(reader),
+            Err(NflogError::Unavailable { .. }) => None,
+            Err(other) => panic!("unexpected nflog bind error: {other}"),
+        };
+
+        // Send 20 garbage non-WG packets (> burst 12 on @udp_strict_v4).
+        send_udp_from(
+            &peer_ns,
+            "4",
+            ("198.51.100.77", 55_123),
+            ("198.51.100.1", 51_821),
+            "garbage",
+            20,
+        );
+
+        let ban4 = nft.list_set(UDP_BAN_V4_SET).await.unwrap().unwrap();
+        assert!(
+            ban4.contains("198.51.100.77"),
+            "source must be auto-banned:\n{ban4}"
+        );
+
+        let mut ban = BanHandle::open().unwrap();
+        let (autoban_pkts, _) = ban.read_counter("defense_autoban_v4").await.unwrap().unwrap();
+        assert!(
+            autoban_pkts >= 1,
+            "expected autoban counter >= 1, got {autoban_pkts}"
+        );
+
+        if host.nflog_available() == Some(true)
+            && let Some(reader) = nflog.as_mut()
+        {
+            let events = tokio::time::timeout(std::time::Duration::from_secs(2), reader.recv_batch())
+                .await
+                .expect("nflog event delivered within 2s")
+                .unwrap();
+            assert!(
+                events.iter().any(|ev| {
+                    ev.kind == NflogKind::AutobanV4
+                        && !ev.monitor
+                        && ev.src_ip == std::net::IpAddr::V4("198.51.100.77".parse().unwrap())
+                        && ev.dst_port == 51_821
+                }),
+                "expected AutobanV4 event for 198.51.100.77:51821, got {events:?}"
+            );
+        }
+
+        drop(host);
+        task.abort();
+    });
+    drop(children);
 }

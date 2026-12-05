@@ -14,8 +14,12 @@ use std::time::Duration;
 use hopak_core::DeviceId;
 use tokio::process::Command;
 
-use crate::doctor::{Flag, ForwardChains, ForwardingFlags, InterfaceForwarding, NftTable, UfwStatus};
+use crate::doctor::{
+    DefenseHost, Flag, ForwardChains, ForwardingFlags, InterfaceForwarding, KernelSupport, NftTable,
+    UfwStatus,
+};
 use crate::error::{NftError, ProbeError};
+use crate::nflog::{NFLOG_GROUP, NFLOG_SNAPLEN};
 use crate::nft::Nft;
 use crate::uplink::{EXIT_TABLE, IfName};
 
@@ -326,6 +330,70 @@ pub async fn read_forward_chains(nft: &Nft) -> Result<ForwardChains, NftError> {
 /// The errors of running `nft` other than a refusal for lack of privilege.
 pub async fn read_nft_table(nft: &Nft) -> Result<NftTable, NftError> {
     presence(nft.list_table().await)
+}
+
+/// Probes table `inet hopak` defense chains and kernel `nft_fib_inet` / `nfnetlink_log` support using
+/// read-only `nft list table` and dry-run `nft -c -f -` checks (`designs/udp-port-defense-firewall.md` §3.3).
+///
+/// # Errors
+///
+/// Unexpected `nft` execution errors other than missing privilege, missing binary, or kernel refusal of
+/// the probed expression.
+pub async fn read_defense_host(nft: &Nft) -> Result<DefenseHost, NftError> {
+    let raw_chains = match nft.list_table().await {
+        Ok(Some(text)) => {
+            if text.contains("chain raw_prerouting {") && text.contains("chain raw_output {") {
+                NftTable::Present
+            } else {
+                NftTable::Absent
+            }
+        }
+        Ok(None) => NftTable::Absent,
+        Err(NftError::Permission { .. }) => NftTable::Unreadable,
+        Err(NftError::Spawn { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            NftTable::NotInstalled
+        }
+        Err(error) => return Err(error),
+    };
+
+    let fib_script = "\
+table inet hopak_probe_fib {
+\tchain test {
+\t\ttype filter hook prerouting priority raw; policy accept;
+\t\tfib daddr type local accept
+\t}
+}
+";
+    let nflog_script = format!(
+        "\
+table inet hopak_probe_nflog {{
+\tchain test {{
+\t\ttype filter hook prerouting priority raw; policy accept;
+\t\tlog prefix \"hpk:probe \" group {NFLOG_GROUP} snaplen {NFLOG_SNAPLEN}
+\t}}
+}}
+"
+    );
+
+    let fib_inet = probe_kernel_expr(nft, fib_script).await?;
+    let nflog = probe_kernel_expr(nft, &nflog_script).await?;
+    Ok(DefenseHost {
+        raw_chains,
+        fib_inet,
+        nflog,
+    })
+}
+
+async fn probe_kernel_expr(nft: &Nft, script: &str) -> Result<KernelSupport, NftError> {
+    match nft.check_text(script).await {
+        Ok(()) => Ok(KernelSupport::Supported),
+        Err(NftError::Failed { .. }) => Ok(KernelSupport::Unsupported),
+        Err(NftError::Permission { .. }) => Ok(KernelSupport::Unreadable),
+        Err(NftError::Spawn { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(KernelSupport::NotInstalled)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// What a listing of a table says of its presence.

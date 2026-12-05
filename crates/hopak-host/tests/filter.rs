@@ -19,8 +19,12 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use common::{BOX, GW2, HUB, KIOSK, NEWBOX, STOCK, Scene, T0, TABLET, VPS, node, tunnel};
+use hopak_core::defense::DefenseMode;
 use hopak_core::{DeviceId, IpNet};
-use hopak_host::{BootstrapHost, FilterParams, HostState};
+use hopak_host::{
+    BootstrapHost, DEFAULT_GW_QUIC_PORT, DEFAULT_GW_WG_PORT, DEFAULT_QUIC_PORT, DefenseFilterConfig,
+    FilterParams, HostState,
+};
 use hopak_proto::{MeshId, Ula};
 
 /// A policy with port rules: what nodes and spokes may reach, narrowed.
@@ -1231,5 +1235,285 @@ fn separate_quic_port_extends_nested_tunnel_dport_set_without_touching_default()
     assert!(
         dual.contains("ip6 saddr @pinned udp dport { 51821, 51822 } drop"),
         "{dual}"
+    );
+}
+
+#[test]
+fn defense_off_preserves_non_defense_table_byte_for_byte() {
+    let scene = Scene::home().with_invite();
+    let netmap = scene.netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    let params = FilterParams::default()
+        .with_quic_port(DEFAULT_QUIC_PORT)
+        .with_gw_wg_port(DEFAULT_GW_WG_PORT)
+        .with_gw_quic_port(DEFAULT_GW_QUIC_PORT);
+    let plain = HostState::from_netmap(&netmap, params);
+    let off_cfg = DefenseFilterConfig {
+        mode: DefenseMode::Off,
+        notrack_ports: vec![51_820, 51_821, 51_822, 51_823],
+        ..DefenseFilterConfig::default()
+    };
+    let off = HostState::from_netmap_with_defense(&netmap, params, Some(&off_cfg));
+    assert_eq!(plain.filter(), off.filter());
+    assert!(!plain.has_defense());
+    assert!(!off.has_defense());
+    assert!(!off.filter().as_str().contains("raw_prerouting"));
+}
+
+#[test]
+fn defense_enforce_dual_backend_hub_emits_full_pre_conntrack_ruleset() {
+    let scene = Scene::home().with_invite();
+    let netmap = scene.netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    let params = FilterParams::default()
+        .with_quic_port(DEFAULT_QUIC_PORT)
+        .with_gw_wg_port(DEFAULT_GW_WG_PORT)
+        .with_gw_quic_port(DEFAULT_GW_QUIC_PORT);
+    let cfg = DefenseFilterConfig {
+        mode: DefenseMode::Enforce,
+        notrack_ports: vec![51_820, 51_821, 51_822, 51_823],
+        allow_lan: true,
+        allow_v4: vec![IpNet::new("203.0.113.10".parse().unwrap(), 32).unwrap()],
+        allow_v6: vec![
+            IpNet::new("2001:db8:1::".parse().unwrap(), 49).unwrap(),
+            IpNet::new("2001:db8:1:8000::".parse().unwrap(), 49).unwrap(),
+        ],
+        initial_ban_ttl_s: 120,
+        nflog_available: true,
+    };
+    let state = HostState::from_netmap_with_defense(&netmap, params, Some(&cfg));
+    assert!(state.has_defense());
+    let text = state.filter().as_str();
+
+    // Never deletes table or flushes dynamic sets across reloads.
+    assert!(!text.contains("delete table inet hopak"), "{text}");
+    for dyn_set in [
+        "pinned",
+        "udp_ban_v4",
+        "udp_ban_v6",
+        "udp_ban_v6_net",
+        "known_peer_ep_v4",
+        "known_peer_ep_v6",
+        "known_peer_v4",
+        "known_peer_v6",
+        "flood_ports",
+    ] {
+        assert!(
+            !text.contains(&format!("flush set inet hopak {dyn_set}")),
+            "{dyn_set}"
+        );
+    }
+    // Set-level timeout stays fixed at 60s while per-element timeout uses configured 120s.
+    assert!(
+        text.contains("add set inet hopak udp_ban_v4 { type ipv4_addr; size 4096; flags dynamic, timeout; timeout 60s; }"),
+        "{text}"
+    );
+    assert!(
+        text.contains("add @udp_ban_v4 { ip saddr timeout 120s }"),
+        "{text}"
+    );
+    assert!(
+        text.contains("add @udp_ban_v6_net { ip6 saddr & ffff:ffff:ffff:ffff:: timeout 120s }"),
+        "{text}"
+    );
+
+    // Coalesced allowlists: mesh4 (not 100.64.0.0/10), RFC 1918 (allow_lan = true), and merged v6 siblings.
+    let allow4 = named_set(text, "defense_allow_v4").join(" ");
+    assert!(allow4.contains("100.80.7.0/24"), "{allow4}");
+    assert!(allow4.contains("10.0.0.0/8"), "{allow4}");
+    assert!(allow4.contains("203.0.113.10"), "{allow4}");
+    assert!(!allow4.contains("100.64.0.0/10"), "{allow4}");
+    let allow6 = named_set(text, "defense_allow_v6").join(" ");
+    assert!(allow6.contains("::1"), "{allow6}");
+    assert!(allow6.contains("fe80::/10"), "{allow6}");
+    assert!(
+        allow6.contains("2001:db8:1::/48"),
+        "siblings should coalesce: {allow6}"
+    );
+
+    // Port sets and per-port flood counters cover all 4 active ports.
+    assert!(
+        named_set(text, "defense_all_ports")
+            .join(" ")
+            .contains("{ 51820, 51821, 51822, 51823 }")
+    );
+    assert!(
+        named_set(text, "defense_notrack_ports")
+            .join(" ")
+            .contains("{ 51820, 51821, 51822, 51823 }")
+    );
+    for port in [51_820, 51_821, 51_822, 51_823] {
+        assert!(text.contains(&format!("add counter inet hopak defense_flood_drop_{port}")));
+    }
+
+    // raw_prerouting order: scope -> allow -> known_ep -> known_ip -> ban -> flood -> meters -> accept.
+    let pre = chain(text, "raw_prerouting");
+    let order = [
+        "iifname { \"lo\", \"hpk0\", \"hpk-gw0\" } accept",
+        "meta l4proto != udp accept",
+        "fib daddr type != local accept",
+        "udp dport != @defense_all_ports accept",
+        "ip saddr @defense_allow_v4 goto defense_accept",
+        "ip saddr . udp sport @known_peer_ep_v4 goto defense_accept",
+        "ip saddr @known_peer_v4 goto defense_known_v4",
+        "ip saddr @udp_ban_v4 counter name defense_ban_drop_v4 drop",
+        "ip6 saddr & ffff:ffff:ffff:ffff:: @udp_ban_v6_net counter name defense_ban_drop_v6_net drop",
+        "udp dport 51820 udp dport @flood_ports",
+        "meta nfproto ipv4 udp dport @defense_wg_ports jump defense_wg_v4",
+        "meta nfproto ipv4 udp dport @defense_quic_ports jump defense_quic_v4",
+        "udp dport 51820 limit rate over 500/second",
+    ];
+    let positions: Vec<usize> = order.iter().map(|needle| position(&pre, needle)).collect();
+    assert!(positions.is_sorted(), "{positions:?}\n{}", pre.join("\n"));
+    assert_eq!(pre.last(), Some(&"goto defense_accept"));
+}
+
+#[test]
+fn defense_raw_output_wg_structural_order_and_without_nflog_equivalence() {
+    let scene = Scene::home().with_invite();
+    let netmap = scene.netmap(HUB, &[STOCK, KIOSK], T0 + 60);
+    let params = FilterParams::default()
+        .with_quic_port(DEFAULT_QUIC_PORT)
+        .with_gw_wg_port(DEFAULT_GW_WG_PORT)
+        .with_gw_quic_port(DEFAULT_GW_QUIC_PORT);
+    let cfg = DefenseFilterConfig {
+        mode: DefenseMode::Enforce,
+        notrack_ports: vec![51_820, 51_821, 51_822, 51_823],
+        initial_ban_ttl_s: 120,
+        nflog_available: true,
+        ..DefenseFilterConfig::default()
+    };
+    let state = HostState::from_netmap_with_defense(&netmap, params, Some(&cfg));
+    let text = state.filter().as_str();
+
+    // raw_output fast read-only bypass precedes 10s WG Type-2/4 add rules and never promotes Type 1/3.
+    let raw_out = chain(text, "raw_output");
+    assert!(
+        position(&raw_out, "ip daddr . udp dport @known_peer_ep_v4 accept")
+            < position(
+                &raw_out,
+                "add @known_peer_ep_v4 { ip daddr . udp dport timeout 10s }"
+            )
+    );
+    assert!(
+        !raw_out
+            .iter()
+            .any(|r| r.contains("0x01000000") || r.contains("0x03000000"))
+    );
+    assert!(
+        !raw_out
+            .iter()
+            .any(|r| r.contains("@known_peer_v4") || r.contains("@known_peer_v6"))
+    );
+
+    // Every WG rule checks `udp length` BEFORE `@th,64,32`.
+    for wg_chain in ["defense_wg_v4", "defense_wg_v6", "raw_output"] {
+        for rule in chain(text, wg_chain) {
+            if let Some(th_pos) = rule.find("@th,64,32") {
+                let len_pos = rule
+                    .find("udp length")
+                    .unwrap_or_else(|| panic!("missing udp length before @th,64,32 in {wg_chain}: {rule}"));
+                assert!(len_pos < th_pos, "udp length must precede @th,64,32: {rule}");
+            }
+        }
+    }
+
+    // Stripping nflog produces byte-identical script to rendering with `nflog_available = false`.
+    let no_nflog_cfg = DefenseFilterConfig {
+        nflog_available: false,
+        ..cfg
+    };
+    let rendered_no_nflog = HostState::from_netmap_with_defense(&netmap, params, Some(&no_nflog_cfg));
+    assert_eq!(state.filter().without_nflog(), *rendered_no_nflog.filter());
+    assert!(!rendered_no_nflog.filter().has_nflog());
+}
+
+#[test]
+fn defense_wg_only_and_quic_only_and_non_gateway_scope_ports_and_cleanup_unused_backend() {
+    let scene = Scene::home();
+    // Ordinary node (not a gateway): gw_wg / gw_quic must be ignored.
+    let box_netmap = scene.netmap(BOX, &[], T0 + 60);
+    let wg_params = FilterParams::default()
+        .with_gw_wg_port(DEFAULT_GW_WG_PORT)
+        .with_gw_quic_port(DEFAULT_GW_QUIC_PORT);
+    let cfg = DefenseFilterConfig {
+        allow_lan: false,
+        ..DefenseFilterConfig::default()
+    };
+    let wg_only = HostState::from_netmap_with_defense(&box_netmap, wg_params, Some(&cfg));
+    let wg_text = wg_only.filter().as_str();
+    assert!(
+        named_set(wg_text, "defense_all_ports")
+            .join(" ")
+            .contains("{ 51821 }")
+    );
+    assert!(!wg_text.contains("51820"), "non-gateway must ignore gw_wg");
+    assert!(!wg_text.contains("51823"), "non-gateway must ignore gw_quic");
+    assert!(wg_text.contains("delete chain inet hopak defense_quic_v4"));
+    assert!(wg_text.contains("delete set inet hopak quic_unknown_v4"));
+    assert!(
+        !named_set(wg_text, "defense_allow_v4")
+            .join(" ")
+            .contains("10.0.0.0/8")
+    );
+    // Empty notrack_ports omits `elements =` cleanly.
+    assert!(
+        !named_set(wg_text, "defense_notrack_ports")
+            .join(" ")
+            .contains("elements =")
+    );
+
+    // Pure QUIC mode (wg = 0, quic = Some(51822)): WG helper chains/sets are torn down cleanly.
+    let quic_params = FilterParams::from_ports(8765, 8767, 0).with_quic_port(DEFAULT_QUIC_PORT);
+    let quic_only = HostState::from_netmap_with_defense(&box_netmap, quic_params, Some(&cfg));
+    let quic_text = quic_only.filter().as_str();
+    assert!(
+        named_set(quic_text, "defense_all_ports")
+            .join(" ")
+            .contains("{ 51822 }")
+    );
+    assert!(quic_text.contains("delete chain inet hopak defense_wg_v4"));
+    assert!(quic_text.contains("delete set inet hopak wg_data_v4"));
+    assert!(!quic_text.contains("chain defense_wg_v4 {"));
+    assert!(quic_text.contains("chain defense_quic_v4 {"));
+}
+
+#[test]
+fn defense_monitor_mode_never_drops_and_routes_through_defense_accept_with_mon_prefixes() {
+    let scene = Scene::home();
+    let netmap = scene.netmap(BOX, &[], T0 + 60);
+    let params = FilterParams::default().with_quic_port(DEFAULT_QUIC_PORT);
+    let cfg = DefenseFilterConfig {
+        mode: DefenseMode::Monitor,
+        ..DefenseFilterConfig::default()
+    };
+    let state = HostState::from_netmap_with_defense(&netmap, params, Some(&cfg));
+    let text = state.filter().as_str();
+
+    for defense_chain in [
+        "raw_prerouting",
+        "defense_known_v4",
+        "defense_known_v6",
+        "defense_wg_v4",
+        "defense_wg_v6",
+        "defense_quic_v4",
+        "defense_quic_v6",
+        "defense_autoban_v4",
+        "defense_autoban_v6",
+        "defense_autoban_v6_net",
+        "defense_flood_signal",
+    ] {
+        let rules = chain(text, defense_chain);
+        assert!(
+            !rules.iter().any(|r| r.ends_with(" drop") || *r == "drop"),
+            "Monitor mode must never emit `drop` in {defense_chain}:\n{}",
+            rules.join("\n")
+        );
+    }
+    assert!(text.contains("log prefix \"hpk:mon-ban4 \""));
+    assert!(text.contains("log prefix \"hpk:mon-ban6 \""));
+    assert!(text.contains("log prefix \"hpk:mon-ban6n \""));
+    assert!(text.contains("log prefix \"hpk:mon-flood \""));
+    assert_eq!(
+        chain(text, "defense_flood_signal").last(),
+        Some(&"goto defense_accept")
     );
 }

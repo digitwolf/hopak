@@ -4,10 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
+use hopak_core::defense::NotrackPolicy;
 use hopak_core::path::LocalNet;
 use hopak_core::{DeviceId, IpNet};
 use hopak_proto::{AddressPlan, chain};
@@ -22,14 +23,17 @@ use rtnetlink::packet_route::route::{
 };
 use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 
+use crate::doctor::{UfwStatus, resolve_notrack_ports};
 use crate::error::{EACCES, EEXIST, ENODEV, EPERM, HostError, NetlinkError, NftError, Step};
 use crate::filter::{FilterScript, public_v4_prefixes};
+use crate::filter_defense::defense_teardown_script;
 use crate::forwarding::{FlagChange, Forwarding};
 use crate::monitor::read_local_net;
 use crate::nft::Nft;
+use crate::nft_batch::{DEFAULT_TABLE_NAME, chain_exists};
 use crate::pin::{PinError, PinHandle};
 use crate::plan::{self, InterfaceAddress, RouteSpec};
-use crate::probe::Proc;
+use crate::probe::{Proc, read_ufw_status};
 use crate::state::HostState;
 use crate::uplink::{EXIT_TABLE, IfName, UplinkChange, Uplinks, exit_table_text};
 
@@ -132,6 +136,12 @@ pub struct LinuxHost {
     uplinks: Uplinks,
     /// Lazy `NETLINK_NETFILTER` handle for `@pinned` updates (DESIGN.md section 6.4).
     pin: Option<PinHandle>,
+    /// Whether the currently applied `inet hopak` table carries UDP defense chains (`None` before first
+    /// inspection or after withdrawal/forget, so leftover defense chains from a previous run are torn down).
+    defense_installed: Option<bool>,
+    /// Cached probe of whether `nfnetlink_log` group 88 is accepted by this kernel (`Some(false)` degrades
+    /// cleanly by omitting `log group 88` while keeping enforcement and `NFT_MSG_GETOBJ` counters active).
+    nflog_available: Option<bool>,
 }
 
 impl LinuxHost {
@@ -164,6 +174,8 @@ impl LinuxHost {
             indexes: BTreeMap::new(),
             uplinks: Uplinks::default(),
             pin: None,
+            defense_installed: None,
+            nflog_available: None,
         };
         Ok((host, connection))
     }
@@ -209,6 +221,34 @@ impl LinuxHost {
     #[inline]
     pub fn uplinks(&self) -> &Uplinks {
         &self.uplinks
+    }
+
+    /// Whether the kernel accepted `nfnetlink_log` group 88 on the last defense filter apply (`None`
+    /// before a defense filter with `nflog` has been applied, `Some(false)` when degraded cleanly).
+    #[inline]
+    pub fn nflog_available(&self) -> Option<bool> {
+        self.nflog_available
+    }
+
+    /// Resolves which active outer UDP tunnel ports may safely enter `@defense_notrack_ports` under
+    /// `policy` (`designs/udp-port-defense-firewall.md` §1.5, §3.2).
+    ///
+    /// Under [`NotrackPolicy::Auto`], inspects `ufw status`: if `ufw` is active, only ports with an
+    /// unrestricted allow rule (`ALLOW`/`ALLOW IN` from `Anywhere`) receive `notrack`, preventing
+    /// outbound-initiated replies on NAT-ed hosts from being dropped as `UNTRACKED`. If `ufw` is
+    /// unreadable, fails safe and returns an empty list.
+    pub async fn detect_notrack_ports(policy: NotrackPolicy, active_ports: &[u16]) -> Vec<u16> {
+        match policy {
+            NotrackPolicy::Always | NotrackPolicy::Never => {
+                resolve_notrack_ports(policy, active_ports, &UfwStatus::NotInstalled)
+            }
+            NotrackPolicy::Auto => {
+                let ufw = read_ufw_status(Path::new("ufw"))
+                    .await
+                    .unwrap_or(UfwStatus::Unreadable);
+                resolve_notrack_ports(policy, active_ports, &ufw)
+            }
+        }
     }
 
     /// Brings the host to `state`: the interfaces up, their addresses, the routes of this agent in the main
@@ -324,10 +364,11 @@ impl LinuxHost {
     async fn configure(&mut self, state: &HostState, report: &mut ApplyReport) -> Result<(), HostError> {
         // Whether a table of the agent's is still in force, before anything else: a failure further on must
         // not leave the call trusting a table that `nft flush ruleset` removed (row 97).
-        let filter_first = match &self.filter {
-            None => true,
+        let (filter_first, listed_table) = match &self.filter {
+            None => (true, None),
             Some(_) => match self.nft.list_table().await {
-                Ok(listed) => listed.is_none(),
+                Ok(Some(listed)) => (false, Some(listed)),
+                Ok(None) => (true, None),
                 Err(error) => {
                     // Whether the table is still in force is unknown: the next call writes it first.
                     self.filter = None;
@@ -359,7 +400,8 @@ impl LinuxHost {
             }
         }
         if filter_first {
-            self.replace_filter(state, report).await?;
+            self.replace_filter(state, listed_table.as_deref(), report)
+                .await?;
         }
         let mut indexes = BTreeMap::new();
         for (device, message) in &found {
@@ -382,7 +424,8 @@ impl LinuxHost {
         self.routes(&indexes, &routes, report).await?;
         // A table of ours with another text is in force: it is replaced last, as the order above wants.
         if !filter_first && self.filter.as_ref() != Some(state.filter()) {
-            self.replace_filter(state, report).await?;
+            self.replace_filter(state, listed_table.as_deref(), report)
+                .await?;
         }
         Ok(())
     }
@@ -713,9 +756,87 @@ impl LinuxHost {
     /// is not written again, which would empty the pinned set, but a table that is gone is: `nft flush
     /// ruleset`, which a restart of `nftables.service` runs, removes it, and ufw's `allow in on hpk0` would
     /// then pass everything the table drops.
-    async fn replace_filter(&mut self, state: &HostState, report: &mut ApplyReport) -> Result<(), HostError> {
-        self.nft.apply(state.filter()).await?;
+    ///
+    /// When `state` disables UDP defense (or is a bootstrap state) and the live kernel table holds leftover
+    /// defense chains/sets from an earlier run, a one-shot atomic teardown removes only the defense objects
+    /// before loading the clean table so `@pinned` survives untouched (§3.2 Note 3). When `nfnetlink_log`
+    /// is missing from the kernel (`ENOENT` on `log group 88`), retries without `nflog` lines while keeping
+    /// full kernel enforcement and `NFT_MSG_GETOBJ` counters active (§3.2 Note 5).
+    async fn replace_filter(
+        &mut self,
+        state: &HostState,
+        listed: Option<&str>,
+        report: &mut ApplyReport,
+    ) -> Result<(), HostError> {
+        if !state.has_defense() && self.defense_installed != Some(false) {
+            let owned_listing = if listed.is_some() {
+                None
+            } else {
+                // Check over direct NETLINK_NETFILTER first so non-defense hosts make zero extra `nft`
+                // subprocess calls; only call `nft list table` when a leftover `raw_prerouting` chain
+                // actually exists (e.g. after restarting with `defense = off`).
+                let has_leftover = self.defense_installed == Some(true)
+                    || chain_exists(DEFAULT_TABLE_NAME, "raw_prerouting")
+                        .await
+                        .unwrap_or(false);
+                if has_leftover {
+                    self.nft.list_table().await?
+                } else {
+                    None
+                }
+            };
+            let live = listed.or(owned_listing.as_deref());
+            if let Some(text) = live
+                && let Some(teardown) = defense_teardown_script(text)
+            {
+                self.nft.load(&teardown).await?;
+                tracing::info!(
+                    table = crate::filter::TABLE,
+                    "removed leftover UDP defense chains, sets, and counters"
+                );
+            }
+        }
+
+        if state.has_defense() && state.filter().has_nflog() {
+            if self.nflog_available == Some(false) {
+                let degraded = state.filter().without_nflog();
+                self.nft.apply(&degraded).await?;
+            } else {
+                match self.nft.apply(state.filter()).await {
+                    Ok(()) => {
+                        self.nflog_available = Some(true);
+                    }
+                    Err(NftError::Failed {
+                        program,
+                        status,
+                        stderr,
+                    }) if stderr.contains("No such file or directory") => {
+                        let degraded = state.filter().without_nflog();
+                        if self.nft.apply(&degraded).await.is_ok() {
+                            self.nflog_available = Some(false);
+                            tracing::warn!(
+                                table = crate::filter::TABLE,
+                                "nfnetlink_log unavailable in kernel; UDP defense running without nflog \
+                                 group 88 telemetry (enforcement and NFT_MSG_GETOBJ counters remain active)"
+                            );
+                        } else {
+                            return Err(NftError::Failed {
+                                program,
+                                status,
+                                stderr,
+                            }
+                            .into());
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        } else {
+            self.nft.apply(state.filter()).await?;
+        }
+
         self.filter = Some(state.filter().clone());
+        self.defense_installed = Some(state.has_defense());
         report.filter_replaced = true;
         tracing::info!(table = crate::filter::TABLE, "filter replaced");
         Ok(())
@@ -725,6 +846,8 @@ impl LinuxHost {
     /// not changed: for a driver that learnt the table was changed or removed behind it.
     pub fn forget_filter(&mut self) {
         self.filter = None;
+        self.defense_installed = None;
+        self.nflog_available = None;
     }
 
     /// Pins `addr` in `@pinned` inside table `inet hopak` with timeout `ttl` over `nf_tables` netlink
@@ -836,6 +959,7 @@ impl LinuxHost {
         let mut report = ApplyReport::default();
         // Whatever happens below, the next apply writes its table.
         self.filter = None;
+        self.defense_installed = None;
         if !self.forwarding.is_idle() {
             self.forwarding_step(|forwarding, proc| forwarding.clear(proc, &[]), &mut report)
                 .await;

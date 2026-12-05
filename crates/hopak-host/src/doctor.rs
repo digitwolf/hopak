@@ -14,6 +14,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use hopak_core::DeviceId;
+use hopak_core::defense::{DefenseMode, NotrackPolicy};
 use hopak_proto::Roles;
 use serde_json::Value;
 
@@ -46,6 +47,10 @@ pub enum Check {
     /// A gateway's internet exit: its uplink and the uplink's forwarding flag, table `inet hopak-exit`,
     /// and the firewalls that judge its packets beside ours (DESIGN.md section 9.2, row 138).
     Exit,
+    /// Pre-conntrack outer UDP port defense: `raw_prerouting`/`raw_output` chains, `nft_fib_inet` and
+    /// `nfnetlink_log` kernel support, and `notrack` compatibility with ufw
+    /// (`designs/udp-port-defense-firewall.md` §3.3).
+    Defense,
 }
 
 impl fmt::Display for Check {
@@ -58,6 +63,7 @@ impl fmt::Display for Check {
             Self::Ipv6 => "ipv6",
             Self::LanAddress => "lan address",
             Self::Exit => "exit",
+            Self::Defense => "defense",
         })
     }
 }
@@ -1624,6 +1630,212 @@ fn exit_chains(uplinks: &[IfName], host: &ExitHost, ufw: &UfwStatus) -> Finding 
         ),
     )
     .remedy(remedies.join("; "))
+}
+
+/// Resolves which active outer UDP tunnel ports may safely receive symmetric `notrack` in
+/// `raw_prerouting` (`defense_accept`) and `raw_output` under `policy` and `ufw`
+/// (`designs/udp-port-defense-firewall.md` §1.5, §3.2).
+///
+/// Under [`NotrackPolicy::Auto`], ports are included only when `ufw` is not installed, inactive, or
+/// has an unrestricted allow rule (`ALLOW` / `ALLOW IN` from `Anywhere`) for that UDP port. When `ufw`
+/// is unreadable, returns empty (fail-safe) so outbound-initiated replies on NAT-ed hosts never arrive
+/// as `UNTRACKED` and get dropped by `ufw`'s default-deny input chain.
+pub fn resolve_notrack_ports(policy: NotrackPolicy, active_ports: &[u16], ufw: &UfwStatus) -> Vec<u16> {
+    let ports: BTreeSet<u16> = active_ports.iter().copied().filter(|&p| p != 0).collect();
+    match policy {
+        NotrackPolicy::Never => Vec::new(),
+        NotrackPolicy::Always => ports.into_iter().collect(),
+        NotrackPolicy::Auto => match ufw {
+            UfwStatus::NotInstalled | UfwStatus::Inactive => ports.into_iter().collect(),
+            UfwStatus::Unreadable => Vec::new(),
+            UfwStatus::Active(lines) => ports
+                .into_iter()
+                .filter(|&port| UfwRule::AllowUdp(port).is_in(lines))
+                .collect(),
+        },
+    }
+}
+
+/// Whether the running kernel supports a specific `nftables` expression or subsystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelSupport {
+    /// `nft -c -f -` accepted the expression.
+    Supported,
+    /// `nft -c -f -` refused the expression (module missing or disabled in kernel).
+    Unsupported,
+    /// Could not probe: `nft -c` needs `CAP_NET_ADMIN`.
+    Unreadable,
+    /// There is no `nft` program.
+    NotInstalled,
+}
+
+/// What the agent's configuration asks of Linux UDP port defense
+/// (`designs/udp-port-defense-firewall.md` §3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDefense {
+    /// Configured enforcement posture (`Enforce`, `Monitor`, or `Off`).
+    pub mode: DefenseMode,
+    /// Configured `notrack` policy (`Auto`, `Always`, or `Never`).
+    pub notrack: NotrackPolicy,
+    /// Active outer UDP tunnel ports (`51820`–`51823`).
+    pub active_ports: Vec<u16>,
+}
+
+/// What `doctor` probed on the Linux host for UDP port defense (`crate::read_defense_host`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefenseHost {
+    /// Whether `inet hopak` currently carries both `raw_prerouting` and `raw_output`.
+    pub raw_chains: NftTable,
+    /// Whether the kernel supports `fib daddr type local` (`nft_fib_inet`).
+    pub fib_inet: KernelSupport,
+    /// Whether the kernel supports `log ... group 88` (`nfnetlink_log`).
+    pub nflog: KernelSupport,
+}
+
+/// Judges the host's readiness for pre-conntrack outer UDP port defense
+/// (`designs/udp-port-defense-firewall.md` §3.3):
+/// 1. `raw_prerouting` and `raw_output` present in `inet hopak`,
+/// 2. `nft_fib_inet` (`fib daddr type local`) kernel support,
+/// 3. `nfnetlink_log` group 88 support (warns on degradation; enforcement and `NFT_MSG_GETOBJ`
+///    counters still work),
+/// 4. `notrack = always` safety against an active `ufw` lacking unrestricted port allow rules.
+///
+/// Returns an empty vector when `agent.mode == DefenseMode::Off`.
+pub fn defense(agent: &AgentDefense, host: &DefenseHost, ufw: &UfwStatus) -> Vec<Finding> {
+    if agent.mode == DefenseMode::Off {
+        return Vec::new();
+    }
+    let mut findings = Vec::with_capacity(4);
+
+    findings.push(match host.raw_chains {
+        NftTable::Present => Finding::new(
+            Check::Defense,
+            Status::Ok,
+            format!(
+                "UDP defense raw_prerouting and raw_output chains are in force ({})",
+                agent.mode
+            ),
+        ),
+        NftTable::Absent => Finding::new(
+            Check::Defense,
+            Status::Fail,
+            "UDP defense raw_prerouting/raw_output chains are missing from table inet hopak",
+        )
+        .remedy("restart hopakd so it reloads table inet hopak with UDP defense enabled"),
+        NftTable::Unreadable => Finding::new(
+            Check::Defense,
+            Status::Unknown,
+            "cannot inspect UDP defense chains in table inet hopak",
+        )
+        .remedy("listing table inet hopak needs root"),
+        NftTable::NotInstalled => Finding::new(
+            Check::Defense,
+            Status::Fail,
+            "nft is not installed; UDP defense cannot load raw_prerouting/raw_output",
+        )
+        .remedy("install nftables"),
+    });
+
+    findings.push(match host.fib_inet {
+        KernelSupport::Supported => Finding::new(
+            Check::Defense,
+            Status::Ok,
+            "kernel supports nft_fib_inet (fib daddr type local)",
+        ),
+        KernelSupport::Unsupported => Finding::new(
+            Check::Defense,
+            Status::Fail,
+            "kernel lacks nft_fib_inet (fib daddr type local), required for safe raw_prerouting scoping",
+        )
+        .remedy("enable CONFIG_NFT_FIB_INET / load nft_fib_inet, or set defense = off"),
+        KernelSupport::Unreadable => Finding::new(
+            Check::Defense,
+            Status::Unknown,
+            "cannot probe nft_fib_inet kernel support",
+        )
+        .remedy("probing nftables kernel modules needs root"),
+        KernelSupport::NotInstalled => Finding::new(
+            Check::Defense,
+            Status::Unknown,
+            "cannot probe nft_fib_inet: nft is not installed",
+        ),
+    });
+
+    findings.push(defense_nflog_finding(host.nflog));
+    if let Some(notrack_warning) = defense_notrack_warning(agent, ufw) {
+        findings.push(notrack_warning);
+    }
+
+    findings
+}
+
+fn defense_nflog_finding(nflog: KernelSupport) -> Finding {
+    match nflog {
+        KernelSupport::Supported => Finding::new(
+            Check::Defense,
+            Status::Ok,
+            "kernel supports nfnetlink_log (nflog group 88 telemetry active)",
+        ),
+        KernelSupport::Unsupported => Finding::new(
+            Check::Defense,
+            Status::Warn,
+            "kernel lacks nfnetlink_log: UDP defense runs without nflog group 88 telemetry (kernel drops \
+             and NFT_MSG_GETOBJ Flood Mode counters stay active)",
+        )
+        .remedy("enable CONFIG_NETFILTER_NETLINK_LOG / load nfnetlink_log for repeat-offender escalation"),
+        KernelSupport::Unreadable => Finding::new(
+            Check::Defense,
+            Status::Unknown,
+            "cannot probe nfnetlink_log kernel support",
+        )
+        .remedy("probing nftables kernel modules needs root"),
+        KernelSupport::NotInstalled => Finding::new(
+            Check::Defense,
+            Status::Unknown,
+            "cannot probe nfnetlink_log: nft is not installed",
+        ),
+    }
+}
+
+fn defense_notrack_warning(agent: &AgentDefense, ufw: &UfwStatus) -> Option<Finding> {
+    if agent.notrack != NotrackPolicy::Always {
+        return None;
+    }
+    let UfwStatus::Active(lines) = ufw else {
+        return None;
+    };
+    let unprotected: Vec<u16> = agent
+        .active_ports
+        .iter()
+        .copied()
+        .filter(|&port| port != 0 && !UfwRule::AllowUdp(port).is_in(lines))
+        .collect::<BTreeSet<u16>>()
+        .into_iter()
+        .collect();
+    if unprotected.is_empty() {
+        return None;
+    }
+    let ports_str = unprotected
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cmds = unprotected
+        .iter()
+        .map(|port| format!("sudo ufw allow {port}/udp"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Some(
+        Finding::new(
+            Check::Defense,
+            Status::Warn,
+            format!(
+                "defense_notrack = always while ufw is active without unrestricted allow rules for UDP \
+                 port(s) {ports_str}: outbound-initiated replies may be dropped as UNTRACKED"
+            ),
+        )
+        .remedy(format!("set defense_notrack = auto, or run {cmds}")),
+    )
 }
 
 /// The worst status among findings, `Ok` for none: what `doctor` sums up as green or not.

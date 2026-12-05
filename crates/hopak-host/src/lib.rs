@@ -107,10 +107,13 @@
 pub mod doctor;
 mod error;
 mod filter;
+mod filter_defense;
 mod forwarding;
 mod monitor;
 mod netlink;
+mod nflog;
 mod nft;
+mod nft_batch;
 mod pin;
 mod plan;
 mod probe;
@@ -121,24 +124,33 @@ mod tun;
 mod uplink;
 
 pub use doctor::{
-    AgentForwarding, Check, Finding, Flag, ForwardChains, ForwardingFlags, NftTable, Status, UfwNeeds,
-    UfwRule, UfwStatus,
+    AgentDefense, AgentForwarding, Check, DefenseHost, Finding, Flag, ForwardChains, ForwardingFlags,
+    KernelSupport, NftTable, Status, UfwNeeds, UfwRule, UfwStatus, resolve_notrack_ports,
 };
 pub use error::{HostError, NetlinkError, NftError, ProbeError, ResolvectlError, Step};
 pub use filter::{FilterScript, PINNED_SET, TABLE};
 pub use forwarding::{FlagChange, FlagFault, ForwardFlag, Forwarding, SysctlError};
 pub use monitor::{DEFAULT_MONITOR_DEBOUNCE, LinkMonitor};
 pub use netlink::{AddressChange, ApplyReport, ExitTableChange, LinuxHost, ROUTE_PROTOCOL, RouteChange};
+pub use nflog::{
+    NFLOG_GROUP, NFLOG_SNAPLEN, NflogError, NflogEvent, NflogKind, NflogReader, parse_nflog_packet,
+};
 pub use nft::Nft;
+pub use nft_batch::{
+    BanError, BanHandle, FLOOD_PORTS_SET, KNOWN_PEER_EP_V4_SET, KNOWN_PEER_EP_V6_SET, KNOWN_PEER_V4_SET,
+    KNOWN_PEER_V6_SET, MAX_BAN_BATCH, NfSetKey, UDP_BAN_V4_SET, UDP_BAN_V6_NET_SET, UDP_BAN_V6_SET,
+    flood_drop_counter_name,
+};
 pub use pin::{DEFAULT_PIN_TTL, MAX_PIN_BATCH_ADDRS, PinError, PinHandle};
 pub use plan::InterfaceAddress;
 pub use probe::{
-    Proc, UfwForwardPolicy, read_exit_table, read_forward_chains, read_nft_table, read_ufw_forward_policy,
-    read_ufw_status,
+    Proc, UfwForwardPolicy, read_defense_host, read_exit_table, read_forward_chains, read_nft_table,
+    read_ufw_forward_policy, read_ufw_status,
 };
 pub use resolved::{RESOLVED_RUNTIME_DIR, Resolvectl, server_arg};
 pub use state::{
-    BootstrapHost, DEFAULT_CONTROL_PORT, DEFAULT_SYNC_PORT, DEFAULT_WG_PORT, DNS_PORT, FilterParams,
+    BootstrapHost, DEFAULT_CONTROL_PORT, DEFAULT_GW_QUIC_PORT, DEFAULT_GW_WG_PORT, DEFAULT_INITIAL_BAN_TTL_S,
+    DEFAULT_QUIC_PORT, DEFAULT_SYNC_PORT, DEFAULT_WG_PORT, DNS_PORT, DefenseFilterConfig, FilterParams,
     HostState, LinkState,
 };
 pub use tun::open_linux_tun;

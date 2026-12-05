@@ -64,7 +64,12 @@ impl Nft {
     ///
     /// As [`Self::apply`].
     pub async fn check(&self, script: &FilterScript) -> Result<(), NftError> {
-        self.run(&["-c", "-f", "-"], script.as_str()).await.map(drop)
+        self.check_text(script.as_str()).await
+    }
+
+    /// Checks arbitrary `nft` text without modifying the kernel ruleset: `nft -c -f -`.
+    pub(crate) async fn check_text(&self, text: &str) -> Result<(), NftError> {
+        self.run(&["-c", "-f", "-"], text).await.map(drop)
     }
 
     /// Removes table `inet hopak`, `nft delete table inet hopak`: `true` if it was there, `false` if

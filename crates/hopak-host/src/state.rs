@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
+use hopak_core::defense::DefenseMode;
 use hopak_core::{DeviceId, IpNet, Netmap, Route};
 use hopak_proto::{NodeId, Params, Ula, inband};
 
@@ -11,8 +12,14 @@ use crate::forwarding::ForwardFlag;
 use crate::plan::RouteSpec;
 use crate::uplink::{IfName, MAX_UPLINKS};
 
+/// Default UDP port of a gateway's spoke WireGuard device (`hpk-gw0`, DESIGN.md section 5.3).
+pub const DEFAULT_GW_WG_PORT: u16 = 51_820;
 /// The UDP port of a node's mesh device by default, as a node record states it (DESIGN.md section 8.3).
 pub const DEFAULT_WG_PORT: u16 = 51_821;
+/// Default UDP port of a node's mesh PQC QUIC socket (`hpk0`, `designs/quinn-pqc-backend.md` §2).
+pub const DEFAULT_QUIC_PORT: u16 = 51_822;
+/// Default UDP port of a gateway's spoke PQC QUIC socket (`hpk-gw0`, `designs/quinn-pqc-backend.md` §2).
+pub const DEFAULT_GW_QUIC_PORT: u16 = 51_823;
 /// The control port by default, a roster parameter (DESIGN.md section 8.3).
 pub const DEFAULT_CONTROL_PORT: u16 = 8765;
 /// The sync port by default, a roster parameter (DESIGN.md section 8.3).
@@ -39,6 +46,10 @@ pub struct FilterParams {
     sync: u16,
     wg: u16,
     quic: Option<u16>,
+    /// Gateway spoke WireGuard port (`51820` default), active only when `netmap.gateway().is_some()`.
+    gw_wg: Option<u16>,
+    /// Gateway spoke PQC QUIC port (`51823` default), active only when `netmap.gateway().is_some()`.
+    gw_quic: Option<u16>,
 }
 
 impl FilterParams {
@@ -54,6 +65,8 @@ impl FilterParams {
             sync: sync_port,
             wg: wg_port,
             quic: None,
+            gw_wg: None,
+            gw_quic: None,
         }
     }
 
@@ -61,6 +74,22 @@ impl FilterParams {
     #[must_use]
     pub const fn with_quic_port(mut self, quic_port: u16) -> Self {
         self.quic = Some(quic_port);
+        self
+    }
+
+    /// Adds the gateway spoke WireGuard UDP port (`hpk-gw0`, default `51820`) for UDP port defense.
+    /// Ignored when the netmap has no gateway device.
+    #[must_use]
+    pub const fn with_gw_wg_port(mut self, gw_wg_port: u16) -> Self {
+        self.gw_wg = Some(gw_wg_port);
+        self
+    }
+
+    /// Adds the gateway spoke PQC QUIC UDP port (`hpk-gw0`, default `51823`) for UDP port defense.
+    /// Ignored when the netmap has no gateway device.
+    #[must_use]
+    pub const fn with_gw_quic_port(mut self, gw_quic_port: u16) -> Self {
+        self.gw_quic = Some(gw_quic_port);
         self
     }
 
@@ -88,10 +117,69 @@ impl FilterParams {
         self.quic
     }
 
+    /// The optional gateway spoke WireGuard UDP port (`hpk-gw0`).
+    #[inline]
+    pub const fn gw_wg_port(self) -> Option<u16> {
+        self.gw_wg
+    }
+
+    /// The optional gateway spoke PQC QUIC UDP port (`hpk-gw0`).
+    #[inline]
+    pub const fn gw_quic_port(self) -> Option<u16> {
+        self.gw_quic
+    }
+
     /// The UDP port of the in-band channel between agents (DESIGN.md section 13.4).
     #[inline]
     pub const fn in_band_port(self) -> u16 {
         inband::PORT
+    }
+}
+
+/// Default initial per-element auto-ban TTL written into `@udp_ban_*` by `raw_prerouting` (60 s).
+pub const DEFAULT_INITIAL_BAN_TTL_S: u32 = 60;
+
+/// Linux `nftables` rendering configuration for pre-conntrack outer UDP port defense
+/// (`designs/udp-port-defense-firewall.md` §3.2).
+///
+/// Passed to [`HostState::from_netmap_with_defense`]; when `None` or [`DefenseMode::Off`],
+/// [`HostState::filter`] emits the exact non-defense `inet hopak` table byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DefenseFilterConfig {
+    /// Enforcement posture (`Enforce` or `Monitor`; `Off` disables defense rules completely).
+    pub mode: DefenseMode,
+    /// Active tunnel ports that receive symmetric `notrack` in `raw_prerouting` (`defense_accept`)
+    /// and `raw_output` (`@defense_notrack_ports`). Resolved by [`crate::LinuxHost::detect_notrack_ports`].
+    pub notrack_ports: Vec<u16>,
+    /// Include RFC 1918 private LAN ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) in
+    /// `@defense_allow_v4` (default `true`; set `false` in cloud VPCs or container labs).
+    pub allow_lan: bool,
+    /// Extra IPv4 allowlist prefixes (own interface IPs, operator CIDRs) coalesced with loopback,
+    /// link-local, `mesh4`, and optional RFC 1918.
+    pub allow_v4: Vec<IpNet>,
+    /// Extra IPv6 allowlist prefixes (own interface IPs, operator CIDRs) coalesced with `::1/128`,
+    /// `fe80::/10`, and the mesh ULA `/48`.
+    pub allow_v6: Vec<IpNet>,
+    /// Initial per-element timeout in seconds written by `defense_autoban_*` (default `60`).
+    /// Set-level `timeout` declarations remain compile-time constants so changing this value never
+    /// triggers kernel `EEXIST` on reload.
+    pub initial_ban_ttl_s: u32,
+    /// Whether to emit `log prefix "..." group 88 snaplen 64` rules (`false` when `nfnetlink_log`
+    /// is absent in the kernel).
+    pub nflog_available: bool,
+}
+
+impl Default for DefenseFilterConfig {
+    fn default() -> Self {
+        Self {
+            mode: DefenseMode::Enforce,
+            notrack_ports: Vec::new(),
+            allow_lan: true,
+            allow_v4: Vec::new(),
+            allow_v6: Vec::new(),
+            initial_ban_ttl_s: DEFAULT_INITIAL_BAN_TTL_S,
+            nflog_available: true,
+        }
     }
 }
 
@@ -170,6 +258,17 @@ impl HostState {
     /// filter that enforces its policy with the implicit rules of DESIGN.md section 8.1, and on a gateway
     /// or relay the forwarding flags of the interfaces that forward ([`ForwardFlag::wanted_by`]).
     pub fn from_netmap(netmap: &Netmap, params: FilterParams) -> Self {
+        Self::from_netmap_with_defense(netmap, params, None)
+    }
+
+    /// As [`Self::from_netmap`], with optional pre-conntrack UDP port defense rules
+    /// (`designs/udp-port-defense-firewall.md` §3.2). Passing `None` or [`DefenseMode::Off`] emits the
+    /// exact non-defense `inet hopak` table byte-for-byte.
+    pub fn from_netmap_with_defense(
+        netmap: &Netmap,
+        params: FilterParams,
+        defense: Option<&DefenseFilterConfig>,
+    ) -> Self {
         let links = [Some(netmap.mesh()), netmap.gateway()]
             .into_iter()
             .flatten()
@@ -182,13 +281,19 @@ impl HostState {
             links,
             routes: netmap.routes().to_vec(),
             bootstrap_route: None,
-            filter: render(netmap, params, &[]),
+            filter: render(netmap, params, defense, &[]),
             forwarding: ForwardFlag::wanted_by(netmap),
             exits: !netmap.exits().is_empty(),
             uplinks: Vec::new(),
             uplinks_unknown: false,
             exit_blocked: Vec::new(),
         }
+    }
+
+    /// Whether this host state's filter carries pre-conntrack UDP port defense chains and sets.
+    #[inline]
+    pub fn has_defense(&self) -> bool {
+        self.filter.has_defense()
     }
 
     /// The host part of a newcomer's bootstrap tunnel (DESIGN.md section 3.4), for a node that has no

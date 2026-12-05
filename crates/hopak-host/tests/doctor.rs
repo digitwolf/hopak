@@ -11,8 +11,10 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use hopak_core::DeviceId;
+use hopak_core::defense::{DefenseMode, NotrackPolicy};
 use hopak_host::doctor::{
-    self, AgentExit, AgentForwarding, ExitHost, ForwardChain, InterfaceForwarding, Status, UfwLine,
+    self, AgentDefense, AgentExit, AgentForwarding, DefenseHost, ExitHost, ForwardChain, InterfaceForwarding,
+    KernelSupport, Status, UfwLine, resolve_notrack_ports,
 };
 use hopak_host::{
     Check, Finding, Flag, ForwardChains, ForwardingFlags, IfName, Nft, NftError, NftTable, Proc,
@@ -1786,4 +1788,99 @@ proptest::proptest! {
         let _ = ForwardChains::parse(&String::from_utf8_lossy(&bytes));
         let _ = ForwardChains::parse(&format!("{{\"nftables\": [{text}]}}"));
     }
+}
+
+#[test]
+fn resolve_notrack_ports_respects_policy_and_ufw_unrestricted_allows() {
+    let ports = [51_821, 51_820, 51_822, 0];
+    // Never -> always empty.
+    assert_eq!(
+        resolve_notrack_ports(NotrackPolicy::Never, &ports, &UfwStatus::Inactive),
+        [0_u16; 0]
+    );
+    // Always -> all non-zero ports sorted.
+    assert_eq!(
+        resolve_notrack_ports(NotrackPolicy::Always, &ports, &UfwStatus::Unreadable),
+        [51_820, 51_821, 51_822]
+    );
+    // Auto with inactive/not-installed ufw -> all non-zero ports.
+    assert_eq!(
+        resolve_notrack_ports(NotrackPolicy::Auto, &ports, &UfwStatus::Inactive),
+        [51_820, 51_821, 51_822]
+    );
+    assert_eq!(
+        resolve_notrack_ports(NotrackPolicy::Auto, &ports, &UfwStatus::NotInstalled),
+        [51_820, 51_821, 51_822]
+    );
+    // Auto with unreadable ufw -> empty (fail-safe).
+    assert_eq!(
+        resolve_notrack_ports(NotrackPolicy::Auto, &ports, &UfwStatus::Unreadable),
+        [0_u16; 0]
+    );
+    // Auto with active ufw: only ports with unrestricted allow in both v4 and v6 qualify; narrowed
+    // LAN-only allows or missing allows are excluded so ufw ESTABLISHED keeps working.
+    let ufw = UfwStatus::parse(concat!(
+        "Status: active\n\n",
+        "To                         Action      From\n",
+        "--                         ------      ----\n",
+        "51821/udp                  ALLOW       Anywhere\n",
+        "51821/udp (v6)             ALLOW       Anywhere (v6)\n",
+        "51820/udp                  ALLOW       192.0.2.0/24\n",
+        "51822/udp                  ALLOW       Anywhere\n",
+    ));
+    assert_eq!(resolve_notrack_ports(NotrackPolicy::Auto, &ports, &ufw), [51_821]);
+}
+
+#[test]
+fn doctor_defense_checks_chains_fib_nflog_and_notrack_ufw_safety() {
+    let ok_host = DefenseHost {
+        raw_chains: NftTable::Present,
+        fib_inet: KernelSupport::Supported,
+        nflog: KernelSupport::Supported,
+    };
+    let agent_off = AgentDefense {
+        mode: DefenseMode::Off,
+        notrack: NotrackPolicy::Auto,
+        active_ports: vec![51_821],
+    };
+    assert_eq!(doctor::defense(&agent_off, &ok_host, &UfwStatus::Inactive), []);
+
+    let agent_ok = AgentDefense {
+        mode: DefenseMode::Enforce,
+        notrack: NotrackPolicy::Auto,
+        active_ports: vec![51_821],
+    };
+    let ok_findings = doctor::defense(&agent_ok, &ok_host, &UfwStatus::Inactive);
+    assert_eq!(ok_findings.len(), 3);
+    assert!(
+        ok_findings
+            .iter()
+            .all(|f| f.check == Check::Defense && f.status == Status::Ok)
+    );
+    assert_eq!(Check::Defense.to_string(), "defense");
+
+    // Degraded host (missing nflog, missing fib, missing chains) + unsafe notrack=always under ufw.
+    let bad_host = DefenseHost {
+        raw_chains: NftTable::Absent,
+        fib_inet: KernelSupport::Unsupported,
+        nflog: KernelSupport::Unsupported,
+    };
+    let agent_always = AgentDefense {
+        mode: DefenseMode::Enforce,
+        notrack: NotrackPolicy::Always,
+        active_ports: vec![51_820, 51_821],
+    };
+    let ufw_no_ports = UfwStatus::parse(concat!(
+        "Status: active\n\n",
+        "To                         Action      From\n",
+        "--                         ------      ----\n",
+        "Anywhere on hpk0           ALLOW       Anywhere\n",
+    ));
+    let findings = doctor::defense(&agent_always, &bad_host, &ufw_no_ports);
+    assert_eq!(findings.len(), 4);
+    assert_eq!(findings[0].status, Status::Fail);
+    assert_eq!(findings[1].status, Status::Fail);
+    assert_eq!(findings[2].status, Status::Warn);
+    assert_eq!(findings[3].status, Status::Warn);
+    assert!(findings[3].summary.contains("51820, 51821"), "{}", findings[3]);
 }
