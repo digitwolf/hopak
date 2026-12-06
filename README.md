@@ -5,13 +5,16 @@
 A managed WireGuard / CNSA 2.0 PQC QUIC mesh VPN in Rust that connects Linux and iOS devices (`v0.2.0`).
 All planned workspace crates (13 libraries, 2 binaries) are implemented across milestones M1–M5 plus post-v1
 additions: signed rosters and policy, second-node join, gossip and peer sync, mesh DNS, path manager and
-deterministic simulator (`hopak-sim`), sibling post-quantum QUIC backend (`hopak-quinn`), adaptive UDP port
-defense firewall (§5.9), Home Edge Shield (§5.10), HTTPS/mTLS admin UI (`hopak-web`), PQC auto-updater
-(`hopak-update`), 90d/360d key rotation and CRLs, and the iOS app/extension (`hopak-engine`, `hopak-ffi`, `ios/`).
-Real-kernel namespace suites (`tests/m1-netns.sh`, `tests/m2-netns.sh`, `crates/hopak-host/netns-test.sh`),
-rootless Docker labs (`tests/docker/{m2,quic,quic-s9,defense}.sh`), Miri (`hopak-host`, `hopak-ffi`), and all
-19 libFuzzer targets across 7 `fuzz/` packages pass; remaining verification is real-hub reboot/cutover and
-on-device iOS spikes (S6, S10).
+deterministic simulator (`hopak-sim`), sibling post-quantum QUIC backend (`hopak-quinn` with RFC 8452
+`AES-256-GCM-SIV` nonce-misuse-resistant outer stealth and QUIC SPKI pinning), adaptive UDP port defense
+firewall (§5.9), Home Edge Shield with curated Threat-IP CIDR blocklists (§5.10), HTTPS/mTLS admin UI
+(`hopak-web`), PQC auto-updater (`hopak-update`), 90d/360d key rotation and CRLs, and the iOS app/extension
+(`hopak-engine`, `hopak-ffi`, `ios/`). A 56-finding principal security engineering review (`review/README.md`:
+9 Critical, 22 High, 19 Medium, 6 Low) has been fully remediated and benchmarked (`docs/perf-report.html`).
+Real-kernel namespace suites (`tests/m1-netns.sh`, `tests/m2-netns.sh`, `crates/hopak-host/netns-test.sh`
+43/43), rootless Docker labs (`tests/docker/{m2,quic,quic-s9,defense}.sh`), Miri (`hopak-host`, `hopak-ffi`),
+and all 19 libFuzzer targets across 7 `fuzz/` packages pass; remaining verification is real-hub
+reboot/cutover and on-device iOS spikes (S6, S10).
 
 **Why "Hopak"?** The hopak (гопак, say HO-pak) is the Ukrainian Cossack dance of squat-kicks and high leaps. Packets
 in a mesh move the same way: in hops, from one device to the next, until they land where they should. Hopak keeps your
@@ -23,7 +26,10 @@ computers and phones in one private network, wherever they are.
 |---|---|
 | `DESIGN.md` | The design to build from (about 35,000 words), and the specification of the wire formats. |
 | `designs/udp-port-defense-firewall.md` | Design specification and measured E2E/load results for the adaptive UDP port defense firewall (`DESIGN.md` §5.9). |
+| `designs/home-edge-shield.md` | Design specification for Home Edge Shield (`DESIGN.md` §5.10), including curated Threat-IP CIDR blocklists and zero-lockout prefix subtraction. |
+| `review/README.md` | Principal security engineering review index covering all 56 remediated findings (9 Critical, 22 High, 19 Medium, 6 Low). |
 | `docs/defense-report.html` | Self-contained interactive HTML report generated from real `s8-defense-load`, `netns`, Docker E2E, and workspace gate runs (`tools/defense_report.py`). |
+| `docs/perf-report.html` | Post-security dataplane performance & flamegraph report (`AES-256-GCM-SIV` stealth, SPKI pinning, lock-free RX mux, `-53.6%` S9 peak heap, `22.8×` faster Ring-1 `UdpDefense`). |
 | `docs/release.md` | Release runbook: version bumps, PQC + GPG signing, GitHub Releases, signed GitHub Pages APT publishing, recovery, and key rotation. |
 | `research/` | Five research reports, each fact-checked against primary sources on 2026-11-26. |
 | `designs/` | The four competing proposals and three judge critiques the design was merged from. |
@@ -38,24 +44,24 @@ computers and phones in one private network, wherever they are.
 | `.claude/` | The `rust-dev` agent and skill for Claude Code, with the gate scripts. |
 | `CLAUDE.md` | Working rules for Claude Code in this repository. |
 
-## What exists, as of 2026-12-05
+## What exists, as of 2026-12-06
 
 | Crate | Holds | Still to come in it |
 |---|---|---|
-| `hopak-proto` | The shared types for ids, keys and times; the address plan; the protobuf schemas of DESIGN.md section 13 with bounded codecs for signed objects, control frames, in-band datagrams, the join token and the agent's local socket (including `Defense*` RPCs); the validated model of roster, node record, redemption, freshness statement and join token; the error-chain helper. | Nothing the design names. |
+| `hopak-proto` | The shared types for ids, keys and times; the address plan; the protobuf schemas of DESIGN.md section 13 with bounded codecs for signed objects, control frames, in-band datagrams, the join token and the agent's local socket (including `Defense*` and `Edge*` RPCs); the validated model of roster, node record, redemption, freshness statement and join token; the error-chain helper. | Nothing the design names. |
 | `hopak-trust` | The secret key types; signing and strict verification (`Signed<T>`, `Verified<T>`); the hello signature; the invite keys, `EnrolFingerprint`, the PSK commitment and the roster hash; sealed files; `TrustState`, which holds the roster, record, enrolment, spoke and freshness rules. | Nothing the design names. |
 | `hopak-policy` | The policy parser, the compiler, the `[[test]]` runner and the reachability difference. | Nothing the design names. |
-| `hopak-core` | The backend contract (`WgBackend` and its types), the netmap builder, the differ, `DeviceSync`, the candidate sanitiser, the control client and the peer-sync server (`control`), gossip (`gossip`, M2), the mesh's names with their DNS codec (`dns`, M2), the path manager (`path`, M3), and the sans-IO adaptive UDP port defense state machine (`defense`, §5.9). | Path-state persistence across restart (ISSUES #94), per-peer route filtering (#93). |
+| `hopak-core` | The backend contract (`WgBackend` and its types), the netmap builder, the differ, `DeviceSync`, the candidate sanitiser, the control client and the peer-sync server (`control`), gossip (`gossip`, M2), the mesh's names with their DNS codec (`dns`, M2), the path manager (`path`, M3), the sans-IO adaptive UDP port defense state machine (`defense`, §5.9), and Home Edge Shield curated Threat-IP CIDR preset catalog, bounded parser, coalescer, and mandatory protected-prefix subtractor (`edge::threat_feed`, §5.10). | Path-state persistence across restart (ISSUES #94), per-peer route filtering (#93). |
 | `hopak-kernel` | The kernel WireGuard backend over its own generic netlink socket, zero-secret-copying dump parser (ISSUES #39), and the link over route netlink. | Nothing the design names. |
-| `hopak-quinn` | Sibling CNSA 2.0 post-quantum QUIC + rustls mTLS backend (`ML-KEM-1024` + `ML-DSA-87`, `SelfIssued` and `OwnerCa`), zero-fingerprint stealth mux (S8), pre-GMAC `FastDropCache` & coalesced reject telemetry (§5.9), hitless dual-end roaming and `C6`/`C7` nested relay/MTU support (S9). | iOS cross-compile & 64-peer extension memory spike (S10). |
-| `hopak-host` | Links up, addresses, routes under protocol 87, non-destructive `nft -f -` reloads of table `inet hopak` preserving `@pinned` and dynamic UDP defense sets (ISSUES #32, §5.9), `raw_prerouting`/`raw_output` pre-conntrack UDP defense, `NETLINK_NETFILTER` `PinHandle`/`BanHandle`/`NFT_MSG_GETOBJ` counter polling & `NflogReader` group 88, `@relay_pairs`, exit `@exit_blocked_v4` and unconditional LAN mesh-source drops (#12, #82, #83), rtnetlink `LinkMonitor` (M3), bootstrap tunnel and withdrawal, forwarding flags, doctor checks, `setup --ufw --nm`, and `resolvectl` for mesh DNS (M2). | Nothing for M1–M3/M5. |
+| `hopak-quinn` | Sibling CNSA 2.0 post-quantum QUIC + rustls mTLS backend (`ML-KEM-1024` + `ML-DSA-87`, `SelfIssued` with QUIC SPKI pinning and `OwnerCa`), RFC 8452 `AES-256-GCM-SIV` nonce-misuse-resistant outer stealth mux with lock-free RX (S8), pre-GMAC `FastDropCache` & coalesced reject telemetry (§5.9), hitless dual-end roaming and `C6`/`C7` nested relay/MTU support (S9). | iOS cross-compile & 64-peer extension memory spike (S10). |
+| `hopak-host` | Links up, addresses, routes under protocol 87, non-destructive `nft -f -` reloads of table `inet hopak` preserving `@pinned` and dynamic UDP defense sets (ISSUES #32, §5.9), Home Edge Shield `table inet hopak-edge` with static coalesced `flags interval` sets `@edge_threat_cidr_v4`/`@edge_threat_cidr_v6` (preserving dynamic `@edge_threat_v4`/`v6`, silent WAN inbound `edge_log_wan_drop`, LAN outbound `edge_log_threat_ip` honoring `@edge_bypass_v4`, §5.10), `raw_prerouting`/`raw_output` pre-conntrack UDP defense, `NETLINK_NETFILTER` `PinHandle`/`BanHandle`/`NFT_MSG_GETOBJ` counter polling & `NflogReader` group 88, `@relay_pairs`, exit `@exit_blocked_v4` and unconditional LAN mesh-source drops (#12, #82, #83), rtnetlink `LinkMonitor` (M3), bootstrap tunnel and withdrawal, forwarding flags, doctor checks, `setup --ufw --nm`, and `resolvectl` for mesh DNS (M2). | Nothing for M1–M3/M5. |
 | `hopak-engine` | Userspace mesh engine for iOS (M4): zero-clone `PacketFilter` with exact `ula.transport` pin checks, in-engine mesh DNS responder, enrolment driver, status snapshot, memory backend, optional `hopak-quinn` wiring, and `DefenseConfig::mobile()` + `ShedMemory` (< 40 KiB peak heap). | On-device integration and S6/S10 measurements. |
 | `hopak-ffi` | Hand-written C ABI (`include/hopak_ffi.h`) and Tokio runtime host for `hopak-engine` on iOS (M4), verified under Miri (`-Zmiri-tree-borrows -Zmiri-strict-provenance`). | SwiftUI full-member extension wiring. |
 | `hopak-coord` | The coordinator: SQLite store with schema v3 (`crl` table, bounded deduplicated `audit` #28), atomic `VACUUM INTO` `backup` and `TrustState::restore`-verified `restore` (M5), lock-free Prometheus `CoordMetrics` (#80), admin and agent sockets, distribution, `Init`, control stream with enrolment and listener hand-over (M2), its daemon and unit. | Nothing for M1–M5. |
-| `hopak-web` | Router-style HTTPS web administration UI (Argon2id sessions, CSRF, RBAC, idle-timed zeroized `AuthorityVault`) and ECDSA P-256 mTLS iOS admin API with live RFC 5280 CRL enforcement (row 168, row 170). | Nothing the design names. |
-| `hopak-update` | Sandboxed CNSA 2.0 post-quantum GitHub auto-updater (`hopak update`, `hopak-update.timer`, TLS 1.3 PQC, `ML-DSA-87` detached manifest signatures, streaming `SHA-384`, `.deb`/`.tar.gz` atomic install + rollback, row 169). | Nothing the design names. |
-| `hopakd` | The agent: core-dump disable (#50), keys, anchor, cache with previous generation, spoke keys, zeroized local socket decoder (#34), coordinator streams, newcomer join and bootstrap tunnel (M2), dual `kernel`/`quinn` device driver with gateway teardown (#55) and listener re-handover (#78), `DefenseRuntime` adaptive UDP port defense firewall (§5.9), `PathManager` driving all in-band datagrams, `NetlinkPinDriver`, and `LinkMonitor` (M3, #97), witness `FreshnessStmt` signing/publishing (M5), gossip/peer sync, mesh DNS, `sd_notify`, and systemd unit. | Wake gap detection (`CLOCK_BOOTTIME`), path cache persistence (#94). |
-| `hopak` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (`spoke` alias), `device prepare` + `admin device add --gateway`, `admin revoke`, `admin node set` (roles, tags, static & device endpoints), `admin authority add \| rm \| ls`, `admin policy check \| plan \| apply` with pre-sign safety (#11), `admin backup \| restore`, `admin log`, `admin quic-ca`, `defense status \| bans \| ban \| unban` (§5.9), `status [--json]` (with `paths`, `freshness`, and aggregate `defense`), `metrics` (including closed-label `hopak_defense_*`), `doctor`, `netcheck`, `bugreport` (with `/24`/`/48` + salted-hash IP redaction), `setup --ufw --nm`, `dash`; stock-app config + QR; stale-base check. | `rekey` drill automation. |
+| `hopak-web` | Router-style HTTPS web administration UI (Argon2id sessions, CSRF, RBAC, idle-timed zeroized `AuthorityVault`, authenticated `/api/v1/status` Edge Threat Feeds KPI) and ECDSA P-256 mTLS iOS admin API with live RFC 5280 CRL enforcement (row 168, row 170). | Nothing the design names. |
+| `hopak-update` | Sandboxed CNSA 2.0 post-quantum GitHub auto-updater (`hopak update`, `hopak-update.timer`, TLS 1.3 PQC, `ML-DSA-87` detached manifest signatures, streaming `SHA-384`, `.deb`/`.tar.gz` atomic install + rollback, row 169) and shared TLS 1.3 `FeedHttpClient` (per-preset exact host allowlist, `ETag`/`304`, 15 s timeout, 16 MiB cap) for Edge Threat-IP feeds. | Nothing the design names. |
+| `hopakd` | The agent: core-dump disable (#50), keys, anchor, cache with previous generation, spoke keys, zeroized local socket decoder (#34), coordinator streams, newcomer join and bootstrap tunnel (M2), dual `kernel`/`quinn` device driver with gateway teardown (#55) and listener re-handover (#78), `DefenseRuntime` adaptive UDP port defense firewall (§5.9), sans-HTTP Home Edge Shield Threat-IP CIDR compilation against live protected prefixes with `O_NOFOLLOW` bounded reads & `> 7d` staleness warnings (§5.10), `PathManager` driving all in-band datagrams, `NetlinkPinDriver`, and `LinkMonitor` (M3, #97), witness `FreshnessStmt` signing/publishing (M5), gossip/peer sync, mesh DNS, `sd_notify`, and systemd unit. | Wake gap detection (`CLOCK_BOOTTIME`), path cache persistence (#94). |
+| `hopak` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (`spoke` alias), `device prepare` + `admin device add --gateway`, `admin revoke`, `admin node set` (roles, tags, static & device endpoints), `admin authority add \| rm \| ls`, `admin policy check \| plan \| apply` with pre-sign safety (#11), `admin backup \| restore`, `admin log`, `admin quic-ca`, `defense status \| bans \| ban \| unban` (§5.9), `edge feeds list \| enable \| disable \| update \| status \| reload` + `hopak-edge-feeds.{service,timer}` (§5.10), `status [--json]` (with `paths`, `freshness`, and aggregate `defense`), `metrics` (including closed-label `hopak_defense_*`), `doctor`, `netcheck`, `bugreport` (with `/24`/`/48` + salted-hash IP redaction), `setup --ufw --nm`, `dash`; stock-app config + QR; stale-base check. | `rekey` drill automation. |
 
 `hopak-sim` is the deterministic simulator of section 14: a pair of path managers and a relay on model WireGuard devices and NATs, one seed per run (`HOPAK_SIM_SEEDS=10000 cargo test -p hopak-sim --release --test seeds -- many_seeds`). The join has an in-process simulation (`bin/hopak/tests/sim.rs`), the milestones' exit criteria run in unprivileged namespaces (`tests/m1-netns.sh`, `tests/m2-netns.sh`, `crates/hopak-host/netns-test.sh`) and in rootless Docker (`tests/docker/m2.sh`, `tests/docker/quic-s9.sh`, `tests/docker/defense.sh`), and sustained UDP defense load runs via `spikes/s8-defense-load` (`docs/defense-report.html`).
 The interim star scripts still carry the phone until the cutover of section 15.1.
@@ -139,6 +145,28 @@ opens the dashboard with its menu up.
   `sudo hopak defense status`, `sudo hopak defense bans`, `sudo hopak defense ban <IP|CIDR> --ttl 5m`, and
   `sudo hopak defense unban <IP|CIDR>`. See [`docs/defense-report.html`](docs/defense-report.html) for full
   E2E and load verification metrics.
+- **Home Edge Shield — Curated Threat-IP CIDR Blocklists (`DESIGN.md` §5.10):** Blocks known hijacked netblocks
+  and botnet C2 hosts in kernel `nftables` `flags interval` sets (`@edge_threat_cidr_v4` and
+  `@edge_threat_cidr_v6` in `table inet hopak-edge`, capped at `65,536` CIDRs/set, rejecting `< /8` IPv4 and
+  `< /19` IPv6) with mandatory set subtraction of RFC 1918 / CGNAT / loopback / link-local / ULA / multicast /
+  reserved plus live `lan_cidr`, `lan_gw_ip`, `mesh4`, `mesh6_ula`, WAN connected, Coordinator/Relay/Exit/ext-WG
+  endpoints, `modem_ui_ip`, and `upstream_dns` so a poisoned upstream feed can never lock out the gateway.
+  - **Tier 1 (default-safe, enabled via `tier1`):** `spamhaus-drop` (Spamhaus DROP IPv4), `spamhaus-dropv6`
+    (Spamhaus DROPv6), `feodo-c2` (Abuse.ch Feodo Tracker Recommended C2).
+  - **Tier 2 (opt-in stricter):** `firehol-l1` (FireHOL Level 1), `et-compromised` (Emerging Threats Compromised
+    IPs), `cins-army` (CINS Army Badguys).
+  - **Privilege-separated TLS 1.3 updates:** `hopakd` stays strictly sans-HTTP; `hopak edge feeds update` (run
+    every 6h + 15m jitter by `hopak-edge-feeds.timer` / `hopak-edge-feeds.service` under `ProtectSystem=strict`,
+    `CapabilityBoundingSet=`, `NoNewPrivileges=yes`) fetches each enabled preset over TLS 1.3 with a per-preset
+    exact host allowlist + `ETag`/`304`, validates `>= 1` CIDR (`<= 16 MiB`), atomically swaps
+    `/var/lib/hopak/feeds/<id>.netset` (`O_NOFOLLOW`), and reloads `hopakd` over `agent.sock`.
+  ```bash
+  sudo hopak edge feeds list
+  sudo hopak edge feeds enable tier1                      # or a specific preset, or custom --path /abs/list.netset
+  sudo hopak edge feeds update                            # TLS 1.3 fetch, validate, atomic swap + hopakd reload
+  sudo hopak edge feeds status                            # compiled CIDR counts, staleness (> 7d warnings)
+  sudo systemctl enable --now hopak-edge-feeds.timer      # automated 6h + 15m jitter refresh
+  ```
 
 If `admin init` reports that the coordinator did not record the mesh (it was not running), it prints the
 `runuser -u hopak-coord -- hopak-coord init …` command that records it. Run that once the coordinator is
@@ -186,8 +214,10 @@ x86-64 Linux (kernel 7.2):
   and all 19 fuzz targets across 7 `fuzz/` packages (`hopak-proto`, `hopak-trust`, `hopak-policy`, `hopak-core`,
   `hopak-host`, `hopak-coord`, `bin/hopakd`) passed initial libFuzzer + ASan runs (~14.95M executions, 0 crashes);
   longer continuous/soak fuzzing remains ongoing hygiene.
-- The cryptographic code of `hopak-trust` rests on published libraries and on test vectors that a second
-  implementation computed. Nobody outside the project has reviewed it.
+- The cryptographic and transport code (`hopak-trust`, `hopak-quinn`, `hopak-core`, `hopak-web`, `hopak-update`,
+  `hopak-host`, `hopak-engine`, `ios/`) rests on published libraries, cross-checked test vectors, and a completed
+  internal principal security review (`review/README.md`, all 56 findings remediated). An independent third-party
+  external audit has not yet been performed.
 - Where the design was silent, engineers recorded each choice in `DESIGN.md` section 18 (rows 32 to 170; rows
   89–91, 99, 136–137, 143, and row 166's fail-open default are the owner's, and rows 103–105 were announced as
   defaults). `ISSUES.md` tracks the remaining open edge cases and verification items.

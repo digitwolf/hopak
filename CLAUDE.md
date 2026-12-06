@@ -22,8 +22,15 @@ and pre-sign policy safety). The adaptive UDP port defense firewall (`DESIGN.md`
 `designs/udp-port-defense-firewall.md`) is implemented and verified end-to-end across Rings 0–3
 (`hopak-core::defense`, `hopak-host` `raw_prerouting`/`raw_output` + `BanHandle` + `NflogReader`, `hopak-quinn`
 `FastDropCache`, `hopak-engine` mobile `ShedMemory`, `hopakd` `DefenseRuntime`, and `hopak defense` CLI),
-with full real-kernel `netns` (41/41), Docker attack lab (`tests/docker/defense.sh`, 19/19), sustained load
-(`spikes/s8-defense-load`), and interactive HTML dashboard (`docs/defense-report.html`).
+with full real-kernel `netns` (43/43), Docker attack lab (`tests/docker/defense.sh`, 19/19), sustained load
+(`spikes/s8-defense-load`), and interactive HTML dashboard (`docs/defense-report.html`). The principal security
+review (`review/README.md`: 56 findings across CRYPTO/CORE/WEB/HOST/KERN/UPD/ENGINE/IOS/CI/DEPLOY) is fully
+remediated and profiled (`docs/perf-report.html`, including RFC 8452 `AES-256-GCM-SIV` NMR outer stealth and
+QUIC SPKI pinning in `hopak-quinn`). Home Edge Shield (`DESIGN.md` §5.10, `designs/home-edge-shield.md`) also
+includes curated Threat-IP CIDR blocklists across Rings 1–3 (`crates/hopak-core/src/edge/threat_feed.rs`,
+kernel `nftables` `flags interval` sets `@edge_threat_cidr_v4`/`@edge_threat_cidr_v6` in `table inet hopak-edge`,
+sans-HTTP `hopakd` live protected-prefix subtraction, privilege-separated TLS 1.3 `hopak edge feeds` CLI, and
+`bin/hopak/systemd/hopak-edge-feeds.{service,timer}`).
 
 Status lives in `README.md` (per crate), `tools/status.toml` (per milestone and spike) and `docs/architecture.md`
 section 13, which also lists where the documents and the code disagree. They go stale quickly: check the code and
@@ -60,9 +67,9 @@ Hopak crate points to the same ring or an inner one; `check-layers.py` enforces 
 | Ring | Crates | Holds |
 |---|---|---|
 | 0, pure kernel | `hopak-proto`, `hopak-trust`, `hopak-policy` | wire schemas and bounded codecs; keys, signatures, sealed files and `TrustState`; the policy compiler. `trust` and `policy` depend on `proto` only. |
-| 1, sans-IO core | `hopak-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync`, control client, gossip, DNS codec, path manager, adaptive UDP port defense (`defense`) |
-| 2, adapters | `hopak-kernel`, `hopak-quinn`, `hopak-host`, `hopak-engine` | kernel WireGuard over generic netlink; PQC QUIC + rustls mTLS backend + `FastDropCache`; Linux links, addresses, routes, nftables (`raw_prerouting`/`raw_output`), netlink `@pinned`/`BanHandle`/`NflogReader`, `LinkMonitor`, doctor; userspace iOS mesh engine + mobile `ShedMemory` |
-| 3, composition | `hopak-coord`, `hopak-ffi`, `hopak-sim`, `hopakd`, `hopak` | the coordinator, the iOS C ABI, the deterministic simulator, the agent, the command line |
+| 1, sans-IO core | `hopak-core` | the `WgBackend` port, the netmap builder, the differ, `DeviceSync`, control client, gossip, DNS codec, path manager, adaptive UDP port defense (`defense`), Home Edge Shield Threat-IP CIDR presets/parser/coalescer/subtractor (`edge/threat_feed.rs`) |
+| 2, adapters | `hopak-kernel`, `hopak-quinn`, `hopak-host`, `hopak-engine` | kernel WireGuard over generic netlink; PQC QUIC + rustls mTLS backend (`AES-256-GCM-SIV` stealth, SPKI pinning) + `FastDropCache`; Linux links, addresses, routes, nftables (`raw_prerouting`/`raw_output`, `table inet hopak-edge` `@edge_threat_cidr_v4`/`v6`), netlink `@pinned`/`BanHandle`/`NflogReader`, `LinkMonitor`, doctor; userspace iOS mesh engine + mobile `ShedMemory` |
+| 3, composition | `hopak-coord`, `hopak-ffi`, `hopak-sim`, `hopak-update`, `hopak-web`, `hopakd`, `hopak` | the coordinator, the iOS C ABI, the deterministic simulator, the PQC auto-updater & TLS 1.3 `FeedHttpClient`, the HTTPS/mTLS admin web UI, the agent (strictly sans-HTTP), the command line (`hopak edge feeds ...`, `hopak-edge-feeds.{service,timer}`) |
 
 - Rings 0 and 1 are sans-IO: no runtime, clock, socket, file, thread or OS randomness. Time and seeds are parameters
   (`step(now, Event) -> Vec<Action>`) and output order is deterministic, so one core serves Linux, iOS and the
@@ -142,6 +149,7 @@ cargo run --manifest-path spikes/s8-defense-load/Cargo.toml --release -- --json 
 python3 tools/defense_report.py --load /tmp/defense-load.json --docker /tmp/defense-docker.json --netns /tmp/defense-netns-host.log --gates /tmp/defense-gates.json --out docs/defense-report.html
 bash -n interim-star/setup-wg.sh interim-star/add-peer.sh    # syntax check after editing the scripts
 python3 tools/dashboard.py [--gate | --serve]                # writes the status page to target/dashboard/index.html
+hopak edge feeds list | enable tier1 | update | status       # Home Edge Shield curated Threat-IP CIDR feeds (run via hopak-edge-feeds.timer)
 ```
 
 The three namespace scripts need unprivileged user namespaces and the wireguard module, not sudo, and none of them

@@ -158,7 +158,7 @@
       title: 'Deterministic mesh engine shared by Linux, iOS, and hopak-sim.',
       summary: 'Exposes the <code>WgBackend</code> port consumed via static generics (<code>B: WgBackend</code>, never dynamic dispatch) and accepts time and PRNG seeds purely as parameters.',
       crates: [
-        { name: 'hopak-core', desc: '<code>WgBackend</code> contract, netmap builder, peer differ, <code>DeviceSync</code>, candidate sanitizer, control client &amp; peer-sync server, gossip, mesh DNS codec, tunnel settings enums, and <code>PathManager</code>.' }
+        { name: 'hopak-core', desc: '<code>WgBackend</code> contract, netmap builder, peer differ, <code>DeviceSync</code>, candidate sanitizer, control client &amp; peer-sync server, gossip, mesh DNS codec, <code>PathManager</code>, adaptive UDP port defense (<code>defense</code>), and Edge Shield Threat-IP CIDR presets/coalescer/subtractor (<code>edge/threat_feed.rs</code>).' }
       ]
     },
     '2': {
@@ -169,8 +169,8 @@
       summary: 'Each adapter implements Ring 1 ports for a specific OS or data plane. Dependencies point strictly inward toward <code>hopak-core</code> and Ring 0.',
       crates: [
         { name: 'hopak-kernel', desc: 'Linux in-kernel WireGuard backend over generic netlink with zero-secret-copying dump parsing.' },
-        { name: 'hopak-quinn', desc: 'Sibling CNSA 2.0 post-quantum QUIC + <code>rustls</code> mTLS backend (<code>ML-KEM-1024</code> + <code>ML-DSA-87</code>, <code>SelfIssued</code> &amp; <code>OwnerCa</code>), zero-fingerprint <code>PeerMuxSocket</code>, hitless C1–C7.' },
-        { name: 'hopak-host', desc: 'rtnetlink links/addresses/proto-87 routes, non-destructive <code>nft -f -</code> reloads, <code>NETLINK_NETFILTER</code> <code>@pinned</code>, <code>LinkMonitor</code>, doctor, and <code>resolvectl</code>.' },
+        { name: 'hopak-quinn', desc: 'Sibling CNSA 2.0 post-quantum QUIC + <code>rustls</code> mTLS backend (<code>ML-KEM-1024</code> + <code>ML-DSA-87</code>, <code>SelfIssued</code> SPKI pinning &amp; <code>OwnerCa</code>), RFC 8452 <code>AES-256-GCM-SIV</code> NMR outer stealth + lock-free RX, <code>FastDropCache</code>, hitless C1–C7.' },
+        { name: 'hopak-host', desc: 'rtnetlink links/addresses/proto-87 routes, non-destructive <code>nft -f -</code> reloads (<code>table inet hopak</code> UDP defense + <code>table inet hopak-edge</code> <code>@edge_threat_cidr_v4</code>/<code>v6</code> interval sets), <code>NETLINK_NETFILTER</code> <code>@pinned</code>/<code>BanHandle</code>/<code>NflogReader</code>, <code>LinkMonitor</code>, doctor, and <code>resolvectl</code>.' },
         { name: 'hopak-engine', desc: 'Userspace mesh engine for iOS: zero-clone <code>PacketFilter</code>, in-engine mesh DNS responder, enrolment driver, and optional <code>hopak-quinn</code> wiring.' }
       ]
     },
@@ -184,21 +184,23 @@
         { name: 'hopak-coord', desc: 'Unprivileged <code>AF_UNIX</code>-only coordinator holding zero private keys: SQLite store, atomic <code>VACUUM INTO</code> backup/restore, bounded audit, Prometheus metrics.' },
         { name: 'hopak-ffi', desc: 'Hand-written C ABI (<code>hopak_ffi.h</code>) and Tokio host for iOS <code>NetworkExtension</code>, verified clean under Miri Tree Borrows + Strict Provenance.' },
         { name: 'hopak-sim', desc: 'Deterministic simulator running pairs of <code>PathManager</code> instances across model relays and NATs across 10,000 seeds.' },
-        { name: 'hopakd', desc: 'Linux agent daemon (root with <code>CAP_NET_ADMIN</code> + <code>CAP_NET_BIND_SERVICE</code> only), <code>PR_SET_DUMPABLE=0</code>, dual kernel/QUIC driver, witness freshness, <code>sd_notify</code>.' },
-        { name: 'hopak', desc: 'Operator CLI &amp; Tokyo Night <code>hopak dash</code> TUI: <code>admin init/invite/confirm/device/policy/quic-ca/backup</code>, <code>status</code>, <code>doctor</code>, <code>netcheck</code>, <code>metrics</code>.' }
+        { name: 'hopak-update', desc: 'Sandboxed CNSA 2.0 PQC auto-updater (<code>ML-DSA-87</code> manifest signatures, streaming <code>SHA-384</code>) and TLS 1.3 <code>FeedHttpClient</code> (per-preset host allowlist, <code>ETag</code>/<code>304</code>, 16 MiB cap) for Edge Threat-IP feeds.' },
+        { name: 'hopak-web', desc: 'Router-style HTTPS web admin UI (Argon2id sessions, CSRF, RBAC, zeroized <code>AuthorityVault</code>, Edge Threat Feeds KPI) and ECDSA P-256 mTLS iOS admin API with RFC 5280 CRL enforcement.' },
+        { name: 'hopakd', desc: 'Linux agent daemon (root with <code>CAP_NET_ADMIN</code> + <code>CAP_NET_BIND_SERVICE</code> only, strictly sans-HTTP), <code>PR_SET_DUMPABLE=0</code>, dual kernel/QUIC driver, <code>DefenseRuntime</code>, live Threat-IP prefix subtraction, witness freshness, <code>sd_notify</code>.' },
+        { name: 'hopak', desc: 'Operator CLI &amp; Tokyo Night <code>hopak dash</code> TUI: <code>admin init/invite/confirm/device/policy/quic-ca/backup</code>, <code>defense</code>, <code>edge feeds list|enable|disable|update|status|reload</code>, <code>status</code>, <code>doctor</code>, <code>netcheck</code>, <code>metrics</code>.' }
       ]
     },
     'all': {
-      badge: 'All 4 Rings · 13 Crates',
+      badge: 'All 4 Rings · 15 Crates',
       badgeClass: 'badge-blue',
       rule: 'Ring 3 → Ring 2 → Ring 1 → Ring 0',
       title: 'Complete workspace inventory at a glance.',
       summary: 'Every dependency arrow points inward and is checked automatically by <code>check-layers.py</code> on every build.',
       crates: [
         { name: 'Ring 0 (3 crates)', desc: '<code>hopak-proto</code>, <code>hopak-trust</code>, <code>hopak-policy</code> — pure sans-IO wire types, strict crypto verification, policy compiler.' },
-        { name: 'Ring 1 (1 crate)', desc: '<code>hopak-core</code> — sans-IO <code>WgBackend</code> port, netmap, differ, gossip, DNS, and <code>PathManager</code>.' },
+        { name: 'Ring 1 (1 crate)', desc: '<code>hopak-core</code> — sans-IO <code>WgBackend</code> port, netmap, differ, gossip, DNS, <code>PathManager</code>, UDP defense, and Threat-IP CIDR compiler.' },
         { name: 'Ring 2 (4 crates)', desc: '<code>hopak-kernel</code>, <code>hopak-quinn</code>, <code>hopak-host</code>, <code>hopak-engine</code> — Linux netlink WG, CNSA 2.0 QUIC, nftables/rtnetlink, iOS userspace engine.' },
-        { name: 'Ring 3 (5 crates)', desc: '<code>hopak-coord</code>, <code>hopak-ffi</code>, <code>hopak-sim</code>, <code>hopakd</code>, <code>hopak</code> — zero-key coordinator, Miri-clean iOS C ABI, 10k-seed sim, agent, CLI + TUI.' }
+        { name: 'Ring 3 (7 crates)', desc: '<code>hopak-coord</code>, <code>hopak-ffi</code>, <code>hopak-sim</code>, <code>hopak-update</code>, <code>hopak-web</code>, <code>hopakd</code>, <code>hopak</code> — zero-key coordinator, Miri-clean iOS C ABI, 10k-seed sim, PQC updater, web UI, agent, CLI + TUI.' }
       ]
     }
   };
@@ -287,7 +289,15 @@
       'sudo hopak admin quic-ca issue --ca-seed /var/lib/hopak-admin/ca.seed --state-dir /var/lib/hopak --out /var/lib/hopak/node.der --sig mldsa87',
       'sudo hopakd --backend quinn --cert-mode owner-ca --owner-ca-cert /var/lib/hopak-admin/ca.der --participant-cert /var/lib/hopak/node.der'
     ].join('\n'),
-    dash: 'sudo hopak dash'
+    dash: 'sudo hopak dash',
+    feeds: [
+      'sudo hopak edge feeds list',
+      'sudo hopak edge feeds enable tier1',
+      'sudo hopak edge feeds update',
+      'sudo hopak edge feeds status',
+      'sudo install -m 0644 bin/hopak/systemd/hopak-edge-feeds.{service,timer} /etc/systemd/system/',
+      'sudo systemctl daemon-reload && sudo systemctl enable --now hopak-edge-feeds.timer'
+    ].join('\n')
   };
 
   var termTabList = Array.prototype.slice.call(termTabs);
