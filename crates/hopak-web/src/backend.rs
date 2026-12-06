@@ -7,8 +7,53 @@
 use hopak_trust::Passphrase;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::error::BackendError;
+use crate::perms::VaultScope;
+
+mod serde_zeroizing {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub(super) fn serialize<S: Serializer>(
+        val: &Zeroizing<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(val.as_str())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(deserializer).map(Zeroizing::new)
+    }
+
+    pub(super) mod opt {
+        use serde::{Deserialize, Deserializer, Serializer};
+        use zeroize::Zeroizing;
+
+        #[expect(
+            clippy::ref_option,
+            reason = "serde(with) serialize signature requires &Option<T>"
+        )]
+        pub(crate) fn serialize<S: Serializer>(
+            val: &Option<Zeroizing<String>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match val {
+                Some(s) => serializer.serialize_some(s.as_str()),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Zeroizing<String>>, D::Error> {
+            Option::<String>::deserialize(deserializer).map(|opt| opt.map(Zeroizing::new))
+        }
+    }
+}
 
 /// Authority key session-vault status returned to web and iOS clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,22 +155,38 @@ pub struct DeviceAddRequest {
 /// One-time result of adding a spoke device.
 ///
 /// The WireGuard configuration contains the device's private key and PSK and is shown once only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Secret fields are wrapped in [`Zeroizing`] and redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceAddResult {
     /// Device name.
     pub name: String,
     /// New roster serial number.
     pub roster_serial: u64,
-    /// Primary `wg-quick` configuration text (shown once).
-    pub config: String,
+    /// Primary `wg-quick` configuration text (shown once; zeroized on drop).
+    #[serde(with = "serde_zeroizing")]
+    pub config: Zeroizing<String>,
     /// SVG QR code rendering of `config`.
-    pub qr_svg: String,
-    /// Optional LAN `wg-quick` configuration when `lan_endpoint` was requested.
-    pub lan_config: Option<String>,
-    /// Optional SVG QR code rendering of `lan_config`.
-    pub lan_qr_svg: Option<String>,
+    #[serde(with = "serde_zeroizing")]
+    pub qr_svg: Zeroizing<String>,
+    /// Optional LAN `wg-quick` configuration when `lan_endpoint` was requested (zeroized on drop).
+    #[serde(with = "serde_zeroizing::opt")]
+    pub lan_config: Option<Zeroizing<String>>,
+    /// Optional SVG QR code rendering of `lan_config` (zeroized on drop).
+    #[serde(with = "serde_zeroizing::opt")]
+    pub lan_qr_svg: Option<Zeroizing<String>>,
     /// Step details (agent/coordinator status).
     pub details: Vec<String>,
+}
+
+impl std::fmt::Debug for DeviceAddResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceAddResult")
+            .field("name", &self.name)
+            .field("roster_serial", &self.roster_serial)
+            .field("has_lan_config", &self.lan_config.is_some())
+            .field("details", &self.details)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Request to renew a spoke device's expiry.
@@ -172,8 +233,8 @@ pub struct InviteCreateRequest {
     pub force: bool,
 }
 
-/// Result of creating a join invitation (token shown once).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of creating a join invitation (token shown once; zeroized on drop).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteCreateResult {
     /// Invited member name.
     pub name: String,
@@ -181,14 +242,28 @@ pub struct InviteCreateResult {
     pub node_id: u16,
     /// New roster serial number.
     pub roster_serial: u64,
-    /// Join token (`hpk1.…`).
-    pub token: String,
-    /// SVG QR code rendering of `token`.
-    pub qr_svg: String,
+    /// Join token (`hpk1.…`, zeroized on drop).
+    #[serde(with = "serde_zeroizing")]
+    pub token: Zeroizing<String>,
+    /// SVG QR code rendering of `token` (zeroized on drop).
+    #[serde(with = "serde_zeroizing")]
+    pub qr_svg: Zeroizing<String>,
     /// Unix timestamp when the invite lapses.
     pub not_after: u64,
     /// Step details.
     pub details: Vec<String>,
+}
+
+impl std::fmt::Debug for InviteCreateResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteCreateResult")
+            .field("name", &self.name)
+            .field("node_id", &self.node_id)
+            .field("roster_serial", &self.roster_serial)
+            .field("not_after", &self.not_after)
+            .field("details", &self.details)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Pending unconfirmed enrolment redemption reported by the coordinator.
@@ -380,17 +455,25 @@ pub trait AdminBackend: Send + Sync + 'static {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<RosterLogEntry>, BackendError>> + Send;
 
-    /// Reports whether the authority key is currently unlocked in the session vault.
-    fn authority_status(&self) -> impl Future<Output = Result<AuthorityStatus, BackendError>> + Send;
+    /// Reports whether the authority key is currently unlocked for `scope` in the session vault.
+    fn authority_status(
+        &self,
+        scope: &VaultScope,
+    ) -> impl Future<Output = Result<AuthorityStatus, BackendError>> + Send;
 
-    /// Unseals the authority key with `passphrase` into zeroized memory for the configured idle window.
+    /// Unseals the authority key with `passphrase` into zeroized memory scoped exclusively to
+    /// `scope` for the configured idle window.
     fn authority_unlock(
         &self,
+        scope: &VaultScope,
         passphrase: Passphrase,
     ) -> impl Future<Output = Result<AuthorityStatus, BackendError>> + Send;
 
-    /// Immediately locks and zeroes the cached authority key.
-    fn authority_lock(&self) -> impl Future<Output = Result<AuthorityStatus, BackendError>> + Send;
+    /// Immediately locks and zeroes `scope`'s cached authority key.
+    fn authority_lock(
+        &self,
+        scope: &VaultScope,
+    ) -> impl Future<Output = Result<AuthorityStatus, BackendError>> + Send;
 
     /// Returns adaptive UDP port defense status JSON.
     fn defense_status(&self) -> impl Future<Output = Result<Value, BackendError>> + Send;
@@ -413,24 +496,28 @@ pub trait AdminBackend: Send + Sync + 'static {
     /// Signs a new spoke device into the roster and returns its one-time WireGuard config + QR SVG.
     fn device_add(
         &self,
+        scope: &VaultScope,
         req: DeviceAddRequest,
     ) -> impl Future<Output = Result<DeviceAddResult, BackendError>> + Send;
 
     /// Renews a spoke device's expiry in the roster.
     fn device_renew(
         &self,
+        scope: &VaultScope,
         req: DeviceRenewRequest,
     ) -> impl Future<Output = Result<ActionOutcome, BackendError>> + Send;
 
     /// Enables or disables a spoke device's internet exit grant.
     fn device_exit(
         &self,
+        scope: &VaultScope,
         req: DeviceExitRequest,
     ) -> impl Future<Output = Result<ActionOutcome, BackendError>> + Send;
 
     /// Revokes a spoke device.
     fn device_rm(
         &self,
+        scope: &VaultScope,
         name: String,
         force: bool,
     ) -> impl Future<Output = Result<ActionOutcome, BackendError>> + Send;
@@ -438,6 +525,7 @@ pub trait AdminBackend: Send + Sync + 'static {
     /// Signs a member join invite into the roster and returns the one-time token + QR SVG.
     fn invite_create(
         &self,
+        scope: &VaultScope,
         req: InviteCreateRequest,
     ) -> impl Future<Output = Result<InviteCreateResult, BackendError>> + Send;
 
@@ -447,18 +535,21 @@ pub trait AdminBackend: Send + Sync + 'static {
     /// Confirms a pending enrolment redemption after fingerprint match.
     fn invite_confirm(
         &self,
+        scope: &VaultScope,
         req: InviteConfirmRequest,
     ) -> impl Future<Output = Result<ActionOutcome, BackendError>> + Send;
 
     /// Edits a mesh member's roles, tags, or endpoints.
     fn node_set(
         &self,
+        scope: &VaultScope,
         req: NodeSetRequest,
     ) -> impl Future<Output = Result<ActionOutcome, BackendError>> + Send;
 
     /// Revokes members, spokes, or open invites.
     fn revoke(
         &self,
+        scope: &VaultScope,
         names: Vec<String>,
         force: bool,
     ) -> impl Future<Output = Result<ActionOutcome, BackendError>> + Send;
@@ -481,6 +572,7 @@ pub trait AdminBackend: Send + Sync + 'static {
     /// Signs and applies candidate policy TOML whose plan hash matches.
     fn policy_apply(
         &self,
+        scope: &VaultScope,
         req: PolicyApplyRequest,
     ) -> impl Future<Output = Result<ActionOutcome, BackendError>> + Send;
 

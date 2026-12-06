@@ -20,6 +20,7 @@ use hopakd::edge::config::{
     save_external_wg_secret,
 };
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::args::{
     EdgeBypassCommand, EdgeClientsArgs, EdgeCommand, EdgeDnsCommand, EdgeExitCommand, EdgeExtCommand,
@@ -454,8 +455,10 @@ fn run_ext(sub: EdgeExtCommand, out: &mut impl Write) -> anyhow::Result<()> {
             conf,
             state_dir,
         } => {
-            let text = std::fs::read_to_string(&conf)
-                .with_context(|| format!("reading WireGuard config {}", conf.display()))?;
+            let text = Zeroizing::new(
+                std::fs::read_to_string(&conf)
+                    .with_context(|| format!("reading WireGuard config {}", conf.display()))?,
+            );
             let (profile, secret) = import_wireguard_conf(&name, &text)
                 .with_context(|| format!("parsing WireGuard config {}", conf.display()))?;
             save_external_wg_secret(&state_dir, &profile.name, &secret)

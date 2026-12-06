@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use hopak_trust::seal::{self, NONCE_LEN, SALT_LEN};
 use hopak_trust::{AuthoritySecretKey, Passphrase, SealParams};
-use hopak_web::api::{AppState, CSRF_HEADER_NAME, build_router};
+use hopak_web::api::{AppState, CSRF_HEADER_NAME, REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE, build_router};
 use hopak_web::backend::{
     ActionOutcome, AdminBackend, AuthorityStatus, DefenseBanRequest, DeviceAddRequest, DeviceAddResult,
     DeviceExitRequest, DeviceRenewRequest, DoctorCheck, DoctorReport, InviteConfirmRequest,
@@ -34,9 +34,9 @@ use hopak_web::backend::{
     PolicyCheckResult, PolicyDocument, PolicyPlanResult, RosterLogEntry, UpdateApplyRequest, UpdateStatus,
 };
 use hopak_web::error::BackendError;
-use hopak_web::perms::PermissionSet;
+use hopak_web::perms::{PermissionSet, VaultScope};
 use hopak_web::pki::{AdminCa, render_qr_svg, unix_now};
-use hopak_web::session::{AuthorityVault, LoginRateLimiter, SessionManager};
+use hopak_web::session::{AuthorityVault, LoginRateLimiter, SessionManager, VaultUnlockRateLimiter};
 use hopak_web::store::WebStore;
 use hopak_web::tls::{build_tls_acceptor, serve_https};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -47,6 +47,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 
 struct FakeBackend {
     vault: AuthorityVault,
@@ -103,20 +104,26 @@ impl AdminBackend for FakeBackend {
         Ok(vec![])
     }
 
-    async fn authority_status(&self) -> Result<AuthorityStatus, BackendError> {
-        Ok(self.vault.status(Some("KEY1234".to_owned()), Instant::now()))
+    async fn authority_status(&self, scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
+        Ok(self
+            .vault
+            .status(scope, Some("KEY1234".to_owned()), Instant::now()))
     }
 
-    async fn authority_unlock(&self, passphrase: Passphrase) -> Result<AuthorityStatus, BackendError> {
+    async fn authority_unlock(
+        &self,
+        scope: &VaultScope,
+        passphrase: Passphrase,
+    ) -> Result<AuthorityStatus, BackendError> {
         let opened =
             seal::open(&passphrase, &self.sealed_key).map_err(|_err| BackendError::InvalidPassphrase)?;
         let key = AuthoritySecretKey::try_from(opened.expose_bytes())
             .map_err(|_err| BackendError::InvalidPassphrase)?;
-        Ok(self.vault.unlock(key, Instant::now()))
+        Ok(self.vault.unlock(scope, key, Instant::now()))
     }
 
-    async fn authority_lock(&self) -> Result<AuthorityStatus, BackendError> {
-        Ok(self.vault.lock(Some("KEY1234".to_owned())))
+    async fn authority_lock(&self, scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
+        Ok(self.vault.lock(scope, Some("KEY1234".to_owned())))
     }
 
     async fn defense_status(&self) -> Result<Value, BackendError> {
@@ -143,23 +150,31 @@ impl AdminBackend for FakeBackend {
         })
     }
 
-    async fn device_add(&self, req: DeviceAddRequest) -> Result<DeviceAddResult, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn device_add(
+        &self,
+        scope: &VaultScope,
+        req: DeviceAddRequest,
+    ) -> Result<DeviceAddResult, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         let cfg = format!("[Interface]\n# device {}\n", req.name);
         let qr_svg = render_qr_svg(&cfg).expect("qr svg");
         Ok(DeviceAddResult {
             name: req.name,
             roster_serial: 8,
-            config: cfg,
-            qr_svg,
+            config: Zeroizing::new(cfg),
+            qr_svg: Zeroizing::new(qr_svg),
             lan_config: None,
             lan_qr_svg: None,
             details: vec!["agent: holds roster 8".to_owned()],
         })
     }
 
-    async fn device_renew(&self, req: DeviceRenewRequest) -> Result<ActionOutcome, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn device_renew(
+        &self,
+        scope: &VaultScope,
+        req: DeviceRenewRequest,
+    ) -> Result<ActionOutcome, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         Ok(ActionOutcome {
             message: format!("renewed {}", req.name),
             roster_serial: Some(9),
@@ -167,8 +182,12 @@ impl AdminBackend for FakeBackend {
         })
     }
 
-    async fn device_exit(&self, req: DeviceExitRequest) -> Result<ActionOutcome, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn device_exit(
+        &self,
+        scope: &VaultScope,
+        req: DeviceExitRequest,
+    ) -> Result<ActionOutcome, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         Ok(ActionOutcome {
             message: format!("exit {}={}", req.name, req.enabled),
             roster_serial: Some(10),
@@ -176,8 +195,13 @@ impl AdminBackend for FakeBackend {
         })
     }
 
-    async fn device_rm(&self, name: String, _force: bool) -> Result<ActionOutcome, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn device_rm(
+        &self,
+        scope: &VaultScope,
+        name: String,
+        _force: bool,
+    ) -> Result<ActionOutcome, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         Ok(ActionOutcome {
             message: format!("removed {name}"),
             roster_serial: Some(11),
@@ -185,15 +209,19 @@ impl AdminBackend for FakeBackend {
         })
     }
 
-    async fn invite_create(&self, req: InviteCreateRequest) -> Result<InviteCreateResult, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn invite_create(
+        &self,
+        scope: &VaultScope,
+        req: InviteCreateRequest,
+    ) -> Result<InviteCreateResult, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         let token = "hpk1.testtoken".to_owned();
         Ok(InviteCreateResult {
             name: req.name,
             node_id: 2,
             roster_serial: 12,
-            qr_svg: render_qr_svg(&token).expect("qr"),
-            token,
+            qr_svg: Zeroizing::new(render_qr_svg(&token).expect("qr")),
+            token: Zeroizing::new(token),
             not_after: unix_now() + 900,
             details: vec![],
         })
@@ -203,8 +231,12 @@ impl AdminBackend for FakeBackend {
         Ok(vec![])
     }
 
-    async fn invite_confirm(&self, req: InviteConfirmRequest) -> Result<ActionOutcome, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn invite_confirm(
+        &self,
+        scope: &VaultScope,
+        req: InviteConfirmRequest,
+    ) -> Result<ActionOutcome, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         Ok(ActionOutcome {
             message: format!("confirmed {}", req.name),
             roster_serial: Some(13),
@@ -212,8 +244,8 @@ impl AdminBackend for FakeBackend {
         })
     }
 
-    async fn node_set(&self, req: NodeSetRequest) -> Result<ActionOutcome, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn node_set(&self, scope: &VaultScope, req: NodeSetRequest) -> Result<ActionOutcome, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         Ok(ActionOutcome {
             message: format!("updated {}", req.name),
             roster_serial: Some(14),
@@ -221,8 +253,13 @@ impl AdminBackend for FakeBackend {
         })
     }
 
-    async fn revoke(&self, names: Vec<String>, _force: bool) -> Result<ActionOutcome, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn revoke(
+        &self,
+        scope: &VaultScope,
+        names: Vec<String>,
+        _force: bool,
+    ) -> Result<ActionOutcome, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         Ok(ActionOutcome {
             message: format!("revoked {}", names.join(",")),
             roster_serial: Some(15),
@@ -256,8 +293,12 @@ impl AdminBackend for FakeBackend {
         })
     }
 
-    async fn policy_apply(&self, _req: PolicyApplyRequest) -> Result<ActionOutcome, BackendError> {
-        self.vault.with_key(Instant::now(), |_| ())?;
+    async fn policy_apply(
+        &self,
+        scope: &VaultScope,
+        _req: PolicyApplyRequest,
+    ) -> Result<ActionOutcome, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |_| ())?;
         Ok(ActionOutcome {
             message: "policy applied".to_owned(),
             roster_serial: Some(16),
@@ -401,6 +442,8 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         ca: Arc::clone(&ca),
         sessions: Arc::new(SessionManager::default()),
         rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<FakeBackend>::default_argon2_semaphore(),
         backend: Arc::new(FakeBackend::new("authority-pass-42")),
         default_hub_url: "https://127.0.0.1:8443".to_owned(),
         live_crl: Arc::new(std::sync::RwLock::new(None)),
@@ -427,13 +470,24 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
     let (st, _, _) = https_request(addr, &browser, "GET", "/api/v1/status", &[], None).await;
     assert_eq!(st, 401);
 
-    // 2. Router login -> session cookie + CSRF token.
-    let (st, head, body) = https_request(
+    // 2. Router login -> session cookie + CSRF token (requires X-Hopak-Request: 1).
+    let (st, _, _) = https_request(
         addr,
         &browser,
         "POST",
         "/api/v1/auth/login",
         &[],
+        Some(r#"{"username":"admin","password":"router-secret-99"}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "POST without X-Hopak-Request: 1 must be rejected");
+
+    let (st, head, body) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/auth/login",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
         Some(r#"{"username":"admin","password":"router-secret-99"}"#),
     )
     .await;
@@ -453,7 +507,7 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "POST",
         "/api/v1/devices",
-        &[("Cookie", &cookie)],
+        &[("Cookie", &cookie), (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
         Some(r#"{"name":"ipad"}"#),
     )
     .await;
@@ -465,7 +519,11 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "POST",
         "/api/v1/devices",
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         Some(r#"{"name":"ipad"}"#),
     )
     .await;
@@ -477,7 +535,11 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "POST",
         "/api/v1/authority/unlock",
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         Some(r#"{"passphrase":"authority-pass-42"}"#),
     )
     .await;
@@ -488,7 +550,11 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "POST",
         "/api/v1/devices",
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         Some(r#"{"name":"ipad"}"#),
     )
     .await;
@@ -505,14 +571,51 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
     assert_eq!(me["auth_kind"], "mtls-cert");
     assert_eq!(me["name"], "owner-iphone");
     assert_eq!(me["spoke_name"], "phone-stock");
+    // WEB-01: Browser admin unlocked the vault, NOT the iOS cert -> iOS cert MUST see locked!
+    assert_eq!(me["authority"]["unlocked"], false);
 
-    // Permitted scope: `devices` works without cookies or CSRF.
-    let (st, _, body) = https_request(
+    // WEB-03: mTLS mutating POST without X-Hopak-Request: 1 MUST be rejected (403).
+    let (st, _, _) = https_request(
         addr,
         &ios_client,
         "POST",
         "/api/v1/devices",
         &[],
+        Some(r#"{"name":"csrf-phone"}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "mTLS POST without X-Hopak-Request must be rejected");
+
+    // WEB-01: iOS cert cannot borrow the browser session's unlocked authority key -> 423 Locked!
+    let (st, _, body) = https_request(
+        addr,
+        &ios_client,
+        "POST",
+        "/api/v1/devices",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"name":"guest-phone"}"#),
+    )
+    .await;
+    assert_eq!(st, 423, "iOS cert must unlock its own vault scope: {body}");
+
+    // iOS cert unlocks its own vault scope -> device add succeeds.
+    let (st, _, body) = https_request(
+        addr,
+        &ios_client,
+        "POST",
+        "/api/v1/authority/unlock",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"passphrase":"authority-pass-42"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "ios vault unlock failed: {body}");
+
+    let (st, _, body) = https_request(
+        addr,
+        &ios_client,
+        "POST",
+        "/api/v1/devices",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
         Some(r#"{"name":"guest-phone"}"#),
     )
     .await;
@@ -524,7 +627,7 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &ios_client,
         "POST",
         "/api/v1/defense/ban",
-        &[],
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
         Some(r#"{"target":"203.0.113.9"}"#),
     )
     .await;
@@ -540,7 +643,11 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "PATCH",
         &format!("/api/v1/admin/certs/{}", issued_ios.cert_id),
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         Some(r#"{"permissions":["read"]}"#),
     )
     .await;
@@ -551,7 +658,7 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &ios_client,
         "POST",
         "/api/v1/devices",
-        &[],
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
         Some(r#"{"name":"blocked-phone"}"#),
     )
     .await;
@@ -567,7 +674,7 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &ios_client,
         "POST",
         "/api/v1/update/check",
-        &[],
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
         Some(r#"{"include_prerelease":false}"#),
     )
     .await;
@@ -579,7 +686,11 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "POST",
         "/api/v1/update/check",
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         Some(r#"{"include_prerelease":false}"#),
     )
     .await;
@@ -590,7 +701,11 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "POST",
         "/api/v1/update/apply",
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         Some(r#"{"dry_run":true}"#),
     )
     .await;
@@ -603,7 +718,11 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "POST",
         &format!("/api/v1/admin/certs/{}/revoke", issued_ios.cert_id),
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         None,
     )
     .await;
@@ -619,7 +738,7 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
             &browser,
             "POST",
             "/api/v1/auth/login",
-            &[],
+            &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
             Some(r#"{"username":"attacker","password":"wrong-password"}"#),
         )
         .await;
@@ -630,7 +749,7 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         &browser,
         "POST",
         "/api/v1/auth/login",
-        &[],
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
         Some(r#"{"username":"attacker","password":"wrong-password"}"#),
     )
     .await;
@@ -651,6 +770,322 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
     assert!(audit_body.contains("device.add"));
     assert!(audit_body.contains("cert.perms"));
     assert!(audit_body.contains("cert.revoke"));
+
+    let _sent = tx.send(());
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn security_regressions_web01_web02_web03_web04_web06() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let (ca, server_cert) = store.ensure_pki(&["127.0.0.1".to_owned()]).unwrap();
+    let ca = Arc::new(ca);
+
+    // WEB-06: AdminCa private key lives in dedicated 0600 admin-ca.key outside web.db.
+    let ca_key_path = store.ca_key_path();
+    let key_meta = std::fs::symlink_metadata(&ca_key_path).unwrap();
+    assert!(key_meta.is_file());
+    assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
+    // Verify UI app.js sends X-Hopak-Request and requires out-of-band fingerprint input.
+    let js = include_str!("../ui/app.js");
+    assert!(js.contains("X-Hopak-Request"));
+    assert!(js.contains("data-inv-fp-input"));
+    assert!(!js.contains("data-fp="));
+
+    store
+        .create_user("owner", "owner-secret-pass-99", PermissionSet::FULL)
+        .unwrap();
+    store
+        .create_user(
+            "cert-mgr",
+            "certmgr-secret-pass-99",
+            PermissionSet::parse_spec("read,certs").unwrap(),
+        )
+        .unwrap();
+    store
+        .create_user("viewer", "viewer-secret-pass-99", PermissionSet::VIEWER)
+        .unwrap();
+
+    let full_cert = ca
+        .issue_client_cert(
+            "owner-cert",
+            None,
+            PermissionSet::FULL,
+            "https://127.0.0.1:8443",
+            30,
+            unix_now(),
+        )
+        .unwrap();
+    store.record_client_cert(&full_cert).unwrap();
+
+    let cert_mgr_mtls = ca
+        .issue_client_cert(
+            "delegated-cert-mgr",
+            None,
+            PermissionSet::parse_spec("read,certs").unwrap(),
+            "https://127.0.0.1:8443",
+            30,
+            unix_now(),
+        )
+        .unwrap();
+    store.record_client_cert(&cert_mgr_mtls).unwrap();
+
+    let viewer_cert = ca
+        .issue_client_cert(
+            "readonly-iphone",
+            None,
+            PermissionSet::VIEWER,
+            "https://127.0.0.1:8443",
+            30,
+            unix_now(),
+        )
+        .unwrap();
+    store.record_client_cert(&viewer_cert).unwrap();
+
+    let argon2_permits = AppState::<FakeBackend>::default_argon2_semaphore();
+    let acceptor = build_tls_acceptor(&ca, &server_cert).unwrap();
+    let state = Arc::new(AppState {
+        store: Arc::clone(&store),
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: Arc::clone(&argon2_permits),
+        backend: Arc::new(FakeBackend::new("authority-pass-42")),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl: Arc::new(std::sync::RwLock::new(None)),
+    });
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_https(listener, acceptor, router, async {
+            let _closed = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let browser = tls_client(&ca, None);
+    let owner_mtls = tls_client(&ca, Some((&full_cert.cert_der, &full_cert.key_pkcs8)));
+    let mgr_mtls = tls_client(&ca, Some((&cert_mgr_mtls.cert_der, &cert_mgr_mtls.key_pkcs8)));
+    let viewer_mtls = tls_client(&ca, Some((&viewer_cert.cert_der, &viewer_cert.key_pkcs8)));
+
+    // WEB-01: Read-only viewer cannot lock the authority vault (403).
+    let (st, _, _) = https_request(
+        addr,
+        &viewer_mtls,
+        "POST",
+        "/api/v1/authority/lock",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403, "read-only viewer must not be able to lock vault");
+
+    // WEB-03: Sec-Fetch-Site: cross-site and mismatched Origin rejected even with X-Hopak-Request.
+    let (st, _, _) = https_request(
+        addr,
+        &owner_mtls,
+        "POST",
+        "/api/v1/authority/lock",
+        &[
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403, "cross-site Sec-Fetch-Site must be rejected");
+
+    let (st, _, _) = https_request(
+        addr,
+        &owner_mtls,
+        "POST",
+        "/api/v1/authority/lock",
+        &[
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+            ("Origin", "https://evil.example"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403, "mismatched Origin must be rejected");
+
+    // Same-origin Origin + Sec-Fetch-Site: same-origin + X-Hopak-Request: 1 succeeds.
+    let (st, _, body) = https_request(
+        addr,
+        &owner_mtls,
+        "POST",
+        "/api/v1/authority/lock",
+        &[
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Origin", "https://localhost"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "same-origin mTLS POST failed: {body}");
+
+    // WEB-02: Delegated `read,certs` principal CANNOT escalate privileges or touch `owner`.
+    let (st, _, _) = https_request(
+        addr,
+        &mgr_mtls,
+        "POST",
+        "/api/v1/admin/users",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"username":"pwn","password":"long-password-123","permissions":["read","nodes"]}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "creating user with unheld permission must be 403");
+
+    let (st, _, _) = https_request(
+        addr,
+        &mgr_mtls,
+        "POST",
+        "/api/v1/admin/certs",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"name":"pwn-cert","permissions":["read","policy"]}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "issuing cert with unheld permission must be 403");
+
+    let (st, _, _) = https_request(
+        addr,
+        &mgr_mtls,
+        "POST",
+        "/api/v1/admin/users/owner/password",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"password":"hijacked-password-99"}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "resetting higher-privileged user password must be 403");
+
+    let (st, _, _) = https_request(
+        addr,
+        &mgr_mtls,
+        "PATCH",
+        "/api/v1/admin/users/owner",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"disabled":true}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "disabling higher-privileged user must be 403");
+
+    let (st, _, _) = https_request(
+        addr,
+        &mgr_mtls,
+        "DELETE",
+        "/api/v1/admin/users/owner",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403, "deleting higher-privileged user must be 403");
+
+    let (st, _, _) = https_request(
+        addr,
+        &mgr_mtls,
+        "POST",
+        &format!("/api/v1/admin/certs/{}/revoke", full_cert.cert_id),
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403, "revoking higher-privileged cert must be 403");
+
+    let (st, _, _) = https_request(
+        addr,
+        &mgr_mtls,
+        "POST",
+        &format!("/api/v1/admin/certs/{}/rotate", full_cert.cert_id),
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"valid_days":30}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "rotating higher-privileged cert must be 403");
+
+    let (st, _, _) = https_request(
+        addr,
+        &mgr_mtls,
+        "PATCH",
+        &format!("/api/v1/admin/certs/{}", viewer_cert.cert_id),
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"permissions":["read","updates"]}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "widening cert beyond caller perms must be 403");
+
+    // Delegated `read,certs` CAN create a `read`-only user and rotate a `read`-only cert.
+    let (st, _, body) = https_request(
+        addr,
+        &mgr_mtls,
+        "POST",
+        "/api/v1/admin/users",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"username":"sub-viewer","password":"viewer-pass-123","permissions":["read"]}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "attenuated user creation should succeed: {body}");
+
+    // WEB-01 + WEB-04: Bounded Argon2id semaphore (2 permits) rejects 3rd concurrent op with 429.
+    let p1 = Arc::clone(&argon2_permits).try_acquire_owned().unwrap();
+    let p2 = Arc::clone(&argon2_permits).try_acquire_owned().unwrap();
+    let (st, _, _) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/auth/login",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"username":"owner","password":"owner-secret-pass-99"}"#),
+    )
+    .await;
+    assert_eq!(st, 429, "login must return 429 when Argon2id semaphore is full");
+    let (st, _, _) = https_request(
+        addr,
+        &owner_mtls,
+        "POST",
+        "/api/v1/authority/unlock",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"passphrase":"authority-pass-42"}"#),
+    )
+    .await;
+    assert_eq!(
+        st, 429,
+        "vault unlock must return 429 when Argon2id semaphore is full"
+    );
+    drop(p1);
+    drop(p2);
+
+    // WEB-01: Wrong passphrase on /authority/unlock triggers immediate exponential backoff (429).
+    let (st, _, _) = https_request(
+        addr,
+        &owner_mtls,
+        "POST",
+        "/api/v1/authority/unlock",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"passphrase":"wrong-authority-pass"}"#),
+    )
+    .await;
+    assert_eq!(st, 401);
+    let (st, _, _) = https_request(
+        addr,
+        &owner_mtls,
+        "POST",
+        "/api/v1/authority/unlock",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"passphrase":"authority-pass-42"}"#),
+    )
+    .await;
+    assert_eq!(
+        st, 429,
+        "second immediate vault unlock attempt must be backed off"
+    );
 
     let _sent = tx.send(());
     srv_handle.await.unwrap();

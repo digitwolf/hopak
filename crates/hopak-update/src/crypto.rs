@@ -39,6 +39,14 @@ const SIG_ARMOR_PREFIX: &str = "hopak-mldsa87-sig-v1:";
 /// Armored header prefix for a serialized 32-byte `ML-DSA-87` release signing seed.
 const SEED_ARMOR_PREFIX: &str = "hopak-mldsa87-seed-v1:";
 
+/// Signed comment header inside `SHA384SUMS` carrying the release issuance Unix timestamp
+/// (`# hopak-issued-at: <unix_ts>`), compatible with `sha384sum -c` and covered by `ML-DSA-87`.
+pub const ISSUED_AT_HEADER_PREFIX: &str = "# hopak-issued-at:";
+
+/// Staleness warning threshold for a signed release manifest (30 days in seconds); manifests older
+/// than this trigger a freeze-attack staleness warning in `hopak status` / `hopak update`.
+pub const MANIFEST_STALE_WARN_SECS: u64 = 30 * 86_400;
+
 /// Expected byte length of an `ML-DSA-87` secret seed (FIPS 204).
 pub const MLDSA87_SEED_LEN: usize = 32;
 
@@ -582,8 +590,16 @@ pub struct VerifiedManifest {
     pub tag: String,
     /// Uppercase fingerprint of the trusted `ML-DSA-87` key that verified this manifest.
     pub verified_by_fingerprint: String,
+    /// Signed issuance Unix timestamp parsed from `# hopak-issued-at: <unix_ts>`, when present.
+    pub issued_at: Option<u64>,
     /// Asset filename -> `SHA-384` digest mapping (deterministic `BTreeMap` order).
     pub digests: BTreeMap<String, Sha384Digest>,
+}
+
+/// Formats a canonical `# hopak-issued-at: <unix_ts>\n` header line for inclusion inside
+/// `SHA384SUMS` before `ML-DSA-87` signing.
+pub fn format_issued_at_header(unix_ts: u64) -> String {
+    format!("{ISSUED_AT_HEADER_PREFIX} {unix_ts}\n")
 }
 
 impl VerifiedManifest {
@@ -626,10 +642,11 @@ pub fn verify_and_parse_manifest(
         line: 1,
         reason: "SHA384SUMS is not valid UTF-8",
     })?;
-    let digests = parse_sha384sums(text)?;
+    let (digests, issued_at) = parse_sha384sums_with_metadata(text)?;
     Ok(VerifiedManifest {
         tag: tag.to_owned(),
         verified_by_fingerprint,
+        issued_at,
         digests,
     })
 }
@@ -637,11 +654,46 @@ pub fn verify_and_parse_manifest(
 /// Parses standard `sha384sum` lines (`<96 hex>  <filename>`) strictly, rejecting path traversal and
 /// duplicate entries.
 pub fn parse_sha384sums(text: &str) -> Result<BTreeMap<String, Sha384Digest>, CryptoError> {
+    parse_sha384sums_with_metadata(text).map(|(digests, _issued_at)| digests)
+}
+
+/// Parses standard `sha384sum` lines together with an optional signed
+/// `# hopak-issued-at: <unix_ts>` header comment.
+pub fn parse_sha384sums_with_metadata(
+    text: &str,
+) -> Result<(BTreeMap<String, Sha384Digest>, Option<u64>), CryptoError> {
     let mut map = BTreeMap::new();
+    let mut issued_at: Option<u64> = None;
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(raw_ts) = line.strip_prefix(ISSUED_AT_HEADER_PREFIX) {
+            if issued_at.is_some() {
+                return Err(CryptoError::InvalidManifest {
+                    line: line_no,
+                    reason: "duplicate # hopak-issued-at header",
+                });
+            }
+            let ts = raw_ts
+                .trim()
+                .parse::<u64>()
+                .map_err(|_err| CryptoError::InvalidManifest {
+                    line: line_no,
+                    reason: "invalid # hopak-issued-at Unix timestamp",
+                })?;
+            if ts == 0 {
+                return Err(CryptoError::InvalidManifest {
+                    line: line_no,
+                    reason: "# hopak-issued-at timestamp must be positive",
+                });
+            }
+            issued_at = Some(ts);
+            continue;
+        }
+        if line.starts_with('#') {
             continue;
         }
         if map.len() >= MAX_MANIFEST_ENTRIES {
@@ -675,7 +727,7 @@ pub fn parse_sha384sums(text: &str) -> Result<BTreeMap<String, Sha384Digest>, Cr
             reason: "manifest contains no asset entries",
         });
     }
-    Ok(map)
+    Ok((map, issued_at))
 }
 
 /// Loads all trusted `ML-DSA-87` release public keys from compiled-in [`OFFICIAL_RELEASE_KEYS`],

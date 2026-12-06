@@ -5,21 +5,28 @@
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
-    reason = "integration tests may panic to pinpoint assertion failures"
+    clippy::too_many_lines,
+    reason = "integration tests may panic and run multi-step end-to-end scenarios"
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use hopak_update::crypto::{CryptoError, ReleaseSigningSeed, Sha384Digest};
+use hopak_update::crypto::{
+    CryptoError, MANIFEST_STALE_WARN_SECS, ReleaseSigningSeed, Sha384Digest, format_issued_at_header,
+};
 use hopak_update::http::{GitHubAsset, GitHubRelease, PqcGitHubClient};
 use hopak_update::install::ReleaseArch;
-use hopak_update::state::{CachedUpdateState, InstallMethodKind, SignatureStatus, read_cached_state};
+use hopak_update::state::{
+    CachedUpdateState, InstallMethodKind, SignatureStatus, StateError, UpdateLock, cache_installed_deb,
+    capture_rollback_snapshot, read_cached_state, rollback_dir_in, staging_dir_in, verified_rollback_deb,
+};
 use hopak_update::{
     ApplyMode, ApplyOptions, SHA384SUMS_ASSET, SHA384SUMS_SIG_ASSET, UpdateConfig, UpdateError,
     apply_with_client, check_with_client, rollback_in,
@@ -77,14 +84,37 @@ fn no_probe() -> Option<fn() -> std::future::Ready<bool>> {
     None
 }
 
-fn find_good_elf_bin() -> &'static Path {
-    for p in ["/usr/bin/true", "/bin/true", "/usr/bin/echo", "/bin/echo"] {
-        let path = Path::new(p);
-        if path.is_file() {
-            return path;
-        }
+/// Compiles a tiny real Linux ELF binary that prints `hopak <version>` on `--version` and exits 0.
+fn build_version_elf(work_dir: &Path, label: &str, reported_version: &str) -> PathBuf {
+    let bin_path = work_dir.join(format!("fake-hopak-{label}"));
+    let c_path = work_dir.join(format!("fake-hopak-{label}.c"));
+    let src =
+        format!("#include <stdio.h>\nint main(void) {{ puts(\"hopak {reported_version}\"); return 0; }}\n");
+    fs::write(&c_path, src).expect("write test c source");
+    if let Ok(status) = Command::new("cc")
+        .arg("-O0")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        && status.success()
+    {
+        return bin_path;
     }
-    panic!("no standard ELF test binary (/bin/true or /bin/echo) found on Linux host")
+    let rs_path = work_dir.join(format!("fake-hopak-{label}.rs"));
+    fs::write(
+        &rs_path,
+        format!("fn main() {{ println!(\"hopak {reported_version}\"); }}\n"),
+    )
+    .expect("write test rs source");
+    let status = Command::new("rustc")
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .expect("run rustc to build test ELF");
+    assert!(status.success(), "rustc failed building test ELF: {status}");
+    bin_path
 }
 
 fn build_tarball(work_dir: &Path, bundle_name: &str, elf_src: &Path) -> Vec<u8> {
@@ -122,17 +152,26 @@ fn make_client(server: &MockGitHubServer) -> PqcGitHubClient {
     .expect("build client")
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test server builder supports tag, signing tag, issued-at, and digest overrides"
+)]
 fn build_mock_state(
     port: u16,
     tag: &str,
     sign_tag: &str,
+    issued_at: Option<u64>,
     asset_name: &str,
     tarball_bytes: Vec<u8>,
     digest_override: Option<Sha384Digest>,
     seed: &ReleaseSigningSeed,
 ) -> Arc<MockGitHubState> {
     let digest = digest_override.unwrap_or_else(|| Sha384Digest::of(&tarball_bytes));
-    let sums = format!("{digest}  {asset_name}\n");
+    let mut sums = String::new();
+    if let Some(ts) = issued_at {
+        sums.push_str(&format_issued_at_header(ts));
+    }
+    let _infallible = writeln!(sums, "{digest}  {asset_name}");
     let sig = seed
         .sign_manifest(sign_tag, sums.as_bytes())
         .expect("sign SHA384SUMS");
@@ -191,6 +230,27 @@ async fn start_signed_release_server(
     digest_override: Option<Sha384Digest>,
     seed: &ReleaseSigningSeed,
 ) -> MockGitHubServer {
+    start_signed_release_server_with_issued_at(
+        tag,
+        sign_tag,
+        Some(unix_now()),
+        asset_name,
+        tarball_bytes,
+        digest_override,
+        seed,
+    )
+    .await
+}
+
+async fn start_signed_release_server_with_issued_at(
+    tag: &str,
+    sign_tag: &str,
+    issued_at: Option<u64>,
+    asset_name: &str,
+    tarball_bytes: Vec<u8>,
+    digest_override: Option<Sha384Digest>,
+    seed: &ReleaseSigningSeed,
+) -> MockGitHubServer {
     let now = unix_now();
     let ca = AdminCa::generate(now).expect("generate test CA");
     let server_bundle = ca
@@ -212,6 +272,7 @@ async fn start_signed_release_server(
         addr.port(),
         tag,
         sign_tag,
+        issued_at,
         asset_name,
         tarball_bytes,
         digest_override,
@@ -234,7 +295,9 @@ async fn start_signed_release_server(
                     let shared = Arc::clone(&shared);
                     async move {
                         let path = req.uri().path().to_owned();
-                        if path == "/repos/digitwolf/hopak/releases/latest" {
+                        if path == "/repos/digitwolf/hopak/releases/latest"
+                            || path.starts_with("/repos/digitwolf/hopak/releases/tags/")
+                        {
                             return Ok::<_, std::convert::Infallible>(
                                 Response::builder()
                                     .status(StatusCode::OK)
@@ -279,8 +342,9 @@ async fn pqc_tls13_check_apply_tarball_and_rollback_e2e() {
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
 
-    let good_elf = find_good_elf_bin();
-    let orig_bytes = fs::read(good_elf).expect("read good elf");
+    let old_elf = build_version_elf(tmp.path(), "009", "0.0.9");
+    let new_elf = build_version_elf(tmp.path(), "020", "0.2.0");
+    let orig_bytes = fs::read(&old_elf).expect("read old elf");
     for name in ["hopak", "hopakd", "hopak-coord"] {
         fs::write(bin_dir.join(name), &orig_bytes).expect("seed old bin");
     }
@@ -292,7 +356,7 @@ async fn pqc_tls13_check_apply_tarball_and_rollback_e2e() {
 
     let arch = ReleaseArch::current().expect("arch");
     let asset_name = arch.tarball_asset_name("0.2.0");
-    let tarball = build_tarball(tmp.path(), "hopak-0.2.0", good_elf);
+    let tarball = build_tarball(tmp.path(), "hopak-0.2.0", &new_elf);
 
     let server = start_signed_release_server("v0.2.0", "v0.2.0", &asset_name, tarball, None, &seed).await;
     let client = make_client(&server);
@@ -370,7 +434,11 @@ async fn rejects_forged_signature_tag_swap_and_digest_tampering() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let arch = ReleaseArch::current().expect("arch");
     let asset_name = arch.tarball_asset_name("0.2.0");
-    let tarball = build_tarball(tmp.path(), "hopak-0.2.0", find_good_elf_bin());
+    let tarball = build_tarball(
+        tmp.path(),
+        "hopak-0.2.0",
+        &build_version_elf(tmp.path(), "reject-020", "0.2.0"),
+    );
 
     let trusted_seed = ReleaseSigningSeed::generate().expect("trusted keygen");
     let rogue_seed = ReleaseSigningSeed::generate().expect("rogue keygen");
@@ -468,7 +536,11 @@ async fn default_pinned_official_key_rejects_untrusted_release() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let arch = ReleaseArch::current().expect("arch");
     let asset_name = arch.tarball_asset_name("0.2.0");
-    let tarball = build_tarball(tmp.path(), "hopak-0.2.0", find_good_elf_bin());
+    let tarball = build_tarball(
+        tmp.path(),
+        "hopak-0.2.0",
+        &build_version_elf(tmp.path(), "official-020", "0.2.0"),
+    );
     let rogue_seed = ReleaseSigningSeed::generate().expect("rogue keygen");
     let srv = start_signed_release_server("v0.2.0", "v0.2.0", &asset_name, tarball, None, &rogue_seed).await;
 
@@ -511,8 +583,8 @@ async fn automatically_rolls_back_when_new_binary_fails_health_check() {
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
 
-    let good_elf = find_good_elf_bin();
-    let good_bytes = fs::read(good_elf).expect("read good elf");
+    let good_elf = build_version_elf(tmp.path(), "good-009", "0.0.9");
+    let good_bytes = fs::read(&good_elf).expect("read good elf");
     for name in ["hopak", "hopakd", "hopak-coord"] {
         fs::write(bin_dir.join(name), &good_bytes).expect("seed good bin");
     }
@@ -571,5 +643,264 @@ async fn automatically_rolls_back_when_new_binary_fails_health_check() {
             .as_deref()
             .is_some_and(|s| s.contains("automatically rolled back")),
         "{cached:?}"
+    );
+}
+
+#[tokio::test]
+async fn security_regressions_upd01_upd02_upd03_upd04() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+    let elf_010 = build_version_elf(tmp.path(), "010", "0.1.0");
+    let elf_020 = build_version_elf(tmp.path(), "020", "0.2.0");
+    let elf_030 = build_version_elf(tmp.path(), "030", "0.3.0");
+    let orig_bytes = fs::read(&elf_010).expect("read 0.1.0 elf");
+    for name in ["hopak", "hopakd", "hopak-coord"] {
+        fs::write(bin_dir.join(name), &orig_bytes).expect("seed 0.1.0 bin");
+    }
+
+    let seed = ReleaseSigningSeed::generate().expect("keygen");
+    let pub_path = tmp.path().join("release.pub");
+    fs::write(&pub_path, seed.public_key().unwrap().to_armored()).expect("write pub");
+
+    let arch = ReleaseArch::current().expect("arch");
+    let cfg = UpdateConfig {
+        state_dir: state_dir.clone(),
+        bin_dir: bin_dir.clone(),
+        release_pubkey: Some(pub_path),
+        release_keys_dir: tmp.path().join("empty"),
+        current_version: "0.1.0".to_owned(),
+        arch: Some(arch),
+        skip_systemd: true,
+    };
+
+    // UPD-01: Check observes signed v0.3.0 with a recent # hopak-issued-at timestamp, raising
+    // highest_seen_version to 0.3.0.
+    let now = unix_now();
+    let asset_030 = arch.tarball_asset_name("0.3.0");
+    let tb_030 = build_tarball(tmp.path(), "hopak-0.3.0", &elf_030);
+    let srv_030 = start_signed_release_server_with_issued_at(
+        "v0.3.0",
+        "v0.3.0",
+        Some(now),
+        &asset_030,
+        tb_030,
+        None,
+        &seed,
+    )
+    .await;
+    let chk_030 = check_with_client(
+        &cfg,
+        &make_client(&srv_030),
+        false,
+        Some(InstallMethodKind::Tarball),
+    )
+    .await
+    .expect("check 0.3.0");
+    assert_eq!(chk_030.manifest_issued_at, Some(now));
+    assert!(!chk_030.manifest_stale);
+
+    // UPD-01: Attacker repoints GitHub `latest` to historically signed v0.2.0 (stale > 30d).
+    let stale_ts = now.saturating_sub(MANIFEST_STALE_WARN_SECS + 3600);
+    let asset_020 = arch.tarball_asset_name("0.2.0");
+    let tb_020 = build_tarball(tmp.path(), "hopak-0.2.0", &elf_020);
+    let srv_020 = start_signed_release_server_with_issued_at(
+        "v0.2.0",
+        "v0.2.0",
+        Some(stale_ts),
+        &asset_020,
+        tb_020.clone(),
+        None,
+        &seed,
+    )
+    .await;
+    let chk_stale = check_with_client(
+        &cfg,
+        &make_client(&srv_020),
+        false,
+        Some(InstallMethodKind::Tarball),
+    )
+    .await
+    .expect("check stale 0.2.0");
+    assert!(
+        chk_stale.manifest_stale,
+        "manifest older than 30d must flag stale"
+    );
+
+    // Automatic `latest` apply MUST refuse v0.2.0 below highest_seen_version 0.3.0, even with
+    // allow_downgrade=true when requested_version is None!
+    let err = apply_with_client(
+        &cfg,
+        &make_client(&srv_020),
+        &ApplyOptions {
+            requested_version: None,
+            method_override: Some(InstallMethodKind::Tarball),
+            mode: ApplyMode::DryRun,
+            allow_downgrade: true,
+            ..ApplyOptions::default()
+        },
+        no_probe(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::DowngradeBlocked { .. }),
+        "expected DowngradeBlocked on superseded latest, got: {err:?}"
+    );
+
+    // Explicit --version + --allow-downgrade IS permitted.
+    let explicit = apply_with_client(
+        &cfg,
+        &make_client(&srv_020),
+        &ApplyOptions {
+            requested_version: Some("0.2.0".to_owned()),
+            method_override: Some(InstallMethodKind::Tarball),
+            mode: ApplyMode::DryRun,
+            allow_downgrade: true,
+            ..ApplyOptions::default()
+        },
+        no_probe(),
+    )
+    .await
+    .expect("explicit --version --allow-downgrade should succeed");
+    assert_eq!(explicit.installed_version, "0.2.0");
+
+    // UPD-03: Path traversal in requested_version MUST be rejected BEFORE contacting GitHub API.
+    let err = apply_with_client(
+        &cfg,
+        &make_client(&srv_020),
+        &ApplyOptions {
+            requested_version: Some("v/../../../../repos/evil/fork/releases/latest".to_owned()),
+            method_override: Some(InstallMethodKind::Tarball),
+            mode: ApplyMode::DryRun,
+            ..ApplyOptions::default()
+        },
+        no_probe(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            UpdateError::Crypto {
+                source: CryptoError::InvalidVersion { .. }
+            }
+        ),
+        "expected InvalidVersion on traversal input, got: {err:?}"
+    );
+
+    // UPD-03: Server returning tag v0.2.0 when caller requested v0.4.0 MUST fail with TagMismatch.
+    let err = apply_with_client(
+        &cfg,
+        &make_client(&srv_020),
+        &ApplyOptions {
+            requested_version: Some("0.4.0".to_owned()),
+            method_override: Some(InstallMethodKind::Tarball),
+            mode: ApplyMode::DryRun,
+            ..ApplyOptions::default()
+        },
+        no_probe(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::TagMismatch { .. }),
+        "expected TagMismatch, got: {err:?}"
+    );
+
+    // UPD-02: Holding updates/.lock MUST cause concurrent apply to fail with AlreadyLocked.
+    let held_lock = UpdateLock::try_acquire(&state_dir).expect("acquire lock");
+    let err = apply_with_client(
+        &cfg,
+        &make_client(&srv_030),
+        &ApplyOptions {
+            method_override: Some(InstallMethodKind::Tarball),
+            mode: ApplyMode::DryRun,
+            ..ApplyOptions::default()
+        },
+        no_probe(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            UpdateError::State {
+                source: StateError::AlreadyLocked { .. }
+            }
+        ),
+        "expected AlreadyLocked while lock held, got: {err:?}"
+    );
+    drop(held_lock);
+
+    // UPD-04: Staging directory has 0700 permissions and wrong `--version` stdout triggers rollback.
+    let staging_mode = fs::symlink_metadata(staging_dir_in(&state_dir))
+        .expect("stat staging")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(staging_mode, 0o700, "updates/staging must be 0700");
+
+    let wrong_ver_tb = build_tarball(tmp.path(), "hopak-0.4.0", &elf_010);
+    let asset_040 = arch.tarball_asset_name("0.4.0");
+    let srv_wrong_ver = start_signed_release_server_with_issued_at(
+        "v0.4.0",
+        "v0.4.0",
+        Some(now + 10),
+        &asset_040,
+        wrong_ver_tb,
+        None,
+        &seed,
+    )
+    .await;
+    let err = apply_with_client(
+        &cfg,
+        &make_client(&srv_wrong_ver),
+        &ApplyOptions {
+            method_override: Some(InstallMethodKind::Tarball),
+            mode: ApplyMode::Install {
+                restart_services: false,
+            },
+            ..ApplyOptions::default()
+        },
+        no_probe(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::RolledBack { .. }),
+        "expected RolledBack when --version stdout mismatches target version, got: {err:?}"
+    );
+    let rb_mode = fs::symlink_metadata(rollback_dir_in(&state_dir))
+        .expect("stat rollback")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(rb_mode, 0o700, "updates/rollback must be 0700");
+
+    // UPD-04: Prior `.deb` caching + rollback verification.
+    let fake_deb = tmp.path().join("hopak_0.1.0_amd64.deb");
+    fs::write(&fake_deb, b"!<arch>\nfake-deb-content-0.1.0").expect("write fake deb");
+    cache_installed_deb(&state_dir, &fake_deb).expect("cache current.deb");
+    let deb_rec = capture_rollback_snapshot(
+        &state_dir,
+        &bin_dir,
+        "0.1.0",
+        "0.2.0",
+        InstallMethodKind::Deb,
+        now + 20,
+    )
+    .expect("capture deb rollback");
+    let prev_deb = verified_rollback_deb(&state_dir, &deb_rec)
+        .expect("verify previous.deb")
+        .expect("previous.deb should be retained");
+    assert!(prev_deb.is_file());
+    fs::write(&prev_deb, b"!<arch>\ntampered-deb").expect("tamper deb");
+    let err = verified_rollback_deb(&state_dir, &deb_rec).unwrap_err();
+    assert!(
+        matches!(err, StateError::RollbackDigestMismatch { .. }),
+        "tampered previous.deb must fail SHA-384 check, got: {err:?}"
     );
 }

@@ -315,7 +315,25 @@ impl PqcGitHubClient {
         include_prerelease: bool,
     ) -> Result<(GitHubRelease, String), HttpError> {
         if let Some(tag) = requested_tag {
-            let url = format!("{}/repos/{}/releases/tags/{tag}", self.api_base, self.repository);
+            // Defense-in-depth (UPD-03): reject any tag containing path/query/fragment delimiters
+            // or failing strict SemVer parsing before interpolating into the GitHub API path.
+            let parsed_ver = tag
+                .parse::<super::crypto::SemVer>()
+                .map_err(|_err| HttpError::RejectedUrl {
+                    url: tag.to_owned(),
+                    reason: "requested release tag is not a valid SemVer tag",
+                })?;
+            let canonical_tag = format!("v{}", parsed_ver.to_version_string());
+            if tag != canonical_tag {
+                return Err(HttpError::RejectedUrl {
+                    url: tag.to_owned(),
+                    reason: "requested release tag must be canonical vMAJOR.MINOR.PATCH[-PRE]",
+                });
+            }
+            let url = format!(
+                "{}/repos/{}/releases/tags/{canonical_tag}",
+                self.api_base, self.repository
+            );
             let fetched = self
                 .get_bytes(&url, "application/vnd.github+json", MAX_RELEASE_JSON_BYTES)
                 .await?;

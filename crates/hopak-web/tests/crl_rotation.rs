@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
 use hopak_trust::Passphrase;
-use hopak_web::api::{AppState, CSRF_HEADER_NAME, build_router};
+use hopak_web::api::{AppState, CSRF_HEADER_NAME, REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE, build_router};
 use hopak_web::backend::{
     ActionOutcome, AdminBackend, AuthorityStatus, DefenseBanRequest, DeviceAddRequest, DeviceAddResult,
     DeviceExitRequest, DeviceRenewRequest, DoctorReport, InviteConfirmRequest, InviteCreateRequest,
@@ -21,14 +21,17 @@ use hopak_web::backend::{
     PolicyDocument, PolicyPlanResult, RosterLogEntry, UpdateApplyRequest, UpdateStatus,
 };
 use hopak_web::error::BackendError;
-use hopak_web::perms::PermissionSet;
+use hopak_web::perms::{PermissionSet, VaultScope};
 use hopak_web::pki::{
     AdminCa, MAX_CLIENT_CERT_DAYS, SERVER_ROTATION_SECS, extract_cert_serial, unix_now,
     verify_leaf_cert_with_crl,
 };
-use hopak_web::session::{LoginRateLimiter, SessionManager};
+use hopak_web::session::{LoginRateLimiter, SessionManager, VaultUnlockRateLimiter};
 use hopak_web::store::WebStore;
-use hopak_web::tls::{build_tls_acceptor_with_crl, serve_https};
+use hopak_web::tls::{
+    CRL_RESIGN_INTERVAL_SECS, build_tls_acceptor_live, build_tls_acceptor_with_crl, refresh_pki_and_crl_at,
+    serve_https,
+};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use serde_json::{Value, json};
@@ -41,7 +44,7 @@ use tokio_rustls::TlsConnector;
 struct NoopBackend;
 
 impl AdminBackend for NoopBackend {
-    async fn authority_status(&self) -> Result<AuthorityStatus, BackendError> {
+    async fn authority_status(&self, _scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
         Ok(AuthorityStatus {
             unlocked: false,
             remaining_secs: 0,
@@ -49,11 +52,15 @@ impl AdminBackend for NoopBackend {
             key_fingerprint: None,
         })
     }
-    async fn authority_unlock(&self, _passphrase: Passphrase) -> Result<AuthorityStatus, BackendError> {
-        self.authority_status().await
+    async fn authority_unlock(
+        &self,
+        scope: &VaultScope,
+        _passphrase: Passphrase,
+    ) -> Result<AuthorityStatus, BackendError> {
+        self.authority_status(scope).await
     }
-    async fn authority_lock(&self) -> Result<AuthorityStatus, BackendError> {
-        self.authority_status().await
+    async fn authority_lock(&self, scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
+        self.authority_status(scope).await
     }
     async fn status(&self) -> Result<Value, BackendError> {
         Ok(json!({ "ok": true }))
@@ -72,33 +79,54 @@ impl AdminBackend for NoopBackend {
     async fn roster_log(&self, _limit: usize) -> Result<Vec<RosterLogEntry>, BackendError> {
         Ok(vec![])
     }
-    async fn device_add(&self, _req: DeviceAddRequest) -> Result<DeviceAddResult, BackendError> {
+    async fn device_add(
+        &self,
+        _scope: &VaultScope,
+        _req: DeviceAddRequest,
+    ) -> Result<DeviceAddResult, BackendError> {
         Err(BackendError::Unavailable {
             message: "unused".to_owned(),
         })
     }
-    async fn device_renew(&self, _req: DeviceRenewRequest) -> Result<ActionOutcome, BackendError> {
+    async fn device_renew(
+        &self,
+        _scope: &VaultScope,
+        _req: DeviceRenewRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         Ok(ActionOutcome {
             message: String::new(),
             roster_serial: None,
             details: vec![],
         })
     }
-    async fn device_exit(&self, _req: DeviceExitRequest) -> Result<ActionOutcome, BackendError> {
+    async fn device_exit(
+        &self,
+        _scope: &VaultScope,
+        _req: DeviceExitRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         Ok(ActionOutcome {
             message: String::new(),
             roster_serial: None,
             details: vec![],
         })
     }
-    async fn device_rm(&self, _name: String, _force: bool) -> Result<ActionOutcome, BackendError> {
+    async fn device_rm(
+        &self,
+        _scope: &VaultScope,
+        _name: String,
+        _force: bool,
+    ) -> Result<ActionOutcome, BackendError> {
         Ok(ActionOutcome {
             message: String::new(),
             roster_serial: None,
             details: vec![],
         })
     }
-    async fn invite_create(&self, _req: InviteCreateRequest) -> Result<InviteCreateResult, BackendError> {
+    async fn invite_create(
+        &self,
+        _scope: &VaultScope,
+        _req: InviteCreateRequest,
+    ) -> Result<InviteCreateResult, BackendError> {
         Err(BackendError::Unavailable {
             message: "unused".to_owned(),
         })
@@ -106,21 +134,34 @@ impl AdminBackend for NoopBackend {
     async fn invite_pending(&self) -> Result<Vec<PendingRedemption>, BackendError> {
         Ok(vec![])
     }
-    async fn invite_confirm(&self, _req: InviteConfirmRequest) -> Result<ActionOutcome, BackendError> {
+    async fn invite_confirm(
+        &self,
+        _scope: &VaultScope,
+        _req: InviteConfirmRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         Ok(ActionOutcome {
             message: String::new(),
             roster_serial: None,
             details: vec![],
         })
     }
-    async fn node_set(&self, _req: NodeSetRequest) -> Result<ActionOutcome, BackendError> {
+    async fn node_set(
+        &self,
+        _scope: &VaultScope,
+        _req: NodeSetRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         Ok(ActionOutcome {
             message: String::new(),
             roster_serial: None,
             details: vec![],
         })
     }
-    async fn revoke(&self, _names: Vec<String>, _force: bool) -> Result<ActionOutcome, BackendError> {
+    async fn revoke(
+        &self,
+        _scope: &VaultScope,
+        _names: Vec<String>,
+        _force: bool,
+    ) -> Result<ActionOutcome, BackendError> {
         Ok(ActionOutcome {
             message: String::new(),
             roster_serial: None,
@@ -150,7 +191,11 @@ impl AdminBackend for NoopBackend {
             warnings: vec![],
         })
     }
-    async fn policy_apply(&self, _req: PolicyApplyRequest) -> Result<ActionOutcome, BackendError> {
+    async fn policy_apply(
+        &self,
+        _scope: &VaultScope,
+        _req: PolicyApplyRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         Ok(ActionOutcome {
             message: String::new(),
             roster_serial: None,
@@ -364,6 +409,8 @@ async fn crl_endpoints_cert_rotation_and_live_tls_revocation() {
         ca: Arc::clone(&ca),
         sessions: Arc::new(SessionManager::default()),
         rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<NoopBackend>::default_argon2_semaphore(),
         backend: Arc::new(NoopBackend),
         default_hub_url: "https://127.0.0.1:8443".to_owned(),
         live_crl: Arc::clone(&live_crl),
@@ -416,7 +463,7 @@ async fn crl_endpoints_cert_rotation_and_live_tls_revocation() {
         &browser,
         "POST",
         "/api/v1/auth/login",
-        &[],
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
         Some(r#"{"username":"admin","password":"router-secret-99"}"#),
     )
     .await
@@ -436,7 +483,11 @@ async fn crl_endpoints_cert_rotation_and_live_tls_revocation() {
         &browser,
         "POST",
         &format!("/api/v1/admin/certs/{}/rotate", issued.cert_id),
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         Some(r#"{"valid_days":90}"#),
     )
     .await
@@ -485,7 +536,11 @@ async fn crl_endpoints_cert_rotation_and_live_tls_revocation() {
         &browser,
         "POST",
         "/api/v1/admin/crl/refresh",
-        &[("Cookie", &cookie), (CSRF_HEADER_NAME, &csrf)],
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
         None,
     )
     .await
@@ -493,6 +548,121 @@ async fn crl_endpoints_cert_rotation_and_live_tls_revocation() {
     assert_eq!(st, 200);
     let refreshed_json: Value = serde_json::from_slice(&refreshed).unwrap();
     assert_eq!(refreshed_json["crl_number"].as_u64().unwrap(), num_before + 1);
+
+    let _sent = tx.send(());
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn tls13_only_and_background_crl_and_server_cert_refresh() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let t0 = unix_now();
+    let (ca, server_cert) = store.ensure_pki_at(&["127.0.0.1".to_owned()], t0).unwrap();
+    let ca = Arc::new(ca);
+
+    let initial_crl = store.ensure_crl(&ca).unwrap();
+    let live_crl = Arc::new(RwLock::new(Some(initial_crl.crl_der.clone())));
+    let (acceptor, live_cert) = build_tls_acceptor_live(&ca, &server_cert, Arc::clone(&live_crl)).unwrap();
+
+    let issued = ca
+        .issue_client_cert(
+            "cli-revoked-iphone",
+            None,
+            PermissionSet::VIEWER,
+            "https://127.0.0.1:8443",
+            90,
+            t0,
+        )
+        .unwrap();
+    store.record_client_cert(&issued).unwrap();
+
+    let state = Arc::new(AppState {
+        store: Arc::clone(&store),
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<NoopBackend>::default_argon2_semaphore(),
+        backend: Arc::new(NoopBackend),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl: Arc::clone(&live_crl),
+    });
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_https(listener, acceptor, router, async {
+            let _closed = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // 1. WEB-05: TLS 1.2-only client MUST be rejected by TLS 1.3-only server.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.cert_der.clone())).unwrap();
+    let tls12_cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tls12_connector = TlsConnector::from(Arc::new(tls12_cfg));
+    let _tls12_err = https_raw(addr, &tls12_connector, "GET", "/api/v1/health", &[], None)
+        .await
+        .unwrap_err();
+
+    // 2. WEB-05: CLI revocation persisted to web.db is picked up on next 60s refresh tick.
+    let _rev = store.revoke_client_cert(&issued.cert_id).unwrap();
+    let outcome1 = refresh_pki_and_crl_at(
+        &store,
+        &ca,
+        &["127.0.0.1".to_owned()],
+        &live_crl,
+        Some(&live_cert),
+        t0 + 60,
+    )
+    .unwrap();
+    assert!(outcome1.crl_updated && outcome1.crl_resigned);
+    assert!(!outcome1.server_cert_renewed);
+
+    let revoked_client = tls_client(&ca, Some((&issued.cert_der, &issued.key_pkcs8)));
+    let _revoked_tls = https_raw(addr, &revoked_client, "GET", "/api/v1/status", &[], None)
+        .await
+        .unwrap_err();
+
+    // 3. WEB-05: After 24h, refresh re-signs CRL so it never hits 7-day CrlExpired.
+    let crl_before = store.load_crl().unwrap().unwrap();
+    let outcome2 = refresh_pki_and_crl_at(
+        &store,
+        &ca,
+        &["127.0.0.1".to_owned()],
+        &live_crl,
+        Some(&live_cert),
+        t0 + 60 + CRL_RESIGN_INTERVAL_SECS,
+    )
+    .unwrap();
+    assert!(outcome2.crl_resigned && outcome2.crl_updated);
+    let crl_after = store.load_crl().unwrap().unwrap();
+    assert_eq!(crl_after.crl_number, crl_before.crl_number + 1);
+    assert!(crl_after.next_update > crl_before.next_update);
+
+    // 4. WEB-05: Server cert auto-renews at rotation/renewal window and hot-swaps LiveServerCertHandle.
+    let old_leaf = live_cert.read().unwrap().cert[0].as_ref().to_vec();
+    let outcome3 = refresh_pki_and_crl_at(
+        &store,
+        &ca,
+        &["127.0.0.1".to_owned()],
+        &live_crl,
+        Some(&live_cert),
+        t0 + SERVER_ROTATION_SECS,
+    )
+    .unwrap();
+    assert!(outcome3.server_cert_renewed);
+    let new_leaf = live_cert.read().unwrap().cert[0].as_ref().to_vec();
+    assert_ne!(old_leaf, new_leaf);
 
     let _sent = tx.send(());
     srv_handle.await.unwrap();

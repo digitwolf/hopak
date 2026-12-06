@@ -5,14 +5,26 @@ Wants=hopakd.service hopak-coord.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/hopak web serve --web-dir /var/lib/hopak-web --listen 0.0.0.0:8443
+User=hopak-web
+Group=hopak-web
+SupplementaryGroups=hopak-admin
+ExecStart=/usr/local/bin/hopak web serve --web-dir /var/lib/hopak-web --listen 127.0.0.1:8443 --listen-mesh
 Restart=on-failure
 RestartSec=3s
 UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 ReadWritePaths=/var/lib/hopak-web /var/lib/hopak-admin /run/hopak /run/hopak-coord
 LimitCORE=0
 

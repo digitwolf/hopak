@@ -8,9 +8,9 @@
 //! it again.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -21,6 +21,7 @@ use hopak_trust::seal::{self, HEADER_LEN, NONCE_LEN, SALT_LEN, TAG_LEN};
 use hopak_trust::{Passphrase, SealParams, Signed};
 use hopakd::random;
 use hopakd::text::hex;
+use rustix::fs::OFlags;
 use tokio::process::Command;
 use zeroize::Zeroizing;
 
@@ -28,6 +29,7 @@ use crate::args::{BackupCreateArgs, BackupRestoreArgs, Paths};
 use crate::authority::{AdminDir, PassphraseSource};
 use crate::roster::WRITER;
 use crate::runner::Clock;
+use crate::secret_file::{write_atomic_0600, write_atomic_0600_owned};
 use crate::untrusted::printable;
 
 /// Magic prefix and format version (1) of the unsealed backup payload.
@@ -42,8 +44,6 @@ const MAX_META_BYTES: usize = 16 * 1024;
 const MAX_REL_PATH_BYTES: usize = 256;
 /// Timeout for `sqlite3 VACUUM INTO` when snapshotting `coord.db`.
 const VACUUM_TIMEOUT: Duration = Duration::from_secs(15);
-/// Strict file mode for the archive and every restored file.
-const FILE_MODE: u32 = 0o600;
 /// Strict directory mode for restored state directories.
 const DIR_MODE: u32 = 0o700;
 
@@ -56,6 +56,7 @@ const RESTORE_PROMPT: &str = "passphrase of the backup archive: ";
 const AGENT_FILES: &[&str] = &[
     "identity.key",
     "mesh.key",
+    "next_mesh.key",
     "gateway.key",
     "anchor",
     "join",
@@ -63,6 +64,7 @@ const AGENT_FILES: &[&str] = &[
     "cache.bin.prev",
     "agent.toml",
     "tunnel.toml",
+    "edge.json",
 ];
 
 /// Files collected from `admin_dir` (`/var/lib/hopak-admin`): `authority.key` is required; `authority.pub`
@@ -191,14 +193,32 @@ fn validate_rel_path(rel_path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads a regular file into a wiping buffer, enforcing a maximum remaining budget.
+/// Returns `true` when `path` is a regular file (never following symlinks).
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// Returns `true` when `path` is a real directory (never following symlinks).
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+/// Reads a regular file into a wiping buffer without following symlinks, enforcing a maximum
+/// remaining budget.
 fn read_bounded_secret(path: &Path, max_bytes: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let meta = fs::metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
-    if !meta.is_file() {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing to follow symlink {}", path.display());
+    }
+    if !meta.file_type().is_file() {
         bail!("{} is not a regular file", path.display());
     }
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -388,7 +408,7 @@ async fn read_coord_db(
     out: &mut impl Write,
 ) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
     let db_path = coord_dir.join("coord.db");
-    if !db_path.is_file() {
+    if !is_regular_file(&db_path) {
         return Ok(None);
     }
     let stage = StagingDir::create()?;
@@ -404,14 +424,14 @@ async fn read_coord_db(
             .kill_on_drop(true)
             .output();
         match tokio::time::timeout(VACUUM_TIMEOUT, vacuum).await {
-            Ok(Ok(output)) if output.status.success() && snap_path.is_file() => {
+            Ok(Ok(output)) if output.status.success() && is_regular_file(&snap_path) => {
                 return read_bounded_secret(&snap_path, max_bytes).map(Some);
             }
             Ok(Ok(_) | Err(_)) | Err(_) => {}
         }
     }
     let wal = coord_dir.join("coord.db-wal");
-    if wal.is_file() && fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0) > 0 {
+    if is_regular_file(&wal) && fs::symlink_metadata(&wal).map(|meta| meta.len()).unwrap_or(0) > 0 {
         writeln!(
             out,
             "warning: sqlite3 VACUUM INTO unavailable while {} is non-empty; copying coord.db directly \
@@ -444,45 +464,60 @@ fn read_roster_meta(admin: &AdminDir, agent_dir: &Path) -> (Option<u64>, Option<
 
 /// Reads the `mesh <64 hex>` line from `/var/lib/hopak/anchor`, if present.
 fn read_anchor_mesh_id(path: &Path) -> Option<hopak_proto::MeshId> {
+    if !is_regular_file(path) {
+        return None;
+    }
     let text = fs::read_to_string(path).ok()?;
+    parse_anchor_mesh_id(&text)
+}
+
+/// Parses the `mesh <64 hex>` line from anchor file text.
+fn parse_anchor_mesh_id(text: &str) -> Option<hopak_proto::MeshId> {
     let hex_mesh = text.lines().find_map(|line| line.strip_prefix("mesh "))?.trim();
     let bytes = hopakd::text::parse_hex(hex_mesh)?;
     hopak_proto::MeshId::try_from(bytes.as_slice()).ok()
 }
 
-/// Writes `bytes` to `path` atomically with strict mode `0600` and syncs both file and parent directory.
-fn write_atomic_0600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(DIR_MODE)
-            .create(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+/// Cryptographically verifies a backed-up `coord.db` via [`hopak_coord::backup::restore_from_backup`]
+/// inside a private `0700` staging directory and returns the rebuilt, verified SQLite bytes.
+fn verify_and_rebuild_coord_db(
+    raw_bytes: &[u8],
+    expected_mesh: Option<hopak_proto::MeshId>,
+) -> anyhow::Result<(Zeroizing<Vec<u8>>, hopak_coord::backup::RestoreReport)> {
+    let stage = StagingDir::create()?;
+    let staged_src = stage.path().join("source.db");
+    let staged_verified = stage.path().join("verified.db");
+    write_atomic_0600(&staged_src, raw_bytes)?;
+    let report = hopak_coord::backup::restore_from_backup(
+        &staged_src,
+        &staged_verified,
+        expected_mesh,
+        None,
+        Clock::system().now(),
+    )
+    .context("verifying backed-up coordinator database via hopak-coord")?;
+    let verified_bytes = read_bounded_secret(&staged_verified, MAX_ARCHIVE_BYTES)?;
+    Ok((verified_bytes, report))
+}
+
+/// Collects sorted regular files matching `ext` from `dir` without following symlinks.
+fn collect_dir_files_with_ext(dir: &Path, ext: &str) -> anyhow::Result<Vec<String>> {
+    if !is_real_dir(dir) {
+        return Ok(Vec::new());
     }
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(FILE_MODE)
-        .open(&tmp_path)
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    file.set_permissions(fs::Permissions::from_mode(FILE_MODE))
-        .with_context(|| format!("setting permissions on {}", tmp_path.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, path).with_context(|| format!("renaming to {}", path.display()))?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .with_context(|| format!("syncing {}", parent.display()))
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .filter_map(Result::ok)
+        .filter(|entry| is_regular_file(&entry.path()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        })
+        .collect();
+    names.sort_unstable();
+    Ok(names)
 }
 
 /// Seals `plaintext` under `passphrase` using Argon2id + XChaCha20-Poly1305.
@@ -529,42 +564,34 @@ pub async fn create(
     push_file(Section::Admin, "authority.key", &admin.key_path())?;
     for name in ADMIN_OPTIONAL_FILES {
         let path = paths.admin_dir.join(name);
-        if path.is_file() {
+        if is_regular_file(&path) {
             push_file(Section::Admin, name, &path)?;
         }
     }
 
-    // 2. Agent state directory (if present): identity/mesh/gateway keys, anchor/join, cache, config, PSKs.
-    if args.agent_dir.is_dir() {
+    // 2. Agent state directory (if present): identity/mesh/next_mesh/gateway keys, anchor/join,
+    //    cache, config, edge.json, spokes/*.psk, and ext-exits/*.key.
+    if is_real_dir(&args.agent_dir) {
         for name in AGENT_FILES {
             let path = args.agent_dir.join(name);
-            if path.is_file() {
+            if is_regular_file(&path) {
                 push_file(Section::Agent, name, &path)?;
             }
         }
         let spokes_dir = args.agent_dir.join("spokes");
-        if spokes_dir.is_dir() {
-            let mut psk_files: Vec<String> = fs::read_dir(&spokes_dir)
-                .with_context(|| format!("reading {}", spokes_dir.display()))?
-                .filter_map(Result::ok)
-                .filter(|entry| entry.path().is_file())
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .filter(|name| {
-                    Path::new(name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("psk"))
-                })
-                .collect();
-            psk_files.sort_unstable();
-            for name in psk_files {
-                let rel = format!("spokes/{name}");
-                push_file(Section::Agent, &rel, &spokes_dir.join(&name))?;
-            }
+        for name in collect_dir_files_with_ext(&spokes_dir, "psk")? {
+            let rel = format!("spokes/{name}");
+            push_file(Section::Agent, &rel, &spokes_dir.join(&name))?;
+        }
+        let ext_exits_dir = args.agent_dir.join("ext-exits");
+        for name in collect_dir_files_with_ext(&ext_exits_dir, "key")? {
+            let rel = format!("ext-exits/{name}");
+            push_file(Section::Agent, &rel, &ext_exits_dir.join(&name))?;
         }
     }
 
     // 3. Coordinator state directory (if present): coord.db via VACUUM INTO.
-    if args.coord_dir.is_dir()
+    if is_real_dir(&args.coord_dir)
         && let Some(db_bytes) = read_coord_db(&args.coord_dir, budget, out).await?
     {
         entries.push(Entry {
@@ -627,6 +654,22 @@ pub fn restore(paths: &Paths, args: &BackupRestoreArgs, out: &mut impl Write) ->
     let (meta, entries) = decode_archive(opened.expose_bytes())
         .with_context(|| format!("validating backup archive {}", args.file.display()))?;
 
+    // CORE-04: cryptographically verify coord.db via hopak-coord before writing anything to disk
+    // (including under `--verify-only`).
+    let expected_mesh = entries
+        .iter()
+        .find(|e| e.section == Section::Agent && e.rel_path == "anchor")
+        .and_then(|e| std::str::from_utf8(&e.content).ok())
+        .and_then(parse_anchor_mesh_id)
+        .or_else(|| read_anchor_mesh_id(&args.agent_dir.join("anchor")));
+    let verified_coord_db = match entries
+        .iter()
+        .find(|e| e.section == Section::Coord && e.rel_path == "coord.db")
+    {
+        Some(coord_entry) => Some(verify_and_rebuild_coord_db(&coord_entry.content, expected_mesh)?),
+        None => None,
+    };
+
     let admin_count = entries.iter().filter(|e| e.section == Section::Admin).count();
     let agent_count = entries.iter().filter(|e| e.section == Section::Agent).count();
     let coord_count = entries.iter().filter(|e| e.section == Section::Coord).count();
@@ -639,6 +682,13 @@ pub fn restore(paths: &Paths, args: &BackupRestoreArgs, out: &mut impl Write) ->
             args.file.display(),
             meta.created_at
         )?;
+        if let Some((_, report)) = &verified_coord_db {
+            writeln!(
+                out,
+                "backup: verified coord.db ({} roster(s), {} record(s))",
+                report.rosters, report.records
+            )?;
+        }
         if let Some(serial) = meta.roster_serial {
             writeln!(out, "backup: roster serial {serial}")?;
         }
@@ -649,7 +699,7 @@ pub fn restore(paths: &Paths, args: &BackupRestoreArgs, out: &mut impl Write) ->
         let existing: Vec<String> = entries
             .iter()
             .map(|entry| entry_destination(paths, args, entry))
-            .filter(|dest| dest.exists())
+            .filter(|dest| fs::symlink_metadata(dest).is_ok())
             .map(|dest| dest.display().to_string())
             .collect();
         if !existing.is_empty() {
@@ -660,13 +710,12 @@ pub fn restore(paths: &Paths, args: &BackupRestoreArgs, out: &mut impl Write) ->
         }
     }
 
-    for entry in &entries {
-        let dest = entry_destination(paths, args, entry);
-        if entry.section == Section::Coord && entry.rel_path == "coord.db" {
-            remove_sqlite_sidecars(&dest)?;
-        }
-        write_atomic_0600(&dest, &entry.content)?;
-    }
+    write_restored_entries(
+        paths,
+        args,
+        &entries,
+        verified_coord_db.as_ref().map(|(bytes, _)| bytes.as_slice()),
+    )?;
 
     writeln!(
         out,
@@ -691,6 +740,43 @@ pub fn restore(paths: &Paths, args: &BackupRestoreArgs, out: &mut impl Write) ->
          revocations included, exist only on other nodes until the coordinator and hub agent catch up from \
          the first member that connects; until then `hopak admin` wants `--force`."
     )?;
+    Ok(())
+}
+
+/// Writes every validated archive entry atomically with mode `0600`, preserving existing directory
+/// `uid:gid` ownership (such as `hopak-coord:hopak-coord` on `/var/lib/hopak-coord`) and clearing
+/// stale SQLite WAL/SHM sidecars before replacing `coord.db`.
+fn write_restored_entries(
+    paths: &Paths,
+    args: &BackupRestoreArgs,
+    entries: &[Entry],
+    verified_coord_db: Option<&[u8]>,
+) -> anyhow::Result<()> {
+    let dir_owner = |dir: &Path| -> Option<(u32, u32)> {
+        fs::symlink_metadata(dir)
+            .ok()
+            .filter(|m| m.file_type().is_dir())
+            .map(|m| (m.uid(), m.gid()))
+    };
+    let admin_owner = dir_owner(&paths.admin_dir);
+    let agent_owner = dir_owner(&args.agent_dir);
+    let coord_owner = dir_owner(&args.coord_dir);
+
+    for entry in entries {
+        let dest = entry_destination(paths, args, entry);
+        let owner = match entry.section {
+            Section::Admin => admin_owner,
+            Section::Agent => agent_owner,
+            Section::Coord => coord_owner,
+        };
+        if entry.section == Section::Coord && entry.rel_path == "coord.db" {
+            remove_sqlite_sidecars(&dest)?;
+            let bytes = verified_coord_db.unwrap_or(entry.content.as_slice());
+            write_atomic_0600_owned(&dest, bytes, owner)?;
+        } else {
+            write_atomic_0600_owned(&dest, &entry.content, owner)?;
+        }
+    }
     Ok(())
 }
 
@@ -758,5 +844,34 @@ mod tests {
             stage.path().to_path_buf()
         };
         assert!(!stage_path.exists(), "staging dir must be removed on drop");
+    }
+
+    #[test]
+    fn core04_rejects_symlinks_and_corrupt_coord_db_and_collects_ext_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.key");
+        fs::write(&real, b"top-secret").unwrap();
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(is_regular_file(&real));
+        assert!(!is_regular_file(&link));
+        let _err = read_bounded_secret(&link, 1024).unwrap_err();
+
+        // ext-exits/*.key collection skips symlinks and includes regular .key files.
+        let ext_dir = dir.path().join("ext-exits");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("mullvad.key"), b"key1").unwrap();
+        fs::write(ext_dir.join("ignore.txt"), b"txt").unwrap();
+        std::os::unix::fs::symlink(&real, ext_dir.join("evil.key")).unwrap();
+        let collected = collect_dir_files_with_ext(&ext_dir, "key").unwrap();
+        assert_eq!(collected, vec!["mullvad.key".to_owned()]);
+
+        // Verify next_mesh.key and edge.json are included in AGENT_FILES.
+        assert!(AGENT_FILES.contains(&"next_mesh.key"));
+        assert!(AGENT_FILES.contains(&"edge.json"));
+
+        // Corrupt coord.db payload must fail verification before any file is written.
+        let _err = verify_and_rebuild_coord_db(b"not a valid sqlite database", None).unwrap_err();
     }
 }

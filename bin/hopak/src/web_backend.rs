@@ -20,10 +20,12 @@ use hopak_web::backend::{
     PolicyCheckResult, PolicyDocument, PolicyPlanResult, RosterLogEntry, UpdateApplyRequest, UpdateStatus,
 };
 use hopak_web::error::BackendError;
+use hopak_web::perms::VaultScope;
 use hopak_web::pki::render_qr_svg;
 use hopak_web::session::AuthorityVault;
 use hopakd::text::hex;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::admin::{self, Session};
 use crate::args::{
@@ -66,15 +68,15 @@ impl HopakAdminBackend {
         .flatten()
     }
 
-    /// Borrows a short-lived zeroize-on-drop copy of the unlocked authority key for one signing call.
-    fn borrow_authority_key(&self) -> Result<AuthoritySecretKey, BackendError> {
-        self.vault.with_key(Instant::now(), |k| {
+    /// Borrows a short-lived zeroize-on-drop copy of `scope`'s unlocked authority key for one signing call.
+    fn borrow_authority_key(&self, scope: &VaultScope) -> Result<AuthoritySecretKey, BackendError> {
+        self.vault.with_key(scope, Instant::now(), |k| {
             AuthoritySecretKey::from_bytes(k.expose_bytes())
         })
     }
 
-    async fn open_session(&self, out: &mut Vec<u8>) -> Result<Session, BackendError> {
-        let key = self.borrow_authority_key()?;
+    async fn open_session(&self, scope: &VaultScope, out: &mut Vec<u8>) -> Result<Session, BackendError> {
+        let key = self.borrow_authority_key(scope)?;
         Session::open_with_unsealed(&self.paths, key, out, Clock::system())
             .await
             .map_err(map_anyhow)
@@ -220,12 +222,16 @@ impl AdminBackend for HopakAdminBackend {
             .collect())
     }
 
-    async fn authority_status(&self) -> Result<AuthorityStatus, BackendError> {
+    async fn authority_status(&self, scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
         let fp = self.authority_pub_fingerprint().await;
-        Ok(self.vault.status(fp, Instant::now()))
+        Ok(self.vault.status(scope, fp, Instant::now()))
     }
 
-    async fn authority_unlock(&self, passphrase: Passphrase) -> Result<AuthorityStatus, BackendError> {
+    async fn authority_unlock(
+        &self,
+        scope: &VaultScope,
+        passphrase: Passphrase,
+    ) -> Result<AuthorityStatus, BackendError> {
         let admin_dir = AdminDir::new(&self.paths.admin_dir);
         let opened = tokio::task::spawn_blocking(move || {
             let key = admin_dir.open_key(&passphrase)?;
@@ -237,12 +243,12 @@ impl AdminBackend for HopakAdminBackend {
             message: err.to_string(),
         })?
         .map_err(|_err| BackendError::InvalidPassphrase)?;
-        Ok(self.vault.unlock(opened, Instant::now()))
+        Ok(self.vault.unlock(scope, opened, Instant::now()))
     }
 
-    async fn authority_lock(&self) -> Result<AuthorityStatus, BackendError> {
+    async fn authority_lock(&self, scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
         let fp = self.authority_pub_fingerprint().await;
-        Ok(self.vault.lock(fp))
+        Ok(self.vault.lock(scope, fp))
     }
 
     async fn defense_status(&self) -> Result<Value, BackendError> {
@@ -314,7 +320,11 @@ impl AdminBackend for HopakAdminBackend {
         })
     }
 
-    async fn device_add(&self, req: DeviceAddRequest) -> Result<DeviceAddResult, BackendError> {
+    async fn device_add(
+        &self,
+        scope: &VaultScope,
+        req: DeviceAddRequest,
+    ) -> Result<DeviceAddResult, BackendError> {
         let (dns, expires, exit) = parse_device_add_inputs(&req)?;
         if exit.is_some() {
             admin::exit_preflight(&self.paths, None)
@@ -323,7 +333,7 @@ impl AdminBackend for HopakAdminBackend {
         }
 
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(req.force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -410,9 +420,13 @@ impl AdminBackend for HopakAdminBackend {
         })
     }
 
-    async fn device_renew(&self, req: DeviceRenewRequest) -> Result<ActionOutcome, BackendError> {
+    async fn device_renew(
+        &self,
+        scope: &VaultScope,
+        req: DeviceRenewRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(req.force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -438,14 +452,18 @@ impl AdminBackend for HopakAdminBackend {
         })
     }
 
-    async fn device_exit(&self, req: DeviceExitRequest) -> Result<ActionOutcome, BackendError> {
+    async fn device_exit(
+        &self,
+        scope: &VaultScope,
+        req: DeviceExitRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         if req.enabled {
             admin::exit_preflight(&self.paths, Some(&req.name))
                 .await
                 .map_err(map_anyhow)?;
         }
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(req.force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -472,9 +490,14 @@ impl AdminBackend for HopakAdminBackend {
         })
     }
 
-    async fn device_rm(&self, name: String, force: bool) -> Result<ActionOutcome, BackendError> {
+    async fn device_rm(
+        &self,
+        scope: &VaultScope,
+        name: String,
+        force: bool,
+    ) -> Result<ActionOutcome, BackendError> {
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -502,9 +525,13 @@ impl AdminBackend for HopakAdminBackend {
         })
     }
 
-    async fn invite_create(&self, req: InviteCreateRequest) -> Result<InviteCreateResult, BackendError> {
+    async fn invite_create(
+        &self,
+        scope: &VaultScope,
+        req: InviteCreateRequest,
+    ) -> Result<InviteCreateResult, BackendError> {
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(req.force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -529,9 +556,10 @@ impl AdminBackend for HopakAdminBackend {
             enrol::sign_invite_for_web(&self.paths, &args, &mut session, &mut out)
                 .await
                 .map_err(map_anyhow)?;
-        let qr_svg = render_qr_svg(&token).map_err(|err| BackendError::Internal {
+        let token = Zeroizing::new(token);
+        let qr_svg = Zeroizing::new(render_qr_svg(&token).map_err(|err| BackendError::Internal {
             message: err.to_string(),
-        })?;
+        })?);
         Ok(InviteCreateResult {
             name: req.name,
             node_id: node.get(),
@@ -561,9 +589,13 @@ impl AdminBackend for HopakAdminBackend {
             .collect())
     }
 
-    async fn invite_confirm(&self, req: InviteConfirmRequest) -> Result<ActionOutcome, BackendError> {
+    async fn invite_confirm(
+        &self,
+        scope: &VaultScope,
+        req: InviteConfirmRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(req.force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -578,9 +610,9 @@ impl AdminBackend for HopakAdminBackend {
         })
     }
 
-    async fn node_set(&self, req: NodeSetRequest) -> Result<ActionOutcome, BackendError> {
+    async fn node_set(&self, scope: &VaultScope, req: NodeSetRequest) -> Result<ActionOutcome, BackendError> {
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(req.force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -623,14 +655,19 @@ impl AdminBackend for HopakAdminBackend {
         })
     }
 
-    async fn revoke(&self, names: Vec<String>, force: bool) -> Result<ActionOutcome, BackendError> {
+    async fn revoke(
+        &self,
+        scope: &VaultScope,
+        names: Vec<String>,
+        force: bool,
+    ) -> Result<ActionOutcome, BackendError> {
         if names.is_empty() {
             return Err(BackendError::InvalidRequest {
                 message: "at least one name is required to revoke".to_owned(),
             });
         }
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -722,11 +759,15 @@ impl AdminBackend for HopakAdminBackend {
         })
     }
 
-    async fn policy_apply(&self, req: PolicyApplyRequest) -> Result<ActionOutcome, BackendError> {
+    async fn policy_apply(
+        &self,
+        scope: &VaultScope,
+        req: PolicyApplyRequest,
+    ) -> Result<ActionOutcome, BackendError> {
         let expected_hash = PlanHash::from_str(req.plan_hash.trim())
             .map_err(|msg| BackendError::InvalidRequest { message: msg })?;
         let mut out = Vec::new();
-        let mut session = self.open_session(&mut out).await?;
+        let mut session = self.open_session(scope, &mut out).await?;
         let sign = sign_args(req.force);
         session
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
@@ -788,7 +829,24 @@ impl AdminBackend for HopakAdminBackend {
     }
 
     async fn update_apply(&self, req: UpdateApplyRequest) -> Result<ActionOutcome, BackendError> {
-        let cfg = hopak_update::UpdateConfig::host();
+        let is_root = rustix::process::geteuid().is_root();
+        // UPD-02: unprivileged hopak-web (ProtectSystem=strict) never writes directly into
+        // /usr/bin. Non-dry-run installs are decoupled to hopak-update.service (or operator CLI).
+        if !is_root && !req.dry_run {
+            return trigger_unprivileged_update_apply(&req).await;
+        }
+
+        let mut cfg = hopak_update::UpdateConfig::host();
+        let _dry_run_stage = if !is_root && req.dry_run {
+            let mut nonce = [0_u8; 8];
+            let _ok = getrandom::fill(&mut nonce);
+            let dir = std::env::temp_dir().join(format!("hopak-web-update-dryrun-{}", hex(&nonce)));
+            let _created = std::fs::create_dir_all(&dir);
+            cfg.state_dir.clone_from(&dir);
+            Some(TempDirGuard(dir))
+        } else {
+            None
+        };
         let client = hopak_update::http::PqcGitHubClient::official(&cfg.current_version).map_err(|err| {
             BackendError::Unavailable {
                 message: format!("initializing PQC TLS 1.3 GitHub client: {err}"),
@@ -852,6 +910,13 @@ impl AdminBackend for HopakAdminBackend {
     }
 
     async fn update_rollback(&self) -> Result<ActionOutcome, BackendError> {
+        if !rustix::process::geteuid().is_root() {
+            return Err(BackendError::Unavailable {
+                message: "hopak-web runs unprivileged with ProtectSystem=strict and cannot \
+                          modify /usr/bin directly; run `sudo hopak update rollback` on the host"
+                    .to_owned(),
+            });
+        }
         let cfg = hopak_update::UpdateConfig::host();
         let outcome = hopak_update::rollback_in(&cfg, false)
             .await
@@ -867,6 +932,35 @@ impl AdminBackend for HopakAdminBackend {
             details: outcome.restored_binaries,
         })
     }
+}
+
+/// Decouples unprivileged `hopak-web` update apply from `/usr/bin` writes by triggering the
+/// privileged `hopak-update.service` unit (UPD-02).
+async fn trigger_unprivileged_update_apply(req: &UpdateApplyRequest) -> Result<ActionOutcome, BackendError> {
+    if req.version.is_none() && !req.include_prerelease {
+        return match hopak_update::install::trigger_update_service().await {
+            Ok(()) => Ok(ActionOutcome {
+                message: "triggered privileged hopak-update.service to apply official PQC update".to_owned(),
+                roster_serial: None,
+                details: vec![
+                    "unit: hopak-update.service (asynchronous)".to_owned(),
+                    "check `hopak update status` or journalctl -u hopak-update.service".to_owned(),
+                ],
+            }),
+            Err(err) => Err(BackendError::Unavailable {
+                message: format!(
+                    "hopak-web runs unprivileged with ProtectSystem=strict and cannot write /usr/bin \
+                     directly (systemctl trigger failed: {err}); run `sudo systemctl start \
+                     hopak-update.service` or `sudo hopak update apply`"
+                ),
+            }),
+        };
+    }
+    Err(BackendError::Unavailable {
+        message: "hopak-web runs unprivileged with ProtectSystem=strict; run `sudo hopak update apply` on \
+                  the host to install a specific version or pre-release"
+            .to_owned(),
+    })
 }
 
 fn to_web_update_status(r: hopak_update::UpdateStatusReport) -> UpdateStatus {
@@ -985,17 +1079,31 @@ fn resolve_device_add_target(
     ))
 }
 
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+type RenderedSpokeConfigs = (
+    Zeroizing<String>,
+    Zeroizing<String>,
+    Option<Zeroizing<String>>,
+    Option<Zeroizing<String>>,
+);
+
 fn render_spoke_configs(
     primary: &StockConfig<'_>,
     lan_endpoint: Option<&hopak_proto::Endpoint>,
-) -> Result<(String, String, Option<String>, Option<String>), BackendError> {
-    let cfg = stock::render(primary);
-    let config_str = (*cfg).clone();
-    let qr_svg = render_qr_svg(&config_str).map_err(|err| BackendError::Internal {
+) -> Result<RenderedSpokeConfigs, BackendError> {
+    let config_str = stock::render(primary);
+    let qr_svg = Zeroizing::new(render_qr_svg(&config_str).map_err(|err| BackendError::Internal {
         message: err.to_string(),
-    })?;
+    })?);
     let (lan_config, lan_qr_svg) = if let Some(lan_ep) = lan_endpoint {
-        let lan_cfg = stock::render(&StockConfig {
+        let lstr = stock::render(&StockConfig {
             private_key: primary.private_key,
             v4: primary.v4,
             v6: primary.v6,
@@ -1006,10 +1114,9 @@ fn render_spoke_configs(
             plan: primary.plan,
             exit: primary.exit,
         });
-        let lstr = (*lan_cfg).clone();
-        let lqr = render_qr_svg(&lstr).map_err(|err| BackendError::Internal {
+        let lqr = Zeroizing::new(render_qr_svg(&lstr).map_err(|err| BackendError::Internal {
             message: err.to_string(),
-        })?;
+        })?);
         (Some(lstr), Some(lqr))
     } else {
         (None, None)
