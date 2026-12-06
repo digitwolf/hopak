@@ -130,7 +130,11 @@ pub use prepare::{
     check_roster, read_pending, read_prepare,
 };
 pub use psk::PskStore;
-pub use state::{JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir, random};
+#[cfg(feature = "backend-quinn")]
+pub use state::load_or_create_quic_seed;
+pub use state::{
+    JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir, load_or_create_quic_key, random,
+};
 pub use status::EXPIRY_WARNING_DAYS;
 pub use tunnel::{SETTINGS_FILE, TunnelOverrides, TunnelSettings, compiled_backends, default_backend};
 

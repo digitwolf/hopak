@@ -6,6 +6,7 @@
 //!   identity.key              0600  Ed25519 identity key: signs the node record and the hello
 //!   mesh.key                  0600  X25519 key of hpk0
 //!   gateway.key               0600  X25519 key of hpk-gw0
+//!   quic.key                  0600  independent 32-byte ML-DSA identity seed for PQC QUIC (CRYPTO-01)
 //!   anchor                    0600  the mesh, the node id and the authority key, from `hopak admin init`
 //!   join                      0600  or: the mesh, the node id, the pinned roster, the coordinator host, the
 //!                                   invite's public keys and how far the join went, from `hopak join`
@@ -94,6 +95,11 @@ impl StateDir {
     /// The key of `hpk-gw0`.
     pub fn gateway_key(&self) -> PathBuf {
         self.root.join("gateway.key")
+    }
+
+    /// Independent 32-byte post-quantum `ML-DSA` identity seed for `QuinnBackend` (`CRYPTO-01`).
+    pub fn quic_key(&self) -> PathBuf {
+        self.root.join("quic.key")
     }
 
     /// The anchor.
@@ -210,6 +216,53 @@ impl NodeKeys {
         }
         Ok(())
     }
+}
+
+/// Reads or creates the independent 32-byte `quic.key` seed with mode `0600` (`CRYPTO-01`),
+/// never derived from `mesh.key` (`WgSecretKey`). Returns `true` when created.
+pub fn load_or_create_quic_key(
+    dir: &StateDir,
+    random: &Random,
+) -> Result<(Zeroizing<[u8; KEY_LEN]>, bool), StateError> {
+    load_or_create_key(&dir.quic_key(), "QUIC identity key", random)
+}
+
+/// Reads the independent post-quantum [`hopak_quinn::QuicIdentitySeed`] persisted at
+/// `<state_dir>/quic.key` if present, without creating it (`CRYPTO-01`).
+#[cfg(feature = "backend-quinn")]
+pub(crate) fn load_quic_seed(dir: &StateDir) -> Result<Option<hopak_quinn::QuicIdentitySeed>, StateError> {
+    let path = dir.quic_key();
+    let read = files::read_bounded_secret(&path, KEY_LEN).map_err(|source| StateError::Io {
+        action: "reading",
+        path: path.clone(),
+        source,
+    })?;
+    match read {
+        None => Ok(None),
+        Some(Bounded::Read(content)) => {
+            let Ok(bytes) = <&[u8; KEY_LEN]>::try_from(content.as_slice()) else {
+                return Err(StateError::KeyLength {
+                    path,
+                    len: u64::try_from(content.len()).unwrap_or(u64::MAX),
+                });
+            };
+            let mut buf = Zeroizing::new([0_u8; KEY_LEN]);
+            buf.copy_from_slice(bytes);
+            Ok(Some(hopak_quinn::QuicIdentitySeed::from_bytes(&buf)))
+        }
+        Some(Bounded::TooLong(len)) => Err(StateError::KeyLength { path, len }),
+    }
+}
+
+/// Reads or creates the independent post-quantum [`hopak_quinn::QuicIdentitySeed`] persisted at
+/// `<state_dir>/quic.key` with mode `0600` (`CRYPTO-01`). Returns `true` when created.
+#[cfg(feature = "backend-quinn")]
+pub fn load_or_create_quic_seed(
+    dir: &StateDir,
+    random: &Random,
+) -> Result<(hopak_quinn::QuicIdentitySeed, bool), StateError> {
+    let (bytes, created) = load_or_create_quic_key(dir, random)?;
+    Ok((hopak_quinn::QuicIdentitySeed::from_bytes(&bytes), created))
 }
 
 /// Reads the persisted issuance timestamp of `mesh.key` from `mesh.key.meta`, if present and valid.
@@ -910,6 +963,31 @@ mod tests {
         assert_ne!(first.identity.public_key(), second.identity.public_key());
         assert_ne!(first.mesh.public_key(), second.mesh.public_key());
         assert_eq!(format!("{system:?}"), "Random(..)");
+    }
+
+    #[test]
+    fn quic_key_is_created_independent_with_mode_0600_and_rejects_wrong_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let (keys, _) = NodeKeys::load_or_create(&state, &Random::system()).unwrap();
+        let (first, created) = load_or_create_quic_key(&state, &Random::system()).unwrap();
+        assert!(created);
+        assert_ne!(
+            first.as_slice(),
+            keys.mesh.expose_bytes(),
+            "quic.key must be independent CSPRNG, never equal to mesh.key"
+        );
+        let meta = std::fs::metadata(state.quic_key()).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(meta.len(), 32);
+
+        let (second, created_again) = load_or_create_quic_key(&state, &Random::system()).unwrap();
+        assert!(!created_again);
+        assert_eq!(first.as_slice(), second.as_slice());
+
+        std::fs::write(state.quic_key(), [0x5A_u8; 31]).unwrap();
+        let err = load_or_create_quic_key(&state, &Random::system()).unwrap_err();
+        assert!(matches!(err, StateError::KeyLength { len: 31, .. }), "{err:?}");
     }
 
     #[test]

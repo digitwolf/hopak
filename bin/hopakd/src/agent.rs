@@ -57,7 +57,7 @@ use hopak_host::{FilterParams, IfName, LinkMonitor, Resolvectl};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
     AddressPlan, KEY_MAX_LIFETIME_SECS, KEY_ROTATION_SECS, MeshId, NodeId, NodeRecord, NoticeCode,
-    RevocationList, Roles, Roster, Serial, SigPublicKey, Ula, WallTime, WgPublicKey, chain,
+    QuicSpkiCommit, RevocationList, Roles, Roster, Serial, SigPublicKey, Ula, WallTime, WgPublicKey, chain,
 };
 use hopak_trust::{
     Anchor, Applied, Batch, FreshnessVerdict, Psk, RosterRejection, Signed, TrustState, Verified,
@@ -91,6 +91,8 @@ use crate::state::{
     JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir, load_mesh_key_issued_at,
     load_next_mesh_key, replace_mesh_key, store_mesh_key_issued_at, store_next_mesh_key,
 };
+#[cfg(feature = "backend-quinn")]
+use crate::state::{load_or_create_quic_seed, load_quic_seed};
 use crate::status::{self, UplinkScan};
 use crate::text;
 use crate::tunnel::TunnelSettings;
@@ -296,6 +298,8 @@ impl CacheFile {
 pub struct AgentFiles {
     dir: StateDir,
     keys: NodeKeys,
+    #[cfg(feature = "backend-quinn")]
+    quic_seed: Option<hopak_quinn::QuicIdentitySeed>,
     mesh_key_issued_at: Option<WallTime>,
     next_mesh_key: Option<WgSecretKey>,
     anchor: Option<LocalAnchor>,
@@ -305,10 +309,20 @@ pub struct AgentFiles {
 }
 
 impl AgentFiles {
-    /// Reads the keys, creating those that are absent from the operating system's random source, the anchor
-    /// or the join file, the cache and the spoke keys.
+    /// Reads the keys (including the independent `0600` CSPRNG `quic.key` for PQC QUIC), creating
+    /// those that are absent from the operating system's random source, the anchor or the join file,
+    /// the cache and the spoke keys.
     pub fn load(dir: StateDir) -> Result<Self, AgentError> {
-        Self::load_with(dir, &Random::system())
+        let mut files = Self::load_with(dir, &Random::system())?;
+        #[cfg(feature = "backend-quinn")]
+        if files.quic_seed.is_none() {
+            let (seed, created) = load_or_create_quic_seed(&files.dir, &Random::system())?;
+            if created {
+                tracing::info!(key = "QUIC identity key", "key created");
+            }
+            files.quic_seed = Some(seed);
+        }
+        Ok(files)
     }
 
     /// [`Self::load`], with the keys that are absent created from `random`: the seam of the tests and the
@@ -319,6 +333,8 @@ impl AgentFiles {
         for what in &created {
             tracing::info!(key = *what, "key created");
         }
+        #[cfg(feature = "backend-quinn")]
+        let quic_seed = load_quic_seed(&dir)?;
         let mesh_key_issued_at = load_mesh_key_issued_at(&dir)?;
         let next_mesh_key = load_next_mesh_key(&dir)?;
         let anchor = LocalAnchor::load(&dir)?;
@@ -336,6 +352,8 @@ impl AgentFiles {
         Ok(Self {
             dir,
             keys,
+            #[cfg(feature = "backend-quinn")]
+            quic_seed,
             mesh_key_issued_at,
             next_mesh_key,
             anchor,
@@ -418,6 +436,12 @@ pub struct Agent<
 > {
     dir: StateDir,
     keys: NodeKeys,
+    /// Independent post-quantum `ML-DSA` identity seed persisted at `quic.key` (`CRYPTO-01`).
+    #[cfg(feature = "backend-quinn")]
+    quic_seed: Option<hopak_quinn::QuicIdentitySeed>,
+    /// Cached `(wg_pub, pq_sig, quic_spki_commit)` avoiding repeated ML-DSA key derivation on ticks.
+    #[cfg(feature = "backend-quinn")]
+    cached_spki_commit: Option<(WgPublicKey, hopak_core::PqSig, QuicSpkiCommit)>,
     /// When `keys.mesh` was issued (`mesh.key.meta`), enforcing 90-day soft rotation / 360-day hard expiry.
     mesh_key_issued_at: Option<WallTime>,
     /// Optional staged next `mesh.key` (`next_mesh.key`) for two-phase (`announce` -> `commit`) rotation.
@@ -681,6 +705,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
         let AgentFiles {
             dir,
             keys,
+            #[cfg(feature = "backend-quinn")]
+            quic_seed,
             mesh_key_issued_at,
             next_mesh_key,
             anchor,
@@ -707,16 +733,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
         let now = Instant::now();
         let wall = WallClock::system();
         let random = Random::system();
-        let mut seed_bytes = [0_u8; Seed::LEN];
-        let _ignored = random.fill(&mut seed_bytes, "path manager seed");
-        let path_active = devices.is_some();
-        let path = PathDriver::new(
-            &Seed::from_bytes(seed_bytes),
-            Mono::ZERO,
-            wall.now().as_secs(),
-            NoopPinDriver,
-            path_active,
-        );
+        let path = init_path_driver(&random, &wall, devices.is_some());
         let defense = init_defense(&mut devices, now);
         let edge = EdgeRuntime::load(dir.root().to_path_buf());
         let mut agent = Self {
@@ -724,6 +741,10 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
             prepared: Prepared::default(),
             dir,
             keys,
+            #[cfg(feature = "backend-quinn")]
+            quic_seed,
+            #[cfg(feature = "backend-quinn")]
+            cached_spki_commit: None,
             mesh_key_issued_at,
             next_mesh_key,
             ports: config.ports,
@@ -788,6 +809,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         Agent {
             dir: self.dir,
             keys: self.keys,
+            #[cfg(feature = "backend-quinn")]
+            quic_seed: self.quic_seed,
+            #[cfg(feature = "backend-quinn")]
+            cached_spki_commit: self.cached_spki_commit,
             mesh_key_issued_at: self.mesh_key_issued_at,
             next_mesh_key: self.next_mesh_key,
             ports: self.ports,
@@ -850,6 +875,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         Agent {
             dir: self.dir,
             keys: self.keys,
+            #[cfg(feature = "backend-quinn")]
+            quic_seed: self.quic_seed,
+            #[cfg(feature = "backend-quinn")]
+            cached_spki_commit: self.cached_spki_commit,
             mesh_key_issued_at: self.mesh_key_issued_at,
             next_mesh_key: self.next_mesh_key,
             ports: self.ports,
@@ -987,6 +1016,40 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// Returns [`Ports`] with `wg` set to [`Self::active_mesh_port`] for `NodeRecord` signing.
     const fn advertised_ports(&self) -> Ports {
         self.ports.advertised(self.tunnel.backend)
+    }
+
+    /// Computes (and caches) this node's `ML-DSA` SPKI commitment from its independent `quic.key`
+    /// seed (`CRYPTO-01`, `CRYPTO-02`) for inclusion in its signed `NodeRecord`.
+    #[cfg(feature = "backend-quinn")]
+    pub(super) fn local_quic_spki_commit(&mut self, wg_pub: WgPublicKey) -> Option<QuicSpkiCommit> {
+        if !self.tunnel.protocols.supports_quinn() {
+            return None;
+        }
+        let quic_seed = self.quic_seed.as_ref()?;
+        let sig = self.tunnel.pq_sig;
+        if let Some((cached_pub, cached_sig, commit)) = self.cached_spki_commit
+            && cached_pub == wg_pub
+            && cached_sig == sig
+        {
+            return Some(commit);
+        }
+        match hopak_quinn::derive_participant_spki_from_seed(quic_seed, wg_pub, sig) {
+            Ok(spki) => {
+                let commit = QuicSpkiCommit::from(hopak_quinn::QuicSpkiCommit::compute(&spki));
+                self.cached_spki_commit = Some((wg_pub, sig, commit));
+                Some(commit)
+            }
+            Err(error) => {
+                tracing::error!(error = %chain(&error), "failed to derive QUIC SPKI commitment");
+                None
+            }
+        }
+    }
+
+    /// Computes this node's `ML-DSA` SPKI commitment (`None` when `backend-quinn` is not compiled in).
+    #[cfg(not(feature = "backend-quinn"))]
+    pub(super) fn local_quic_spki_commit(&mut self, _wg_pub: WgPublicKey) -> Option<QuicSpkiCommit> {
+        None
     }
 
     /// Takes the host's interface addresses from the caller, in place of the host adapter's: a relay, a
@@ -1878,7 +1941,21 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         };
         let next_pub = self.next_mesh_key.as_ref().map(WgSecretKey::public_key);
         let advertised = self.ports.advertised(self.tunnel.backend);
-        if !record::needs_new_with_next(held, &self.keys, advertised, &wanted, pace, now, next_pub) {
+        let quic_spki_commit = self.local_quic_spki_commit(self.keys.mesh.public_key());
+        let (Some(state), Some(anchor)) = (self.state.as_mut(), self.anchor) else {
+            return changed;
+        };
+        let held = state.record(anchor.node).map(Verified::object);
+        if !record::needs_new_with_next(
+            held,
+            &self.keys,
+            advertised,
+            &wanted,
+            pace,
+            now,
+            next_pub,
+            quic_spki_commit,
+        ) {
             return changed;
         }
         let last = held.map(NodeRecord::seq);
@@ -1893,6 +1970,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             now,
             Some(key_issued_at),
             next_pub,
+            quic_spki_commit,
         );
         match signed {
             Ok(signed) => changed | take_own_record(state, anchor.node, signed),
@@ -2214,6 +2292,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 let netmap = Arc::new(netmap);
                 self.netmap = Some(Arc::clone(&netmap));
                 let params = state.roster().map(|roster| self.filter_params(roster.object()));
+                let (mesh_spki_pins, gateway_spki_pins) = collect_spki_pins(state, &netmap);
                 self.defense_on_netmap(&netmap).await;
                 let defense_cfg = match (self.devices.is_some(), params) {
                     (true, Some(params)) => self.defense_filter_config(&netmap, params).await,
@@ -2230,39 +2309,23 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                     initial_endpoints: Some(&initial_endpoints),
                     defense: defense_cfg.as_ref(),
                     edge_forward: edge_forward.as_ref(),
+                    mesh_spki_pins: Some(&mesh_spki_pins),
+                    gateway_spki_pins: Some(&gateway_spki_pins),
                 };
                 if let (Some(devices), Some(params)) = (self.devices.as_mut(), params) {
                     let outcome = devices
                         .apply_keeping(&netmap, &self.keys, self.ports, params, snapshot, beside)
                         .await;
                     self.metrics.apply(started, devices.took(), outcome.as_ref().ok());
-                    match outcome {
-                        Ok(applied) => {
-                            self.hpk0 = Hpk0::Netmap {
-                                key: self.keys.mesh.public_key(),
-                            };
-                            if self.apply_error.take().is_some()
-                                || applied.ops != [0, 0]
-                                || applied.host_changed
-                            {
-                                tracing::info!(
-                                    mesh_ops = applied.ops[0],
-                                    gateway_ops = applied.ops[1],
-                                    host = applied.host_changed,
-                                    "devices brought to the netmap"
-                                );
-                            }
-                            if self.edge.mode() != hopak_core::edge::EdgeMode::Off {
-                                edge_sync_after_apply(&mut self.edge, devices.host(), &netmap, params).await;
-                            }
-                        }
-                        Err(error) => {
-                            let text = chain(&error).to_string();
-                            tracing::warn!(error = text, "devices not brought to the netmap; trying again");
-                            self.hpk0 = Hpk0::Unknown;
-                            self.apply_error = Some(text);
-                            self.rebuild_at = self.rebuild_at.min(Instant::now() + RETRY_AFTER_FAILURE);
-                        }
+                    let succeeded = record_apply_outcome(
+                        &mut self.hpk0,
+                        &mut self.apply_error,
+                        &mut self.rebuild_at,
+                        self.keys.mesh.public_key(),
+                        outcome,
+                    );
+                    if succeeded && self.edge.mode() != hopak_core::edge::EdgeMode::Off {
+                        edge_sync_after_apply(&mut self.edge, devices.host(), &netmap, params).await;
                     }
                 }
                 self.path_execute(path_actions).await;
@@ -2756,28 +2819,35 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             }
         }
         let now = self.wall();
-        let held = self.state.as_ref().and_then(|state| state.record(wanted.node));
-        let record = match (held, &self.own_record) {
-            (Some(record), _) => record.to_wire(),
-            (None, Some(signed)) => signed.clone(),
-            (None, None) => {
-                // No roster gives the node roles yet, so the first record publishes no local endpoints.
-                match record::sign(
-                    &self.keys,
-                    wanted.mesh,
-                    wanted.node,
-                    self.advertised_ports(),
-                    &[],
-                    None,
-                    now,
-                ) {
-                    Ok(signed) => {
-                        let signed = signed.into_wire();
-                        self.own_record = Some(signed.clone());
-                        signed
-                    }
-                    Err(error) => return notice(&chain(&error).to_string()),
+        let existing_record = self
+            .state
+            .as_ref()
+            .and_then(|state| state.record(wanted.node))
+            .map(Verified::to_wire)
+            .or_else(|| self.own_record.clone());
+        let record = if let Some(signed) = existing_record {
+            signed
+        } else {
+            // No roster gives the node roles yet, so the first record publishes no local endpoints.
+            let quic_spki_commit = self.local_quic_spki_commit(self.keys.mesh.public_key());
+            match record::sign_with_lifecycle(
+                &self.keys,
+                wanted.mesh,
+                wanted.node,
+                self.advertised_ports(),
+                &[],
+                None,
+                now,
+                Some(now),
+                None,
+                quic_spki_commit,
+            ) {
+                Ok(signed) => {
+                    let signed = signed.into_wire();
+                    self.own_record = Some(signed.clone());
+                    signed
                 }
+                Err(error) => return notice(&chain(&error).to_string()),
             }
         };
         wire::LocalReply::from(Reply::InitDone(wire::LocalInitDone {
@@ -3505,6 +3575,84 @@ async fn edge_sync_after_apply(
         hopak_core::IpNet::from(plan.ula().prefix()),
     );
     let _clear = edge.take_host_dirty();
+}
+
+/// Collects verified peer `QuicSpkiCommit` pins from `TrustState` for active `hpk0` mesh peers
+/// (`NodeRecord`) and `hpk-gw0` gateway spokes (`Roster::spokes`) (`CRYPTO-02`).
+fn collect_spki_pins(
+    state: &TrustState,
+    netmap: &Netmap,
+) -> (
+    BTreeMap<WgPublicKey, QuicSpkiCommit>,
+    BTreeMap<WgPublicKey, QuicSpkiCommit>,
+) {
+    let mut mesh_pins = BTreeMap::new();
+    for verified in state.records() {
+        let rec = verified.object();
+        if let Some(commit) = rec.quic_spki_commit() {
+            let wg_key = rec.wg_key();
+            if netmap.mesh().peer(&wg_key).is_some() {
+                mesh_pins.insert(wg_key, commit);
+            }
+        }
+    }
+    let mut gateway_pins = BTreeMap::new();
+    if let (Some(roster), Some(gw_spec)) = (state.roster(), netmap.gateway()) {
+        for spoke in roster.object().spokes() {
+            if let Some(commit) = spoke.quic_spki_commit() {
+                let wg_key = spoke.wg_key();
+                if gw_spec.peer(&wg_key).is_some() {
+                    gateway_pins.insert(wg_key, commit);
+                }
+            }
+        }
+    }
+    (mesh_pins, gateway_pins)
+}
+
+/// Records the result of `Devices::apply_keeping`, returning `true` when the apply succeeded.
+fn record_apply_outcome(
+    hpk0: &mut Hpk0,
+    apply_error: &mut Option<String>,
+    rebuild_at: &mut Instant,
+    mesh_key: WgPublicKey,
+    outcome: Result<crate::devices::Applied, crate::error::DeviceError>,
+) -> bool {
+    match outcome {
+        Ok(applied) => {
+            *hpk0 = Hpk0::Netmap { key: mesh_key };
+            if apply_error.take().is_some() || applied.ops != [0, 0] || applied.host_changed {
+                tracing::info!(
+                    mesh_ops = applied.ops[0],
+                    gateway_ops = applied.ops[1],
+                    host = applied.host_changed,
+                    "devices brought to the netmap"
+                );
+            }
+            true
+        }
+        Err(error) => {
+            let text = chain(&error).to_string();
+            tracing::warn!(error = text, "devices not brought to the netmap; trying again");
+            *hpk0 = Hpk0::Unknown;
+            *apply_error = Some(text);
+            *rebuild_at = (*rebuild_at).min(Instant::now() + RETRY_AFTER_FAILURE);
+            false
+        }
+    }
+}
+
+/// Initializes the default [`PathDriver`] seeded from `random`.
+fn init_path_driver(random: &Random, wall: &WallClock, active: bool) -> PathDriver<NoopPinDriver> {
+    let mut seed_bytes = [0_u8; Seed::LEN];
+    let _ignored = random.fill(&mut seed_bytes, "path manager seed");
+    PathDriver::new(
+        &Seed::from_bytes(seed_bytes),
+        Mono::ZERO,
+        wall.now().as_secs(),
+        NoopPinDriver,
+        active,
+    )
 }
 
 /// Collects active outer tunnel UDP ports from [`FilterParams`] for `table inet hopak-edge`.

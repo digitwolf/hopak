@@ -12,7 +12,8 @@ use hopak_core::defense::{BanKey, DefenseAction, DefenseConfig, DefenseEvent, Ud
 use hopak_core::{DeviceId, DeviceSpec, IpNet, Mono, PeerOp, WgBackend};
 use hopak_quinn::{
     CertMode, CongestionKind, DEFAULT_DEFENSE_CHANNEL_CAPACITY, DEFAULT_FAST_DROP_CAP, DefenseTelemetry,
-    DefenseTelemetryReceiver, FastDropCache, PacketTap, PqKem, PqSig, QuinnBackend, QuinnSettings,
+    DefenseTelemetryReceiver, FastDropCache, PacketTap, PqKem, PqSig, QuicIdentitySeed, QuinnBackend,
+    QuinnSettings, TcpFallbackSettings,
 };
 use hopak_trust::WgSecretKey;
 use serde_json::{Value, json};
@@ -130,7 +131,10 @@ pub(crate) fn cnsa_settings(bind_ip: IpAddr) -> QuinnSettings {
         pq_sig: PqSig::MlDsa87,
         congestion: CongestionKind::Unconstrained,
         owner_ca: None,
+        owner_ca_crls: Vec::new(),
         bind_ip,
+        tcp_fallback: TcpFallbackSettings::default(),
+        allow_unpinned_self_issued_tofu: false,
     }
 }
 
@@ -192,12 +196,14 @@ pub(crate) async fn open_live_cnsa_pair(
         QuinnBackend::open_in_memory(DeviceId::Mesh, cnsa_settings(IpAddr::V4(Ipv4Addr::LOCALHOST)))
             .map_err(|err| BenchError::new("open_hub", err))?;
     hub = hub
+        .with_identity_seed(QuicIdentitySeed::from_bytes(&[hub_seed.wrapping_add(0x40); 32]))
         .with_fast_drop_cache(fast_drop.clone())
         .with_defense_channel(telemetry.clone());
 
     let (mut peer, tap_peer) =
         QuinnBackend::open_in_memory(DeviceId::Mesh, cnsa_settings(IpAddr::V4(Ipv4Addr::LOCALHOST)))
             .map_err(|err| BenchError::new("open_peer", err))?;
+    peer = peer.with_identity_seed(QuicIdentitySeed::from_bytes(&[peer_seed.wrapping_add(0x40); 32]));
 
     hub.configure(&DeviceSpec {
         device: DeviceId::Mesh,
@@ -215,6 +221,15 @@ pub(crate) async fn open_live_cnsa_pair(
     })
     .await
     .map_err(|err| BenchError::new("configure_peer", err))?;
+
+    let hub_spki = hub
+        .local_spki_commit()
+        .ok_or_else(|| BenchError::new("hub_spki", "hub local_spki_commit missing"))?;
+    let peer_spki = peer
+        .local_spki_commit()
+        .ok_or_else(|| BenchError::new("peer_spki", "peer local_spki_commit missing"))?;
+    hub.pin_peer_spki(pk_peer, peer_spki);
+    peer.pin_peer_spki(pk_hub, hub_spki);
 
     let hub_addr = hub
         .local_udp_addr()

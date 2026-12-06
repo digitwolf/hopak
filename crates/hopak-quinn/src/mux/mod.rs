@@ -32,7 +32,10 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 pub(crate) use cid::MacCidGenerator;
-pub(crate) use state::{InboundCarrier, OutboundPlan, PeerMuxState, authenticated_rx_frames};
+pub(crate) use state::{
+    CommitPreVerifiedErr, OutboundPlan, PeerMuxState, RxPeerSnapshot, authenticated_rx_frames,
+    verify_rx_lock_free,
+};
 pub use stealth::WIRE_HEADER_LEN;
 pub(crate) use tcp::{
     TcpFallbackCounters, TcpFallbackRuntime, TcpRxFrame, TcpRxQueue, bind_tcp_listener,
@@ -465,89 +468,58 @@ impl PeerMuxSocket {
         meta: &mut [RecvMeta],
         coalescer: &mut RejectBatchCoalescer,
     ) -> usize {
-        let mut accepted = 0_usize;
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (src_idx, raw) in raw_packets.iter().enumerate() {
+        // Phase 1 (brief lock): snapshot unique `(key, slot, Arc<PeerStealthCipher>)` per `src_addr`.
+        let mut hints: [Option<RxPeerSnapshot>; MAX_RX_BATCH] = std::array::from_fn(|_| None);
+        let mut pkt_hint: [Option<usize>; MAX_RX_BATCH] = [None; MAX_RX_BATCH];
+        self.snapshot_udp_rx_hints(raw_packets, &mut hints, &mut pkt_hint);
+
+        // Phase 2 (lock-free): unmask sequence and verify full-payload `AES-256-GCM-SIV` tag + QUIC header.
+        let mut pre_verified = [PreVerifiedRx::Dropped; MAX_RX_BATCH];
+        for (idx, raw) in raw_packets.iter().enumerate() {
             if raw.dropped {
                 continue;
             }
             let Some(payload_end) = raw.payload_offset.checked_add(raw.payload_len) else {
                 continue;
             };
-            let virtual_src = {
-                let Some(quic_payload) = bufs
-                    .get(src_idx)
-                    .and_then(|b| b.get(raw.payload_offset..payload_end))
-                else {
-                    continue;
-                };
-                match guard.authenticate_inbound(raw.src_addr, &raw.header, quic_payload, InboundCarrier::Udp)
-                {
-                    Ok(vaddr) => vaddr,
-                    Err(reason) => {
-                        coalescer.push(raw.src_addr.ip(), raw.src_addr.port(), reason);
-                        continue;
-                    }
-                }
-            };
-
-            // Coalesce consecutive authenticated datagrams from the same virtual peer when the
-            // previous `RecvMeta` run has full-stride segments and room remains in `bufs[prev_idx]`.
-            // `quinn`'s `RecvState::poll_socket` slices `stride` chunks from one `BytesMut::from`,
-            // cutting per-packet RX heap allocations by up to `RX_COALESCE_SEGMENTS`x.
-            if let Some(prev_idx) = accepted.checked_sub(1)
-                && let Some(prev_meta) = meta.get_mut(prev_idx)
-                && prev_meta.addr == virtual_src
-                && prev_meta.stride > 0
-                && prev_meta.len % prev_meta.stride == 0
-                && raw.payload_len <= prev_meta.stride
-                && let Some(new_len) = prev_meta.len.checked_add(raw.payload_len)
-                && let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([prev_idx, src_idx])
-                && let (Some(dst), Some(src)) = (
-                    dst_buf.get_mut(prev_meta.len..new_len),
-                    src_buf.get(raw.payload_offset..payload_end),
-                )
-            {
-                dst.copy_from_slice(src);
-                prev_meta.len = new_len;
+            let Some(quic_payload) = bufs.get(idx).and_then(|b| b.get(raw.payload_offset..payload_end))
+            else {
                 continue;
-            }
-
-            if src_idx == accepted {
-                if raw.payload_offset > 0
-                    && let Some(slot_buf) = bufs.get_mut(accepted)
-                    && payload_end <= slot_buf.len()
-                {
-                    slot_buf.copy_within(raw.payload_offset..payload_end, 0);
-                }
-            } else if let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([accepted, src_idx])
-                && let (Some(dst), Some(src)) = (
-                    dst_buf.get_mut(..raw.payload_len),
-                    src_buf.get(raw.payload_offset..payload_end),
-                )
-            {
-                dst.copy_from_slice(src);
-            }
-            if let Some(out_meta) = meta.get_mut(accepted) {
-                *out_meta = RecvMeta {
-                    addr: virtual_src,
-                    len: raw.payload_len,
-                    stride: raw.payload_len,
-                    ecn: None,
-                    dst_ip: None,
-                };
-                accepted += 1;
-            }
+            };
+            let Some(pv_slot) = pre_verified.get_mut(idx) else {
+                continue;
+            };
+            let Some(hint_idx) = pkt_hint.get(idx).copied().flatten() else {
+                *pv_slot = PreVerifiedRx::NoHint;
+                continue;
+            };
+            let Some(hint) = hints.get(hint_idx).and_then(Option::as_ref) else {
+                *pv_slot = PreVerifiedRx::NoHint;
+                continue;
+            };
+            *pv_slot = match verify_rx_lock_free(&hint.cipher, &raw.header, quic_payload) {
+                Some((seq, is_long_header, quic_header_ok)) => PreVerifiedRx::FastVerified {
+                    hint_idx,
+                    seq,
+                    is_long_header,
+                    quic_header_ok,
+                },
+                None => PreVerifiedRx::FastBadTag { hint_idx },
+            };
         }
-        let to_sample = if guard.has_unsampled_baselines() {
-            guard.take_unsampled_baselines()
-        } else {
-            Vec::new()
-        };
-        drop(guard);
+
+        // Phase 3 (brief lock): commit anti-replay bitsets, handle unknown/roaming fallback, and
+        // collect accepted virtual peer addresses without touching payload buffers.
+        let mut accepted_vaddrs: [Option<SocketAddr>; MAX_RX_BATCH] = [None; MAX_RX_BATCH];
+        let to_sample = self.commit_udp_rx_batch(
+            raw_packets,
+            bufs,
+            &hints,
+            &pre_verified,
+            &mut accepted_vaddrs,
+            coalescer,
+        );
+
         if !to_sample.is_empty() {
             let samples: Vec<(hopak_proto::WgPublicKey, u64)> = to_sample
                 .into_iter()
@@ -558,7 +530,146 @@ impl PeerMuxSocket {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .apply_rx_baselines(&samples);
         }
-        accepted
+
+        // Phase 4 (lock-free): coalesce consecutive same-peer payloads and populate `RecvMeta`.
+        coalesce_rx_batch(raw_packets, &accepted_vaddrs, bufs, meta)
+    }
+
+    fn snapshot_udp_rx_hints(
+        &self,
+        raw_packets: &[RawRxPacket],
+        hints: &mut [Option<RxPeerSnapshot>; MAX_RX_BATCH],
+        pkt_hint: &mut [Option<usize>; MAX_RX_BATCH],
+    ) {
+        let mut hint_addrs =
+            [SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)); MAX_RX_BATCH];
+        let mut hint_count = 0_usize;
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut last_lookup: Option<(SocketAddr, Option<usize>)> = None;
+        for (idx, raw) in raw_packets.iter().enumerate() {
+            if raw.dropped {
+                continue;
+            }
+            let resolved = if let Some((cached_addr, cached_idx)) = last_lookup
+                && cached_addr == raw.src_addr
+            {
+                cached_idx
+            } else {
+                let existing = hint_addrs
+                    .get(..hint_count)
+                    .and_then(|slice| slice.iter().position(|&a| a == raw.src_addr));
+                let found = if existing.is_some() {
+                    existing
+                } else if let Some(snap) = guard.lookup_udp_rx_peer(raw.src_addr) {
+                    let slot_idx = hint_count;
+                    if let (Some(h_slot), Some(a_slot)) =
+                        (hints.get_mut(slot_idx), hint_addrs.get_mut(slot_idx))
+                    {
+                        *h_slot = Some(snap);
+                        *a_slot = raw.src_addr;
+                        hint_count += 1;
+                        Some(slot_idx)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                last_lookup = Some((raw.src_addr, found));
+                found
+            };
+            if let Some(slot) = pkt_hint.get_mut(idx) {
+                *slot = resolved;
+            }
+        }
+    }
+
+    fn commit_udp_rx_batch(
+        &self,
+        raw_packets: &[RawRxPacket],
+        bufs: &[IoSliceMut<'_>],
+        hints: &[Option<RxPeerSnapshot>; MAX_RX_BATCH],
+        pre_verified: &[PreVerifiedRx; MAX_RX_BATCH],
+        accepted_vaddrs: &mut [Option<SocketAddr>; MAX_RX_BATCH],
+        coalescer: &mut RejectBatchCoalescer,
+    ) -> Vec<(hopak_proto::WgPublicKey, quinn::Connection)> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (idx, raw) in raw_packets.iter().enumerate() {
+            let outcome = pre_verified.get(idx).copied().unwrap_or(PreVerifiedRx::Dropped);
+            let result = match outcome {
+                PreVerifiedRx::Dropped => continue,
+                PreVerifiedRx::FastVerified {
+                    hint_idx,
+                    seq,
+                    is_long_header,
+                    quic_header_ok,
+                } => {
+                    let Some(hint) = hints.get(hint_idx).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    match guard.commit_verified_udp(hint, raw.src_addr, seq, is_long_header, quic_header_ok) {
+                        Ok(vaddr) => Ok(vaddr),
+                        Err(CommitPreVerifiedErr::Replay) => Err(RejectReason::Replay),
+                        Err(CommitPreVerifiedErr::MalformedInitial) => Err(RejectReason::MalformedInitial),
+                        Err(CommitPreVerifiedErr::StaleSnapshot) => {
+                            let Some(payload_end) = raw.payload_offset.checked_add(raw.payload_len) else {
+                                continue;
+                            };
+                            let Some(quic_payload) =
+                                bufs.get(idx).and_then(|b| b.get(raw.payload_offset..payload_end))
+                            else {
+                                continue;
+                            };
+                            guard.authenticate_udp_fallback(raw.src_addr, &raw.header, quic_payload, None)
+                        }
+                    }
+                }
+                PreVerifiedRx::FastBadTag { hint_idx } => {
+                    let skip_hint = hints.get(hint_idx).and_then(Option::as_ref);
+                    let Some(payload_end) = raw.payload_offset.checked_add(raw.payload_len) else {
+                        continue;
+                    };
+                    let Some(quic_payload) =
+                        bufs.get(idx).and_then(|b| b.get(raw.payload_offset..payload_end))
+                    else {
+                        continue;
+                    };
+                    guard.authenticate_udp_fallback(raw.src_addr, &raw.header, quic_payload, skip_hint)
+                }
+                PreVerifiedRx::NoHint => {
+                    let Some(payload_end) = raw.payload_offset.checked_add(raw.payload_len) else {
+                        continue;
+                    };
+                    let Some(quic_payload) =
+                        bufs.get(idx).and_then(|b| b.get(raw.payload_offset..payload_end))
+                    else {
+                        continue;
+                    };
+                    guard.authenticate_udp_fallback(raw.src_addr, &raw.header, quic_payload, None)
+                }
+            };
+            match result {
+                Ok(vaddr) => {
+                    if let Some(slot) = accepted_vaddrs.get_mut(idx) {
+                        *slot = Some(vaddr);
+                    }
+                }
+                Err(reason) => {
+                    coalescer.push(raw.src_addr.ip(), raw.src_addr.port(), reason);
+                }
+            }
+        }
+        if guard.has_unsampled_baselines() {
+            guard.take_unsampled_baselines()
+        } else {
+            Vec::new()
+        }
     }
 
     fn drain_tcp_rx_batch(
@@ -572,45 +683,77 @@ impl PeerMuxSocket {
         if frames.is_empty() {
             return 0;
         }
+        // Phase 1 (brief lock): snapshot channel-bound `(slot, tcp_rx)` per frame's `peer_key`.
+        let mut snapshots: Vec<Option<RxPeerSnapshot>> = Vec::with_capacity(frames.len());
+        {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for frame in &frames {
+                snapshots.push(guard.lookup_tcp_rx_peer(frame.peer_key));
+            }
+        }
+
+        // Phase 2 (lock-free): unmask and verify full-payload `AES-256-GCM-SIV` tag + QUIC header.
+        let mut verified: Vec<Result<(u64, bool, bool), RejectReason>> = Vec::with_capacity(frames.len());
+        for (frame, snap) in frames.iter().zip(snapshots.iter()) {
+            let res = match snap {
+                None => Err(RejectReason::UnknownPeer),
+                Some(hint) => verify_rx_lock_free(&hint.cipher, &frame.header, &frame.payload)
+                    .ok_or(RejectReason::BadStealthTag),
+            };
+            verified.push(res);
+        }
+
+        // Phase 3 (brief lock): re-validate channel-bound snapshot and advance `tcp_replay`.
         let mut coalescer = RejectBatchCoalescer::new();
-        let mut accepted = 0_usize;
+        let mut accepted_vaddrs: Vec<Option<SocketAddr>> = Vec::with_capacity(frames.len());
         {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for frame in &frames {
-                let virtual_src = match guard.authenticate_inbound(
-                    frame.src_addr,
-                    &frame.header,
-                    &frame.payload,
-                    InboundCarrier::Tcp {
-                        peer_key: frame.peer_key,
-                    },
-                ) {
-                    Ok(vaddr) => vaddr,
+            for ((frame, snap), pre) in frames.iter().zip(snapshots.iter()).zip(verified.iter()) {
+                let res = match (snap, *pre) {
+                    (Some(hint), Ok((seq, is_lh, hdr_ok))) => {
+                        guard.commit_verified_tcp(hint, seq, is_lh, hdr_ok)
+                    }
+                    (_, Err(reason)) => Err(reason),
+                    (None, Ok(_)) => Err(RejectReason::UnknownPeer),
+                };
+                match res {
+                    Ok(vaddr) => accepted_vaddrs.push(Some(vaddr)),
                     Err(reason) => {
                         coalescer.push(frame.src_addr.ip(), frame.src_addr.port(), reason);
-                        continue;
+                        accepted_vaddrs.push(None);
                     }
-                };
-                let Some(dst_buf) = bufs.get_mut(accepted) else {
-                    break;
-                };
-                let Some(dst_slice) = dst_buf.get_mut(..frame.payload.len()) else {
-                    continue;
-                };
-                dst_slice.copy_from_slice(&frame.payload);
-                if let Some(out_meta) = meta.get_mut(accepted) {
-                    *out_meta = RecvMeta {
-                        addr: virtual_src,
-                        len: frame.payload.len(),
-                        stride: frame.payload.len(),
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    accepted += 1;
                 }
+            }
+        }
+
+        // Phase 4 (lock-free): copy accepted payloads into `bufs` and populate `RecvMeta`.
+        let mut accepted = 0_usize;
+        for (frame, vaddr_opt) in frames.iter().zip(accepted_vaddrs) {
+            let Some(virtual_src) = vaddr_opt else {
+                continue;
+            };
+            let Some(dst_buf) = bufs.get_mut(accepted) else {
+                break;
+            };
+            let Some(dst_slice) = dst_buf.get_mut(..frame.payload.len()) else {
+                continue;
+            };
+            dst_slice.copy_from_slice(&frame.payload);
+            if let Some(out_meta) = meta.get_mut(accepted) {
+                *out_meta = RecvMeta {
+                    addr: virtual_src,
+                    len: frame.payload.len(),
+                    stride: frame.payload.len(),
+                    ecn: None,
+                    dst_ip: None,
+                };
+                accepted += 1;
             }
         }
         if let Some(telemetry) = &self.telemetry {
@@ -618,6 +761,88 @@ impl PeerMuxSocket {
         }
         accepted
     }
+}
+
+/// Coalesces consecutive authenticated datagrams from the same virtual peer outside `PeerMuxState`'s
+/// lock when the previous `RecvMeta` run has full-stride segments and room remains in `bufs[prev_idx]`.
+/// `quinn`'s `RecvState::poll_socket` slices `stride` chunks from one `BytesMut::from`, cutting
+/// per-packet RX heap allocations by up to `RX_COALESCE_SEGMENTS`x.
+fn coalesce_rx_batch(
+    raw_packets: &[RawRxPacket],
+    accepted_vaddrs: &[Option<SocketAddr>; MAX_RX_BATCH],
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [RecvMeta],
+) -> usize {
+    let mut accepted = 0_usize;
+    for (src_idx, raw) in raw_packets.iter().enumerate() {
+        let Some(virtual_src) = accepted_vaddrs.get(src_idx).copied().flatten() else {
+            continue;
+        };
+        let Some(payload_end) = raw.payload_offset.checked_add(raw.payload_len) else {
+            continue;
+        };
+
+        if let Some(prev_idx) = accepted.checked_sub(1)
+            && let Some(prev_meta) = meta.get_mut(prev_idx)
+            && prev_meta.addr == virtual_src
+            && prev_meta.stride > 0
+            && prev_meta.len % prev_meta.stride == 0
+            && raw.payload_len <= prev_meta.stride
+            && let Some(new_len) = prev_meta.len.checked_add(raw.payload_len)
+            && let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([prev_idx, src_idx])
+            && let (Some(dst), Some(src)) = (
+                dst_buf.get_mut(prev_meta.len..new_len),
+                src_buf.get(raw.payload_offset..payload_end),
+            )
+        {
+            dst.copy_from_slice(src);
+            prev_meta.len = new_len;
+            continue;
+        }
+
+        if src_idx == accepted {
+            if raw.payload_offset > 0
+                && let Some(slot_buf) = bufs.get_mut(accepted)
+                && payload_end <= slot_buf.len()
+            {
+                slot_buf.copy_within(raw.payload_offset..payload_end, 0);
+            }
+        } else if let Ok([dst_buf, src_buf]) = bufs.get_disjoint_mut([accepted, src_idx])
+            && let (Some(dst), Some(src)) = (
+                dst_buf.get_mut(..raw.payload_len),
+                src_buf.get(raw.payload_offset..payload_end),
+            )
+        {
+            dst.copy_from_slice(src);
+        }
+        if let Some(out_meta) = meta.get_mut(accepted) {
+            *out_meta = RecvMeta {
+                addr: virtual_src,
+                len: raw.payload_len,
+                stride: raw.payload_len,
+                ecn: None,
+                dst_ip: None,
+            };
+            accepted += 1;
+        }
+    }
+    accepted
+}
+
+/// Lock-free outer stealth verification outcome for one packet in an RX batch.
+#[derive(Clone, Copy)]
+enum PreVerifiedRx {
+    Dropped,
+    NoHint,
+    FastBadTag {
+        hint_idx: usize,
+    },
+    FastVerified {
+        hint_idx: usize,
+        seq: u64,
+        is_long_header: bool,
+        quic_header_ok: bool,
+    },
 }
 
 /// Reusable write-readiness poller for [`PeerMuxSocket`].

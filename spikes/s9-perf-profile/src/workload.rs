@@ -14,7 +14,8 @@ use bytes::Bytes;
 use hopak_core::{DeviceId, DeviceSpec, IpNet, PeerOp, WgBackend};
 use hopak_quinn::{
     CertMode, CongestionKind, DEFAULT_DEFENSE_CHANNEL_CAPACITY, DEFAULT_FAST_DROP_CAP, DefenseTelemetry,
-    FastDropCache, PacketTap, PqKem, PqSig, QuinnBackend, QuinnSettings,
+    FastDropCache, PacketTap, PqKem, PqSig, QuicIdentitySeed, QuinnBackend, QuinnSettings,
+    TcpFallbackSettings,
 };
 use hopak_trust::WgSecretKey;
 use tokio::time::timeout;
@@ -110,8 +111,28 @@ fn cnsa_settings() -> QuinnSettings {
         pq_sig: PqSig::MlDsa87,
         congestion: CongestionKind::Unconstrained,
         owner_ca: None,
+        owner_ca_crls: Vec::new(),
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        tcp_fallback: TcpFallbackSettings::default(),
+        allow_unpinned_self_issued_tofu: false,
     }
+}
+
+fn pin_mutual_spkis(
+    hub: &mut QuinnBackend,
+    pk_hub: hopak_proto::WgPublicKey,
+    peer: &mut QuinnBackend,
+    pk_peer: hopak_proto::WgPublicKey,
+) -> Result<(), String> {
+    let hub_spki = hub
+        .local_spki_commit()
+        .ok_or_else(|| "hub local_spki_commit missing".to_owned())?;
+    let peer_spki = peer
+        .local_spki_commit()
+        .ok_or_else(|| "peer local_spki_commit missing".to_owned())?;
+    hub.pin_peer_spki(pk_peer, peer_spki);
+    peer.pin_peer_spki(pk_hub, hub_spki);
+    Ok(())
 }
 
 async fn setup_and_warmup_pair() -> Result<ConnectedPair, String> {
@@ -126,11 +147,13 @@ async fn setup_and_warmup_pair() -> Result<ConnectedPair, String> {
     let (mut hub, mut tap_hub) = QuinnBackend::open_in_memory(DeviceId::Mesh, cnsa_settings())
         .map_err(|e| format!("open hub: {e}"))?;
     hub = hub
+        .with_identity_seed(QuicIdentitySeed::from_bytes(&[0x71; 32]))
         .with_fast_drop_cache(fast_drop)
         .with_defense_channel(telemetry);
 
     let (mut peer, mut tap_peer) = QuinnBackend::open_in_memory(DeviceId::Mesh, cnsa_settings())
         .map_err(|e| format!("open peer: {e}"))?;
+    peer = peer.with_identity_seed(QuicIdentitySeed::from_bytes(&[0x72; 32]));
 
     hub.configure(&DeviceSpec {
         device: DeviceId::Mesh,
@@ -148,6 +171,8 @@ async fn setup_and_warmup_pair() -> Result<ConnectedPair, String> {
     })
     .await
     .map_err(|e| format!("configure peer: {e}"))?;
+
+    pin_mutual_spkis(&mut hub, pk_hub, &mut peer, pk_peer)?;
 
     let hub_addr = hub
         .local_udp_addr()

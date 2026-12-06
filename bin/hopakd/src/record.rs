@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use hopak_core::{BackendKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT};
 use hopak_proto::signed::encode_payload;
-use hopak_proto::{MeshId, NodeId, NodeRecord, RecordSeq, ValidationError, WallTime, WgPublicKey, wire};
+use hopak_proto::{
+    MeshId, NodeId, NodeRecord, QuicSpkiCommit, RecordSeq, ValidationError, WallTime, WgPublicKey, wire,
+};
 use hopak_trust::Signed;
 
 use crate::state::NodeKeys;
@@ -113,11 +115,13 @@ pub fn sign(
         now,
         Some(now),
         None,
+        None,
     )
 }
 
-/// Signs a new record with explicit `key_issued_at` (for 90-day rotation / 360-day expiry tracking)
-/// and optional `next_wg_pub` (for two-phase key rotation).
+/// Signs a new record with explicit `key_issued_at` (for 90-day rotation / 360-day expiry tracking),
+/// optional `next_wg_pub` (for two-phase key rotation), and optional `quic_spki_commit`
+/// (`CRYPTO-02` Roster-anchored `ML-DSA` SPKI commitment).
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors NodeRecord's distinct cryptographic and lifecycle fields"
@@ -132,6 +136,7 @@ pub fn sign_with_lifecycle(
     now: WallTime,
     key_issued_at: Option<WallTime>,
     next_wg_pub: Option<WgPublicKey>,
+    quic_spki_commit: Option<QuicSpkiCommit>,
 ) -> Result<Signed<NodeRecord>, ValidationError> {
     let issued_at = now.as_secs();
     let after_last = last.map(|last| last.get().saturating_add(1)).unwrap_or(0);
@@ -152,7 +157,9 @@ pub fn sign_with_lifecycle(
         not_after: issued_at.saturating_add(VALIDITY_S),
         next_wg_pub: next_wg_pub.map(Vec::from).unwrap_or_default(),
         key_issued_at: key_issued,
-        quic_spki_commit: Vec::new(),
+        quic_spki_commit: quic_spki_commit
+            .map(|commit| commit.as_bytes().to_vec())
+            .unwrap_or_default(),
     };
     let record = NodeRecord::from_payload(encode_payload(&message)?)?;
     Ok(keys.identity.sign(&record))
@@ -187,10 +194,14 @@ pub fn needs_new(
     pace: EndpointPace,
     now: WallTime,
 ) -> bool {
-    needs_new_with_next(held, keys, ports, local_endpoints, pace, now, None)
+    needs_new_with_next(held, keys, ports, local_endpoints, pace, now, None, None)
 }
 
-/// Like [`needs_new`], also checking whether `next_wg_pub` changed or `key_issued_at` is missing.
+/// Like [`needs_new`], also checking whether `next_wg_pub` or `quic_spki_commit` changed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors NodeRecord's distinct cryptographic and lifecycle fields"
+)]
 pub fn needs_new_with_next(
     held: Option<&NodeRecord>,
     keys: &NodeKeys,
@@ -199,6 +210,7 @@ pub fn needs_new_with_next(
     pace: EndpointPace,
     now: WallTime,
     next_wg_pub: Option<WgPublicKey>,
+    quic_spki_commit: Option<QuicSpkiCommit>,
 ) -> bool {
     let Some(record) = held else {
         return true;
@@ -213,6 +225,7 @@ pub fn needs_new_with_next(
         || record.cap() != CAP
         || record.wg_key() != keys.mesh.public_key()
         || record.next_wg_key() != next_wg_pub
+        || record.quic_spki_commit() != quic_spki_commit
         || record.wg_port() != ports.wg
         || gateway.map(|gateway| gateway.key()) != Some(keys.gateway.public_key())
         || gateway.map(|gateway| gateway.port()) != Some(ports.gw)
@@ -499,5 +512,64 @@ mod tests {
         assert!(needs_new(Some(&publishing), &keys(), ports, &[], pace, at(T0)));
         // Nothing to change is nothing to sign, at any pace.
         assert!(!needs_new(Some(&publishing), &keys(), ports, &lan, pace, at(T0)));
+    }
+
+    #[test]
+    fn quic_spki_commit_is_signed_into_node_record_and_triggers_resign_when_changed() {
+        let at = WallTime::from(T0);
+        let pace = EndpointPace::Settled {
+            seen_for: Duration::ZERO,
+        };
+        let commit_a = QuicSpkiCommit::from_bytes([0xAA; 32]);
+        let commit_b = QuicSpkiCommit::from_bytes([0xBB; 32]);
+        let signed = sign_with_lifecycle(
+            &keys(),
+            mesh(),
+            NodeId::MIN,
+            Ports::default(),
+            &[],
+            None,
+            at,
+            Some(at),
+            None,
+            Some(commit_a),
+        )
+        .unwrap();
+        let rec = signed
+            .verify(mesh(), keys().identity.public_key())
+            .unwrap()
+            .object()
+            .clone();
+        assert_eq!(rec.quic_spki_commit(), Some(commit_a));
+        assert!(!needs_new_with_next(
+            Some(&rec),
+            &keys(),
+            Ports::default(),
+            &[],
+            pace,
+            at,
+            None,
+            Some(commit_a),
+        ));
+        assert!(needs_new_with_next(
+            Some(&rec),
+            &keys(),
+            Ports::default(),
+            &[],
+            pace,
+            at,
+            None,
+            Some(commit_b),
+        ));
+        assert!(needs_new_with_next(
+            Some(&rec),
+            &keys(),
+            Ports::default(),
+            &[],
+            pace,
+            at,
+            None,
+            None,
+        ));
     }
 }

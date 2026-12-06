@@ -11,10 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use hopak_proto::{RevocationReason, WgPublicKey};
 use hopak_quinn::{
-    CaSecretSeed, OwnerCaSigner, RevokedCertEntry, SECRET_LEN, derive_participant_spki, extract_cert_serial,
+    CaSecretSeed, OwnerCaSigner, RevokedCertEntry, SECRET_LEN, derive_participant_spki_from_seed,
+    extract_cert_serial,
 };
 use hopakd::text::parse_hex;
-use hopakd::{NodeKeys, Random, StateDir};
+use hopakd::{NodeKeys, Random, StateDir, load_or_create_quic_seed};
 use zeroize::Zeroizing;
 
 use crate::args::{DAY, QuicCaCrlArgs, QuicCaExportArgs, QuicCaInitArgs, QuicCaIssueArgs};
@@ -68,7 +69,10 @@ pub fn export_spki(args: &QuicCaExportArgs, out: &mut impl Write) -> anyhow::Res
         .with_context(|| format!("ensuring state directory {}", args.state_dir.display()))?;
     let (keys, _) = NodeKeys::load_or_create(&dir, &Random::system())
         .with_context(|| format!("loading node keys in {}", args.state_dir.display()))?;
-    let spki = derive_participant_spki(&keys.mesh, args.sig).context("deriving participant SPKI")?;
+    let (quic_seed, _) = load_or_create_quic_seed(&dir, &Random::system())
+        .with_context(|| format!("loading QUIC identity seed in {}", args.state_dir.display()))?;
+    let spki = derive_participant_spki_from_seed(&quic_seed, keys.mesh.public_key(), args.sig)
+        .context("deriving participant SPKI")?;
     write_public_file(&args.out, &spki)?;
     writeln!(
         out,
@@ -91,7 +95,10 @@ pub fn issue(args: &QuicCaIssueArgs, out: &mut impl Write) -> anyhow::Result<()>
                 .with_context(|| format!("ensuring state directory {}", state_dir.display()))?;
             let (keys, _) = NodeKeys::load_or_create(&dir, &Random::system())
                 .with_context(|| format!("loading node keys in {}", state_dir.display()))?;
-            let spki = derive_participant_spki(&keys.mesh, args.sig).context("deriving participant SPKI")?;
+            let (quic_seed, _) = load_or_create_quic_seed(&dir, &Random::system())
+                .with_context(|| format!("loading QUIC identity seed in {}", state_dir.display()))?;
+            let spki = derive_participant_spki_from_seed(&quic_seed, keys.mesh.public_key(), args.sig)
+                .context("deriving participant SPKI")?;
             (keys.mesh.public_key(), spki)
         }
         (None, Some(spki_path), Some(peer_key)) => {

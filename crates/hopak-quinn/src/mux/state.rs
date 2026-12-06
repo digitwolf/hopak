@@ -31,7 +31,8 @@ const MAX_TCP_BACKOFF_EXP: u8 = 4;
 /// Upper cap on reconnect backoff between failed TCP/443 fallback dial attempts.
 const MAX_TCP_BACKOFF: Duration = Duration::from_secs(15);
 
-/// Which physical carrier delivered an inbound stealth-wrapped QUIC datagram.
+/// Which physical carrier delivered an inbound stealth-wrapped QUIC datagram (used by unit tests).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InboundCarrier {
     /// Primary UDP socket (`sendmmsg`/`recvmmsg`).
@@ -58,6 +59,43 @@ pub(crate) enum OutboundPlan {
         base_seq: u64,
         udp_probe: Option<(SocketAddr, Arc<PeerStealthCipher>, u64)>,
     },
+}
+
+/// Immutable snapshot of a peer's identity, virtual slot, and inbound stealth cipher captured
+/// under a brief [`PeerMuxState`] lock so full-payload `AES-256-GCM-SIV` authentication runs
+/// lock-free (`Opt 2`).
+pub(crate) struct RxPeerSnapshot {
+    pub(crate) key: WgPublicKey,
+    pub(crate) slot: u32,
+    pub(crate) cipher: Arc<PeerStealthCipher>,
+}
+
+/// Failure modes when committing a lock-free pre-verified UDP packet back into [`PeerMuxState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitPreVerifiedErr {
+    /// Peer was removed, re-upserted into a new slot, or rotated stealth keys between snapshot and commit.
+    StaleSnapshot,
+    /// Sequence number failed the peer's epoch-aware 2048-bit anti-replay window (`CRYPTO-03`).
+    Replay,
+    /// Outer stealth tag succeeded, but the inner QUIC header failed pre-`quinn` validation.
+    MalformedInitial,
+}
+
+/// Verifies `header` and full `quic_payload` against `cipher` completely outside [`PeerMuxState`]'s
+/// mutex, returning `(seq, is_long_header, quic_header_ok)` when the outer `AES-256-GCM-SIV` tag
+/// is authentic (`CRYPTO-03`, `CRYPTO-06`).
+pub(crate) fn verify_rx_lock_free(
+    cipher: &PeerStealthCipher,
+    header: &[u8; WIRE_HEADER_LEN],
+    quic_payload: &[u8],
+) -> Option<(u64, bool, bool)> {
+    let (seq, got_tag) = cipher.unmask_seq(header)?;
+    if !cipher.verify_tag(seq, &got_tag, quic_payload) {
+        return None;
+    }
+    let is_long_header = quic_payload.first().is_some_and(|b| (b & 0x80) != 0);
+    let quic_header_ok = validate_quic_header(quic_payload);
+    Some((seq, is_long_header, quic_header_ok))
 }
 
 /// Token identifying an installed TCP fallback session so stale cleanups never remove a newer session.
@@ -811,12 +849,170 @@ impl PeerMuxState {
         plans
     }
 
+    /// Snapshots the fast-path UDP peer candidate matching `src_addr` (`by_addr` index or active
+    /// `pending_handshake`) so callers can run `AES-256-GCM-SIV` tag verification lock-free.
+    pub(crate) fn lookup_udp_rx_peer(&self, src_addr: SocketAddr) -> Option<RxPeerSnapshot> {
+        let key = self.by_addr.get(&src_addr).copied().or_else(|| {
+            self.by_key
+                .values()
+                .find(|p| p.pending_handshake.is_some_and(|ep| same_endpoint(ep, src_addr)))
+                .map(|p| p.key)
+        })?;
+        let peer = self.by_key.get(&key)?;
+        let stealth = peer.stealth.as_ref()?;
+        Some(RxPeerSnapshot {
+            key,
+            slot: peer.slot,
+            cipher: Arc::clone(&stealth.udp_rx),
+        })
+    }
+
+    /// Snapshots the channel-bound TCP/443 peer candidate (`CRYPTO-02`) for lock-free verification.
+    pub(crate) fn lookup_tcp_rx_peer(&self, peer_key: WgPublicKey) -> Option<RxPeerSnapshot> {
+        let peer = self.by_key.get(&peer_key)?;
+        let stealth = peer.stealth.as_ref()?;
+        Some(RxPeerSnapshot {
+            key: peer_key,
+            slot: peer.slot,
+            cipher: Arc::clone(&stealth.tcp_rx),
+        })
+    }
+
+    /// Commits a lock-free pre-verified UDP packet after re-validating that `hint`'s peer slot and
+    /// `Arc<PeerStealthCipher>` identity have not changed (eliminating TOCTOU races on peer removal,
+    /// re-upsert, or key rotation), then advancing `udp_replay` and roam/recovery state.
+    pub(crate) fn commit_verified_udp(
+        &mut self,
+        hint: &RxPeerSnapshot,
+        src_addr: SocketAddr,
+        seq: u64,
+        is_long_header: bool,
+        quic_header_ok: bool,
+    ) -> Result<SocketAddr, CommitPreVerifiedErr> {
+        let Some(peer) = self.by_key.get_mut(&hint.key) else {
+            return Err(CommitPreVerifiedErr::StaleSnapshot);
+        };
+        if peer.slot != hint.slot
+            || !peer
+                .stealth
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.udp_rx, &hint.cipher))
+        {
+            return Err(CommitPreVerifiedErr::StaleSnapshot);
+        }
+        if !peer.udp_replay.accepts(seq, is_long_header) {
+            return Err(CommitPreVerifiedErr::Replay);
+        }
+        if !quic_header_ok {
+            return Err(CommitPreVerifiedErr::MalformedInitial);
+        }
+        if !peer.udp_replay.record(seq, is_long_header, false) {
+            return Err(CommitPreVerifiedErr::Replay);
+        }
+        let mut needs_sample = false;
+        record_accepted_udp_state(peer, src_addr, is_long_header, self.tcp_mode, &mut needs_sample);
+        let slot = peer.slot;
+        if needs_sample {
+            self.has_unsampled_baselines = true;
+        }
+        Ok(virtual_peer_addr(slot))
+    }
+
+    /// Commits a lock-free pre-verified TCP/443 frame after re-validating channel-bound peer slot
+    /// and cipher identity (`CRYPTO-02`) and advancing `tcp_replay`.
+    pub(crate) fn commit_verified_tcp(
+        &mut self,
+        hint: &RxPeerSnapshot,
+        seq: u64,
+        is_long_header: bool,
+        quic_header_ok: bool,
+    ) -> Result<SocketAddr, RejectReason> {
+        let Some(peer) = self.by_key.get_mut(&hint.key) else {
+            return Err(RejectReason::UnknownPeer);
+        };
+        if peer.slot != hint.slot
+            || !peer
+                .stealth
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.tcp_rx, &hint.cipher))
+        {
+            return Err(RejectReason::BadStealthTag);
+        }
+        if !peer.tcp_replay.accepts(seq, is_long_header) {
+            return Err(RejectReason::Replay);
+        }
+        if !quic_header_ok {
+            return Err(RejectReason::MalformedInitial);
+        }
+        if !peer.tcp_replay.record(seq, is_long_header, false) {
+            return Err(RejectReason::Replay);
+        }
+        Ok(virtual_peer_addr(peer.slot))
+    }
+
+    /// Fallback UDP authentication scan across remaining authorized peers when a packet arrived
+    /// from an unknown/roamed source address or failed the fast-path `skip_hint` peer's tag.
+    pub(crate) fn authenticate_udp_fallback(
+        &mut self,
+        src_addr: SocketAddr,
+        header: &[u8; WIRE_HEADER_LEN],
+        quic_payload: &[u8],
+        skip_hint: Option<&RxPeerSnapshot>,
+    ) -> Result<SocketAddr, RejectReason> {
+        let tcp_mode = self.tcp_mode;
+        let mut needs_sample = false;
+        let mut matched_slot = None;
+        let mut malformed = false;
+        for (key, peer) in &mut self.by_key {
+            if let Some(skip) = skip_hint
+                && *key == skip.key
+                && peer.slot == skip.slot
+                && peer
+                    .stealth
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&s.udp_rx, &skip.cipher))
+            {
+                continue;
+            }
+            match try_verify_and_record_udp(
+                peer,
+                src_addr,
+                header,
+                quic_payload,
+                false,
+                tcp_mode,
+                &mut needs_sample,
+            ) {
+                VerifyOutcome::Accepted => {
+                    matched_slot = Some(peer.slot);
+                    break;
+                }
+                VerifyOutcome::MalformedInitial => {
+                    malformed = true;
+                    break;
+                }
+                VerifyOutcome::Replay | VerifyOutcome::BadTag => {}
+            }
+        }
+        if needs_sample {
+            self.has_unsampled_baselines = true;
+        }
+        if let Some(slot) = matched_slot {
+            return Ok(virtual_peer_addr(slot));
+        }
+        if malformed {
+            return Err(RejectReason::MalformedInitial);
+        }
+        Err(RejectReason::BadStealthTag)
+    }
+
     /// Authenticates an inbound UDP or TCP/443 packet against authorized peers' static-DH keys,
     /// anti-replay window, and pre-`quinn` QUIC header sanity checks
     /// (`designs/udp-port-defense-firewall.md` §2.3, `designs/tcp-443-fallback.md` §3).
     ///
     /// Uses the `by_addr` index for `O(log n)` steady-state UDP lookup, falling back to remaining
     /// authorized peers only on cold handshakes, address roams, or TCP/443 carrier arrivals.
+    #[cfg(test)]
     pub(crate) fn authenticate_inbound(
         &mut self,
         src_addr: SocketAddr,
@@ -831,26 +1027,12 @@ impl PeerMuxState {
             let Some(peer) = self.by_key.get_mut(&peer_key) else {
                 return Err(RejectReason::UnknownPeer);
             };
-            let mut needs_sample = false;
-            let res = match try_verify_and_record(
-                peer,
-                src_addr,
-                header,
-                quic_payload,
-                true,
-                carrier,
-                tcp_mode,
-                &mut needs_sample,
-            ) {
+            return match try_verify_and_record_tcp(peer, header, quic_payload) {
                 VerifyOutcome::Accepted => Ok(virtual_peer_addr(peer.slot)),
                 VerifyOutcome::Replay => Err(RejectReason::Replay),
                 VerifyOutcome::MalformedInitial => Err(RejectReason::MalformedInitial),
                 VerifyOutcome::BadTag => Err(RejectReason::BadStealthTag),
             };
-            if needs_sample {
-                self.has_unsampled_baselines = true;
-            }
-            return res;
         }
 
         let fast_key = self.by_addr.get(&src_addr).copied().or_else(|| {
@@ -864,13 +1046,12 @@ impl PeerMuxState {
             && let Some(peer) = self.by_key.get_mut(&key)
         {
             let mut needs_sample = false;
-            let outcome = try_verify_and_record(
+            let outcome = try_verify_and_record_udp(
                 peer,
                 src_addr,
                 header,
                 quic_payload,
                 true,
-                carrier,
                 tcp_mode,
                 &mut needs_sample,
             );
@@ -893,13 +1074,12 @@ impl PeerMuxState {
             if Some(*key) == fast_key {
                 continue;
             }
-            match try_verify_and_record(
+            match try_verify_and_record_udp(
                 peer,
                 src_addr,
                 header,
                 quic_payload,
                 false,
-                carrier,
                 tcp_mode,
                 &mut needs_sample,
             ) {
@@ -1070,17 +1250,12 @@ enum VerifyOutcome {
     MalformedInitial,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal per-packet stealth verification avoiding temporary wrapper structs on the RX hot path"
-)]
-fn try_verify_and_record(
+fn try_verify_and_record_udp(
     peer: &mut MuxPeer,
     src_addr: SocketAddr,
     header: &[u8; WIRE_HEADER_LEN],
     quic_payload: &[u8],
     check_replay_tag: bool,
-    carrier: InboundCarrier,
     tcp_mode: TcpFallbackMode,
     needs_sample: &mut bool,
 ) -> VerifyOutcome {
@@ -1088,14 +1263,12 @@ fn try_verify_and_record(
         return VerifyOutcome::BadTag;
     };
     let is_long_header = quic_payload.first().is_some_and(|b| (b & 0x80) != 0);
-    let (cipher, replay) = match carrier {
-        InboundCarrier::Udp => (&stealth.udp_rx, &mut peer.udp_replay),
-        InboundCarrier::Tcp { .. } => (&stealth.tcp_rx, &mut peer.tcp_replay),
-    };
+    let cipher = &stealth.udp_rx;
+    let replay = &mut peer.udp_replay;
     let Some((seq, got_tag)) = cipher.unmask_seq(header) else {
         return VerifyOutcome::BadTag;
     };
-    // Fast-path replay rejection before full-payload HMAC-SHA256-128; `replay.record` runs ONLY
+    // Fast-path replay rejection before full-payload `AES-256-GCM-SIV`; `replay.record` runs ONLY
     // after constant-time tag verification and QUIC header sanity validation succeed.
     if !replay.accepts(seq, is_long_header) {
         if check_replay_tag && cipher.verify_tag(seq, &got_tag, quic_payload) {
@@ -1112,47 +1285,81 @@ fn try_verify_and_record(
     if !replay.record(seq, is_long_header, false) {
         return VerifyOutcome::Replay;
     }
+    record_accepted_udp_state(peer, src_addr, is_long_header, tcp_mode, needs_sample);
+    VerifyOutcome::Accepted
+}
 
-    match carrier {
-        InboundCarrier::Udp => {
-            if peer.conn.is_some() {
-                // Gate `udp_unanswered_since` reset and `Tcp -> Udp` carrier recovery on inner
-                // QUIC AEAD confirmation (`confirm_authenticated_rx`, `CRYPTO-06`), sampling the
-                // arrival baseline outside the `PeerMuxState` lock to avoid AB-BA lock inversion.
-                if peer.udp_unanswered_since.is_some() && peer.pending_udp_confirm.is_none() {
-                    peer.pending_udp_confirm = Some(RxBaseline::Unsampled);
-                    *needs_sample = true;
-                }
-                if peer.carrier == PeerCarrier::Tcp
-                    && tcp_mode != TcpFallbackMode::Force
-                    && peer.pending_udp_recovery.is_none()
-                {
-                    peer.pending_udp_recovery = Some((src_addr, RxBaseline::Unsampled));
-                    *needs_sample = true;
-                }
-            }
-            if is_long_header {
-                peer.pending_handshake = Some(src_addr);
-            }
-            if peer.endpoint.is_none_or(|ep| !same_endpoint(ep, src_addr)) {
-                let baseline = if peer.conn.is_some() {
-                    *needs_sample = true;
-                    RxBaseline::Unsampled
-                } else {
-                    RxBaseline::Sampled(0)
-                };
-                peer.pending_roam = Some((src_addr, baseline));
-            } else {
-                peer.pending_roam = None;
-            }
-            peer.sync_pending_flag();
+#[cfg(test)]
+fn try_verify_and_record_tcp(
+    peer: &mut MuxPeer,
+    header: &[u8; WIRE_HEADER_LEN],
+    quic_payload: &[u8],
+) -> VerifyOutcome {
+    let Some(stealth) = peer.stealth.as_ref() else {
+        return VerifyOutcome::BadTag;
+    };
+    let is_long_header = quic_payload.first().is_some_and(|b| (b & 0x80) != 0);
+    let cipher = &stealth.tcp_rx;
+    let replay = &mut peer.tcp_replay;
+    let Some((seq, got_tag)) = cipher.unmask_seq(header) else {
+        return VerifyOutcome::BadTag;
+    };
+    if !replay.accepts(seq, is_long_header) {
+        if cipher.verify_tag(seq, &got_tag, quic_payload) {
+            return VerifyOutcome::Replay;
         }
-        InboundCarrier::Tcp { .. } => {
-            // TCP/443 arrivals never overwrite `peer.endpoint` with the ephemeral TCP source port,
-            // preserving the real UDP endpoint for `PathManager` and periodic UDP recovery probes.
-        }
+        return VerifyOutcome::BadTag;
+    }
+    if !cipher.verify_tag(seq, &got_tag, quic_payload) {
+        return VerifyOutcome::BadTag;
+    }
+    if !validate_quic_header(quic_payload) {
+        return VerifyOutcome::MalformedInitial;
+    }
+    if !replay.record(seq, is_long_header, false) {
+        return VerifyOutcome::Replay;
     }
     VerifyOutcome::Accepted
+}
+
+fn record_accepted_udp_state(
+    peer: &mut MuxPeer,
+    src_addr: SocketAddr,
+    is_long_header: bool,
+    tcp_mode: TcpFallbackMode,
+    needs_sample: &mut bool,
+) {
+    if peer.conn.is_some() {
+        // Gate `udp_unanswered_since` reset and `Tcp -> Udp` carrier recovery on inner
+        // QUIC AEAD confirmation (`confirm_authenticated_rx`, `CRYPTO-06`), sampling the
+        // arrival baseline outside the `PeerMuxState` lock to avoid AB-BA lock inversion.
+        if peer.udp_unanswered_since.is_some() && peer.pending_udp_confirm.is_none() {
+            peer.pending_udp_confirm = Some(RxBaseline::Unsampled);
+            *needs_sample = true;
+        }
+        if peer.carrier == PeerCarrier::Tcp
+            && tcp_mode != TcpFallbackMode::Force
+            && peer.pending_udp_recovery.is_none()
+        {
+            peer.pending_udp_recovery = Some((src_addr, RxBaseline::Unsampled));
+            *needs_sample = true;
+        }
+    }
+    if is_long_header {
+        peer.pending_handshake = Some(src_addr);
+    }
+    if peer.endpoint.is_none_or(|ep| !same_endpoint(ep, src_addr)) {
+        let baseline = if peer.conn.is_some() {
+            *needs_sample = true;
+            RxBaseline::Unsampled
+        } else {
+            RxBaseline::Sampled(0)
+        };
+        peer.pending_roam = Some((src_addr, baseline));
+    } else {
+        peer.pending_roam = None;
+    }
+    peer.sync_pending_flag();
 }
 
 fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
@@ -1327,6 +1534,59 @@ mod tests {
                 .install_tcp_session(low_pub, inbound_high, false, now)
                 .is_some(),
             "inbound must supersede outbound when peer_key < local_key"
+        );
+    }
+
+    #[test]
+    fn lock_free_commit_rejects_same_batch_replay_and_toctou_peer_removal_or_reupsert() {
+        let local_sk = WgSecretKey::from_bytes(&[0x11; 32]);
+        let peer_sk = WgSecretKey::from_bytes(&[0x22; 32]);
+        let peer_pub = peer_sk.public_key();
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 51_822);
+
+        let mut mux = PeerMuxState::new(&local_sk);
+        let (slot1, _) = mux.upsert(peer_pub, Some(peer_addr));
+        let peer_keys = PeerStealthKeys::derive(&peer_sk, local_sk.public_key()).expect("dh");
+        let payload = [0x40_u8; 64];
+
+        // 1. Two identical copies verified lock-free in the same batch: first commits, second is Replay.
+        let hdr1 = peer_keys.udp_tx.seal_header(100, &payload);
+        let snap1 = mux.lookup_udp_rx_peer(peer_addr).expect("snapshot 1");
+        assert_eq!(snap1.slot, slot1);
+        let (seq, is_lh, hdr_ok) = verify_rx_lock_free(&snap1.cipher, &hdr1, &payload).expect("valid");
+        assert_eq!(
+            mux.commit_verified_udp(&snap1, peer_addr, seq, is_lh, hdr_ok),
+            Ok(virtual_peer_addr(slot1))
+        );
+        assert_eq!(
+            mux.commit_verified_udp(&snap1, peer_addr, seq, is_lh, hdr_ok),
+            Err(CommitPreVerifiedErr::Replay)
+        );
+
+        // 2. Peer removed between Lock #1 snapshot and Lock #2 commit -> StaleSnapshot (rejected).
+        let hdr2 = peer_keys.udp_tx.seal_header(101, &payload);
+        let snap2 = mux.lookup_udp_rx_peer(peer_addr).expect("snapshot 2");
+        let (seq2, is_lh2, hdr_ok2) = verify_rx_lock_free(&snap2.cipher, &hdr2, &payload).expect("valid");
+        mux.remove(&peer_pub);
+        assert_eq!(
+            mux.commit_verified_udp(&snap2, peer_addr, seq2, is_lh2, hdr_ok2),
+            Err(CommitPreVerifiedErr::StaleSnapshot)
+        );
+
+        // 3. Peer re-upserted (fresh slot + fresh cipher) between Lock #1 and Lock #2 -> StaleSnapshot.
+        let (slot2, _) = mux.upsert(peer_pub, Some(peer_addr));
+        assert_ne!(slot1, slot2);
+        assert_eq!(
+            mux.commit_verified_udp(&snap2, peer_addr, seq2, is_lh2, hdr_ok2),
+            Err(CommitPreVerifiedErr::StaleSnapshot)
+        );
+
+        // Fresh snapshot for the new slot commits cleanly.
+        let snap3 = mux.lookup_udp_rx_peer(peer_addr).expect("snapshot 3");
+        assert_eq!(snap3.slot, slot2);
+        assert_eq!(
+            mux.commit_verified_udp(&snap3, peer_addr, seq2, is_lh2, hdr_ok2),
+            Ok(virtual_peer_addr(slot2))
         );
     }
 }

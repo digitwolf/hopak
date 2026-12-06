@@ -1,19 +1,20 @@
 //! Static-DH outer stealth header (`masked_seq[8] || auth_tag[16]`), nonce-misuse-resistant
-//! `HMAC-SHA256-128` full-payload authentication, per-carrier epoch-aware 2048-bit sliding
+//! RFC 8452 `AES-256-GCM-SIV` full-payload authentication, per-carrier epoch-aware 2048-bit sliding
 //! anti-replay window, and AES-256 sequence masking (`CRYPTO-03`, `CRYPTO-06`).
 //!
-//! Replaces static-key `AES-256-GMAC` with `HMAC-SHA256-128` (`aws_lc_rs::hmac::HMAC_SHA256`)
-//! over `seq_be || full_quic_payload` with independent directional keys for UDP and TCP carriers
-//! derived via HKDF-SHA256 from `X25519(local_secret, peer_public)`. Repeating a sequence number
-//! across an RTC-less boot, clock rollback, or VM snapshot restore reveals zero key material.
+//! Authenticates the entire `quic_payload` as AAD with empty plaintext under `AES-256-GCM-SIV`
+//! (`aws_lc_rs::aead::AES_256_GCM_SIV`, 12-byte nonce `b"HPK2" || seq_be`) using independent
+//! directional keys for UDP and TCP carriers derived via HKDF-SHA256 from
+//! `X25519(local_secret, peer_public)`. Repeating a sequence number across an RTC-less boot, clock
+//! rollback, or VM snapshot restore reveals zero key or POLYVAL authentication material.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::cipher::{AES_256, EncryptingKey, EncryptionContext, UnboundCipherKey};
-use aws_lc_rs::hmac::{Context as HmacContext, HMAC_SHA256, Key as HmacKey};
 use hkdf::Hkdf;
 use hopak_proto::WgPublicKey;
 use hopak_trust::WgSecretKey;
@@ -29,14 +30,17 @@ pub const WIRE_HEADER_LEN: usize = 24;
 
 /// HKDF salt for deriving directional outer stealth keys from a static X25519 shared secret.
 const STEALTH_HKDF_SALT: &[u8] = b"hopak/v2/quic-dh-stealth";
-/// Domain-separation label for the 32-byte UDP `HMAC-SHA256-128` packet authentication key.
-const PKT_MAC_UDP_LABEL: &[u8] = b"hopak/v2/quic-pkt-hmac-udp";
+/// Domain-separation label for the 32-byte UDP `AES-256-GCM-SIV` packet authentication key.
+const PKT_MAC_UDP_LABEL: &[u8] = b"hopak/v2/quic-pkt-gcmsiv-udp";
 /// Domain-separation label for the 32-byte UDP `AES-256` sequence-masking key.
 const SEQ_MASK_UDP_LABEL: &[u8] = b"hopak/v2/quic-seq-mask-udp";
-/// Domain-separation label for the 32-byte TCP `HMAC-SHA256-128` packet authentication key.
-const PKT_MAC_TCP_LABEL: &[u8] = b"hopak/v2/quic-pkt-hmac-tcp";
+/// Domain-separation label for the 32-byte TCP `AES-256-GCM-SIV` packet authentication key.
+const PKT_MAC_TCP_LABEL: &[u8] = b"hopak/v2/quic-pkt-gcmsiv-tcp";
 /// Domain-separation label for the 32-byte TCP `AES-256` sequence-masking key.
 const SEQ_MASK_TCP_LABEL: &[u8] = b"hopak/v2/quic-seq-mask-tcp";
+/// 4-byte wire domain prefix for the 12-byte RFC 8452 `AES-256-GCM-SIV` nonce (`b"HPK2" || seq_be`);
+/// changing this prefix breaks wire interoperability with peers.
+const STEALTH_NONCE_PREFIX: [u8; 4] = *b"HPK2";
 
 /// Number of 64-bit words in [`ReplayWindow`] (`32 * 64 = 2048` packets, absorbing multi-batch
 /// GSO/GRO bursts and carrier reordering without false replay drops, `CRYPTO-03`).
@@ -128,10 +132,10 @@ impl EpochSeq {
     }
 }
 
-/// Pre-expanded `HMAC-SHA256-128` + single-block `AES-256` sequence-mask cipher pair for one
-/// direction and carrier of a peer link (`CRYPTO-03`, `CRYPTO-06`).
+/// Pre-expanded RFC 8452 `AES-256-GCM-SIV` + single-block `AES-256` sequence-mask cipher pair for
+/// one direction and carrier of a peer link (`CRYPTO-03`, `CRYPTO-06`).
 pub(crate) struct PeerStealthCipher {
-    mac_key: HmacKey,
+    mac_key: LessSafeKey,
     mask_key: EncryptingKey,
 }
 
@@ -141,29 +145,35 @@ impl fmt::Debug for PeerStealthCipher {
     }
 }
 
+#[inline]
+fn build_nonce(seq: u64) -> Nonce {
+    let [p0, p1, p2, p3] = STEALTH_NONCE_PREFIX;
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = seq.to_be_bytes();
+    Nonce::assume_unique_for_key([p0, p1, p2, p3, s0, s1, s2, s3, s4, s5, s6, s7])
+}
+
 impl PeerStealthCipher {
     fn new(mac_bytes: &[u8; SECRET_LEN], mask_bytes: &[u8; SECRET_LEN]) -> Option<Self> {
-        let mac_key = HmacKey::new(HMAC_SHA256, mac_bytes);
+        let mac_unbound = UnboundKey::new(&AES_256_GCM_SIV, mac_bytes).ok()?;
+        let mac_key = LessSafeKey::new(mac_unbound);
         let mask_unbound = UnboundCipherKey::new(&AES_256, mask_bytes).ok()?;
         let mask_key = EncryptingKey::ecb(mask_unbound).ok()?;
         Some(Self { mac_key, mask_key })
     }
 
-    /// Computes `Trunc_128(HMAC-SHA256(mac_key, seq_be || full_quic_payload))` (`CRYPTO-03`,
-    /// `CRYPTO-06`). Nonce-misuse-resistant and authenticates every single byte of `quic_payload`.
-    fn compute_pkt_tag(&self, seq: u64, quic_payload: &[u8]) -> [u8; 16] {
-        let mut ctx = HmacContext::with_key(&self.mac_key);
-        ctx.update(&seq.to_be_bytes());
-        ctx.update(quic_payload);
-        let tag = ctx.sign();
-        let mut out = [0_u8; 16];
-        if let Some(prefix) = tag.as_ref().get(..16) {
-            out.copy_from_slice(prefix);
-        }
-        out
+    /// Computes the 16-byte RFC 8452 `AES-256-GCM-SIV` tag over empty plaintext with full
+    /// `Aad::from(quic_payload)` and 12-byte nonce `b"HPK2" || seq_be` (`CRYPTO-03`, `CRYPTO-06`).
+    /// Nonce-misuse-resistant and authenticates every single byte of `quic_payload`.
+    fn compute_pkt_tag(&self, seq: u64, quic_payload: &[u8]) -> Option<[u8; 16]> {
+        let mut empty = [];
+        let tag = self
+            .mac_key
+            .seal_in_place_separate_tag(build_nonce(seq), Aad::from(quic_payload), &mut empty)
+            .ok()?;
+        tag.as_ref().try_into().ok()
     }
 
-    /// Derives the 8-byte sequence mask by encrypting the 16-byte HMAC tag with a single
+    /// Derives the 8-byte sequence mask by encrypting the 16-byte authentication tag with a single
     /// pre-expanded hardware AES-256 block (RFC 9001 §5.4.3 style header-protection PRF).
     fn compute_seq_mask(&self, tag: &[u8; 16]) -> [u8; 8] {
         let mut block = *tag;
@@ -182,7 +192,7 @@ impl PeerStealthCipher {
 
     /// Seals the 24-byte outer stealth header (`masked_seq[8] || auth_tag[16]`).
     pub(crate) fn seal_header(&self, seq: u64, quic_payload: &[u8]) -> [u8; WIRE_HEADER_LEN] {
-        let tag = self.compute_pkt_tag(seq, quic_payload);
+        let tag = self.compute_pkt_tag(seq, quic_payload).unwrap_or([0_u8; 16]);
         let mask = self.compute_seq_mask(&tag);
         let raw_seq = seq.to_be_bytes();
         let mut header = [0_u8; WIRE_HEADER_LEN];
@@ -195,7 +205,7 @@ impl PeerStealthCipher {
         header
     }
 
-    /// Unmasks the sequence number from `header` without yet verifying the full-payload HMAC.
+    /// Unmasks the sequence number from `header` without yet verifying the full-payload tag.
     pub(crate) fn unmask_seq(&self, header: &[u8; WIRE_HEADER_LEN]) -> Option<(u64, [u8; 16])> {
         let masked_seq = header.get(..8)?;
         let got_tag: [u8; 16] = header.get(8..WIRE_HEADER_LEN)?.try_into().ok()?;
@@ -209,7 +219,9 @@ impl PeerStealthCipher {
 
     /// Verifies `got_tag` against `seq` and the full `quic_payload` in constant time.
     pub(crate) fn verify_tag(&self, seq: u64, got_tag: &[u8; 16], quic_payload: &[u8]) -> bool {
-        let expected_tag = self.compute_pkt_tag(seq, quic_payload);
+        let Some(expected_tag) = self.compute_pkt_tag(seq, quic_payload) else {
+            return false;
+        };
         ct_eq(got_tag, &expected_tag)
     }
 
@@ -246,7 +258,7 @@ const _: () = {
 };
 
 impl PeerStealthKeys {
-    /// Derives directional, UDP/TCP domain-separated `HMAC-SHA256-128` + `AES-256` mask ciphers
+    /// Derives directional, UDP/TCP domain-separated `AES-256-GCM-SIV` + `AES-256` mask ciphers
     /// from static X25519 DH, returning `None` if `peer_key` is a low-order point (RFC 7748 §6.1).
     pub(crate) fn derive(local_secret: &WgSecretKey, peer_key: WgPublicKey) -> Option<Self> {
         let shared = Zeroizing::new(x25519(*local_secret.expose_bytes(), *peer_key.as_bytes()));
@@ -538,11 +550,19 @@ mod tests {
         // Cross-carrier replay (UDP -> TCP) must fail (carrier domain separation).
         assert_eq!(keys_b.tcp_rx.open_header(&h1, payload), None);
 
-        // CRYPTO-06: Short-Header 1-RTT MUST authenticate EVERY byte, including middle bytes
-        // between offset 32 and len - 16.
+        // CRYPTO-06: Short-Header 1-RTT MUST authenticate EVERY byte, including offset 32 and
+        // middle bytes between offset 32 and len - 16.
         let mut short_hdr = vec![0x40_u8; 1280];
         let sh = keys_a.udp_tx.seal_header(45, &short_hdr);
         assert_eq!(keys_b.udp_rx.open_header(&sh, &short_hdr), Some(45));
+
+        let mut offset32_flip = short_hdr.clone();
+        offset32_flip[32] ^= 0x01;
+        assert_eq!(
+            keys_b.udp_rx.open_header(&sh, &offset32_flip),
+            None,
+            "byte-32 tampering in Short-Header payload must be rejected"
+        );
 
         let mut mid_flip = short_hdr.clone();
         mid_flip[500] ^= 0x01;
@@ -557,6 +577,18 @@ mod tests {
         assert_eq!(keys_b.udp_rx.open_header(&sh, &tail_flip), None);
         short_hdr.push(0x00);
         assert_eq!(keys_b.udp_rx.open_header(&sh, &short_hdr), None);
+
+        // CRYPTO-03: RFC 8452 AES-256-GCM-SIV deterministic nonce-misuse resistance — repeating
+        // the exact same sequence number with identical or distinct payloads never panics, is
+        // deterministic for identical inputs, and produces distinct tags for distinct payloads.
+        let repeat_a1 = keys_a.udp_tx.seal_header(99, b"payload-alpha");
+        let repeat_a2 = keys_a.udp_tx.seal_header(99, b"payload-alpha");
+        let repeat_b = keys_a.udp_tx.seal_header(99, b"payload-beta!");
+        assert_eq!(repeat_a1, repeat_a2);
+        assert_ne!(repeat_a1[8..], repeat_b[8..]);
+        assert_eq!(keys_b.udp_rx.open_header(&repeat_a1, b"payload-alpha"), Some(99));
+        assert_eq!(keys_b.udp_rx.open_header(&repeat_b, b"payload-beta!"), Some(99));
+        assert_eq!(keys_b.udp_rx.open_header(&repeat_a1, b"payload-beta!"), None);
     }
 
     #[test]

@@ -55,11 +55,11 @@ use hopak_host::{
 use hopak_host::{TunCapabilities, open_linux_tun_with_offload};
 #[cfg(feature = "backend-kernel")]
 use hopak_kernel::KernelBackend;
-use hopak_proto::{AddressPlan, WgPublicKey};
+use hopak_proto::{AddressPlan, QuicSpkiCommit, WgPublicKey};
 #[cfg(feature = "backend-quinn")]
 use hopak_quinn::{
     DEFAULT_DEFENSE_CHANNEL_CAPACITY, DefenseTelemetry, DefenseTelemetryReceiver, FastDropCache, Framing,
-    QuinnBackend, TunOpener,
+    QuicIdentitySeed, QuinnBackend, TunOpener,
 };
 use hopak_trust::WgSecretKey;
 
@@ -70,6 +70,8 @@ use crate::join::{Bootstrap, BootstrapPeer};
 use crate::peers::interface_index;
 use crate::record::Ports;
 use crate::state::{NodeKeys, StateDir};
+#[cfg(feature = "backend-quinn")]
+use crate::state::{Random, load_or_create_quic_seed};
 use crate::tunnel::TunnelSettings;
 
 /// What the agent set on a device, and the device it set it on.
@@ -170,6 +172,26 @@ fn open_quinn_tun(ifname: &'static str, mtu: u16) -> io::Result<(OwnedFd, Framin
     Ok((OwnedFd::from(queue), framing))
 }
 
+#[cfg(feature = "backend-quinn")]
+fn open_quinn_backend(
+    device: DeviceId,
+    tunnel: &TunnelSettings,
+    seed: Option<&QuicIdentitySeed>,
+    defense: Option<&(DefenseTelemetry, DefenseTelemetryReceiver, FastDropCache)>,
+) -> Result<Box<QuinnBackend>, AgentError> {
+    let opener: TunOpener = Arc::new(open_quinn_tun);
+    let mut quinn = QuinnBackend::open(device, tunnel.to_quinn_settings(device), Some(opener))?;
+    if let Some(seed) = seed {
+        quinn = quinn.with_identity_seed(seed.clone_secret());
+    }
+    if let Some((tx, _, cache)) = defense {
+        quinn = quinn
+            .with_defense_channel(tx.clone())
+            .with_fast_drop_cache(cache.clone());
+    }
+    Ok(Box::new(quinn))
+}
+
 /// Side-by-side adapter driving `hpk0` via either in-kernel WireGuard or userspace PQC QUIC (`hopak-quinn`).
 #[derive(Debug)]
 enum MeshBackend {
@@ -204,6 +226,21 @@ impl MeshBackend {
                     decoy_responses: stats.decoy_responses,
                     rejected_upgrades: stats.rejected_upgrades,
                 })
+            }
+        }
+    }
+
+    fn sync_spki_pins(&mut self, pins: &BTreeMap<WgPublicKey, QuicSpkiCommit>) {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => {
+                let _ = pins;
+            }
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => {
+                for (&peer, &commit) in pins {
+                    inner.pin_peer_spki(peer, commit.into());
+                }
             }
         }
     }
@@ -287,6 +324,21 @@ impl GatewayBackend {
     fn teardown(&mut self) -> impl Future<Output = ()> {
         let _ = self;
         std::future::ready(())
+    }
+
+    fn sync_spki_pins(&mut self, pins: &BTreeMap<WgPublicKey, QuicSpkiCommit>) {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => {
+                let _ = pins;
+            }
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => {
+                for (&peer, &commit) in pins {
+                    inner.pin_peer_spki(peer, commit.into());
+                }
+            }
+        }
     }
 }
 
@@ -758,6 +810,10 @@ pub(crate) struct Beside<'a> {
     pub(crate) defense: Option<&'a DefenseFilterConfig>,
     /// Optional active Home Edge Shield LAN-to-`hpk0` forwarding config (`None` when Edge Shield is `Off`).
     pub(crate) edge_forward: Option<&'a EdgeForwardConfig>,
+    /// Verified peer `QuicSpkiCommit` pins from `TrustState` `NodeRecord`s for `hpk0` (`CRYPTO-02`).
+    pub(crate) mesh_spki_pins: Option<&'a BTreeMap<WgPublicKey, QuicSpkiCommit>>,
+    /// Verified spoke `QuicSpkiCommit` pins from `TrustState` `Roster` spokes for `hpk-gw0` (`CRYPTO-02`).
+    pub(crate) gateway_spki_pins: Option<&'a BTreeMap<WgPublicKey, QuicSpkiCommit>>,
 }
 
 impl Default for Beside<'_> {
@@ -768,6 +824,8 @@ impl Default for Beside<'_> {
             initial_endpoints: None,
             defense: None,
             edge_forward: None,
+            mesh_spki_pins: None,
+            gateway_spki_pins: None,
         }
     }
 }
@@ -823,14 +881,19 @@ impl Devices {
         let (host, connection) = LinuxHost::connect(nft)?;
         let host = host.with_uplink_record(dir.root().join(UPLINK_RECORD));
         #[cfg(feature = "backend-quinn")]
-        let quinn_defense = if tunnel.backend == BackendKind::Quinn || tunnel.gw_backend == BackendKind::Quinn
-        {
-            let (tx, rx) = DefenseTelemetry::channel(DEFAULT_DEFENSE_CHANNEL_CAPACITY);
-            let cache = FastDropCache::new();
-            Some((tx, rx, cache))
-        } else {
-            None
-        };
+        let (quinn_defense, quic_seed) =
+            if tunnel.backend == BackendKind::Quinn || tunnel.gw_backend == BackendKind::Quinn {
+                dir.ensure()?;
+                let (seed, created) = load_or_create_quic_seed(dir, &Random::system())?;
+                if created {
+                    tracing::info!(key = "QUIC identity key", "key created");
+                }
+                let (tx, rx) = DefenseTelemetry::channel(DEFAULT_DEFENSE_CHANNEL_CAPACITY);
+                let cache = FastDropCache::new();
+                (Some((tx, rx, cache)), Some(seed))
+            } else {
+                (None, None)
+            };
         let mesh_backend = match tunnel.backend {
             BackendKind::Kernel => {
                 #[cfg(feature = "backend-kernel")]
@@ -847,18 +910,12 @@ impl Devices {
             BackendKind::Quinn => {
                 #[cfg(feature = "backend-quinn")]
                 {
-                    let opener: TunOpener = Arc::new(open_quinn_tun);
-                    let mut quinn = QuinnBackend::open(
+                    MeshBackend::Quinn(open_quinn_backend(
                         DeviceId::Mesh,
-                        tunnel.to_quinn_settings(DeviceId::Mesh),
-                        Some(opener),
-                    )?;
-                    if let Some((tx, _, cache)) = &quinn_defense {
-                        quinn = quinn
-                            .with_defense_channel(tx.clone())
-                            .with_fast_drop_cache(cache.clone());
-                    }
-                    MeshBackend::Quinn(Box::new(quinn))
+                        tunnel,
+                        quic_seed.as_ref(),
+                        quinn_defense.as_ref(),
+                    )?)
                 }
                 #[cfg(not(feature = "backend-quinn"))]
                 {
@@ -884,18 +941,12 @@ impl Devices {
             BackendKind::Quinn => {
                 #[cfg(feature = "backend-quinn")]
                 {
-                    let opener: TunOpener = Arc::new(open_quinn_tun);
-                    let mut quinn = QuinnBackend::open(
+                    GatewayBackend::Quinn(open_quinn_backend(
                         DeviceId::Gateway,
-                        tunnel.to_quinn_settings(DeviceId::Gateway),
-                        Some(opener),
-                    )?;
-                    if let Some((tx, _, cache)) = &quinn_defense {
-                        quinn = quinn
-                            .with_defense_channel(tx.clone())
-                            .with_fast_drop_cache(cache.clone());
-                    }
-                    GatewayBackend::Quinn(Box::new(quinn))
+                        tunnel,
+                        quic_seed.as_ref(),
+                        quinn_defense.as_ref(),
+                    )?)
                 }
                 #[cfg(not(feature = "backend-quinn"))]
                 {
@@ -983,6 +1034,9 @@ impl Devices {
         let mesh_port = ports.mesh_port(mesh_kind);
         let quic_port_remap =
             (mesh_kind == BackendKind::Quinn && ports.wg != ports.quic).then_some((ports.wg, ports.quic));
+        if let Some(pins) = beside.mesh_spki_pins {
+            self.mesh.backend.sync_spki_pins(pins);
+        }
         let mesh = self
             .mesh
             .apply(SlotApply {
@@ -998,6 +1052,9 @@ impl Devices {
         let between = tokio::time::Instant::now();
         self.took.mesh = Some(between.saturating_duration_since(started));
         let gw_port = ports.gateway_port(self.gateway.backend.kind());
+        if let Some(pins) = beside.gateway_spki_pins {
+            self.gateway.backend.sync_spki_pins(pins);
+        }
         let gateway = self
             .gateway
             .apply(SlotApply {
@@ -2164,11 +2221,8 @@ pub(crate) mod tests {
                 assert_eq!(devices.uplinks().record_path(), Some(record.as_path()));
                 let up0 = [IfName::new("up0").unwrap()];
                 let beside = Beside {
-                    bootstrap: None,
                     uplinks: Some(&up0),
-                    initial_endpoints: None,
-                    defense: None,
-                    edge_forward: None,
+                    ..Beside::default()
                 };
                 let (ports, params) = (Ports::default(), FilterParams::default());
                 let applied = devices

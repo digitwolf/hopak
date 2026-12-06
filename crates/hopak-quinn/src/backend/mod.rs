@@ -335,7 +335,7 @@ impl QuinnBackend {
     /// Explicitly pins `peer`'s expected `ML-DSA` SPKI commitment (`CertMode::SelfIssued` Roster pin)
     /// and immediately closes any active session whose leaf certificate does not match (`CRYPTO-04`).
     pub fn pin_peer_spki(&mut self, peer: WgPublicKey, commit: QuicSpkiCommit) {
-        self.pinned_spkis.insert(peer, commit);
+        let changed = self.pinned_spkis.insert(peer, commit) != Some(commit);
         if let Some(active) = &self.active {
             {
                 let mut auth = active
@@ -344,7 +344,9 @@ impl QuinnBackend {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 auth.upsert(peer, Some(commit));
             }
-            active.evict_invalidated_peers(b"spki pin mismatch");
+            if changed {
+                active.evict_invalidated_peers(b"spki pin mismatch");
+            }
         }
     }
 

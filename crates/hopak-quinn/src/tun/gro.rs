@@ -102,7 +102,7 @@ fn verify_ipv6_tcp_checksum(pkt: &[u8], tcp_offset: usize) -> bool {
 
 fn parse_tcp_for_gro(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
     let ver = pkt.first()? >> 4;
-    let (key_base, tcp_offset, ipv4_id, ipv4_df, ip_ok) = match ver {
+    let (key_base, tcp_offset, ipv4_id, ipv4_df, ip_framing_ok) = match ver {
         4 => {
             if pkt.len() < IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN {
                 return None;
@@ -121,8 +121,8 @@ fn parse_tcp_for_gro(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
             let df = (frag & 0x4000) != 0;
             let src = Ipv4Addr::from(<[u8; 4]>::try_from(pkt.get(12..16)?).ok()?);
             let dst = Ipv4Addr::from(<[u8; 4]>::try_from(pkt.get(16..20)?).ok()?);
-            let ok = !is_fragmented && total_len == pkt.len() && verify_ipv4_and_tcp_checksums(pkt, ihl);
-            ((Some((src, dst)), None), ihl, ip_id, df, ok)
+            let framing_ok = !is_fragmented && total_len == pkt.len();
+            ((Some((src, dst)), None), ihl, ip_id, df, framing_ok)
         }
         6 => {
             if pkt.len() < IPV6_HDR_LEN + TCP_MIN_HDR_LEN {
@@ -135,9 +135,8 @@ fn parse_tcp_for_gro(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
             }
             let src = Ipv6Addr::from(<[u8; 16]>::try_from(pkt.get(8..24)?).ok()?);
             let dst = Ipv6Addr::from(<[u8; 16]>::try_from(pkt.get(24..40)?).ok()?);
-            let ok = IPV6_HDR_LEN.checked_add(pay_len) == Some(pkt.len())
-                && verify_ipv6_tcp_checksum(pkt, tcp_offset);
-            ((None, Some((src, dst))), tcp_offset, 0, false, ok)
+            let framing_ok = IPV6_HDR_LEN.checked_add(pay_len) == Some(pkt.len());
+            ((None, Some((src, dst))), tcp_offset, 0, false, framing_ok)
         }
         _ => return None,
     };
@@ -168,10 +167,18 @@ fn parse_tcp_for_gro(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
     let seq = u32::from_be_bytes(pkt.get(tcp_offset + 4..tcp_offset + 8)?.try_into().ok()?);
     let flags = *pkt.get(tcp_offset + 13)?;
     let payload = pkt.get(hdr_len..)?;
-    let coalesceable = ip_ok
+    // Evaluate cheap structural disqualifiers (pure ACKs, SYN/RST/URG/CWR, length) BEFORE running
+    // full IPv4/TCP RFC 1071 checksum verification. Every segment that enters GRO coalescing
+    // (`VIRTIO_NET_HDR_F_NEEDS_CSUM`) is still 100% checksum-verified (`CRYPTO-08`).
+    let maybe_coalesceable = ip_framing_ok
         && !payload.is_empty()
         && pkt.len() <= GRO_MAX_PACKET_LEN
         && (flags & TCP_DISQUALIFY_GRO_FLAGS) == 0;
+    let coalesceable = maybe_coalesceable
+        && match key {
+            GroFlowKey::V4 { .. } => verify_ipv4_and_tcp_checksums(pkt, tcp_offset),
+            GroFlowKey::V6 { .. } => verify_ipv6_tcp_checksum(pkt, tcp_offset),
+        };
 
     Some(ParsedTcp {
         key,

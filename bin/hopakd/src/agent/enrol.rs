@@ -82,8 +82,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             Err(error) => return notice(&chain(&error).to_string()),
         };
         // The first record publishes no local endpoints: no roster gives the node roles yet (row 111).
-        let first = match record::sign(&keys, mesh, node, self.ports, &[], None, now) {
-            Ok(signed) => signed.into_wire(),
+        let first = match self.sign_initial_record(Some(&keys), mesh, node, now) {
+            Ok(signed) => signed,
             Err(error) => return notice(&chain(&error).to_string()),
         };
         let (dir, file, random) = (self.dir.clone(), anchor.clone(), self.random.clone());
@@ -152,8 +152,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if !self.enrolment.as_ref().is_some_and(Enrolment::can_resume) {
             return;
         }
-        let first = match record::sign(&self.keys, anchor.mesh, anchor.node, self.ports, &[], None, now) {
-            Ok(signed) => signed.into_wire(),
+        let first = match self.sign_initial_record(None, anchor.mesh, anchor.node, now) {
+            Ok(signed) => signed,
             Err(error) => {
                 tracing::error!(error = %chain(&error), "first node record not signed again");
                 return;
@@ -171,6 +171,32 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             let target = self.join_target();
             self.control.retarget(target, Instant::now());
         }
+    }
+
+    /// Signs an initial enrolment `NodeRecord` with no local endpoints and this node's `QuicSpkiCommit`.
+    fn sign_initial_record(
+        &mut self,
+        override_keys: Option<&NodeKeys>,
+        mesh: hopak_proto::MeshId,
+        node: hopak_proto::NodeId,
+        now: WallTime,
+    ) -> Result<wire::Signed, hopak_proto::ValidationError> {
+        let wg_pub = override_keys.unwrap_or(&self.keys).mesh.public_key();
+        let quic_spki_commit = self.local_quic_spki_commit(wg_pub);
+        let keys = override_keys.unwrap_or(&self.keys);
+        record::sign_with_lifecycle(
+            keys,
+            mesh,
+            node,
+            self.ports,
+            &[],
+            None,
+            now,
+            Some(now),
+            None,
+            quic_spki_commit,
+        )
+        .map(hopak_trust::Signed::into_wire)
     }
 
     /// The stream of the join's next attempt, in the form its key gives ([`upstream::join_target`]).
