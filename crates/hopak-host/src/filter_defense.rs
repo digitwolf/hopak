@@ -39,6 +39,9 @@ const BUILTIN_ALLOW_V6: [(Ipv6Addr, u8); 2] = [
     (Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 0), 10),
 ];
 
+/// RFC 4193 Unique Local Address range added to `@defense_allow_v6` only when `allow_lan = true`.
+const ULA_LAN_V6: (Ipv6Addr, u8) = (Ipv6Addr::new(0xFC00, 0, 0, 0, 0, 0, 0, 0), 7);
+
 /// Minimum and maximum per-element auto-ban TTL in seconds (`1 s ..= 24 h`).
 const MIN_BAN_TTL_S: u32 = 1;
 const MAX_BAN_TTL_S: u32 = 86_400;
@@ -190,7 +193,7 @@ impl DefensePlan {
             .collect();
 
         let allow_v4 = coalesce_defense_allow_v4(mesh4, cfg.allow_lan, &cfg.allow_v4);
-        let allow_v6 = coalesce_defense_allow_v6(ula, &cfg.allow_v6);
+        let allow_v6 = coalesce_defense_allow_v6(ula, cfg.allow_lan, &cfg.allow_v6);
 
         Some(Self {
             mode: cfg.mode,
@@ -1059,14 +1062,22 @@ pub(crate) fn coalesce_defense_allow_v4(
     coalesce_v4_intervals(intervals)
 }
 
-/// Coalesces built-in `::1/128`, `fe80::/10`, mesh ULA `/48`, and extra operator IPv6 prefixes into
-/// strictly sorted, disjoint minimal CIDRs for `@defense_allow_v6`.
-pub(crate) fn coalesce_defense_allow_v6(ula: Ipv6Prefix, extra: &[IpNet]) -> Vec<(Ipv6Addr, u8)> {
-    let mut intervals = Vec::with_capacity(3 + extra.len());
+/// Coalesces built-in `::1/128`, `fe80::/10`, optional `fc00::/7` (when `allow_lan` is true), mesh ULA
+/// `/48`, and extra operator IPv6 prefixes into strictly sorted, disjoint minimal CIDRs for
+/// `@defense_allow_v6`.
+pub(crate) fn coalesce_defense_allow_v6(
+    ula: Ipv6Prefix,
+    allow_lan: bool,
+    extra: &[IpNet],
+) -> Vec<(Ipv6Addr, u8)> {
+    let mut intervals = Vec::with_capacity(4 + extra.len());
     for &(addr, len) in &BUILTIN_ALLOW_V6 {
         if let Some(iv) = v6_interval(addr, len) {
             intervals.push(iv);
         }
+    }
+    if allow_lan && let Some(iv) = v6_interval(ULA_LAN_V6.0, ULA_LAN_V6.1) {
+        intervals.push(iv);
     }
     if let Some(iv) = v6_interval(ula.network(), ula.prefix_len()) {
         intervals.push(iv);
@@ -1201,6 +1212,22 @@ mod tests {
         assert!(no_lan.contains(&(Ipv4Addr::new(100, 80, 7, 0), 24)));
         assert!(no_lan.contains(&(Ipv4Addr::new(127, 0, 0, 0), 8)));
         assert!(no_lan.contains(&(Ipv4Addr::new(169, 254, 0, 0), 16)));
+    }
+
+    #[test]
+    fn defense_allow_v6_gates_ula_fc00_on_allow_lan() {
+        let ula = hopak_proto::Ula::from_mesh_id(&hopak_proto::MeshId::from_bytes([1; 32])).prefix();
+        let with_lan = coalesce_defense_allow_v6(ula, true, &[]);
+        assert!(
+            with_lan.contains(&(Ipv6Addr::new(0xFC00, 0, 0, 0, 0, 0, 0, 0), 7)),
+            "{with_lan:?}"
+        );
+        assert!(with_lan.contains(&(Ipv6Addr::LOCALHOST, 128)));
+        assert!(with_lan.contains(&(Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 0), 10)));
+
+        let no_lan = coalesce_defense_allow_v6(ula, false, &[]);
+        assert!(!no_lan.contains(&(Ipv6Addr::new(0xFC00, 0, 0, 0, 0, 0, 0, 0), 7)));
+        assert!(no_lan.contains(&(ula.network(), ula.prefix_len())));
     }
 
     #[test]

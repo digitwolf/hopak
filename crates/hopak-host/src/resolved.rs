@@ -227,6 +227,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn set_runs_the_five_commands_with_the_servers_last_and_revert_one() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls");
@@ -245,6 +246,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn a_failed_command_stops_the_rest_and_keeps_its_message() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls");
@@ -268,6 +270,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn a_missing_program_is_a_spawn_error() {
         let resolvectl = Resolvectl::new("/nonexistent/resolvectl");
         let error = resolvectl.revert("hpk0").await.unwrap_err();
@@ -275,6 +278,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn resolved_is_present_where_its_runtime_directory_is() {
         let dir = tempfile::tempdir().unwrap();
         let resolvectl = Resolvectl::new("resolvectl").with_runtime_dir(dir.path());

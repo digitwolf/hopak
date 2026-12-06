@@ -254,7 +254,7 @@ pub(crate) fn store_mesh_key_issued_at(dir: &StateDir, issued_at: WallTime) -> R
 /// Reads an optional staged `next_mesh.key`, if present.
 pub(crate) fn load_next_mesh_key(dir: &StateDir) -> Result<Option<WgSecretKey>, StateError> {
     let path = dir.next_mesh_key();
-    let read = files::read_bounded(&path, KEY_LEN).map_err(|source| StateError::Io {
+    let read = files::read_bounded_secret(&path, KEY_LEN).map_err(|source| StateError::Io {
         action: "reading",
         path: path.clone(),
         source,
@@ -399,7 +399,7 @@ fn load_or_create_key(
     what: &'static str,
     random: &Random,
 ) -> Result<(Zeroizing<[u8; KEY_LEN]>, bool), StateError> {
-    let read = files::read_bounded(path, KEY_LEN).map_err(|source| StateError::Io {
+    let read = files::read_bounded_secret(path, KEY_LEN).map_err(|source| StateError::Io {
         action: "reading",
         path: path.to_owned(),
         source,

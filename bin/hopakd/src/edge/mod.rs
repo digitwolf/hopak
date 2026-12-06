@@ -3,7 +3,8 @@
 //! `89`, bounded local audit log, and all `Req::Edge*` local socket RPCs
 //! (`DESIGN.md` section 5.10, `designs/home-edge-shield.md`).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,13 +15,13 @@ use hopak_core::edge::{
 };
 use hopak_core::edge_dns::{CategoryBits, DomainFilter, DomainFilterBuilder};
 use hopak_core::threat::{ThreatAction, ThreatInput, ThreatMonitor, ThreatMonitorConfig, ThreatSeverity};
-use hopak_core::{DeviceId, IpNet, Netmap};
+use hopak_core::{DeviceId, IpNet, Netmap, PeerKind};
 use hopak_host::{
-    EdgeFilterConfig, EdgeKernelCounters, EdgeNflogReader, EdgeNftHandle, EdgeRouteTarget, IfName, LinuxHost,
-    render_edge_table,
+    EdgeFilterConfig, EdgeForwardConfig, EdgeKernelCounters, EdgeNflogReader, EdgeNftHandle, EdgeRouteTarget,
+    IfName, LinuxHost, MAX_EDGE_THREAT_SET_SIZE, render_edge_table,
 };
-use hopak_proto::NodeId;
 use hopak_proto::wire::{self, local_reply::Reply};
+use hopak_proto::{NodeId, Roles};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -44,6 +45,15 @@ const THREAT_QUEUE_CAPACITY: usize = 1024;
 /// Prevents corrupted or unexpectedly huge feed files from exhausting router RAM.
 pub const MAX_FEED_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// How often Hopak exit and external WireGuard exit handshake health is polled (`5 s`, `CORE-01`).
+const EXIT_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Maximum WireGuard handshake age before a Hopak exit peer is considered unhealthy (`180 s`, `CORE-01`).
+pub const HOPAK_EXIT_HANDSHAKE_MAX_AGE: Duration = Duration::from_secs(180);
+
+/// Kernel set timeout applied to static `"threat_ip"` feed elements inserted into `@edge_threat_*` (`24 h`).
+const THREAT_FEED_TTL: Duration = Duration::from_hours(24);
+
 #[derive(Debug, Default)]
 struct EdgeSyncFlags {
     netmap_dirty: bool,
@@ -65,6 +75,12 @@ pub struct EdgeRuntime {
     audit: EdgeAuditLog,
     loaded_domains: usize,
     filter_memory_bytes: usize,
+    threat_feed_v4: Vec<Ipv4Addr>,
+    threat_feed_v6: Vec<Ipv6Addr>,
+    threat_feeds_dirty: bool,
+    protected_ips: BTreeSet<IpAddr>,
+    last_hopak_probe: Option<Instant>,
+    last_ext_probe: Option<Instant>,
     threat_tx: mpsc::Sender<ThreatInput>,
     threat_rx: mpsc::Receiver<ThreatInput>,
     worker_stop: Option<watch::Sender<bool>>,
@@ -125,12 +141,19 @@ impl EdgeRuntime {
         };
         let core_cfg = settings.to_core_config(&[]);
         let router = EdgeRouter::new(core_cfg);
+        let protected_ips = collect_protected_ips(&settings, None);
         let monitor = ThreatMonitor::new(ThreatMonitorConfig {
             mode: settings.mode,
             lan_topology: settings.lan_topology,
+            lan_cidr: Some(settings.lan_cidr),
+            lan_gw_ip: Some(settings.lan_gw_ip),
+            admin_v4: settings.admin_v4.clone(),
+            protected_destinations: protected_ips.iter().copied().collect(),
             ..Default::default()
         });
         let (filter, loaded_domains, filter_memory_bytes) = compile_filter(&settings);
+        let (threat_feed_v4, threat_feed_v6) = parse_threat_ip_feeds(&settings);
+        let threat_feeds_dirty = !threat_feed_v4.is_empty() || !threat_feed_v6.is_empty();
         let dns_shared = Arc::new(EdgeDnsShared::new(
             filter,
             settings.enforce_dns,
@@ -150,6 +173,12 @@ impl EdgeRuntime {
             audit,
             loaded_domains,
             filter_memory_bytes,
+            threat_feed_v4,
+            threat_feed_v6,
+            threat_feeds_dirty,
+            protected_ips,
+            last_hopak_probe: None,
+            last_ext_probe: None,
             threat_tx,
             threat_rx,
             worker_stop: None,
@@ -165,6 +194,35 @@ impl EdgeRuntime {
     #[inline]
     pub const fn mode(&self) -> EdgeMode {
         self.settings.mode
+    }
+
+    /// Returns the active Home Edge Shield LAN-to-`hpk0` forwarding parameters for `table inet hopak`
+    /// (`HOST-02`), or `None` when Edge Shield is off.
+    pub fn edge_forward_config(&self) -> Option<EdgeForwardConfig> {
+        if self.settings.mode == EdgeMode::Off {
+            return None;
+        }
+        let lan_if = IfName::new(&self.settings.lan_if).ok()?;
+        Some(EdgeForwardConfig {
+            lan_if,
+            allow_lan_to_mesh: self.settings.allow_lan_to_mesh,
+            tunnel_ipv6: self.tunnel_ipv6(),
+        })
+    }
+
+    /// Returns `true` and records `now` when the periodic 5-second Hopak exit handshake probe is due
+    /// (`CORE-01`).
+    pub fn take_hopak_probe_due(&mut self, now: Instant) -> bool {
+        if self.settings.mode == EdgeMode::Off {
+            return false;
+        }
+        let due = self
+            .last_hopak_probe
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= EXIT_PROBE_INTERVAL);
+        if due {
+            self.last_hopak_probe = Some(now);
+        }
+        due
     }
 
     /// Whether IPv6 LAN traffic should be tunneled over the active exit (`false` = block LAN IPv6 leak).
@@ -306,6 +364,14 @@ impl EdgeRuntime {
             return;
         };
         let plan = netmap.address_plan();
+        self.protected_ips = collect_protected_ips(&self.settings, Some(netmap));
+        self.monitor
+            .set_protected_destinations(self.protected_ips.iter().copied().collect());
+        self.monitor.set_network_scope(
+            Some(self.settings.lan_cidr),
+            Some(self.settings.lan_gw_ip),
+            self.settings.admin_v4.clone(),
+        );
         let cfg = EdgeFilterConfig {
             wan_if,
             lan_if,
@@ -322,9 +388,11 @@ impl EdgeRuntime {
             bypass_v4: self.settings.bypass_v4.clone(),
             admin_v4: self.settings.admin_v4.clone(),
             dns_bypass_v4: self.settings.dns_bypass_v4.clone(),
+            dns_bypass_v6: self.settings.dns_bypass_v6.clone(),
             modem_ui_ip: self.settings.modem_ui_ip,
             allow_lan_to_mesh: self.settings.allow_lan_to_mesh,
             doh_v4: self.settings.doh_v4.clone(),
+            doh_v6: self.settings.doh_v6.clone(),
             emit_nflog: true,
         };
         let script = render_edge_table(&cfg);
@@ -333,6 +401,8 @@ impl EdgeRuntime {
                 Ok(nflog_ok) => {
                     self.last_filter_script = Some(script.as_str().to_owned());
                     self.flags.nflog_active = nflog_ok;
+                    self.threat_feeds_dirty =
+                        !self.threat_feed_v4.is_empty() || !self.threat_feed_v6.is_empty();
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "failed applying table inet hopak-edge");
@@ -340,6 +410,9 @@ impl EdgeRuntime {
                 }
             }
         }
+        // Populate `@edge_threat_v4` / `@edge_threat_v6` from local `"threat_ip"` feeds (`CORE-01`),
+        // skipping any protected Coordinator/Relay/DNS IP (`CORE-05`).
+        self.sync_threat_ip_feeds().await;
         // Bring up or tear down `hpk-ext0` if an external WireGuard profile is active.
         self.sync_ext_wg(host).await;
         // Sync dynamic sentinel sets (`@edge_fail_open_active` and `@edge_dns_via_exit`).
@@ -375,15 +448,52 @@ impl EdgeRuntime {
         }
     }
 
-    async fn sync_ext_wg(&mut self, host: &LinuxHost) {
-        let active_ext = match self.router.state().active_target() {
-            Some(ExitTarget::External(name)) => Some(name.clone()),
-            _ => None,
-        };
-        if active_ext == self.last_ext_active {
+    async fn sync_threat_ip_feeds(&mut self) {
+        if !self.threat_feeds_dirty {
             return;
         }
-        match &active_ext {
+        let v4_list: Vec<Ipv4Addr> = self
+            .threat_feed_v4
+            .iter()
+            .copied()
+            .filter(|ip| !self.is_protected_ip(IpAddr::V4(*ip)))
+            .collect();
+        let v6_list: Vec<Ipv6Addr> = self
+            .threat_feed_v6
+            .iter()
+            .copied()
+            .filter(|ip| !self.is_protected_ip(IpAddr::V6(*ip)))
+            .collect();
+        let Some(nft) = self.ensure_nft() else {
+            return;
+        };
+        for ip in v4_list {
+            if let Err(err) = nft.add_threat_v4(ip, THREAT_FEED_TTL).await {
+                tracing::debug!(error = %err, ip = %ip, "failed loading threat_ip v4 feed element");
+                return;
+            }
+        }
+        for ip in v6_list {
+            if let Err(err) = nft.add_threat_v6(ip, THREAT_FEED_TTL).await {
+                tracing::debug!(error = %err, ip = %ip, "failed loading threat_ip v6 feed element");
+                return;
+            }
+        }
+        self.threat_feeds_dirty = false;
+    }
+
+    async fn sync_ext_wg(&mut self, host: &LinuxHost) {
+        // Bring up `hpk-ext0` for the active external exit, or for the highest-priority external exit
+        // while no exit is active yet so `probe_external_exit_healthy` can observe live handshakes (`CORE-01`).
+        let desired_ext = match self.router.state().active_target() {
+            Some(ExitTarget::External(name)) => Some(name.clone()),
+            Some(ExitTarget::Hopak(_)) => None,
+            None => self.settings.ext_exits.first().map(|e| e.name.clone()),
+        };
+        if desired_ext == self.last_ext_active {
+            return;
+        }
+        match &desired_ext {
             Some(name) => {
                 if let Some(profile) = self.settings.ext_exits.iter().find(|e| e.name == *name) {
                     match ext_wg::bring_up_external_exit(&self.state_dir, host, profile).await {
@@ -466,14 +576,23 @@ impl EdgeRuntime {
         self.apply_router_actions(now, &actions).await;
     }
 
-    /// Feeds a periodic tick into [`EdgeRouter`] and [`ThreatMonitor`], expiring ad-block pause timers
-    /// and polling `NFT_MSG_GETOBJ` counters when active.
+    /// Feeds a periodic tick into [`EdgeRouter`] and [`ThreatMonitor`], probes external WireGuard exits
+    /// every `5 s` (`CORE-01`), expires ad-block pause timers, and polls `NFT_MSG_GETOBJ` counters when active.
     pub async fn on_tick(&mut self, mono_now: hopak_core::Mono, wall_inst: Instant) {
         if let Some(until) = self.pause_until
             && wall_inst >= until
         {
             self.pause_until = None;
             self.dns_shared.set_paused_privacy(false);
+        }
+        if self.settings.mode != EdgeMode::Off
+            && !self.settings.ext_exits.is_empty()
+            && self
+                .last_ext_probe
+                .is_none_or(|prev| wall_inst.saturating_duration_since(prev) >= EXIT_PROBE_INTERVAL)
+        {
+            self.last_ext_probe = Some(wall_inst);
+            self.probe_external_exits(mono_now).await;
         }
         let r_acts = self.router.step(mono_now, EdgeEvent::Tick);
         self.apply_router_actions(mono_now, &r_acts).await;
@@ -484,6 +603,30 @@ impl EdgeRuntime {
             && let Ok(c) = nft.read_counters().await
         {
             self.counters = c;
+        }
+    }
+
+    async fn probe_external_exits(&mut self, mono_now: hopak_core::Mono) {
+        let profiles: Vec<(String, hopak_proto::WgPublicKey)> = self
+            .settings
+            .ext_exits
+            .iter()
+            .map(|e| (e.name.clone(), e.peer_public_key))
+            .collect();
+        for (name, peer_key) in profiles {
+            let result = ext_wg::probe_external_exit_healthy(peer_key).await;
+            let rtt_ms = match result {
+                Some(true) => Some(1),
+                Some(false) => None,
+                None if self.last_ext_active.as_deref() == Some(name.as_str()) => None,
+                None => continue,
+            };
+            let ev = EdgeEvent::ExitProbeResult {
+                target: ExitTarget::External(name),
+                rtt_ms,
+            };
+            let acts = self.router.step(mono_now, ev);
+            self.apply_router_actions(mono_now, &acts).await;
         }
     }
 
@@ -924,6 +1067,17 @@ impl EdgeRuntime {
         self.loaded_domains = count;
         self.filter_memory_bytes = mem;
         self.dns_shared.swap_filter(filter);
+        let (v4, v6) = parse_threat_ip_feeds(&self.settings);
+        self.threat_feed_v4 = v4;
+        self.threat_feed_v6 = v6;
+        self.threat_feeds_dirty = !self.threat_feed_v4.is_empty() || !self.threat_feed_v6.is_empty();
+        if self.threat_feeds_dirty {
+            self.flags.host_dirty = true;
+        }
+    }
+
+    fn is_protected_ip(&self, ip: IpAddr) -> bool {
+        self.protected_ips.contains(&canonical_ip(ip))
     }
 
     fn ensure_nft(&mut self) -> Option<&mut EdgeNftHandle> {
@@ -998,6 +1152,10 @@ impl EdgeRuntime {
                     }
                 }
                 ThreatAction::TempBlockDestination { ip, ttl, .. } => {
+                    if self.is_protected_ip(*ip) {
+                        tracing::debug!(dst = %ip, "skipping @edge_threat_* insertion for protected infrastructure IP");
+                        continue;
+                    }
                     if self.settings.mode == EdgeMode::Enforce
                         && let Some(nft) = self.ensure_nft()
                     {
@@ -1078,6 +1236,109 @@ fn compile_filter(settings: &EdgeSettings) -> (Arc<DomainFilter>, usize, usize) 
     let count = filter.len();
     let mem = filter.memory_bytes();
     (Arc::new(filter), count, mem)
+}
+
+/// Parses local `"threat_ip"` feed files into deduplicated IPv4 and IPv6 lists bounded by
+/// [`MAX_EDGE_THREAT_SET_SIZE`] for insertion into `@edge_threat_v4` / `@edge_threat_v6` (`CORE-01`).
+fn parse_threat_ip_feeds(settings: &EdgeSettings) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    let cap = usize::try_from(MAX_EDGE_THREAT_SET_SIZE).unwrap_or(65_536);
+    let mut v4 = BTreeSet::new();
+    let mut v6 = BTreeSet::new();
+    for feed in &settings.feeds {
+        if feed.category != "threat_ip" {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&feed.path) else {
+            continue;
+        };
+        if meta.len() > MAX_FEED_FILE_BYTES {
+            tracing::warn!(
+                feed = %feed.name,
+                bytes = meta.len(),
+                max = MAX_FEED_FILE_BYTES,
+                "skipping oversized Edge Shield threat_ip feed file"
+            );
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&feed.path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let token = trimmed.split_whitespace().next().unwrap_or("");
+            let ip_str = token
+                .strip_suffix("/32")
+                .or_else(|| token.strip_suffix("/128"))
+                .unwrap_or(token);
+            let Ok(ip) = ip_str.parse::<IpAddr>() else {
+                continue;
+            };
+            match ip {
+                IpAddr::V4(addr) if v4.len() < cap => {
+                    v4.insert(addr);
+                }
+                IpAddr::V6(addr) => {
+                    if let Some(mapped) = addr.to_ipv4_mapped() {
+                        if v4.len() < cap {
+                            v4.insert(mapped);
+                        }
+                    } else if v6.len() < cap {
+                        v6.insert(addr);
+                    }
+                }
+                IpAddr::V4(_) => {}
+            }
+        }
+    }
+    (v4.into_iter().collect(), v6.into_iter().collect())
+}
+
+/// Collects protected infrastructure IPs (Coordinator, Relays, upstream DNS, LAN gateway) that must
+/// never be inserted into `@edge_threat_v4` / `@edge_threat_v6` (`CORE-05`).
+fn collect_protected_ips(settings: &EdgeSettings, netmap: Option<&Netmap>) -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    out.insert(IpAddr::V4(settings.lan_gw_ip));
+    for sa in &settings.upstream_dns {
+        out.insert(canonical_ip(sa.ip()));
+    }
+    if let Some(netmap) = netmap {
+        for peer in netmap.mesh().peers() {
+            let is_infra = matches!(
+                peer.kind(),
+                PeerKind::Member(m)
+                    if m.roles().contains(Roles::COORDINATOR)
+                        || m.roles().contains(Roles::RELAY)
+                        || m.roles().contains(Roles::EXIT)
+            );
+            if !is_infra {
+                continue;
+            }
+            if let Some(ep) = peer.initial_endpoint() {
+                out.insert(canonical_ip(ep.ip()));
+            }
+            for ep in peer.static_endpoints() {
+                if let Some(sa) = ep.socket_addr() {
+                    out.insert(canonical_ip(sa.ip()));
+                }
+            }
+            if let PeerKind::Member(m) = peer.kind() {
+                for sa in m.local_endpoints() {
+                    out.insert(canonical_ip(sa.ip()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+    }
 }
 
 #[cfg(test)]
@@ -1209,5 +1470,48 @@ mod tests {
         config::save_external_wg_secret(dir.path(), &profile.name, &secret).unwrap();
         config::delete_external_wg_secret(dir.path(), &profile.name).unwrap();
         let _err = config::load_external_wg_secret(dir.path(), &profile.name).unwrap_err();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn observe_hopak_exits_promotes_healthy_exit_and_parses_threat_ip_feeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed_path = dir.path().join("feodo.txt");
+        std::fs::write(
+            &feed_path,
+            "# Feodo C2 IPs\n198.51.100.44\n198.51.100.45/32\n2001:db8::99\n1.1.1.1\nnot-an-ip\n",
+        )
+        .unwrap();
+        let settings = EdgeSettings {
+            mode: EdgeMode::Enforce,
+            fail_mode: FailMode::Open,
+            feeds: vec![config::FeedSource {
+                name: String::from("feodo"),
+                path: feed_path,
+                category: String::from("threat_ip"),
+            }],
+            ..Default::default()
+        };
+        settings.save(dir.path()).unwrap();
+
+        let mut rt = EdgeRuntime::load(dir.path().to_path_buf());
+        // threat_ip feed parsed both v4 and v6 entries, and upstream DNS 1.1.1.1 is protected.
+        assert!(rt.threat_feed_v4.contains(&Ipv4Addr::new(198, 51, 100, 44)));
+        assert!(rt.threat_feed_v4.contains(&Ipv4Addr::new(198, 51, 100, 45)));
+        assert!(rt.threat_feed_v6.contains(&"2001:db8::99".parse().unwrap()));
+        assert!(rt.is_protected_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!rt.is_protected_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44))));
+
+        // Initially FailOpenDegraded with no active exit; observe_hopak_exits promotes exit once healthy
+        // across recovery_hold (`CORE-01`).
+        let exit_node = NodeId::new(42).unwrap();
+        let t0 = hopak_core::Mono::from_millis(1_000);
+        rt.sync_authorized_exits(t0, &[exit_node]).await;
+        assert_eq!(rt.active_hopak_exit(), None);
+
+        rt.observe_hopak_exits(t0, &[(exit_node, true, 12)]).await;
+        let t1 = hopak_core::Mono::from_millis(20_000);
+        rt.observe_hopak_exits(t1, &[(exit_node, true, 12)]).await;
+        assert_eq!(rt.active_hopak_exit(), Some(exit_node));
+        assert!(rt.edge_forward_config().is_some());
     }
 }

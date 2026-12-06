@@ -99,6 +99,20 @@ impl Drop for Wiped<'_> {
     }
 }
 
+/// Wipes an owned netlink message payload on drop (covering both normal completion and unwinds).
+struct WipeNetlink<S> {
+    message: NetlinkMessage<GenlMessage<S>>,
+    wipe: fn(&mut S),
+}
+
+impl<S> Drop for WipeNetlink<S> {
+    fn drop(&mut self) {
+        if let NetlinkPayload::InnerMessage(inner) = &mut self.message.payload {
+            (self.wipe)(&mut inner.payload);
+        }
+    }
+}
+
 /// A connected generic netlink socket and the number of the WireGuard family.
 pub(crate) struct Genl {
     socket: TokioSocket,
@@ -218,15 +232,15 @@ impl Genl {
             Answer::Ack => NLM_F_REQUEST | NLM_F_ACK,
             Answer::Dump => NLM_F_REQUEST | NLM_F_DUMP,
         };
-        let mut message = NetlinkMessage::from(payload);
-        message.header.flags = flags;
-        message.header.sequence_number = sequence;
-        message.finalize();
-        let bytes = encode(request, &message);
-        if let NetlinkPayload::InnerMessage(inner) = &mut message.payload {
-            wipe_send(&mut inner.payload);
-        }
-        drop(message);
+        let mut guarded = WipeNetlink {
+            message: NetlinkMessage::from(payload),
+            wipe: wipe_send,
+        };
+        guarded.message.header.flags = flags;
+        guarded.message.header.sequence_number = sequence;
+        guarded.message.finalize();
+        let bytes = encode(request, &guarded.message);
+        drop(guarded);
         let bytes = bytes?;
         tokio::time::timeout(
             REQUEST_TIMEOUT,

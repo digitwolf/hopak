@@ -29,13 +29,13 @@
 use std::fmt::{self, Display, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use hopak_core::{Access, DeviceId, EXIT_BLOCKED_V4, IpNet, Netmap, PeerKind};
+use hopak_core::{Access, DeviceId, EXIT_BLOCKED_V4, EXIT_BLOCKED_V6, IpNet, Netmap, PeerKind};
 use hopak_policy::{ForwardDirection, ForwardRule, IngressRule, Party, PortRange, Ports};
 use hopak_proto::{Ipv6Prefix, NodeId, Roles};
 
 use crate::filter_defense::{self, DefensePlan};
 use crate::nflog::{NFLOG_GROUP, NFLOG_SNAPLEN};
-use crate::state::{BootstrapHost, DNS_PORT, DefenseFilterConfig, FilterParams};
+use crate::state::{BootstrapHost, DNS_PORT, DefenseFilterConfig, EdgeForwardConfig, FilterParams};
 
 /// The family and name of the table (DESIGN.md section 8.3).
 pub const TABLE: &str = "inet hopak";
@@ -144,6 +144,7 @@ pub(crate) fn render(
     params: FilterParams,
     defense: Option<&DefenseFilterConfig>,
     extra_exit_blocked: &[IpNet],
+    edge: Option<&EdgeForwardConfig>,
 ) -> FilterScript {
     let facts = Facts::of(netmap);
     let mesh4 = netmap.address_plan().mesh4();
@@ -156,6 +157,8 @@ pub(crate) fn render(
             cfg,
         )
     });
+    let has_postrouting = facts.has_exits();
+    let has_exit_blocked = facts.has_exits() || edge.is_some();
     let mut out = Out::default();
     netmap_preamble(
         &mut out,
@@ -168,7 +171,8 @@ pub(crate) fn render(
                 ""
             }
         ),
-        facts.has_exits(),
+        has_postrouting,
+        has_exit_blocked,
         defense_plan.as_ref(),
     );
     out.line(0, format_args!("table {TABLE} {{"));
@@ -180,17 +184,17 @@ pub(crate) fn render(
     allowed_nested_src(&mut out, &facts);
     out.blank();
     relay_pairs_set(&mut out, &facts);
-    if facts.has_exits() {
+    if has_exit_blocked {
         out.blank();
         exit_blocked_set(&mut out, extra_exit_blocked);
     }
     out.blank();
     input(&mut out, &facts, netmap, params);
     out.blank();
-    forward(&mut out, &facts, netmap);
+    forward(&mut out, &facts, netmap, edge);
     out.blank();
     output(&mut out, &facts, netmap, params);
-    if facts.has_exits() {
+    if has_postrouting {
         out.blank();
         postrouting(&mut out, &facts);
     }
@@ -260,7 +264,13 @@ pub(crate) fn render_bootstrap(tunnel: &BootstrapHost) -> FilterScript {
 /// `@pinned`, static sets, and base chains exist, flushes the chains and static sets atomically, and
 /// removes `postrouting` and `exit_blocked_v4` when no exit spokes are active. Never deletes the table or
 /// flushes `@pinned`.
-fn netmap_preamble(out: &mut Out, comment: impl Display, has_exits: bool, defense: Option<&DefensePlan>) {
+fn netmap_preamble(
+    out: &mut Out,
+    comment: impl Display,
+    has_postrouting: bool,
+    has_exit_blocked: bool,
+    defense: Option<&DefensePlan>,
+) {
     out.line(0, format_args!("# {comment}"));
     out.line(0, format_args!("add table {TABLE}"));
     out.line(
@@ -286,11 +296,13 @@ fn netmap_preamble(out: &mut Out, comment: impl Display, has_exits: bool, defens
             ),
         );
     }
-    if has_exits {
+    if has_exit_blocked {
         out.line(
             0,
             format_args!("add set {TABLE} exit_blocked_v4 {{ type ipv4_addr; flags interval; }}"),
         );
+    }
+    if has_postrouting {
         out.line(
             0,
             format_args!(
@@ -307,15 +319,18 @@ fn netmap_preamble(out: &mut Out, comment: impl Display, has_exits: bool, defens
     }
     out.line(0, format_args!("flush set {TABLE} allowed_nested_src"));
     out.line(0, format_args!("flush set {TABLE} relay_pairs"));
-    if has_exits {
+    if has_postrouting {
         out.line(0, format_args!("flush chain {TABLE} postrouting"));
-        out.line(0, format_args!("flush set {TABLE} exit_blocked_v4"));
     } else {
-        // Ensure any `postrouting` chain or `exit_blocked_v4` set left by an earlier exit grant is torn
-        // down cleanly without failing when absent and without loading `nf_nat` on non-exit hosts.
+        // Ensure any `postrouting` chain left by an earlier exit grant is torn down cleanly without failing
+        // when absent and without loading `nf_nat` on non-exit hosts.
         out.line(0, format_args!("add chain {TABLE} postrouting"));
         out.line(0, format_args!("flush chain {TABLE} postrouting"));
         out.line(0, format_args!("delete chain {TABLE} postrouting"));
+    }
+    if has_exit_blocked {
+        out.line(0, format_args!("flush set {TABLE} exit_blocked_v4"));
+    } else {
         out.line(
             0,
             format_args!("add set {TABLE} exit_blocked_v4 {{ type ipv4_addr; flags interval; }}"),
@@ -876,7 +891,7 @@ enum Family {
     V6,
 }
 
-fn forward(out: &mut Out, facts: &Facts, netmap: &Netmap) {
+fn forward(out: &mut Out, facts: &Facts, netmap: &Netmap, edge: Option<&EdgeForwardConfig>) {
     let mesh = DeviceId::Mesh.interface();
     let spokes = DeviceId::Gateway.interface();
     // Both devices on every node, unlike the input chain: a node that lost the gateway role keeps `hpk-gw0`
@@ -916,8 +931,40 @@ fn forward(out: &mut Out, facts: &Facts, netmap: &Netmap) {
     if facts.has_exits() {
         exit_forward(out, facts, &ours);
     }
+    if let Some(edge) = edge {
+        edge_lan_forward(out, facts, edge);
+    }
     out.line(2, "drop");
     out.line(1, "}");
+}
+
+/// Permits authorized Home Edge Shield LAN traffic routed into `hpk0` through `table inet hopak`
+/// (`HOST-02`).
+///
+/// In Linux `nf_tables`, an `accept` in `table inet hopak-edge` terminates only that table; the
+/// packet still traverses `table inet hopak`'s `forward` chain. Return traffic (`hpk0 -> lan_if`) is
+/// already accepted by the stateful `ct state established, related` rule above, while spoofed mesh
+/// source addresses from `lan_if` are already dropped by `forward_start`.
+fn edge_lan_forward(out: &mut Out, facts: &Facts, edge: &EdgeForwardConfig) {
+    let lan = edge.lan_if.as_str();
+    let mesh = DeviceId::Mesh.interface();
+    let head = format!("iifname \"{lan}\" oifname \"{mesh}\"");
+    out.line(2, format_args!("{head} ct state {{ invalid, untracked }} drop"));
+    if edge.allow_lan_to_mesh {
+        out.line(2, format_args!("{head} ip daddr {} accept", facts.mesh4));
+        out.line(2, format_args!("{head} ip6 daddr {} accept", facts.ula));
+    }
+    out.line(2, format_args!("{head} ip daddr != @exit_blocked_v4 accept"));
+    if edge.tunnel_ipv6 {
+        let blocked_v6: Vec<String> = EXIT_BLOCKED_V6
+            .iter()
+            .map(|(net, len)| format!("{net}/{len}"))
+            .collect();
+        out.line(
+            2,
+            format_args!("{head} ip6 daddr != {} accept", braced(&blocked_v6)),
+        );
+    }
 }
 
 /// What every exit line of `forward` and `postrouting` starts with: from the spoke device to an interface

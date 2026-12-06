@@ -337,6 +337,12 @@ mod tests {
         use super::*;
 
         proptest! {
+            #![proptest_config(proptest::test_runner::Config {
+                failure_persistence: None,
+                cases: if cfg!(miri) { 8 } else { 256 },
+                ..proptest::test_runner::Config::default()
+            })]
+
             #[test]
             fn arbitrary_edge_nflog_bytes_never_panic(
                 bytes in prop::collection::vec(any::<u8>(), 0..512),

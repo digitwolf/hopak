@@ -135,11 +135,11 @@ pub use edge_nflog::{EdgeNflogEvent, EdgeNflogReader, parse_edge_nflog_packet};
 pub use error::{HostError, NetlinkError, NftError, ProbeError, ResolvectlError, Step};
 pub use filter::{FilterScript, PINNED_SET, TABLE};
 pub use filter_edge::{
-    EDGE_DNS_VIA_EXIT_SET, EDGE_FAIL_OPEN_SET, EDGE_KERNEL_COUNTER_NAMES, EDGE_NFLOG_GROUP,
-    EDGE_NFLOG_SNAPLEN, EDGE_QUARANTINE_V4_SET, EDGE_SCAN_BURST, EDGE_SCAN_RATE_PER_SEC, EDGE_TABLE,
-    EDGE_TABLE_NAME, EDGE_THREAT_V4_SET, EDGE_THREAT_V6_SET, EdgeFilterConfig, EdgeFilterScript,
-    EdgeKernelCounters, EdgeNftHandle, MAX_EDGE_QUARANTINE_SET_SIZE, MAX_EDGE_THREAT_SET_SIZE,
-    edge_teardown_script, render_edge_table,
+    DEFAULT_DOH_V4, DEFAULT_DOH_V6, EDGE_DNS_VIA_EXIT_SET, EDGE_FAIL_OPEN_SET, EDGE_KERNEL_COUNTER_NAMES,
+    EDGE_NFLOG_GROUP, EDGE_NFLOG_SNAPLEN, EDGE_QUARANTINE_V4_SET, EDGE_QUARANTINE_V6_SET, EDGE_SCAN_BURST,
+    EDGE_SCAN_RATE_PER_SEC, EDGE_TABLE, EDGE_TABLE_NAME, EDGE_THREAT_V4_SET, EDGE_THREAT_V6_SET,
+    EdgeFilterConfig, EdgeFilterScript, EdgeKernelCounters, EdgeNftHandle, MAX_EDGE_QUARANTINE_SET_SIZE,
+    MAX_EDGE_THREAT_SET_SIZE, edge_teardown_script, render_edge_table,
 };
 pub use forwarding::{FlagChange, FlagFault, ForwardFlag, Forwarding, SysctlError};
 pub use monitor::{DEFAULT_MONITOR_DEBOUNCE, LinkMonitor};
@@ -167,8 +167,8 @@ pub use probe::{
 pub use resolved::{RESOLVED_RUNTIME_DIR, Resolvectl, server_arg};
 pub use state::{
     BootstrapHost, DEFAULT_CONTROL_PORT, DEFAULT_GW_QUIC_PORT, DEFAULT_GW_WG_PORT, DEFAULT_INITIAL_BAN_TTL_S,
-    DEFAULT_QUIC_PORT, DEFAULT_SYNC_PORT, DEFAULT_WG_PORT, DNS_PORT, DefenseFilterConfig, FilterParams,
-    HostState, LinkState,
+    DEFAULT_QUIC_PORT, DEFAULT_SYNC_PORT, DEFAULT_WG_PORT, DNS_PORT, DefenseFilterConfig, EdgeForwardConfig,
+    FilterParams, HostState, LinkState, netmap_has_any_exits,
 };
 pub use tun::{
     LinuxTun, MAX_TUN_QUEUES, TunCapabilities, VIRTIO_NET_HDR_LEN, open_linux_tun,

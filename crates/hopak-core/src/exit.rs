@@ -77,13 +77,18 @@ pub fn exit_forwards_to(addr: Ipv4Addr) -> bool {
 }
 
 /// The IPv6 prefixes an exit node never forwards to for an exit client (DESIGN.md section 5.10, row 166):
-/// unspecified, loopback, IPv4-mapped, discard-only, unique local (including Hopak's ULA), link-local,
-/// and multicast, in rising order and disjoint.
-pub const EXIT_BLOCKED_V6: [(Ipv6Addr, u8); 7] = [
+/// unspecified, loopback, IPv4-mapped, NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`), discard-only, 6to4
+/// (`2002::/16`), unique local (including Hopak's ULA), link-local, and multicast, in rising order and
+/// disjoint. Blocking NAT64 and 6to4 prevents IPv6 exit clients from reaching RFC 1918 or link-local IPv4
+/// hosts through upstream translation gateways.
+pub const EXIT_BLOCKED_V6: [(Ipv6Addr, u8); 10] = [
     (Ipv6Addr::UNSPECIFIED, 128),
     (Ipv6Addr::LOCALHOST, 128),
     (Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0, 0), 96),
+    (Ipv6Addr::new(0x0064, 0xFF9B, 0, 0, 0, 0, 0, 0), 96),
+    (Ipv6Addr::new(0x0064, 0xFF9B, 1, 0, 0, 0, 0, 0), 48),
     (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
+    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
     (Ipv6Addr::new(0xFC00, 0, 0, 0, 0, 0, 0, 0), 7),
     (Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 0), 10),
     (Ipv6Addr::new(0xFF00, 0, 0, 0, 0, 0, 0, 0), 8),
@@ -136,6 +141,9 @@ mod tests {
         assert!(!exit_forwards_to_v6("fe80::1".parse().unwrap()));
         assert!(!exit_forwards_to_v6("ff02::1".parse().unwrap()));
         assert!(!exit_forwards_to_v6("::ffff:192.0.2.1".parse().unwrap()));
+        assert!(!exit_forwards_to_v6("64:ff9b::192.168.1.1".parse().unwrap()));
+        assert!(!exit_forwards_to_v6("64:ff9b:1::10.0.0.1".parse().unwrap()));
+        assert!(!exit_forwards_to_v6("2002:c0a8:0101::1".parse().unwrap()));
         assert!(exit_forwards_to_v6("2001:db8::1".parse().unwrap()));
     }
 }

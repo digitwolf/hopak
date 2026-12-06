@@ -18,6 +18,25 @@ pub const DIR_MODE: u32 = 0o700;
 /// it ([`hopak_host::UplinkRecord`]), crash-consistent as the files here are.
 pub(crate) const UPLINK_RECORD: &str = "uplink-forwarding";
 
+/// Linux `O_NOFOLLOW` flag matching `include/uapi/asm-generic/fcntl.h` and per-arch overrides
+/// (`arm`/`aarch64`/`powerpc`/`m68k` use `0x8000`; `x86_64`/`x86`/`riscv`/`mips`/`s390x` use `0x20000`).
+#[cfg(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "m68k"
+))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(not(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "m68k"
+)))]
+const O_NOFOLLOW: i32 = 0x20000;
+
 /// `<name>.tmp` beside `path`.
 pub(crate) fn temporary(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -25,22 +44,59 @@ pub(crate) fn temporary(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Writes `bytes` to `path` so that a crash leaves the old content or the new, never a part: a temporary
-/// file with mode 0600, synced, renamed over `path`, then the directory synced.
+/// `<name>.tmp.<16-hex>` beside `path` using 64 bits of OS CSPRNG (`CORE-11`).
+fn temporary_random(path: &Path) -> io::Result<PathBuf> {
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|err| io::Error::other(format!("CSPRNG failed for temp filename: {err}")))?;
+    let mut suffix = String::with_capacity(21);
+    suffix.push_str(".tmp.");
+    for byte in nonce {
+        let _ignored = std::fmt::Write::write_fmt(&mut suffix, format_args!("{byte:02x}"));
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    Ok(path.with_file_name(name))
+}
+
+/// Writes `bytes` to `path` so that a crash leaves the old content or the new, never a part: a fresh
+/// CSPRNG-named temporary file created with `O_NOFOLLOW` + `create_new` + mode `0600`, synced, renamed
+/// over `path`, then the directory synced (`CORE-11`).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = temporary(path);
-    write_synced(&temporary, bytes)?;
-    fs::rename(&temporary, path)?;
+    let temporary = temporary_random(path)?;
+    if let Err(err) = write_synced_new(&temporary, bytes) {
+        let _ignored = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&temporary, path) {
+        let _ignored = fs::remove_file(&temporary);
+        return Err(err);
+    }
     sync_dir(path)
 }
 
-/// Writes and syncs a new file with mode 0600, replacing one of that name.
+/// Creates a brand-new file at `path` with `O_NOFOLLOW`, `create_new(true)`, and mode `0600`, writes
+/// `bytes`, and syncs it to disk.
+fn write_synced_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Writes and syncs a file with mode `0600` and `O_NOFOLLOW`, refusing symlinks (`CORE-11`).
 pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(FILE_MODE)
+        .custom_flags(O_NOFOLLOW)
         .open(path)?;
     // A file that existed keeps its mode through `open`; set it again.
     file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
@@ -54,14 +110,28 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    File::open(dir)?.sync_all()
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(dir)?
+        .sync_all()
 }
 
-/// Creates a directory with mode 0700 if it is absent.
+/// Creates a directory with mode `0700` if it is absent; if it already exists, verifies via
+/// `symlink_metadata` that it is a real directory (never a symlink) (`CORE-11`).
 pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
     match fs::create_dir(dir) {
         Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(DIR_MODE)),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(dir)?;
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "directory path is not a real directory",
+                ));
+            }
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
@@ -74,6 +144,24 @@ pub(crate) enum Bounded {
     TooLong(u64),
 }
 
+/// Reads a secret file of at most `max` bytes into a `Zeroizing<Vec<u8>>`, opening with `O_NOFOLLOW`
+/// and verifying it is a regular file so symlinks/FIFOs cannot redirect or block key loads (`CORE-11`).
+pub(crate) fn read_bounded_secret(path: &Path, max: usize) -> io::Result<Option<Bounded>> {
+    let file = match OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "secret path is not a regular file",
+        ));
+    }
+    read_bounded_from_file(file, meta.len(), max)
+}
+
 /// Reads a file of at most `max` bytes into a buffer that wipes itself, or `None` if it does not exist.
 pub(crate) fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Bounded>> {
     let file = match File::open(path) {
@@ -82,6 +170,10 @@ pub(crate) fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Bounded
         Err(error) => return Err(error),
     };
     let len = file.metadata()?.len();
+    read_bounded_from_file(file, len, max)
+}
+
+fn read_bounded_from_file(file: File, len: u64, max: usize) -> io::Result<Option<Bounded>> {
     if usize::try_from(len).map_or(true, |len| len > max) {
         return Ok(Some(Bounded::TooLong(len)));
     }
@@ -126,5 +218,31 @@ mod tests {
             panic!("five bytes fit a bound of five");
         };
         assert_eq!(content.as_slice(), b"12345");
+    }
+
+    #[test]
+    fn secret_reads_writes_and_ensure_dir_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_file = dir.path().join("real.key");
+        fs::write(&real_file, b"secret").unwrap();
+        let link_file = dir.path().join("link.key");
+        symlink(&real_file, &link_file).unwrap();
+
+        assert!(read_bounded_secret(&link_file, 32).is_err());
+        assert!(write_synced(&link_file, b"overwrite").is_err());
+        assert_eq!(fs::read(&real_file).unwrap(), b"secret");
+
+        let Some(Bounded::Read(secret)) = read_bounded_secret(&real_file, 32).unwrap() else {
+            panic!("regular secret file should read");
+        };
+        assert_eq!(secret.as_slice(), b"secret");
+
+        let real_dir = dir.path().join("real_dir");
+        ensure_dir(&real_dir).unwrap();
+        let link_dir = dir.path().join("link_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        assert!(ensure_dir(&link_dir).is_err());
     }
 }
