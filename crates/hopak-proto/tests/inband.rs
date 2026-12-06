@@ -160,6 +160,7 @@ fn a_head_carries_serial_hash_and_freshness_time() -> TestResult {
         serial: Serial::from(300),
         roster_hash: RosterHash::from_bytes([0xAB; 32]),
         fresh_time: WallTime::from(1),
+        crl_number: hopak_proto::CrlNumber::from(0),
     };
     let bytes = datagram(&head);
     assert_eq!(&bytes[..9], [1, 5, 0, 0, 0x08, 0xAC, 0x02, 0x12, 32]);
@@ -214,6 +215,7 @@ fn every_message_names_its_type_byte() {
             serial: Serial::from(0),
             roster_hash: hash,
             fresh_time: WallTime::from(0),
+            crl_number: hopak_proto::CrlNumber::from(0),
         },
         InBand::Commit { txid: 0 },
         InBand::CommitAck { txid: 0 },
@@ -534,6 +536,7 @@ fn a_roster_hash_is_32_bytes() {
             serial: 1,
             roster_hash: vec![0xAB; got],
             fresh_time: 0,
+            crl_number: 0,
         };
         assert_eq!(
             inband::decode(&raw(5, &head)),

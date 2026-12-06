@@ -6,15 +6,74 @@
 //! section 8.1).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hopak_proto::{AddressError, NodeId, NodeName, Roles, Roster, Tag};
 
 use crate::compile::{Party, peers_with_everyone};
-use crate::cost;
+use crate::cost::{self, MAX_MERGE_STEPS, MergeBudget};
 use crate::error::{Fault, Place, PolicyError};
 use crate::ports::{PortSpec, Ports};
 use crate::text::{At, Kind, Policy, Selector, TestTarget};
+
+/// Maximum number of rule-combination union entries cached in [`Bound`].
+///
+/// Bounding the memoization table prevents an adversarial roster with bit-plane tag combinations from
+/// growing the cache to O(ends^2) entries and gigabytes of heap memory.
+pub(crate) const MAX_UNION_CACHE_ENTRIES: usize = 4_096;
+
+/// Maximum total `PortRange` elements retained across all interned [`Ports`] values (4 bytes per range =
+/// 16 MiB ceiling), keeping policy compilation well inside iOS's 50 MiB `NEPacketTunnelProvider` limit.
+pub(crate) const MAX_INTERNED_RANGES: usize = 4_194_304;
+
+/// Bounded deterministic memoization table from rule-index combinations to merged [`Ports`], capped by both
+/// entry count ([`MAX_UNION_CACHE_ENTRIES`]) and total retained ranges ([`MAX_INTERNED_RANGES`], 16 MiB).
+#[derive(Debug, Default)]
+struct UnionCache {
+    entries: BTreeMap<Vec<usize>, Ports>,
+    total_ranges: usize,
+}
+
+impl UnionCache {
+    fn get(&self, combination: &[usize]) -> Option<&Ports> {
+        self.entries.get(combination)
+    }
+
+    fn insert(&mut self, combination: Vec<usize>, ports: Ports) {
+        let ranges = ports.range_count();
+        if self.entries.len() < MAX_UNION_CACHE_ENTRIES
+            && self.total_ranges.saturating_add(ranges) <= MAX_INTERNED_RANGES
+        {
+            self.total_ranges = self.total_ranges.saturating_add(ranges);
+            self.entries.insert(combination, ports);
+        }
+    }
+}
+
+/// Bounded deterministic interner of canonical [`Ports`] values so distinct rule combinations that produce
+/// identical port sets share a single `Arc<[PortRange]>` allocation.
+#[derive(Debug, Default)]
+struct InternedPorts {
+    sets: BTreeSet<Ports>,
+    total_ranges: usize,
+}
+
+impl InternedPorts {
+    /// Returns a shared canonical [`Ports`] equal to `ports`, inserting it into the pool if bounds allow.
+    fn intern(&mut self, ports: Ports) -> Ports {
+        if let Some(existing) = self.sets.get(&ports) {
+            return existing.clone();
+        }
+        let ranges = ports.range_count();
+        if self.sets.len() < MAX_UNION_CACHE_ENTRIES
+            && self.total_ranges.saturating_add(ranges) <= MAX_INTERNED_RANGES
+        {
+            self.total_ranges = self.total_ranges.saturating_add(ranges);
+            self.sets.insert(ports.clone());
+        }
+        ports
+    }
+}
 
 /// The tag of a member that `*` and `kind:node` leave out (DESIGN.md section 8.1): a rented relay. Such a
 /// node is selected only by its name or by a tag.
@@ -213,9 +272,16 @@ pub(crate) struct Bound<'r> {
     /// For each end, at its position in `ends`: the rules whose `dst` selects it.
     as_dst: Vec<RuleSet>,
     /// The union of the ports of each combination of two or more rules that named a pair so far, by the
-    /// rules' positions. Every pair that the same rules name shares one set, so a long `ports` list costs
-    /// its length once per combination and not once per pair (ISSUES #12).
-    unions: RefCell<BTreeMap<Vec<usize>, Ports>>,
+    /// rules' positions, capped at [`MAX_UNION_CACHE_ENTRIES`] entries and [`MAX_INTERNED_RANGES`] retained
+    /// ranges (16 MiB). Every pair that the same rules name shares one set, so a long `ports` list costs its
+    /// length once per combination and not once per pair (ISSUES #12).
+    unions: RefCell<UnionCache>,
+    /// Deduplicated pool of merged [`Ports`] values so distinct rule combinations yielding identical port
+    /// sets share one `Arc<[PortRange]>`, bounded by [`MAX_UNION_CACHE_ENTRIES`] and
+    /// [`MAX_INTERNED_RANGES`].
+    interned: RefCell<InternedPorts>,
+    /// Production worst-case port-union merge step budget.
+    budget: MergeBudget,
 }
 
 impl<'r> Bound<'r> {
@@ -274,7 +340,9 @@ impl<'r> Bound<'r> {
             rules,
             as_src,
             as_dst,
-            unions: RefCell::new(BTreeMap::new()),
+            unions: RefCell::new(UnionCache::default()),
+            interned: RefCell::new(InternedPorts::default()),
+            budget: MergeBudget::new(MAX_MERGE_STEPS),
         })
     }
 
@@ -314,14 +382,16 @@ impl<'r> Bound<'r> {
     /// What `src` may send to `dst`: the ports of every rule that names both. Nothing by default, and
     /// nothing to itself.
     ///
-    /// The set is shared with every other pair that the same rules name.
-    pub(crate) fn ports(&self, src: &Who<'_>, dst: &Who<'_>) -> Ports {
+    /// The set is shared with every other pair that the same rules name (or whose union yields the same
+    /// canonical port set). Returns [`PolicyError::TooComplex`] if cumulative merge steps exceed
+    /// [`MAX_MERGE_STEPS`].
+    pub(crate) fn ports(&self, src: &Who<'_>, dst: &Who<'_>) -> Result<Ports, PolicyError> {
         let mut applying = self.applying(src, dst);
         let Some((first, rule)) = applying.next() else {
-            return Ports::none();
+            return Ok(Ports::none());
         };
         let Some((second, _)) = applying.next() else {
-            return rule.ports.clone();
+            return Ok(rule.ports.clone());
         };
         let combination: Vec<usize> = [first, second]
             .into_iter()
@@ -330,15 +400,29 @@ impl<'r> Bound<'r> {
         if let Ok(unions) = self.unions.try_borrow()
             && let Some(union) = unions.get(&combination)
         {
-            return union.clone();
+            return Ok(union.clone());
         }
+        // Charge the input range count (plus 1 per rule) against the hard complexity budget BEFORE
+        // allocating or sorting merged vectors so adversarial rosters abort cleanly with TooComplex.
+        let merge_work: usize = combination
+            .iter()
+            .filter_map(|&index| self.rules.get(index))
+            .map(|rule| rule.ports.range_count().saturating_add(1))
+            .fold(0, usize::saturating_add);
+        self.budget.charge(merge_work)?;
+
         let sets = combination.iter().filter_map(|&index| self.rules.get(index));
-        let union = Ports::union_of(sets.map(|rule| &rule.ports));
-        // The cache is borrowed nowhere else while this runs; were it, the set would merely not be kept.
+        let raw_union = Ports::union_of(sets.map(|rule| &rule.ports));
+        let union = match self.interned.try_borrow_mut() {
+            Ok(mut interned) => interned.intern(raw_union),
+            Err(_) => raw_union,
+        };
+        // The cache is borrowed nowhere else while this runs; cap entries and retained ranges so cache
+        // growth stays strictly bounded (<= 16 MiB) even under 0% cache hit rates.
         if let Ok(mut unions) = self.unions.try_borrow_mut() {
             unions.insert(combination, union.clone());
         }
-        union
+        Ok(union)
     }
 
     /// Whether any rule allows anything between the two, in either direction.

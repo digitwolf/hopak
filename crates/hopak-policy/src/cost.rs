@@ -1,9 +1,54 @@
-//! A count of the work the compiler does, kept in test builds only.
+//! Complexity bounds and step counting for the policy compiler (DESIGN.md section 8.2).
 //!
-//! The tests of this crate may read no clock, so a guard against work that grows with the square of a list
-//! counts steps instead of measuring time: every selector asked about an end, every word of two rule sets
-//! compared and every port range put in order or cut. A unit test compiles a roster at its size limit and
-//! holds the count under a bound (`compile.rs`). Outside tests the function does nothing and costs nothing.
+//! - [`MergeBudget`] is always active (in production and test builds) and aborts compilation cleanly with
+//!   [`PolicyError::TooComplex`] if port-union merges exceed [`MAX_MERGE_STEPS`], preventing CPU/memory
+//!   amplification from adversarial rosters with thousands of distinct rule combinations.
+//! - [`add`] / `take` count fine-grained steps in test builds only so unit tests can guard against quadratic
+//!   regressions without reading a wall clock.
+
+use std::cell::Cell;
+
+use crate::error::PolicyError;
+
+/// Hard ceiling on total port-range merge steps performed while compiling, checking, or computing
+/// reachability for one roster.
+///
+/// Chosen to hard-cap cumulative merged ranges at <= 32 MiB and keep compilation latency tightly bounded on
+/// memory-constrained devices (such as iOS `NEPacketTunnelProvider`'s 50 MiB limit) while leaving ~5x
+/// headroom above dense honest rosters at the 128 KiB size limit (~1.6M merge steps).
+pub const MAX_MERGE_STEPS: u64 = 8_000_000;
+
+/// Deterministic, per-compilation budget tracking port-union merge steps in production builds.
+#[derive(Debug)]
+pub(crate) struct MergeBudget {
+    used: Cell<u64>,
+    limit: u64,
+}
+
+impl MergeBudget {
+    /// Starts a fresh budget with ceiling `limit`.
+    pub(crate) fn new(limit: u64) -> Self {
+        Self {
+            used: Cell::new(0),
+            limit,
+        }
+    }
+
+    /// Charges `steps` merge steps against the budget, failing with [`PolicyError::TooComplex`] once
+    /// [`Self::limit`] is exceeded.
+    pub(crate) fn charge(&self, steps: usize) -> Result<(), PolicyError> {
+        let delta = u64::try_from(steps).unwrap_or(u64::MAX);
+        let next = self.used.get().saturating_add(delta);
+        self.used.set(next);
+        if next > self.limit {
+            return Err(PolicyError::TooComplex {
+                steps: next,
+                limit: self.limit,
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Counts `steps` steps of work: nothing outside tests.
 #[cfg(not(test))]

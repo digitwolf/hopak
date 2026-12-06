@@ -182,12 +182,27 @@ pub fn decode_payload<T: Payload>(payload: &[u8]) -> Result<T, ObjectError> {
     })
 }
 
-/// A roster payload seen as its first field alone. The decoder skips every other field, whatever its type.
+/// A versioned payload (`Roster` or `RevocationList`) seen as its first field (`uint32 format = 1`) alone.
+/// The decoder skips every other field, whatever its type.
 #[derive(Message)]
-struct RosterFormat {
-    /// `Roster.format`.
+struct FormatProbe {
+    /// Field 1: `format`.
     #[prost(uint32, tag = "1")]
     format: u32,
+}
+
+/// Reads field 1 (`format`) of a versioned payload of at most `max` bytes without decoding any other field.
+fn format_of(kind: SignedKind, max: usize, payload: &[u8]) -> Result<u32, ObjectError> {
+    if payload.len() > max {
+        return Err(ObjectError::PayloadTooLong {
+            kind,
+            len: payload.len(),
+            max,
+        });
+    }
+    FormatProbe::decode(payload)
+        .map(|probe| probe.format)
+        .map_err(|source| ObjectError::PayloadMalformed { kind, source })
 }
 
 /// Reads the `format` of a roster payload of at most [`MAX_ROSTER_LEN`] bytes and nothing else of it.
@@ -202,17 +217,15 @@ struct RosterFormat {
 /// A payload over the limit, one that is not a sequence of protobuf fields, and one whose field 1 is not a
 /// number: of those the format cannot be known.
 pub(crate) fn roster_format(payload: &[u8]) -> Result<u32, ObjectError> {
-    let kind = SignedKind::Roster;
-    if payload.len() > MAX_ROSTER_LEN {
-        return Err(ObjectError::PayloadTooLong {
-            kind,
-            len: payload.len(),
-            max: MAX_ROSTER_LEN,
-        });
-    }
-    RosterFormat::decode(payload)
-        .map(|probe| probe.format)
-        .map_err(|source| ObjectError::PayloadMalformed { kind, source })
+    format_of(SignedKind::Roster, MAX_ROSTER_LEN, payload)
+}
+
+/// Reads the `format` of a CRL payload of at most [`MAX_CRL_LEN`] bytes before decoding the full message.
+///
+/// Mirrors [`roster_format`] so a future CRL format that changes field wire types is reported as
+/// [`ValidationError::UnknownFormat`] rather than a protobuf decode error.
+pub(crate) fn crl_format(payload: &[u8]) -> Result<u32, ObjectError> {
+    format_of(SignedKind::Crl, MAX_CRL_LEN, payload)
 }
 
 /// Encodes a payload for signing, or refuses one that would be longer than [`Payload::MAX_LEN`] bytes.

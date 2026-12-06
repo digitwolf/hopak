@@ -7,8 +7,11 @@
 //! to hold (the objects of an `Update`, the record heads of a `Hello` or `Challenge`, the online nodes of a
 //! `Presence`) are counted on the encoded frame before it is decoded.
 
+use std::fmt;
+
 use prost::Message;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::FrameError;
 use crate::signed::MAX_SIGNED_LEN;
@@ -80,14 +83,32 @@ pub struct FrameDecoder {
 }
 
 /// Where in the stream the decoder is.
-#[derive(Debug)]
 enum State {
     /// Inside a length prefix, of which `have` bytes arrived and form the low bytes of `len`.
     Header { len: u32, have: usize },
-    /// Inside a frame of `len` bytes, of which `body` holds those that arrived.
-    Body { len: usize, body: Vec<u8> },
+    /// Inside a frame of `len` bytes, of which `body` holds those that arrived. Wrapped in [`Zeroizing`] so
+    /// abandoned partial frames containing secret IPC payloads are wiped on drop.
+    Body { len: usize, body: Zeroizing<Vec<u8>> },
     /// Past a length over the limit. The stream cannot be read further.
     Failed(FrameError),
+}
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Header { len, have } => f
+                .debug_struct("Header")
+                .field("len", len)
+                .field("have", have)
+                .finish(),
+            Self::Body { len, body } => f
+                .debug_struct("Body")
+                .field("len", len)
+                .field("buffered", &body.len())
+                .finish(),
+            Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+        }
+    }
 }
 
 impl Default for State {
@@ -126,6 +147,22 @@ impl FrameDecoder {
     /// [`FrameError::TooLong`] when a length prefix announces more than [`MAX_FRAME_LEN`] bytes. Nothing is
     /// buffered for such a frame, and every later call returns the same error: the stream has to be closed.
     pub fn next_frame(&mut self, input: &mut &[u8]) -> Result<Option<Vec<u8>>, FrameError> {
+        let Some(mut frame) = self.next_frame_zeroizing(input)? else {
+            return Ok(None);
+        };
+        Ok(Some(std::mem::take(&mut *frame)))
+    }
+
+    /// Like [`Self::next_frame`], returning a [`Zeroizing`] buffer so frames carrying secrets wipe
+    /// themselves automatically on drop.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::TooLong`] when a length prefix announces more than [`MAX_FRAME_LEN`] bytes.
+    pub fn next_frame_zeroizing(
+        &mut self,
+        input: &mut &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, FrameError> {
         loop {
             match &mut self.state {
                 State::Failed(error) => return Err(*error),
@@ -146,7 +183,7 @@ impl FrameDecoder {
                     }
                     self.state = State::Body {
                         len,
-                        body: Vec::with_capacity(len),
+                        body: Zeroizing::new(Vec::with_capacity(len)),
                     };
                 }
                 State::Body { len, body } => {
@@ -163,6 +200,39 @@ impl FrameDecoder {
                 }
             }
         }
+    }
+
+    /// Like [`Self::next_frame_zeroizing`], consuming bytes from a mutable slice and wiping every consumed
+    /// byte in `input` immediately so secret IPC payloads never linger in the caller's read buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::TooLong`] when a length prefix announces more than [`MAX_FRAME_LEN`] bytes.
+    #[expect(
+        clippy::mut_mut,
+        reason = "cursor slice advances in place like `next_frame(&mut &[u8])` while zeroizing consumed bytes"
+    )]
+    pub fn next_frame_mut(
+        &mut self,
+        input: &mut &mut [u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, FrameError> {
+        let initial_len = input.len();
+        let mut cursor: &[u8] = input;
+        let result = self.next_frame_zeroizing(&mut cursor);
+        let consumed = initial_len.saturating_sub(cursor.len());
+        let split = consumed.min(input.len());
+        if let Some(done) = input.split_off_mut(..split) {
+            done.zeroize();
+        }
+        result
+    }
+
+    /// Wipes any partially buffered frame bytes and resets the decoder to idle.
+    pub fn clear(&mut self) {
+        if let State::Body { body, .. } = &mut self.state {
+            body.zeroize();
+        }
+        self.state = State::default();
     }
 
     /// Whether the decoder sits between two frames. A stream that ends while this is false ended inside a

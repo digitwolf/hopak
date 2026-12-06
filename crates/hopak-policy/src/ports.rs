@@ -182,7 +182,7 @@ impl IcmpMessage {
 ///
 /// The ranges are shared: a set is copied by its reference count, so the thousands of rules and flows that
 /// one long `ports` list reaches hold it once (ISSUES #12).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 struct PortSet {
     ranges: Arc<[PortRange]>,
 }
@@ -288,7 +288,7 @@ impl PortSet {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ports {
     icmp: bool,
     tcp: PortSet,
@@ -345,6 +345,12 @@ impl Ports {
     #[inline]
     pub fn udp(&self) -> &[PortRange] {
         &self.udp.ranges[..]
+    }
+
+    /// Total number of TCP and UDP ranges held by this set, used for memory/merge budgeting.
+    #[inline]
+    pub(crate) fn range_count(&self) -> usize {
+        self.tcp.ranges.len().saturating_add(self.udp.ranges.len())
     }
 
     /// Whether everything `spec` names is allowed.

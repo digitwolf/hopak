@@ -2163,6 +2163,7 @@ fn roster_from(prefix_len: u8, authorities: u8, choices: &[Choice]) -> wire::Ros
                 not_after: if switch { 0 } else { 1_900_000_000 },
                 renewals: roles,
                 exit: roles & 1 == 1,
+                quic_spki_commit: Vec::new(),
             }),
             (2, _) => roster.invites.push(wire::Invite {
                 node_id: id,

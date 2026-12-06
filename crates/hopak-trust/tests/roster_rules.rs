@@ -643,10 +643,10 @@ fn the_step_that_needs_a_bridge_is_measured_from_the_last_roster_kept() {
 
 #[test]
 fn every_successor_that_steps_by_the_whole_bound_leaves_a_bridge_behind() {
-    // Roster 1 lists two authorities, so it stays on the path. From then on a roster that steps by
-    // exactly 2^32 is always too far above the last roster kept, and the one before it is kept as a
-    // bridge, up to the limit.
-    const STEP: u64 = 1 << 32;
+    // Roster 1 lists two authorities, so it stays on the path. From then on a roster signed by a working
+    // authority (rank > 0) that steps by `Serial::WORKING_MAX_STEP` is always too far above the last roster
+    // kept, and the one before it is kept as a bridge, up to the limit.
+    const STEP: u64 = Serial::WORKING_MAX_STEP;
     let both = |serial| roster(serial, |message| message.authorities = authorities(&[0, 1]));
     let mut state = started(&both(1));
     let serials: Vec<u64> = (0..=6).map(|n| 1 + n * STEP).collect();
@@ -661,7 +661,7 @@ fn no_more_than_the_limit_of_bridges_is_kept_and_the_oldest_go_first() {
     // ISSUES #18. A second-rank authority that steps by the whole bound each time leaves a bridge behind
     // every roster it signs. The node keeps the roster that changed the authority list, the newest
     // `MAX_BRIDGES` bridges and the head, and nothing more, however long this goes on.
-    const STEP: u64 = 1 << 32;
+    const STEP: u64 = Serial::WORKING_MAX_STEP;
     let both = |serial| roster(serial, |message| message.authorities = authorities(&[0, 1]));
     let mut state = started(&both(1));
     let steps = u64::try_from(MAX_BRIDGES).expect("a small number") + 4;
@@ -1265,4 +1265,96 @@ fn a_first_roster_of_an_unknown_format_leaves_the_state_empty() {
         "{outcome:?}"
     );
     assert_eq!(state, anchored());
+}
+
+#[test]
+fn working_authority_serial_step_is_capped_while_root_keeps_full_step() {
+    // CRYPTO-13: rank > 0 authorities are limited to `Serial::WORKING_MAX_STEP`, while rank 0 retains
+    // `Serial::MAX_STEP` for offline recovery.
+    let both = |serial| roster(serial, |message| message.authorities = authorities(&[0, 1]));
+    let mut state = started(&both(1));
+
+    let too_far = 1 + Serial::WORKING_MAX_STEP + 1;
+    let rejection = refuse(&mut state, authority(1), &both(too_far));
+    assert!(
+        matches!(
+            rejection,
+            RosterRejection::SerialJump { held, got }
+                if held == Serial::from(1) && got == Serial::from(too_far)
+        ),
+        "{rejection:?}"
+    );
+
+    // Exact WORKING_MAX_STEP succeeds for rank 1.
+    let exact = 1 + Serial::WORKING_MAX_STEP;
+    take(&mut state, authority(1), &both(exact));
+    assert_eq!(state.serial(), Some(Serial::from(exact)));
+
+    // Rank 0 can still step past WORKING_MAX_STEP up to MAX_STEP.
+    let recovery = exact + Serial::MAX_STEP;
+    take(&mut state, authority(0), &both(recovery));
+    assert_eq!(state.serial(), Some(Serial::from(recovery)));
+}
+
+#[test]
+fn contested_rosters_expose_strictest_mode_and_policy_disagreement() {
+    use hopak_proto::FreshnessMode;
+    use hopak_trust::FreshnessVerdict;
+
+    let mut state = started(&mesh_roster(1));
+    assert!(!state.is_contested());
+    assert!(!state.has_contested_policy());
+    assert!(!state.has_contested_params());
+
+    // Build two rival rosters at serial 2:
+    // - `lenient`: Warn mode, 14-day TTL, quorum 1, allow rule
+    // - `strict`: Enforce mode, 7-day TTL, quorum 2, empty policy
+    let mut lenient = mesh_roster(2);
+    lenient.writer = "a-lenient".into();
+    if let Some(params) = lenient.params.as_mut() {
+        params.freshness_ttl_s = 14 * 86_400;
+        params.freshness_quorum = 1;
+        params.freshness_mode = 1; // Warn
+    }
+    lenient.policy_toml =
+        "[[allow]]\nfrom = [\"tag:server\"]\nto = [\"tag:server\"]\nports = [\"tcp/443\"]\n".into();
+
+    let mut strict = mesh_roster(2);
+    strict.writer = "z-strict".into();
+    if let Some(params) = strict.params.as_mut() {
+        params.freshness_ttl_s = 7 * 86_400;
+        params.freshness_quorum = 2;
+        params.freshness_mode = 2; // Enforce
+    }
+    strict.policy_toml.clear();
+
+    // Check both arrival orders so the test does not depend on which hash happens to be lower.
+    for order in [[&lenient, &strict], [&strict, &lenient]] {
+        let mut s = started(&mesh_roster(1));
+        for r in order {
+            take(&mut s, authority(0), r);
+        }
+        assert!(s.is_contested());
+        assert!(s.has_contested_policy());
+        assert!(s.has_contested_params());
+        assert_eq!(s.strictest_freshness_mode(), Some(FreshnessMode::Enforce));
+        let (mode, ttl, quorum) = s.strictest_freshness_params().expect("held");
+        assert_eq!((mode, ttl, quorum), (FreshnessMode::Enforce, 7 * 86_400, 2));
+
+        // Freshness enforces the strictest tuple (Enforce, 7d TTL, quorum 2).
+        let after_7d = T0 + 7 * 86_400 + 1;
+        let f = s.freshness(at(after_7d)).expect("held");
+        assert_eq!(f.mode, FreshnessMode::Enforce);
+        assert_eq!(f.quorum, 2);
+        assert_eq!(f.verdict, FreshnessVerdict::CutDown);
+    }
+
+    // Resolving the equivocation at serial 3 clears contested flags.
+    take(&mut state, authority(0), &lenient);
+    take(&mut state, authority(0), &strict);
+    assert!(state.is_contested());
+    take(&mut state, authority(0), &mesh_roster(3));
+    assert!(!state.is_contested());
+    assert!(!state.has_contested_policy());
+    assert!(!state.has_contested_params());
 }

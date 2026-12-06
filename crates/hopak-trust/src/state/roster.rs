@@ -181,12 +181,17 @@ impl Head {
         roster: Signed<Roster>,
         mesh: MeshId,
         mode: Mode,
+        is_sig_key_revoked: impl Fn(KeyId) -> bool,
     ) -> Result<Option<Taken>, RosterRejection> {
         let key_id = roster.key_id();
+        let revoked_non_root = |found: Option<(usize, SigPublicKey)>| -> Option<(usize, SigPublicKey)> {
+            found.filter(|&(rank, _)| !(mode == Mode::Live && rank > 0 && is_sig_key_revoked(key_id)))
+        };
         // A successor is judged by the authorities the rosters held agree on, a rival of those rosters by
-        // the authorities that judged them. The envelope does not say which this is.
-        let as_successor = find(&self.view.authorities, key_id);
-        let as_rival = find(&self.judges.keys, key_id);
+        // the authorities that judged them. The envelope does not say which this is. Non-rank-0 authorities
+        // revoked by the active mesh CRL are excluded in live mode (rank 0 is never blocked by a CRL).
+        let as_successor = revoked_non_root(find(&self.view.authorities, key_id));
+        let as_rival = revoked_non_root(find(&self.judges.keys, key_id));
         let Some((_, key)) = as_successor.or(as_rival) else {
             return Err(RosterRejection::UnknownSigner { key_id });
         };
@@ -281,8 +286,12 @@ impl Head {
         mode: Mode,
     ) -> Result<Taken, RosterRejection> {
         let (from, serial) = (self.serial(), roster.object().serial());
+        // Rank 0 (recovery key) may step up to `Serial::MAX_STEP` (2^32); working authorities (`rank > 0`)
+        // are tightened to `Serial::WORKING_MAX_STEP` (1 024) so a compromised working key cannot evict
+        // sync bridges past `MAX_BRIDGES` with repeated 2^32 jumps.
         let in_reach = match mode {
-            Mode::Live => from.accepts_successor(serial),
+            Mode::Live if rank == 0 => from.accepts_successor(serial),
+            Mode::Live => from.accepts_working_successor(serial),
             Mode::Rebuild => serial > from,
         };
         if !in_reach {
@@ -301,9 +310,14 @@ impl Head {
         // bound: without the one in between, a node could follow the path only by a step no node takes.
         let pinned = self.judges.pin.is_some();
         let changed = self.view.authorities != self.judges.keys;
-        let gap = path
-            .last()
-            .is_some_and(|kept| !kept.roster.object().serial().accepts_successor(serial));
+        let gap = path.last().is_some_and(|kept| {
+            let prev = kept.roster.object().serial();
+            if rank == 0 {
+                !prev.accepts_successor(serial)
+            } else {
+                !prev.accepts_working_successor(serial)
+            }
+        });
         let hash = crate::roster_hash(roster.object());
         let view = View::of(roster.object(), &[]);
         let judges = Judges {
@@ -359,8 +373,12 @@ impl TrustState {
     /// [`Self::apply_roster`], in a mode: [`Mode::Rebuild`] is the rebuild of a state from what it saved.
     pub(super) fn apply_roster_in(&mut self, roster: Signed<Roster>, mode: Mode) -> RosterOutcome {
         let mesh = self.mesh;
+        let crl = &self.crl;
         let taken = if let Some(head) = self.head.as_mut() {
-            head.take(&mut self.path, roster, mesh, mode)?
+            head.take(&mut self.path, roster, mesh, mode, |key_id| {
+                crl.as_ref()
+                    .is_some_and(|active| active.object().is_sig_key_revoked(key_id))
+            })?
         } else {
             let (head, taken) = Head::first(&self.anchor, roster, mesh)?;
             self.head = Some(head);

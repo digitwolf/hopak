@@ -249,11 +249,16 @@ fn the_age_of_a_roster_counts_from_the_later_of_its_issue_and_its_newest_stateme
 }
 
 #[test]
-fn a_clock_behind_the_roster_or_behind_a_statement_makes_the_roster_fresh() {
+fn a_clock_behind_the_roster_or_within_skew_of_a_statement_makes_the_roster_fresh() {
     let mut state = started(&mesh_roster(1));
     assert_eq!(verdict(&state, 0), FreshnessVerdict::Fresh);
+    let now = T0 + TTL + 1;
+    // A statement slightly ahead within `MAX_FRESHNESS_FUTURE_SKEW_SECS` counts.
+    take_statement(&mut state, NAS, now + hopak_trust::MAX_FRESHNESS_FUTURE_SKEW_SECS);
+    assert_eq!(verdict(&state, now), FreshnessVerdict::Fresh);
+    // A future-dated statement past `MAX_FRESHNESS_FUTURE_SKEW_SECS` is ignored (CRYPTO-12).
     take_statement(&mut state, NAS, T0 + 365 * DAY);
-    assert_eq!(verdict(&state, T0 + TTL + 1), FreshnessVerdict::Fresh);
+    assert_eq!(verdict(&state, now), FreshnessVerdict::Stale);
 }
 
 #[test]
@@ -519,4 +524,54 @@ fn a_statement_of_a_witness_that_the_rosters_disagree_about_is_dropped() {
         matches!(rejection, FreshnessRejection::UnknownSigner { .. }),
         "{rejection:?}"
     );
+}
+
+#[test]
+fn apply_freshness_at_rejects_future_skew_and_recovers_from_clockless_poisoning() {
+    let mut state = started(&mesh_roster(1));
+    let now = T0 + TTL + 1;
+    let max_ok = now + hopak_trust::MAX_FRESHNESS_FUTURE_SKEW_SECS;
+
+    // 1 second past MAX_FRESHNESS_FUTURE_SKEW_SECS is rejected by apply_freshness_at.
+    let err = state
+        .apply_freshness_at(statement(&state, NAS, max_ok + 1), at(now))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FreshnessRejection::FutureTime { witness, got, now: seen }
+                if witness == node(NAS) && got == at(max_ok + 1) && seen == at(now)
+        ),
+        "{err:?}"
+    );
+
+    // u64::MAX is rejected by apply_freshness_at.
+    let err_max = state
+        .apply_freshness_at(statement(&state, NAS, u64::MAX), at(now))
+        .unwrap_err();
+    assert!(
+        matches!(err_max, FreshnessRejection::FutureTime { .. }),
+        "{err_max:?}"
+    );
+
+    // Boundary (now + MAX_FRESHNESS_FUTURE_SKEW_SECS) is accepted and satisfies freshness.
+    let ok = state
+        .apply_freshness_at(statement(&state, NAS, max_ok), at(now))
+        .expect("within skew");
+    assert!(matches!(ok, Applied::Changed(_)));
+    assert_eq!(verdict(&state, now), FreshnessVerdict::Fresh);
+
+    // Even if a future-dated u64::MAX statement arrived via clockless apply_freshness, freshness(now)
+    // ignores it and an in-bounds apply_freshness_at replaces the poisoned entry without NotNewer.
+    let poisoned = state
+        .apply_freshness(statement(&state, NAS, u64::MAX))
+        .expect("clockless path stores raw");
+    assert!(matches!(poisoned, Applied::Changed(_)));
+    assert_eq!(verdict(&state, now), FreshnessVerdict::Stale);
+
+    let recovered = state
+        .apply_freshness_at(statement(&state, NAS, now), at(now))
+        .expect("valid statement replaces future-poisoned entry");
+    assert!(matches!(recovered, Applied::Changed(_)));
+    assert_eq!(verdict(&state, now), FreshnessVerdict::Fresh);
 }

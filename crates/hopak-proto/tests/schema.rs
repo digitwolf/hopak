@@ -170,6 +170,7 @@ fn spoke() -> (wire::Spoke, Vec<u8>) {
         not_after: WIDE + 7,
         renewals: 108_u32,
         exit: true,
+        quic_spki_commit: vec![10; 32],
     };
     let bytes = [
         varint(1, 101),
@@ -182,6 +183,7 @@ fn spoke() -> (wire::Spoke, Vec<u8>) {
         varint(7, WIDE + 7),
         varint(8, 108),
         varint(9, 1),
+        delimited(10, &[10; 32]),
     ]
     .concat();
     (value, bytes)
@@ -335,6 +337,7 @@ fn a_node_record_has_the_layout_of_section_13_2() {
         not_after: WIDE + 12,
         next_wg_pub: vec![13; 32],
         key_issued_at: WIDE + 14,
+        quic_spki_commit: vec![15; 32],
     };
     let expected = [
         delimited(1, &[1; 32]),
@@ -352,6 +355,7 @@ fn a_node_record_has_the_layout_of_section_13_2() {
         varint(12, WIDE + 12),
         delimited(13, &[13; 32]),
         varint(14, WIDE + 14),
+        delimited(15, &[15; 32]),
     ]
     .concat();
     check(&record, &expected);
@@ -381,12 +385,14 @@ fn the_small_objects_have_the_layout_of_section_13_2() {
         serial: WIDE + 2,
         roster_hash: vec![3; 32],
         time: WIDE + 4,
+        crl_number: WIDE + 5,
     };
     let expected = [
         delimited(1, &[1; 32]),
         varint(2, WIDE + 2),
         delimited(3, &[3; 32]),
         varint(4, WIDE + 4),
+        varint(5, WIDE + 5),
     ]
     .concat();
     check(&statement, &expected);
@@ -1018,8 +1024,15 @@ fn the_probe_commit_and_head_bodies_have_the_layout_of_section_13_4() {
         serial: WIDE + 1,
         roster_hash: vec![2; 32],
         fresh_time: WIDE + 3,
+        crl_number: WIDE + 4,
     };
-    let expected = [varint(1, WIDE + 1), delimited(2, &[2; 32]), varint(3, WIDE + 3)].concat();
+    let expected = [
+        varint(1, WIDE + 1),
+        delimited(2, &[2; 32]),
+        varint(3, WIDE + 3),
+        varint(4, WIDE + 4),
+    ]
+    .concat();
     check(&head, &expected);
 }
 

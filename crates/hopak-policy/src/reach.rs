@@ -55,7 +55,7 @@ impl Reachability {
         let mut flows = BTreeMap::new();
         for src in ends {
             for dst in ends {
-                let ports = bound.ports(src, dst);
+                let ports = bound.ports(src, dst)?;
                 if !ports.is_empty() {
                     flows.insert((src.node(), dst.node()), ports);
                 }

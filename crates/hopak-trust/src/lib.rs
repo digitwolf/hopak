@@ -124,6 +124,7 @@
 //!     serial: 12,
 //!     roster_hash: vec![0x33; 32],
 //!     time: 1_800_003_600,
+//!     crl_number: 0,
 //! })?)?;
 //! let sent = witness.sign(&statement).into_wire();
 //!
@@ -177,7 +178,7 @@ pub use sig::{Signature, check_signature_key};
 pub use signed::{IdentitySigned, Signed, Verified};
 pub use state::{
     Batch, BatchReport, Confirmation, Enrolment, Freshness, FreshnessVerdict, MAX_BRIDGES, MAX_CONTENDERS,
-    PeerDrop, PeerStanding, SpokeStanding, TrustState,
+    MAX_FRESHNESS_FUTURE_SKEW_SECS, PeerDrop, PeerStanding, SpokeStanding, TrustState,
 };
 
 /// The hash of a roster: SHA-256 over its payload bytes as they were signed (DESIGN.md section 13.1).

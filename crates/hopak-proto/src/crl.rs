@@ -28,6 +28,47 @@ pub const MAX_CRL_VALIDITY_SECS: u64 = 360 * 86_400;
 /// Maximum byte length of an X.509 certificate serial number (RFC 5280 section 4.1.2.2: 20 octets).
 pub const MAX_CERT_SERIAL_LEN: usize = 20;
 
+/// Normalizes an X.509 certificate serial number to its canonical minimal positive big-endian byte slice
+/// (RFC 5280 section 4.1.2.2).
+///
+/// Strips all leading `0x00` octets (including ASN.1 DER positive-integer sign padding) and returns `None`
+/// if the serial is empty, all-zero, or longer than [`MAX_CERT_SERIAL_LEN`] octets after stripping.
+pub fn normalize_cert_serial(raw: &[u8]) -> Option<&[u8]> {
+    let start = raw.iter().position(|&b| b != 0)?;
+    let trimmed = raw.get(start..)?;
+    (!trimmed.is_empty() && trimmed.len() <= MAX_CERT_SERIAL_LEN).then_some(trimmed)
+}
+
+/// Validates and canonicalizes a `CertSerial` CRL target.
+///
+/// Allows up to `MAX_CERT_SERIAL_LEN + 1` raw bytes before normalization so a valid RFC 5280 20-octet serial
+/// with MSB >= `0x80` encoded as a 21-byte ASN.1 DER INTEGER (`[0x00, 0x80, ...]`) normalizes to its
+/// canonical 20-byte minimal big-endian form, while non-padded >20-byte or all-zero serials are rejected.
+fn parse_cert_serial_target(entry_at: At, raw: &[u8]) -> Result<RevocationTarget, ValidationError> {
+    if raw.is_empty() || raw.len() > MAX_CERT_SERIAL_LEN + 1 {
+        return Err(entry_at.fail(Rule::Value {
+            field: "target",
+            error: ValueError::Length {
+                what: "certificate serial",
+                expected: MAX_CERT_SERIAL_LEN,
+                got: raw.len(),
+            },
+        }));
+    }
+    let Some(canonical) = normalize_cert_serial(raw) else {
+        let got = if raw.iter().all(|&b| b == 0) { 0 } else { raw.len() };
+        return Err(entry_at.fail(Rule::Value {
+            field: "target",
+            error: ValueError::Length {
+                what: "certificate serial",
+                expected: MAX_CERT_SERIAL_LEN,
+                got,
+            },
+        }));
+    };
+    Ok(RevocationTarget::CertSerial(canonical.to_vec()))
+}
+
 /// What a [`RevocationEntry`] revokes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RevocationTarget {
@@ -120,9 +161,15 @@ impl RevocationList {
     /// protobuf, and [`ValidationError::Invalid`] when format, mesh id, CRL number, validity window,
     /// entry count, entry targets, or duplicate targets break the rules.
     pub fn from_payload(payload: Vec<u8>) -> Result<Self, ValidationError> {
-        let wire: wire::RevocationList = signed::decode_payload(&payload)?;
         let at = At::new(SignedKind::Crl, Entry::Object);
-        let _format = at.range("format", wire.format, Self::FORMAT, Self::FORMAT)?;
+        // Check field 1 (`format`) before decoding the rest, mirroring `Roster::from_payload`: a future CRL
+        // format may change other field types and must report `UnknownFormat` instead of malformed protobuf.
+        match signed::crl_format(&payload)? {
+            Self::FORMAT => {}
+            0 => return Err(at.fail(Rule::Missing { field: "format" })),
+            got => return Err(ValidationError::UnknownFormat { got }),
+        }
+        let wire: wire::RevocationList = signed::decode_payload(&payload)?;
         let mesh_id = at.value("mesh_id", wire.mesh_id.as_slice())?;
         at.present("crl_number", wire.crl_number != 0)?;
         let crl_number = CrlNumber::from(wire.crl_number);
@@ -167,19 +214,7 @@ impl RevocationList {
                     let id: KeyId = entry_at.value("target", raw.target.as_slice())?;
                     RevocationTarget::SigKeyId(id)
                 }
-                RevocationTargetKind::CertSerial => {
-                    if raw.target.is_empty() || raw.target.len() > MAX_CERT_SERIAL_LEN {
-                        return Err(entry_at.fail(Rule::Value {
-                            field: "target",
-                            error: ValueError::Length {
-                                what: "certificate serial",
-                                expected: MAX_CERT_SERIAL_LEN,
-                                got: raw.target.len(),
-                            },
-                        }));
-                    }
-                    RevocationTarget::CertSerial(raw.target)
-                }
+                RevocationTargetKind::CertSerial => parse_cert_serial_target(entry_at, &raw.target)?,
             };
             entry_at.present("revoked_at", raw.revoked_at != 0)?;
             let revoked_at = WallTime::from(raw.revoked_at);
@@ -276,10 +311,14 @@ impl RevocationList {
     }
 
     /// Returns the revocation entry matching X.509 certificate serial `serial`, if present.
+    ///
+    /// Normalizes `serial` via [`normalize_cert_serial`] so leading `0x00` DER sign-padding bytes compare
+    /// identically to canonical minimal big-endian serials.
     pub fn entry_for_cert_serial(&self, serial: &[u8]) -> Option<&RevocationEntry> {
-        self.entries
-            .iter()
-            .find(|entry| matches!(&entry.target, RevocationTarget::CertSerial(s) if s.as_slice() == serial))
+        let canonical = normalize_cert_serial(serial)?;
+        self.entries.iter().find(
+            |entry| matches!(&entry.target, RevocationTarget::CertSerial(s) if s.as_slice() == canonical),
+        )
     }
 
     /// Whether X.509 certificate serial `serial` is revoked in this CRL.

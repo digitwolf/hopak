@@ -220,7 +220,23 @@ fn a_record_states_a_capability_and_only_the_feature_bits_it_knows_matter() {
             max: u64::from(u32::MAX)
         }
     );
-    assert_eq!(accepted_record(|record| record.cap = 9).cap(), 9);
+    assert_eq!(
+        broken_record(|record| {
+            record.cap = NodeRecord::KEY_ISSUED_AT_REQUIRED_CAP;
+            record.key_issued_at = 0;
+        }),
+        Rule::Missing {
+            field: "key_issued_at"
+        }
+    );
+    assert_eq!(
+        accepted_record(|record| {
+            record.cap = 9;
+            record.key_issued_at = record.issued_at;
+        })
+        .cap(),
+        9
+    );
     assert!(accepted_record(|record| record.features = 1).is_mobile());
     // DESIGN.md section 13.2: a reader ignores the feature bits it does not know.
     assert!(accepted_record(|record| record.features = u32::MAX).is_mobile());
@@ -760,6 +776,7 @@ proptest! {
             serial,
             roster_hash: key.to_vec(),
             time,
+            crl_number: 0,
         };
         prop_assert_eq!(validate::<FreshnessStmt>(&statement).is_ok(), serial != 0);
     }

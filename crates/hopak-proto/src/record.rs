@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use crate::check::{At, Kept, lapsed};
 use crate::codes::SignedKind;
 use crate::error::{Entry, Rule, ValidationError};
-use crate::ids::{MeshId, NodeId, RecordSeq, RosterHash, Serial, WallTime};
+use crate::ids::{CrlNumber, MeshId, NodeId, QuicSpkiCommit, RecordSeq, RosterHash, Serial, WallTime};
 use crate::keys::{SigPublicKey, WgPublicKey};
 use crate::signed;
 use crate::wire;
@@ -116,12 +116,16 @@ pub struct NodeRecord {
     not_after: WallTime,
     next_wg_key: Option<WgPublicKey>,
     key_issued_at: Option<WallTime>,
+    quic_spki_commit: Option<QuicSpkiCommit>,
 }
 
 impl NodeRecord {
     /// The feature bit of a mobile node. A reader ignores the bits it does not know (DESIGN.md section
     /// 13.2).
     const FEATURE_MOBILE: u32 = 1;
+    /// Lowest capability version that must populate `key_issued_at` (DESIGN.md section 3.6). Nodes at or
+    /// above this capability cannot omit `key_issued_at` to evade the mandatory 360-day key lifetime.
+    pub const KEY_ISSUED_AT_REQUIRED_CAP: u32 = 4;
     /// The longest validity a record may state, `not_after` less `issued_at`, in seconds: 90 days, the
     /// validity an agent writes (DESIGN.md sections 3.2 and 13.2). A record that claims longer is refused,
     /// so that one record signed under a wrong clock or with a copied identity key cannot outlive every
@@ -173,6 +177,11 @@ impl NodeRecord {
             Some(at.value("next_wg_pub", wire.next_wg_pub.as_slice())?)
         };
         let key_issued_at = if wire.key_issued_at == 0 {
+            if cap >= Self::KEY_ISSUED_AT_REQUIRED_CAP {
+                return Err(at.fail(Rule::Missing {
+                    field: "key_issued_at",
+                }));
+            }
             None
         } else {
             let created = WallTime::from(wire.key_issued_at);
@@ -183,6 +192,11 @@ impl NodeRecord {
                 }));
             }
             Some(created)
+        };
+        let quic_spki_commit = if wire.quic_spki_commit.is_empty() {
+            None
+        } else {
+            Some(at.value("quic_spki_commit", wire.quic_spki_commit.as_slice())?)
         };
         Ok(Self {
             payload: Kept::new(payload),
@@ -199,6 +213,7 @@ impl NodeRecord {
             not_after,
             next_wg_key,
             key_issued_at,
+            quic_spki_commit,
         })
     }
 
@@ -290,31 +305,41 @@ impl NodeRecord {
     }
 
     /// When the current WireGuard mesh key (`wg_pub`) was first minted or activated, or `None` on legacy
-    /// records that omitted `key_issued_at`.
+    /// (`cap < 4`) records that omitted `key_issued_at`.
     #[inline]
     pub fn key_issued_at(&self) -> Option<WallTime> {
         self.key_issued_at
     }
 
-    /// The time at which soft key rotation becomes due (`key_issued_at + 90 days`), if `key_issued_at` is
-    /// stated.
-    pub fn key_rotation_due_at(&self) -> Option<WallTime> {
-        self.key_issued_at
-            .and_then(|created| created.checked_add_secs(KEY_ROTATION_SECS))
+    /// The effective key creation timestamp used for lifecycle enforcement: [`Self::key_issued_at`] when
+    /// stated, or [`Self::issued_at`] for legacy (`cap < 4`) records that omitted it so no key is immortal.
+    #[inline]
+    pub fn effective_key_issued_at(&self) -> WallTime {
+        self.key_issued_at.unwrap_or(self.issued_at)
     }
 
-    /// The mandatory key expiration deadline (`key_issued_at + 360 days`), if `key_issued_at` is stated.
+    /// Optional 32-byte commitment to the node's QUIC TLS SPKI (DESIGN.md section 10.4).
+    #[inline]
+    pub fn quic_spki_commit(&self) -> Option<QuicSpkiCommit> {
+        self.quic_spki_commit
+    }
+
+    /// The time at which soft key rotation becomes due (`effective_key_issued_at + 90 days`).
+    pub fn key_rotation_due_at(&self) -> Option<WallTime> {
+        self.effective_key_issued_at().checked_add_secs(KEY_ROTATION_SECS)
+    }
+
+    /// The mandatory key expiration deadline (`effective_key_issued_at + 360 days`).
     pub fn key_expires_at(&self) -> Option<WallTime> {
-        self.key_issued_at
-            .and_then(|created| created.checked_add_secs(KEY_MAX_LIFETIME_SECS))
+        self.effective_key_issued_at()
+            .checked_add_secs(KEY_MAX_LIFETIME_SECS)
     }
 
     /// Evaluates the 90-day rotation / 360-day mandatory expiration lifecycle of this record's mesh key at
-    /// `now`. Legacy records without `key_issued_at` report [`KeyLifecycle::Current`].
+    /// `now`. Legacy (`cap < 4`) records without `key_issued_at` evaluate against `issued_at` rather than
+    /// remaining immortal.
     pub fn key_lifecycle(&self, now: WallTime) -> KeyLifecycle {
-        self.key_issued_at
-            .map(|created| KeyLifecycle::evaluate(created, now))
-            .unwrap_or(KeyLifecycle::Current)
+        KeyLifecycle::evaluate(self.effective_key_issued_at(), now)
     }
 
     /// Whether the node's mesh key has entered the 90-day soft-rotation grace window (or expired) at `now`.
@@ -410,6 +435,7 @@ pub struct FreshnessStmt {
     serial: Serial,
     roster_hash: RosterHash,
     time: WallTime,
+    crl_number: Option<CrlNumber>,
 }
 
 impl FreshnessStmt {
@@ -426,12 +452,14 @@ impl FreshnessStmt {
         let mesh_id = at.value("mesh_id", wire.mesh_id.as_slice())?;
         at.present("serial", wire.serial != 0)?;
         let roster_hash = at.value("roster_hash", wire.roster_hash.as_slice())?;
+        let crl_number = (wire.crl_number != 0).then(|| CrlNumber::from(wire.crl_number));
         Ok(Self {
             payload: Kept::new(payload),
             mesh_id,
             serial: Serial::from(wire.serial),
             roster_hash,
             time: WallTime::from(wire.time),
+            crl_number,
         })
     }
 
@@ -463,6 +491,12 @@ impl FreshnessStmt {
     #[inline]
     pub fn time(&self) -> WallTime {
         self.time
+    }
+
+    /// The CRL sequence number the witness held when signing, or `None` if 0 / omitted by an older witness.
+    #[inline]
+    pub fn crl_number(&self) -> Option<CrlNumber> {
+        self.crl_number
     }
 }
 

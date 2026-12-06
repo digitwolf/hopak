@@ -33,20 +33,20 @@ use crate::resolve::{Bound, Who};
 /// each rule `src` before `dst`, and then the tests, in each its `src`, its `allow` and its `deny`.
 pub fn compile(roster: &Roster, me: NodeId) -> Result<Compiled, PolicyError> {
     let bound = Bound::new(roster)?;
-    Ok(assemble(roster, &bound, me)?)
+    assemble(roster, &bound, me)
 }
 
 /// The value for one node of a policy whose names are resolved.
-fn assemble(roster: &Roster, bound: &Bound<'_>, me: NodeId) -> Result<Compiled, WithoutRulesError> {
+fn assemble(roster: &Roster, bound: &Bound<'_>, me: NodeId) -> Result<Compiled, PolicyError> {
     let own = bound
         .end(me)
         .filter(|who| !who.is_spoke())
-        .ok_or(WithoutRulesError::NotAMember { node: me })?;
+        .ok_or(PolicyError::NotAMember { node: me })?;
     Ok(Compiled {
         me,
         visible: visible(roster, bound, own),
-        ingress: ingress(bound, own),
-        forward: forward(bound, own),
+        ingress: ingress(bound, own)?,
+        forward: forward(bound, own)?,
         relay_pairs: relay_pairs(roster, bound, own)?,
     })
 }
@@ -242,7 +242,17 @@ impl Compiled {
     /// `Roster::from_payload` accepted never has. A text that cannot be used is no error here.
     pub fn without_rules(roster: &Roster, me: NodeId) -> Result<Self, WithoutRulesError> {
         let bound = Bound::without_rules(roster)?;
-        assemble(roster, &bound, me)
+        let own = bound
+            .end(me)
+            .filter(|who| !who.is_spoke())
+            .ok_or(WithoutRulesError::NotAMember { node: me })?;
+        Ok(Self {
+            me,
+            visible: visible(roster, &bound, own),
+            ingress: Vec::new(),
+            forward: Vec::new(),
+            relay_pairs: relay_pairs(roster, &bound, own)?,
+        })
     }
 
     /// The node this was compiled for.
@@ -356,15 +366,21 @@ fn visible(roster: &Roster, bound: &Bound<'_>, own: &Who<'_>) -> BTreeSet<NodeId
         .collect()
 }
 
-fn ingress(bound: &Bound<'_>, own: &Who<'_>) -> Vec<IngressRule> {
-    let rules = bound.ends().iter().map(|src| IngressRule {
-        src: src.party,
-        ports: bound.ports(src, own),
-    });
-    rules.filter(|rule| !rule.ports.is_empty()).collect()
+fn ingress(bound: &Bound<'_>, own: &Who<'_>) -> Result<Vec<IngressRule>, PolicyError> {
+    let mut rules = Vec::new();
+    for src in bound.ends() {
+        let ports = bound.ports(src, own)?;
+        if !ports.is_empty() {
+            rules.push(IngressRule {
+                src: src.party,
+                ports,
+            });
+        }
+    }
+    Ok(rules)
 }
 
-fn forward(bound: &Bound<'_>, own: &Who<'_>) -> Vec<ForwardRule> {
+fn forward(bound: &Bound<'_>, own: &Who<'_>) -> Result<Vec<ForwardRule>, PolicyError> {
     let me = Some(own.node());
     let is_mine = |who: &Who<'_>| who.party.gateway() == me;
     let mut rules = Vec::new();
@@ -377,12 +393,15 @@ fn forward(bound: &Bound<'_>, own: &Who<'_>) -> Vec<ForwardRule> {
                 } else {
                     ForwardDirection::SpokeToMesh
                 };
-                rules.push(ForwardRule {
-                    direction,
-                    src: spoke.party,
-                    dst: other.party,
-                    ports: bound.ports(spoke, other),
-                });
+                let ports = bound.ports(spoke, other)?;
+                if !ports.is_empty() {
+                    rules.push(ForwardRule {
+                        direction,
+                        src: spoke.party,
+                        dst: other.party,
+                        ports,
+                    });
+                }
             }
             // To the spoke. A flow from another spoke of this gateway was listed above, from its source.
             if !is_mine(other) {
@@ -391,18 +410,20 @@ fn forward(bound: &Bound<'_>, own: &Who<'_>) -> Vec<ForwardRule> {
                 } else {
                     ForwardDirection::MeshToSpoke
                 };
-                rules.push(ForwardRule {
-                    direction,
-                    src: other.party,
-                    dst: spoke.party,
-                    ports: bound.ports(other, spoke),
-                });
+                let ports = bound.ports(other, spoke)?;
+                if !ports.is_empty() {
+                    rules.push(ForwardRule {
+                        direction,
+                        src: other.party,
+                        dst: spoke.party,
+                        ports,
+                    });
+                }
             }
         }
     }
-    rules.retain(|rule| !rule.ports.is_empty());
     rules.sort_unstable_by_key(|rule| (rule.src.node, rule.dst.node));
-    rules
+    Ok(rules)
 }
 
 fn relay_pairs(
@@ -514,6 +535,7 @@ mod tests {
                     not_after: 0,
                     renewals: 0,
                     exit: false,
+                    quic_spki_commit: Vec::new(),
                 })
                 .collect(),
             policy_toml: text,

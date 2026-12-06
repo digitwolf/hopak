@@ -41,6 +41,7 @@ fn spoke(id: u8, name: &str, gateway: u8, psk: &Psk, not_after: u64) -> wire::Sp
         not_after,
         renewals: 0,
         exit: false,
+        quic_spki_commit: Vec::new(),
     }
 }
 

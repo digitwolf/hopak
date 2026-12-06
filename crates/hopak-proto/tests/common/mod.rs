@@ -120,9 +120,10 @@ fn spoke() -> impl Strategy<Value = wire::Spoke> {
         any::<u64>(),
         any::<u32>(),
         any::<bool>(),
+        bytes(40),
     )
         .prop_map(
-            |(node_id, name, wg_pub, gateway, tags, psk_commit, not_after, renewals, exit)| wire::Spoke {
+            |(
                 node_id,
                 name,
                 wg_pub,
@@ -132,6 +133,20 @@ fn spoke() -> impl Strategy<Value = wire::Spoke> {
                 not_after,
                 renewals,
                 exit,
+                quic_spki_commit,
+            )| {
+                wire::Spoke {
+                    node_id,
+                    name,
+                    wg_pub,
+                    gateway,
+                    tags,
+                    psk_commit,
+                    not_after,
+                    renewals,
+                    exit,
+                    quic_spki_commit,
+                }
             },
         )
 }
@@ -201,10 +216,10 @@ pub(crate) fn roster() -> impl Strategy<Value = wire::Roster> {
 
 /// A `NodeRecord` with arbitrary fields.
 pub(crate) fn node_record() -> impl Strategy<Value = wire::NodeRecord> {
-    let keys = (bytes(40), bytes(40), bytes(40), bytes(40));
+    let keys = (bytes(40), bytes(40), bytes(40), bytes(40), bytes(40));
     let numbers = (any::<[u32; 5]>(), any::<[u64; 4]>());
     (keys, numbers, texts(8)).prop_map(|(keys, numbers, local_endpoints)| {
-        let (mesh_id, wg_pub, gw_pub, next_wg_pub) = keys;
+        let (mesh_id, wg_pub, gw_pub, next_wg_pub, quic_spki_commit) = keys;
         let ([node_id, wg_port, gw_port, cap, features], [seq, issued_at, not_after, key_issued_at]) =
             numbers;
         wire::NodeRecord {
@@ -222,6 +237,7 @@ pub(crate) fn node_record() -> impl Strategy<Value = wire::NodeRecord> {
             not_after,
             next_wg_pub,
             key_issued_at,
+            quic_spki_commit,
         }
     })
 }
@@ -240,14 +256,15 @@ pub(crate) fn redemption() -> impl Strategy<Value = wire::Redemption> {
 
 /// A `FreshnessStmt` with arbitrary fields.
 pub(crate) fn freshness() -> impl Strategy<Value = wire::FreshnessStmt> {
-    (bytes(40), any::<u64>(), bytes(40), any::<u64>()).prop_map(|(mesh_id, serial, roster_hash, time)| {
-        wire::FreshnessStmt {
+    (bytes(40), any::<u64>(), bytes(40), any::<u64>(), any::<u64>()).prop_map(
+        |(mesh_id, serial, roster_hash, time, crl_number)| wire::FreshnessStmt {
             mesh_id,
             serial,
             roster_hash,
             time,
-        }
-    })
+            crl_number,
+        },
+    )
 }
 
 fn token_endpoint() -> impl Strategy<Value = wire::token::Endpoint> {
@@ -449,11 +466,14 @@ pub(crate) fn in_band() -> impl Strategy<Value = InBand> {
                 declined
             }
         ),
-        (any::<u64>(), any::<[u8; 32]>(), any::<u64>()).prop_map(|(serial, hash, fresh_time)| InBand::Head {
-            serial: Serial::from(serial),
-            roster_hash: RosterHash::from_bytes(hash),
-            fresh_time: WallTime::from(fresh_time),
-        }),
+        (any::<u64>(), any::<[u8; 32]>(), any::<u64>(), any::<u64>()).prop_map(
+            |(serial, hash, fresh_time, crl_number)| InBand::Head {
+                serial: Serial::from(serial),
+                roster_hash: RosterHash::from_bytes(hash),
+                fresh_time: WallTime::from(fresh_time),
+                crl_number: hopak_proto::CrlNumber::from(crl_number),
+            },
+        ),
         any::<u64>().prop_map(|txid| InBand::Commit { txid }),
         any::<u64>().prop_map(|txid| InBand::CommitAck { txid }),
     ]
@@ -560,7 +580,7 @@ pub(crate) fn base_roster() -> wire::Roster {
                 psk_commit: vec![0xD1; 32],
                 not_after: 1_815_552_000,
                 renewals: 2,
-                exit: false,
+                ..wire::Spoke::default()
             },
             wire::Spoke {
                 node_id: 21,
@@ -569,9 +589,7 @@ pub(crate) fn base_roster() -> wire::Roster {
                 gateway: 2,
                 tags: vec!["spoke".into()],
                 psk_commit: vec![0xD2; 32],
-                not_after: 0,
-                renewals: 0,
-                exit: false,
+                ..wire::Spoke::default()
             },
         ],
         invites: vec![
@@ -620,6 +638,7 @@ pub(crate) fn base_record() -> wire::NodeRecord {
         not_after: 1_807_776_000,
         next_wg_pub: vec![0x53; 32],
         key_issued_at: 0,
+        quic_spki_commit: Vec::new(),
     }
 }
 
@@ -641,5 +660,6 @@ pub(crate) fn base_freshness() -> wire::FreshnessStmt {
         serial: 12,
         roster_hash: vec![0x33; 32],
         time: 1_800_003_600,
+        crl_number: 0,
     }
 }

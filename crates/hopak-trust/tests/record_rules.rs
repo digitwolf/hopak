@@ -834,10 +834,13 @@ fn a_peer_is_dropped_at_the_not_after_of_its_record() {
         state.peer_standing(node(BOX), node(NAS), at(EXPIRY)),
         PeerStanding::Dropped(PeerDrop::RecordExpired)
     );
-    // What lapses next: first the freshness of the roster, one second past its limit, then the records.
+    // What lapses next: first the freshness of the roster, one second past its limit, then the 90-day
+    // records, then the 360-day mandatory key lifetime.
+    let key_expiry = T0 + hopak_proto::KEY_MAX_LIFETIME_SECS;
     assert_eq!(state.next_expiry(at(T0)), Some(at(T0 + TTL + 1)));
     assert_eq!(state.next_expiry(at(T0 + TTL + 1)), Some(at(EXPIRY)));
-    assert_eq!(state.next_expiry(at(EXPIRY)), None);
+    assert_eq!(state.next_expiry(at(EXPIRY)), Some(at(key_expiry)));
+    assert_eq!(state.next_expiry(at(key_expiry)), None);
 }
 
 #[test]
@@ -911,7 +914,10 @@ fn an_expired_record_is_taken_as_the_last_known_key_and_replaced_by_a_newer_one(
         state.record(node(VPS)).expect("held").object().wg_key(),
         mesh_key(VPS).public_key()
     );
-    take_record(&mut state, own_record(VPS, T0));
+    let fresh = record_with(VPS, T0, |message| {
+        message.wg_pub = spare_key().into();
+    });
+    take_record(&mut state, fresh);
     assert_eq!(
         state.peer_standing(node(BOX), node(VPS), at(T0)),
         PeerStanding::Full

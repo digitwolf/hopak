@@ -105,6 +105,9 @@ message Spoke {
   // Whether the spoke may send its traffic to the internet through its gateway (DESIGN.md row 138). False,
   // the default, is not encoded, so a roster without a grant keeps the bytes it had before the field.
   bool exit = 9;
+  // Optional 32-byte commitment to the spoke's QUIC TLS SPKI: SHA-256 over `"hopak/v1/quic-spki"` and the
+  // DER-encoded SPKI bytes (DESIGN.md section 10.4). Empty when unused.
+  bytes quic_spki_commit = 10;
 }
 
 // An open invitation to join as a member (DESIGN.md sections 3.3 and 3.4).
@@ -160,6 +163,9 @@ message NodeRecord {
   // When the current WireGuard mesh key (`wg_pub`) was first minted or activated (Unix seconds; 0 means
   // unspecified for legacy records). Soft rotation triggers at 90 days; mandatory expiration is 360 days.
   uint64 key_issued_at = 14;
+  // Optional 32-byte commitment to the node's QUIC TLS SPKI: SHA-256 over `"hopak/v1/quic-spki"` and the
+  // DER-encoded SPKI bytes (DESIGN.md section 10.4). Empty when unused.
+  bytes quic_spki_commit = 15;
 }
 
 // The proof that an invitation was used (DESIGN.md section 3.4). It travels as the payload of a `Signed` of
@@ -186,6 +192,8 @@ message FreshnessStmt {
   bytes roster_hash = 3;
   // When the witness signed the statement.
   uint64 time = 4;
+  // Monotonic CRL number held by the witness when signing this statement; 0 when none is held.
+  uint64 crl_number = 5;
 }
 
 // One revoked key or certificate serial carried inside a `RevocationList` (DESIGN.md section 3.6).

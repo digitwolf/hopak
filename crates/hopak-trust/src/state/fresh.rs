@@ -15,10 +15,17 @@
 
 use hopak_proto::{FreshnessMode, FreshnessStmt, Member, NodeId, Roles, WallTime};
 
-use super::{Head, TrustState};
+use super::{Head, Mode, TrustState};
 use crate::error::FreshnessRejection;
 use crate::outcome::{Applied, FreshnessChange, FreshnessOutcome};
 use crate::signed::{Signed, Verified};
+
+/// Maximum forward clock skew tolerated on a witness [`FreshnessStmt`] (5 minutes).
+///
+/// Statements stamped further ahead of `now` are rejected by [`TrustState::apply_freshness_at`] and ignored
+/// by [`TrustState::freshness`], preventing a jumped clock or compromised witness key from permanently
+/// occupying a quorum slot or poisoning statement monotonicity with `time = u64::MAX`.
+pub const MAX_FRESHNESS_FUTURE_SKEW_SECS: u64 = 300;
 
 /// Whether a node's roster is current, as far as its witnesses say (DESIGN.md section 10.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,11 +78,39 @@ impl Head {
         signed_by_witness && object.serial() == self.serial() && self.holds(object.roster_hash())
     }
 
+    /// Strictest `(freshness_mode, freshness_ttl_s, freshness_quorum)` across all rosters held at this
+    /// serial: `Enforce` dominates `Warn`, minimum `ttl_s`, and maximum `quorum`. Prevents a rival roster
+    /// with a ground-down lower hash from weakening freshness enforcement (DESIGN.md section 10.3).
+    pub(super) fn strictest_freshness_params(&self) -> (FreshnessMode, u32, u32) {
+        let base = self.roster().params();
+        let mut mode = base.freshness_mode();
+        let mut ttl = base.freshness_ttl_s();
+        let mut quorum = base.freshness_quorum();
+        for rival in &self.rivals {
+            let params = rival.roster.object().params();
+            if params.freshness_mode() == FreshnessMode::Enforce {
+                mode = FreshnessMode::Enforce;
+            }
+            ttl = ttl.min(params.freshness_ttl_s());
+            quorum = quorum.max(params.freshness_quorum());
+        }
+        (mode, ttl, quorum)
+    }
+
+    /// Earliest `issued_at` across all rosters held at this serial so a rival cannot extend freshness by
+    /// stamping a future `issued_at`.
+    fn earliest_issued_at(&self) -> WallTime {
+        self.held()
+            .map(|held| held.roster.object().issued_at())
+            .min()
+            .unwrap_or_else(|| self.roster().issued_at())
+    }
+
     /// The witness whose statement does not count: the coordinator host, under `enforce` with a quorum
     /// of 1 (DESIGN.md section 10.3).
     fn excluded_witness(&self) -> Option<NodeId> {
-        let params = self.roster().params();
-        match (params.freshness_mode(), params.freshness_quorum()) {
+        let (mode, _, quorum) = self.strictest_freshness_params();
+        match (mode, quorum) {
             (FreshnessMode::Enforce, 1) => {
                 let coordinator = self.roster().coordinator().map(Member::node_id);
                 coordinator.filter(|node| self.agreed(*node))
@@ -86,7 +121,10 @@ impl Head {
 }
 
 impl TrustState {
-    /// Applies a freshness statement that arrived.
+    /// Applies a freshness statement that arrived, without a local clock check (used by batch sync and
+    /// cache rebuild). Prefer [`Self::apply_freshness_at`] on live paths when `now` is known; in either
+    /// case [`Self::freshness`] ignores statements more than [`MAX_FRESHNESS_FUTURE_SKEW_SECS`] ahead of
+    /// `now`.
     ///
     /// # Errors
     ///
@@ -94,10 +132,41 @@ impl TrustState {
     /// lacks a roster the witness holds, and are a reason to sync with the peer that sent the statement:
     /// [`FreshnessRejection::NewerRoster`] and [`FreshnessRejection::OtherRoster`].
     pub fn apply_freshness(&mut self, statement: Signed<FreshnessStmt>) -> FreshnessOutcome {
+        self.apply_freshness_in(statement, None, Mode::Live)
+    }
+
+    /// Applies a freshness statement at wall-clock time `now`, refusing statements dated more than
+    /// [`MAX_FRESHNESS_FUTURE_SKEW_SECS`] ahead of `now`.
+    ///
+    /// If the state previously held a future-skewed statement for this witness (for example from a clockless
+    /// batch), a valid in-bounds statement replaces it so a jumped clock cannot permanently poison the slot.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::apply_freshness`], plus [`FreshnessRejection::FutureTime`] when `statement` is
+    /// dated past `now + MAX_FRESHNESS_FUTURE_SKEW_SECS`.
+    pub fn apply_freshness_at(
+        &mut self,
+        statement: Signed<FreshnessStmt>,
+        now: WallTime,
+    ) -> FreshnessOutcome {
+        self.apply_freshness_in(statement, Some(now), Mode::Live)
+    }
+
+    /// Shared freshness acceptance logic with optional wall-clock future-skew bound.
+    pub(super) fn apply_freshness_in(
+        &mut self,
+        statement: Signed<FreshnessStmt>,
+        now: Option<WallTime>,
+        mode: Mode,
+    ) -> FreshnessOutcome {
         let Some(head) = self.head.as_ref() else {
             return Err(FreshnessRejection::NoRoster);
         };
         let key_id = statement.key_id();
+        if mode == Mode::Live && self.is_sig_key_revoked(key_id) {
+            return Err(FreshnessRejection::UnknownSigner { key_id });
+        }
         let Some(member) = head.member_by_key_id(key_id) else {
             return Err(FreshnessRejection::UnknownSigner { key_id });
         };
@@ -123,11 +192,23 @@ impl TrustState {
             return Err(FreshnessRejection::OtherRoster { serial: got, hash });
         }
         let time = object.time();
+        let max_allowed =
+            now.map(|clock| WallTime::from(clock.as_secs().saturating_add(MAX_FRESHNESS_FUTURE_SKEW_SECS)));
+        if let (Some(clock), Some(ceiling)) = (now, max_allowed)
+            && time > ceiling
+        {
+            return Err(FreshnessRejection::FutureTime {
+                witness,
+                now: clock,
+                got: time,
+            });
+        }
         let replaced = match self.statements.get(&witness) {
             None => None,
             Some(last) => {
                 let last_time = last.object().time();
-                if time <= last_time {
+                let held_is_future_skewed = max_allowed.is_some_and(|ceiling| last_time > ceiling);
+                if time <= last_time && !held_is_future_skewed {
                     return if last.object().payload() == object.payload() {
                         Ok(Applied::Unchanged)
                     } else {
@@ -151,19 +232,20 @@ impl TrustState {
 
     /// Whether the roster is fresh at `now`, or `None` while no roster is held.
     ///
-    /// The roster's age is `now` less [`Freshness::as_of`], and never negative: a clock that is behind the
-    /// roster's own date, or behind a statement, makes the roster fresh, not stale. The roster is fresh
-    /// while its age is at most the limit, `freshness_ttl_s`.
+    /// Statements dated more than [`MAX_FRESHNESS_FUTURE_SKEW_SECS`] ahead of `now` are ignored so a jumped
+    /// clock or compromised witness cannot permanently satisfy a quorum slot. While the serial is contested,
+    /// the strictest freshness mode, shortest TTL, highest quorum, and earliest `issued_at` across all held
+    /// rivals apply.
     pub fn freshness(&self, now: WallTime) -> Option<Freshness> {
         let head = self.head.as_ref()?;
-        let roster = head.roster();
-        let params = roster.params();
-        let (mode, quorum) = (params.freshness_mode(), params.freshness_quorum());
+        let (mode, ttl_s, quorum) = head.strictest_freshness_params();
         let excluded = head.excluded_witness();
-        let counted = self
-            .statements
-            .iter()
-            .filter(|(witness, _)| Some(**witness) != excluded);
+        let max_time = WallTime::from(now.as_secs().saturating_add(MAX_FRESHNESS_FUTURE_SKEW_SECS));
+        let counted = self.statements.iter().filter(|(witness, statement)| {
+            Some(**witness) != excluded
+                && statement.object().time() <= max_time
+                && !self.is_sig_key_revoked(statement.signer().key_id())
+        });
         let mut times: Vec<WallTime> = counted.map(|(_, statement)| statement.object().time()).collect();
         times.sort_unstable_by(|a, b| b.cmp(a));
         // The newest time that `quorum` witnesses vouch for is the time of the quorum-th newest statement.
@@ -171,9 +253,9 @@ impl TrustState {
             .ok()
             .and_then(|quorum| quorum.checked_sub(1));
         let vouched = nth.and_then(|nth| times.get(nth)).copied();
-        let issued_at = roster.issued_at();
+        let issued_at = head.earliest_issued_at();
         let as_of = vouched.map(|time| time.max(issued_at)).unwrap_or(issued_at);
-        let limit = u64::from(params.freshness_ttl_s());
+        let limit = u64::from(ttl_s);
         let age = now.secs_since(as_of).unwrap_or(0);
         let verdict = match (age <= limit, mode) {
             (true, FreshnessMode::Warn | FreshnessMode::Enforce) => FreshnessVerdict::Fresh,
