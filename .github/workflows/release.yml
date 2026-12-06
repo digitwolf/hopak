@@ -1,0 +1,439 @@
+name: Release (Official PQC-Signed GitHub Releases)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Linux (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install build dependencies (protoc, cmake, pkg-config)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config dpkg-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binaries (hopak, hopakd, hopak-coord)
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            -p hopak -p hopakd -p hopak-coord --bins
+
+      - name: Package cross-distro .tar.gz bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          BIN_DIR="target/${TARGET}/release"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "${STAGE}"' EXIT
+
+          BUNDLE="hopak-${VERSION}-${TARGET}"
+          mkdir -p "${STAGE}/${BUNDLE}/systemd" dist
+          install -m 0755 "${BIN_DIR}/hopak"       "${STAGE}/${BUNDLE}/hopak"
+          install -m 0755 "${BIN_DIR}/hopakd"      "${STAGE}/${BUNDLE}/hopakd"
+          install -m 0755 "${BIN_DIR}/hopak-coord" "${STAGE}/${BUNDLE}/hopak-coord"
+          install -m 0644 bin/hopakd/systemd/hopakd.service            "${STAGE}/${BUNDLE}/systemd/"
+          install -m 0644 crates/hopak-coord/systemd/hopak-coord.service "${STAGE}/${BUNDLE}/systemd/"
+          install -m 0644 bin/hopak/systemd/hopak-update.service       "${STAGE}/${BUNDLE}/systemd/"
+          install -m 0644 bin/hopak/systemd/hopak-update.timer         "${STAGE}/${BUNDLE}/systemd/"
+
+          tar -C "${STAGE}" -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
+
+      - name: Package Debian/Ubuntu .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          ARCH="${{ matrix.deb_arch }}"
+          BIN_DIR="target/${{ matrix.target }}/release"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "${STAGE}"' EXIT
+
+          PKG_ROOT="${STAGE}/hopak_${VERSION}_${ARCH}"
+          install -d -m 0755 \
+            "${PKG_ROOT}/DEBIAN" \
+            "${PKG_ROOT}/usr/bin" \
+            "${PKG_ROOT}/usr/lib/systemd/system" \
+            "${PKG_ROOT}/etc/apt/apt.conf.d" \
+            "${PKG_ROOT}/etc/hopak/release-keys.d" \
+            "${PKG_ROOT}/usr/lib/sysusers.d" \
+            "${PKG_ROOT}/usr/lib/modules-load.d"
+
+          install -m 0755 "${BIN_DIR}/hopak"       "${PKG_ROOT}/usr/bin/hopak"
+          install -m 0755 "${BIN_DIR}/hopakd"      "${PKG_ROOT}/usr/bin/hopakd"
+          install -m 0755 "${BIN_DIR}/hopak-coord" "${PKG_ROOT}/usr/bin/hopak-coord"
+          install -m 0644 bin/hopakd/systemd/hopakd.service            "${PKG_ROOT}/usr/lib/systemd/system/hopakd.service"
+          install -m 0644 crates/hopak-coord/systemd/hopak-coord.service "${PKG_ROOT}/usr/lib/systemd/system/hopak-coord.service"
+          install -m 0644 bin/hopak/systemd/hopak-update.service       "${PKG_ROOT}/usr/lib/systemd/system/hopak-update.service"
+          install -m 0644 bin/hopak/systemd/hopak-update.timer         "${PKG_ROOT}/usr/lib/systemd/system/hopak-update.timer"
+
+          cat > "${PKG_ROOT}/etc/apt/apt.conf.d/52-hopak-unattended-upgrades" <<'EOF'
+          // Allow Ubuntu unattended-upgrades to automatically update Hopak from the official signed APT repository.
+          Unattended-Upgrade::Origins-Pattern {
+              "origin=Hopak,label=Hopak";
+          };
+          EOF
+          chmod 0644 "${PKG_ROOT}/etc/apt/apt.conf.d/52-hopak-unattended-upgrades"
+
+          cat > "${PKG_ROOT}/DEBIAN/conffiles" <<'EOF'
+          /etc/apt/apt.conf.d/52-hopak-unattended-upgrades
+          EOF
+
+          cat > "${PKG_ROOT}/usr/lib/sysusers.d/hopak.conf" <<'EOF'
+          u hopak-coord - "hopak coordinator" -
+          g hopak-admin -
+          EOF
+
+          cat > "${PKG_ROOT}/usr/lib/modules-load.d/hopak.conf" <<'EOF'
+          wireguard
+          nf_tables
+          nfnetlink_log
+          nft_fib_inet
+          EOF
+
+          INSTALLED_KB="$(du -sk "${PKG_ROOT}/usr" "${PKG_ROOT}/etc" | awk '{s+=$1} END {print s}')"
+          cat > "${PKG_ROOT}/DEBIAN/control" <<EOF
+          Package: hopak
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: ${ARCH}
+          Installed-Size: ${INSTALLED_KB}
+          Maintainer: Hopak Release Engineering <noreply@users.noreply.github.com>
+          Homepage: https://github.com/${GITHUB_REPOSITORY}
+          Depends: nftables, iproute2, systemd, systemd-resolved
+          Recommends: wireguard-tools
+          Description: Hopak managed WireGuard and PQC QUIC mesh VPN
+           Installs the hopakd agent, hopak-coord coordinator, hopak CLI,
+           systemd units, sysusers definitions, kernel module autoload rules,
+           and Ubuntu unattended-upgrades origin configuration.
+          EOF
+
+          cat > "${PKG_ROOT}/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = "configure" ]; then
+            if command -v systemd-sysusers >/dev/null 2>&1; then
+              systemd-sysusers /usr/lib/sysusers.d/hopak.conf || true
+            fi
+            if command -v systemctl >/dev/null 2>&1; then
+              systemctl enable hopakd.service hopak-coord.service >/dev/null 2>&1 || true
+              if [ -d /run/systemd/system ]; then
+                systemctl daemon-reload || true
+                systemctl try-restart hopakd.service hopak-coord.service || true
+              fi
+            fi
+          fi
+          exit 0
+          EOF
+          chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"
+
+          cat > "${PKG_ROOT}/DEBIAN/prerm" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1; then
+            if [ -d /run/systemd/system ]; then
+              systemctl stop hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
+            fi
+            systemctl disable hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
+          fi
+          exit 0
+          EOF
+          chmod 0755 "${PKG_ROOT}/DEBIAN/prerm"
+
+          dpkg-deb --root-owner-group --build "${PKG_ROOT}" "dist/hopak_${VERSION}_${ARCH}.deb"
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hopak-dist-${{ matrix.target }}
+          path: |
+            dist/*
+            target/x86_64-unknown-linux-gnu/release/hopak
+          if-no-files-found: error
+
+  sign-and-publish:
+    name: PQC Sign (ML-DSA-87 + SHA-384) & Publish Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble release assets, compute SHA384SUMS, and sign with ML-DSA-87
+        env:
+          HOPAK_RELEASE_MLDSA87_SEED: ${{ secrets.HOPAK_RELEASE_MLDSA87_SEED }}
+          HOPAK_RELEASE_MLDSA87_PUB: ${{ vars.HOPAK_RELEASE_MLDSA87_PUB }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          mkdir -p release-assets
+          cp artifacts/hopak-dist-*/dist/* release-assets/
+          HOPAK_BIN="artifacts/hopak-dist-x86_64-unknown-linux-gnu/target/x86_64-unknown-linux-gnu/release/hopak"
+          chmod +x "${HOPAK_BIN}"
+
+          (
+            cd release-assets
+            LC_ALL=C sha384sum hopak_*.deb hopak-*.tar.gz > SHA384SUMS
+          )
+
+          if [[ -z "${HOPAK_RELEASE_MLDSA87_SEED:-}" ]]; then
+            echo "::error::Missing repository secret HOPAK_RELEASE_MLDSA87_SEED (generate with 'hopak update keygen --out ./keys')"
+            exit 1
+          fi
+
+          "${HOPAK_BIN}" update sign \
+            --tag "${TAG}" \
+            --sums release-assets/SHA384SUMS \
+            --out release-assets/SHA384SUMS.mldsa87.sig
+
+          if [[ -n "${HOPAK_RELEASE_MLDSA87_PUB:-}" ]]; then
+            printf '%s\n' "${HOPAK_RELEASE_MLDSA87_PUB}" > release.pub
+            "${HOPAK_BIN}" update verify \
+              --tag "${TAG}" \
+              --sums release-assets/SHA384SUMS \
+              --sig release-assets/SHA384SUMS.mldsa87.sig \
+              --pubkey release.pub
+          fi
+
+          ls -la release-assets/
+          cat release-assets/SHA384SUMS
+
+      - name: Publish official GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          gh release create "${TAG}" release-assets/* \
+            --title "Hopak ${TAG}" \
+            --generate-notes \
+            --verify-tag || \
+          gh release upload "${TAG}" release-assets/* --clobber
+
+  publish-apt:
+    name: Sign & Publish Ubuntu/Debian APT Metadata (GitHub Pages)
+    needs: sign-and-publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install APT repository tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg
+
+      - name: Collect .deb packages from recent stable GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CURRENT_TAG="${{ inputs.tag || github.ref_name }}"
+          MAX_RELEASES=5
+          mkdir -p apt-input
+          : > source-manifest.tsv
+
+          # Always include the current release first, then up to MAX_RELEASES-1 recent stable releases.
+          mapfile -t RECENT_TAGS < <(
+            gh release list --exclude-drafts --exclude-pre-releases --limit 20 --json tagName --jq '.[].tagName' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true
+          )
+
+          ORDERED_TAGS=()
+          if [[ "${CURRENT_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            ORDERED_TAGS+=("${CURRENT_TAG}")
+          fi
+          for t in "${RECENT_TAGS[@]}"; do
+            if [[ "${t}" == "${CURRENT_TAG}" ]]; then
+              continue
+            fi
+            ORDERED_TAGS+=("${t}")
+            if [[ "${#ORDERED_TAGS[@]}" -ge "${MAX_RELEASES}" ]]; then
+              break
+            fi
+          done
+
+          if [[ "${#ORDERED_TAGS[@]}" -eq 0 ]]; then
+            echo "Skipping stable APT publish for pre-release tag ${CURRENT_TAG}."
+            echo "skip_apt=true" >> "${GITHUB_OUTPUT:-/dev/null}"
+            exit 0
+          fi
+
+          for rel_tag in "${ORDERED_TAGS[@]}"; do
+            rel_dir="$(mktemp -d)"
+            if gh release download "${rel_tag}" --pattern 'hopak_*.deb' --dir "${rel_dir}" 2>/dev/null; then
+              shopt -s nullglob
+              for deb in "${rel_dir}"/hopak_*.deb; do
+                fname="$(basename "${deb}")"
+                if [[ ! -f "apt-input/${fname}" ]]; then
+                  cp "${deb}" "apt-input/${fname}"
+                  printf '%s\t%s\n' "${rel_tag}" "${fname}" >> source-manifest.tsv
+                fi
+              done
+              shopt -u nullglob
+            fi
+            rm -rf "${rel_dir}"
+          done
+
+          ls -la apt-input/
+          cat source-manifest.tsv
+
+      - name: Build and GPG-sign APT repository metadata
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -s source-manifest.tsv ]]; then
+            echo "No stable .deb packages collected; skipping APT signing."
+            exit 0
+          fi
+
+          if [[ -z "${APT_GPG_PRIVATE_KEY:-}" ]]; then
+            echo "::error::Missing repository secret APT_GPG_PRIVATE_KEY (export armored private key with 'gpg --armor --export-secret-keys <KEY_ID>')"
+            exit 1
+          fi
+
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          APT_REPO_URL="https://${OWNER}.github.io/${REPO}/apt"
+
+          GNUPGHOME="$(mktemp -d)"
+          PASS_FILE=""
+          cleanup() {
+            rm -rf "${GNUPGHOME}"
+            if [[ -n "${PASS_FILE}" ]]; then
+              rm -f "${PASS_FILE}"
+            fi
+          }
+          trap cleanup EXIT
+          chmod 0700 "${GNUPGHOME}"
+          export GNUPGHOME
+
+          IMPORT_ARGS=(--batch --pinentry-mode loopback)
+          BUILD_EXTRA_ARGS=()
+          if [[ -n "${APT_GPG_PASSPHRASE:-}" ]]; then
+            PASS_FILE="$(mktemp)"
+            chmod 0600 "${PASS_FILE}"
+            printf '%s' "${APT_GPG_PASSPHRASE}" > "${PASS_FILE}"
+            IMPORT_ARGS+=(--passphrase-file "${PASS_FILE}")
+            BUILD_EXTRA_ARGS+=(--gpg-passphrase-file "${PASS_FILE}")
+          fi
+
+          if grep -q "BEGIN PGP PRIVATE KEY BLOCK" <<< "${APT_GPG_PRIVATE_KEY}"; then
+            printf '%s\n' "${APT_GPG_PRIVATE_KEY}" | gpg "${IMPORT_ARGS[@]}" --import
+          else
+            printf '%s' "${APT_GPG_PRIVATE_KEY}" | base64 -d | gpg "${IMPORT_ARGS[@]}" --import
+          fi
+
+          bash tools/build-apt-repo.sh \
+            --input-dir apt-input \
+            --output-dir apt-out \
+            --repo-url "${APT_REPO_URL}" \
+            --source-manifest source-manifest.tsv \
+            "${BUILD_EXTRA_ARGS[@]}"
+
+      - name: Publish lightweight signed APT metadata to orphan apt-repo branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -d apt-out/dists ]]; then
+            echo "No APT metadata generated; skipping apt-repo branch update."
+            exit 0
+          fi
+
+          TAG="${{ inputs.tag || github.ref_name }}"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "${STAGE}"' EXIT
+
+          # Commit ONLY signed metadata and keyring (~25 KiB). .deb binaries remain on GitHub Releases
+          # and are assembled into GitHub Pages by pages.yml using pool-manifest.tsv SHA-256 verification.
+          cp -a apt-out/dists "${STAGE}/"
+          cp -a apt-out/hopak-archive-keyring.gpg "${STAGE}/"
+          cp -a apt-out/hopak-archive-keyring.asc "${STAGE}/"
+          cp -a apt-out/hopak.sources "${STAGE}/"
+          cp -a apt-out/pool-manifest.tsv "${STAGE}/"
+          cp -a apt-out/index.html "${STAGE}/"
+
+          (
+            cd "${STAGE}"
+            git init -b apt-repo
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .
+            git commit -m "apt-repo: publish signed metadata for ${TAG}"
+            git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            git push --force origin apt-repo
+          )
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Trigger GitHub Pages deployment to serve docs + /apt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -d apt-out/dists ]]; then
+            exit 0
+          fi
+          gh workflow run pages.yml --ref master

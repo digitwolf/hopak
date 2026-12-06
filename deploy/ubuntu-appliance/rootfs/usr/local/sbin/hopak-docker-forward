@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Docker sets the IPv4 FORWARD chain policy to DROP in `ip filter`, which would block
+# Hopak gateway/exit forwarding unless DOCKER-USER explicitly allows hpk0 and hpk-gw0.
+# Hopak's own `inet hopak` table (at filter - 10) remains the authoritative policy filter.
+
+ensure_rule() {
+  local ipt="$1"
+  shift
+  if ! "${ipt}" -L DOCKER-USER -n >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! "${ipt}" -C DOCKER-USER "$@" >/dev/null 2>&1; then
+    "${ipt}" -I DOCKER-USER 1 "$@"
+  fi
+}
+
+for ipt in iptables ip6tables; do
+  command -v "${ipt}" >/dev/null 2>&1 || continue
+  for iface in hpk0 hpk-gw0; do
+    ensure_rule "${ipt}" -i "${iface}" -j ACCEPT
+    ensure_rule "${ipt}" -o "${iface}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  done
+done

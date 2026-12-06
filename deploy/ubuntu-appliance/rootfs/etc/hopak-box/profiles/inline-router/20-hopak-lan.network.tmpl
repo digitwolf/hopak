@@ -1,0 +1,17 @@
+[Match]
+Name=__LAN_IF__
+
+[Network]
+Address=__LAN_CIDR__
+ConfigureWithoutCarrier=yes
+IPv6SendRA=yes
+DHCPPrefixDelegation=yes
+
+[DHCPPrefixDelegation]
+UplinkInterface=__WAN_IF__
+SubnetId=0
+Announce=yes
+
+[IPv6SendRA]
+EmitDNS=yes
+DNS=_link_local

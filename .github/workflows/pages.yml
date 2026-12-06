@@ -28,10 +28,79 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
+      - name: Assemble GitHub Pages site (docs + signed /apt repository)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _site _apt_meta
+          mkdir -p _site
+          cp -a ./docs/. _site/
+          touch _site/.nojekyll
+
+          if ! git ls-remote --exit-code --heads origin apt-repo >/dev/null 2>&1; then
+            echo "Branch 'apt-repo' not found yet (no signed APT release published); deploying docs only."
+            exit 0
+          fi
+
+          git fetch --depth 1 origin apt-repo
+          mkdir -p _apt_meta _site/apt
+          git archive FETCH_HEAD | tar -x -C _apt_meta
+
+          cp -a _apt_meta/dists _site/apt/
+          cp -a _apt_meta/hopak-archive-keyring.gpg _site/apt/
+          cp -a _apt_meta/hopak-archive-keyring.asc _site/apt/
+          cp -a _apt_meta/hopak.sources _site/apt/
+          cp -a _apt_meta/index.html _site/apt/
+
+          # Rehydrate pool/*.deb from official GitHub Releases and verify SHA-256 against pool-manifest.tsv.
+          while IFS=$'\t' read -r expected_sha rel_tag fname relpath; do
+            [[ -z "${expected_sha}" || "${expected_sha}" == \#* ]] && continue
+            dest="_site/apt/${relpath}"
+            mkdir -p "$(dirname "${dest}")"
+            gh release download "${rel_tag}" --pattern "${fname}" --output "${dest}"
+            actual_sha="$(sha256sum "${dest}" | awk '{print $1}')"
+            if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+              echo "::error::SHA-256 mismatch for ${fname} from ${rel_tag}: expected ${expected_sha}, got ${actual_sha}"
+              exit 1
+            fi
+          done < _apt_meta/pool-manifest.tsv
+
+          # Cross-check every Filename/SHA256 entry in signed Packages indexes before deploying.
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          apt_root = Path("_site/apt")
+          checked = 0
+          for pkg_file in sorted(apt_root.glob("dists/*/main/binary-*/Packages")):
+              filename = None
+              sha256 = None
+              for raw in pkg_file.read_text(encoding="utf-8").splitlines() + [""]:
+                  if raw.startswith("Filename: "):
+                      filename = raw.split("Filename: ", 1)[1].strip()
+                  elif raw.startswith("SHA256: "):
+                      sha256 = raw.split("SHA256: ", 1)[1].strip()
+                  elif raw == "" and filename:
+                      deb_path = apt_root / filename
+                      if not deb_path.is_file():
+                          raise SystemExit(f"Missing deb referenced by {pkg_file}: {filename}")
+                      actual = hashlib.sha256(deb_path.read_bytes()).hexdigest()
+                      if actual != sha256:
+                          raise SystemExit(f"SHA256 mismatch for {filename}: expected {sha256}, got {actual}")
+                      checked += 1
+                      filename = None
+                      sha256 = None
+          if checked == 0:
+              raise SystemExit("No packages found in APT Packages indexes")
+          print(f"Verified {checked} package entries across APT Packages indexes.")
+          PY
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: "./docs"
+          path: "./_site"
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

@@ -1,0 +1,48 @@
+# Hopak Ubuntu Appliance — Media Server stack for GMKtec M6 (AMD Radeon 660M VA-API).
+# Manage with: `sudo hopak-appliance media up | down | logs | pull`
+
+services:
+  jellyfin:
+    image: ghcr.io/jellyfin/jellyfin:latest
+    container_name: jellyfin
+    restart: unless-stopped
+    # Pass the AMD Radeon 660M render node for VA-API hardware transcoding.
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${RENDER_GID:-992}"
+      - "${VIDEO_GID:-44}"
+    ports:
+      - "8096:8096/tcp"
+      - "7359:7359/udp"
+      - "1900:1900/udp"
+    environment:
+      - TZ=${TZ:-UTC}
+    volumes:
+      - /var/lib/jellyfin/config:/config
+      - /var/lib/jellyfin/cache:/cache
+      - /srv/media/movies:/data/movies:ro
+      - /srv/media/tv:/data/tv:ro
+      - /srv/media/music:/data/music:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8096/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Optional: uncomment to add Plex alongside or instead of Jellyfin.
+  # plex:
+  #   image: lscr.io/linuxserver/plex:latest
+  #   container_name: plex
+  #   restart: unless-stopped
+  #   network_mode: host
+  #   devices:
+  #     - /dev/dri:/dev/dri
+  #   environment:
+  #     - PUID=1000
+  #     - PGID=1000
+  #     - TZ=${TZ:-UTC}
+  #     - VERSION=docker
+  #   volumes:
+  #     - /var/lib/plex/config:/config
+  #     - /srv/media:/data:ro

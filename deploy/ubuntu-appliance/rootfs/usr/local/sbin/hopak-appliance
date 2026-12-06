@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# hopak-appliance: manage LAN vs inline-router mode, media stack, GPU VA-API, and status.
+
+STATE_DIR="/etc/hopak-box"
+MODE_FILE="${STATE_DIR}/mode"
+PROFILES_DIR="${STATE_DIR}/profiles"
+MEDIA_COMPOSE="/opt/media/compose.yaml"
+
+require_root() {
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "error: run with sudo (e.g. sudo hopak-appliance $*)" >&2
+    exit 1
+  fi
+}
+
+valid_ifname() {
+  [[ "$1" =~ ^[a-zA-Z0-9._-]{1,15}$ ]]
+}
+
+sync_media_env() {
+  local render_gid video_gid tz
+  render_gid="$(getent group render | cut -d: -f3 || echo 992)"
+  video_gid="$(getent group video | cut -d: -f3 || echo 44)"
+  tz="$(cat /etc/timezone 2>/dev/null || echo UTC)"
+  mkdir -p /opt/media /var/lib/jellyfin/config /var/lib/jellyfin/cache \
+    /srv/media/movies /srv/media/tv /srv/media/music
+  cat > /opt/media/.env <<EOF
+RENDER_GID=${render_gid}
+VIDEO_GID=${video_gid}
+TZ=${tz}
+EOF
+  chmod 0644 /opt/media/.env
+}
+
+apply_lan_mode() {
+  require_root "mode lan"
+  mkdir -p "${STATE_DIR}"
+
+  # Remove inline-router networkd units, forwarding sysctl, and dnsmasq drop-in.
+  rm -f \
+    /etc/systemd/network/10-hopak-wan.network \
+    /etc/systemd/network/20-hopak-lan.network \
+    /etc/sysctl.d/99-hopak-inline-forwarding.conf \
+    /etc/dnsmasq.d/90-hopak-inline-router.conf
+
+  install -m 0644 "${PROFILES_DIR}/lan/nftables.conf" /etc/nftables.conf
+  echo "lan" > "${MODE_FILE}"
+  sync_media_env
+
+  if [[ -d /run/systemd/system ]]; then
+    systemctl disable --now dnsmasq.service >/dev/null 2>&1 || true
+    sysctl -w net.ipv6.conf.all.forwarding=0 >/dev/null 2>&1 || true
+    nft -f /etc/nftables.conf
+    systemctl enable --now nftables.service >/dev/null 2>&1 || true
+    systemctl start hopak-docker-forward.service >/dev/null 2>&1 || true
+    echo "Applied LAN mode (behind Eero). dnsmasq disabled; inet hopak_appliance reloaded."
+  else
+    systemctl disable dnsmasq.service >/dev/null 2>&1 || true
+    systemctl enable nftables.service >/dev/null 2>&1 || true
+    echo "Staged LAN mode for next boot."
+  fi
+}
+
+apply_inline_router_mode() {
+  require_root "mode inline-router"
+  local wan_if="" lan_if="" lan_cidr="192.168.50.1/24" dhcp_start="192.168.50.50" dhcp_end="192.168.50.250"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --wan) wan_if="$2"; shift 2 ;;
+      --lan) lan_if="$2"; shift 2 ;;
+      --lan-cidr) lan_cidr="$2"; shift 2 ;;
+      --dhcp-start) dhcp_start="$2"; shift 2 ;;
+      --dhcp-end) dhcp_end="$2"; shift 2 ;;
+      *) echo "error: unknown flag: $1" >&2; exit 2 ;;
+    esac
+  done
+
+  if [[ -z "${wan_if}" || -z "${lan_if}" ]]; then
+    echo "usage: sudo hopak-appliance mode inline-router --wan <wan-if> --lan <lan-if> [--lan-cidr 192.168.50.1/24] [--dhcp-start 192.168.50.50] [--dhcp-end 192.168.50.250]" >&2
+    exit 2
+  fi
+  if [[ "${wan_if}" == "${lan_if}" ]]; then
+    echo "error: --wan and --lan must be different interfaces" >&2
+    exit 2
+  fi
+  if ! valid_ifname "${wan_if}" || ! valid_ifname "${lan_if}"; then
+    echo "error: invalid interface name" >&2
+    exit 2
+  fi
+  if [[ -d /sys/class/net ]]; then
+    [[ -d "/sys/class/net/${wan_if}" ]] || { echo "error: interface '${wan_if}' does not exist" >&2; exit 1; }
+    [[ -d "/sys/class/net/${lan_if}" ]] || { echo "error: interface '${lan_if}' does not exist" >&2; exit 1; }
+  fi
+
+  local lan_ip="${lan_cidr%%/*}"
+  mkdir -p "${STATE_DIR}" /etc/systemd/network /etc/dnsmasq.d
+
+  # Disable netplan management for the two router interfaces if present so networkd owns them cleanly.
+  if [[ -d /etc/netplan ]]; then
+    for f in /etc/netplan/*.yaml; do
+      [[ -e "$f" ]] || continue
+      mv -f "$f" "${f}.bak-lan"
+    done
+  fi
+
+  sed -e "s|__WAN_IF__|${wan_if}|g" \
+    "${PROFILES_DIR}/inline-router/10-hopak-wan.network.tmpl" \
+    > /etc/systemd/network/10-hopak-wan.network
+
+  sed -e "s|__WAN_IF__|${wan_if}|g" \
+      -e "s|__LAN_IF__|${lan_if}|g" \
+      -e "s|__LAN_CIDR__|${lan_cidr}|g" \
+    "${PROFILES_DIR}/inline-router/20-hopak-lan.network.tmpl" \
+    > /etc/systemd/network/20-hopak-lan.network
+
+  sed -e "s|__LAN_IF__|${lan_if}|g" \
+      -e "s|__LAN_IP__|${lan_ip}|g" \
+      -e "s|__DHCP_START__|${dhcp_start}|g" \
+      -e "s|__DHCP_END__|${dhcp_end}|g" \
+    "${PROFILES_DIR}/inline-router/dnsmasq.conf.tmpl" \
+    > /etc/dnsmasq.d/90-hopak-inline-router.conf
+
+  sed -e "s|__WAN_IF__|${wan_if}|g" \
+      -e "s|__LAN_IF__|${lan_if}|g" \
+    "${PROFILES_DIR}/inline-router/nftables.conf.tmpl" \
+    > /etc/nftables.conf
+
+  install -m 0644 \
+    "${PROFILES_DIR}/inline-router/99-hopak-inline-forwarding.conf" \
+    /etc/sysctl.d/99-hopak-inline-forwarding.conf
+
+  echo "inline-router (wan=${wan_if} lan=${lan_if})" > "${MODE_FILE}"
+  sync_media_env
+
+  if [[ -d /run/systemd/system ]]; then
+    sysctl --system >/dev/null
+    nft -f /etc/nftables.conf
+    systemctl enable --now systemd-networkd.service nftables.service dnsmasq.service
+    systemctl restart systemd-networkd.service dnsmasq.service
+    systemctl start hopak-docker-forward.service >/dev/null 2>&1 || true
+    echo "Applied inline-router mode: WAN=${wan_if} (DHCP+IPv6 PD), LAN=${lan_if} (${lan_cidr})."
+    echo "Remember: Xfinity gateway -> Bridge Mode, Eero -> Bridge Mode."
+  fi
+}
+
+cmd_status() {
+  echo "=== Hopak Ubuntu Appliance ==="
+  echo "Mode:   $(cat "${MODE_FILE}" 2>/dev/null || echo 'unconfigured')"
+  echo "Kernel: $(uname -r)"
+  echo ""
+  echo "=== Network Interfaces ==="
+  ip -br addr show
+  echo ""
+  echo "=== Services ==="
+  for svc in hopakd hopak-coord nftables docker dnsmasq hopak-docker-forward; do
+    printf "  %-24s %s\n" "${svc}" "$(systemctl is-active "${svc}.service" 2>/dev/null || echo inactive)"
+  done
+  echo ""
+  if command -v hopak >/dev/null 2>&1; then
+    echo "=== hopak doctor ==="
+    hopak doctor || true
+    echo ""
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    echo "=== Media Stack ==="
+    docker compose -f "${MEDIA_COMPOSE}" ps 2>/dev/null || echo "  (not started)"
+  fi
+}
+
+cmd_gpu_check() {
+  echo "=== DRI Devices ==="
+  ls -la /dev/dri 2>/dev/null || echo "No /dev/dri devices found"
+  echo ""
+  if command -v vainfo >/dev/null 2>&1; then
+    echo "=== VA-API (Radeon 660M) ==="
+    vainfo --display drm --device /dev/dri/renderD128 || true
+  else
+    echo "vainfo not installed"
+  fi
+}
+
+cmd_media() {
+  require_root "media $*"
+  sync_media_env
+  local action="${1:-ps}"
+  shift || true
+  case "${action}" in
+    up)      docker compose -f "${MEDIA_COMPOSE}" up -d "$@" ;;
+    down)    docker compose -f "${MEDIA_COMPOSE}" down "$@" ;;
+    restart) docker compose -f "${MEDIA_COMPOSE}" restart "$@" ;;
+    pull)    docker compose -f "${MEDIA_COMPOSE}" pull "$@" ;;
+    logs)    docker compose -f "${MEDIA_COMPOSE}" logs -f --tail=100 "$@" ;;
+    ps)      docker compose -f "${MEDIA_COMPOSE}" ps "$@" ;;
+    *)
+      echo "usage: sudo hopak-appliance media {up|down|restart|pull|logs|ps}" >&2
+      exit 2
+      ;;
+  esac
+}
+
+usage() {
+  cat <<'EOF'
+Usage: hopak-appliance <command> [args]
+
+Commands:
+  status                         Show mode, NICs, services, hopak doctor, and media stack
+  gpu-check                      Verify /dev/dri and VA-API hardware transcoding (Radeon 660M)
+  mode lan                       Apply LAN mode (default behind Eero; disables dnsmasq)
+  mode inline-router --wan <if> --lan <if> [--lan-cidr 192.168.50.1/24]
+                                 Switch to inline router mode (Xfinity Bridge -> M6 -> Eero Bridge)
+  media {up|down|restart|pull|logs|ps}
+                                 Manage the /opt/media Docker Compose stack (Jellyfin)
+EOF
+}
+
+case "${1:-}" in
+  status)    cmd_status ;;
+  gpu-check) cmd_gpu_check ;;
+  mode)
+    sub="${2:-}"
+    shift 2 || true
+    case "${sub}" in
+      lan)           apply_lan_mode "$@" ;;
+      inline-router) apply_inline_router_mode "$@" ;;
+      *)             usage >&2; exit 2 ;;
+    esac
+    ;;
+  media)
+    shift
+    cmd_media "$@"
+    ;;
+  -h|--help|"") usage ;;
+  *) echo "error: unknown command: $1" >&2; usage >&2; exit 2 ;;
+esac

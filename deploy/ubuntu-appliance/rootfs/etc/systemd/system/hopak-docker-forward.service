@@ -1,0 +1,12 @@
+[Unit]
+Description=Allow Hopak mesh and gateway interfaces through Docker DOCKER-USER chain
+After=docker.service nftables.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/hopak-docker-forward
+
+[Install]
+WantedBy=multi-user.target

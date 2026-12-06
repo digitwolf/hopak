@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodically check for Hopak APT repository until configured
+ConditionPathExists=!/etc/apt/sources.list.d/hopak.sources
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=6h
+Persistent=true
+Unit=hopak-apt-bootstrap.service
+
+[Install]
+WantedBy=timers.target

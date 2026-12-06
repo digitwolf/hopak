@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Render Ubuntu 26.04 Subiquity autoinstall user-data and meta-data from an env file."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+import yaml
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError(f"Malformed line in {path}: {raw_line!r}")
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        env[key] = val
+    return env
+
+
+def validate_config(cfg: dict[str, str]) -> None:
+    hostname = cfg.get("APPLIANCE_HOSTNAME", "")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", hostname):
+        raise ValueError(f"Invalid APPLIANCE_HOSTNAME: {hostname!r}")
+
+    username = cfg.get("ADMIN_USER", "")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username):
+        raise ValueError(f"Invalid ADMIN_USER: {username!r}")
+
+    pubkey = cfg.get("ADMIN_SSH_PUBKEY", "")
+    if not pubkey or "REPLACE_WITH_YOUR_PUBLIC_KEY" in pubkey:
+        raise ValueError(
+            "ADMIN_SSH_PUBKEY is unset or still contains the placeholder. "
+            "Set your real SSH public key in deploy/ubuntu-appliance/local.env."
+        )
+    if not pubkey.startswith(("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-", "sk-ssh-")):
+        raise ValueError(f"ADMIN_SSH_PUBKEY does not look like a valid OpenSSH public key: {pubkey[:32]!r}")
+
+    tz = cfg.get("APPLIANCE_TIMEZONE", "UTC")
+    if not re.fullmatch(r"[A-Za-z0-9_/+.-]+", tz):
+        raise ValueError(f"Invalid APPLIANCE_TIMEZONE: {tz!r}")
+
+
+def build_autoinstall(cfg: dict[str, str]) -> dict:
+    hostname = cfg["APPLIANCE_HOSTNAME"]
+    username = cfg["ADMIN_USER"]
+    pubkey = cfg["ADMIN_SSH_PUBKEY"]
+    password_hash = cfg.get("ADMIN_PASSWORD_HASH") or "!"
+    tz = cfg.get("APPLIANCE_TIMEZONE", "UTC")
+    storage_interactive = cfg.get("STORAGE_INTERACTIVE", "false").lower() == "true"
+    passwordless_sudo = cfg.get("PASSWORDLESS_SUDO", "true").lower() == "true"
+
+    late_commands: list[str] = [
+        # 1. Install Hopak .deb built against Ubuntu 26.04 glibc.
+        "cp /cdrom/hopak/hopak-latest_amd64.deb /target/tmp/hopak.deb",
+        "curtin in-target --target=/target -- apt-get install -y /tmp/hopak.deb",
+        "rm -f /target/tmp/hopak.deb",
+        # 2. Overlay appliance configs, firewall profiles, media stack, and CLI.
+        "cp -a /cdrom/hopak/rootfs/. /target/",
+        "chmod 0755 /target/usr/local/sbin/hopak-appliance /target/usr/local/sbin/hopak-docker-forward",
+        # 3. Grant admin user Docker, Hopak admin, and Radeon 660M GPU VA-API group access.
+        f"curtin in-target --target=/target -- usermod -aG docker,hopak-admin,render,video {username}",
+        # 4. Disable UFW so pure nftables (`inet hopak` + `inet hopak_appliance`) is authoritative.
+        "curtin in-target --target=/target -- systemctl disable ufw.service || true",
+        "curtin in-target --target=/target -- systemctl mask ufw.service || true",
+        # 5. Enable core services (dnsmasq stays disabled in default LAN mode behind Eero).
+        "curtin in-target --target=/target -- systemctl enable "
+        "systemd-resolved.service nftables.service docker.service "
+        "hopakd.service hopak-coord.service hopak-docker-forward.service unattended-upgrades.service",
+        # 6. Apply default LAN mode (stages nftables, disables dnsmasq, writes /opt/media/.env).
+        "curtin in-target --target=/target -- /usr/local/sbin/hopak-appliance mode lan",
+        # 7. Ensure admin user owns /srv/media for easy SFTP/rsync media uploads.
+        f"curtin in-target --target=/target -- chown -R {username}:{username} /srv/media",
+    ]
+
+    if passwordless_sudo:
+        late_commands.append(
+            f"printf '%s ALL=(ALL) NOPASSWD:ALL\\n' '{username}' > /target/etc/sudoers.d/90-hopak-admin && "
+            "chmod 0440 /target/etc/sudoers.d/90-hopak-admin"
+        )
+
+    autoinstall: dict = {
+        "version": 1,
+        "source": {
+            "id": "ubuntu-server-minimized",
+            "search_drivers": False,
+        },
+        "locale": "en_US.UTF-8",
+        "timezone": tz,
+        "keyboard": {
+            "layout": "us",
+        },
+        "network": {
+            "version": 2,
+            "ethernets": {
+                "all-en": {
+                    "match": {"name": "en*"},
+                    "dhcp4": True,
+                    "dhcp6": True,
+                    "optional": True,
+                }
+            },
+        },
+        "identity": {
+            "hostname": hostname,
+            "username": username,
+            "password": password_hash,
+        },
+        "ssh": {
+            "install-server": True,
+            "allow-pw": False,
+            "authorized-keys": [pubkey],
+        },
+        "updates": "security",
+        "packages": [
+            # Hopak & networking
+            "nftables",
+            "wireguard-tools",
+            "iproute2",
+            "ethtool",
+            "systemd-resolved",
+            "dnsmasq",
+            "tcpdump",
+            "conntrack",
+            # Media & containers (Radeon 660M VA-API + Docker)
+            "docker.io",
+            "docker-compose-v2",
+            "mesa-va-drivers",
+            "vainfo",
+            "libva-drm2",
+            "amd64-microcode",
+            "linux-firmware",
+            # Ops & diagnostics
+            "unattended-upgrades",
+            "apt-listchanges",
+            "ca-certificates",
+            "curl",
+            "jq",
+            "htop",
+            "tmux",
+        ],
+        "late-commands": late_commands,
+        "shutdown": "reboot",
+    }
+
+    if storage_interactive:
+        autoinstall["interactive-sections"] = ["storage"]
+    else:
+        autoinstall["storage"] = {
+            "layout": {
+                "name": "direct",
+                "match": {
+                    "size": "largest",
+                },
+            }
+        }
+
+    return {"autoinstall": autoinstall}
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print(f"Usage: {sys.argv[0]} <local.env> <output-nocloud-dir>", file=sys.stderr)
+        return 2
+
+    env_path = Path(sys.argv[1])
+    out_dir = Path(sys.argv[2])
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = parse_env_file(env_path)
+    validate_config(cfg)
+
+    doc = build_autoinstall(cfg)
+    user_data = "#cloud-config\n" + yaml.safe_dump(doc, sort_keys=False, width=120)
+    (out_dir / "user-data").write_text(user_data, encoding="utf-8")
+
+    meta_data = f"instance-id: hopak-appliance-{cfg['APPLIANCE_HOSTNAME']}\nlocal-hostname: {cfg['APPLIANCE_HOSTNAME']}\n"
+    (out_dir / "meta-data").write_text(meta_data, encoding="utf-8")
+
+    print(f"Rendered autoinstall seed into {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

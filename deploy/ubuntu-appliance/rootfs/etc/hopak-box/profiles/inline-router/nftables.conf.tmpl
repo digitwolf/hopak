@@ -1,0 +1,69 @@
+#!/usr/sbin/nft -f
+# Hopak Ubuntu Appliance — Inline Router Mode firewall (Xfinity Bridge -> M6 -> Eero Bridge).
+#
+# Scoped strictly to `table inet hopak_appliance`: NEVER calls `flush ruleset`.
+# Placeholders __WAN_IF__ and __LAN_IF__ are rendered by `hopak-appliance mode inline-router`.
+
+table inet hopak_appliance
+flush table inet hopak_appliance
+
+table inet hopak_appliance {
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iifname "lo" accept
+
+        # Hopak's `inet hopak` (priority filter - 10) is authoritative for mesh/spoke traffic.
+        iifname { "hpk0", "hpk-gw0" } accept
+
+        # Accept Hopak outer UDP tunnel ports BEFORE `ct state invalid drop` (`notrack` safe).
+        udp dport 51820-51823 accept
+
+        ct state established,related accept
+        ct state invalid drop
+
+        # ICMP / ICMPv6 (NDP, PMTUD, rate-limited echo on WAN).
+        icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+        icmp type echo-request limit rate 10/second accept
+        icmpv6 type {
+            destination-unreachable, packet-too-big, time-exceeded, parameter-problem,
+            nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert
+        } accept
+        icmpv6 type echo-request limit rate 10/second accept
+
+        # DHCPv6 client on WAN (for Xfinity IPv6 Prefix Delegation).
+        iifname "__WAN_IF__" udp dport 546 accept
+
+        # LAN-only management, router, and media services — never exposed to WAN.
+        iifname "__LAN_IF__" tcp dport { 22, 53, 8096 } accept
+        iifname "__LAN_IF__" udp dport { 53, 67, 1900, 7359 } accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        # Hopak's `inet hopak` / `inet hopak-exit` enforce mesh and exit-spoke policy.
+        iifname { "hpk0", "hpk-gw0" } accept
+        oifname { "hpk0", "hpk-gw0" } ct state established,related accept
+
+        ct state established,related accept
+        ct state invalid drop
+
+        # Clamp TCP MSS on WAN egress to prevent path MTU blackholes.
+        oifname "__WAN_IF__" tcp flags syn tcp option maxseg size set rt mtu
+
+        # LAN and local Docker bridges may initiate outbound connections to WAN.
+        iifname "__LAN_IF__" oifname "__WAN_IF__" accept
+        iifname { "docker0", "br-*" } oifname "__WAN_IF__" accept
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+
+        iifname "__LAN_IF__" oifname "__WAN_IF__" masquerade
+    }
+}

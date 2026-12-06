@@ -1,0 +1,9 @@
+[Unit]
+Description=Configure Hopak signed APT repository once published
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/etc/apt/sources.list.d/hopak.sources
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hopak-appliance apt bootstrap
