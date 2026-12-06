@@ -94,6 +94,18 @@ EOF
     -f "${SCRIPT_DIR}/docker/Dockerfile.iso" \
     "${SCRIPT_DIR}/docker"
 
+  EXTRA_DOCKER_ARGS=()
+  if [[ -n "${HOPAK_APT_KEYRING:-}" ]]; then
+    if [[ ! -f "${HOPAK_APT_KEYRING}" ]]; then
+      echo "error: HOPAK_APT_KEYRING file not found: ${HOPAK_APT_KEYRING}" >&2
+      exit 1
+    fi
+    EXTRA_DOCKER_ARGS+=(
+      -e "APT_KEYRING_OVERRIDE=/config/hopak-archive-keyring.gpg"
+      -v "$(realpath "${HOPAK_APT_KEYRING}"):/config/hopak-archive-keyring.gpg:ro"
+    )
+  fi
+
   docker run --rm \
     -e "BASE_ISO=/cache/${BASE_ISO_NAME}" \
     -e "ENV_FILE=/config/local.env" \
@@ -101,6 +113,7 @@ EOF
     -v "${CACHE_DIR}:/cache:ro" \
     -v "${OUT_DIR}:/out" \
     -v "$(realpath "${ENV_FILE}"):/config/local.env:ro" \
+    "${EXTRA_DOCKER_ARGS[@]}" \
     hopak-ubuntu2604-iso-builder \
     bash /src/deploy/ubuntu-appliance/scripts/build-iso.sh
 

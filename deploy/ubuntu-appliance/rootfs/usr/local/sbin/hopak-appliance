@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# hopak-appliance: manage LAN vs inline-router mode, media stack, GPU VA-API, and status.
+# hopak-appliance: manage LAN vs inline-router mode, APT repo updates, media stack, GPU VA-API, and status.
 
 STATE_DIR="/etc/hopak-box"
 MODE_FILE="${STATE_DIR}/mode"
+APT_ENV_FILE="${STATE_DIR}/apt-repo.env"
 PROFILES_DIR="${STATE_DIR}/profiles"
 MEDIA_COMPOSE="/opt/media/compose.yaml"
+DEFAULT_APT_REPO_URL="https://digitwolf.github.io/hopak/apt"
+APT_KEYRING_PATH="/usr/share/keyrings/hopak-archive-keyring.gpg"
+APT_SOURCES_PATH="/etc/apt/sources.list.d/hopak.sources"
 
 require_root() {
   if [[ "${EUID}" -ne 0 ]]; then
@@ -17,6 +21,16 @@ require_root() {
 
 valid_ifname() {
   [[ "$1" =~ ^[a-zA-Z0-9._-]{1,15}$ ]]
+}
+
+load_apt_repo_url() {
+  local url="${DEFAULT_APT_REPO_URL}"
+  if [[ -f "${APT_ENV_FILE}" ]]; then
+    # shellcheck disable=SC1090
+    source "${APT_ENV_FILE}"
+    url="${HOPAK_APT_REPO_URL:-${DEFAULT_APT_REPO_URL}}"
+  fi
+  printf '%s' "${url%/}"
 }
 
 sync_media_env() {
@@ -146,17 +160,163 @@ apply_inline_router_mode() {
   fi
 }
 
+apt_setup_internal() {
+  local mode="$1"
+  shift
+  local repo_url
+  repo_url="$(load_apt_repo_url)"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --repo-url) repo_url="${2%/}"; shift 2 ;;
+      *) echo "error: unknown flag: $1" >&2; exit 2 ;;
+    esac
+  done
+
+  if [[ ! "${repo_url}" =~ ^(https?|file):// ]]; then
+    echo "error: invalid APT repository URL: ${repo_url}" >&2
+    exit 2
+  fi
+
+  local tmp
+  tmp="$(mktemp -d)"
+  trap "rm -rf -- '${tmp}'; trap - RETURN" RETURN
+
+  if ! curl -fsSL --connect-timeout 10 --max-time 30 \
+      "${repo_url}/hopak-archive-keyring.gpg" -o "${tmp}/hopak-archive-keyring.gpg"; then
+    if [[ "${mode}" == "bootstrap" ]]; then
+      echo "Hopak APT repository at ${repo_url} is not yet reachable; will retry on next timer tick."
+      return 0
+    fi
+    echo "error: failed to fetch ${repo_url}/hopak-archive-keyring.gpg" >&2
+    return 1
+  fi
+
+  if ! curl -fsSL --connect-timeout 10 --max-time 30 \
+      "${repo_url}/hopak.sources" -o "${tmp}/hopak.sources"; then
+    if [[ "${mode}" == "bootstrap" ]]; then
+      echo "Hopak APT sources file at ${repo_url}/hopak.sources is not yet reachable; will retry."
+      return 0
+    fi
+    echo "error: failed to fetch ${repo_url}/hopak.sources" >&2
+    return 1
+  fi
+
+  # Verify the downloaded keyring is a valid OpenPGP key before trusting it.
+  if command -v gpg >/dev/null 2>&1; then
+    if ! gpg --batch --show-keys --with-colons "${tmp}/hopak-archive-keyring.gpg" 2>/dev/null | grep -q '^pub:'; then
+      echo "error: downloaded file from ${repo_url}/hopak-archive-keyring.gpg is not a valid OpenPGP keyring" >&2
+      return 1
+    fi
+  fi
+
+  # Sanity-check the DEB822 .sources file points to Signed-By our keyring.
+  if ! grep -q "^Signed-By: ${APT_KEYRING_PATH}$" "${tmp}/hopak.sources"; then
+    cat > "${tmp}/hopak.sources" <<EOF
+Types: deb
+URIs: ${repo_url}
+Suites: stable
+Components: main
+Signed-By: ${APT_KEYRING_PATH}
+EOF
+  fi
+
+  install -d -m 0755 /usr/share/keyrings /etc/apt/sources.list.d "${STATE_DIR}"
+  install -m 0644 "${tmp}/hopak-archive-keyring.gpg" "${APT_KEYRING_PATH}"
+  install -m 0644 "${tmp}/hopak.sources" "${APT_SOURCES_PATH}"
+  printf 'HOPAK_APT_REPO_URL="%s"\n' "${repo_url}" > "${APT_ENV_FILE}"
+  chmod 0644 "${APT_ENV_FILE}"
+
+  apt-get update -o Dir::Etc::sourcelist="sources.list.d/hopak.sources" \
+    -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"
+
+  if [[ -d /run/systemd/system ]]; then
+    systemctl disable --now hopak-apt-bootstrap.timer >/dev/null 2>&1 || true
+    # Keep hopak-update.timer disabled so unattended-upgrades owns dpkg locks without races.
+    systemctl disable --now hopak-update.timer >/dev/null 2>&1 || true
+  fi
+
+  echo "Configured Hopak signed APT repository (${repo_url})."
+}
+
+cmd_apt() {
+  local action="${1:-check}"
+  shift || true
+  case "${action}" in
+    setup)
+      require_root "apt setup"
+      apt_setup_internal "manual" "$@"
+      ;;
+    bootstrap)
+      require_root "apt bootstrap"
+      if [[ -f "${APT_SOURCES_PATH}" && -f "${APT_KEYRING_PATH}" ]]; then
+        exit 0
+      fi
+      apt_setup_internal "bootstrap" "$@"
+      ;;
+    upgrade)
+      require_root "apt upgrade"
+      if [[ ! -f "${APT_SOURCES_PATH}" ]]; then
+        apt_setup_internal "manual" "$@"
+      fi
+      apt-get update
+      apt-get install --only-upgrade -y hopak
+      ;;
+    check)
+      echo "=== Hopak APT Repository ==="
+      echo "Configured URL: $(load_apt_repo_url)"
+      if [[ -f "${APT_SOURCES_PATH}" && -f "${APT_KEYRING_PATH}" ]]; then
+        echo "APT source:     enabled (${APT_SOURCES_PATH})"
+        if command -v gpg >/dev/null 2>&1; then
+          local fpr
+          fpr="$(gpg --batch --show-keys --with-colons "${APT_KEYRING_PATH}" 2>/dev/null | awk -F: '$1=="fpr"{print $10; exit}')"
+          echo "Signing key:    ${fpr:-unknown}"
+        fi
+      else
+        echo "APT source:     pending (awaiting first published release; run 'sudo hopak-appliance apt setup' once live)"
+      fi
+      echo ""
+      echo "=== Package Policy ==="
+      apt-cache policy hopak || true
+      echo ""
+      echo "=== Unattended-Upgrades Config ==="
+      if [[ -f /etc/apt/apt.conf.d/52-hopak-unattended-upgrades ]]; then
+        echo "52-hopak-unattended-upgrades: present"
+      else
+        echo "52-hopak-unattended-upgrades: MISSING"
+      fi
+      if [[ "${EUID}" -eq 0 ]] && command -v unattended-upgrade >/dev/null 2>&1; then
+        echo ""
+        echo "=== unattended-upgrade dry-run ==="
+        unattended-upgrade --dry-run --debug 2>&1 | grep -E "Hopak|hopak|Allowed origins|Checking:|Packages that will be upgraded|No packages found" || true
+      fi
+      ;;
+    *)
+      echo "usage: hopak-appliance apt {setup [--repo-url <url>]|check|upgrade}" >&2
+      exit 2
+      ;;
+  esac
+}
+
 cmd_status() {
+  local hopak_ver
+  hopak_ver="$(dpkg-query -W -f='${Version}' hopak 2>/dev/null || echo 'not installed')"
   echo "=== Hopak Ubuntu Appliance ==="
-  echo "Mode:   $(cat "${MODE_FILE}" 2>/dev/null || echo 'unconfigured')"
-  echo "Kernel: $(uname -r)"
+  echo "Mode:      $(cat "${MODE_FILE}" 2>/dev/null || echo 'unconfigured')"
+  echo "Kernel:    $(uname -r)"
+  echo "Hopak pkg: ${hopak_ver}"
+  if [[ -f "${APT_SOURCES_PATH}" && -f "${APT_KEYRING_PATH}" ]]; then
+    echo "APT repo:  configured ($(load_apt_repo_url))"
+  else
+    echo "APT repo:  pending bootstrap ($(load_apt_repo_url))"
+  fi
   echo ""
   echo "=== Network Interfaces ==="
   ip -br addr show
   echo ""
-  echo "=== Services ==="
-  for svc in hopakd hopak-coord nftables docker dnsmasq hopak-docker-forward; do
-    printf "  %-24s %s\n" "${svc}" "$(systemctl is-active "${svc}.service" 2>/dev/null || echo inactive)"
+  echo "=== Services & Timers ==="
+  for svc in hopakd.service hopak-coord.service nftables.service docker.service dnsmasq.service hopak-docker-forward.service apt-daily-upgrade.timer hopak-apt-bootstrap.timer; do
+    printf "  %-30s %s\n" "${svc}" "$(systemctl is-active "${svc}" 2>/dev/null || echo inactive)"
   done
   echo ""
   if command -v hopak >/dev/null 2>&1; then
@@ -206,8 +366,9 @@ usage() {
 Usage: hopak-appliance <command> [args]
 
 Commands:
-  status                         Show mode, NICs, services, hopak doctor, and media stack
+  status                         Show mode, Hopak version, APT status, NICs, services, and media stack
   gpu-check                      Verify /dev/dri and VA-API hardware transcoding (Radeon 660M)
+  apt {setup|check|upgrade}      Configure, verify, or trigger Hopak updates from the signed APT repo
   mode lan                       Apply LAN mode (default behind Eero; disables dnsmasq)
   mode inline-router --wan <if> --lan <if> [--lan-cidr 192.168.50.1/24]
                                  Switch to inline router mode (Xfinity Bridge -> M6 -> Eero Bridge)
@@ -219,6 +380,10 @@ EOF
 case "${1:-}" in
   status)    cmd_status ;;
   gpu-check) cmd_gpu_check ;;
+  apt)
+    shift
+    cmd_apt "$@"
+    ;;
   mode)
     sub="${2:-}"
     shift 2 || true

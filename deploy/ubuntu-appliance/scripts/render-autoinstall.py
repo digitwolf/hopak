@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-import os
 import re
 import sys
 from pathlib import Path
 import yaml
+
+DEFAULT_APT_REPO_URL = "https://digitwolf.github.io/hopak/apt"
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -49,6 +50,10 @@ def validate_config(cfg: dict[str, str]) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_/+.-]+", tz):
         raise ValueError(f"Invalid APPLIANCE_TIMEZONE: {tz!r}")
 
+    apt_url = cfg.get("HOPAK_APT_REPO_URL", DEFAULT_APT_REPO_URL).rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", apt_url):
+        raise ValueError(f"Invalid HOPAK_APT_REPO_URL: {apt_url!r}")
+
 
 def build_autoinstall(cfg: dict[str, str]) -> dict:
     hostname = cfg["APPLIANCE_HOSTNAME"]
@@ -56,29 +61,46 @@ def build_autoinstall(cfg: dict[str, str]) -> dict:
     pubkey = cfg["ADMIN_SSH_PUBKEY"]
     password_hash = cfg.get("ADMIN_PASSWORD_HASH") or "!"
     tz = cfg.get("APPLIANCE_TIMEZONE", "UTC")
+    apt_repo_url = cfg.get("HOPAK_APT_REPO_URL", DEFAULT_APT_REPO_URL).rstrip("/")
     storage_interactive = cfg.get("STORAGE_INTERACTIVE", "false").lower() == "true"
     passwordless_sudo = cfg.get("PASSWORDLESS_SUDO", "true").lower() == "true"
 
     late_commands: list[str] = [
-        # 1. Install Hopak .deb built against Ubuntu 26.04 glibc.
+        # 1. Install Hopak .deb built against Ubuntu 26.04 glibc (also installs 52-hopak-unattended-upgrades).
         "cp /cdrom/hopak/hopak-latest_amd64.deb /target/tmp/hopak.deb",
         "curtin in-target --target=/target -- apt-get install -y /tmp/hopak.deb",
         "rm -f /target/tmp/hopak.deb",
-        # 2. Overlay appliance configs, firewall profiles, media stack, and CLI.
+        # 2. Overlay appliance configs, firewall profiles, media stack, APT bootstrap timer, and CLI.
         "cp -a /cdrom/hopak/rootfs/. /target/",
         "chmod 0755 /target/usr/local/sbin/hopak-appliance /target/usr/local/sbin/hopak-docker-forward",
-        # 3. Grant admin user Docker, Hopak admin, and Radeon 660M GPU VA-API group access.
+        # 3. Record configured Hopak APT repository URL and install baked keyring/sources if present on ISO.
+        f"mkdir -p /target/etc/hopak-box && printf 'HOPAK_APT_REPO_URL=\"%s\"\\n' '{apt_repo_url}' > /target/etc/hopak-box/apt-repo.env",
+        (
+            "if [ -f /cdrom/hopak/apt/hopak-archive-keyring.gpg ] && [ -f /cdrom/hopak/apt/hopak.sources ]; then "
+            "install -d -m 0755 /target/usr/share/keyrings /target/etc/apt/sources.list.d && "
+            "install -m 0644 /cdrom/hopak/apt/hopak-archive-keyring.gpg /target/usr/share/keyrings/hopak-archive-keyring.gpg && "
+            "install -m 0644 /cdrom/hopak/apt/hopak.sources /target/etc/apt/sources.list.d/hopak.sources && "
+            "curtin in-target --target=/target -- apt-get update && "
+            "curtin in-target --target=/target -- apt-get install --only-upgrade -y hopak || true; "
+            "else "
+            "curtin in-target --target=/target -- systemctl enable hopak-apt-bootstrap.timer; "
+            "fi"
+        ),
+        # 4. Grant admin user Docker, Hopak admin, and Radeon 660M GPU VA-API group access.
         f"curtin in-target --target=/target -- usermod -aG docker,hopak-admin,render,video {username}",
-        # 4. Disable UFW so pure nftables (`inet hopak` + `inet hopak_appliance`) is authoritative.
+        # 5. Disable UFW so pure nftables (`inet hopak` + `inet hopak_appliance`) is authoritative.
         "curtin in-target --target=/target -- systemctl disable ufw.service || true",
         "curtin in-target --target=/target -- systemctl mask ufw.service || true",
-        # 5. Enable core services (dnsmasq stays disabled in default LAN mode behind Eero).
+        # 6. Keep hopak-update.timer disabled so APT + unattended-upgrades owns updates without dpkg lock races.
+        "curtin in-target --target=/target -- systemctl disable hopak-update.timer || true",
+        # 7. Enable core services and daily APT unattended-upgrades timers (dnsmasq stays disabled in LAN mode).
         "curtin in-target --target=/target -- systemctl enable "
         "systemd-resolved.service nftables.service docker.service "
-        "hopakd.service hopak-coord.service hopak-docker-forward.service unattended-upgrades.service",
-        # 6. Apply default LAN mode (stages nftables, disables dnsmasq, writes /opt/media/.env).
+        "hopakd.service hopak-coord.service hopak-docker-forward.service "
+        "unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer",
+        # 8. Apply default LAN mode (stages nftables, disables dnsmasq, writes /opt/media/.env).
         "curtin in-target --target=/target -- /usr/local/sbin/hopak-appliance mode lan",
-        # 7. Ensure admin user owns /srv/media for easy SFTP/rsync media uploads.
+        # 9. Ensure admin user owns /srv/media for easy SFTP/rsync media uploads.
         f"curtin in-target --target=/target -- chown -R {username}:{username} /srv/media",
     ]
 
@@ -139,7 +161,8 @@ def build_autoinstall(cfg: dict[str, str]) -> dict:
             "libva-drm2",
             "amd64-microcode",
             "linux-firmware",
-            # Ops & diagnostics
+            # Ops, APT verification & diagnostics
+            "gnupg",
             "unattended-upgrades",
             "apt-listchanges",
             "ca-certificates",

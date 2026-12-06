@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Executed inside the Ubuntu 26.04 iso-builder container.
-# Embeds autoinstall seed, Hopak .deb, and appliance rootfs into an official Ubuntu 26.04 Server ISO,
-# preserving its exact hybrid UEFI/BIOS boot metadata via `xorriso -boot_image any replay`.
+# Embeds autoinstall seed, Hopak .deb, Hopak APT keyring/sources (when available), and appliance rootfs
+# into an official Ubuntu 26.04 Server ISO, preserving hybrid UEFI/BIOS boot metadata via xorriso.
 
 BASE_ISO="${BASE_ISO:-/cache/ubuntu-26.04.1-live-server-amd64.iso}"
 ENV_FILE="${ENV_FILE:-/config/local.env}"
@@ -11,6 +11,7 @@ DEB_FILE="${DEB_FILE:-/out/hopak-latest_amd64.deb}"
 ROOTFS_DIR="${ROOTFS_DIR:-/src/deploy/ubuntu-appliance/rootfs}"
 RENDER_SCRIPT="${RENDER_SCRIPT:-/src/deploy/ubuntu-appliance/scripts/render-autoinstall.py}"
 OUT_ISO="${OUT_ISO:-/out/hopak-ubuntu-26.04-m6-amd64.iso}"
+APT_KEYRING_OVERRIDE="${APT_KEYRING_OVERRIDE:-}"
 
 for req in "${BASE_ISO}" "${ENV_FILE}" "${DEB_FILE}"; do
   if [[ ! -f "${req}" ]]; then
@@ -19,13 +20,45 @@ for req in "${BASE_ISO}" "${ENV_FILE}" "${DEB_FILE}"; do
   fi
 done
 
+# shellcheck disable=SC1090
+source "${ENV_FILE}"
+HOPAK_APT_REPO_URL="${HOPAK_APT_REPO_URL:-https://digitwolf.github.io/hopak/apt}"
+HOPAK_APT_REPO_URL="${HOPAK_APT_REPO_URL%/}"
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
-mkdir -p "${WORK}/nocloud" "${WORK}/hopak" "${WORK}/grub"
+mkdir -p "${WORK}/nocloud" "${WORK}/hopak/apt" "${WORK}/grub"
 
 echo "==> Rendering Subiquity autoinstall seed..."
 python3 "${RENDER_SCRIPT}" "${ENV_FILE}" "${WORK}/nocloud"
+
+echo "==> Staging Hopak APT repository metadata (${HOPAK_APT_REPO_URL})..."
+if [[ -n "${APT_KEYRING_OVERRIDE}" && -f "${APT_KEYRING_OVERRIDE}" ]]; then
+  if ! gpg --batch --show-keys --with-colons "${APT_KEYRING_OVERRIDE}" 2>/dev/null | grep -q '^pub:'; then
+    echo "error: HOPAK_APT_KEYRING (${APT_KEYRING_OVERRIDE}) is not a valid OpenPGP keyring" >&2
+    exit 1
+  fi
+  install -m 0644 "${APT_KEYRING_OVERRIDE}" "${WORK}/hopak/apt/hopak-archive-keyring.gpg"
+  cat > "${WORK}/hopak/apt/hopak.sources" <<EOF
+Types: deb
+URIs: ${HOPAK_APT_REPO_URL}
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/hopak-archive-keyring.gpg
+EOF
+  echo "    Embedded local APT keyring + hopak.sources for ${HOPAK_APT_REPO_URL}."
+elif curl -fsSL --connect-timeout 10 --max-time 30 \
+    "${HOPAK_APT_REPO_URL}/hopak-archive-keyring.gpg" -o "${WORK}/hopak/apt/hopak-archive-keyring.gpg" \
+  && curl -fsSL --connect-timeout 10 --max-time 30 \
+    "${HOPAK_APT_REPO_URL}/hopak.sources" -o "${WORK}/hopak/apt/hopak.sources" \
+  && gpg --batch --show-keys --with-colons "${WORK}/hopak/apt/hopak-archive-keyring.gpg" 2>/dev/null | grep -q '^pub:'; then
+  echo "    Fetched and verified live APT keyring + hopak.sources from ${HOPAK_APT_REPO_URL}."
+else
+  rm -f "${WORK}/hopak/apt/hopak-archive-keyring.gpg" "${WORK}/hopak/apt/hopak.sources"
+  echo "    Note: ${HOPAK_APT_REPO_URL} is not yet published; appliance will enable hopak-apt-bootstrap.timer"
+  echo "          to auto-enroll once the first signed vX.Y.Z release goes live."
+fi
 
 echo "==> Extracting /boot/grub/grub.cfg from base ISO..."
 xorriso -osirrox on -indev "${BASE_ISO}" \
