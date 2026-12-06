@@ -312,7 +312,8 @@ fn a_spoke_never_reaches_the_dns_or_agent_ports_of_a_node_and_the_failure_names_
     // From a node, agent ports remain open to rules while DNS port 53 is implicitly closed mesh-wide
     // (CRYPTO-15), and a deny entry is judged past the closed ports.
     let tests = concat!(
-        "\n[[test]]\nsrc = \"laptop\"\nallow = [\"hub:tcp/8767\", \"box2:udp/53\"]\ndeny = [\"box2:tcp/53\"]\n",
+        "\n[[test]]\nsrc = \"laptop\"\n",
+        "allow = [\"hub:tcp/8767\", \"box2:udp/53\"]\ndeny = [\"box2:tcp/53\"]\n",
         "\n[[test]]\nsrc = \"phone-stock\"\ndeny = [\"box2:udp/50-60\"]\n",
     );
     assert_eq!(

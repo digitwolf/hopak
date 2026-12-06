@@ -683,3 +683,103 @@ fn crl_blocks_revoked_newcomer_identity_and_wg_keys_during_enrolment() {
         })
     ));
 }
+
+#[test]
+fn legacy_cap_below_4_emits_rotation_alarm_and_schedules_key_expiry() {
+    let mut state = started_state();
+    // Legacy cap=3 record omits `key_issued_at` (0); lifecycle uses `issued_at` instead of immortality.
+    let mut legacy = record_message(BOX, T0);
+    legacy.cap = 3;
+    legacy.issued_at = T0;
+    legacy.not_after = T0 + 90 * DAY;
+    legacy.key_issued_at = 0;
+    let rec = signed_record(identity(BOX), &legacy);
+    assert!(state.apply_record(rec).unwrap().is_changed());
+
+    let rot_due = T0 + KEY_ROTATION_SECS;
+    let key_exp = T0 + KEY_MAX_LIFETIME_SECS;
+    assert_eq!(
+        state.record(node(BOX)).unwrap().object().key_rotation_due_at(),
+        Some(at(rot_due))
+    );
+    assert_eq!(
+        state.record(node(BOX)).unwrap().object().key_expires_at(),
+        Some(at(key_exp))
+    );
+
+    // At 90 days, legacy record emits Alarm::KeyRotationDue and schedules next_expiry at 360 days.
+    let alarms: Vec<Alarm> = state.key_rotation_due(at(rot_due)).collect();
+    assert_eq!(
+        alarms,
+        vec![Alarm::KeyRotationDue {
+            node: node(BOX),
+            key_issued_at: at(T0),
+            expires_at: at(key_exp),
+        }]
+    );
+    assert_eq!(state.next_expiry(at(T0 + 90 * DAY)), Some(at(key_exp)));
+    assert_eq!(state.next_expiry(at(key_exp)), None);
+    assert_eq!(
+        state.peer_standing(node(NAS), node(BOX), at(key_exp)),
+        PeerStanding::Dropped(PeerDrop::KeyExpired)
+    );
+}
+
+#[test]
+fn crl_revoked_witness_rejected_and_excluded_from_freshness_quorum() {
+    use common::signed_statement;
+    use hopak_trust::{FreshnessRejection, FreshnessVerdict};
+
+    let mut state = started_state();
+    let roster_hash = state.hash().unwrap();
+    let vouched = T0 + 10 * DAY;
+    let make_stmt = |time: u64| signed_statement(identity(NAS), 1, roster_hash, time);
+
+    // Before revocation, NAS's witness statement keeps the roster fresh past T0 + 14 days.
+    assert!(
+        state
+            .apply_freshness_at(make_stmt(vouched), at(vouched))
+            .unwrap()
+            .is_changed()
+    );
+    let after_roster_ttl = T0 + 15 * DAY;
+    assert_eq!(
+        state.freshness(at(after_roster_ttl)).unwrap().verdict,
+        FreshnessVerdict::Fresh
+    );
+    assert_eq!(state.freshness(at(after_roster_ttl)).unwrap().witnesses, 1);
+
+    // Revoke NAS's identity key via CRL #1 -> existing statement no longer counts toward quorum.
+    let crl = sign_crl(
+        0,
+        1,
+        vouched + 1,
+        vec![wire::RevocationEntry {
+            target_kind: u32::from(RevocationTargetKind::SigKeyId),
+            target: identity(NAS).public_key().key_id().as_bytes().to_vec(),
+            revoked_at: vouched + 1,
+            reason: u32::from(RevocationReason::KeyCompromise),
+            node_id: u32::from(NAS),
+        }],
+    );
+    assert!(state.apply_crl(crl).unwrap().is_changed());
+    let f = state.freshness(at(after_roster_ttl)).unwrap();
+    assert_eq!(f.witnesses, 0);
+    assert_eq!(f.verdict, FreshnessVerdict::Stale);
+
+    // save()/restore() still succeeds with zero refusals and preserves the revocation exclusion.
+    let (restored, report) = TrustState::restore(mesh(), state.anchor(), state.save());
+    assert_eq!(report.refused(), 0, "{report:?}");
+    assert_eq!(restored, state);
+    assert_eq!(restored.freshness(at(after_roster_ttl)).unwrap().witnesses, 0);
+
+    // New live statements from the revoked witness are rejected immediately.
+    assert!(matches!(
+        state.apply_freshness_at(make_stmt(after_roster_ttl), at(after_roster_ttl)),
+        Err(FreshnessRejection::UnknownSigner { .. })
+    ));
+    assert!(matches!(
+        state.apply_freshness(make_stmt(after_roster_ttl)),
+        Err(FreshnessRejection::UnknownSigner { .. })
+    ));
+}

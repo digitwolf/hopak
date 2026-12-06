@@ -806,7 +806,7 @@ impl TrustState {
         let freshness = batch.freshness.into_iter().map(|wire| {
             let signed =
                 Signed::from_wire(wire).map_err(|source| FreshnessRejection::NotVerified { source })?;
-            self.apply_freshness(signed)
+            self.apply_freshness_in(signed, None, mode)
         });
         let freshness = freshness.collect();
         let crls = batch.crls.into_iter().map(|wire| {

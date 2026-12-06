@@ -15,7 +15,7 @@
 
 use hopak_proto::{FreshnessMode, FreshnessStmt, Member, NodeId, Roles, WallTime};
 
-use super::{Head, TrustState};
+use super::{Head, Mode, TrustState};
 use crate::error::FreshnessRejection;
 use crate::outcome::{Applied, FreshnessChange, FreshnessOutcome};
 use crate::signed::{Signed, Verified};
@@ -132,7 +132,7 @@ impl TrustState {
     /// lacks a roster the witness holds, and are a reason to sync with the peer that sent the statement:
     /// [`FreshnessRejection::NewerRoster`] and [`FreshnessRejection::OtherRoster`].
     pub fn apply_freshness(&mut self, statement: Signed<FreshnessStmt>) -> FreshnessOutcome {
-        self.apply_freshness_in(statement, None)
+        self.apply_freshness_in(statement, None, Mode::Live)
     }
 
     /// Applies a freshness statement at wall-clock time `now`, refusing statements dated more than
@@ -150,19 +150,23 @@ impl TrustState {
         statement: Signed<FreshnessStmt>,
         now: WallTime,
     ) -> FreshnessOutcome {
-        self.apply_freshness_in(statement, Some(now))
+        self.apply_freshness_in(statement, Some(now), Mode::Live)
     }
 
     /// Shared freshness acceptance logic with optional wall-clock future-skew bound.
-    fn apply_freshness_in(
+    pub(super) fn apply_freshness_in(
         &mut self,
         statement: Signed<FreshnessStmt>,
         now: Option<WallTime>,
+        mode: Mode,
     ) -> FreshnessOutcome {
         let Some(head) = self.head.as_ref() else {
             return Err(FreshnessRejection::NoRoster);
         };
         let key_id = statement.key_id();
+        if mode == Mode::Live && self.is_sig_key_revoked(key_id) {
+            return Err(FreshnessRejection::UnknownSigner { key_id });
+        }
         let Some(member) = head.member_by_key_id(key_id) else {
             return Err(FreshnessRejection::UnknownSigner { key_id });
         };
@@ -238,7 +242,9 @@ impl TrustState {
         let excluded = head.excluded_witness();
         let max_time = WallTime::from(now.as_secs().saturating_add(MAX_FRESHNESS_FUTURE_SKEW_SECS));
         let counted = self.statements.iter().filter(|(witness, statement)| {
-            Some(**witness) != excluded && statement.object().time() <= max_time
+            Some(**witness) != excluded
+                && statement.object().time() <= max_time
+                && !self.is_sig_key_revoked(statement.signer().key_id())
         });
         let mut times: Vec<WallTime> = counted.map(|(_, statement)| statement.object().time()).collect();
         times.sort_unstable_by(|a, b| b.cmp(a));

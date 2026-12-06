@@ -527,3 +527,60 @@ fn crypto_15_crl_pre_decode_format_check_and_canonical_cert_serial_normalization
     let err = RevocationList::from_payload(encode_payload(&zero_serial).unwrap()).unwrap_err();
     assert!(matches!(err, ValidationError::Invalid { .. }), "{err:?}");
 }
+
+#[test]
+fn crypto_15_asn1_der_21_byte_high_bit_serial_normalizes_and_21_byte_non_padded_is_rejected() {
+    use hopak_proto::ValueError;
+
+    // A valid RFC 5280 20-octet serial with MSB >= 0x80 is 21 bytes in ASN.1 DER INTEGER form:
+    // `[0x00, 0x80, 0x01, ..., 0x01]`. It must decode, normalize to 20 bytes, and match both forms.
+    let mut canonical_20 = vec![0x01; 20];
+    canonical_20[0] = 0x80;
+    let mut der_21 = Vec::with_capacity(21);
+    der_21.push(0x00);
+    der_21.extend_from_slice(&canonical_20);
+
+    let mut crl_msg = base_crl();
+    crl_msg.entries = vec![wire::RevocationEntry {
+        target_kind: u32::from(RevocationTargetKind::CertSerial),
+        target: der_21.clone(),
+        revoked_at: T0,
+        reason: 0,
+        node_id: 0,
+    }];
+    let crl = RevocationList::from_payload(encode_payload(&crl_msg).unwrap()).unwrap();
+    assert_eq!(
+        crl.entries()[0].target(),
+        &RevocationTarget::CertSerial(canonical_20.clone())
+    );
+    assert!(crl.is_cert_serial_revoked(&canonical_20));
+    assert!(crl.is_cert_serial_revoked(&der_21));
+
+    // A 21-byte non-padded serial (`[0x01; 21]`) exceeds RFC 5280's 20-octet cap and MUST be rejected.
+    let mut too_long = base_crl();
+    too_long.entries = vec![wire::RevocationEntry {
+        target_kind: u32::from(RevocationTargetKind::CertSerial),
+        target: vec![0x01; 21],
+        revoked_at: T0,
+        reason: 0,
+        node_id: 0,
+    }];
+    let err = RevocationList::from_payload(encode_payload(&too_long).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ValidationError::Invalid {
+                rule: Rule::Value {
+                    field: "target",
+                    error: ValueError::Length {
+                        expected: 20,
+                        got: 21,
+                        ..
+                    },
+                },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}

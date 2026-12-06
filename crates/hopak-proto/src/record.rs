@@ -324,17 +324,15 @@ impl NodeRecord {
         self.quic_spki_commit
     }
 
-    /// The time at which soft key rotation becomes due (`key_issued_at + 90 days`), if `key_issued_at` is
-    /// stated.
+    /// The time at which soft key rotation becomes due (`effective_key_issued_at + 90 days`).
     pub fn key_rotation_due_at(&self) -> Option<WallTime> {
-        self.key_issued_at
-            .and_then(|created| created.checked_add_secs(KEY_ROTATION_SECS))
+        self.effective_key_issued_at().checked_add_secs(KEY_ROTATION_SECS)
     }
 
-    /// The mandatory key expiration deadline (`key_issued_at + 360 days`), if `key_issued_at` is stated.
+    /// The mandatory key expiration deadline (`effective_key_issued_at + 360 days`).
     pub fn key_expires_at(&self) -> Option<WallTime> {
-        self.key_issued_at
-            .and_then(|created| created.checked_add_secs(KEY_MAX_LIFETIME_SECS))
+        self.effective_key_issued_at()
+            .checked_add_secs(KEY_MAX_LIFETIME_SECS)
     }
 
     /// Evaluates the 90-day rotation / 360-day mandatory expiration lifecycle of this record's mesh key at

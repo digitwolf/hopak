@@ -254,7 +254,7 @@ impl TrustState {
             if object.key_lifecycle(now) != hopak_proto::KeyLifecycle::RotationDue {
                 return None;
             }
-            let key_issued_at = object.key_issued_at()?;
+            let key_issued_at = object.effective_key_issued_at();
             let expires_at = object.key_expires_at()?;
             Some(Alarm::KeyRotationDue {
                 node,

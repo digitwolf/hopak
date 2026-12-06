@@ -39,6 +39,36 @@ pub fn normalize_cert_serial(raw: &[u8]) -> Option<&[u8]> {
     (!trimmed.is_empty() && trimmed.len() <= MAX_CERT_SERIAL_LEN).then_some(trimmed)
 }
 
+/// Validates and canonicalizes a `CertSerial` CRL target.
+///
+/// Allows up to `MAX_CERT_SERIAL_LEN + 1` raw bytes before normalization so a valid RFC 5280 20-octet serial
+/// with MSB >= `0x80` encoded as a 21-byte ASN.1 DER INTEGER (`[0x00, 0x80, ...]`) normalizes to its
+/// canonical 20-byte minimal big-endian form, while non-padded >20-byte or all-zero serials are rejected.
+fn parse_cert_serial_target(entry_at: At, raw: &[u8]) -> Result<RevocationTarget, ValidationError> {
+    if raw.is_empty() || raw.len() > MAX_CERT_SERIAL_LEN + 1 {
+        return Err(entry_at.fail(Rule::Value {
+            field: "target",
+            error: ValueError::Length {
+                what: "certificate serial",
+                expected: MAX_CERT_SERIAL_LEN,
+                got: raw.len(),
+            },
+        }));
+    }
+    let Some(canonical) = normalize_cert_serial(raw) else {
+        let got = if raw.iter().all(|&b| b == 0) { 0 } else { raw.len() };
+        return Err(entry_at.fail(Rule::Value {
+            field: "target",
+            error: ValueError::Length {
+                what: "certificate serial",
+                expected: MAX_CERT_SERIAL_LEN,
+                got,
+            },
+        }));
+    };
+    Ok(RevocationTarget::CertSerial(canonical.to_vec()))
+}
+
 /// What a [`RevocationEntry`] revokes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RevocationTarget {
@@ -184,29 +214,7 @@ impl RevocationList {
                     let id: KeyId = entry_at.value("target", raw.target.as_slice())?;
                     RevocationTarget::SigKeyId(id)
                 }
-                RevocationTargetKind::CertSerial => {
-                    if raw.target.is_empty() || raw.target.len() > MAX_CERT_SERIAL_LEN {
-                        return Err(entry_at.fail(Rule::Value {
-                            field: "target",
-                            error: ValueError::Length {
-                                what: "certificate serial",
-                                expected: MAX_CERT_SERIAL_LEN,
-                                got: raw.target.len(),
-                            },
-                        }));
-                    }
-                    let Some(canonical) = normalize_cert_serial(&raw.target) else {
-                        return Err(entry_at.fail(Rule::Value {
-                            field: "target",
-                            error: ValueError::Length {
-                                what: "certificate serial",
-                                expected: MAX_CERT_SERIAL_LEN,
-                                got: 0,
-                            },
-                        }));
-                    };
-                    RevocationTarget::CertSerial(canonical.to_vec())
-                }
+                RevocationTargetKind::CertSerial => parse_cert_serial_target(entry_at, &raw.target)?,
             };
             entry_at.present("revoked_at", raw.revoked_at != 0)?;
             let revoked_at = WallTime::from(raw.revoked_at);

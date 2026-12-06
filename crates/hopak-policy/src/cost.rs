@@ -13,10 +13,10 @@ use crate::error::PolicyError;
 /// Hard ceiling on total port-range merge steps performed while compiling, checking, or computing
 /// reachability for one roster.
 ///
-/// Chosen to keep worst-case memory well below 32 MiB and compilation latency tightly bounded on
-/// memory-constrained devices (such as iOS `NEPacketTunnelProvider`'s 50 MiB limit) while leaving ~10x
+/// Chosen to hard-cap cumulative merged ranges at <= 32 MiB and keep compilation latency tightly bounded on
+/// memory-constrained devices (such as iOS `NEPacketTunnelProvider`'s 50 MiB limit) while leaving ~5x
 /// headroom above dense honest rosters at the 128 KiB size limit (~1.6M merge steps).
-pub const MAX_MERGE_STEPS: u64 = 16_000_000;
+pub const MAX_MERGE_STEPS: u64 = 8_000_000;
 
 /// Deterministic, per-compilation budget tracking port-union merge steps in production builds.
 #[derive(Debug)]

@@ -401,7 +401,8 @@ pub enum RecordRejection {
     /// A successor record kept the same WireGuard mesh key (`wg_pub`) while advancing or stripping
     /// `key_issued_at`, which would bypass the mandatory 360-day key lifetime (DESIGN.md section 3.6).
     #[error(
-        "record of node {node} keeps the same WireGuard key while advancing key_issued_at from {held} to {got}"
+        "record of node {node} keeps the same WireGuard key \
+         while advancing key_issued_at from {held} to {got}"
     )]
     KeyAgeLaundered {
         /// The node.
