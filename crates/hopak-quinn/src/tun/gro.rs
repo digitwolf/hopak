@@ -9,8 +9,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use super::virtio::{
     IPPROTO_TCP, IPV4_MIN_HDR_LEN, IPV6_HDR_LEN, TCP_CSUM_OFFSET, TCP_CWR, TCP_MIN_HDR_LEN, TCP_RST, TCP_SYN,
     TCP_TERMINAL_FLAGS, TCP_URG, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4,
-    VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_LEN, VirtioNetHdr, checksum_add, checksum_fold_raw,
-    find_ipv6_proto_offset, ipv4_header_checksum,
+    VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_LEN, VirtioNetHdr, checksum_add, checksum_fold,
+    checksum_fold_raw, find_ipv6_proto_offset, ipv4_header_checksum,
 };
 
 /// Maximum total IP packet size produced by [`GroCoalescer`] (fits IPv4 `u16` total length).
@@ -56,6 +56,50 @@ struct ParsedTcp<'a> {
     coalesceable: bool,
 }
 
+/// Verifies both the RFC 791 IPv4 header checksum and the full RFC 1071 TCP checksum before
+/// permitting GRO coalescing into a `VIRTIO_NET_HDR_F_NEEDS_CSUM` super-packet (`CRYPTO-08`).
+fn verify_ipv4_and_tcp_checksums(pkt: &[u8], ihl: usize) -> bool {
+    let Some(ip_hdr) = pkt.get(..ihl) else {
+        return false;
+    };
+    if checksum_fold(checksum_add(ip_hdr)) != 0 {
+        return false;
+    }
+    let Ok(tcp_len) = u16::try_from(pkt.len().saturating_sub(ihl)) else {
+        return false;
+    };
+    let Some(addrs) = pkt.get(12..20) else {
+        return false;
+    };
+    let Some(tcp_seg) = pkt.get(ihl..) else {
+        return false;
+    };
+    let sum = checksum_add(addrs)
+        .wrapping_add(u32::from(IPPROTO_TCP))
+        .wrapping_add(u32::from(tcp_len))
+        .wrapping_add(checksum_add(tcp_seg));
+    checksum_fold(sum) == 0
+}
+
+/// Verifies the full RFC 1071 / RFC 8200 §8.1 IPv6 TCP checksum before permitting GRO coalescing
+/// into a `VIRTIO_NET_HDR_F_NEEDS_CSUM` super-packet (`CRYPTO-08`).
+fn verify_ipv6_tcp_checksum(pkt: &[u8], tcp_offset: usize) -> bool {
+    let Ok(tcp_len) = u32::try_from(pkt.len().saturating_sub(tcp_offset)) else {
+        return false;
+    };
+    let Some(addrs) = pkt.get(8..40) else {
+        return false;
+    };
+    let Some(tcp_seg) = pkt.get(tcp_offset..) else {
+        return false;
+    };
+    let sum = checksum_add(addrs)
+        .wrapping_add(checksum_add(&tcp_len.to_be_bytes()))
+        .wrapping_add(u32::from(IPPROTO_TCP))
+        .wrapping_add(checksum_add(tcp_seg));
+    checksum_fold(sum) == 0
+}
+
 fn parse_tcp_for_gro(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
     let ver = pkt.first()? >> 4;
     let (key_base, tcp_offset, ipv4_id, ipv4_df, ip_ok) = match ver {
@@ -77,7 +121,7 @@ fn parse_tcp_for_gro(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
             let df = (frag & 0x4000) != 0;
             let src = Ipv4Addr::from(<[u8; 4]>::try_from(pkt.get(12..16)?).ok()?);
             let dst = Ipv4Addr::from(<[u8; 4]>::try_from(pkt.get(16..20)?).ok()?);
-            let ok = !is_fragmented && total_len == pkt.len();
+            let ok = !is_fragmented && total_len == pkt.len() && verify_ipv4_and_tcp_checksums(pkt, ihl);
             ((Some((src, dst)), None), ihl, ip_id, df, ok)
         }
         6 => {
@@ -91,7 +135,8 @@ fn parse_tcp_for_gro(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
             }
             let src = Ipv6Addr::from(<[u8; 16]>::try_from(pkt.get(8..24)?).ok()?);
             let dst = Ipv6Addr::from(<[u8; 16]>::try_from(pkt.get(24..40)?).ok()?);
-            let ok = IPV6_HDR_LEN.checked_add(pay_len) == Some(pkt.len());
+            let ok = IPV6_HDR_LEN.checked_add(pay_len) == Some(pkt.len())
+                && verify_ipv6_tcp_checksum(pkt, tcp_offset);
             ((None, Some((src, dst))), tcp_offset, 0, false, ok)
         }
         _ => return None,

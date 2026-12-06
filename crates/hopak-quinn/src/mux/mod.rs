@@ -568,7 +568,9 @@ impl PeerMuxSocket {
                     frame.src_addr,
                     &frame.header,
                     &frame.payload,
-                    InboundCarrier::Tcp,
+                    InboundCarrier::Tcp {
+                        peer_key: frame.peer_key,
+                    },
                 ) {
                     Ok(vaddr) => vaddr,
                     Err(reason) => {
@@ -724,19 +726,18 @@ impl AsyncUdpSocket for PeerMuxSocket {
                 tx,
                 cipher,
                 base_seq,
-                udp_probe_dest,
+                udp_probe,
             } => {
-                let mut next_seq = base_seq;
-                if let Some(raw_udp_dest) = udp_probe_dest {
+                if let Some((raw_udp_dest, udp_cipher, udp_seq)) = udp_probe {
                     let probe_chunk = stride_opt.and_then(|s| contents.get(..s)).unwrap_or(contents);
                     if WIRE_HEADER_LEN.saturating_add(probe_chunk.len()) <= MAX_UDP_DATAGRAM {
-                        let probe_hdr = cipher.seal_header(next_seq, probe_chunk);
+                        let probe_hdr = udp_cipher.seal_header(udp_seq, probe_chunk);
                         let _best_effort =
                             self.send_single(self.map_dest(raw_udp_dest), &probe_hdr, probe_chunk);
                     }
-                    next_seq = next_seq.saturating_add(1);
                 }
 
+                let mut next_seq = base_seq;
                 if let Some(stride) = stride_opt {
                     for chunk in contents.chunks(stride).take(MAX_TX_SEGMENTS) {
                         let hdr = cipher.seal_header(next_seq, chunk);

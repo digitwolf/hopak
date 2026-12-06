@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hopak_core::IpNet;
@@ -15,7 +15,9 @@ use quinn::{Connection, ConnectionStats};
 use tokio::sync::mpsc;
 
 use crate::defense::validate_quic_header;
-use crate::mux::stealth::{PeerStealthCipher, PeerStealthKeys, ReplayWindow, WIRE_HEADER_LEN};
+use crate::mux::stealth::{
+    CarrierReplayState, EpochSeq, PeerStealthCipher, PeerStealthKeys, WIRE_HEADER_LEN,
+};
 use crate::mux::tcp::{
     TcpFallbackCounters, fallback_target_addr, is_unspecified_or_multicast, upgrade_auth_payload,
 };
@@ -34,8 +36,9 @@ const MAX_TCP_BACKOFF: Duration = Duration::from_secs(15);
 pub(crate) enum InboundCarrier {
     /// Primary UDP socket (`sendmmsg`/`recvmmsg`).
     Udp,
-    /// Fallback TLS 1.3 + HTTP/1.1 Upgrade TCP/443 session.
-    Tcp,
+    /// Fallback TLS 1.3 + HTTP/1.1 Upgrade TCP/443 session bound to its Upgrade-authenticated
+    /// `peer_key` (`CRYPTO-02`).
+    Tcp { peer_key: WgPublicKey },
 }
 
 /// Action returned by [`PeerMuxState::prepare_outbound`] telling [`super::PeerMuxSocket::try_send`]
@@ -48,12 +51,12 @@ pub(crate) enum OutboundPlan {
         base_seq: u64,
     },
     /// Transmit over the peer's active TCP/443 fallback session, optionally dual-sending a single
-    /// UDP recovery probe when `udp_probe_dest` is `Some`.
+    /// UDP recovery probe using the peer's independent UDP cipher and sequence space (`CRYPTO-03`).
     Tcp {
         tx: mpsc::Sender<Bytes>,
         cipher: Arc<PeerStealthCipher>,
         base_seq: u64,
-        udp_probe_dest: Option<SocketAddr>,
+        udp_probe: Option<(SocketAddr, Arc<PeerStealthCipher>, u64)>,
     },
 }
 
@@ -134,27 +137,34 @@ pub(crate) fn authenticated_rx_frames(stats: &ConnectionStats) -> u64 {
         .saturating_add(f.path_response)
 }
 
-fn initial_epoch_seq() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX >> 1).max(1))
-}
-
 /// Per-peer physical path and static-DH stealth state tracked by [`PeerMuxState`].
 #[derive(Debug, Clone)]
 struct MuxPeer {
     key: WgPublicKey,
     slot: u32,
     stealth: Option<PeerStealthKeys>,
-    tx_seq: u64,
-    replay: ReplayWindow,
+    /// Independent outbound epoch+counter sequence generator for the UDP carrier (`CRYPTO-03`).
+    udp_tx_seq: EpochSeq,
+    /// Independent outbound epoch+counter sequence generator for the TCP/443 carrier (`CRYPTO-03`).
+    tcp_tx_seq: EpochSeq,
+    /// Independent 2048-bit epoch-aware anti-replay state for the UDP carrier (`CRYPTO-03`).
+    udp_replay: CarrierReplayState,
+    /// Independent 2048-bit epoch-aware anti-replay state for the TCP/443 carrier (`CRYPTO-03`).
+    tcp_replay: CarrierReplayState,
     endpoint: Option<SocketAddr>,
     conn: Option<Connection>,
     /// `(src_addr, frames_at_arrival)` of the latest inbound outer UDP packet that passed per-peer
     /// static-DH MAC + anti-replay from a new address; promoted once `quinn`'s AEAD `frame_rx` advances.
     pending_roam: Option<(SocketAddr, u64)>,
-    /// Lock-free fast-path indicator mirroring `pending_roam.is_some()` so steady-state datagram reads
-    /// avoid acquiring the `PeerMuxState` mutex completely.
+    /// `frames_at_arrival` baseline recorded when an inbound UDP packet passed outer HMAC; clears
+    /// `udp_unanswered_since` only once `quinn`'s inner AEAD `frame_rx` advances (`CRYPTO-06`).
+    pending_udp_confirm: Option<u64>,
+    /// `(src_addr, frames_at_arrival)` recorded when an inbound UDP packet arrives while on TCP;
+    /// promotes `Tcp -> Udp` carrier recovery only once `quinn`'s inner AEAD `frame_rx` advances
+    /// (`CRYPTO-06`).
+    pending_udp_recovery: Option<(SocketAddr, u64)>,
+    /// Lock-free fast-path indicator mirroring whether any pending roam/UDP confirmation awaits
+    /// `confirm_authenticated_rx`, so steady-state datagram reads avoid locking `PeerMuxState`.
     has_pending_roam: Arc<AtomicBool>,
     /// Source address of an in-flight inbound QUIC `Initial`/`Handshake` flight that passed the
     /// static-DH tag check, allowing the responder to return `ServerHello` before mTLS completes.
@@ -177,11 +187,25 @@ struct MuxPeer {
     cached_initial: Option<Bytes>,
 }
 
+impl MuxPeer {
+    const fn has_pending_confirm(&self) -> bool {
+        self.pending_roam.is_some()
+            || self.pending_udp_confirm.is_some()
+            || self.pending_udp_recovery.is_some()
+    }
+
+    fn sync_pending_flag(&self) {
+        self.has_pending_roam
+            .store(self.has_pending_confirm(), Ordering::Release);
+    }
+}
+
 /// Mutable routing and stealth-authentication table shared between [`super::PeerMuxSocket`] and
 /// [`crate::QuinnBackend`].
 #[derive(Debug)]
 pub(crate) struct PeerMuxState {
     local_secret: WgSecretKey,
+    local_key: WgPublicKey,
     next_slot: u32,
     next_tcp_session_id: u64,
     tcp_mode: TcpFallbackMode,
@@ -210,8 +234,10 @@ impl PeerMuxState {
         tcp_mode: TcpFallbackMode,
         counters: Arc<TcpFallbackCounters>,
     ) -> Self {
+        let local_key = local_secret.public_key();
         Self {
             local_secret: WgSecretKey::from_bytes(local_secret.expose_bytes()),
+            local_key,
             next_slot: 1,
             next_tcp_session_id: 1,
             tcp_mode,
@@ -275,11 +301,15 @@ impl PeerMuxState {
                 key,
                 slot,
                 stealth,
-                tx_seq: initial_epoch_seq(),
-                replay: ReplayWindow::default(),
+                udp_tx_seq: EpochSeq::new_random(),
+                tcp_tx_seq: EpochSeq::new_random(),
+                udp_replay: CarrierReplayState::default(),
+                tcp_replay: CarrierReplayState::default(),
                 endpoint: initial_endpoint,
                 conn: None,
                 pending_roam: None,
+                pending_udp_confirm: None,
+                pending_udp_recovery: None,
                 has_pending_roam: Arc::clone(&has_pending_roam),
                 pending_handshake: None,
                 allowed_ips: Vec::new(),
@@ -338,7 +368,7 @@ impl PeerMuxState {
         self.set_peer_endpoint(key, Some(endpoint));
         if let Some(peer) = self.by_key.get_mut(&key) {
             peer.pending_roam = None;
-            peer.has_pending_roam.store(false, Ordering::Release);
+            peer.sync_pending_flag();
             peer.pending_handshake = None;
         }
         true
@@ -387,8 +417,10 @@ impl PeerMuxState {
         self.by_key.get(key).map(|peer| virtual_peer_addr(peer.slot))
     }
 
-    pub(crate) fn is_known_virtual_addr(&self, addr: SocketAddr) -> bool {
-        slot_from_virtual(addr).is_some_and(|slot| self.by_slot.contains_key(&slot))
+    /// Returns the `WgPublicKey` assigned to synthetic virtual peer address `addr` (`CRYPTO-02`).
+    pub(crate) fn peer_key_for_virtual(&self, addr: SocketAddr) -> Option<WgPublicKey> {
+        let slot = slot_from_virtual(addr)?;
+        self.by_slot.get(&slot).copied()
     }
 
     /// Resolves a synthetic virtual peer address back to its latest physical `SocketAddr` (checking
@@ -427,27 +459,27 @@ impl PeerMuxState {
         let tcp_mode = self.tcp_mode;
         let peer = self.by_key.get_mut(&peer_key)?;
         let stealth = peer.stealth.as_ref()?;
-        let cipher = Arc::clone(&stealth.tx);
         let step = count.max(1);
 
         if peer.carrier == PeerCarrier::Tcp
             && let Some(session) = peer.tcp_session.as_mut()
         {
             if !session.tx.is_closed() {
-                let udp_probe_dest = if session.udp_probe_pending && tcp_mode == TcpFallbackMode::Auto {
+                let udp_probe = if session.udp_probe_pending && tcp_mode == TcpFallbackMode::Auto {
                     session.udp_probe_pending = false;
-                    peer.endpoint
+                    peer.endpoint.map(|dest| {
+                        let udp_seq = peer.udp_tx_seq.reserve(1);
+                        (dest, Arc::clone(&stealth.udp_tx), udp_seq)
+                    })
                 } else {
                     None
                 };
-                let extra = u64::from(udp_probe_dest.is_some());
-                let first_seq = peer.tx_seq.saturating_add(1);
-                peer.tx_seq = peer.tx_seq.saturating_add(step.saturating_add(extra));
+                let first_tcp_seq = peer.tcp_tx_seq.reserve(step);
                 return Some(OutboundPlan::Tcp {
                     tx: session.tx.clone(),
-                    cipher,
-                    base_seq: first_seq,
-                    udp_probe_dest,
+                    cipher: Arc::clone(&stealth.tcp_tx),
+                    base_seq: first_tcp_seq,
+                    udp_probe,
                 });
             }
             peer.tcp_session = None;
@@ -471,17 +503,16 @@ impl PeerMuxState {
                 peer.cached_initial = Some(Bytes::copy_from_slice(payload));
             }
         }
-        let first_seq = peer.tx_seq.saturating_add(1);
-        peer.tx_seq = peer.tx_seq.saturating_add(step);
+        let first_udp_seq = peer.udp_tx_seq.reserve(step);
         Some(OutboundPlan::Udp {
             dest,
-            cipher,
-            base_seq: first_seq,
+            cipher: Arc::clone(&stealth.udp_tx),
+            base_seq: first_udp_seq,
         })
     }
 
     /// Authenticates an inbound HTTP/1.1 Upgrade `Authorization` static-DH stealth token bound to
-    /// `ws_key_raw` against all configured peers and their anti-replay windows.
+    /// `ws_key_raw` against all configured peers and their independent TCP anti-replay windows.
     pub(crate) fn authenticate_tcp_upgrade(
         &mut self,
         ws_key_raw: &[u8; 16],
@@ -493,19 +524,19 @@ impl PeerMuxState {
             let Some(stealth) = peer.stealth.as_ref() else {
                 continue;
             };
-            let Some((seq, got_tag)) = stealth.rx.unmask_seq(header) else {
+            let Some((seq, got_tag)) = stealth.tcp_rx.unmask_seq(header) else {
                 continue;
             };
-            if !peer.replay.accepts(seq) {
-                if stealth.rx.verify_tag(seq, &got_tag, &payload) {
+            if !peer.tcp_replay.accepts(seq, true) {
+                if stealth.tcp_rx.verify_tag(seq, &got_tag, &payload) {
                     saw_replay = true;
                 }
                 continue;
             }
-            if !stealth.rx.verify_tag(seq, &got_tag, &payload) {
+            if !stealth.tcp_rx.verify_tag(seq, &got_tag, &payload) {
                 continue;
             }
-            if !peer.replay.record(seq) {
+            if !peer.tcp_replay.record(seq, true, true) {
                 saw_replay = true;
                 continue;
             }
@@ -519,6 +550,9 @@ impl PeerMuxState {
     }
 
     /// Installs an authenticated TCP/443 fallback session for `key` and switches its carrier to `Tcp`.
+    ///
+    /// Applies the deterministic `local_key < peer_key` simultaneous-open tie-breaker when both
+    /// peers dial each other concurrently (`CRYPTO-10`).
     pub(crate) fn install_tcp_session(
         &mut self,
         key: WgPublicKey,
@@ -526,9 +560,26 @@ impl PeerMuxState {
         initiated_by_us: bool,
         now: Instant,
     ) -> Option<TcpSessionHandle> {
+        let local_key = self.local_key;
+        let peer = self.by_key.get_mut(&key)?;
+        if peer.carrier == PeerCarrier::Tcp
+            && let Some(existing) = &peer.tcp_session
+            && !existing.tx.is_closed()
+            && existing.draining_since.is_none()
+            && existing.initiated_by_us != initiated_by_us
+        {
+            let keep_new = if initiated_by_us {
+                local_key < key
+            } else {
+                key < local_key
+            };
+            if !keep_new {
+                peer.tcp_dialing = false;
+                return None;
+            }
+        }
         let id = self.next_tcp_session_id;
         self.next_tcp_session_id = self.next_tcp_session_id.saturating_add(1);
-        let peer = self.by_key.get_mut(&key)?;
         peer.carrier = PeerCarrier::Tcp;
         peer.tcp_session = Some(ActiveTcpSession {
             id,
@@ -542,6 +593,8 @@ impl PeerMuxState {
         peer.tcp_backoff_exp = 0;
         peer.tcp_next_dial_at = None;
         peer.udp_unanswered_since = None;
+        peer.pending_udp_recovery = None;
+        peer.sync_pending_flag();
         Some(TcpSessionHandle { id })
     }
 
@@ -558,8 +611,8 @@ impl PeerMuxState {
         }
         let payload = peer.cached_initial.take()?;
         let stealth = peer.stealth.as_ref()?;
-        peer.tx_seq = peer.tx_seq.saturating_add(1);
-        Some((Arc::clone(&stealth.tx), peer.tx_seq, payload))
+        let seq = peer.tcp_tx_seq.reserve(1);
+        Some((Arc::clone(&stealth.tcp_tx), seq, payload))
     }
 
     /// Removes `session_id` on TCP stream close, leaving any newer replacement session untouched.
@@ -615,6 +668,11 @@ impl PeerMuxState {
                 continue;
             };
 
+            // Advance any pending UDP recovery / unanswered-timer confirmation once `quinn`'s
+            // inner AEAD `frame_rx` counter moves past the arrival baseline (`CRYPTO-06`), even
+            // when the confirming UDP reply carried only QUIC ACK/PING frames.
+            confirm_peer_udp_state(peer, settings.mode, &self.counters);
+
             if peer.carrier == PeerCarrier::Udp
                 && let Some(session) = peer.tcp_session.as_ref()
                 && session
@@ -658,12 +716,12 @@ impl PeerMuxState {
                 continue;
             };
             peer.tcp_dialing = true;
-            peer.tx_seq = peer.tx_seq.saturating_add(1);
+            let upgrade_seq = peer.tcp_tx_seq.reserve(1);
             plans.push(TcpDialPlan {
                 peer_key: key,
                 target_addr: fallback_target_addr(endpoint, settings.port),
-                cipher: Arc::clone(&stealth.tx),
-                upgrade_seq: peer.tx_seq,
+                cipher: Arc::clone(&stealth.tcp_tx),
+                upgrade_seq,
             });
         }
         plans
@@ -682,31 +740,33 @@ impl PeerMuxState {
         quic_payload: &[u8],
         carrier: InboundCarrier,
     ) -> Result<SocketAddr, RejectReason> {
-        let fast_key = if carrier == InboundCarrier::Udp {
-            self.by_addr.get(&src_addr).copied().or_else(|| {
-                self.by_key
-                    .values()
-                    .find(|p| p.pending_handshake.is_some_and(|ep| same_endpoint(ep, src_addr)))
-                    .map(|p| p.key)
-            })
-        } else {
-            None
-        };
-
         let tcp_mode = self.tcp_mode;
+        // Strict TCP/443 frame channel binding (`CRYPTO-02`): a frame arriving on a TCP session
+        // authenticated for `peer_key` may ONLY match `peer_key`'s slot and TCP stealth key.
+        if let InboundCarrier::Tcp { peer_key } = carrier {
+            let Some(peer) = self.by_key.get_mut(&peer_key) else {
+                return Err(RejectReason::UnknownPeer);
+            };
+            return match try_verify_and_record(peer, src_addr, header, quic_payload, true, carrier, tcp_mode)
+            {
+                VerifyOutcome::Accepted => Ok(virtual_peer_addr(peer.slot)),
+                VerifyOutcome::Replay => Err(RejectReason::Replay),
+                VerifyOutcome::MalformedInitial => Err(RejectReason::MalformedInitial),
+                VerifyOutcome::BadTag => Err(RejectReason::BadStealthTag),
+            };
+        }
+
+        let fast_key = self.by_addr.get(&src_addr).copied().or_else(|| {
+            self.by_key
+                .values()
+                .find(|p| p.pending_handshake.is_some_and(|ep| same_endpoint(ep, src_addr)))
+                .map(|p| p.key)
+        });
+
         if let Some(key) = fast_key
             && let Some(peer) = self.by_key.get_mut(&key)
         {
-            match try_verify_and_record(
-                peer,
-                src_addr,
-                header,
-                quic_payload,
-                true,
-                carrier,
-                tcp_mode,
-                &self.counters,
-            ) {
+            match try_verify_and_record(peer, src_addr, header, quic_payload, true, carrier, tcp_mode) {
                 VerifyOutcome::Accepted => return Ok(virtual_peer_addr(peer.slot)),
                 VerifyOutcome::Replay => return Err(RejectReason::Replay),
                 VerifyOutcome::MalformedInitial => return Err(RejectReason::MalformedInitial),
@@ -718,16 +778,7 @@ impl PeerMuxState {
             if Some(*key) == fast_key {
                 continue;
             }
-            match try_verify_and_record(
-                peer,
-                src_addr,
-                header,
-                quic_payload,
-                false,
-                carrier,
-                tcp_mode,
-                &self.counters,
-            ) {
+            match try_verify_and_record(peer, src_addr, header, quic_payload, false, carrier, tcp_mode) {
                 VerifyOutcome::Accepted => return Ok(virtual_peer_addr(peer.slot)),
                 VerifyOutcome::MalformedInitial => return Err(RejectReason::MalformedInitial),
                 VerifyOutcome::Replay | VerifyOutcome::BadTag => {}
@@ -736,9 +787,11 @@ impl PeerMuxState {
         Err(RejectReason::BadStealthTag)
     }
 
-    /// Commits a pending inbound roam once `conn`'s AEAD-authenticated `frame_rx` has risen past the
-    /// baseline sampled when the packet arrived (`C1`).
+    /// Commits a pending inbound roam and any pending `Tcp -> Udp` carrier recovery /
+    /// `udp_unanswered_since` reset once `conn`'s AEAD-authenticated `frame_rx` has risen past
+    /// the baseline sampled when the packet arrived (`C1`, `CRYPTO-06`).
     pub(crate) fn confirm_authenticated_rx(&mut self, key: WgPublicKey) -> ConfirmRxOutcome {
+        let tcp_mode = self.tcp_mode;
         let promoted = {
             let Some(peer) = self.by_key.get_mut(&key) else {
                 return ConfirmRxOutcome {
@@ -746,15 +799,17 @@ impl PeerMuxState {
                     promoted: None,
                 };
             };
-            if let (Some(conn), Some((roamed, baseline))) = (&peer.conn, peer.pending_roam)
+            confirm_peer_udp_state(peer, tcp_mode, &self.counters);
+            let roam = if let (Some(conn), Some((roamed, baseline))) = (&peer.conn, peer.pending_roam)
                 && authenticated_rx_frames(&conn.stats()) > baseline
             {
                 peer.pending_roam = None;
-                peer.has_pending_roam.store(false, Ordering::Release);
                 Some(roamed)
             } else {
                 None
-            }
+            };
+            peer.sync_pending_flag();
+            roam
         };
         if let Some(roamed) = promoted {
             self.set_peer_endpoint(key, Some(roamed));
@@ -766,19 +821,32 @@ impl PeerMuxState {
         }
     }
 
-    /// Installs the live mTLS `quinn::Connection` into `MuxPeer` upon handshake completion and
-    /// returns the confirmed physical peer endpoint, if known.
+    /// Installs the live mTLS `quinn::Connection` into `MuxPeer` upon handshake completion,
+    /// promotes any staged boot epoch (`CRYPTO-03`), and returns the confirmed physical peer
+    /// endpoint, if known.
     pub(crate) fn on_handshake_complete(
         &mut self,
         key: WgPublicKey,
         conn: Connection,
         initiated_by_peer: bool,
     ) -> Option<SocketAddr> {
+        let tcp_mode = self.tcp_mode;
         let new_ep = {
             let peer = self.by_key.get_mut(&key)?;
+            peer.udp_replay.promote_pending();
+            peer.tcp_replay.promote_pending();
             let handshake_src = peer.pending_handshake.take();
             let roam_src = peer.pending_roam.take().map(|(addr, _)| addr);
-            peer.has_pending_roam.store(false, Ordering::Release);
+            if peer.carrier == PeerCarrier::Udp {
+                peer.udp_unanswered_since = None;
+                peer.pending_udp_confirm = None;
+            } else if let Some((recovery_addr, _)) = peer.pending_udp_recovery.take()
+                && tcp_mode != TcpFallbackMode::Force
+                && authenticated_rx_frames(&conn.stats()) > 0
+            {
+                promote_tcp_to_udp(peer, recovery_addr, &self.counters);
+            }
+            peer.sync_pending_flag();
             let chosen = if initiated_by_peer {
                 handshake_src.or(roam_src)
             } else if authenticated_rx_frames(&conn.stats()) > 0 {
@@ -797,6 +865,58 @@ impl PeerMuxState {
     }
 }
 
+/// Switches a peer hitlessly from `PeerCarrier::Tcp` back to `PeerCarrier::Udp` once inner QUIC
+/// AEAD authentication confirms live UDP delivery (`CRYPTO-06`).
+fn promote_tcp_to_udp(peer: &mut MuxPeer, src_addr: SocketAddr, counters: &TcpFallbackCounters) {
+    peer.udp_unanswered_since = None;
+    peer.pending_udp_confirm = None;
+    peer.pending_udp_recovery = None;
+    if peer.carrier != PeerCarrier::Tcp {
+        return;
+    }
+    peer.carrier = PeerCarrier::Udp;
+    if let Some(session) = peer.tcp_session.as_mut() {
+        if session.initiated_by_us {
+            peer.tcp_session = None;
+        } else {
+            session.draining_since = Some(Instant::now());
+        }
+    }
+    peer.tcp_backoff_exp = 0;
+    peer.tcp_next_dial_at = None;
+    counters.udp_recoveries.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(
+        peer = %peer.key,
+        endpoint = %src_addr,
+        "recovered peer hitlessly from TCP/443 fallback back to UDP"
+    );
+}
+
+/// Checks whether `peer.conn`'s inner AEAD `frame_rx` has advanced past any pending UDP
+/// confirmation or `Tcp -> Udp` recovery baseline (`CRYPTO-06`).
+fn confirm_peer_udp_state(peer: &mut MuxPeer, tcp_mode: TcpFallbackMode, counters: &TcpFallbackCounters) {
+    let Some(conn) = &peer.conn else {
+        return;
+    };
+    let frames = authenticated_rx_frames(&conn.stats());
+    if let Some(baseline) = peer.pending_udp_confirm
+        && frames > baseline
+    {
+        peer.udp_unanswered_since = None;
+        peer.pending_udp_confirm = None;
+    }
+    if let Some((src_addr, baseline)) = peer.pending_udp_recovery
+        && frames > baseline
+    {
+        if peer.carrier == PeerCarrier::Tcp && tcp_mode != TcpFallbackMode::Force {
+            promote_tcp_to_udp(peer, src_addr, counters);
+        } else {
+            peer.pending_udp_recovery = None;
+        }
+    }
+    peer.sync_pending_flag();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifyOutcome {
     Accepted,
@@ -805,10 +925,6 @@ enum VerifyOutcome {
     MalformedInitial,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "hot-path packet authentication avoids allocating a wrapper struct per datagram"
-)]
 fn try_verify_and_record(
     peer: &mut MuxPeer,
     src_addr: SocketAddr,
@@ -817,60 +933,50 @@ fn try_verify_and_record(
     check_replay_tag: bool,
     carrier: InboundCarrier,
     tcp_mode: TcpFallbackMode,
-    counters: &TcpFallbackCounters,
 ) -> VerifyOutcome {
     let Some(stealth) = peer.stealth.as_ref() else {
         return VerifyOutcome::BadTag;
     };
-    let Some((seq, got_tag)) = stealth.rx.unmask_seq(header) else {
+    let is_long_header = quic_payload.first().is_some_and(|b| (b & 0x80) != 0);
+    let (cipher, replay) = match carrier {
+        InboundCarrier::Udp => (&stealth.udp_rx, &mut peer.udp_replay),
+        InboundCarrier::Tcp { .. } => (&stealth.tcp_rx, &mut peer.tcp_replay),
+    };
+    let Some((seq, got_tag)) = cipher.unmask_seq(header) else {
         return VerifyOutcome::BadTag;
     };
-    // Fast-path replay rejection before full-payload AES-256-GMAC; `replay.record` runs ONLY after
-    // constant-time tag verification succeeds below. On a `fast_key` endpoint hit, verify the tag
-    // once so genuine replays are classified as `RejectReason::Replay` instead of `BadStealthTag`
-    // while random garbage from that endpoint stays `BadStealthTag` (§2.3).
-    if !peer.replay.accepts(seq) {
-        if check_replay_tag && stealth.rx.verify_tag(seq, &got_tag, quic_payload) {
+    // Fast-path replay rejection before full-payload HMAC-SHA256-128; `replay.record` runs ONLY
+    // after constant-time tag verification and QUIC header sanity validation succeed.
+    if !replay.accepts(seq, is_long_header) {
+        if check_replay_tag && cipher.verify_tag(seq, &got_tag, quic_payload) {
             return VerifyOutcome::Replay;
         }
         return VerifyOutcome::BadTag;
     }
-    if !stealth.rx.verify_tag(seq, &got_tag, quic_payload) {
+    if !cipher.verify_tag(seq, &got_tag, quic_payload) {
         return VerifyOutcome::BadTag;
-    }
-    if !peer.replay.record(seq) {
-        return VerifyOutcome::Replay;
     }
     if !validate_quic_header(quic_payload) {
         return VerifyOutcome::MalformedInitial;
     }
+    if !replay.record(seq, is_long_header, false) {
+        return VerifyOutcome::Replay;
+    }
 
     match carrier {
         InboundCarrier::Udp => {
-            peer.udp_unanswered_since = None;
-            if peer.carrier == PeerCarrier::Tcp && tcp_mode != TcpFallbackMode::Force {
-                // Hitless UDP recovery (`designs/tcp-443-fallback.md` §3): switch outbound traffic
-                // back to UDP immediately. Initiators close the superseded TCP stream at once;
-                // responders drain briefly so in-flight frames finish and our UDP reply reaches
-                // the initiator before any TCP FIN.
-                peer.carrier = PeerCarrier::Udp;
-                if let Some(session) = peer.tcp_session.as_mut() {
-                    if session.initiated_by_us {
-                        peer.tcp_session = None;
-                    } else {
-                        session.draining_since = Some(Instant::now());
-                    }
+            if let Some(conn) = &peer.conn {
+                let baseline = authenticated_rx_frames(&conn.stats());
+                // Gate `udp_unanswered_since` reset and `Tcp -> Udp` carrier recovery on inner
+                // QUIC AEAD confirmation (`confirm_authenticated_rx`, `CRYPTO-06`).
+                if peer.udp_unanswered_since.is_some() {
+                    let _ = peer.pending_udp_confirm.get_or_insert(baseline);
                 }
-                peer.tcp_backoff_exp = 0;
-                peer.tcp_next_dial_at = None;
-                counters.udp_recoveries.fetch_add(1, Ordering::Relaxed);
-                tracing::info!(
-                    peer = %peer.key,
-                    endpoint = %src_addr,
-                    "recovered peer hitlessly from TCP/443 fallback back to UDP"
-                );
+                if peer.carrier == PeerCarrier::Tcp && tcp_mode != TcpFallbackMode::Force {
+                    let _ = peer.pending_udp_recovery.get_or_insert((src_addr, baseline));
+                }
             }
-            if quic_payload.first().is_some_and(|b| (b & 0x80) != 0) {
+            if is_long_header {
                 peer.pending_handshake = Some(src_addr);
             }
             if peer.endpoint.is_none_or(|ep| !same_endpoint(ep, src_addr)) {
@@ -880,12 +986,12 @@ fn try_verify_and_record(
                     .map(|c| authenticated_rx_frames(&c.stats()))
                     .unwrap_or(0);
                 peer.pending_roam = Some((src_addr, baseline));
-                peer.has_pending_roam.store(true, Ordering::Release);
-            } else if peer.pending_roam.take().is_some() {
-                peer.has_pending_roam.store(false, Ordering::Release);
+            } else {
+                peer.pending_roam = None;
             }
+            peer.sync_pending_flag();
         }
-        InboundCarrier::Tcp => {
+        InboundCarrier::Tcp { .. } => {
             // TCP/443 arrivals never overwrite `peer.endpoint` with the ephemeral TCP source port,
             // preserving the real UDP endpoint for `PathManager` and periodic UDP recovery probes.
         }
@@ -931,7 +1037,7 @@ mod tests {
 
         // Valid 1-RTT Short Header (>= 18 bytes) succeeds.
         let valid_short = [0x40_u8; 48];
-        let hdr_1 = peer_keys.tx.seal_header(10, &valid_short);
+        let hdr_1 = peer_keys.udp_tx.seal_header(10, &valid_short);
         assert_eq!(
             mux.authenticate_inbound(peer_addr, &hdr_1, &valid_short, InboundCarrier::Udp),
             Ok(virtual_peer_addr(slot))
@@ -958,10 +1064,113 @@ mod tests {
 
         // Valid stealth tag wrapping an unsupported-version QUIC Long Header -> MalformedInitial.
         let malformed_initial = [0xC0, 0xDE, 0xAD, 0xBE, 0xEF, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0];
-        let hdr_2 = peer_keys.tx.seal_header(11, &malformed_initial);
+        let hdr_2 = peer_keys.udp_tx.seal_header(11, &malformed_initial);
         assert_eq!(
             mux.authenticate_inbound(peer_addr, &hdr_2, &malformed_initial, InboundCarrier::Udp),
             Err(RejectReason::MalformedInitial)
+        );
+    }
+
+    #[test]
+    fn tcp_carrier_frame_is_strictly_bound_to_upgrade_peer_key() {
+        let local_secret = WgSecretKey::from_bytes(&[0x11; 32]);
+        let victim_secret = WgSecretKey::from_bytes(&[0x22; 32]);
+        let rogue_secret = WgSecretKey::from_bytes(&[0x33; 32]);
+        let victim_pub = victim_secret.public_key();
+        let rogue_pub = rogue_secret.public_key();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 443);
+
+        let mut mux = PeerMuxState::new(&local_secret);
+        let (victim_slot, _) = mux.upsert(victim_pub, None);
+        let (_rogue_slot, _) = mux.upsert(rogue_pub, None);
+        let victim_keys = PeerStealthKeys::derive(&victim_secret, local_secret.public_key()).expect("dh vic");
+        let rogue_keys = PeerStealthKeys::derive(&rogue_secret, local_secret.public_key()).expect("dh rogue");
+
+        let payload = [0x40_u8; 48];
+        let victim_hdr = victim_keys.tcp_tx.seal_header(1, &payload);
+        // Frame sealed by victim arriving on rogue's TCP session MUST fail channel binding!
+        assert_eq!(
+            mux.authenticate_inbound(
+                src,
+                &victim_hdr,
+                &payload,
+                InboundCarrier::Tcp { peer_key: rogue_pub },
+            ),
+            Err(RejectReason::BadStealthTag)
+        );
+        // Same frame arriving on victim's own TCP session succeeds and maps to victim_slot.
+        assert_eq!(
+            mux.authenticate_inbound(
+                src,
+                &victim_hdr,
+                &payload,
+                InboundCarrier::Tcp { peer_key: victim_pub },
+            ),
+            Ok(virtual_peer_addr(victim_slot))
+        );
+        // Frame sealed by rogue on victim's TCP session also fails.
+        let rogue_hdr = rogue_keys.tcp_tx.seal_header(1, &payload);
+        assert_eq!(
+            mux.authenticate_inbound(
+                src,
+                &rogue_hdr,
+                &payload,
+                InboundCarrier::Tcp { peer_key: victim_pub },
+            ),
+            Err(RejectReason::BadStealthTag)
+        );
+    }
+
+    #[test]
+    fn install_tcp_session_applies_deterministic_simultaneous_open_tie_breaker() {
+        let alpha_secret = WgSecretKey::from_bytes(&[0x11; 32]);
+        let beta_secret = WgSecretKey::from_bytes(&[0x22; 32]);
+        let alpha_pub = alpha_secret.public_key();
+        let beta_pub = beta_secret.public_key();
+        let (low_secret, high_pub) = if alpha_pub < beta_pub {
+            (alpha_secret, beta_pub)
+        } else {
+            (beta_secret, alpha_pub)
+        };
+        let (high_secret, low_pub) = if alpha_pub < beta_pub {
+            (WgSecretKey::from_bytes(&[0x22; 32]), alpha_pub)
+        } else {
+            (WgSecretKey::from_bytes(&[0x11; 32]), beta_pub)
+        };
+
+        let now = Instant::now();
+        // On the node with smaller local_key: outbound (initiated_by_us = true) wins over inbound.
+        let mut mux_low = PeerMuxState::new(&low_secret);
+        mux_low.upsert(high_pub, None);
+        let (outbound_low, _rx_out_low) = mpsc::channel(4);
+        let (inbound_low, _rx_in_low) = mpsc::channel(4);
+        assert!(
+            mux_low
+                .install_tcp_session(high_pub, outbound_low, true, now)
+                .is_some()
+        );
+        assert!(
+            mux_low
+                .install_tcp_session(high_pub, inbound_low, false, now)
+                .is_none(),
+            "inbound must lose tie-breaker when local_key < peer_key"
+        );
+
+        // On the node with larger local_key: inbound (initiated_by_us = false) wins over outbound.
+        let mut mux_high = PeerMuxState::new(&high_secret);
+        mux_high.upsert(low_pub, None);
+        let (outbound_high, _rx_out_high) = mpsc::channel(4);
+        let (inbound_high, _rx_in_high) = mpsc::channel(4);
+        assert!(
+            mux_high
+                .install_tcp_session(low_pub, outbound_high, true, now)
+                .is_some()
+        );
+        assert!(
+            mux_high
+                .install_tcp_session(low_pub, inbound_high, false, now)
+                .is_some(),
+            "inbound must supersede outbound when peer_key < local_key"
         );
     }
 }

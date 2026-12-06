@@ -43,7 +43,7 @@ pub(crate) fn build_quic_configs(
     crls: Arc<RwLock<Vec<Vec<u8>>>>,
     authorized: Arc<RwLock<AuthorizedPeers>>,
     mtu: u16,
-) -> Result<(ClientConfig, ServerConfig), QuinnError> {
+) -> Result<(ClientConfig, ServerConfig, Arc<HopakVerifier>), QuinnError> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = match settings.pq_kem {
         PqKem::X25519MlKem768 => vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
@@ -65,7 +65,7 @@ pub(crate) fn build_quic_configs(
         Arc::clone(&provider),
     ));
 
-    let rustls_client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+    let mut rustls_client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13])
         .map_err(|source| QuinnError::Tls {
             source: Box::new(source),
@@ -79,13 +79,16 @@ pub(crate) fn build_quic_configs(
         .map_err(|source| QuinnError::Tls {
             source: Box::new(source),
         })?;
+    // Disable TLS 1.3 PSK session resumption so every reconnect runs HopakVerifier against live
+    // CRLs and SPKI pins (CRYPTO-04).
+    rustls_client.resumption = rustls::client::Resumption::disabled();
 
-    let rustls_server = rustls::ServerConfig::builder_with_provider(provider)
+    let mut rustls_server = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|source| QuinnError::Tls {
             source: Box::new(source),
         })?
-        .with_client_cert_verifier(verifier)
+        .with_client_cert_verifier(Arc::<HopakVerifier>::clone(&verifier))
         .with_single_cert(
             vec![bundle.cert_der.clone()],
             PrivateKeyDer::Pkcs8(bundle.pkcs8_der.clone_key()),
@@ -93,6 +96,8 @@ pub(crate) fn build_quic_configs(
         .map_err(|source| QuinnError::Tls {
             source: Box::new(source),
         })?;
+    rustls_server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    rustls_server.send_tls13_tickets = 0;
 
     let transport = Arc::new(build_transport_config(settings.congestion, mtu)?);
 
@@ -123,7 +128,7 @@ pub(crate) fn build_quic_configs(
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server));
     server_cfg.transport_config(transport);
 
-    Ok((client_cfg, server_cfg))
+    Ok((client_cfg, server_cfg, verifier))
 }
 
 pub(crate) fn build_endpoint_config() -> Result<EndpointConfig, QuinnError> {
@@ -138,7 +143,7 @@ pub(crate) fn build_endpoint_config() -> Result<EndpointConfig, QuinnError> {
         .map_err(|source| QuinnError::Tls {
             source: Box::new(source),
         })?;
-    cfg.cid_generator(move || Box::new(MacCidGenerator::new(Arc::clone(&cid_key))));
+    cfg.cid_generator(move || Box::new(MacCidGenerator::new(&cid_key)));
     Ok(cfg)
 }
 

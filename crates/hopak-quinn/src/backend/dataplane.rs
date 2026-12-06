@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use webpki::EndEntityCert;
 
-use crate::certs::{PEER_SAN_DNS, extract_peer_key};
+use crate::certs::{extract_peer_key, peer_server_name};
 use crate::defense::DefenseTelemetry;
 use crate::mux::PeerMuxState;
 use crate::slab::BytesSlabPool;
@@ -203,23 +203,23 @@ pub(crate) fn spawn_accept_loop(pipe: SharedPipeline) -> JoinHandle<()> {
                         break;
                     };
                     let virtual_addr = incoming.remote_address();
-                    let (known_slot, phys_addr) = {
+                    let (expected_slot_peer, phys_addr) = {
                         let mux_guard = pipe
                             .mux
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         (
-                            mux_guard.is_known_virtual_addr(virtual_addr),
+                            mux_guard.peer_key_for_virtual(virtual_addr),
                             mux_guard.physical_addr_for_virtual(virtual_addr),
                         )
                     };
-                    if !known_slot {
+                    let Some(initial_expected_peer) = expected_slot_peer else {
                         incoming.ignore();
                         if let Some(addr) = phys_addr {
                             pipe.emit_reject(addr, RejectReason::UnknownPeer);
                         }
                         continue;
-                    }
+                    };
                     let Ok(connecting) = incoming.accept() else {
                         continue;
                     };
@@ -247,11 +247,41 @@ pub(crate) fn spawn_accept_loop(pipe: SharedPipeline) -> JoinHandle<()> {
                         let Some(peer_key) = verified_peer_key_of(&conn) else {
                             tracing::warn!("inbound QUIC peer certificate lacked hopak peer identity");
                             conn.close(VarInt::from_u32(1), b"missing peer identity");
+                            inner_pipe
+                                .mux
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clear_pending_handshake(&initial_expected_peer);
                             if let Some(addr) = phys_addr {
                                 inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
                             }
                             return;
                         };
+                        // Enforce strict outer-mux-slot to inner-TLS peer channel binding (CRYPTO-02).
+                        let (current_expected_peer, current_phys) = {
+                            let mut mux_guard = inner_pipe
+                                .mux
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let expected = mux_guard.peer_key_for_virtual(virtual_addr);
+                            let phys = mux_guard.physical_addr_for_virtual(virtual_addr);
+                            if peer_key != initial_expected_peer || expected != Some(peer_key) {
+                                mux_guard.clear_pending_handshake(&initial_expected_peer);
+                            }
+                            (expected, phys)
+                        };
+                        if peer_key != initial_expected_peer || current_expected_peer != Some(peer_key) {
+                            tracing::warn!(
+                                cert_peer = %peer_key,
+                                slot_peer = %initial_expected_peer,
+                                "inbound QUIC peer identity mismatched outer mux slot"
+                            );
+                            conn.close(VarInt::from_u32(1), b"channel binding mismatch");
+                            if let Some(addr) = current_phys.or(phys_addr) {
+                                inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
+                            }
+                            return;
+                        }
                         install_connection(&inner_pipe, peer_key, conn, false);
                     }, &spawn_rt);
                 }
@@ -497,7 +527,8 @@ pub(crate) fn ensure_connecting(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear_pending_handshake(&peer_key);
-    let Ok(connecting) = pipe.endpoint.connect(vaddr, PEER_SAN_DNS) else {
+    let server_name = peer_server_name(peer_key);
+    let Ok(connecting) = pipe.endpoint.connect(vaddr, &server_name) else {
         return;
     };
     tracing::debug!(peer = %peer_key, "initiating outbound QUIC PQC mTLS handshake");
@@ -789,10 +820,251 @@ pub(crate) fn rearm_keepalive(runtime: &Handle, peer: &mut PeerRuntime) {
     }));
 }
 
-fn verified_peer_key_of(conn: &Connection) -> Option<WgPublicKey> {
+pub(crate) fn peer_leaf_cert_of(conn: &Connection) -> Option<CertificateDer<'static>> {
     let any = conn.peer_identity()?;
     let certs = any.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-    let leaf = certs.first()?;
-    let parsed = EndEntityCert::try_from(leaf).ok()?;
+    certs.into_iter().next()
+}
+
+fn verified_peer_key_of(conn: &Connection) -> Option<WgPublicKey> {
+    let leaf = peer_leaf_cert_of(conn)?;
+    let parsed = EndEntityCert::try_from(&leaf).ok()?;
     extract_peer_key(&parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use hopak_core::defense::DefenseEvent;
+    use hopak_core::{DeviceId, DeviceSpec, PeerOp, WgBackend as _};
+    use hopak_trust::WgSecretKey;
+
+    use super::*;
+    use crate::backend::QuinnBackend;
+    use crate::backend::config::{build_endpoint_config, build_quic_configs};
+    use crate::certs::{
+        CERT_ROTATION_SECS, OwnerCaSigner, build_node_cert_with_seed, derive_participant_spki_from_seed,
+    };
+    use crate::defense::{DEFAULT_DEFENSE_CHANNEL_CAPACITY, DefenseTelemetryReceiver, FastDropCache};
+    use crate::mux::{PeerMuxSocket, TcpFallbackCounters, TcpRxQueue, bind_udp_socket};
+    use crate::settings::{
+        CaSecretSeed, CertMode, CongestionKind, OwnerCaMaterial, PqKem, PqSig, QuicIdentitySeed,
+        QuinnSettings, TcpFallbackMode,
+    };
+    use crate::verify::AuthorizedPeers;
+
+    fn make_owner_ca_settings(root: &[u8], leaf: Vec<u8>) -> QuinnSettings {
+        QuinnSettings {
+            cert_mode: CertMode::OwnerCa,
+            pq_kem: PqKem::X25519MlKem768,
+            pq_sig: PqSig::MlDsa65,
+            congestion: CongestionKind::Unconstrained,
+            owner_ca: Some(OwnerCaMaterial {
+                root_ca_cert_der: root.to_vec(),
+                participant_cert_der: leaf,
+            }),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ..QuinnSettings::default()
+        }
+    }
+
+    fn build_rogue_impersonator_endpoint(
+        outer_dh_sk: &WgSecretKey,
+        spoofed_tls_pk: WgPublicKey,
+        spoofed_tls_seed: &QuicIdentitySeed,
+        rogue_settings: &QuinnSettings,
+        target_pk: WgPublicKey,
+        target_udp: SocketAddr,
+    ) -> (Endpoint, SocketAddr, SocketAddr) {
+        let rogue_bundle =
+            build_node_cert_with_seed(spoofed_tls_pk, spoofed_tls_seed, rogue_settings).expect("bundle");
+        let rogue_auth = Arc::new(RwLock::new(AuthorizedPeers::new(false)));
+        rogue_auth.write().expect("w").upsert(target_pk, None);
+        let (rogue_client_cfg, _rogue_srv_cfg, _ver) = build_quic_configs(
+            &rogue_bundle,
+            rogue_settings,
+            Arc::new(RwLock::new(Vec::new())),
+            rogue_auth,
+            1360,
+        )
+        .expect("rogue quic cfg");
+        let udp = bind_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).expect("udp");
+        let rogue_local = udp.local_addr().expect("local");
+        let rogue_mux = Arc::new(Mutex::new(PeerMuxState::with_tcp_fallback(
+            outer_dh_sk,
+            TcpFallbackMode::Off,
+            Arc::new(TcpFallbackCounters::default()),
+        )));
+        let vaddr_target = {
+            let mut g = rogue_mux.lock().expect("mux");
+            g.upsert(target_pk, Some(target_udp));
+            g.virtual_addr_of(&target_pk).expect("vaddr target")
+        };
+        let mux_sock = Arc::new(PeerMuxSocket::new(
+            Arc::new(udp),
+            rogue_local,
+            Arc::clone(&rogue_mux),
+            Arc::new(TcpRxQueue::new()),
+            FastDropCache::new(),
+            None,
+        ));
+        let mut rogue_ep = Endpoint::new_with_abstract_socket(
+            build_endpoint_config().expect("ep cfg"),
+            None,
+            mux_sock,
+            quinn::default_runtime().expect("rt"),
+        )
+        .expect("rogue ep");
+        rogue_ep.set_default_client_config(rogue_client_cfg);
+        (rogue_ep, rogue_local, vaddr_target)
+    }
+
+    async fn setup_channel_binding_server(
+        ca: &OwnerCaSigner,
+        root: &[u8],
+        now: u64,
+        server_secret: &WgSecretKey,
+        server_seed: QuicIdentitySeed,
+        peers: &[(WgPublicKey, Ipv4Addr)],
+    ) -> (QuinnBackend, DefenseTelemetryReceiver, SocketAddr) {
+        let server_pub = server_secret.public_key();
+        let spki = derive_participant_spki_from_seed(&server_seed, server_pub, PqSig::MlDsa65).expect("spki");
+        let cert = ca
+            .issue_participant_cert_at(server_pub, &spki, now, CERT_ROTATION_SECS)
+            .expect("cert")
+            .to_vec();
+        let (telemetry, rx_def) = DefenseTelemetry::channel(DEFAULT_DEFENSE_CHANNEL_CAPACITY);
+        let (mut srv, _tap) =
+            QuinnBackend::open_in_memory(DeviceId::Mesh, make_owner_ca_settings(root, cert)).expect("open");
+        srv = srv
+            .with_identity_seed(server_seed)
+            .with_defense_channel(telemetry);
+        srv.configure(&DeviceSpec {
+            device: DeviceId::Mesh,
+            private_key: WgSecretKey::from_bytes(server_secret.expose_bytes()),
+            listen_port: 0,
+            mtu: 1360,
+        })
+        .await
+        .expect("cfg");
+        let addr = srv.local_udp_addr().expect("addr");
+        let ops: Vec<PeerOp> = peers
+            .iter()
+            .map(|&(key, ip)| PeerOp::Upsert {
+                key,
+                psk: None,
+                allowed_ips: vec![IpNet::host(IpAddr::V4(ip))],
+                keepalive_s: 0,
+                initial_endpoint: None,
+            })
+            .collect();
+        srv.apply(&ops).await.expect("apply");
+        (srv, rx_def, addr)
+    }
+
+    #[tokio::test]
+    async fn inbound_outer_slot_to_inner_tls_peer_channel_binding_rejects_impersonation() {
+        // CRYPTO-02 end-to-end attack test:
+        // Rogue Peer C authenticates on outer static-DH slot C (using C's WgSecretKey),
+        // but presents Peer B's valid OwnerCa TLS certificate inside the inner QUIC handshake.
+        // `spawn_accept_loop` MUST close the connection, emit `RejectReason::UnknownPeer`,
+        // and NEVER install a session for Peer B or Peer C.
+        let ca = OwnerCaSigner::new(CaSecretSeed::from_bytes(&[0x77; 32]), PqSig::MlDsa65);
+        let root = ca.root_ca_cert_der().expect("root").to_vec();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            .saturating_sub(60);
+
+        let server_secret = WgSecretKey::from_bytes(&[0x11; 32]);
+        let victim_secret = WgSecretKey::from_bytes(&[0x22; 32]);
+        let rogue_secret = WgSecretKey::from_bytes(&[0x33; 32]);
+        let server_pub = server_secret.public_key();
+        let victim_pub = victim_secret.public_key();
+        let rogue_pub = rogue_secret.public_key();
+        let server_seed = QuicIdentitySeed::from_bytes(&[0xA1; 32]);
+        let victim_seed = QuicIdentitySeed::from_bytes(&[0xB1; 32]);
+
+        let (mut srv, mut rx_def, addr_srv) = setup_channel_binding_server(
+            &ca,
+            &root,
+            now,
+            &server_secret,
+            server_seed,
+            &[
+                (victim_pub, Ipv4Addr::new(100, 64, 0, 2)),
+                (rogue_pub, Ipv4Addr::new(100, 64, 0, 3)),
+            ],
+        )
+        .await;
+
+        let spki_vic =
+            derive_participant_spki_from_seed(&victim_seed, victim_pub, PqSig::MlDsa65).expect("spki");
+        let cert_vic = ca
+            .issue_participant_cert_at(victim_pub, &spki_vic, now, CERT_ROTATION_SECS)
+            .expect("cert vic")
+            .to_vec();
+        let rogue_settings = make_owner_ca_settings(&root, cert_vic);
+        let (rogue_ep, rogue_local, vaddr_srv) = build_rogue_impersonator_endpoint(
+            &rogue_secret,
+            victim_pub,
+            &victim_seed,
+            &rogue_settings,
+            server_pub,
+            addr_srv,
+        );
+        srv.apply(&[PeerOp::SetEndpoint {
+            key: rogue_pub,
+            endpoint: rogue_local,
+        }])
+        .await
+        .expect("set rogue endpoint");
+
+        let connecting = rogue_ep
+            .connect(vaddr_srv, &peer_server_name(server_pub))
+            .expect("connect");
+        if let Ok(conn) = tokio::time::timeout(Duration::from_secs(2), connecting)
+            .await
+            .expect("handshake finishes or closes")
+        {
+            let closed = tokio::time::timeout(Duration::from_secs(2), conn.closed())
+                .await
+                .expect("server MUST close mismatched channel binding connection");
+            assert!(
+                matches!(closed, ConnectionError::ApplicationClosed(_)),
+                "expected ApplicationClosed(channel binding mismatch), got {closed:?}"
+            );
+        }
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let item = rx_def.recv().await.expect("telemetry open");
+                if matches!(
+                    item,
+                    DefenseEvent::Reject {
+                        reason: RejectReason::UnknownPeer,
+                        ..
+                    }
+                ) {
+                    return item;
+                }
+            }
+        })
+        .await
+        .expect("channel binding mismatch must emit RejectReason::UnknownPeer");
+        assert!(matches!(
+            ev,
+            DefenseEvent::Reject {
+                reason: RejectReason::UnknownPeer,
+                ..
+            }
+        ));
+        for peer_stat in srv.snapshot().await.expect("snap") {
+            assert_eq!(peer_stat.handshake_age, None, "no session may be installed");
+        }
+        srv.close().await;
+    }
 }

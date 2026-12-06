@@ -14,15 +14,17 @@ use bytes::Bytes;
 use hopak_core::{BackendCaps, DeviceId, DeviceSpec, IpNet, PeerOp, PeerStats, WgBackend, WgError};
 use hopak_proto::WgPublicKey;
 use quinn::{Endpoint, VarInt};
+use rustls_pki_types::UnixTime;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::backend::config::{build_endpoint_config, build_quic_configs};
 use crate::backend::dataplane::{
-    PeerRuntime, SharedPipeline, ensure_connecting, rearm_keepalive, spawn_accept_loop, spawn_egress_loop,
+    PeerRuntime, SharedPipeline, ensure_connecting, peer_leaf_cert_of, rearm_keepalive, spawn_accept_loop,
+    spawn_egress_loop,
 };
-use crate::certs::build_node_cert;
+use crate::certs::build_node_cert_with_seed;
 use crate::defense::{DefenseTelemetry, FastDropCache};
 use crate::error::QuinnError;
 use crate::mux::{
@@ -30,11 +32,13 @@ use crate::mux::{
     bind_udp_socket, build_tcp_client_config, build_tcp_server_config, spawn_tcp_listener,
     spawn_tcp_supervisor,
 };
-use crate::settings::{PeerCarrier, QuicSpkiCommit, QuinnSettings, TcpFallbackStats};
+use crate::settings::{
+    CertMode, PeerCarrier, QuicIdentitySeed, QuicSpkiCommit, QuinnSettings, TcpFallbackStats,
+};
 use crate::tun::{
     EgressSource, PacketSink, PacketTap, TunEndpoint, TunOpener, memory_pair, open_fd_endpoint,
 };
-use crate::verify::AuthorizedPeers;
+use crate::verify::{AuthorizedPeers, HopakVerifier};
 
 /// Minimum device MTU accepted by `QuinnBackend` (`DESIGN.md` section 5.6).
 const MIN_MTU: u16 = 1280;
@@ -62,6 +66,7 @@ struct ActiveDevice {
     spki_commit: QuicSpkiCommit,
     crls: Arc<RwLock<Vec<Vec<u8>>>>,
     authorized: Arc<RwLock<AuthorizedPeers>>,
+    verifier: Arc<HopakVerifier>,
     pipeline: SharedPipeline,
     tcp_rx: Arc<TcpRxQueue>,
     tcp_counters: Arc<TcpFallbackCounters>,
@@ -89,11 +94,79 @@ impl Drop for ActiveDevice {
     }
 }
 
+impl ActiveDevice {
+    /// Re-verifies every currently open peer session against the live CRLs and SPKI pins,
+    /// closing any invalidated session immediately without holding locks across crypto (`CRYPTO-04`).
+    fn evict_invalidated_peers(&self, reason: &'static [u8]) {
+        let candidates: Vec<(
+            WgPublicKey,
+            usize,
+            Option<rustls_pki_types::CertificateDer<'static>>,
+        )> = {
+            let peers = self
+                .pipeline
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            peers
+                .iter()
+                .filter_map(|(key, peer)| {
+                    let conn = peer.connection.as_ref()?;
+                    Some((*key, conn.stable_id(), peer_leaf_cert_of(conn)))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let now = UnixTime::now();
+        let mut to_close = Vec::new();
+        for (peer_key, stable_id, leaf_opt) in candidates {
+            let valid = leaf_opt
+                .as_ref()
+                .is_some_and(|leaf| self.verifier.reverify_active_peer(peer_key, leaf, now).is_ok());
+            if !valid {
+                to_close.push((peer_key, stable_id));
+            }
+        }
+        if to_close.is_empty() {
+            return;
+        }
+        let mut evicted_any = false;
+        {
+            let mut peers = self
+                .pipeline
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (peer_key, stable_id) in to_close {
+                if let Some(peer) = peers.get_mut(&peer_key)
+                    && peer
+                        .connection
+                        .as_ref()
+                        .is_some_and(|c| c.stable_id() == stable_id)
+                {
+                    tracing::warn!(
+                        peer = %peer_key,
+                        "closing active QUIC session after CRL or SPKI pin update"
+                    );
+                    peer.close_session(reason);
+                    evicted_any = true;
+                }
+            }
+        }
+        if evicted_any {
+            self.pipeline.bump_route_gen();
+        }
+    }
+}
+
 /// Post-quantum QUIC + `rustls` mTLS tunnel backend implementing [`hopak_core::WgBackend`].
 pub struct QuinnBackend {
     runtime: Handle,
     device: DeviceId,
     settings: QuinnSettings,
+    identity_seed: Option<QuicIdentitySeed>,
     tun_opener: Option<TunOpener>,
     pending_memory_tun: Option<TunEndpoint>,
     pinned_spkis: BTreeMap<WgPublicKey, QuicSpkiCommit>,
@@ -128,6 +201,7 @@ impl QuinnBackend {
             runtime,
             device,
             settings,
+            identity_seed: None,
             tun_opener,
             pending_memory_tun: None,
             pinned_spkis: BTreeMap::new(),
@@ -154,6 +228,7 @@ impl QuinnBackend {
                 runtime,
                 device,
                 settings,
+                identity_seed: None,
                 tun_opener: None,
                 pending_memory_tun: Some(endpoint),
                 pinned_spkis: BTreeMap::new(),
@@ -163,6 +238,21 @@ impl QuinnBackend {
             },
             tap,
         ))
+    }
+
+    /// Supplies an independent post-quantum [`QuicIdentitySeed`] before [`WgBackend::configure`]
+    /// so `ML-DSA` signing keys are cryptographically decoupled from `X25519`
+    /// [`hopak_trust::WgSecretKey`] (`CRYPTO-01`).
+    #[must_use]
+    pub fn with_identity_seed(mut self, seed: QuicIdentitySeed) -> Self {
+        self.identity_seed = Some(seed);
+        self
+    }
+
+    /// Sets or replaces the independent post-quantum [`QuicIdentitySeed`] prior to
+    /// [`WgBackend::configure`] (`CRYPTO-01`).
+    pub fn set_identity_seed(&mut self, seed: QuicIdentitySeed) {
+        self.identity_seed = Some(seed);
     }
 
     /// Attaches a non-blocking bounded [`DefenseTelemetry`] sender before [`WgBackend::configure`]
@@ -242,28 +332,36 @@ impl QuinnBackend {
         self.active.as_ref().map(|dev| dev.spki_commit)
     }
 
-    /// Explicitly pins `peer`'s expected `ML-DSA` SPKI commitment (`CertMode::SelfIssued` Roster pin).
+    /// Explicitly pins `peer`'s expected `ML-DSA` SPKI commitment (`CertMode::SelfIssued` Roster pin)
+    /// and immediately closes any active session whose leaf certificate does not match (`CRYPTO-04`).
     pub fn pin_peer_spki(&mut self, peer: WgPublicKey, commit: QuicSpkiCommit) {
         self.pinned_spkis.insert(peer, commit);
         if let Some(active) = &self.active {
-            let mut auth = active
-                .authorized
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            auth.upsert(peer, Some(commit));
+            {
+                let mut auth = active
+                    .authorized
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                auth.upsert(peer, Some(commit));
+            }
+            active.evict_invalidated_peers(b"spki pin mismatch");
         }
     }
 
-    /// Hot-reloads the DER-encoded RFC 5280 X.509 v2 CRLs enforced in [`crate::CertMode::OwnerCa`] handshakes
-    /// without restarting the QUIC endpoint.
+    /// Hot-reloads the DER-encoded RFC 5280 X.509 v2 CRLs enforced in [`crate::CertMode::OwnerCa`]
+    /// handshakes without restarting the QUIC endpoint and immediately evicts any established
+    /// sessions whose certificates are now revoked (`CRYPTO-04`).
     pub fn update_crls(&mut self, crl_ders: Vec<Vec<u8>>) {
         self.settings.owner_ca_crls.clone_from(&crl_ders);
         if let Some(active) = &self.active {
-            let mut guard = active
-                .crls
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = crl_ders;
+            {
+                let mut guard = active
+                    .crls
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = crl_ders;
+            }
+            active.evict_invalidated_peers(b"certificate revoked");
         }
     }
 
@@ -399,10 +497,23 @@ impl QuinnBackend {
         }
 
         let preserved = self.take_preserved_peers().await;
-        let bundle = build_node_cert(&spec.private_key, &self.settings)?;
+        if self.identity_seed.is_none() {
+            match self.settings.cert_mode {
+                CertMode::SelfIssued => {
+                    self.identity_seed = Some(QuicIdentitySeed::generate()?);
+                }
+                CertMode::OwnerCa => {
+                    return Err(QuinnError::MissingIdentitySeed);
+                }
+            }
+        }
+        let Some(identity_seed) = self.identity_seed.as_ref() else {
+            return Err(QuinnError::MissingIdentitySeed);
+        };
+        let bundle = build_node_cert_with_seed(pub_key, identity_seed, &self.settings)?;
         let crls = Arc::new(RwLock::new(self.settings.owner_ca_crls.clone()));
         let authorized = self.init_authorized_peers();
-        let (client_cfg, server_cfg) = build_quic_configs(
+        let (client_cfg, server_cfg, verifier) = build_quic_configs(
             &bundle,
             &self.settings,
             Arc::clone(&crls),
@@ -453,6 +564,7 @@ impl QuinnBackend {
             spki_commit: bundle.spki_commit,
             crls,
             authorized,
+            verifier,
             pipeline,
             tcp_rx,
             tcp_counters,
@@ -637,7 +749,7 @@ impl QuinnBackend {
     }
 
     fn init_authorized_peers(&self) -> Arc<RwLock<AuthorizedPeers>> {
-        let mut auth = AuthorizedPeers::default();
+        let mut auth = AuthorizedPeers::new(self.settings.allow_unpinned_self_issued_tofu);
         for (key, commit) in &self.pinned_spkis {
             auth.upsert(*key, Some(*commit));
         }

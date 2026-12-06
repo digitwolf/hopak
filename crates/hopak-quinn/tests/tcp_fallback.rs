@@ -60,6 +60,7 @@ fn settings_with_tcp(tcp: TcpFallbackSettings) -> QuinnSettings {
         owner_ca_crls: Vec::new(),
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         tcp_fallback: tcp,
+        ..QuinnSettings::default()
     }
 }
 

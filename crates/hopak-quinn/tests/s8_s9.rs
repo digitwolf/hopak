@@ -778,6 +778,8 @@ async fn s9_dual_end_roaming_dialled_and_accepted_without_rehandshake() {
 
     let server_orig = server.local_udp_addr().expect("server orig");
     let client_orig = client.local_udp_addr().expect("client orig");
+    server.pin_peer_spki(client_pk, client.local_spki_commit().expect("client spki"));
+    client.pin_peer_spki(server_pk, server.local_spki_commit().expect("server spki"));
 
     server
         .apply(&[PeerOp::Upsert {
@@ -924,6 +926,8 @@ async fn s9_spoofed_and_replayed_packets_never_move_endpoint_under_active_traffi
     let (mut client, mut client_tap, client_pk) = open_configured(0x96, bind_v4, 1400).await;
     let server_addr = server.local_udp_addr().expect("server addr");
     let client_addr = client.local_udp_addr().expect("client addr");
+    server.pin_peer_spki(client_pk, client.local_spki_commit().expect("client spki"));
+    client.pin_peer_spki(server_pk, server.local_spki_commit().expect("server spki"));
 
     let proxy = spawn_wire_proxy(bind_v4, client_addr, server_addr).await;
     server
@@ -1003,10 +1007,12 @@ async fn s9_spoofed_and_replayed_packets_never_move_endpoint_under_active_traffi
 
 /// Measures direct 1280-byte IPv4 & IPv6 wire UDP payload lengths over the given underlay family.
 async fn measure_direct_1280_on_underlay(bind_ip: IpAddr, seed_src: u8, seed_dst: u8) -> (usize, usize) {
-    let (mut sender, sender_tap, sender_pk) = open_configured(seed_src, bind_ip, 1400).await;
+    let (mut sender, mut sender_tap, sender_pk) = open_configured(seed_src, bind_ip, 1400).await;
     let (mut receiver, mut receiver_tap, receiver_pk) = open_configured(seed_dst, bind_ip, 1400).await;
     let sender_addr = sender.local_udp_addr().expect("sender addr");
     let receiver_addr = receiver.local_udp_addr().expect("receiver addr");
+    sender.pin_peer_spki(receiver_pk, receiver.local_spki_commit().expect("receiver spki"));
+    receiver.pin_peer_spki(sender_pk, sender.local_spki_commit().expect("sender spki"));
     let proxy = spawn_wire_proxy(bind_ip, sender_addr, receiver_addr).await;
 
     sender
@@ -1031,6 +1037,11 @@ async fn measure_direct_1280_on_underlay(bind_ip: IpAddr, seed_src: u8, seed_dst
         .expect("apply receiver");
 
     exchange_pair(&sender_tap, &mut receiver_tap, APP_A_V6, APP_B_V6, b"warm").await;
+    // Complete one reverse packet + unidirectional flush so post-handshake QUIC control frames
+    // (`HANDSHAKE_DONE` ACK, `ACK_FREQUENCY`, `NEW_CONNECTION_ID`) settle before measuring the
+    // pure single-datagram 1280-byte wire size.
+    exchange_pair(&receiver_tap, &mut sender_tap, APP_B_V6, APP_A_V6, b"warm-reply").await;
+    exchange_pair(&sender_tap, &mut receiver_tap, APP_A_V6, APP_B_V6, b"warm-flush").await;
 
     proxy.left_to_right.lock().expect("clear").clear();
     let pkt_v6 = make_ipv6_packet(APP_A_V6, APP_B_V6, &[0x6B; 1240]);
@@ -1369,6 +1380,15 @@ async fn setup_nested_relay_rig() -> NestedRelayRig {
     let (mut left, tap_left, left_pk) = open_configured(0xB1, bind_v4, 1400).await;
     let (mut relay, tap_relay, relay_pk) = open_configured(0xB2, bind_v4, 1400).await;
     let (mut right, tap_right, right_pk) = open_configured(0xB3, bind_v4, 1400).await;
+    let left_commit = left.local_spki_commit().expect("left spki");
+    let relay_commit = relay.local_spki_commit().expect("relay spki");
+    let right_commit = right.local_spki_commit().expect("right spki");
+    relay.pin_peer_spki(left_pk, left_commit);
+    relay.pin_peer_spki(right_pk, right_commit);
+    left.pin_peer_spki(relay_pk, relay_commit);
+    left.pin_peer_spki(right_pk, right_commit);
+    right.pin_peer_spki(relay_pk, relay_commit);
+    right.pin_peer_spki(left_pk, left_commit);
 
     let left_addr = left.local_udp_addr().expect("left addr");
     let relay_addr = relay.local_udp_addr().expect("relay addr");
@@ -1523,6 +1543,15 @@ async fn verify_c7_pinned_upgrade(rig: &mut NestedRelayRig) {
     );
 }
 
+async fn relay_deliver(tx: &mpsc::Sender<Bytes>, rx: &mut mpsc::Receiver<Bytes>, pkt: Bytes) {
+    tx.send(pkt.clone()).await.expect("relay send");
+    let got = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("relay recv timeout")
+        .expect("relay channel open");
+    assert_eq!(got, pkt);
+}
+
 #[tokio::test]
 async fn s9_c6_c7_nested_relay_and_1280_byte_wire_mtu_measurements() {
     // Part 1: Direct 1280-byte IPv4 and IPv6 measurements on BOTH IPv4 and IPv6 underlays.
@@ -1532,9 +1561,10 @@ async fn s9_c6_c7_nested_relay_and_1280_byte_wire_mtu_measurements() {
         measure_direct_1280_on_underlay(IpAddr::V6(Ipv6Addr::LOCALHOST), 0xA3, 0xA4).await;
 
     for measured_udp in [v4_u_v6_udp, v4_u_v4_udp, v6_u_v6_udp, v6_u_v4_udp] {
-        // 1280 B inner + 24 B stealth + 27..=30 B QUIC 1-RTT/DATAGRAM = 1331..=1334 B UDP payload.
+        // 1280 B inner + 24 B stealth + 31..=34 B QUIC 1-RTT/DATAGRAM (12 B HMAC-SHA256 CID,
+        // CRYPTO-15) = 1335..=1338 B UDP payload.
         assert!(
-            (1331..=1334).contains(&measured_udp),
+            (1335..=1338).contains(&measured_udp),
             "unexpected direct 1280 B outer UDP payload: {measured_udp} B"
         );
         assert!(measured_udp + IPV4_UDP_OVERHEAD <= PPPOE_MTU);
@@ -1544,28 +1574,18 @@ async fn s9_c6_c7_nested_relay_and_1280_byte_wire_mtu_measurements() {
     // Part 2: C6 real 3-node nested relay carrying 1280-byte packets unfragmented.
     let mut rig = setup_nested_relay_rig().await;
     let warm = make_ipv6_packet(APP_A_V6, APP_B_V6, b"nested C6 warmup");
-    rig.inject_left.send(warm.clone()).await.expect("send warm");
-    assert_eq!(
-        timeout(Duration::from_secs(5), rig.app_rx_right.recv())
-            .await
-            .expect("nested C6 warmup arrives")
-            .expect("app_rx_right"),
-        warm
-    );
+    relay_deliver(&rig.inject_left, &mut rig.app_rx_right, warm).await;
     let reply = make_ipv6_packet(APP_B_V6, APP_A_V6, b"nested C6 reply");
-    rig.inject_right.send(reply.clone()).await.expect("send reply");
-    assert_eq!(
-        timeout(Duration::from_secs(3), rig.app_rx_left.recv())
-            .await
-            .expect("nested C6 reply arrives")
-            .expect("app_rx_left"),
-        reply
-    );
+    relay_deliver(&rig.inject_right, &mut rig.app_rx_left, reply).await;
     assert_eq!(
         find_peer(&mut rig.right, rig.left_pk).await.endpoint,
         Some(rig.right_relay_handle)
     );
 
+    // Flush any pending QUIC ACK for `reply` on both `left -> right` and `left -> relay` with a
+    // tiny unidirectional packet before measuring the pure single-datagram 1280-byte wire sizes.
+    let flush = make_ipv6_packet(APP_A_V6, APP_B_V6, b"nested C6 ack flush");
+    relay_deliver(&rig.inject_left, &mut rig.app_rx_right, flush).await;
     rig.wire_left_relay.left_to_right.lock().expect("clear").clear();
     rig.max_nested_inner_ip.store(0, Ordering::Relaxed);
     rig.frag_count.store(0, Ordering::Relaxed);
@@ -1574,36 +1594,22 @@ async fn s9_c6_c7_nested_relay_and_1280_byte_wire_mtu_measurements() {
     payload_v6[..E2E_SECRET_MARKER.len()].copy_from_slice(E2E_SECRET_MARKER);
     let relayed_v6 = make_ipv6_packet(APP_A_V6, APP_B_V6, &payload_v6);
     assert_eq!(relayed_v6.len(), 1280);
-    rig.inject_left.send(relayed_v6.clone()).await.expect("send v6");
-    assert_eq!(
-        timeout(Duration::from_secs(3), rig.app_rx_right.recv())
-            .await
-            .expect("1280 relayed v6 arrives")
-            .expect("app_rx_right"),
-        relayed_v6
-    );
+    relay_deliver(&rig.inject_left, &mut rig.app_rx_right, relayed_v6).await;
 
     let mut payload_v4 = vec![0x7D_u8; 1260];
     payload_v4[..E2E_SECRET_MARKER.len()].copy_from_slice(E2E_SECRET_MARKER);
     let relayed_v4 = make_ipv4_packet(APP_A_V4, APP_B_V4, &payload_v4);
     assert_eq!(relayed_v4.len(), 1280);
-    rig.inject_left.send(relayed_v4.clone()).await.expect("send v4");
-    assert_eq!(
-        timeout(Duration::from_secs(3), rig.app_rx_right.recv())
-            .await
-            .expect("1280 relayed v4 arrives")
-            .expect("app_rx_right"),
-        relayed_v4
-    );
+    relay_deliver(&rig.inject_left, &mut rig.app_rx_right, relayed_v4).await;
 
     assert_eq!(rig.frag_count.load(Ordering::Relaxed), 0);
     assert!(!rig.relay_saw_plaintext.load(Ordering::Relaxed));
 
-    // Measured S9 wire sizes for an exact 1280-byte inner IP packet (1-byte PN on fresh session;
-    // widens by +1..+3 B per layer as PN grows to 2..4 B per RFC 9000):
-    // - Direct outer UDP payload:     1331 B (max 1334 B) -> IPv4 1359 B, IPv6 1379 B (<= 1492 PPPoE)
-    // - Nested inner IPv6+UDP (hpk0): 1379 B (max 1382 B; unfragmented inside hpk0 MTU 1400)
-    // - Relayed outer UDP payload:    1430 B (max 1436 B) -> IPv4 1458 B, IPv6 1478 B (<= 1492 PPPoE)
+    // Measured S9 wire sizes for an exact 1280-byte inner IP packet with 12-byte HMAC-SHA256 CIDs
+    // (1-byte PN on fresh session; widens by +1..+3 B per layer as PN grows to 2..4 B per RFC 9000):
+    // - Direct outer UDP payload:     1335 B (max 1338 B) -> IPv4 1363 B, IPv6 1383 B (<= 1492 PPPoE)
+    // - Nested inner IPv6+UDP (hpk0): 1383 B (max 1386 B; unfragmented inside hpk0 MTU 1400)
+    // - Relayed outer UDP payload:    1438 B (max 1444 B) -> IPv4 1466 B, IPv6 1486 B (<= 1492 PPPoE)
     let nested_inner = rig.max_nested_inner_ip.load(Ordering::Relaxed);
     let relayed_udp = rig
         .wire_left_relay
@@ -1615,10 +1621,10 @@ async fn s9_c6_c7_nested_relay_and_1280_byte_wire_mtu_measurements() {
         .max()
         .expect("captured relayed outer UDP");
     assert!(
-        (1379..=1382).contains(&nested_inner),
+        (1383..=1386).contains(&nested_inner),
         "nested inner {nested_inner}"
     );
-    assert!((1430..=1436).contains(&relayed_udp), "relayed udp {relayed_udp}");
+    assert!((1438..=1444).contains(&relayed_udp), "relayed udp {relayed_udp}");
     assert!(relayed_udp + IPV4_UDP_OVERHEAD <= PPPOE_MTU);
     assert!(relayed_udp + IPV6_UDP_OVERHEAD <= PPPOE_MTU);
     tracing::info!(

@@ -11,8 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hopak_core::{DeviceId, DeviceSpec, IpNet, PeerOp, WgBackend as _};
 use hopak_quinn::{
     CERT_MAX_LIFETIME_SECS, CERT_ROTATION_SECS, CaSecretSeed, CertMode, CongestionKind,
-    MIN_CERT_LIFETIME_SECS, OwnerCaMaterial, OwnerCaSigner, PqKem, PqSig, QuinnBackend, QuinnSettings,
-    RevokedCertEntry, derive_participant_spki, extract_cert_serial, verify_owner_ca_chain_with_crls,
+    MIN_CERT_LIFETIME_SECS, OwnerCaMaterial, OwnerCaSigner, PqKem, PqSig, QuicIdentitySeed, QuinnBackend,
+    QuinnSettings, RevokedCertEntry, derive_participant_spki_from_seed, extract_cert_serial,
+    verify_owner_ca_chain_with_crls,
 };
 use hopak_trust::WgSecretKey;
 use rustls_pki_types::UnixTime;
@@ -29,7 +30,8 @@ fn participant_cert_enforces_360_day_cap_and_distinct_rotation_serials() {
     let ca = OwnerCaSigner::new(CaSecretSeed::from_bytes(&[0x41; 32]), PqSig::MlDsa87);
     let root = ca.root_ca_cert_der().expect("root ca");
     let sk = WgSecretKey::from_bytes(&[0x11; 32]);
-    let spki = derive_participant_spki(&sk, PqSig::MlDsa87).expect("spki");
+    let id_seed = QuicIdentitySeed::from_bytes(&[0x91; 32]);
+    let spki = derive_participant_spki_from_seed(&id_seed, sk.public_key(), PqSig::MlDsa87).expect("spki");
     let now = unix_now();
 
     assert!(
@@ -89,8 +91,10 @@ fn mldsa_crl_revokes_matching_serial_and_rejects_expired_or_rogue_crl() {
 
     let sk_a = WgSecretKey::from_bytes(&[0x21; 32]);
     let sk_b = WgSecretKey::from_bytes(&[0x22; 32]);
-    let spki_a = derive_participant_spki(&sk_a, PqSig::MlDsa87).expect("spki a");
-    let spki_b = derive_participant_spki(&sk_b, PqSig::MlDsa87).expect("spki b");
+    let id_a = QuicIdentitySeed::from_bytes(&[0xA1; 32]);
+    let id_b = QuicIdentitySeed::from_bytes(&[0xA2; 32]);
+    let spki_a = derive_participant_spki_from_seed(&id_a, sk_a.public_key(), PqSig::MlDsa87).expect("spki a");
+    let spki_b = derive_participant_spki_from_seed(&id_b, sk_b.public_key(), PqSig::MlDsa87).expect("spki b");
 
     let now = unix_now();
     let cert_a = ca
@@ -164,7 +168,8 @@ async fn open_owner_ca_node(
     crls: Vec<Vec<u8>>,
 ) -> (QuinnBackend, hopak_quinn::PacketTap, WgSecretKey, Vec<u8>) {
     let sk = WgSecretKey::from_bytes(&[key_byte; 32]);
-    let spki = derive_participant_spki(&sk, PqSig::MlDsa65).expect("spki");
+    let id_seed = QuicIdentitySeed::from_bytes(&[key_byte.wrapping_add(0x80); 32]);
+    let spki = derive_participant_spki_from_seed(&id_seed, sk.public_key(), PqSig::MlDsa65).expect("spki");
     let cert = ca
         .issue_participant_cert_at(sk.public_key(), &spki, now, CERT_ROTATION_SECS)
         .expect("cert");
@@ -183,6 +188,7 @@ async fn open_owner_ca_node(
         ..QuinnSettings::default()
     };
     let (mut backend, tap) = QuinnBackend::open_in_memory(DeviceId::Mesh, settings).expect("open");
+    backend = backend.with_identity_seed(id_seed);
     backend
         .configure(&DeviceSpec {
             device: DeviceId::Mesh,
