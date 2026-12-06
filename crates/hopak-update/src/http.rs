@@ -127,7 +127,7 @@ pub enum HttpError {
         source: hyper::Error,
     },
     /// The server returned a non-2xx HTTP status code.
-    #[error("GitHub returned HTTP {status} for {url}")]
+    #[error("server returned HTTP {status} for {url}")]
     HttpStatus {
         /// Numeric HTTP status code.
         status: u16,
@@ -495,14 +495,12 @@ async fn read_bounded_body(
         }
         Ok(())
     };
-    let res = tokio::time::timeout(rem, read_fut)
-        .await
-        .map_err(|_elapsed| HttpError::Timeout {
-            url: final_url.to_owned(),
-        })?;
+    let timeout_res = tokio::time::timeout(rem, read_fut).await;
     drop(body);
     conn_guard.abort();
-    res?;
+    timeout_res.map_err(|_elapsed| HttpError::Timeout {
+        url: final_url.to_owned(),
+    })??;
     Ok(buf)
 }
 
@@ -533,6 +531,12 @@ fn validate_https_url(raw: &str, allowed_hosts: &[String]) -> Result<ParsedUrl, 
         url: raw.to_owned(),
         reason: "missing URL host",
     })?;
+    if authority.as_str().contains('@') {
+        return Err(HttpError::RejectedUrl {
+            url: raw.to_owned(),
+            reason: "URI userinfo is forbidden (RFC 9110 section 4.2.4)",
+        });
+    }
     let host = authority.host().to_ascii_lowercase();
     if !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
         return Err(HttpError::RejectedUrl {
@@ -1080,6 +1084,11 @@ mod tests {
         let _err = validate_https_url("http://www.spamhaus.org/drop/drop.txt", &allowed).unwrap_err();
         let _err = validate_https_url("https://169.254.169.254/latest/meta-data", &allowed).unwrap_err();
         let _err = validate_https_url("https://evil.example.invalid/drop.txt", &allowed).unwrap_err();
+        // RFC 9110 §4.2.4: URI userinfo MUST be rejected.
+        let _err =
+            validate_https_url("https://user:pass@www.spamhaus.org/drop/drop.txt", &allowed).unwrap_err();
+        let _err = validate_https_url("https://www.spamhaus.org@evil.example.invalid/drop.txt", &allowed)
+            .unwrap_err();
 
         assert_eq!(
             sanitize_etag("W/\"abc-123\""),

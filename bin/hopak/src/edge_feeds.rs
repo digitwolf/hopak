@@ -7,7 +7,6 @@
 //! `/var/lib/hopak/feeds/<id>.netset` (`0644`, `O_NOFOLLOW`, `fsync` + `rename`) alongside its
 //! `.meta.json` `ETag` sidecar, and notifies `hopakd` via `Req::EdgeFeedsCmd { action: "reload" }`.
 
-use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -21,7 +20,7 @@ use hopak_core::edge::{
 };
 use hopak_proto::wire::{self, local_reply::Reply, local_request::Req};
 use hopak_update::CURRENT_VERSION;
-use hopak_update::http::{ConditionalFetch, FeedHttpClient};
+use hopak_update::http::{ConditionalFetch, FeedHttpClient, load_system_roots};
 use hopakd::LocalClient;
 use hopakd::edge::config::{EdgeSettings, FEEDS_DIR};
 use serde_json::{Value, json};
@@ -305,18 +304,15 @@ async fn run_update(
         return Ok(());
     }
 
-    let allowed_hosts: Vec<String> = THREAT_FEED_PRESETS
-        .iter()
-        .map(|p| p.host.to_owned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let client = FeedHttpClient::with_system_roots(allowed_hosts, CURRENT_VERSION)
-        .context("initializing TLS 1.3 Threat-IP feed client")?;
+    let roots = load_system_roots().context("loading system TLS CA certificates for Threat-IP feeds")?;
 
     let mut updated_any = false;
     let mut failures = 0_usize;
     for preset in targets {
+        // Scope each preset's allowlist strictly to its own exact host so a compromised mirror cannot
+        // redirect across presets (e.g., to multi-tenant `raw.githubusercontent.com`).
+        let client = FeedHttpClient::with_roots(roots.clone(), vec![preset.host.to_owned()], CURRENT_VERSION)
+            .with_context(|| format!("initializing TLS 1.3 client for {}", preset.id))?;
         match update_preset_with_client(&client, preset, preset.url, state_dir).await {
             Ok(FeedUpdateOutcome::Updated {
                 cidr_v4,
@@ -395,7 +391,30 @@ pub async fn update_preset_with_client(
     let netset_path = feeds_dir.join(preset.filename);
     let meta_path = feeds_dir.join(format!("{}.meta.json", preset.id));
 
-    let cached_etag = if netset_path.is_file() {
+    // Reject symlinks or non-regular files BEFORE fetching so `304 Not Modified` cannot silently pass
+    // against a tampered symlink target.
+    let netset_exists_regular = match fs::symlink_metadata(&netset_path) {
+        Ok(meta) if meta.file_type().is_file() => true,
+        Ok(_) => bail!(
+            "destination feed path {} is not a regular file",
+            netset_path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting destination feed path {}", netset_path.display()));
+        }
+    };
+    if let Ok(meta) = fs::symlink_metadata(&meta_path)
+        && !meta.file_type().is_file()
+    {
+        bail!(
+            "destination metadata path {} is not a regular file",
+            meta_path.display()
+        );
+    }
+
+    let cached_etag = if netset_exists_regular {
         read_cached_etag(&meta_path)
     } else {
         None
@@ -764,5 +783,35 @@ mod tests {
         let future = SystemTime::now() + Duration::from_secs(THREAT_FEED_STALE_SECS + 60);
         let stale = inspect_local_feed(&feed_path, future);
         assert!(stale.stale);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn update_preset_rejects_symlink_destination_before_fetch() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let feeds_dir = dir.path().join(FEEDS_DIR);
+        fs::create_dir(&feeds_dir).unwrap();
+        let target = dir.path().join("outside.txt");
+        fs::write(&target, b"198.51.100.0/24\n").unwrap();
+        let preset = find_preset("spamhaus-drop").unwrap();
+        symlink(&target, feeds_dir.join(preset.filename)).unwrap();
+
+        let client = FeedHttpClient::with_roots(
+            hopak_update::http::load_system_roots().unwrap_or_else(|_| {
+                // Fallback only if test host lacks CA bundle; symlink check runs before TLS connect.
+                panic!("system roots unavailable");
+            }),
+            vec![preset.host.to_owned()],
+            CURRENT_VERSION,
+        )
+        .unwrap();
+        let err = update_preset_with_client(&client, preset, preset.url, dir.path())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "expected symlink rejection before fetch, got: {err:#}"
+        );
     }
 }

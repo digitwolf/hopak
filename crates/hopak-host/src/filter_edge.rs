@@ -594,10 +594,10 @@ fn render_input_chain(out: &mut Out, cfg: &EdgeFilterConfig) {
         "\t\tiifname \"{wan}\" ip6 hoplimit 255 icmpv6 type {{ nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept"
     ));
     out.line(format_args!(
-        "\t\tiifname \"{wan}\" ip saddr @{EDGE_THREAT_CIDR_V4_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+        "\t\tiifname \"{wan}\" ip saddr @{EDGE_THREAT_CIDR_V4_SET} counter name edge_threat_ip_drop goto edge_log_wan_drop"
     ));
     out.line(format_args!(
-        "\t\tiifname \"{wan}\" ip6 saddr @{EDGE_THREAT_CIDR_V6_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+        "\t\tiifname \"{wan}\" ip6 saddr @{EDGE_THREAT_CIDR_V6_SET} counter name edge_threat_ip_drop goto edge_log_wan_drop"
     ));
     out.line(format_args!(
         "\t\tiifname \"{wan}\" udp dport @edge_outer_ports accept"
@@ -668,10 +668,10 @@ fn render_forward_chain(out: &mut Out, cfg: &EdgeFilterConfig) {
     out.raw("\t\tct state related accept");
     out.raw("\t\tct state established ct direction reply accept");
     out.line(format_args!(
-        "\t\tiifname \"{wan}\" ip saddr @{EDGE_THREAT_CIDR_V4_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+        "\t\tiifname \"{wan}\" ip saddr @{EDGE_THREAT_CIDR_V4_SET} counter name edge_threat_ip_drop goto edge_log_wan_drop"
     ));
     out.line(format_args!(
-        "\t\tiifname \"{wan}\" ip6 saddr @{EDGE_THREAT_CIDR_V6_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+        "\t\tiifname \"{wan}\" ip6 saddr @{EDGE_THREAT_CIDR_V6_SET} counter name edge_threat_ip_drop goto edge_log_wan_drop"
     ));
     out.line(format_args!(
         "\t\tiifname \"{wan}\" oifname \"{lan}\" counter name edge_wan_fwd_drop goto edge_log_wan_drop"
@@ -1281,12 +1281,13 @@ mod tests {
             text.contains("add element inet hopak-edge edge_threat_cidr_v6 { 2001:db8:cafe::/48 }"),
             "{text}"
         );
-        // WAN inbound and LAN outbound (honoring @edge_bypass_v4) match the interval sets.
+        // WAN inbound silently drops/audits via edge_log_wan_drop (zero ICMP backscatter, never poisons
+        // ThreatMonitor as a LAN client); LAN outbound (honoring @edge_bypass_v4) uses edge_log_threat_ip.
         assert!(text.contains(
-            "iifname \"eth0\" ip saddr @edge_threat_cidr_v4 counter name edge_threat_ip_drop goto edge_log_threat_ip"
+            "iifname \"eth0\" ip saddr @edge_threat_cidr_v4 counter name edge_threat_ip_drop goto edge_log_wan_drop"
         ));
         assert!(text.contains(
-            "iifname \"eth0\" ip6 saddr @edge_threat_cidr_v6 counter name edge_threat_ip_drop goto edge_log_threat_ip"
+            "iifname \"eth0\" ip6 saddr @edge_threat_cidr_v6 counter name edge_threat_ip_drop goto edge_log_wan_drop"
         ));
         assert!(text.contains(
             "iifname \"eth1\" ip saddr != @edge_bypass_v4 ip daddr @edge_threat_cidr_v4 counter name edge_threat_ip_drop goto edge_log_threat_ip"
