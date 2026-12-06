@@ -48,7 +48,7 @@
 #      c. `admin device rm phone-b2` on the hub: box2 drops the device and its key, and phone2 is cut off;
 #   3. a member row forged into coord.db is rejected and logged (criterion 3);
 #   5. with box2's TCP 8765 dropped both ways in the hub's namespace by a table of the rig's own (UDP 8766
-#      and TCP 8767 untouched), `admin revoke phone-stock` without --force reaches box2 within 60 s
+#      and TCP 8767 untouched), `admin revoke phone-stock --prune-policy` without --force reaches box2 within 60 s
 #      (criterion 7): box2's status says its roster came from the hub's agent by peer sync, and its log
 #      too, the hub's agent served the sync, the coordinator holds the roster and could not send it, and
 #      box2 no longer lists or routes the spoke. It runs before case 4, which kills the daemons;
@@ -1258,7 +1258,7 @@ EOF
         else
             t0=$EPOCHREALTIME
             revoke_status=0
-            hub_cli admin revoke phone-stock --passphrase-file "$work/passphrase" >"$work/revoke.out" \
+            hub_cli admin revoke phone-stock --prune-policy --passphrase-file "$work/passphrase" >"$work/revoke.out" \
                 2>"$work/revoke.err" || revoke_status=$?
             t_exit=$EPOCHREALTIME
             sed 's/^/      revoke: /' "$work/revoke.out"

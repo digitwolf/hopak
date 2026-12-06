@@ -12,7 +12,6 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::OnceLock;
 
-use libfuzzer_sys::fuzz_target;
 use hopak_coord::control::{self, Admission};
 use hopak_proto::frame::{FrameDecoder, decode_envelope};
 use hopak_proto::signed::encode_payload;
@@ -22,6 +21,7 @@ use hopak_trust::{
     Anchor, AuthoritySecretKey, Batch, CredentialSecretKey, HelloNonce, IdentitySecretKey, Signature,
     TrustState, WgSecretKey,
 };
+use libfuzzer_sys::fuzz_target;
 
 /// The clock of the target.
 const T0: u64 = 1_800_000_000;
@@ -107,6 +107,7 @@ fn state() -> Option<&'static TrustState> {
                 rosters: vec![authority.sign(&roster).into_wire()],
                 records,
                 freshness: Vec::new(),
+                crls: Vec::new(),
             });
             (report.refused() == 0).then_some(state)
         })

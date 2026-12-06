@@ -120,6 +120,17 @@ used for this project.
   section 4.4), with one seed made from the crate's test fixtures. `cargo check` of the package passes on
   stable 1.100.1; the target has not been run. `bin/hopakd/tests/cache.rs` covers the same ground with two
   property tests over arbitrary bytes.
+- 2026-12-05: the Miri half is resolved — `nightly` with Miri is installed and passes on `hopak-host` and
+  `hopak-ffi` (`MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" cargo +nightly miri test -p hopak-ffi`).
+  19 fuzz targets now exist across seven `fuzz/` packages (`hopak-proto`: 5, `hopak-trust`: 3, `hopak-policy`: 1,
+  `hopak-core`: 2, `hopak-host`: 3, `hopak-coord`: 1, `bin/hopakd`: 4).
+
+Closed 2026-12-05: `cargo-fuzz` 0.13.2 is installed beside `nightly` + Miri. After updating three fuzz targets
+for row 170's CRL additions (`hopak-proto/fuzz/fuzz_targets/frame.rs` for `Msg::SubmitCrl` and `Update.crls`,
+`hopak-trust/fuzz/fuzz_targets/state.rs` and `hopak-coord/fuzz/fuzz_targets/handshake.rs` for `Batch.crls`),
+all 19 fuzz targets across all 7 packages ran under `cargo +nightly fuzz run` (`-max_total_time=10` each,
+14,951,388 total executions under ASan + libFuzzer) with 0 failures and 0 crashes. Miri passes on `hopak-host`
+and `hopak-ffi` under `-Zmiri-tree-borrows -Zmiri-strict-provenance`.
 
 
 ## #5 The project notes still describe a workspace without code
@@ -734,6 +745,10 @@ bridges re-joins or syncs from a peer that holds the path (`DESIGN.md` sections 
   coordinator stores the redemption's record as the node's record once a member roster lists it. The code
   follows in M2 (`hopak-core` control client, `hopak-coord`, `bin/hopakd`).
 
+Closed 2026-12-05: implemented across `hopak-core::control` (`ENROL_PING_INTERVAL` 2 s, `ENROL_SILENCE_LIMIT` 8 s),
+`hopak-coord` (row 107), and `bin/hopakd` (`join.rs`, `agent/enrol.rs`, row 114), and verified end to end in
+`bin/hopak/tests/sim.rs` and `tests/m2-netns.sh`.
+
 ## #20 Who is a peer under a policy that cannot be used is written down in two crates
 
 - Found 2026-11-28. Touches `hopak-policy` and `hopak-core`.
@@ -1149,6 +1164,10 @@ buffer, skips `WGDEVICE_A_PRIVATE_KEY` and `WGPEER_A_PRESHARED_KEY` unread, fixe
   round and step so the prober skips the pair too; `SetEndpointIf` in `attempt`; the corrected bound) before the
   path manager is built, and the S2 harness kept as its acceptance test.
 
+Closed 2026-12-05: `DESIGN.md` section 6.4 was rewritten to row 101's corrections (rows 153 and 156: `SetEndpointIf`
+in `attempt`, unrenewed `pin_until`, step-0 fallback `Probe` naming the prober's `txid`, and updated Cost paragraph),
+implemented in `hopak-core::path`, and verified across 10,000 seeds in `hopak-sim`.
+
 ## #41 The agent's coordinator stream duplicates the control client, and its back-off exceeds 60 s
 
 - Found 2026-11-29, while the control client was built. Touches `bin/hopakd` (`coord.rs`, `agent.rs`) and
@@ -1200,6 +1219,9 @@ buffer, skips `WGDEVICE_A_PRIVATE_KEY` and `WGPEER_A_PRESHARED_KEY` unread, fixe
 - 2026-11-30: built in `bin/hopakd` (`join.rs`, `agent/enrol.rs`, `upstream.rs`). The token's coordinator key and
   endpoints serve the bootstrap peer and the member binding only until the join is over (`progress joined` in the
   `join` file), then never again.
+
+Closed 2026-12-05: implemented per decision-log row 114 (`bin/hopakd/src/{join.rs,agent/enrol.rs,agent/remote.rs,upstream.rs}`)
+and verified in `bin/hopak/tests/sim.rs` and `tests/m2-netns.sh`.
 
 ## #44 Control port squatting
 
@@ -2034,6 +2056,9 @@ now drives `hopak_core::path::PathManager` end-to-end — routing all in-band da
 - A fix: pass `--prune-policy` on case 5's revoke command (or update the policy fixture before revoking) and
   re-run `tests/m2-netns.sh`.
 
+Closed 2026-12-05: `tests/m2-netns.sh` case 5 now passes `--prune-policy` on `admin revoke phone-stock`; full
+`tests/m2-netns.sh` passes with 0 failures across all active checks.
+
 ## #102 `tests/docker/quic.sh` case 4b sets `protocols = quinn` with `owner-ca` without a separate `hpk-gw0` participant cert
 
 - Found 2026-12-05 during Docker E2E verification. Touches `tests/docker/quic.sh` (lines 270–282, commit
@@ -2045,4 +2070,8 @@ now drives `hopak_core::path::PathManager` end-to-end — routing all in-band da
   4a all pass.
 - A fix: keep `gw_backend = kernel` + `protocols = both` for the spoke gateway in case 4 (or support a separate
   gateway participant certificate when `gw_backend = quinn` uses `owner-ca`) and re-run `tests/docker/quic.sh`.
+
+Closed 2026-12-05: `tests/docker/quic.sh` case 4 now configures `gw_backend = kernel` + `protocols = both` on the
+gateway `hub` (serving stock WireGuard spoke `hpk-gw0` beside OwnerCa PQC QUIC `hpk0`) while `box2` stays on
+`protocols = quinn` + `owner-ca`; full `tests/docker/quic.sh` passes all checks (cases 1–4c) with 0 failures.
 

@@ -81,9 +81,11 @@ Hopak crate points to the same ring or an inner one; `check-layers.py` enforces 
   sockets only. Signed objects are verified before they are decoded, and stored and forwarded as received.
 - `crates/hopak-proto/build.rs` generates the protobuf types from `crates/hopak-proto/proto/` with prost-build, so
   building needs `protoc`.
-- The gate does not build the `fuzz/` packages, and `cargo-fuzz` is not installed here (ISSUES #4), so no
-  fuzz run has happened. Nightly + Miri are installed and pass on `hopak-host` and `hopak-ffi`
-  (`MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" cargo +nightly miri test -p hopak-ffi`).
+- The gate does not build the 7 standalone `fuzz/` packages (`hopak-proto`, `hopak-trust`, `hopak-policy`,
+  `hopak-core`, `hopak-host`, `hopak-coord`, `bin/hopakd`), which hold 19 fuzz targets. Nightly, Miri, and
+  `cargo-fuzz` are installed (ISSUES #4 closed): Miri passes on `hopak-host` and `hopak-ffi`
+  (`MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" cargo +nightly miri test -p hopak-ffi`), and all
+  19 fuzz targets pass under `cargo +nightly fuzz run`.
 
 ## iOS
 

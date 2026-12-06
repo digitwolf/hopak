@@ -64,6 +64,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -424,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hopak-policy",
  "hopak-proto",
@@ -434,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hopak-proto",
  "thiserror",
@@ -443,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -454,9 +460,10 @@ dependencies = [
 
 [[package]]
 name = "hopak-quinn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
+ "base64",
  "bytes",
  "hkdf",
  "hopak-core",
@@ -471,6 +478,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "x25519-dalek",
  "zeroize",
@@ -478,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-trust"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -894,6 +902,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -1128,6 +1137,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

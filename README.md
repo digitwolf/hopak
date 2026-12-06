@@ -2,12 +2,16 @@
 
 **[Project overview & landing page → digitwolf.github.io/hopak](https://digitwolf.github.io/hopak/)**
 
-A managed WireGuard mesh VPN in Rust that connects Linux and iOS devices.
-Milestone 1 is written (DESIGN.md section 16.2): a coordinator, a Linux agent that drives kernel WireGuard
-and the host's addresses, routes and filter, and a command line that signs rosters, so that a home hub serves
-stock WireGuard app spokes from signed state. Its exit criteria 1 to 4 pass end to end in unprivileged network
-namespaces (`tests/m1-netns.sh`); nothing has run on the real hub, as root, under systemd or with the phone.
-There is no iOS code yet, and no second node can join (M2).
+A managed WireGuard / CNSA 2.0 PQC QUIC mesh VPN in Rust that connects Linux and iOS devices (`v0.2.0`).
+All planned workspace crates (13 libraries, 2 binaries) are implemented across milestones M1–M5 plus post-v1
+additions: signed rosters and policy, second-node join, gossip and peer sync, mesh DNS, path manager and
+deterministic simulator (`hopak-sim`), sibling post-quantum QUIC backend (`hopak-quinn`), adaptive UDP port
+defense firewall (§5.9), Home Edge Shield (§5.10), HTTPS/mTLS admin UI (`hopak-web`), PQC auto-updater
+(`hopak-update`), 90d/360d key rotation and CRLs, and the iOS app/extension (`hopak-engine`, `hopak-ffi`, `ios/`).
+Real-kernel namespace suites (`tests/m1-netns.sh`, `tests/m2-netns.sh`, `crates/hopak-host/netns-test.sh`),
+rootless Docker labs (`tests/docker/{m2,quic,quic-s9,defense}.sh`), Miri (`hopak-host`, `hopak-ffi`), and all
+19 libFuzzer targets across 7 `fuzz/` packages pass; remaining verification is real-hub reboot/cutover and
+on-device iOS spikes (S6, S10).
 
 **Why "Hopak"?** The hopak (гопак, say HO-pak) is the Ukrainian Cossack dance of squat-kicks and high leaps. Packets
 in a mesh move the same way: in hops, from one device to the next, until they land where they should. Hopak keeps your
@@ -47,7 +51,9 @@ computers and phones in one private network, wherever they are.
 | `hopak-host` | Links up, addresses, routes under protocol 87, non-destructive `nft -f -` reloads of table `inet hopak` preserving `@pinned` and dynamic UDP defense sets (ISSUES #32, §5.9), `raw_prerouting`/`raw_output` pre-conntrack UDP defense, `NETLINK_NETFILTER` `PinHandle`/`BanHandle`/`NFT_MSG_GETOBJ` counter polling & `NflogReader` group 88, `@relay_pairs`, exit `@exit_blocked_v4` and unconditional LAN mesh-source drops (#12, #82, #83), rtnetlink `LinkMonitor` (M3), bootstrap tunnel and withdrawal, forwarding flags, doctor checks, `setup --ufw --nm`, and `resolvectl` for mesh DNS (M2). | Nothing for M1–M3/M5. |
 | `hopak-engine` | Userspace mesh engine for iOS (M4): zero-clone `PacketFilter` with exact `ula.transport` pin checks, in-engine mesh DNS responder, enrolment driver, status snapshot, memory backend, optional `hopak-quinn` wiring, and `DefenseConfig::mobile()` + `ShedMemory` (< 40 KiB peak heap). | On-device integration and S6/S10 measurements. |
 | `hopak-ffi` | Hand-written C ABI (`include/hopak_ffi.h`) and Tokio runtime host for `hopak-engine` on iOS (M4), verified under Miri (`-Zmiri-tree-borrows -Zmiri-strict-provenance`). | SwiftUI full-member extension wiring. |
-| `hopak-coord` | The coordinator: SQLite store with schema v2 bounded deduplicated `audit` (#28), atomic `VACUUM INTO` `backup` and `TrustState::restore`-verified `restore` (M5), lock-free Prometheus `CoordMetrics` (#80), admin and agent sockets, distribution, `Init`, control stream with enrolment and listener hand-over (M2), its daemon and unit. | Nothing for M1–M5. |
+| `hopak-coord` | The coordinator: SQLite store with schema v3 (`crl` table, bounded deduplicated `audit` #28), atomic `VACUUM INTO` `backup` and `TrustState::restore`-verified `restore` (M5), lock-free Prometheus `CoordMetrics` (#80), admin and agent sockets, distribution, `Init`, control stream with enrolment and listener hand-over (M2), its daemon and unit. | Nothing for M1–M5. |
+| `hopak-web` | Router-style HTTPS web administration UI (Argon2id sessions, CSRF, RBAC, idle-timed zeroized `AuthorityVault`) and ECDSA P-256 mTLS iOS admin API with live RFC 5280 CRL enforcement (row 168, row 170). | Nothing the design names. |
+| `hopak-update` | Sandboxed CNSA 2.0 post-quantum GitHub auto-updater (`hopak update`, `hopak-update.timer`, TLS 1.3 PQC, `ML-DSA-87` detached manifest signatures, streaming `SHA-384`, `.deb`/`.tar.gz` atomic install + rollback, row 169). | Nothing the design names. |
 | `hopakd` | The agent: core-dump disable (#50), keys, anchor, cache with previous generation, spoke keys, zeroized local socket decoder (#34), coordinator streams, newcomer join and bootstrap tunnel (M2), dual `kernel`/`quinn` device driver with gateway teardown (#55) and listener re-handover (#78), `DefenseRuntime` adaptive UDP port defense firewall (§5.9), `PathManager` driving all in-band datagrams, `NetlinkPinDriver`, and `LinkMonitor` (M3, #97), witness `FreshnessStmt` signing/publishing (M5), gossip/peer sync, mesh DNS, `sd_notify`, and systemd unit. | Wake gap detection (`CLOCK_BOOTTIME`), path cache persistence (#94). |
 | `hopak` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (`spoke` alias), `device prepare` + `admin device add --gateway`, `admin revoke`, `admin node set` (roles, tags, static & device endpoints), `admin authority add \| rm \| ls`, `admin policy check \| plan \| apply` with pre-sign safety (#11), `admin backup \| restore`, `admin log`, `admin quic-ca`, `defense status \| bans \| ban \| unban` (§5.9), `status [--json]` (with `paths`, `freshness`, and aggregate `defense`), `metrics` (including closed-label `hopak_defense_*`), `doctor`, `netcheck`, `bugreport` (with `/24`/`/48` + salted-hash IP redaction), `setup --ufw --nm`, `dash`; stock-app config + QR; stale-base check. | `rekey` drill automation. |
 
@@ -166,40 +172,53 @@ an ordinary user: `tests/m1-netns.sh`.
 
 ## What is not verified
 
-The code is checked by its own tests and by the gate on one x86-64 Linux machine (kernel 7.2), and by the
-namespace tests:
+The code is checked by its own tests, the workspace gate (lints, docs, `cargo deny`, crate rings, MSRV 1.95),
+real-kernel namespace suites (`tests/m1-netns.sh`, `tests/m2-netns.sh`, `crates/hopak-kernel/tests/run-netns.sh`,
+`crates/hopak-host/netns-test.sh`), and rootless Docker labs (`tests/docker/{m2,quic,quic-s9,defense}.sh`) on
+x86-64 Linux (kernel 7.2):
 
-- `tests/m1-netns.sh` runs exit criteria 1 to 4 inside unprivileged network namespaces with real kernel
-  WireGuard devices, nftables and a stand-in for the phone; `crates/hopak-kernel/tests/run-netns.sh` pins
-  the backend contract C1 to C5. Nothing has run as real root, under systemd (the units, their sandboxing,
-  the watchdog), with ufw or NetworkManager, on the hub, from cellular, or with the stock app scanning a code.
-- Nightly + Miri are installed and pass on `hopak-host` and `hopak-ffi` (`MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" cargo +nightly miri test -p hopak-ffi`). No fuzz target has been run yet (`cargo-fuzz` is not installed, ISSUES #4); ten fuzz targets exist and are type-checked.
+- On the real hub, M1 runs under systemd and the iPhone reaches it over cellular with SSH (M1 criterion 1). Still
+  unverified on real hardware: M1 criteria 2 (reboot with disk unlock) and 5 (cutover from the interim star),
+  `resolvectl query` on a real hub (`ISSUES #90`), M2 criterion 6 (10-minute hub Wi-Fi outage), real-hardware
+  split-flow QR scan (`ISSUES #100`), and multi-node kernel NAT matrix for M3 criteria 1–5.
+- Nightly + Miri and `cargo-fuzz` are installed and verified (`ISSUES #4` closed): Miri passes on `hopak-host`
+  and `hopak-ffi` (`MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" cargo +nightly miri test -p hopak-ffi`),
+  and all 19 fuzz targets across 7 `fuzz/` packages (`hopak-proto`, `hopak-trust`, `hopak-policy`, `hopak-core`,
+  `hopak-host`, `hopak-coord`, `bin/hopakd`) passed initial libFuzzer + ASan runs (~14.95M executions, 0 crashes);
+  longer continuous/soak fuzzing remains ongoing hygiene.
 - The cryptographic code of `hopak-trust` rests on published libraries and on test vectors that a second
   implementation computed. Nobody outside the project has reviewed it.
-- Where the design was silent, the engineers chose: the decision-log rows from 32 on (section 18) record each
-  choice; rows 89 to 91 are the owner's. `ISSUES.md` lists what is open across crates.
+- Where the design was silent, engineers recorded each choice in `DESIGN.md` section 18 (rows 32 to 170; rows
+  89–91, 99, 136–137, 143, and row 166's fail-open default are the owner's, and rows 103–105 were announced as
+  defaults). `ISSUES.md` tracks the remaining open edge cases and verification items.
 
-The design marks its own unproven points as spikes S1 to S10 (section 16.1; S7 to S10 weigh a QUIC backend
-against kernel WireGuard, row 143), each with a pass criterion and a
-worked-out fallback. The two that matter most:
+Spikes S1–S4 and S7–S9 have passed (section 16.1, `tools/status.toml`). Three spikes remain open:
 
-- **S2:** WireGuard nested inside WireGuard through a kernel relay, and the pinned path-upgrade exchange
-  under load. The relay and path-selection design rests on it.
-- **S3 and S4:** a packet-tunnel extension built and signed with a patched xtool on Linux, with a Rust
-  static library containing `ring` linked in. The custom iOS client rests on them.
+- **S5 (mesh engine):** spoke mode passed on Linux (`spikes/s5-gotatun/RESULTS.md`); the 64-peer memory gate and
+  full C1–C7 contract checks for the multi-peer mesh engine remain.
+- **S6 (iOS device behaviour):** utun descriptor, path changes, sleep/wake cadence, on-demand restart, and
+  long-running memory footprint on the phone.
+- **S10 (iOS PQC QUIC):** cross-compiling `aws-lc-rs`, `rustls`, and `quinn` for `aarch64-apple-ios` on Linux
+  and measuring 64-peer memory inside the packet-tunnel extension.
 
 ## Decisions waiting for the owner
 
-- The 23-week schedule (the first draft said 18; a bottom-up estimate gave 20 to 26).
-- Whether the hub should keep needing a disk passphrase at boot (section 10.2): it means the home hub
-  does not come back from a reboot unattended.
-- The choices of decision-log rows 32 to 62, above all: the stricter `infra` tag (row 40), a roster with
-  an unusable policy cutting every flow (row 57), acceptance rules that never read the clock (row 51), and
-  the limit of four rosters for one serial (row 49).
-- The choices of milestone 1's agent and command line, rows 92 to 95: the local socket's schema, the agent
-  answering only after its devices and cache are updated, the cache format, and the home of the error-chain
-  helper.
-- The open items of `ISSUES.md`. Most need a sentence in the design before the next crates are built.
+- **Hub disk passphrase at boot (section 10.2):** keep requiring a console passphrase at boot (meaning the home
+  hub does not return from a reboot unattended, with shape 2 as mitigation) or switch to TPM-bound unlock.
+- **Data plane and post-quantum branch (sections 5.8, 10.4, 17.2; rows 143–144):** once iOS spike S10 reports
+  (S7–S9 passed), decide whether `hopak-quinn` (CNSA 2.0 QUIC) replaces kernel WireGuard on `hpk0` (branch a) or
+  kernel WireGuard stays with exported PSKs (branch b).
+- **Review of agent-made decision-log choices (section 18, rows 32–170):** notably the earlier core choices not
+  yet explicitly ratified by the owner—stricter `infra` tag (row 40), four-roster cap per serial (row 49),
+  unusable-policy deny-all fallback (row 57, now paired with pre-sign policy checks per `ISSUES #11`), and M1
+  local-socket/cache choices (rows 92–95, amended by rows 96, 100, 108, and 170)—plus post-M1 additions:
+  adaptive UDP port defense (rows 164–165), Home Edge Shield (rows 166–167), HTTPS/mTLS web UI (row 168), PQC
+  auto-updater (row 169), and 90d/360d key rotation + dual CRLs (row 170). *(Row 51's clock-free acceptance was
+  reaffirmed in `ISSUES #10`; the original 23-week schedule estimate of row 28 has been overtaken by `v0.2.0`.)*
+- **Real-hardware and operational sign-offs (`tools/status.toml`):** hub reboot with disk unlock and interim-star
+  cutover (M1 criteria 2 and 5), plugging in the iPhone for the redesigned app and S6/S10 testing, removing
+  unused spokes (`hopak admin device ls` / `rm`), rotating the `name.com` API token, and triaging the remaining
+  open edge-case/ops items in `ISSUES.md` (53 open of 102; all workspace crates are already built).
 
 ## Ubuntu APT Repository (Auto-Updating)
 
@@ -254,11 +273,11 @@ The gate checks formatting, lints, tests, docs, licences, the crate layering and
 packages under `crates/*/fuzz` and `bin/hopakd/fuzz`, which stand outside the workspace, and it does not run
 the namespace tests. `CLAUDE.md` and `.claude/skills/rust-dev/SKILL.md` hold the working rules.
 
-## First steps
+## Next verification steps
 
-Week 1 (M0): repair the Swift toolchain, then run S1 (is the forwarded UDP port reachable from
-cellular?), S3 and S4. S1 uses the interim star scripts: `interim-star/setup-wg.sh`, then
-`interim-star/add-peer.sh <name>` for each further device.
+M0, spikes S1–S4 and S7–S9, Miri, and all 19 libFuzzer targets are complete. Remaining verification work is on
+real hardware and the iPhone: complete M1's hub reboot and interim-star cutover (section 15.1), and run spikes
+S6 and S10 on the USB-connected iPhone alongside the S5 64-peer mesh engine gate.
 
 ## Licence
 

@@ -8,8 +8,6 @@
 //! `Presence` list sent unpacked with one entry comes back packed).
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
-use prost::Message;
 use hopak_proto::FrameError;
 use hopak_proto::frame::{
     self, FRAME_HEADER_LEN, FrameDecoder, MAX_FRAME_LEN, MAX_ONLINE, MAX_RECORD_HEADS, MAX_UPDATE_OBJECTS,
@@ -18,6 +16,8 @@ use hopak_proto::frame::{
 use hopak_proto::signed::MAX_SIGNED_LEN;
 use hopak_proto::wire::envelope::Msg;
 use hopak_proto::wire::{self, Envelope};
+use libfuzzer_sys::fuzz_target;
+use prost::Message;
 
 fuzz_target!(|data: &[u8]| {
     let Some((&chunk_len, stream)) = data.split_first() else {
@@ -59,7 +59,12 @@ fn check_envelope(body: &[u8]) {
     let within = |signed: &wire::Signed| signed.encoded_len() <= MAX_SIGNED_LEN;
     match &msg {
         Msg::Update(update) => {
-            let lists = [&update.roster_path, &update.records, &update.freshness];
+            let lists = [
+                &update.roster_path,
+                &update.records,
+                &update.freshness,
+                &update.crls,
+            ];
             assert!(lists.iter().map(|list| list.len()).sum::<usize>() <= MAX_UPDATE_OBJECTS);
             assert!(lists.into_iter().flatten().all(within));
             let online = update
@@ -73,6 +78,7 @@ fn check_envelope(body: &[u8]) {
         Msg::Enrol(enrol) => assert!(enrol.redemption.iter().chain(&enrol.record).all(within)),
         Msg::PublishRecord(publish) => assert!(publish.record.iter().all(within)),
         Msg::SubmitRoster(submit) => assert!(submit.roster.iter().all(within)),
+        Msg::SubmitCrl(submit) => assert!(submit.crl.iter().all(within)),
         Msg::Conflict(conflict) => assert!(conflict.roster.iter().all(within)),
         Msg::Auth(_)
         | Msg::Ack(_)

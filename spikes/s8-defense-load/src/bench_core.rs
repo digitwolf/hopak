@@ -266,14 +266,18 @@ pub(crate) fn run(quick: bool) -> BenchResult<CoreSprayReport> {
     })
 }
 
-/// Verifies that 4 distinct offending `/128`s inside `2001:db8:cafe:1::/64` escalate to a single
-/// `/64` ban while a co-resident authenticated peer at `2001:db8:cafe:1::99` remains exempt.
+/// Verifies both post-`CORE-09` IPv6 `/64` invariants:
+/// 1. When a `/64` prefix (`2001:db8:cafe:1::/64`) contains an authenticated peer (`::99`), 4 offending
+///    `/128`s receive host bans without collateral `/64` escalation and the peer remains exempt.
+/// 2. When an attacker-only `/64` prefix (`2001:db8:cafe:2::/64`) has no known peer, 4 offending `/128`s
+///    escalate to a single `/64` ban that catches rotated IIDs.
 fn verify_ipv6_slash64_escalation() -> BenchResult<bool> {
     let mut cfg = DefenseConfig::linux_server();
     cfg.allow_lan = false;
     let now = Mono::from_millis(5_000);
     let mut defense = UdpDefense::new(cfg, now);
 
+    // 1. Prefix with a co-resident authenticated peer must never escalate to `/64` (CORE-09).
     let peer_v6 = Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 0x0001, 0, 0, 0, 0x0099);
     let _ = defense.step(
         now,
@@ -283,7 +287,7 @@ fn verify_ipv6_slash64_escalation() -> BenchResult<bool> {
         },
     );
 
-    let mut escalated = false;
+    let mut collateral_escalated = false;
     for host in 1_u16..=4 {
         let attacker = Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 0x0001, 0, 0, 0, host);
         let actions = defense.step(
@@ -305,18 +309,52 @@ fn verify_ipv6_slash64_escalation() -> BenchResult<bool> {
                 }
             )
         }) {
-            escalated = true;
+            collateral_escalated = true;
         }
     }
 
-    let rotated = Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 0x0001, 0x1234, 0x5678, 0x9ABC, 0xDEF0);
-    let rotated_banned = defense.is_banned(IpAddr::V6(rotated), now);
     let peer_exempt = !defense.is_banned(IpAddr::V6(peer_v6), now);
     if !peer_exempt {
         return Err(BenchError::new(
             "ipv6_slash64",
-            "known peer inside banned /64 was unexpectedly banned",
+            "known peer inside shared /64 was unexpectedly banned",
         ));
     }
-    Ok(escalated && rotated_banned && peer_exempt)
+    if collateral_escalated {
+        return Err(BenchError::new(
+            "ipv6_slash64",
+            "shared /64 with authenticated peer unexpectedly escalated to V6Net ban",
+        ));
+    }
+
+    // 2. Attacker-only prefix (`2001:db8:cafe:2::/64`) must still fold into a `/64` ban.
+    let mut escalated = false;
+    for host in 1_u16..=4 {
+        let attacker = Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 0x0002, 0, 0, 0, host);
+        let actions = defense.step(
+            now,
+            DefenseEvent::Reject {
+                src_ip: IpAddr::V6(attacker),
+                src_port: 41_000_u16.saturating_add(host),
+                local_port: SPRAY_PORT,
+                reason: RejectReason::BadStealthTag,
+                count: 10,
+            },
+        );
+        if actions.iter().any(|act| {
+            matches!(
+                act,
+                DefenseAction::InstallBan {
+                    key: BanKey::V6Net(_),
+                    ..
+                }
+            )
+        }) {
+            escalated = true;
+        }
+    }
+
+    let rotated = Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 0x0002, 0x1234, 0x5678, 0x9ABC, 0xDEF0);
+    let rotated_banned = defense.is_banned(IpAddr::V6(rotated), now);
+    Ok(!collateral_escalated && escalated && rotated_banned && peer_exempt)
 }

@@ -266,8 +266,22 @@ on hub cat /root/owner-ca.der | on box2 sh -c 'cat >/var/lib/hopak/owner-ca.der'
 on hub cat /root/box2.der | on box2 sh -c 'cat >/var/lib/hopak/participant.der'
 
 # Write persistent <state_dir>/settings on both nodes (no backend CLI flags needed).
-for node in hub box2; do
-    on "$node" sh -c 'cat >/var/lib/hopak/settings <<EOF
+# Hub keeps gw_backend = kernel + protocols = both for its hpk-gw0 stock WireGuard spoke while
+# running hpk0 on OwnerCa PQC QUIC; box2 (no gateway role) runs pure protocols = quinn.
+on hub sh -c 'cat >/var/lib/hopak/settings <<EOF
+backend = quinn
+gw_backend = kernel
+protocols = both
+quic_port = 51822
+cert_mode = owner-ca
+pq_kem = mlkem1024
+pq_sig = mldsa87
+congestion = unconstrained
+owner_ca_cert = /var/lib/hopak/owner-ca.der
+participant_cert = /var/lib/hopak/participant.der
+EOF
+chmod 0600 /var/lib/hopak/settings'
+on box2 sh -c 'cat >/var/lib/hopak/settings <<EOF
 backend = quinn
 protocols = quinn
 quic_port = 51822
@@ -279,7 +293,6 @@ owner_ca_cert = /var/lib/hopak/owner-ca.der
 participant_cert = /var/lib/hopak/participant.der
 EOF
 chmod 0600 /var/lib/hopak/settings'
-done
 
 start_agent hub
 start_agent box2

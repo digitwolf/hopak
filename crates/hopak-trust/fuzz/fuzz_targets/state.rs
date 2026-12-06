@@ -10,9 +10,9 @@
 //! corpus that a real key signed.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use hopak_proto::{MeshId, SigPublicKey, signed};
 use hopak_trust::{Anchor, Batch, TrustState};
+use libfuzzer_sys::fuzz_target;
 
 /// The public half of the test vectors' signing key, whose private bytes are 0x20 to 0x3F.
 const KEY: [u8; 32] = [
@@ -46,16 +46,23 @@ fuzz_target!(|data: &[u8]| {
         let report = state.apply_batch(Batch {
             rosters: vec![envelope.clone()],
             records: vec![envelope.clone()],
-            freshness: vec![envelope],
+            freshness: vec![envelope.clone()],
+            crls: vec![envelope],
         });
         assert!(state.serial() >= before.serial(), "the serial went down");
-        // An envelope has one kind, so two of the three lists refuse it for that alone.
-        assert!(report.refused() >= 2, "one envelope was taken as two kinds of object");
+        // An envelope has one kind, so three of the four lists refuse it for that alone.
+        assert!(
+            report.refused() >= 3,
+            "one envelope was taken as two kinds of object"
+        );
         if !report.is_changed() {
             assert_eq!(state, before, "an object that was not taken changed the state");
         }
     }
     let (rebuilt, report) = TrustState::restore(mesh, anchor, state.save());
     assert_eq!(report.refused(), 0, "a saved object was refused");
-    assert_eq!(rebuilt, state, "the rebuilt state differs from the one that was saved");
+    assert_eq!(
+        rebuilt, state,
+        "the rebuilt state differs from the one that was saved"
+    );
 });
