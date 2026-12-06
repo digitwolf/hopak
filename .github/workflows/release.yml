@@ -143,6 +143,8 @@ jobs:
           install -m 0644 crates/hopak-coord/systemd/hopak-coord.service "${STAGE}/${BUNDLE}/systemd/"
           install -m 0644 bin/hopak/systemd/hopak-update.service       "${STAGE}/${BUNDLE}/systemd/"
           install -m 0644 bin/hopak/systemd/hopak-update.timer         "${STAGE}/${BUNDLE}/systemd/"
+          install -m 0644 bin/hopak/systemd/hopak-edge-feeds.service   "${STAGE}/${BUNDLE}/systemd/"
+          install -m 0644 bin/hopak/systemd/hopak-edge-feeds.timer     "${STAGE}/${BUNDLE}/systemd/"
 
           tar -C "${STAGE}" -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
 
@@ -179,6 +181,8 @@ jobs:
           install -m 0644 crates/hopak-coord/systemd/hopak-coord.service "${PKG_ROOT}/usr/lib/systemd/system/hopak-coord.service"
           install -m 0644 bin/hopak/systemd/hopak-update.service       "${PKG_ROOT}/usr/lib/systemd/system/hopak-update.service"
           install -m 0644 bin/hopak/systemd/hopak-update.timer         "${PKG_ROOT}/usr/lib/systemd/system/hopak-update.timer"
+          install -m 0644 bin/hopak/systemd/hopak-edge-feeds.service   "${PKG_ROOT}/usr/lib/systemd/system/hopak-edge-feeds.service"
+          install -m 0644 bin/hopak/systemd/hopak-edge-feeds.timer     "${PKG_ROOT}/usr/lib/systemd/system/hopak-edge-feeds.timer"
 
           cat > "${PKG_ROOT}/etc/apt/apt.conf.d/52-hopak-unattended-upgrades" <<'EOF'
           // Allow Ubuntu unattended-upgrades to automatically update Hopak from the official signed APT repository.
@@ -246,9 +250,9 @@ jobs:
           set -e
           if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1; then
             if [ -d /run/systemd/system ]; then
-              systemctl stop hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
+              systemctl stop hopak-edge-feeds.timer hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
             fi
-            systemctl disable hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
+            systemctl disable hopak-edge-feeds.timer hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
           fi
           exit 0
           EOF
@@ -303,7 +307,8 @@ jobs:
 
           (
             cd release-assets
-            LC_ALL=C sha384sum hopak_*.deb hopak-*.tar.gz > SHA384SUMS
+            printf '# hopak-issued-at: %s\n' "$(date -u +%s)" > SHA384SUMS
+            LC_ALL=C sha384sum hopak_*.deb hopak-*.tar.gz >> SHA384SUMS
           )
 
           if [[ -z "${HOPAK_RELEASE_MLDSA87_SEED:-}" ]]; then
