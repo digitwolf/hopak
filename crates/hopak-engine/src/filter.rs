@@ -159,6 +159,10 @@ pub struct PacketFilter {
     view: Option<PolicyView>,
     pinned_peers: BTreeSet<NodeId>,
     flows: BTreeMap<FlowKey, Mono>,
+    /// Bounded table of accepted inbound flows from this gateway's own spokes so outbound reply
+    /// packets to spoke-initiated connections pass before `GatewayToSpoke` rules (matching
+    /// `hopak-host`'s `stateful(out, 2, &prefix)`), without promoting them into `flows`.
+    spoke_flows: BTreeMap<FlowKey, Mono>,
     stats: FilterStats,
 }
 
@@ -175,6 +179,7 @@ impl PacketFilter {
             view: None,
             pinned_peers: BTreeSet::new(),
             flows: BTreeMap::new(),
+            spoke_flows: BTreeMap::new(),
             stats: FilterStats::default(),
         }
     }
@@ -263,9 +268,11 @@ impl PacketFilter {
             }
         }
 
-        // Immediately drop tracked flows belonging to removed or revoked peers.
+        // Immediately drop tracked flows belonging to removed or revoked peers/spokes.
         self.flows
             .retain(|key, _| live_remote_ips.contains(&key.remote_ip));
+        self.spoke_flows
+            .retain(|key, _| own_spokes.contains(&key.remote_ip));
         self.stats.active_flows = self.flows.len();
 
         self.view = Some(PolicyView {
@@ -294,6 +301,7 @@ impl PacketFilter {
         self.view = None;
         self.pinned_peers.clear();
         self.flows.clear();
+        self.spoke_flows.clear();
         self.stats.active_flows = 0;
     }
 
@@ -346,80 +354,25 @@ impl PacketFilter {
             return OutboundFilterDecision::Drop(DropReason::WrongSource);
         }
 
-        let control_port = view.control_port;
-        let sync_port = view.sync_port;
-
         // 2. Fail closed on unrecognized L4 protocols and block local apps from agent infrastructure ports.
-        let flow_key = match parsed.l4 {
-            L4Info::Tcp {
-                src_port, dst_port, ..
-            } => {
-                if dst_port == control_port || dst_port == sync_port || dst_port == inband::PORT {
-                    self.stats.dropped = self.stats.dropped.saturating_add(1);
-                    return OutboundFilterDecision::Drop(DropReason::OutboundInfraPort);
-                }
-                Some(FlowKey {
-                    local_ip: parsed.src,
-                    remote_ip: parsed.dst,
-                    proto: FlowProto::Tcp,
-                    local_port: src_port,
-                    remote_port: dst_port,
-                })
-            }
-            L4Info::Udp {
-                src_port, dst_port, ..
-            } => {
-                if dst_port == inband::PORT
-                    || src_port == inband::PORT
-                    || dst_port == control_port
-                    || dst_port == sync_port
-                {
-                    self.stats.dropped = self.stats.dropped.saturating_add(1);
-                    return OutboundFilterDecision::Drop(DropReason::OutboundInfraPort);
-                }
-                Some(FlowKey {
-                    local_ip: parsed.src,
-                    remote_ip: parsed.dst,
-                    proto: FlowProto::Udp,
-                    local_port: src_port,
-                    remote_port: dst_port,
-                })
-            }
-            L4Info::IcmpV4 { icmp_type, id, .. } => {
-                if icmp_type == IcmpMessage::EchoRequest.v4_type() {
-                    Some(FlowKey {
-                        local_ip: parsed.src,
-                        remote_ip: parsed.dst,
-                        proto: FlowProto::IcmpV4,
-                        local_port: id,
-                        remote_port: 0,
-                    })
-                } else {
-                    None
-                }
-            }
-            L4Info::IcmpV6 { icmp_type, id, .. } => {
-                if icmp_type == IcmpMessage::EchoRequest.v6_type() {
-                    Some(FlowKey {
-                        local_ip: parsed.src,
-                        remote_ip: parsed.dst,
-                        proto: FlowProto::IcmpV6,
-                        local_port: id,
-                        remote_port: 0,
-                    })
-                } else {
-                    None
-                }
-            }
-            L4Info::Other(_) => {
+        let flow_key = match classify_outbound_l4(view, parsed.src, parsed.dst, parsed.l4) {
+            Ok(key) => key,
+            Err(reason) => {
                 self.stats.dropped = self.stats.dropped.saturating_add(1);
-                return OutboundFilterDecision::Drop(DropReason::PolicyDenied);
+                return OutboundFilterDecision::Drop(reason);
             }
         };
 
         // 3. GatewayToSpoke policy enforcement (DESIGN.md section 8.3): a spoke cannot filter, so the
-        //    gateway enforces compiled GatewayToSpoke rules on its own outbound traffic to each spoke.
+        //    gateway enforces reply-stateful spoke returns first (matching `hopak-host`), then
+        //    compiled GatewayToSpoke rules on unsolicited outbound traffic to each spoke.
         if view.own_spokes.contains(&parsed.dst) {
+            if let Some(reply_key) = outbound_spoke_reply_key(parsed.src, parsed.dst, parsed.l4)
+                && is_live_spoke_flow(&mut self.spoke_flows, &reply_key, now)
+            {
+                self.spoke_flows.insert(reply_key, now);
+                return OutboundFilterDecision::Allow;
+            }
             let allowed = view
                 .gateway_to_spoke
                 .get(&parsed.dst)
@@ -447,6 +400,7 @@ impl PacketFilter {
             view: Some(view),
             pinned_peers,
             flows,
+            spoke_flows,
             stats,
         } = self
         else {
@@ -509,6 +463,11 @@ impl PacketFilter {
         if let Some(ports) = view.ingress_by_ip.get(&parsed.src)
             && l4_matches_ports(parsed.l4, ports)
         {
+            if view.own_spokes.contains(&parsed.src)
+                && let Some(spoke_key) = inbound_spoke_flow_key(parsed.src, parsed.dst, parsed.l4)
+            {
+                record_bounded_flow(spoke_flows, spoke_key, now);
+            }
             stats.accepted = stats.accepted.saturating_add(1);
             return FilterDecision::Accept;
         }
@@ -521,33 +480,195 @@ impl PacketFilter {
     }
 
     fn record_flow(&mut self, key: FlowKey, now: Mono) {
-        if let std::collections::btree_map::Entry::Occupied(mut entry) = self.flows.entry(key) {
-            entry.insert(now);
-            return;
-        }
-        if self.flows.len() >= MAX_FLOWS {
-            self.evict_flows(now);
-        }
-        if self.flows.len() < MAX_FLOWS {
-            self.flows.insert(key, now);
-            self.stats.active_flows = self.flows.len();
-        }
-    }
-
-    fn evict_flows(&mut self, now: Mono) {
-        self.flows
-            .retain(|key, last_seen| now.since(*last_seen) < flow_ttl(key.proto));
-        // If still at capacity after expiring stale flows, evict the single oldest entry deterministically.
-        if self.flows.len() >= MAX_FLOWS
-            && let Some(oldest_key) = self
-                .flows
-                .iter()
-                .min_by_key(|(_, last_seen)| **last_seen)
-                .map(|(k, _)| *k)
-        {
-            self.flows.remove(&oldest_key);
-        }
+        record_bounded_flow(&mut self.flows, key, now);
         self.stats.active_flows = self.flows.len();
+    }
+}
+
+fn classify_outbound_l4(
+    view: &PolicyView,
+    src: IpAddr,
+    dst: IpAddr,
+    l4: L4Info<'_>,
+) -> Result<Option<FlowKey>, DropReason> {
+    match l4 {
+        L4Info::Tcp {
+            src_port, dst_port, ..
+        } => {
+            if dst_port == view.control_port || dst_port == view.sync_port || dst_port == inband::PORT {
+                return Err(DropReason::OutboundInfraPort);
+            }
+            Ok(Some(FlowKey {
+                local_ip: src,
+                remote_ip: dst,
+                proto: FlowProto::Tcp,
+                local_port: src_port,
+                remote_port: dst_port,
+            }))
+        }
+        L4Info::Udp {
+            src_port, dst_port, ..
+        } => {
+            if dst_port == inband::PORT
+                || src_port == inband::PORT
+                || dst_port == view.control_port
+                || dst_port == view.sync_port
+            {
+                return Err(DropReason::OutboundInfraPort);
+            }
+            Ok(Some(FlowKey {
+                local_ip: src,
+                remote_ip: dst,
+                proto: FlowProto::Udp,
+                local_port: src_port,
+                remote_port: dst_port,
+            }))
+        }
+        L4Info::IcmpV4 { icmp_type, id, .. } => {
+            if icmp_type == IcmpMessage::EchoRequest.v4_type() {
+                Ok(Some(FlowKey {
+                    local_ip: src,
+                    remote_ip: dst,
+                    proto: FlowProto::IcmpV4,
+                    local_port: id,
+                    remote_port: 0,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        L4Info::IcmpV6 { icmp_type, id, .. } => {
+            if icmp_type == IcmpMessage::EchoRequest.v6_type() {
+                Ok(Some(FlowKey {
+                    local_ip: src,
+                    remote_ip: dst,
+                    proto: FlowProto::IcmpV6,
+                    local_port: id,
+                    remote_port: 0,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        L4Info::Other(_) => Err(DropReason::PolicyDenied),
+    }
+}
+
+fn record_bounded_flow(flows: &mut BTreeMap<FlowKey, Mono>, key: FlowKey, now: Mono) {
+    if let std::collections::btree_map::Entry::Occupied(mut entry) = flows.entry(key) {
+        entry.insert(now);
+        return;
+    }
+    if flows.len() >= MAX_FLOWS {
+        evict_bounded_flows(flows, now);
+    }
+    if flows.len() < MAX_FLOWS {
+        flows.insert(key, now);
+    }
+}
+
+fn evict_bounded_flows(flows: &mut BTreeMap<FlowKey, Mono>, now: Mono) {
+    flows.retain(|key, last_seen| now.since(*last_seen) < flow_ttl(key.proto));
+    // If still at capacity after expiring stale flows, evict the single oldest entry deterministically.
+    if flows.len() >= MAX_FLOWS
+        && let Some(oldest_key) = flows
+            .iter()
+            .min_by_key(|(_, last_seen)| **last_seen)
+            .map(|(k, _)| *k)
+    {
+        flows.remove(&oldest_key);
+    }
+}
+
+fn is_live_spoke_flow(spoke_flows: &mut BTreeMap<FlowKey, Mono>, key: &FlowKey, now: Mono) -> bool {
+    let Some(&last_seen) = spoke_flows.get(key) else {
+        return false;
+    };
+    if now.since(last_seen) < flow_ttl(key.proto) {
+        true
+    } else {
+        spoke_flows.remove(key);
+        false
+    }
+}
+
+fn inbound_spoke_flow_key(src: IpAddr, dst: IpAddr, l4: L4Info<'_>) -> Option<FlowKey> {
+    match l4 {
+        L4Info::Tcp {
+            src_port, dst_port, ..
+        } => Some(FlowKey {
+            local_ip: dst,
+            remote_ip: src,
+            proto: FlowProto::Tcp,
+            local_port: dst_port,
+            remote_port: src_port,
+        }),
+        L4Info::Udp {
+            src_port, dst_port, ..
+        } => Some(FlowKey {
+            local_ip: dst,
+            remote_ip: src,
+            proto: FlowProto::Udp,
+            local_port: dst_port,
+            remote_port: src_port,
+        }),
+        L4Info::IcmpV4 { icmp_type, id, .. } if icmp_type == IcmpMessage::EchoRequest.v4_type() => {
+            Some(FlowKey {
+                local_ip: dst,
+                remote_ip: src,
+                proto: FlowProto::IcmpV4,
+                local_port: id,
+                remote_port: 0,
+            })
+        }
+        L4Info::IcmpV6 { icmp_type, id, .. } if icmp_type == IcmpMessage::EchoRequest.v6_type() => {
+            Some(FlowKey {
+                local_ip: dst,
+                remote_ip: src,
+                proto: FlowProto::IcmpV6,
+                local_port: id,
+                remote_port: 0,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn outbound_spoke_reply_key(src: IpAddr, dst: IpAddr, l4: L4Info<'_>) -> Option<FlowKey> {
+    match l4 {
+        L4Info::Tcp {
+            src_port, dst_port, ..
+        } => Some(FlowKey {
+            local_ip: src,
+            remote_ip: dst,
+            proto: FlowProto::Tcp,
+            local_port: src_port,
+            remote_port: dst_port,
+        }),
+        L4Info::Udp {
+            src_port, dst_port, ..
+        } => Some(FlowKey {
+            local_ip: src,
+            remote_ip: dst,
+            proto: FlowProto::Udp,
+            local_port: src_port,
+            remote_port: dst_port,
+        }),
+        L4Info::IcmpV4 { icmp_type, id, .. } if icmp_type == ICMPV4_ECHO_REPLY => Some(FlowKey {
+            local_ip: src,
+            remote_ip: dst,
+            proto: FlowProto::IcmpV4,
+            local_port: id,
+            remote_port: 0,
+        }),
+        L4Info::IcmpV6 { icmp_type, id, .. } if icmp_type == ICMPV6_ECHO_REPLY => Some(FlowKey {
+            local_ip: src,
+            remote_ip: dst,
+            proto: FlowProto::IcmpV6,
+            local_port: id,
+            remote_port: 0,
+        }),
+        _ => None,
     }
 }
 
@@ -944,6 +1065,63 @@ ports = ["tcp/443"]
         assert_eq!(
             filter.filter_outbound(&v4_tcp(gw_v4, 40005, spoke_v4, 22, 0), t),
             OutboundFilterDecision::Drop(DropReason::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn gateway_allows_outbound_reply_to_spoke_initiated_flow_while_denying_unsolicited() {
+        // Policy allows spoke -> gw on tcp/443 ONLY; no GatewayToSpoke rule exists.
+        let policy = r#"
+version = 1
+
+[[allow]]
+src = ["phone"]
+dst = ["gw"]
+ports = ["tcp/443"]
+"#;
+        let (netmap, plan, gw, _peer, spoke) = gateway_netmap(policy);
+        let (gw_v4, _) = plan.app(gw).expect("gw");
+        let (spoke_v4, _) = plan.app(spoke).expect("spoke");
+
+        let mut filter = PacketFilter::new();
+        filter.apply_netmap(&netmap, 8765, 8767, 51_821);
+        let t = Mono::ZERO;
+
+        // Before the spoke initiates, unsolicited gw -> spoke on ephemeral port 51000 is denied.
+        assert_eq!(
+            filter.filter_outbound(&v4_tcp(gw_v4, 443, spoke_v4, 51000, 0), t),
+            OutboundFilterDecision::Drop(DropReason::PolicyDenied)
+        );
+
+        // Spoke initiates phone:51000 -> gw:443 -> accepted by compiled ingress rule.
+        assert_eq!(
+            filter.filter_inbound(&v4_tcp(spoke_v4, 51000, gw_v4, 443, 0), t),
+            FilterDecision::Accept
+        );
+
+        // Gateway reply gw:443 -> phone:51000 is now allowed via spoke reply tracking.
+        assert_eq!(
+            filter.filter_outbound(&v4_tcp(gw_v4, 443, spoke_v4, 51000, 0), t),
+            OutboundFilterDecision::Allow
+        );
+
+        // Unsolicited gw -> phone on any other port (e.g. tcp/22 or tcp/51001) stays denied.
+        assert_eq!(
+            filter.filter_outbound(&v4_tcp(gw_v4, 40000, spoke_v4, 22, 0), t),
+            OutboundFilterDecision::Drop(DropReason::PolicyDenied)
+        );
+        assert_eq!(
+            filter.filter_outbound(&v4_tcp(gw_v4, 443, spoke_v4, 51001, 0), t),
+            OutboundFilterDecision::Drop(DropReason::PolicyDenied)
+        );
+
+        // Reply tracking must NOT promote the spoke flow into `flows`, so narrowing ingress
+        // stops subsequent spoke packets immediately (DESIGN.md section 8.1).
+        let (narrow_netmap, _, _, _, _) = gateway_netmap("version = 1\n");
+        filter.apply_netmap(&narrow_netmap, 8765, 8767, 51_821);
+        assert_eq!(
+            filter.filter_inbound(&v4_tcp(spoke_v4, 51000, gw_v4, 443, 0), t),
+            FilterDecision::Drop(DropReason::PolicyDenied)
         );
     }
 }

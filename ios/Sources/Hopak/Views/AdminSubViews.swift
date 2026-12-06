@@ -306,18 +306,25 @@ private final class InviteFormState: ObservableObject {
     @Published var confirmInputs: [String: String] = [:]
 
     /// Returns true only when the operator entered either the full fingerprint or its final 2
-    /// hyphen-separated words matching the out-of-band device display (DESIGN.md section 3.4).
+    /// groups matching the out-of-band device display (DESIGN.md sections 3.4 and 13.1;
+    /// `EnrolFingerprint` formats as space-separated base32 groups, and hyphen-separated input
+    /// is also accepted).
     static func matchesFingerprint(input: String, expected: String) -> Bool {
-        let normalizedInput = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let normalizedExpected = expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalizedInput.isEmpty, !normalizedExpected.isEmpty else { return false }
-        if normalizedInput == normalizedExpected {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-"))
+        let inputGroups = input
+            .lowercased()
+            .components(separatedBy: separators)
+            .filter { !$0.isEmpty }
+        let expectedGroups = expected
+            .lowercased()
+            .components(separatedBy: separators)
+            .filter { !$0.isEmpty }
+        guard !inputGroups.isEmpty, !expectedGroups.isEmpty else { return false }
+        if inputGroups == expectedGroups {
             return true
         }
-        let words = normalizedExpected.split(separator: "-")
-        if words.count >= 2 {
-            let suffix = words.suffix(2).joined(separator: "-")
-            return normalizedInput == suffix
+        if expectedGroups.count >= 2 && inputGroups.count == 2 {
+            return Array(expectedGroups.suffix(2)) == inputGroups
         }
         return false
     }
@@ -379,7 +386,7 @@ struct AdminMembersView: View {
                                 .foregroundStyle(.secondary)
                             if admin.has(.invites) {
                                 TextField(
-                                    "Enter last 2 words or full fingerprint from device",
+                                    "Enter last 2 groups or full fingerprint from device",
                                     text: Binding(
                                         get: { form.confirmInputs[red.id] ?? "" },
                                         set: { form.confirmInputs[red.id] = $0 }
