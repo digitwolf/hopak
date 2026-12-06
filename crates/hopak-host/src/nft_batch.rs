@@ -589,16 +589,28 @@ impl BanHandle {
     }
 }
 
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) into native IPv4 so dual-stack
+/// sockets always target the IPv4 `nf_tables` sets (`@udp_ban_v4`, `@known_peer_*_v4`).
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+    }
+}
+
 fn ban_key_to_set(key: BanKey) -> (&'static str, NfSetKey) {
     match key.normalized() {
         BanKey::V4(addr) => (UDP_BAN_V4_SET, NfSetKey::Ipv4(addr)),
-        BanKey::V6(addr) => (UDP_BAN_V6_SET, NfSetKey::Ipv6(addr)),
+        BanKey::V6(addr) => match addr.to_ipv4_mapped() {
+            Some(v4) => (UDP_BAN_V4_SET, NfSetKey::Ipv4(v4)),
+            None => (UDP_BAN_V6_SET, NfSetKey::Ipv6(addr)),
+        },
         BanKey::V6Net(prefix) => (UDP_BAN_V6_NET_SET, NfSetKey::Ipv6(prefix)),
     }
 }
 
 fn endpoint_to_sets(endpoint: IpSocketAddr) -> (&'static str, NfSetKey, &'static str, NfSetKey) {
-    match endpoint.ip() {
+    match canonicalize_ip(endpoint.ip()) {
         IpAddr::V4(addr) => (
             KNOWN_PEER_EP_V4_SET,
             NfSetKey::Ipv4Port(addr, endpoint.port()),
@@ -1309,6 +1321,29 @@ mod tests {
     fn ban_handle_outside_runtime_returns_no_runtime() {
         let err = BanHandle::open().unwrap_err();
         assert!(matches!(err, BanError::NoRuntime), "{err:?}");
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_canonicalizes_to_ipv4_sets() {
+        let mapped: Ipv6Addr = "::ffff:198.51.100.9".parse().unwrap();
+        let expected_v4 = Ipv4Addr::new(198, 51, 100, 9);
+
+        let (set, key) = ban_key_to_set(BanKey::V6(mapped));
+        assert_eq!(set, UDP_BAN_V4_SET);
+        assert_eq!(key, NfSetKey::Ipv4(expected_v4));
+
+        let (ep_set, ep_key, ip_set, ip_key) =
+            endpoint_to_sets(IpSocketAddr::new(IpAddr::V6(mapped), 51_821));
+        assert_eq!(ep_set, KNOWN_PEER_EP_V4_SET);
+        assert_eq!(ep_key, NfSetKey::Ipv4Port(expected_v4, 51_821));
+        assert_eq!(ip_set, KNOWN_PEER_V4_SET);
+        assert_eq!(ip_key, NfSetKey::Ipv4(expected_v4));
+
+        // Native global IPv6 stays in IPv6 sets.
+        let native_v6: Ipv6Addr = "2001:db8::9".parse().unwrap();
+        let (set6, key6) = ban_key_to_set(BanKey::V6(native_v6));
+        assert_eq!(set6, UDP_BAN_V6_SET);
+        assert_eq!(key6, NfSetKey::Ipv6(native_v6));
     }
 
     mod properties {

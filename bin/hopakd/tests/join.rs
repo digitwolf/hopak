@@ -1915,13 +1915,15 @@ async fn a_join_whose_files_cannot_be_written_leaves_the_agent_on_the_keys_on_di
     let dir = tempfile::tempdir().unwrap();
     let agent = Newcomer::start(dir.path());
     let state = StateDir::new(dir.path());
-    // The join file's temporary name is taken by a directory: the new keys are written, the join file is
-    // not.
-    fs::create_dir(dir.path().join("join.tmp")).unwrap();
+    // The join file path is taken by a directory: the new keys are written, while atomic rename of
+    // the CSPRNG-named temporary join file fails (`EISDIR`) and cleans up its temporary file.
+    fs::create_dir(state.join()).unwrap();
     let Reply::Notice(notice) = agent.join(&token()).await else {
         panic!("the join cannot start");
     };
     assert!(notice.text.contains("could not be written"), "{notice:?}");
+    assert!(!state.join().is_file());
+    fs::remove_dir(state.join()).unwrap();
     assert!(!state.join().exists());
     let on_disk = |path: std::path::PathBuf| fs::read(path).unwrap();
     let identity = hopak_trust::IdentitySecretKey::try_from(on_disk(state.identity_key()).as_slice())

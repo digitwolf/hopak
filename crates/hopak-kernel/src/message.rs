@@ -15,7 +15,6 @@ use netlink_packet_wireguard::{
     WireguardAttribute, WireguardCmd, WireguardMessage, WireguardPeer, WireguardPeerAttribute,
     WireguardPeerFlags,
 };
-use zeroize::Zeroizing;
 
 use crate::device::PrefixChange;
 
@@ -29,6 +28,10 @@ pub(crate) enum Removal {
     /// empties the peer's list and fills it again in one request, so for a moment it holds nothing.
     Replace,
 }
+
+/// The exact number of attributes in a `set_device` message: interface name, private key, and listen port.
+/// Pre-allocated so the attribute buffer never reallocates while holding the private key.
+const DEVICE_ATTRIBUTES: usize = 3;
 
 /// The most attributes a peer of one message has: key, flags or endpoint, preshared key, keepalive and
 /// allowed addresses. A peer's list is allocated with room for all of them, so it never grows: a growing
@@ -44,14 +47,20 @@ pub(crate) fn get_device(ifname: &str) -> WireguardMessage {
 }
 
 /// Sets the device's private key and listen port, leaving its peers as they are.
+///
+/// The attribute buffer is pre-sized and populated with a zero placeholder first so the 32-byte key is
+/// copied straight into its heap slot rather than passed by value on the stack.
 pub(crate) fn set_device(ifname: &str, private_key: &WgSecretKey, listen_port: u16) -> WireguardMessage {
+    let mut attributes = Vec::with_capacity(DEVICE_ATTRIBUTES);
+    attributes.push(WireguardAttribute::IfName(ifname.into()));
+    attributes.push(WireguardAttribute::PrivateKey([0; 32]));
+    if let Some(WireguardAttribute::PrivateKey(slot)) = attributes.last_mut() {
+        slot.copy_from_slice(private_key.expose_bytes());
+    }
+    attributes.push(WireguardAttribute::ListenPort(listen_port));
     WireguardMessage {
         cmd: WireguardCmd::SetDevice,
-        attributes: vec![
-            WireguardAttribute::IfName(ifname.into()),
-            WireguardAttribute::PrivateKey(*private_key.expose_bytes()),
-            WireguardAttribute::ListenPort(listen_port),
-        ],
+        attributes,
     }
 }
 
@@ -68,7 +77,10 @@ pub(crate) fn create_peer(
     let mut attributes = Vec::with_capacity(PEER_ATTRIBUTES);
     attributes.push(WireguardPeerAttribute::PublicKey(*key.as_bytes()));
     if let Some(psk) = psk {
-        attributes.push(WireguardPeerAttribute::PresharedKey(*psk.expose_bytes()));
+        attributes.push(WireguardPeerAttribute::PresharedKey([0; 32]));
+        if let Some(WireguardPeerAttribute::PresharedKey(slot)) = attributes.last_mut() {
+            slot.copy_from_slice(psk.expose_bytes());
+        }
     }
     if let Some(endpoint) = endpoint {
         attributes.push(WireguardPeerAttribute::Endpoint(endpoint));
@@ -104,14 +116,17 @@ pub(crate) fn update_peer(
     if replace {
         flags |= WireguardPeerFlags::ReplaceAllowedIps;
     }
-    // `None` clears the preshared key: the kernel takes 32 zero bytes as no key.
-    let psk = Zeroizing::new(psk.map(|psk| *psk.expose_bytes()).unwrap_or([0; 32]));
     let mut attributes = Vec::with_capacity(PEER_ATTRIBUTES);
-    attributes.extend([
-        WireguardPeerAttribute::PublicKey(*key.as_bytes()),
-        WireguardPeerAttribute::Flags(flags),
-        WireguardPeerAttribute::PresharedKey(*psk),
-    ]);
+    attributes.push(WireguardPeerAttribute::PublicKey(*key.as_bytes()));
+    attributes.push(WireguardPeerAttribute::Flags(flags));
+    // `None` clears the preshared key: the kernel takes 32 zero bytes as no key. Copy in-place into the
+    // heap slot when present to avoid stack copies of key material.
+    attributes.push(WireguardPeerAttribute::PresharedKey([0; 32]));
+    if let Some(psk) = psk
+        && let Some(WireguardPeerAttribute::PresharedKey(slot)) = attributes.last_mut()
+    {
+        slot.copy_from_slice(psk.expose_bytes());
+    }
     if let Some(keepalive_s) = keepalive_s {
         attributes.push(WireguardPeerAttribute::PersistentKeepalive(keepalive_s));
     }
@@ -478,6 +493,15 @@ mod tests {
             // Room for every attribute from the start: the list never grew, so no freed buffer held the key.
             assert_eq!(peer.capacity(), PEER_ATTRIBUTES);
         }
+    }
+
+    #[test]
+    fn a_set_device_message_is_built_without_moving_its_attributes() {
+        let secret = WgSecretKey::from_bytes(&[0x7B; 32]);
+        let message = set_device(IF, &secret, 51821);
+        assert_eq!(message.attributes.len(), DEVICE_ATTRIBUTES);
+        // Room for every attribute from the start: the list never grew, so no freed buffer held the key.
+        assert_eq!(message.attributes.capacity(), DEVICE_ATTRIBUTES);
     }
 
     #[test]

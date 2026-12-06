@@ -1517,3 +1517,58 @@ fn defense_monitor_mode_never_drops_and_routes_through_defense_accept_with_mon_p
         Some(&"goto defense_accept")
     );
 }
+
+#[test]
+fn edge_forward_allows_lan_to_hpk0_exit_traffic_with_exit_blocked_v4_guard() {
+    let scene = Scene::home();
+    let netmap = scene.netmap(BOX, &[], T0 + 60);
+    let params = FilterParams::default();
+    let plain = HostState::from_netmap(&netmap, params);
+    assert!(
+        !plain
+            .filter()
+            .as_str()
+            .contains("iifname \"eth1\" oifname \"hpk0\"")
+    );
+
+    let edge_isolated = hopak_host::EdgeForwardConfig {
+        lan_if: hopak_host::IfName::new("eth1").unwrap(),
+        allow_lan_to_mesh: false,
+        tunnel_ipv6: true,
+    };
+    let state = HostState::from_netmap_with_options(&netmap, params, None, Some(&edge_isolated));
+    let text = state.filter().as_str();
+    assert!(text.contains("set exit_blocked_v4 {"), "{text}");
+    assert!(
+        text.contains("iifname \"eth1\" oifname \"hpk0\" ct state { invalid, untracked } drop"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iifname \"eth1\" oifname \"hpk0\" ip daddr != @exit_blocked_v4 accept"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iifname \"eth1\" oifname \"hpk0\" ip6 daddr !="),
+        "{text}"
+    );
+    assert!(
+        !text.contains("iifname \"eth1\" oifname \"hpk0\" ip daddr 100.80.7.0/24 accept"),
+        "{text}"
+    );
+
+    let edge_mesh = hopak_host::EdgeForwardConfig {
+        lan_if: hopak_host::IfName::new("eth1").unwrap(),
+        allow_lan_to_mesh: true,
+        tunnel_ipv6: false,
+    };
+    let state_mesh = HostState::from_netmap_with_options(&netmap, params, None, Some(&edge_mesh));
+    let text_mesh = state_mesh.filter().as_str();
+    assert!(
+        text_mesh.contains("iifname \"eth1\" oifname \"hpk0\" ip daddr 100.80.7.0/24 accept"),
+        "{text_mesh}"
+    );
+    assert!(
+        !text_mesh.contains("iifname \"eth1\" oifname \"hpk0\" ip6 daddr !="),
+        "{text_mesh}"
+    );
+}

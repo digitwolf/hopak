@@ -7,14 +7,16 @@
 //! `@edge_threat_v6`, `@edge_quarantine_v4`, and `@edge_fail_open_active`.
 
 use std::fmt::{self, Write as _};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use hopak_core::edge::{EXT_EXIT_INTERFACE, EdgeMode, Ipv6Mode, LanTopology};
 use hopak_core::{DeviceId, EXIT_BLOCKED_V4, EXIT_BLOCKED_V6, IpNet};
 
+use crate::filter::{coalesce_v4_intervals, v4_interval};
+use crate::filter_defense::{coalesce_v6_intervals, v6_interval};
 use crate::nft_batch::{BanError, BanHandle, NfSetKey};
-use crate::policy_route::{EDGE_BYPASS_MARK, EDGE_DNS_MARK};
+use crate::policy_route::{EDGE_BYPASS_MARK, EDGE_DNS_MARK, EDGE_MARK_MASK};
 use crate::uplink::IfName;
 
 /// Full nftables family and table name for Home Edge Shield.
@@ -35,6 +37,36 @@ pub const EDGE_THREAT_V4_SET: &str = "edge_threat_v4";
 pub const EDGE_THREAT_V6_SET: &str = "edge_threat_v6";
 /// Dynamic set holding quarantined LAN IPv4 client addresses (Bridge Mode only).
 pub const EDGE_QUARANTINE_V4_SET: &str = "edge_quarantine_v4";
+/// Dynamic set holding quarantined LAN IPv6 client addresses (Bridge Mode only).
+pub const EDGE_QUARANTINE_V6_SET: &str = "edge_quarantine_v6";
+
+/// Curated well-known public DNS-over-HTTPS (`DoH`) resolver IPv4 endpoints blocked on port `443`
+/// when `enforce_dns == true` (Cloudflare, Google, Quad9, `OpenDNS`, `NextDNS`).
+pub const DEFAULT_DOH_V4: [Ipv4Addr; 10] = [
+    Ipv4Addr::new(1, 0, 0, 1),
+    Ipv4Addr::new(1, 1, 1, 1),
+    Ipv4Addr::new(8, 8, 4, 4),
+    Ipv4Addr::new(8, 8, 8, 8),
+    Ipv4Addr::new(9, 9, 9, 9),
+    Ipv4Addr::new(45, 90, 28, 0),
+    Ipv4Addr::new(45, 90, 30, 0),
+    Ipv4Addr::new(149, 112, 112, 112),
+    Ipv4Addr::new(208, 67, 220, 220),
+    Ipv4Addr::new(208, 67, 222, 222),
+];
+
+/// Curated well-known public DNS-over-HTTPS (`DoH`) resolver IPv6 endpoints blocked on port `443`
+/// when `enforce_dns == true` (Cloudflare, Google, Quad9, `OpenDNS`).
+pub const DEFAULT_DOH_V6: [Ipv6Addr; 8] = [
+    Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844),
+    Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+    Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1001),
+    Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+    Ipv6Addr::new(0x2620, 0x00FE, 0, 0, 0, 0, 0, 0x0009),
+    Ipv6Addr::new(0x2620, 0x00FE, 0, 0, 0, 0, 0, 0x00FE),
+    Ipv6Addr::new(0x2620, 0x0119, 0x0035, 0, 0, 0, 0, 0x0035),
+    Ipv6Addr::new(0x2620, 0x0119, 0x0053, 0, 0, 0, 0, 0x0053),
+];
 /// Dynamic sentinel set (`mark`) whose zero sentinel (`0x0`) opens the LAN -> WAN fail-open gate with
 /// zero `nft` fork/exec.
 pub const EDGE_FAIL_OPEN_SET: &str = "edge_fail_open_active";
@@ -106,12 +138,16 @@ pub struct EdgeFilterConfig {
     pub admin_v4: Vec<IpNet>,
     /// Explicit LAN IPv4 prefixes exempt from transparent port-53 DNS DNAT / `DoT` / `DoH` blocking.
     pub dns_bypass_v4: Vec<IpNet>,
+    /// Explicit LAN IPv6 prefixes exempt from transparent port-53 DNS DNAT / `DoT` / `DoH` blocking.
+    pub dns_bypass_v6: Vec<IpNet>,
     /// Optional Xfinity cable modem UI IPv4 (e.g., `192.168.100.1`) reachable only from `admin_v4`.
     pub modem_ui_ip: Option<Ipv4Addr>,
     /// Whether LAN clients are permitted to initiate connections to Hopak mesh prefixes (`false` = zero-trust).
     pub allow_lan_to_mesh: bool,
     /// Known public `DoH` resolver IPv4 addresses blocked when `enforce_dns == true`.
     pub doh_v4: Vec<Ipv4Addr>,
+    /// Known public `DoH` resolver IPv6 addresses blocked when `enforce_dns == true`.
+    pub doh_v6: Vec<Ipv6Addr>,
     /// Whether to emit `nflog` group `89` helper rules (stripped via [`EdgeFilterScript::without_nflog`]).
     pub emit_nflog: bool,
 }
@@ -202,6 +238,9 @@ fn render_preamble(out: &mut Out, cfg: &EdgeFilterConfig) {
         "add set {EDGE_TABLE} {EDGE_QUARANTINE_V4_SET} {{ type ipv4_addr; flags dynamic, timeout; size {MAX_EDGE_QUARANTINE_SET_SIZE}; }}"
     ));
     out.line(format_args!(
+        "add set {EDGE_TABLE} {EDGE_QUARANTINE_V6_SET} {{ type ipv6_addr; flags dynamic, timeout; size {MAX_EDGE_QUARANTINE_SET_SIZE}; }}"
+    ));
+    out.line(format_args!(
         "add set {EDGE_TABLE} {EDGE_FAIL_OPEN_SET} {{ type mark; flags dynamic, timeout; size 4; }}"
     ));
     out.line(format_args!(
@@ -213,7 +252,9 @@ fn render_preamble(out: &mut Out, cfg: &EdgeFilterConfig) {
         ("edge_bypass_v4", "ipv4_addr; flags interval"),
         ("edge_admin_v4", "ipv4_addr; flags interval"),
         ("edge_dns_bypass_v4", "ipv4_addr; flags interval"),
+        ("edge_dns_bypass_v6", "ipv6_addr; flags interval"),
         ("edge_doh_v4", "ipv4_addr"),
+        ("edge_doh_v6", "ipv6_addr"),
         ("edge_outer_ports", "inet_service"),
     ] {
         out.line(format_args!("add set {EDGE_TABLE} {name} {{ type {ty}; }}"));
@@ -237,7 +278,9 @@ fn render_preamble(out: &mut Out, cfg: &EdgeFilterConfig) {
         "edge_bypass_v4",
         "edge_admin_v4",
         "edge_dns_bypass_v4",
+        "edge_dns_bypass_v6",
         "edge_doh_v4",
+        "edge_doh_v6",
         "edge_outer_ports",
     ] {
         out.line(format_args!("flush set {EDGE_TABLE} {set_name}"));
@@ -305,31 +348,50 @@ fn populate_static_sets(out: &mut Out, cfg: &EdgeFilterConfig) {
             bogon_v4.join(", ")
         ));
     }
-    let bogon_v6: Vec<String> = EXIT_BLOCKED_V6
-        .iter()
-        .map(|(net, len)| format!("{net}/{len}"))
-        .collect();
-    out.line(format_args!(
-        "add element {EDGE_TABLE} wan_bogon_v6 {{ {} }}",
-        bogon_v6.join(", ")
-    ));
+    let bogon_v6 = wan_bogons_v6();
+    if !bogon_v6.is_empty() {
+        out.line(format_args!(
+            "add element {EDGE_TABLE} wan_bogon_v6 {{ {} }}",
+            bogon_v6.join(", ")
+        ));
+    }
     for (set_name, list) in [
         ("edge_bypass_v4", &cfg.bypass_v4),
         ("edge_admin_v4", &cfg.admin_v4),
         ("edge_dns_bypass_v4", &cfg.dns_bypass_v4),
     ] {
-        if !list.is_empty() {
-            let elems: Vec<String> = list.iter().map(ToString::to_string).collect();
+        let elems = coalesce_ipnets_v4(list);
+        if !elems.is_empty() {
             out.line(format_args!(
                 "add element {EDGE_TABLE} {set_name} {{ {} }}",
                 elems.join(", ")
             ));
         }
     }
+    let dns_bypass_v6 = coalesce_ipnets_v6(&cfg.dns_bypass_v6);
+    if !dns_bypass_v6.is_empty() {
+        out.line(format_args!(
+            "add element {EDGE_TABLE} edge_dns_bypass_v6 {{ {} }}",
+            dns_bypass_v6.join(", ")
+        ));
+    }
     if !cfg.doh_v4.is_empty() {
-        let elems: Vec<String> = cfg.doh_v4.iter().map(ToString::to_string).collect();
+        let mut doh_v4 = cfg.doh_v4.clone();
+        doh_v4.sort_unstable();
+        doh_v4.dedup();
+        let elems: Vec<String> = doh_v4.iter().map(ToString::to_string).collect();
         out.line(format_args!(
             "add element {EDGE_TABLE} edge_doh_v4 {{ {} }}",
+            elems.join(", ")
+        ));
+    }
+    if !cfg.doh_v6.is_empty() {
+        let mut doh_v6 = cfg.doh_v6.clone();
+        doh_v6.sort_unstable();
+        doh_v6.dedup();
+        let elems: Vec<String> = doh_v6.iter().map(ToString::to_string).collect();
+        out.line(format_args!(
+            "add element {EDGE_TABLE} edge_doh_v6 {{ {} }}",
             elems.join(", ")
         ));
     }
@@ -428,6 +490,13 @@ fn render_raw_and_nat(out: &mut Out, cfg: &EdgeFilterConfig) {
         out.line(format_args!(
             "\t\tiifname \"{wan}\" ip6 saddr @wan_bogon_v6 counter name edge_wan_bogon_drop drop"
         ));
+        // Allow unspecified `::/128` on WAN only for ICMPv6 Neighbor Solicitation (RFC 4862 DAD).
+        out.line(format_args!(
+            "\t\tiifname \"{wan}\" ip6 saddr ::/128 meta l4proto != ipv6-icmp counter name edge_wan_bogon_drop drop"
+        ));
+        out.line(format_args!(
+            "\t\tiifname \"{wan}\" ip6 saddr ::/128 icmpv6 type != nd-neighbor-solicit counter name edge_wan_bogon_drop drop"
+        ));
         out.line(format_args!(
             "\t\tiifname \"{lan}\" ip saddr != {{ {}, 0.0.0.0 }} counter name edge_lan_spoof_drop drop",
             cfg.lan_cidr
@@ -441,6 +510,9 @@ fn render_raw_and_nat(out: &mut Out, cfg: &EdgeFilterConfig) {
         out.line(format_args!(
             "\t\tiifname \"{lan}\" ip daddr != {} ip saddr != @edge_dns_bypass_v4 meta l4proto {{ udp, tcp }} th dport 53 counter name edge_rogue_dns_dnat redirect to :53",
             cfg.lan_gw_ip
+        ));
+        out.line(format_args!(
+            "\t\tiifname \"{lan}\" fib daddr type != local ip6 saddr != @edge_dns_bypass_v6 meta l4proto {{ udp, tcp }} th dport 53 counter name edge_rogue_dns_dnat redirect to :53"
         ));
     }
     out.raw("\t}");
@@ -484,7 +556,13 @@ fn render_input_chain(out: &mut Out, cfg: &EdgeFilterConfig) {
         "\t\tiifname \"{wan}\" icmp type {{ destination-unreachable, time-exceeded }} accept"
     ));
     out.line(format_args!(
-        "\t\tiifname \"{wan}\" icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept"
+        "\t\tiifname \"{wan}\" icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded }} accept"
+    ));
+    out.line(format_args!(
+        "\t\tiifname \"{wan}\" icmpv6 type nd-redirect counter name edge_wan_in_drop drop"
+    ));
+    out.line(format_args!(
+        "\t\tiifname \"{wan}\" ip6 hoplimit 255 icmpv6 type {{ nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept"
     ));
     out.line(format_args!(
         "\t\tiifname \"{wan}\" udp dport @edge_outer_ports accept"
@@ -540,9 +618,15 @@ fn render_forward_chain(out: &mut Out, cfg: &EdgeFilterConfig) {
         out.line(format_args!(
             "\t\tiifname \"{lan}\" ip saddr @{EDGE_QUARANTINE_V4_SET} counter name edge_quarantine_drop goto edge_log_quarantine"
         ));
+        out.line(format_args!(
+            "\t\tiifname \"{lan}\" ip6 saddr @{EDGE_QUARANTINE_V6_SET} counter name edge_quarantine_drop goto edge_log_quarantine"
+        ));
         if !monitor {
             out.line(format_args!(
                 "\t\toifname \"{lan}\" ip daddr @{EDGE_QUARANTINE_V4_SET} drop"
+            ));
+            out.line(format_args!(
+                "\t\toifname \"{lan}\" ip6 daddr @{EDGE_QUARANTINE_V6_SET} drop"
             ));
         }
     }
@@ -595,11 +679,20 @@ fn render_forward_egress(out: &mut Out, cfg: &EdgeFilterConfig) {
             "\t\tiifname \"{lan}\" tcp dport 853 ip saddr != @edge_dns_bypass_v4 counter name edge_dot_block reject with tcp reset"
         ));
         out.line(format_args!(
+            "\t\tiifname \"{lan}\" tcp dport 853 ip6 saddr != @edge_dns_bypass_v6 counter name edge_dot_block reject with tcp reset"
+        ));
+        out.line(format_args!(
             "\t\tiifname \"{lan}\" meta l4proto {{ tcp, udp }} th dport 443 ip daddr @edge_doh_v4 ip saddr != @edge_dns_bypass_v4 counter name edge_doh_block reject with icmpx admin-prohibited"
+        ));
+        out.line(format_args!(
+            "\t\tiifname \"{lan}\" meta l4proto {{ tcp, udp }} th dport 443 ip6 daddr @edge_doh_v6 ip6 saddr != @edge_dns_bypass_v6 counter name edge_doh_block reject with icmpx admin-prohibited"
         ));
     }
     out.line(format_args!(
         "\t\tiifname \"{lan}\" ct state new meter edge_lan_new_rate size 2048 {{ ip saddr limit rate over {EDGE_SCAN_RATE_PER_SEC}/second burst {EDGE_SCAN_BURST} packets }} jump edge_log_scan"
+    ));
+    out.line(format_args!(
+        "\t\tiifname \"{lan}\" ct state new meter edge_lan_new_rate_v6 size 2048 {{ ip6 saddr limit rate over {EDGE_SCAN_RATE_PER_SEC}/second burst {EDGE_SCAN_BURST} packets }} jump edge_log_scan"
     ));
     if let Some(modem_ip) = cfg.modem_ui_ip {
         out.line(format_args!(
@@ -641,6 +734,11 @@ fn render_postrouting_chain(out: &mut Out, cfg: &EdgeFilterConfig) {
     out.line(format_args!(
         "\t\tiifname \"{lan}\" oifname {{ \"{mesh}\", \"{ext}\", \"{wan}\" }} masquerade"
     ));
+    // Router-originated Edge DNS queries rerouted into `table 87` by `edge_dns_output` (`EDGE_DNS_MARK`)
+    // must be masqueraded to the tunnel interface's address so `<WAN_ISP_IP>` never leaks into the exit.
+    out.line(format_args!(
+        "\t\tmeta mark & {EDGE_MARK_MASK:#010x} == {EDGE_DNS_MARK:#010x} oifname {{ \"{mesh}\", \"{ext}\" }} masquerade"
+    ));
     out.raw("\t}");
 }
 
@@ -660,18 +758,104 @@ fn write_helper_chain(out: &mut Out, name: &str, prefix: &str, verdict: &str, em
     out.raw("\t}");
 }
 
+/// Computes `@wan_bogon_v4` by taking `EXIT_BLOCKED_V4` and performing exact CIDR interval
+/// subtraction of `wan_connected` (when present) rather than dropping an entire enclosing RFC 1918
+/// supernet (`HOST-04`). Result is strictly sorted, minimal, and disjoint.
 fn wan_bogons_v4(wan_connected: Option<IpNet>) -> Vec<String> {
-    let mut out = Vec::with_capacity(EXIT_BLOCKED_V4.len());
+    let subtract = wan_connected.and_then(|wan| match wan.addr() {
+        IpAddr::V4(addr) => v4_interval(addr, wan.prefix_len()),
+        IpAddr::V6(_) => None,
+    });
+    let mut kept = Vec::with_capacity(EXIT_BLOCKED_V4.len() + 8);
     for (net, len) in EXIT_BLOCKED_V4 {
-        let Ok(prefix) = IpNet::new(std::net::IpAddr::V4(net), len) else {
+        let Some((b_start, b_end)) = v4_interval(net, len) else {
             continue;
         };
-        if wan_connected.is_some_and(|wan| prefix.overlaps(wan)) {
+        let Some((s_start, s_end)) = subtract else {
+            kept.push((b_start, b_end));
+            continue;
+        };
+        if s_end < b_start || s_start > b_end {
+            kept.push((b_start, b_end));
             continue;
         }
-        out.push(format!("{net}/{len}"));
+        if b_start < s_start {
+            kept.push((b_start, s_start - 1));
+        }
+        if s_end < b_end {
+            kept.push((s_end + 1, b_end));
+        }
     }
-    out
+    coalesce_v4_intervals(kept)
+        .into_iter()
+        .map(|(addr, len)| format_v4_cidr(addr, len))
+        .collect()
+}
+
+/// Computes `@wan_bogon_v6` for `edge_raw_pre`: all prefixes in `EXIT_BLOCKED_V6` EXCEPT `::/128`
+/// (needed for WAN `ICMPv6` NS DAD, restricted by explicit `edge_raw_pre` rules) and `fe80::/10`
+/// (needed for WAN `ICMPv6` NDP RA/NS/NA and `DHCPv6-PD` replies, `HOST-03`).
+fn wan_bogons_v6() -> Vec<String> {
+    let link_local = Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 0);
+    let intervals: Vec<(u128, u128)> = EXIT_BLOCKED_V6
+        .iter()
+        .filter(|&&(net, len)| {
+            !((net == Ipv6Addr::UNSPECIFIED && len == 128) || (net == link_local && len == 10))
+        })
+        .filter_map(|&(net, len)| v6_interval(net, len))
+        .collect();
+    coalesce_v6_intervals(intervals)
+        .into_iter()
+        .map(|(addr, len)| format_v6_cidr(addr, len))
+        .collect()
+}
+
+/// Coalesces user-supplied IPv4 prefixes into strictly sorted, disjoint minimal CIDRs so `nft -f`
+/// never fails on overlapping `flags interval` elements (`HOST-04`).
+fn coalesce_ipnets_v4(list: &[IpNet]) -> Vec<String> {
+    let intervals: Vec<(u32, u32)> = list
+        .iter()
+        .filter_map(|net| match net.addr() {
+            IpAddr::V4(addr) => v4_interval(addr, net.prefix_len()),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    coalesce_v4_intervals(intervals)
+        .into_iter()
+        .map(|(addr, len)| format_v4_cidr(addr, len))
+        .collect()
+}
+
+/// Coalesces user-supplied IPv6 prefixes into strictly sorted, disjoint minimal CIDRs so `nft -f`
+/// never fails on overlapping `flags interval` elements (`HOST-04`).
+fn coalesce_ipnets_v6(list: &[IpNet]) -> Vec<String> {
+    let intervals: Vec<(u128, u128)> = list
+        .iter()
+        .filter_map(|net| match net.addr() {
+            IpAddr::V6(addr) => v6_interval(addr, net.prefix_len()),
+            IpAddr::V4(_) => None,
+        })
+        .collect();
+    coalesce_v6_intervals(intervals)
+        .into_iter()
+        .map(|(addr, len)| format_v6_cidr(addr, len))
+        .collect()
+}
+
+fn format_v4_cidr(addr: Ipv4Addr, len: u8) -> String {
+    if len == 32 {
+        addr.to_string()
+    } else {
+        format!("{addr}/{len}")
+    }
+}
+
+fn format_v6_cidr(addr: Ipv6Addr, len: u8) -> String {
+    if len == 128 {
+        addr.to_string()
+    } else {
+        format!("{addr}/{len}")
+    }
 }
 
 /// Named kernel packet counters polled via `NFT_MSG_GETOBJ` from `table inet hopak-edge`.
@@ -777,6 +961,36 @@ impl EdgeNftHandle {
             .await
     }
 
+    /// Quarantines a LAN IPv6 client in `@edge_quarantine_v6` for `ttl` (canonicalizing IPv4-mapped
+    /// addresses into `@edge_quarantine_v4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BanError`] on netlink, TTL, or permission failure.
+    pub async fn quarantine_v6(&mut self, ip: Ipv6Addr, ttl: Duration) -> Result<(), BanError> {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return self.quarantine_v4(v4, ttl).await;
+        }
+        self.inner
+            .upsert_elements(EDGE_QUARANTINE_V6_SET, &[NfSetKey::Ipv6(ip)], ttl)
+            .await
+    }
+
+    /// Releases a LAN IPv6 client from `@edge_quarantine_v6` (or `@edge_quarantine_v4` if IPv4-mapped).
+    /// Idempotent if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BanError`] on netlink or permission failure.
+    pub async fn unquarantine_v6(&mut self, ip: Ipv6Addr) -> Result<(), BanError> {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return self.unquarantine_v4(v4).await;
+        }
+        self.inner
+            .delete_elements(EDGE_QUARANTINE_V6_SET, &[NfSetKey::Ipv6(ip)])
+            .await
+    }
+
     /// Inserts or refreshes a threat IPv4 address in `@edge_threat_v4` with timeout `ttl`.
     ///
     /// # Errors
@@ -799,12 +1013,16 @@ impl EdgeNftHandle {
             .await
     }
 
-    /// Inserts or refreshes a threat IPv6 address in `@edge_threat_v6` with timeout `ttl`.
+    /// Inserts or refreshes a threat IPv6 address in `@edge_threat_v6` with timeout `ttl`
+    /// (canonicalizing IPv4-mapped addresses into `@edge_threat_v4`).
     ///
     /// # Errors
     ///
     /// Returns [`BanError`] on netlink, TTL, or permission failure.
     pub async fn add_threat_v6(&mut self, ip: Ipv6Addr, ttl: Duration) -> Result<(), BanError> {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return self.add_threat_v4(v4, ttl).await;
+        }
         self.inner
             .upsert_elements(EDGE_THREAT_V6_SET, &[NfSetKey::Ipv6(ip)], ttl)
             .await
@@ -841,8 +1059,6 @@ impl EdgeNftHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
-
     use super::*;
 
     fn sample_cfg(topology: LanTopology) -> EdgeFilterConfig {
@@ -862,9 +1078,11 @@ mod tests {
             bypass_v4: vec![IpNet::from(Ipv4Addr::new(192, 168, 50, 20))],
             admin_v4: vec![IpNet::from(Ipv4Addr::new(192, 168, 50, 10))],
             dns_bypass_v4: Vec::new(),
+            dns_bypass_v6: Vec::new(),
             modem_ui_ip: Some(Ipv4Addr::new(192, 168, 100, 1)),
             allow_lan_to_mesh: false,
             doh_v4: vec![Ipv4Addr::new(198, 51, 100, 53)],
+            doh_v6: vec!["2001:db8::53".parse().unwrap()],
             emit_nflog: true,
         }
     }
@@ -875,11 +1093,35 @@ mod tests {
         let text = script.as_str();
         assert!(text.contains("add table inet hopak-edge"));
         assert!(text.contains("@edge_quarantine_v4"));
+        assert!(text.contains("@edge_quarantine_v6"));
         assert!(text.contains("redirect to :53"));
         assert!(text.contains("@edge_fail_open_active"));
         assert!(text.contains("goto edge_log_killswitch"));
         assert!(text.contains("group 89 snaplen 128"));
         assert!(!script.without_nflog().as_str().contains("group 89 snaplen 128"));
+        // HOST-02: router-originated DNS queries marked with EDGE_DNS_MARK are masqueraded on exit.
+        assert!(
+            text.contains(&format!(
+                "meta mark & {EDGE_MARK_MASK:#010x} == {EDGE_DNS_MARK:#010x} oifname {{ \"hpk0\", \"hpk-ext0\" }} masquerade"
+            )),
+            "{text}"
+        );
+        // HOST-03: WAN NDP hoplimit 255, nd-redirect dropped, paired IPv6 DNS/DoT/DoH rules.
+        assert!(text.contains("icmpv6 type nd-redirect counter name edge_wan_in_drop drop"));
+        assert!(text.contains("ip6 hoplimit 255 icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept"));
+        assert!(text.contains("ip6 saddr != @edge_dns_bypass_v6"));
+        assert!(text.contains("ip6 daddr @edge_doh_v6"));
+    }
+
+    #[test]
+    fn wan_bogon_v6_excludes_link_local_and_unspecified_for_ndp_and_dad() {
+        let bogons = wan_bogons_v6();
+        assert!(!bogons.iter().any(|p| p == "fe80::/10"), "{bogons:?}");
+        assert!(!bogons.iter().any(|p| p == "::" || p == "::/128"), "{bogons:?}");
+        assert!(bogons.iter().any(|p| p == "64:ff9b::/96"), "{bogons:?}");
+        assert!(bogons.iter().any(|p| p == "64:ff9b:1::/48"), "{bogons:?}");
+        assert!(bogons.iter().any(|p| p == "2002::/16"), "{bogons:?}");
+        assert!(bogons.iter().any(|p| p == "fc00::/7"), "{bogons:?}");
     }
 
     #[test]
@@ -892,13 +1134,70 @@ mod tests {
     }
 
     #[test]
-    fn rfc1918_wan_gateway_excludes_overlapping_bogon_prefix() {
+    fn rfc1918_wan_gateway_uses_exact_cidr_subtraction() {
         let mut cfg = sample_cfg(LanTopology::Bridge);
-        cfg.wan_connected_v4 = Some(IpNet::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24).unwrap());
+        cfg.wan_connected_v4 = Some(IpNet::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24).unwrap());
+        let bogons = wan_bogons_v4(cfg.wan_connected_v4);
+        let parsed: Vec<IpNet> = bogons
+            .iter()
+            .map(|s| {
+                if let Some((ip, len)) = s.split_once('/') {
+                    IpNet::new(IpAddr::V4(ip.parse().unwrap()), len.parse().unwrap()).unwrap()
+                } else {
+                    IpNet::from(s.parse::<Ipv4Addr>().unwrap())
+                }
+            })
+            .collect();
+        // WAN modem subnet 192.168.1.0/24 is NOT blocked.
+        assert!(
+            !parsed
+                .iter()
+                .any(|n| n.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))))
+        );
+        // Home LAN 192.168.50.0/24 and sibling 192.168.0.0/24 MUST remain blocked!
+        assert!(
+            parsed
+                .iter()
+                .any(|n| n.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 1))))
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|n| n.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1))))
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|n| n.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 1))))
+        );
+    }
+
+    #[test]
+    fn overlapping_edge_interval_sets_are_coalesced() {
+        let mut cfg = sample_cfg(LanTopology::Bridge);
+        cfg.bypass_v4 = vec![
+            IpNet::new(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 0)), 25).unwrap(),
+            IpNet::from(Ipv4Addr::new(192, 168, 50, 10)),
+            IpNet::new(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 128)), 25).unwrap(),
+        ];
+        cfg.dns_bypass_v6 = vec![
+            IpNet::new(IpAddr::V6("2001:db8:1::".parse().unwrap()), 64).unwrap(),
+            IpNet::from("2001:db8:1::42".parse::<Ipv6Addr>().unwrap()),
+        ];
         let script = render_edge_table(&cfg);
         assert!(
-            !script.as_str().contains("wan_bogon_v4 { 0.0.0.0/8, 10.0.0.0/8"),
-            "10.0.0.0/8 must be excluded when Xfinity gateway assigns 10.0.0.x on WAN"
+            script
+                .as_str()
+                .contains("add element inet hopak-edge edge_bypass_v4 { 192.168.50.0/24 }"),
+            "{}",
+            script.as_str()
+        );
+        assert!(
+            script
+                .as_str()
+                .contains("add element inet hopak-edge edge_dns_bypass_v6 { 2001:db8:1::/64 }"),
+            "{}",
+            script.as_str()
         );
     }
 }

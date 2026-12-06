@@ -4435,9 +4435,11 @@ fn sample_edge_filter_cfg() -> hopak_host::EdgeFilterConfig {
         bypass_v4: vec![IpNet::from(Ipv4Addr::new(192, 168, 50, 20))],
         admin_v4: vec![IpNet::from(Ipv4Addr::new(192, 168, 50, 10))],
         dns_bypass_v4: Vec::new(),
+        dns_bypass_v6: Vec::new(),
         modem_ui_ip: Some(Ipv4Addr::new(192, 168, 100, 1)),
         allow_lan_to_mesh: false,
         doh_v4: vec![Ipv4Addr::new(198, 51, 100, 53)],
+        doh_v6: vec!["2001:db8::53".parse().unwrap()],
         emit_nflog: true,
     }
 }

@@ -295,31 +295,61 @@ impl DomainFilter {
         paused_privacy: bool,
         enforce_dns: bool,
     ) -> DnsVerdict {
-        let mut buf = [0_u8; MAX_DOMAIN_LEN];
-        let Some(rev_len) = normalize_reversed_into(qname, &mut buf) else {
+        let trimmed = qname.trim_end_matches('.');
+        if trimmed.is_empty() {
             return DnsVerdict::Allow;
-        };
-        let Some(rev) = buf.get(..rev_len) else {
-            return DnsVerdict::Allow;
-        };
-
-        // Check Firefox/browser DoH canary first (`net\0use-application-dns`).
-        if enforce_dns && rev == b"net\0use-application-dns" {
-            return DnsVerdict::BlockDohCanary;
         }
-
-        // Walk every parent suffix boundary in reversed form: `com`, `com\0example`, `com\0example\0ads`.
+        // Walk parent suffixes from the right (TLD leftward) so non-LDH child labels (e.g.,
+        // `id+1.evil-c2.example` or `sub~1.tracker.example`) still match blocked parent suffixes
+        // rather than failing open with `Allow` (`CORE-03`).
+        let mut buf = [0_u8; MAX_DOMAIN_LEN];
+        let mut cursor: usize = 0;
+        let mut first = true;
+        let mut full_match = true;
         let mut matched = CategoryBits::NONE;
-        for pos in 0..rev.len() {
-            if rev.get(pos) == Some(&0)
-                && let Some(prefix) = rev.get(..pos)
+
+        for label in trimmed.rsplit('.') {
+            let lb = label.as_bytes();
+            if lb.is_empty()
+                || lb.len() > 63
+                || !lb
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            {
+                full_match = false;
+                break;
+            }
+            if !first {
+                let Some(sep) = buf.get_mut(cursor) else {
+                    full_match = false;
+                    break;
+                };
+                *sep = 0;
+                cursor = cursor.saturating_add(1);
+            }
+            first = false;
+            let Some(end) = cursor.checked_add(lb.len()) else {
+                full_match = false;
+                break;
+            };
+            let Some(dst) = buf.get_mut(cursor..end) else {
+                full_match = false;
+                break;
+            };
+            for (slot, &b) in dst.iter_mut().zip(lb.iter()) {
+                *slot = b.to_ascii_lowercase();
+            }
+            cursor = end;
+            if let Some(prefix) = buf.get(..cursor)
                 && let Some(cats) = self.lookup_exact(prefix)
             {
                 matched = matched.union(cats);
             }
         }
-        if let Some(cats) = self.lookup_exact(rev) {
-            matched = matched.union(cats);
+
+        // Check Firefox/browser DoH canary (`net\0use-application-dns`) on exact match.
+        if enforce_dns && full_match && buf.get(..cursor) == Some(b"net\0use-application-dns".as_slice()) {
+            return DnsVerdict::BlockDohCanary;
         }
 
         if matched.intersects(CategoryBits::ALLOWLIST) {
@@ -464,6 +494,36 @@ tracker.example.net # inline comment
             DnsVerdict::BlockAd {
                 category: CategoryBits::ADS.union(CategoryBits::TRACKERS)
             }
+        );
+    }
+
+    #[test]
+    fn non_ldh_child_labels_still_match_blocked_parent_suffixes() {
+        let mut b = DomainFilterBuilder::new();
+        b.insert("evil-c2.example", CategoryBits::C2);
+        b.insert("tracker.example", CategoryBits::TRACKERS);
+        b.insert("safe.tracker.example", CategoryBits::ALLOWLIST);
+        let filter = b.build();
+        let all = CategoryBits::PRIVACY_MASK.union(CategoryBits::SECURITY_MASK);
+
+        // `id+1.evil-c2.example` must still match `evil-c2.example` instead of failing open!
+        assert_eq!(
+            filter.evaluate("id+1.evil-c2.example", all, false, true),
+            DnsVerdict::BlockThreat {
+                category: CategoryBits::C2,
+            }
+        );
+        // `sub~1.tracker.example` must still match `tracker.example`!
+        assert_eq!(
+            filter.evaluate("sub~1.tracker.example", all, false, true),
+            DnsVerdict::BlockAd {
+                category: CategoryBits::TRACKERS,
+            }
+        );
+        // Operator allowlist on parent still takes precedence over parent block.
+        assert_eq!(
+            filter.evaluate("x!y.safe.tracker.example", all, false, true),
+            DnsVerdict::Allow
         );
     }
 }

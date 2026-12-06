@@ -3,10 +3,8 @@
 //! `.conf` importer (`DESIGN.md` section 5.10, `designs/home-edge-shield.md` §1, §3.2).
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,10 +13,13 @@ use hopak_core::edge::{
     DEFAULT_FAILOVER_GRACE, DEFAULT_RECOVERY_HOLD, DEFAULT_SUSPECT_MISSES, EdgeConfig, EdgeMode, ExitTarget,
     FailMode, Ipv6Mode, LanTopology,
 };
+use hopak_host::{DEFAULT_DOH_V4, DEFAULT_DOH_V6};
 use hopak_proto::WgPublicKey;
 use hopak_trust::{Psk, WgSecretKey};
 use serde_json::{Map, Value, json};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::files::{self, Bounded};
 
 /// Default Edge Shield settings file name inside `/var/lib/hopak`.
 pub const EDGE_CONFIG_FILE: &str = "edge.json";
@@ -160,8 +161,12 @@ pub struct EdgeSettings {
     pub admin_v4: Vec<IpNet>,
     /// Explicit LAN IPv4 entries exempt from transparent port-53 DNS interception.
     pub dns_bypass_v4: Vec<IpNet>,
+    /// Explicit LAN IPv6 entries exempt from transparent port-53 DNS interception.
+    pub dns_bypass_v6: Vec<IpNet>,
     /// Known public `DoH` resolver IPv4 addresses blocked when `enforce_dns == true`.
     pub doh_v4: Vec<Ipv4Addr>,
+    /// Known public `DoH` resolver IPv6 addresses blocked when `enforce_dns == true`.
+    pub doh_v6: Vec<Ipv6Addr>,
     /// Domain suffixes permitted to return private/LAN IPs despite DNS rebinding guard.
     pub rebind_allow: Vec<String>,
     /// Operator allowlisted domains (highest precedence in `DomainFilter`).
@@ -195,7 +200,9 @@ impl Default for EdgeSettings {
             bypass_v4: Vec::new(),
             admin_v4: Vec::new(),
             dns_bypass_v4: Vec::new(),
-            doh_v4: Vec::new(),
+            dns_bypass_v6: Vec::new(),
+            doh_v4: DEFAULT_DOH_V4.to_vec(),
+            doh_v6: DEFAULT_DOH_V6.to_vec(),
             rebind_allow: Vec::new(),
             allowlist_domains: Vec::new(),
             blocklist_domains: Vec::new(),
@@ -255,18 +262,17 @@ impl EdgeSettings {
         Self::from_json(&val)
     }
 
-    /// Saves `edge.json` atomically (`0600`, `.tmp` -> `sync_all` -> `rename`).
+    /// Saves `edge.json` atomically (`0600`, CSPRNG temp file + `O_NOFOLLOW` + `sync_all` + `rename`).
     ///
     /// # Errors
     ///
     /// Returns [`EdgeFilesError::Io`] on write or rename failure.
     pub fn save(&self, state_dir: &Path) -> Result<(), EdgeFilesError> {
         let path = state_dir.join(EDGE_CONFIG_FILE);
-        let tmp = state_dir.join("edge.json.tmp");
         let bytes = serde_json::to_vec_pretty(&self.to_json()).map_err(|_err| EdgeFilesError::Parse {
             reason: "JSON encode failed",
         })?;
-        write_atomic_0600(&tmp, &path, &bytes)
+        files::write_atomic(&path, &bytes).map_err(|source| EdgeFilesError::Io { path, source })
     }
 
     /// Serializes settings into a JSON value (contains zero private keys or secrets).
@@ -311,7 +317,9 @@ impl EdgeSettings {
             "bypass_v4": self.bypass_v4.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "admin_v4": self.admin_v4.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "dns_bypass_v4": self.dns_bypass_v4.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "dns_bypass_v6": self.dns_bypass_v6.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "doh_v4": self.doh_v4.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "doh_v6": self.doh_v6.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "rebind_allow": self.rebind_allow,
             "allowlist_domains": self.allowlist_domains,
             "blocklist_domains": self.blocklist_domains,
@@ -412,6 +420,18 @@ fn parse_edge_lists(s: &mut EdgeSettings, obj: &Map<String, Value>) -> Result<()
     if let Some(arr) = obj.get("dns_bypass_v4").and_then(Value::as_array) {
         s.dns_bypass_v4 = parse_ipnet_array(arr)?;
     }
+    if let Some(arr) = obj.get("dns_bypass_v6").and_then(Value::as_array) {
+        s.dns_bypass_v6 = parse_ipnet_array(arr)?;
+    }
+    if let Some(arr) = obj.get("doh_v4").and_then(Value::as_array) {
+        s.doh_v4 = parse_ipv4_array(arr)?;
+    }
+    if let Some(arr) = obj.get("doh_v6").and_then(Value::as_array) {
+        s.doh_v6 = parse_ipv6_array(arr)?;
+    }
+    if let Some(arr) = obj.get("ext_exits").and_then(Value::as_array) {
+        s.ext_exits = parse_ext_exits_array(arr)?;
+    }
     if let Some(arr) = obj.get("allowlist_domains").and_then(Value::as_array) {
         s.allowlist_domains = parse_string_array(arr);
     }
@@ -469,21 +489,20 @@ pub fn save_external_wg_secret(
         reason: "invalid external exit slug",
     })?;
     let dir = state_dir.join(EXT_EXITS_DIR);
-    fs::create_dir_all(&dir).map_err(|source| EdgeFilesError::Io {
+    files::ensure_dir(&dir).map_err(|source| EdgeFilesError::Io {
         path: dir.clone(),
         source,
     })?;
-    let _ignored = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     let path = dir.join(format!("{name}.key"));
-    let tmp = dir.join(format!("{name}.key.tmp"));
-    let mut raw = Vec::with_capacity(64);
+    let mut raw = Zeroizing::new(Vec::with_capacity(64));
     raw.extend_from_slice(secret.private_key().expose_bytes());
     if let Some(psk) = secret.preshared_key() {
         raw.extend_from_slice(psk.expose_bytes());
     }
-    let res = write_atomic_0600(&tmp, &path, &raw);
-    raw.zeroize();
-    res?;
+    files::write_atomic(&path, &raw).map_err(|source| EdgeFilesError::Io {
+        path: path.clone(),
+        source,
+    })?;
     Ok(path)
 }
 
@@ -497,36 +516,45 @@ pub fn load_external_wg_secret(state_dir: &Path, name: &str) -> Result<ExternalW
         reason: "invalid external exit slug",
     })?;
     let path = state_dir.join(EXT_EXITS_DIR).join(format!("{name}.key"));
-    let mut raw = fs::read(&path).map_err(|source| EdgeFilesError::Io {
+    let read = files::read_bounded_secret(&path, 64).map_err(|source| EdgeFilesError::Io {
         path: path.clone(),
         source,
     })?;
-    let res = match raw.len() {
+    let raw = match read {
+        Some(Bounded::Read(bytes)) => bytes,
+        Some(Bounded::TooLong(_)) => {
+            return Err(EdgeFilesError::Parse {
+                reason: "external WG key file must be 32 or 64 bytes",
+            });
+        }
+        None => {
+            return Err(EdgeFilesError::Io {
+                path,
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "external WG key missing"),
+            });
+        }
+    };
+    match raw.len() {
         32 => {
-            let mut key = [0_u8; 32];
+            let mut key = Zeroizing::new([0_u8; 32]);
             key.copy_from_slice(&raw);
-            let sk = WgSecretKey::from_bytes(&key);
-            key.zeroize();
-            Ok(ExternalWgSecret::new(sk, None))
+            Ok(ExternalWgSecret::new(WgSecretKey::from_bytes(&key), None))
         }
         64 => {
             let (left, right) = raw.split_at(32);
-            let mut key = [0_u8; 32];
-            let mut psk_bytes = [0_u8; 32];
+            let mut key = Zeroizing::new([0_u8; 32]);
+            let mut psk_bytes = Zeroizing::new([0_u8; 32]);
             key.copy_from_slice(left);
             psk_bytes.copy_from_slice(right);
-            let sk = WgSecretKey::from_bytes(&key);
-            let psk = Psk::from_bytes(&psk_bytes);
-            key.zeroize();
-            psk_bytes.zeroize();
-            Ok(ExternalWgSecret::new(sk, Some(psk)))
+            Ok(ExternalWgSecret::new(
+                WgSecretKey::from_bytes(&key),
+                Some(Psk::from_bytes(&psk_bytes)),
+            ))
         }
         _ => Err(EdgeFilesError::Parse {
             reason: "external WG key file must be 32 or 64 bytes",
         }),
-    };
-    raw.zeroize();
-    res
+    }
 }
 
 /// Wipes and deletes `/var/lib/hopak/ext-exits/<name>.key` if present.
@@ -711,34 +739,90 @@ const fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-fn write_atomic_0600(tmp: &Path, dst: &Path, data: &[u8]) -> Result<(), EdgeFilesError> {
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(tmp)
-        .map_err(|source| EdgeFilesError::Io {
-            path: tmp.to_path_buf(),
-            source,
-        })?;
-    f.write_all(data).map_err(|source| EdgeFilesError::Io {
-        path: tmp.to_path_buf(),
-        source,
-    })?;
-    f.sync_all().map_err(|source| EdgeFilesError::Io {
-        path: tmp.to_path_buf(),
-        source,
-    })?;
-    drop(f);
-    fs::rename(tmp, dst).map_err(|source| EdgeFilesError::Io {
-        path: dst.to_path_buf(),
-        source,
-    })
-}
-
 fn get_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(Value::as_str)
+}
+
+fn parse_ipv4_array(arr: &[Value]) -> Result<Vec<Ipv4Addr>, EdgeFilesError> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let txt = item.as_str().ok_or(EdgeFilesError::Parse {
+            reason: "invalid doh_v4 entry",
+        })?;
+        let ip: Ipv4Addr = txt.parse().map_err(|_err| EdgeFilesError::Parse {
+            reason: "invalid doh_v4 entry",
+        })?;
+        out.push(ip);
+    }
+    Ok(out)
+}
+
+fn parse_ipv6_array(arr: &[Value]) -> Result<Vec<Ipv6Addr>, EdgeFilesError> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let txt = item.as_str().ok_or(EdgeFilesError::Parse {
+            reason: "invalid doh_v6 entry",
+        })?;
+        let ip: Ipv6Addr = txt.parse().map_err(|_err| EdgeFilesError::Parse {
+            reason: "invalid doh_v6 entry",
+        })?;
+        out.push(ip);
+    }
+    Ok(out)
+}
+
+fn parse_ext_exits_array(arr: &[Value]) -> Result<Vec<ExternalExitProfile>, EdgeFilesError> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or(EdgeFilesError::Parse {
+            reason: "ext_exits item must be object",
+        })?;
+        let name = get_str(obj, "name").ok_or(EdgeFilesError::Parse {
+            reason: "ext_exits entry missing name",
+        })?;
+        let _ = ExitTarget::external(name).map_err(|_err| EdgeFilesError::Parse {
+            reason: "invalid ext_exits name",
+        })?;
+        let endpoint = get_str(obj, "endpoint").ok_or(EdgeFilesError::Parse {
+            reason: "ext_exits entry missing endpoint",
+        })?;
+        if endpoint.is_empty() {
+            return Err(EdgeFilesError::Parse {
+                reason: "empty ext_exits endpoint",
+            });
+        }
+        let pk_str = get_str(obj, "peer_public_key").ok_or(EdgeFilesError::Parse {
+            reason: "ext_exits entry missing peer_public_key",
+        })?;
+        let peer_public_key: WgPublicKey = pk_str.parse().map_err(|_err| EdgeFilesError::Parse {
+            reason: "invalid ext_exits peer_public_key",
+        })?;
+        let addr4_str = get_str(obj, "address_v4").ok_or(EdgeFilesError::Parse {
+            reason: "ext_exits entry missing address_v4",
+        })?;
+        let address_v4: Ipv4Addr = addr4_str.parse().map_err(|_err| EdgeFilesError::Parse {
+            reason: "invalid ext_exits address_v4",
+        })?;
+        let address_v6 = match obj.get("address_v6") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.parse::<Ipv6Addr>().map_err(|_err| EdgeFilesError::Parse {
+                reason: "invalid ext_exits address_v6",
+            })?),
+            Some(_) => {
+                return Err(EdgeFilesError::Parse {
+                    reason: "invalid ext_exits address_v6",
+                });
+            }
+        };
+        out.push(ExternalExitProfile {
+            name: name.to_owned(),
+            endpoint: endpoint.to_owned(),
+            peer_public_key,
+            address_v4,
+            address_v6,
+        });
+    }
+    Ok(out)
 }
 
 /// Parses an IPv4 or IPv6 CIDR string (`addr/prefix_len`) into an [`IpNet`].
@@ -808,5 +892,88 @@ mod tests {
             secret.private_key().public_key()
         );
         assert!(reloaded.preshared_key().is_some());
+    }
+
+    #[test]
+    fn settings_json_roundtrips_doh_v4_doh_v6_and_ext_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer_pk = WgSecretKey::from_bytes(&[0x33; 32]).public_key();
+        let settings = EdgeSettings {
+            mode: EdgeMode::Enforce,
+            fail_mode: FailMode::Closed,
+            ipv6_mode: Ipv6Mode::Tunnel,
+            doh_v4: vec![Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::new(198, 51, 100, 2)],
+            doh_v6: vec!["2001:db8::53".parse().unwrap()],
+            dns_bypass_v6: vec![IpNet::new(IpAddr::V6("2001:db8:2::".parse().unwrap()), 64).unwrap()],
+            ext_exits: vec![ExternalExitProfile {
+                name: String::from("mullvad-sea"),
+                endpoint: String::from("198.51.100.20:51820"),
+                peer_public_key: peer_pk,
+                address_v4: Ipv4Addr::new(10, 64, 12, 34),
+                address_v6: Some("fc00:bbbb::1".parse().unwrap()),
+            }],
+            feeds: vec![FeedSource {
+                name: String::from("feodo"),
+                path: PathBuf::from("/var/lib/hopak/feeds/feodo.txt"),
+                category: String::from("threat_ip"),
+            }],
+            ..Default::default()
+        };
+        settings.save(dir.path()).unwrap();
+        let loaded = EdgeSettings::load(dir.path()).unwrap();
+        assert_eq!(loaded, settings);
+
+        // Missing doh_v4/doh_v6 keys in legacy edge.json inherit curated defaults.
+        let legacy = json!({ "mode": "enforce" });
+        let parsed = EdgeSettings::from_json(&legacy).unwrap();
+        assert_eq!(parsed.doh_v4, DEFAULT_DOH_V4.to_vec());
+        assert_eq!(parsed.doh_v6, DEFAULT_DOH_V6.to_vec());
+    }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #![proptest_config(proptest::test_runner::Config {
+                failure_persistence: None,
+                ..proptest::test_runner::Config::default()
+            })]
+
+            #[test]
+            fn edge_settings_json_round_trip(
+                enforce in any::<bool>(),
+                fail_closed in any::<bool>(),
+                tunnel_v6 in any::<bool>(),
+                doh_v4_octets in prop::collection::vec(any::<[u8; 4]>(), 0..6),
+                doh_v6_octets in prop::collection::vec(any::<[u8; 16]>(), 0..4),
+                ext_key_bytes in prop::collection::vec(any::<[u8; 32]>(), 0..3),
+            ) {
+                let ext_exits: Vec<ExternalExitProfile> = ext_key_bytes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, kb)| ExternalExitProfile {
+                        name: format!("ext-{i}"),
+                        endpoint: format!("198.51.100.{}:51820", i + 1),
+                        peer_public_key: WgPublicKey::from_bytes(kb),
+                        address_v4: Ipv4Addr::new(10, 64, 0, u8::try_from(i + 1).unwrap()),
+                        address_v6: None,
+                    })
+                    .collect();
+                let settings = EdgeSettings {
+                    mode: if enforce { EdgeMode::Enforce } else { EdgeMode::Monitor },
+                    fail_mode: if fail_closed { FailMode::Closed } else { FailMode::Open },
+                    ipv6_mode: if tunnel_v6 { Ipv6Mode::Tunnel } else { Ipv6Mode::BlockLanLeak },
+                    doh_v4: doh_v4_octets.into_iter().map(Ipv4Addr::from).collect(),
+                    doh_v6: doh_v6_octets.into_iter().map(Ipv6Addr::from).collect(),
+                    ext_exits,
+                    ..Default::default()
+                };
+                let encoded = settings.to_json();
+                let decoded = EdgeSettings::from_json(&encoded).unwrap();
+                prop_assert_eq!(decoded, settings);
+            }
+        }
     }
 }

@@ -1232,6 +1232,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         self.defense_timer(now).await;
         if self.edge.mode() != hopak_core::edge::EdgeMode::Off {
             let mnow = mono(self.origin, now);
+            self.edge_probe_hopak_exits(mnow, now).await;
             self.edge.on_tick(mnow, now).await;
             self.sync_edge_if_dirty().await;
         }
@@ -2221,11 +2222,13 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 let path_actions = self.path_on_netmap(&netmap);
                 let initial_endpoints = self.path_initial_endpoints(&netmap);
                 let uplinks = self.read_uplinks(&netmap).await;
+                let edge_forward = self.edge.edge_forward_config();
                 let beside = Beside {
                     bootstrap: bootstrap.as_ref(),
                     uplinks: uplinks.as_deref(),
                     initial_endpoints: Some(&initial_endpoints),
                     defense: defense_cfg.as_ref(),
+                    edge_forward: edge_forward.as_ref(),
                 };
                 if let (Some(devices), Some(params)) = (self.devices.as_mut(), params) {
                     let outcome = devices
@@ -2322,7 +2325,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// [`RETRY_AFTER_FAILURE`]. An agent without devices and without given names knows none. The names
     /// come back for the host state, which keeps them only beside an exit spoke.
     async fn read_uplinks(&mut self, netmap: &Netmap) -> Option<Vec<IfName>> {
-        if netmap.exits().is_empty() {
+        if !hopak_host::netmap_has_any_exits(netmap) {
             self.uplinks = None;
             return Some(Vec::new());
         }
@@ -2628,6 +2631,38 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 .sync_host_plane(devices.host(), netmap, &outer_ports)
                 .await;
         }
+    }
+
+    /// Probes authorized Hopak exit peers on `hpk0` (handshake freshness `<= 180 s`) and feeds
+    /// liveness into [`crate::edge::EdgeRuntime::observe_hopak_exits`] (`CORE-01`).
+    async fn edge_probe_hopak_exits(&mut self, mnow: hopak_core::Mono, now: Instant) {
+        if !self.edge.take_hopak_probe_due(now) {
+            return;
+        }
+        let Some(netmap) = self.netmap.as_ref() else {
+            return;
+        };
+        let allowed = netmap.allowed_exits();
+        if allowed.is_empty() {
+            return;
+        }
+        let Some(devices) = self.devices.as_mut() else {
+            return;
+        };
+        let Ok(stats) = devices.mesh_stats().await else {
+            return;
+        };
+        let mut health = Vec::with_capacity(allowed.len());
+        for &node in allowed {
+            let ok = netmap
+                .mesh()
+                .peer_of(node)
+                .and_then(|peer| stats.iter().find(|s| s.key == peer.key()))
+                .and_then(|stat| stat.handshake_age)
+                .is_some_and(|age| age <= crate::edge::HOPAK_EXIT_HANDSHAKE_MAX_AGE);
+            health.push((node, ok, 1_u32));
+        }
+        self.edge.observe_hopak_exits(mnow, &health).await;
     }
 
     /// Queues a `status` reply until the coordinator has answered a `Hello` sent now, or answers it at once

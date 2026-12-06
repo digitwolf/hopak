@@ -48,7 +48,8 @@ use hopak_core::{
     WgError,
 };
 use hopak_host::{
-    DefenseFilterConfig, FilterParams, Forwarding, HostError, HostState, IfName, LinuxHost, Nft, Uplinks,
+    DefenseFilterConfig, EdgeForwardConfig, FilterParams, Forwarding, HostError, HostState, IfName,
+    LinuxHost, Nft, Uplinks, netmap_has_any_exits,
 };
 #[cfg(feature = "backend-quinn")]
 use hopak_host::{TunCapabilities, open_linux_tun_with_offload};
@@ -680,6 +681,7 @@ pub(crate) fn keep_bootstrap(
 /// spoke the uplinks and blocked prefixes are dropped, and the state is the one of a node without the exit.
 /// Uplinks that are not known (`None`) keep the uplink flags the host owns as they are
 /// ([`HostState::with_uplinks_unknown`]).
+#[cfg(test)]
 pub(crate) fn host_state(
     netmap: &Netmap,
     params: FilterParams,
@@ -688,7 +690,19 @@ pub(crate) fn host_state(
     exit_blocked: &[IpNet],
     defense: Option<&DefenseFilterConfig>,
 ) -> HostState {
-    let state = HostState::from_netmap_with_defense(netmap, params, defense);
+    host_state_with_edge(netmap, params, kept, uplinks, exit_blocked, defense, None)
+}
+
+pub(crate) fn host_state_with_edge(
+    netmap: &Netmap,
+    params: FilterParams,
+    kept: Option<&Bootstrap>,
+    uplinks: Option<&[IfName]>,
+    exit_blocked: &[IpNet],
+    defense: Option<&DefenseFilterConfig>,
+    edge_forward: Option<&EdgeForwardConfig>,
+) -> HostState {
+    let state = HostState::from_netmap_with_options(netmap, params, defense, edge_forward);
     let state = match uplinks {
         Some(uplinks) => state.with_uplinks(uplinks),
         None => state.with_uplinks_unknown(),
@@ -742,6 +756,8 @@ pub(crate) struct Beside<'a> {
     pub(crate) initial_endpoints: Option<&'a BTreeMap<WgPublicKey, SocketAddr>>,
     /// Optional pre-conntrack UDP port defense `nftables` configuration (`None` when `Off`).
     pub(crate) defense: Option<&'a DefenseFilterConfig>,
+    /// Optional active Home Edge Shield LAN-to-`hpk0` forwarding config (`None` when Edge Shield is `Off`).
+    pub(crate) edge_forward: Option<&'a EdgeForwardConfig>,
 }
 
 impl Default for Beside<'_> {
@@ -751,6 +767,7 @@ impl Default for Beside<'_> {
             uplinks: Some(&[]),
             initial_endpoints: None,
             defense: None,
+            edge_forward: None,
         }
     }
 }
@@ -1004,21 +1021,22 @@ impl Devices {
             gateway.map_err(failed(DeviceId::Gateway))?,
         ];
         let kept = keep.filter(|_| self.mesh.kept.is_some());
-        let exit_blocked = if netmap.exits().is_empty() {
-            Vec::new()
-        } else {
+        let exit_blocked = if netmap_has_any_exits(netmap) {
             self.host
                 .connected_ipv4_prefixes()
                 .await
                 .map_err(|source| DeviceError::Host { source })?
+        } else {
+            Vec::new()
         };
-        let state = host_state(
+        let state = host_state_with_edge(
             netmap,
             params,
             kept,
             beside.uplinks,
             &exit_blocked,
             beside.defense,
+            beside.edge_forward,
         );
         let report = self.host.apply(&state).await;
         self.took.host = Some(tokio::time::Instant::now().saturating_duration_since(host_started));
@@ -2149,6 +2167,7 @@ pub(crate) mod tests {
                     uplinks: Some(&up0),
                     initial_endpoints: None,
                     defense: None,
+                    edge_forward: None,
                 };
                 let (ports, params) = (Ports::default(), FilterParams::default());
                 let applied = devices

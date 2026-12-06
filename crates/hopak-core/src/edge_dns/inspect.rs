@@ -15,8 +15,17 @@ const DNS_HEADER_LEN: usize = 12;
 /// Maximum compression pointer hops allowed while decoding one DNS name (prevents pointer loops).
 const MAX_POINTER_HOPS: usize = 16;
 
-/// Maximum answer RRs inspected in one upstream DNS response.
-const MAX_INSPECTED_RRS: usize = 64;
+/// Maximum total resource records (Answer + Authority + Additional) inspected in one upstream DNS
+/// response. Responses claiming more than this are rejected rather than truncated cleanly (`CORE-03`).
+pub const MAX_INSPECTED_RRS: usize = 64;
+
+/// DNS class `IN` (Internet).
+pub const QCLASS_IN: u16 = 1;
+
+/// RFC 9460 `SvcParamKey` for `ipv4hint` (`4`).
+const SVCPARAM_IPV4HINT: u16 = 4;
+/// RFC 9460 `SvcParamKey` for `ipv6hint` (`6`).
+const SVCPARAM_IPV6HINT: u16 = 6;
 
 /// DNS record type `A` (IPv4 address).
 pub const QTYPE_A: u16 = 1;
@@ -68,6 +77,15 @@ pub enum EdgeDnsError {
     /// Name compression pointer loop, out-of-bounds offset, or malformed label.
     #[error("malformed DNS wire name")]
     MalformedName,
+    /// Upstream response TXID, opcode, or question did not match the outbound query (`CORE-02`).
+    #[error("DNS response does not match outbound query")]
+    ResponseMismatch,
+    /// Upstream response had the `TC` truncation bit set and must be retried over TCP (`CORE-02`).
+    #[error("DNS response truncated (TC=1)")]
+    Truncated,
+    /// Upstream response exceeded [`MAX_INSPECTED_RRS`] total records (`CORE-03`).
+    #[error("DNS response exceeds maximum inspected resource records")]
+    TooManyRecords,
 }
 
 /// Result of inspecting an upstream DNS response for CNAME cloaking and DNS rebinding.
@@ -199,105 +217,305 @@ pub struct InspectContext<'a> {
     pub rebind_allow_suffixes: &'a [String],
 }
 
-/// Inspects an upstream DNS response for CNAME cloaking and DNS rebinding attacks.
+/// Expected upstream query tuple verified against an upstream DNS response (`CORE-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedResponse<'a> {
+    /// Expected 16-bit upstream transaction ID.
+    pub txid: u16,
+    /// Expected normalized QNAME (case-insensitive, trailing dot ignored).
+    pub qname: &'a str,
+    /// Expected DNS QTYPE.
+    pub qtype: u16,
+}
+
+/// Returns `true` when `resp` is at least 12 bytes and carries the DNS `TC` (truncation) flag.
+#[inline]
+pub fn is_truncated_response(resp: &[u8]) -> bool {
+    resp.len() >= DNS_HEADER_LEN && read_u16(resp, 2).is_some_and(|flags| (flags & 0x0200) != 0)
+}
+
+/// Extracts the 16-bit transaction ID from a DNS packet header, if present.
+#[inline]
+pub fn packet_txid(packet: &[u8]) -> Option<u16> {
+    read_u16(packet, 0)
+}
+
+/// Inspects an upstream DNS response for header/question binding (`CORE-02`), CNAME/`HTTPS`/`SVCB`
+/// cloaking, and DNS rebinding attacks across Answer, Authority, and Additional sections (`CORE-03`).
 ///
 /// # Errors
 ///
-/// Returns [`EdgeDnsError`] if the upstream response is structurally malformed.
+/// Returns [`EdgeDnsError`] if the upstream response is structurally malformed, truncated (`TC=1`),
+/// exceeds [`MAX_INSPECTED_RRS`], or fails TXID/QR/OPCODE/QDCOUNT/QNAME/QTYPE/QCLASS verification.
 pub fn inspect_upstream_response(
     resp: &[u8],
-    qname: &str,
+    expected: ExpectedResponse<'_>,
     ctx: &InspectContext<'_>,
 ) -> Result<ResponseInspection, EdgeDnsError> {
     if resp.len() < DNS_HEADER_LEN || resp.len() > MAX_DNS_PACKET_LEN {
         return Err(EdgeDnsError::BadLength);
     }
+    let resp_txid = read_u16(resp, 0).ok_or(EdgeDnsError::BadLength)?;
+    if resp_txid != expected.txid {
+        return Err(EdgeDnsError::ResponseMismatch);
+    }
     let flags = read_u16(resp, 2).ok_or(EdgeDnsError::BadLength)?;
     if (flags & 0x8000) == 0 {
         return Err(EdgeDnsError::UnexpectedQr);
     }
+    // Require standard query OPCODE == 0.
+    if (flags & 0x7800) != 0 {
+        return Err(EdgeDnsError::ResponseMismatch);
+    }
+    // Never cache or forward truncated UDP replies; callers must retry over TCP.
+    if (flags & 0x0200) != 0 {
+        return Err(EdgeDnsError::Truncated);
+    }
     let rcode = u8::try_from(flags & 0x000F).unwrap_or(0);
     let qdcount = read_u16(resp, 4).ok_or(EdgeDnsError::BadLength)?;
-    let ancount = read_u16(resp, 6).ok_or(EdgeDnsError::BadLength)?;
+    if qdcount != 1 {
+        return Err(EdgeDnsError::BadQuestionCount);
+    }
+    let answer_count = read_u16(resp, 6).ok_or(EdgeDnsError::BadLength)?;
+    let authority_count = read_u16(resp, 8).ok_or(EdgeDnsError::BadLength)?;
+    let additional_count = read_u16(resp, 10).ok_or(EdgeDnsError::BadLength)?;
 
-    let mut offset = DNS_HEADER_LEN;
-    for _ in 0..qdcount {
-        let (_, next) = decode_name(resp, offset)?;
-        offset = next.checked_add(4).ok_or(EdgeDnsError::MalformedName)?;
+    let total_rrs = usize::from(answer_count)
+        .saturating_add(usize::from(authority_count))
+        .saturating_add(usize::from(additional_count));
+    if usize::from(answer_count) > MAX_INSPECTED_RRS || total_rrs > MAX_INSPECTED_RRS {
+        return Err(EdgeDnsError::TooManyRecords);
     }
 
-    let allow_rebind = is_rebind_allowed(qname, ctx.rebind_allow_suffixes);
-    let inspect_count = usize::from(ancount).min(MAX_INSPECTED_RRS);
+    let (resp_qname, after_qname) = decode_name(resp, DNS_HEADER_LEN)?;
+    let resp_qtype = read_u16(resp, after_qname).ok_or(EdgeDnsError::MalformedName)?;
+    let resp_qclass = read_u16(resp, after_qname.saturating_add(2)).ok_or(EdgeDnsError::MalformedName)?;
+    let mut offset = after_qname.checked_add(4).ok_or(EdgeDnsError::MalformedName)?;
+    if offset > resp.len() {
+        return Err(EdgeDnsError::MalformedName);
+    }
+    if resp_qclass != QCLASS_IN
+        || resp_qtype != expected.qtype
+        || !resp_qname.eq_ignore_ascii_case(expected.qname.trim_end_matches('.'))
+    {
+        return Err(EdgeDnsError::ResponseMismatch);
+    }
 
-    for _ in 0..inspect_count {
-        let (_, after_name) = decode_name(resp, offset)?;
-        let rtype = read_u16(resp, after_name).ok_or(EdgeDnsError::MalformedName)?;
-        let rdlength = read_u16(resp, after_name.saturating_add(8)).ok_or(EdgeDnsError::MalformedName)?;
-        let rdata_start = after_name.checked_add(10).ok_or(EdgeDnsError::MalformedName)?;
-        let rdata_end = rdata_start
-            .checked_add(usize::from(rdlength))
-            .ok_or(EdgeDnsError::MalformedName)?;
-        if rdata_end > resp.len() {
-            return Err(EdgeDnsError::MalformedName);
+    let allow_rebind = is_rebind_allowed(expected.qname, ctx.rebind_allow_suffixes);
+
+    for _ in 0..total_rrs {
+        let (hit, next_offset) = inspect_one_rr(resp, offset, allow_rebind, ctx)?;
+        if let Some(verdict) = hit {
+            return Ok(verdict);
         }
+        offset = next_offset;
+    }
 
+    Ok(ResponseInspection::Clean {
+        rcode,
+        answers: answer_count,
+    })
+}
+
+fn inspect_one_rr(
+    resp: &[u8],
+    offset: usize,
+    allow_rebind: bool,
+    ctx: &InspectContext<'_>,
+) -> Result<(Option<ResponseInspection>, usize), EdgeDnsError> {
+    let (_, meta_pos) = decode_name(resp, offset)?;
+    let rtype = read_u16(resp, meta_pos).ok_or(EdgeDnsError::MalformedName)?;
+    let rclass = read_u16(resp, meta_pos.saturating_add(2)).ok_or(EdgeDnsError::MalformedName)?;
+    let rdlength = read_u16(resp, meta_pos.saturating_add(8)).ok_or(EdgeDnsError::MalformedName)?;
+    let rdata_start = meta_pos.checked_add(10).ok_or(EdgeDnsError::MalformedName)?;
+    let rdata_end = rdata_start
+        .checked_add(usize::from(rdlength))
+        .ok_or(EdgeDnsError::MalformedName)?;
+    if rdata_end > resp.len() {
+        return Err(EdgeDnsError::MalformedName);
+    }
+
+    if rclass == QCLASS_IN {
         match rtype {
             QTYPE_CNAME => {
                 let (target, _) = decode_name(resp, rdata_start)?;
-                match ctx
-                    .filter
-                    .evaluate(&target, ctx.enabled_mask, ctx.paused_privacy, false)
-                {
-                    DnsVerdict::BlockThreat { category } => {
-                        return Ok(ResponseInspection::CnameCloakBlocked {
-                            cname_target: target,
-                            category,
-                            is_security: true,
-                        });
-                    }
-                    DnsVerdict::BlockAd { category } => {
-                        return Ok(ResponseInspection::CnameCloakBlocked {
-                            cname_target: target,
-                            category,
-                            is_security: false,
-                        });
-                    }
-                    DnsVerdict::Allow | DnsVerdict::BlockDohCanary => {}
+                if let Some(hit) = check_cloaked_target(&target, ctx) {
+                    return Ok((Some(hit), rdata_end));
                 }
             }
-            QTYPE_A if rdlength == 4 && !allow_rebind => {
+            QTYPE_A if !allow_rebind => {
+                if rdlength != 4 {
+                    return Err(EdgeDnsError::MalformedName);
+                }
                 let octets: [u8; 4] = resp
                     .get(rdata_start..rdata_end)
                     .and_then(|s| s.try_into().ok())
                     .ok_or(EdgeDnsError::MalformedName)?;
                 let ip = Ipv4Addr::from(octets);
-                if !exit_forwards_to(ip) || ctx.mesh4.contains(IpAddr::V4(ip)) {
-                    return Ok(ResponseInspection::DnsRebinding {
-                        offending_ip: IpAddr::V4(ip),
-                    });
+                if is_rebind_v4(ip, ctx) {
+                    return Ok((
+                        Some(ResponseInspection::DnsRebinding {
+                            offending_ip: IpAddr::V4(ip),
+                        }),
+                        rdata_end,
+                    ));
                 }
             }
-            QTYPE_AAAA if rdlength == 16 && !allow_rebind => {
+            QTYPE_AAAA if !allow_rebind => {
+                if rdlength != 16 {
+                    return Err(EdgeDnsError::MalformedName);
+                }
                 let octets: [u8; 16] = resp
                     .get(rdata_start..rdata_end)
                     .and_then(|s| s.try_into().ok())
                     .ok_or(EdgeDnsError::MalformedName)?;
                 let ip = Ipv6Addr::from(octets);
-                if !exit_forwards_to_v6(ip) || ctx.mesh6_ula.contains(IpAddr::V6(ip)) {
-                    return Ok(ResponseInspection::DnsRebinding {
-                        offending_ip: IpAddr::V6(ip),
-                    });
+                if is_rebind_v6(ip, ctx) {
+                    return Ok((
+                        Some(ResponseInspection::DnsRebinding {
+                            offending_ip: IpAddr::V6(ip),
+                        }),
+                        rdata_end,
+                    ));
+                }
+            }
+            QTYPE_SVCB | QTYPE_HTTPS => {
+                let rdata = resp
+                    .get(rdata_start..rdata_end)
+                    .ok_or(EdgeDnsError::MalformedName)?;
+                if let Some(hit) = inspect_svcb_rdata(rdata, allow_rebind, ctx)? {
+                    return Ok((Some(hit), rdata_end));
                 }
             }
             _ => {}
         }
-        offset = rdata_end;
     }
+    Ok((None, rdata_end))
+}
 
-    Ok(ResponseInspection::Clean {
-        rcode,
-        answers: ancount,
-    })
+fn check_cloaked_target(target: &str, ctx: &InspectContext<'_>) -> Option<ResponseInspection> {
+    if target.is_empty() {
+        return None;
+    }
+    match ctx
+        .filter
+        .evaluate(target, ctx.enabled_mask, ctx.paused_privacy, false)
+    {
+        DnsVerdict::BlockThreat { category } => Some(ResponseInspection::CnameCloakBlocked {
+            cname_target: target.to_owned(),
+            category,
+            is_security: true,
+        }),
+        DnsVerdict::BlockAd { category } => Some(ResponseInspection::CnameCloakBlocked {
+            cname_target: target.to_owned(),
+            category,
+            is_security: false,
+        }),
+        DnsVerdict::Allow | DnsVerdict::BlockDohCanary => None,
+    }
+}
+
+fn is_rebind_v4(ip: Ipv4Addr, ctx: &InspectContext<'_>) -> bool {
+    !exit_forwards_to(ip) || ctx.mesh4.contains(IpAddr::V4(ip))
+}
+
+fn is_rebind_v6(ip: Ipv6Addr, ctx: &InspectContext<'_>) -> bool {
+    !exit_forwards_to_v6(ip) || ctx.mesh6_ula.contains(IpAddr::V6(ip))
+}
+
+/// Inspects RFC 9460 `SVCB` (64) / `HTTPS` (65) RDATA: `SvcPriority` (2 B), uncompressed `TargetName`,
+/// and `SvcParams` (`ipv4hint` key 4, `ipv6hint` key 6) (`CORE-03`).
+fn inspect_svcb_rdata(
+    rdata: &[u8],
+    allow_rebind: bool,
+    ctx: &InspectContext<'_>,
+) -> Result<Option<ResponseInspection>, EdgeDnsError> {
+    if rdata.len() < 3 {
+        return Err(EdgeDnsError::MalformedName);
+    }
+    // RFC 9460 §2.2: SvcPriority (2 bytes), followed by uncompressed TargetName.
+    let (target, mut pos) = decode_uncompressed_name(rdata, 2)?;
+    if let Some(hit) = check_cloaked_target(&target, ctx) {
+        return Ok(Some(hit));
+    }
+    while pos < rdata.len() {
+        let key = read_u16(rdata, pos).ok_or(EdgeDnsError::MalformedName)?;
+        let val_len = read_u16(rdata, pos.saturating_add(2)).ok_or(EdgeDnsError::MalformedName)?;
+        let val_start = pos.checked_add(4).ok_or(EdgeDnsError::MalformedName)?;
+        let val_end = val_start
+            .checked_add(usize::from(val_len))
+            .ok_or(EdgeDnsError::MalformedName)?;
+        let val = rdata.get(val_start..val_end).ok_or(EdgeDnsError::MalformedName)?;
+
+        if !allow_rebind {
+            if key == SVCPARAM_IPV4HINT {
+                let (chunks, rem) = val.as_chunks::<4>();
+                if chunks.is_empty() || !rem.is_empty() {
+                    return Err(EdgeDnsError::MalformedName);
+                }
+                for &octets in chunks {
+                    let ip = Ipv4Addr::from(octets);
+                    if is_rebind_v4(ip, ctx) {
+                        return Ok(Some(ResponseInspection::DnsRebinding {
+                            offending_ip: IpAddr::V4(ip),
+                        }));
+                    }
+                }
+            } else if key == SVCPARAM_IPV6HINT {
+                let (chunks, rem) = val.as_chunks::<16>();
+                if chunks.is_empty() || !rem.is_empty() {
+                    return Err(EdgeDnsError::MalformedName);
+                }
+                for &octets in chunks {
+                    let ip = Ipv6Addr::from(octets);
+                    if is_rebind_v6(ip, ctx) {
+                        return Ok(Some(ResponseInspection::DnsRebinding {
+                            offending_ip: IpAddr::V6(ip),
+                        }));
+                    }
+                }
+            }
+        }
+        pos = val_end;
+    }
+    Ok(None)
+}
+
+/// Decodes an uncompressed RFC 1035 wire name inside `buf` starting at `start` (used by RFC 9460
+/// `SVCB`/`HTTPS` `TargetName`, which forbids compression pointers).
+fn decode_uncompressed_name(buf: &[u8], start: usize) -> Result<(String, usize), EdgeDnsError> {
+    let mut name = String::new();
+    let mut pos = start;
+    loop {
+        let len_byte = *buf.get(pos).ok_or(EdgeDnsError::MalformedName)?;
+        if len_byte == 0 {
+            return Ok((name, pos.checked_add(1).ok_or(EdgeDnsError::MalformedName)?));
+        }
+        if (len_byte & 0xC0) != 0 {
+            return Err(EdgeDnsError::MalformedName);
+        }
+        let label_len = usize::from(len_byte);
+        let label_start = pos.checked_add(1).ok_or(EdgeDnsError::MalformedName)?;
+        let label_end = label_start
+            .checked_add(label_len)
+            .ok_or(EdgeDnsError::MalformedName)?;
+        let label = buf
+            .get(label_start..label_end)
+            .ok_or(EdgeDnsError::MalformedName)?;
+        if !name.is_empty() {
+            name.push('.');
+        }
+        if name.len().saturating_add(label.len()) > MAX_DOMAIN_LEN {
+            return Err(EdgeDnsError::MalformedName);
+        }
+        for &b in label {
+            if !b.is_ascii_graphic() || b == b'.' {
+                return Err(EdgeDnsError::MalformedName);
+            }
+            name.push(char::from(b.to_ascii_lowercase()));
+        }
+        pos = label_end;
+    }
 }
 
 fn is_rebind_allowed(qname: &str, allowed_suffixes: &[String]) -> bool {
@@ -379,7 +597,7 @@ fn decode_name(packet: &[u8], start: usize) -> Result<(String, usize), EdgeDnsEr
             return Err(EdgeDnsError::MalformedName);
         }
         for &b in label {
-            if !b.is_ascii_graphic() {
+            if !b.is_ascii_graphic() || b == b'.' {
                 return Err(EdgeDnsError::MalformedName);
             }
             name.push(char::from(b.to_ascii_lowercase()));
@@ -457,7 +675,16 @@ mod tests {
             mesh6_ula: ula,
             rebind_allow_suffixes: &[],
         };
-        let verdict = inspect_upstream_response(&resp, "metrics.shop.example", &ctx).unwrap();
+        let verdict = inspect_upstream_response(
+            &resp,
+            ExpectedResponse {
+                txid: 0x1111,
+                qname: "metrics.shop.example",
+                qtype: QTYPE_A,
+            },
+            &ctx,
+        )
+        .unwrap();
         assert_eq!(
             verdict,
             ResponseInspection::CnameCloakBlocked {
@@ -479,7 +706,16 @@ mod tests {
         rebind.extend_from_slice(&4_u16.to_be_bytes());
         rebind.extend_from_slice(&[192, 168, 50, 1]);
 
-        let verdict = inspect_upstream_response(&rebind, "evil.example", &ctx).unwrap();
+        let verdict = inspect_upstream_response(
+            &rebind,
+            ExpectedResponse {
+                txid: 0x2222,
+                qname: "evil.example",
+                qtype: QTYPE_A,
+            },
+            &ctx,
+        )
+        .unwrap();
         assert_eq!(
             verdict,
             ResponseInspection::DnsRebinding {
@@ -487,12 +723,179 @@ mod tests {
             }
         );
 
+        // Embedded '.' inside a wire label is rejected (`CORE-03`).
+        let embedded_dot = make_query(0x3333, &[b"a.evil", b"example"], QTYPE_A);
+        assert_eq!(parse_query(&embedded_dot), Err(EdgeDnsError::MalformedName));
+
         // Self-referential compression pointer loop must return Err(MalformedName), never hang.
         let mut loop_pkt = vec![0_u8; 18];
         loop_pkt[5] = 1; // QDCOUNT=1
         loop_pkt[12] = 0xC0;
         loop_pkt[13] = 0x0C; // points to itself!
         assert_eq!(parse_query(&loop_pkt), Err(EdgeDnsError::MalformedName));
+    }
+
+    #[test]
+    fn rejects_mismatched_txid_question_and_truncated_responses() {
+        let filter = DomainFilterBuilder::new().build();
+        let ctx = InspectContext {
+            filter: &filter,
+            enabled_mask: CategoryBits::PRIVACY_MASK,
+            paused_privacy: false,
+            mesh4: IpNet::new(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 0)), 24).unwrap(),
+            mesh6_ula: IpNet::new(IpAddr::V6("fd5e:1c2b:3a49::".parse().unwrap()), 48).unwrap(),
+            rebind_allow_suffixes: &[],
+        };
+        let mut resp = make_query(0x2222, &[b"evil", b"example"], QTYPE_A);
+        resp[2..4].copy_from_slice(&[0x81, 0x80]);
+        resp[7] = 1;
+        append_rr(&mut resp, QTYPE_A, &[198, 51, 100, 1]);
+
+        for bad_expected in [
+            ExpectedResponse {
+                txid: 0x9999,
+                qname: "evil.example",
+                qtype: QTYPE_A,
+            },
+            ExpectedResponse {
+                txid: 0x2222,
+                qname: "other.example",
+                qtype: QTYPE_A,
+            },
+            ExpectedResponse {
+                txid: 0x2222,
+                qname: "evil.example",
+                qtype: QTYPE_AAAA,
+            },
+        ] {
+            assert_eq!(
+                inspect_upstream_response(&resp, bad_expected, &ctx),
+                Err(EdgeDnsError::ResponseMismatch)
+            );
+        }
+        resp[2] |= 0x02; // TC=1
+        assert!(is_truncated_response(&resp));
+        assert_eq!(
+            inspect_upstream_response(
+                &resp,
+                ExpectedResponse {
+                    txid: 0x2222,
+                    qname: "evil.example",
+                    qtype: QTYPE_A,
+                },
+                &ctx,
+            ),
+            Err(EdgeDnsError::Truncated)
+        );
+    }
+
+    fn append_rr(pkt: &mut Vec<u8>, rtype: u16, rdata: &[u8]) {
+        pkt.extend_from_slice(&[0xC0, 0x0C]);
+        pkt.extend_from_slice(&rtype.to_be_bytes());
+        pkt.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        pkt.extend_from_slice(&60_u32.to_be_bytes());
+        pkt.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+        pkt.extend_from_slice(rdata);
+    }
+
+    #[test]
+    fn rejects_excessive_rrs_and_inspects_https_svcb_and_additional_glue() {
+        let mut b = DomainFilterBuilder::new();
+        b.insert("cloak.tracker.example", CategoryBits::C2);
+        let filter = b.build();
+        let ctx = InspectContext {
+            filter: &filter,
+            enabled_mask: CategoryBits::PRIVACY_MASK.union(CategoryBits::SECURITY_MASK),
+            paused_privacy: false,
+            mesh4: IpNet::new(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 0)), 24).unwrap(),
+            mesh6_ula: IpNet::new(IpAddr::V6("fd5e:1c2b:3a49::".parse().unwrap()), 48).unwrap(),
+            rebind_allow_suffixes: &[],
+        };
+
+        let mut too_many = make_query(0x4444, &[b"many", b"example"], QTYPE_A);
+        too_many[2..4].copy_from_slice(&[0x81, 0x80]);
+        too_many[6..8].copy_from_slice(&65_u16.to_be_bytes());
+        assert_eq!(
+            inspect_upstream_response(
+                &too_many,
+                ExpectedResponse {
+                    txid: 0x4444,
+                    qname: "many.example",
+                    qtype: QTYPE_A,
+                },
+                &ctx,
+            ),
+            Err(EdgeDnsError::TooManyRecords)
+        );
+
+        let mut https_cloak = make_query(0x5555, &[b"cdn", b"example"], QTYPE_HTTPS);
+        https_cloak[2..4].copy_from_slice(&[0x81, 0x80]);
+        https_cloak[7] = 1;
+        let mut rdata = 1_u16.to_be_bytes().to_vec();
+        rdata.extend_from_slice(b"\x05cloak\x07tracker\x07example\x00");
+        append_rr(&mut https_cloak, QTYPE_HTTPS, &rdata);
+        assert_eq!(
+            inspect_upstream_response(
+                &https_cloak,
+                ExpectedResponse {
+                    txid: 0x5555,
+                    qname: "cdn.example",
+                    qtype: QTYPE_HTTPS,
+                },
+                &ctx,
+            )
+            .unwrap(),
+            ResponseInspection::CnameCloakBlocked {
+                cname_target: String::from("cloak.tracker.example"),
+                category: CategoryBits::C2,
+                is_security: true,
+            }
+        );
+
+        let mut svcb_rebind = make_query(0x6666, &[b"app", b"example"], QTYPE_SVCB);
+        svcb_rebind[2..4].copy_from_slice(&[0x81, 0x80]);
+        svcb_rebind[7] = 1;
+        let mut rdata_hint = 1_u16.to_be_bytes().to_vec();
+        rdata_hint.push(0);
+        rdata_hint.extend_from_slice(&SVCPARAM_IPV4HINT.to_be_bytes());
+        rdata_hint.extend_from_slice(&4_u16.to_be_bytes());
+        rdata_hint.extend_from_slice(&[192, 168, 50, 1]);
+        append_rr(&mut svcb_rebind, QTYPE_SVCB, &rdata_hint);
+        assert_eq!(
+            inspect_upstream_response(
+                &svcb_rebind,
+                ExpectedResponse {
+                    txid: 0x6666,
+                    qname: "app.example",
+                    qtype: QTYPE_SVCB,
+                },
+                &ctx,
+            )
+            .unwrap(),
+            ResponseInspection::DnsRebinding {
+                offending_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 50, 1)),
+            }
+        );
+
+        let mut glue_rebind = make_query(0x7777, &[b"glue", b"example"], QTYPE_A);
+        glue_rebind[2..4].copy_from_slice(&[0x81, 0x80]);
+        glue_rebind[11] = 1;
+        append_rr(&mut glue_rebind, QTYPE_A, &[100, 80, 7, 1]);
+        assert_eq!(
+            inspect_upstream_response(
+                &glue_rebind,
+                ExpectedResponse {
+                    txid: 0x7777,
+                    qname: "glue.example",
+                    qtype: QTYPE_A,
+                },
+                &ctx,
+            )
+            .unwrap(),
+            ResponseInspection::DnsRebinding {
+                offending_ip: IpAddr::V4(Ipv4Addr::new(100, 80, 7, 1)),
+            }
+        );
     }
 
     mod properties {
@@ -515,7 +918,15 @@ mod tests {
                     mesh6_ula: IpNet::new(IpAddr::V6("fd5e:1c2b:3a49::".parse().unwrap()), 48).unwrap(),
                     rebind_allow_suffixes: &[],
                 };
-                let _r = inspect_upstream_response(&bytes, "probe.example.net", &ctx);
+                let _r = inspect_upstream_response(
+                    &bytes,
+                    ExpectedResponse {
+                        txid: 0,
+                        qname: "probe.example.net",
+                        qtype: QTYPE_A,
+                    },
+                    &ctx,
+                );
             }
         }
     }

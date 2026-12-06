@@ -10,10 +10,10 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use crate::Mono;
 use crate::edge::{EdgeMode, LanTopology};
 use crate::edge_dns::{CategoryBits, DnsVerdict, QTYPE_TXT, RCODE_NXDOMAIN, ResponseInspection};
 use crate::threat::dga::{base_domain, fnv1a_64, is_dga_candidate};
+use crate::{IpNet, Mono};
 
 /// Maximum number of active LAN client profiles retained simultaneously.
 pub const MAX_CLIENT_PROFILES: usize = 512;
@@ -307,6 +307,15 @@ pub struct ThreatMonitorConfig {
     pub quarantine_ttl: Duration,
     /// Half-life for client threat score decay (default: `5 m`).
     pub score_halflife: Duration,
+    /// Optional home LAN IPv4 prefix (`CORE-05`): when set, IPv4 `src_ip` outside `lan_cidr` is ignored.
+    pub lan_cidr: Option<IpNet>,
+    /// Optional router LAN gateway IPv4 (`CORE-05`): never profiled or auto-quarantined.
+    pub lan_gw_ip: Option<Ipv4Addr>,
+    /// Optional operator admin LAN prefixes (`CORE-05`): never profiled or auto-quarantined.
+    pub admin_v4: Vec<IpNet>,
+    /// Protected infrastructure IPs (Coordinator, Relays, upstream DNS) never emitted in
+    /// [`ThreatAction::TempBlockDestination`] (`CORE-05`).
+    pub protected_destinations: Vec<IpAddr>,
 }
 
 impl Default for ThreatMonitorConfig {
@@ -317,6 +326,10 @@ impl Default for ThreatMonitorConfig {
             quarantine_threshold: DEFAULT_QUARANTINE_THRESHOLD,
             quarantine_ttl: DEFAULT_QUARANTINE_TTL,
             score_halflife: DEFAULT_SCORE_HALFLIFE,
+            lan_cidr: None,
+            lan_gw_ip: None,
+            admin_v4: Vec::new(),
+            protected_destinations: Vec::new(),
         }
     }
 }
@@ -373,12 +386,17 @@ struct TunnelSketch {
 struct ClientProfile {
     mac: Option<[u8; 6]>,
     score: u32,
+    /// Whether at least one source-verified signal (kernel TCP/conntrack event, not unverified UDP/53)
+    /// contributed to the current non-zero score (`CORE-05`).
+    has_verified_hit: bool,
     last_decay: Mono,
     last_seen: Mono,
     threat_hits: u64,
     dns_queries: u64,
     ads_blocked: u64,
     quarantined_until: Option<Mono>,
+    /// Cooldown preventing unbounded Critical alert spam in `NatDownstream` mode (`CORE-05`).
+    nat_alert_until: Option<Mono>,
     dga_window_start: Mono,
     dga_nxdomains: u16,
     dga_alerted: bool,
@@ -390,12 +408,14 @@ impl ClientProfile {
         Self {
             mac: None,
             score: 0,
+            has_verified_hit: false,
             last_decay: now,
             last_seen: now,
             threat_hits: 0,
             dns_queries: 0,
             ads_blocked: 0,
             quarantined_until: None,
+            nat_alert_until: None,
             dga_window_start: now,
             dga_nxdomains: 0,
             dga_alerted: false,
@@ -415,6 +435,9 @@ impl ClientProfile {
         }
         let shifts = u32::try_from(elapsed_ms / half_ms).unwrap_or(32).min(31);
         self.score >>= shifts;
+        if self.score == 0 {
+            self.has_verified_hit = false;
+        }
         self.last_decay = now;
     }
 }
@@ -551,6 +574,30 @@ impl ThreatMonitor {
         actions
     }
 
+    /// Updates protected infrastructure destinations (Coordinator, Relays, upstream DNS) that must never
+    /// be targeted by [`ThreatAction::TempBlockDestination`] (`CORE-05`).
+    pub fn set_protected_destinations(&mut self, destinations: Vec<IpAddr>) {
+        self.config.protected_destinations = destinations;
+    }
+
+    /// Updates LAN network boundary and admin exemptions (`CORE-05`).
+    pub fn set_network_scope(
+        &mut self,
+        lan_cidr: Option<IpNet>,
+        lan_gw_ip: Option<Ipv4Addr>,
+        admin_v4: Vec<IpNet>,
+    ) {
+        self.config.lan_cidr = lan_cidr;
+        self.config.lan_gw_ip = lan_gw_ip;
+        self.config.admin_v4 = admin_v4;
+    }
+
+    /// Returns the number of tracked client profiles (guaranteed `<= MAX_CLIENT_PROFILES`).
+    #[inline]
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
     /// Manually quarantines a LAN IPv4 client (honored regardless of score; still obeys `NatDownstream`
     /// protection unless the operator explicitly targets a Bridge LAN IP).
     pub fn manual_quarantine(
@@ -561,8 +608,9 @@ impl ThreatMonitor {
         reason: &str,
     ) -> Vec<ThreatAction> {
         let mut actions = Vec::new();
-        let profile = self.ensure_client(now, IpAddr::V4(ip));
-        profile.quarantined_until = Some(now.saturating_add(ttl));
+        if let Some(profile) = self.ensure_client(now, IpAddr::V4(ip)) {
+            profile.quarantined_until = Some(now.saturating_add(ttl));
+        }
         actions.push(ThreatAction::QuarantineClient {
             ip,
             ttl,
@@ -586,6 +634,7 @@ impl ThreatMonitor {
         if let Some(profile) = self.clients.get_mut(&IpAddr::V4(ip)) {
             profile.quarantined_until = None;
             profile.score = 0;
+            profile.has_verified_hit = false;
         }
         vec![ThreatAction::UnquarantineClient { ip }]
     }
@@ -694,9 +743,11 @@ impl ThreatMonitor {
         verdict: DnsVerdict,
         actions: &mut Vec<ThreatAction>,
     ) {
+        if self.is_ignored_client(client) {
+            return;
+        }
         self.total_dns_queries = self.total_dns_queries.saturating_add(1);
-        {
-            let profile = self.ensure_client(now, client);
+        if let Some(profile) = self.ensure_client(now, client) {
             profile.dns_queries = profile.dns_queries.saturating_add(1);
         }
 
@@ -719,10 +770,12 @@ impl ThreatMonitor {
                 } else {
                     (ThreatKind::MalwareDomain, 30, ThreatSeverity::High)
                 };
+                // Unverified UDP/53 queries must never trigger auto-quarantine alone (`CORE-05`).
                 self.score_and_emit(
                     now,
                     client,
                     None,
+                    false,
                     weight,
                     sev,
                     kind,
@@ -749,6 +802,9 @@ impl ThreatMonitor {
         inspection: ResponseInspection,
         actions: &mut Vec<ThreatAction>,
     ) {
+        if self.is_ignored_client(client) {
+            return;
+        }
         match inspection {
             ResponseInspection::Clean { rcode, .. } => {
                 if rcode == RCODE_NXDOMAIN && is_dga_candidate(qname) {
@@ -767,6 +823,7 @@ impl ThreatMonitor {
                         now,
                         client,
                         None,
+                        false,
                         35,
                         ThreatSeverity::High,
                         ThreatKind::CnameCloakThreat,
@@ -789,6 +846,7 @@ impl ThreatMonitor {
                     now,
                     client,
                     None,
+                    false,
                     30,
                     ThreatSeverity::High,
                     ThreatKind::DnsRebinding,
@@ -824,10 +882,14 @@ impl ThreatMonitor {
                 );
             }
             EdgeKernelSignal::ThreatIpHit => {
+                if self.is_ignored_client(src) {
+                    return;
+                }
                 self.score_and_emit(
                     now,
                     src,
                     Some(dst),
+                    true,
                     40,
                     ThreatSeverity::High,
                     ThreatKind::ThreatIpHit,
@@ -850,10 +912,16 @@ impl ThreatMonitor {
                 );
             }
             EdgeKernelSignal::EgressDrop => {
+                if self.is_ignored_client(src) {
+                    return;
+                }
+                // Pass `remote_dst: None` so `NatDownstream` NEVER blackholes an arbitrary public IP
+                // across all ports (443/53/51821) just because a device probed port 25/445 (`CORE-05`).
                 self.score_and_emit(
                     now,
                     src,
-                    Some(dst),
+                    None,
+                    true,
                     10,
                     ThreatSeverity::Medium,
                     ThreatKind::EgressHygiene,
@@ -864,10 +932,15 @@ impl ThreatMonitor {
                 );
             }
             EdgeKernelSignal::PortScanTrip => {
+                if self.is_ignored_client(src) {
+                    return;
+                }
+                // Do not blackhole an arbitrary scan target IP in `NatDownstream` mode (`CORE-05`).
                 self.score_and_emit(
                     now,
                     src,
-                    Some(dst),
+                    None,
+                    true,
                     20,
                     ThreatSeverity::High,
                     ThreatKind::LanPortScan,
@@ -893,11 +966,16 @@ impl ThreatMonitor {
     }
 
     fn handle_lan_device(&mut self, now: Mono, ip: IpAddr, mac: [u8; 6], actions: &mut Vec<ThreatAction>) {
+        if self.is_ignored_client(ip) {
+            return;
+        }
         let is_new = self
             .clients
             .get(&ip)
             .is_none_or(|p| p.mac.is_none_or(|old| old != mac));
-        let profile = self.ensure_client(now, ip);
+        let Some(profile) = self.ensure_client(now, ip) else {
+            return;
+        };
         profile.mac = Some(mac);
         if is_new && self.config.lan_topology == LanTopology::Bridge {
             let mac_str = format!(
@@ -925,7 +1003,9 @@ impl ThreatMonitor {
         actions: &mut Vec<ThreatAction>,
     ) {
         let trigger = {
-            let profile = self.ensure_client(now, client);
+            let Some(profile) = self.ensure_client(now, client) else {
+                return;
+            };
             if now.since(profile.dga_window_start) >= ANOMALY_WINDOW {
                 profile.dga_window_start = now;
                 profile.dga_nxdomains = 0;
@@ -944,6 +1024,7 @@ impl ThreatMonitor {
                 now,
                 client,
                 None,
+                false,
                 25,
                 ThreatSeverity::High,
                 ThreatKind::SuspectedDga,
@@ -972,7 +1053,9 @@ impl ThreatMonitor {
             return;
         }
         let trigger = {
-            let profile = self.ensure_client(now, client);
+            let Some(profile) = self.ensure_client(now, client) else {
+                return;
+            };
             if !profile.tunnel_sketches.contains_key(base)
                 && profile.tunnel_sketches.len() >= MAX_TUNNEL_DOMAINS_PER_CLIENT
                 && let Some(oldest) = profile
@@ -1029,6 +1112,7 @@ impl ThreatMonitor {
                 now,
                 client,
                 None,
+                false,
                 25,
                 ThreatSeverity::High,
                 ThreatKind::SuspectedDnsTunnel,
@@ -1061,6 +1145,7 @@ impl ThreatMonitor {
                 now,
                 client,
                 None,
+                false,
                 20,
                 ThreatSeverity::Medium,
                 ThreatKind::SuspectedBeacon,
@@ -1081,6 +1166,7 @@ impl ThreatMonitor {
         now: Mono,
         client: IpAddr,
         remote_dst: Option<IpAddr>,
+        source_verified: bool,
         weight: u32,
         severity: ThreatSeverity,
         kind: ThreatKind,
@@ -1095,20 +1181,39 @@ impl ThreatMonitor {
         let topology = self.config.lan_topology;
         let qttl = self.config.quarantine_ttl;
 
-        let crossed = {
-            let profile = self.ensure_client(now, client);
+        let crossed = if let Some(profile) = self.ensure_client(now, client) {
             profile.decay(now, halflife);
             profile.score = profile.score.saturating_add(weight);
             profile.threat_hits = profile.threat_hits.saturating_add(1);
-            let already_quarantined = profile.quarantined_until.is_some_and(|u| u > now);
-            if enforce && profile.score >= threshold && !already_quarantined {
-                if topology == LanTopology::Bridge {
-                    profile.quarantined_until = Some(now.saturating_add(qttl));
-                }
-                true
-            } else {
-                false
+            if source_verified {
+                profile.has_verified_hit = true;
             }
+            match topology {
+                LanTopology::Bridge => {
+                    let already_quarantined = profile.quarantined_until.is_some_and(|u| u > now);
+                    if enforce
+                        && profile.score >= threshold
+                        && profile.has_verified_hit
+                        && !already_quarantined
+                    {
+                        profile.quarantined_until = Some(now.saturating_add(qttl));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                LanTopology::NatDownstream => {
+                    let on_cooldown = profile.nat_alert_until.is_some_and(|u| u > now);
+                    if enforce && profile.score >= threshold && profile.has_verified_hit && !on_cooldown {
+                        profile.nat_alert_until = Some(now.saturating_add(DEFAULT_TEMP_DST_BLOCK_TTL));
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        } else {
+            false
         };
 
         self.emit_event(
@@ -1147,9 +1252,12 @@ impl ThreatMonitor {
                     }
                 }
                 LanTopology::NatDownstream => {
-                    // Self-DoS guard: NEVER quarantine Eero's NAT IP! Block the malicious destination
-                    // instead (if known) and emit a Critical alert.
-                    if let Some(dst_ip) = remote_dst {
+                    // Self-DoS guard: NEVER quarantine Eero's NAT IP! Only block confirmed `ThreatIpHit`
+                    // destinations that are NOT protected infrastructure (Coordinator/Relay/DNS) (`CORE-05`).
+                    if kind == ThreatKind::ThreatIpHit
+                        && let Some(dst_ip) = remote_dst
+                        && !self.is_protected_destination(dst_ip)
+                    {
                         actions.push(ThreatAction::TempBlockDestination {
                             ip: dst_ip,
                             ttl: DEFAULT_TEMP_DST_BLOCK_TTL,
@@ -1171,6 +1279,41 @@ impl ThreatMonitor {
                 }
             }
         }
+    }
+
+    fn is_ignored_client(&self, ip: IpAddr) -> bool {
+        let canonical = canonicalize_ip(ip);
+        if self
+            .config
+            .lan_gw_ip
+            .is_some_and(|gw| canonical == IpAddr::V4(gw))
+        {
+            return true;
+        }
+        if self.config.admin_v4.iter().any(|net| net.contains(canonical)) {
+            return true;
+        }
+        if matches!(canonical, IpAddr::V4(_))
+            && self.config.lan_cidr.is_some_and(|cidr| !cidr.contains(canonical))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn is_protected_destination(&self, ip: IpAddr) -> bool {
+        let canonical = canonicalize_ip(ip);
+        if self
+            .config
+            .lan_gw_ip
+            .is_some_and(|gw| canonical == IpAddr::V4(gw))
+        {
+            return true;
+        }
+        self.config
+            .protected_destinations
+            .iter()
+            .any(|&p| canonicalize_ip(p) == canonical)
     }
 
     #[expect(
@@ -1214,21 +1357,24 @@ impl ThreatMonitor {
         actions.push(ThreatAction::RecordAudit(ev));
     }
 
-    fn ensure_client(&mut self, now: Mono, ip: IpAddr) -> &mut ClientProfile {
-        if !self.clients.contains_key(&ip)
-            && self.clients.len() >= MAX_CLIENT_PROFILES
-            && let Some(evict_ip) = self
-                .clients
-                .iter()
-                .filter(|(_, p)| p.quarantined_until.is_none_or(|u| u <= now))
-                .min_by_key(|(_, p)| p.last_seen)
-                .map(|(&k, _)| k)
-        {
-            self.clients.remove(&evict_ip);
+    /// Returns a mutable reference to `ip`'s profile, hard-capped at [`MAX_CLIENT_PROFILES`] (`512`).
+    /// When all `512` slots hold actively quarantined clients, refuses insertion and returns `None` (`CORE-05`).
+    fn ensure_client(&mut self, now: Mono, ip: IpAddr) -> Option<&mut ClientProfile> {
+        if !self.clients.contains_key(&ip) {
+            if self.clients.len() >= MAX_CLIENT_PROFILES {
+                let evict_ip = self
+                    .clients
+                    .iter()
+                    .filter(|(_, p)| p.quarantined_until.is_none_or(|u| u <= now))
+                    .min_by_key(|(_, p)| p.last_seen)
+                    .map(|(&k, _)| k)?;
+                self.clients.remove(&evict_ip);
+            }
+            self.clients.insert(ip, ClientProfile::new(now));
         }
-        let entry = self.clients.entry(ip).or_insert_with(|| ClientProfile::new(now));
+        let entry = self.clients.get_mut(&ip)?;
         entry.last_seen = now;
-        entry
+        Some(entry)
     }
 
     fn record_top_ad(&mut self, domain: &str) {
@@ -1247,6 +1393,13 @@ impl ThreatMonitor {
             self.top_ad_domains.remove(&min_key);
         }
         self.top_ad_domains.insert(key, 1);
+    }
+}
+
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
     }
 }
 
@@ -1289,7 +1442,7 @@ mod tests {
         assert_eq!(mon.dns_stats().ads_blocked, 100);
         assert_eq!(mon.recent_events(ThreatSeverity::Info, None, 10), []);
 
-        // Two C2 hits (40 + 40 = 80 >= threshold) auto-quarantine client in Bridge Mode.
+        // Two unverified UDP/53 C2 hits alert and block domains, but NEVER auto-quarantine alone (`CORE-05`).
         let acts1 = mon.step(
             t(200),
             ThreatInput::DnsQuery {
@@ -1317,14 +1470,129 @@ mod tests {
                 },
             },
         );
-        assert!(acts2.iter().any(|a| matches!(
+        assert!(
+            !acts2
+                .iter()
+                .any(|a| matches!(a, ThreatAction::QuarantineClient { .. })),
+            "unverified UDP/53 queries alone must never auto-quarantine a LAN client"
+        );
+        // Once a verified kernel signal arrives (score already >= 80), Bridge Mode auto-quarantines.
+        let acts3 = mon.step(
+            t(210),
+            ThreatInput::Kernel {
+                signal: EdgeKernelSignal::ThreatIpHit,
+                src: client,
+                dst: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+                dst_port: 443,
+            },
+        );
+        assert!(acts3.iter().any(|a| matches!(
             a,
             ThreatAction::QuarantineClient {
                 ip,
-                reason: ThreatKind::C2Domain,
+                reason: ThreatKind::ThreatIpHit,
                 ..
             } if *ip == Ipv4Addr::new(192, 168, 50, 42)
         )));
+    }
+
+    #[test]
+    fn hard_caps_clients_at_512_protects_scope_and_never_tempblocks_on_egress_drop() {
+        let lan_cidr = IpNet::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 16).unwrap();
+        let gw = Ipv4Addr::new(10, 0, 0, 1);
+        let admin = IpNet::from(Ipv4Addr::new(10, 0, 0, 10));
+        let protected_coord = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let mut mon = ThreatMonitor::new(ThreatMonitorConfig {
+            lan_cidr: Some(lan_cidr),
+            lan_gw_ip: Some(gw),
+            admin_v4: vec![admin],
+            protected_destinations: vec![protected_coord],
+            ..Default::default()
+        });
+
+        // Out-of-LAN, gateway, and admin IPs are ignored for profiling and quarantine.
+        for ignored in [
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
+            IpAddr::V4(gw),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
+        ] {
+            for i in 0..3_u64 {
+                let acts = mon.step(
+                    t(i),
+                    ThreatInput::Kernel {
+                        signal: EdgeKernelSignal::ThreatIpHit,
+                        src: ignored,
+                        dst: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+                        dst_port: 443,
+                    },
+                );
+                assert!(
+                    acts.is_empty(),
+                    "ignored client {ignored} must produce no actions: {acts:?}"
+                );
+            }
+        }
+        assert_eq!(mon.client_count(), 0);
+
+        // Fill all 512 slots with actively quarantined clients; further clients MUST NOT grow the map.
+        for idx in 0..600_u16 {
+            let ip = Ipv4Addr::new(
+                10,
+                0,
+                u8::try_from((idx / 250) + 1).unwrap(),
+                u8::try_from((idx % 250) + 1).unwrap(),
+            );
+            let _ = mon.manual_quarantine(t(100), ip, Duration::from_hours(1), "test");
+        }
+        assert_eq!(mon.client_count(), MAX_CLIENT_PROFILES);
+
+        // NatDownstream: EgressDrop NEVER emits TempBlockDestination, and protected Coordinator IP
+        // NEVER gets TempBlockDestination even on ThreatIpHit.
+        let mut nat_mon = ThreatMonitor::new(ThreatMonitorConfig {
+            lan_topology: LanTopology::NatDownstream,
+            protected_destinations: vec![protected_coord],
+            ..Default::default()
+        });
+        let nat_ip = IpAddr::V4(Ipv4Addr::new(172, 16, 87, 2));
+        for i in 0..10_u64 {
+            let acts = nat_mon.step(
+                t(i),
+                ThreatInput::Kernel {
+                    signal: EdgeKernelSignal::EgressDrop,
+                    src: nat_ip,
+                    dst: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)),
+                    dst_port: 445,
+                },
+            );
+            assert!(
+                !acts
+                    .iter()
+                    .any(|a| matches!(a, ThreatAction::TempBlockDestination { .. })),
+                "EgressDrop must never emit TempBlockDestination: {acts:?}"
+            );
+        }
+        let mut nat_mon2 = ThreatMonitor::new(ThreatMonitorConfig {
+            lan_topology: LanTopology::NatDownstream,
+            protected_destinations: vec![protected_coord],
+            ..Default::default()
+        });
+        for i in 0..3_u64 {
+            let acts = nat_mon2.step(
+                t(i),
+                ThreatInput::Kernel {
+                    signal: EdgeKernelSignal::ThreatIpHit,
+                    src: nat_ip,
+                    dst: protected_coord,
+                    dst_port: 443,
+                },
+            );
+            assert!(
+                !acts
+                    .iter()
+                    .any(|a| matches!(a, ThreatAction::TempBlockDestination { .. })),
+                "protected infrastructure IP must never be TempBlockDestination'd: {acts:?}"
+            );
+        }
     }
 
     #[test]

@@ -183,6 +183,33 @@ impl Default for DefenseFilterConfig {
     }
 }
 
+/// Active Home Edge Shield LAN forwarding parameters for `table inet hopak` (`HOST-02`).
+///
+/// When Home Edge Shield is active (`EdgeMode::Enforce` or `EdgeMode::Monitor`), LAN packets routed
+/// into `hpk0` (via `table 87` toward a Hopak `Roles::EXIT` peer) must pass `table inet hopak`'s
+/// `forward` chain after `table inet hopak-edge` accepts them. Passing `None` emits the exact
+/// non-edge `inet hopak` table byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeForwardConfig {
+    /// Home LAN interface name (e.g., `eth1`).
+    pub lan_if: IfName,
+    /// Whether LAN clients are permitted to initiate connections to Hopak mesh prefixes (`mesh4` / `ula`).
+    pub allow_lan_to_mesh: bool,
+    /// Whether IPv6 exit tunneling (`Ipv6Mode::Tunnel`) is enabled for LAN clients.
+    pub tunnel_ipv6: bool,
+}
+
+/// Whether `netmap` forwards internet exit traffic for either spoke exits (`Netmap::exits`) or
+/// mesh member exits (`Netmap::member_exits`, `Roles::EXIT`).
+///
+/// Used consistently across host plumbing (`@exit_blocked_v4`, uplink IPv4 forwarding flags, and
+/// `table inet hopak-exit`) so pure `Roles::EXIT` nodes receive identical SSRF and return-path
+/// protection as spoke gateways (`HOST-01`).
+#[inline]
+pub fn netmap_has_any_exits(netmap: &Netmap) -> bool {
+    !netmap.exits().is_empty() || !netmap.member_exits().is_empty()
+}
+
 impl Default for FilterParams {
     /// The defaults of the record and parameter fields, which the outline of DESIGN.md section 8.3 shows.
     fn default() -> Self {
@@ -269,6 +296,18 @@ impl HostState {
         params: FilterParams,
         defense: Option<&DefenseFilterConfig>,
     ) -> Self {
+        Self::from_netmap_with_options(netmap, params, defense, None)
+    }
+
+    /// As [`Self::from_netmap_with_defense`], with optional active Home Edge Shield LAN-to-`hpk0`
+    /// forwarding parameters (`HOST-02`). Passing `edge = None` emits the exact non-edge `inet hopak`
+    /// table byte-for-byte.
+    pub fn from_netmap_with_options(
+        netmap: &Netmap,
+        params: FilterParams,
+        defense: Option<&DefenseFilterConfig>,
+        edge: Option<&EdgeForwardConfig>,
+    ) -> Self {
         let links = [Some(netmap.mesh()), netmap.gateway()]
             .into_iter()
             .flatten()
@@ -281,9 +320,9 @@ impl HostState {
             links,
             routes: netmap.routes().to_vec(),
             bootstrap_route: None,
-            filter: render(netmap, params, defense, &[]),
+            filter: render(netmap, params, defense, &[], edge),
             forwarding: ForwardFlag::wanted_by(netmap),
-            exits: !netmap.exits().is_empty(),
+            exits: netmap_has_any_exits(netmap),
             uplinks: Vec::new(),
             uplinks_unknown: false,
             exit_blocked: Vec::new(),

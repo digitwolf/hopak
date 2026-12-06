@@ -223,7 +223,7 @@ fn the_exit_table_drops_ipv4_entering_an_owned_uplink_unless_it_leaves_through_h
             "table inet hopak-exit {\n",
             "\tchain forward {\n",
             "\t\ttype filter hook forward priority filter - 10; policy accept;\n",
-            "\t\tmeta nfproto ipv4 iifname \"up0\" oifname != { \"hpk-gw0\", \"up0\" } drop\n",
+            "\t\tmeta nfproto ipv4 iifname \"up0\" oifname != { \"hpk-gw0\", \"hpk0\", \"up0\" } drop\n",
             "\t}\n",
             "}\n",
         )
@@ -231,13 +231,14 @@ fn the_exit_table_drops_ipv4_entering_an_owned_uplink_unless_it_leaves_through_h
     // A bridge uplink: frames bridged between its ports enter and leave by the bridge, and pass.
     let bridge: BTreeSet<IfName> = names(&["br0"]).into_iter().collect();
     assert!(
-        exit_table_text(&bridge)
-            .contains("\t\tmeta nfproto ipv4 iifname \"br0\" oifname != { \"br0\", \"hpk-gw0\" } drop\n"),
+        exit_table_text(&bridge).contains(
+            "\t\tmeta nfproto ipv4 iifname \"br0\" oifname != { \"br0\", \"hpk-gw0\", \"hpk0\" } drop\n"
+        ),
         "{}",
         exit_table_text(&bridge)
     );
     // Several: one rule each, in rising order whatever order they came in, so that what enters one uplink
-    // and leaves by another is still dropped. Each pair is in the order of its bytes, as `nft list` prints
+    // and leaves by another is still dropped. Each set is in the order of its bytes, as `nft list` prints
     // a set of names.
     let several: BTreeSet<IfName> = names(&["wlan0", "up0", "eth0.100"]).into_iter().collect();
     let text = exit_table_text(&several);
@@ -245,9 +246,9 @@ fn the_exit_table_drops_ipv4_entering_an_owned_uplink_unless_it_leaves_through_h
     assert_eq!(
         rules,
         [
-            "\t\tmeta nfproto ipv4 iifname \"eth0.100\" oifname != { \"eth0.100\", \"hpk-gw0\" } drop",
-            "\t\tmeta nfproto ipv4 iifname \"up0\" oifname != { \"hpk-gw0\", \"up0\" } drop",
-            "\t\tmeta nfproto ipv4 iifname \"wlan0\" oifname != { \"hpk-gw0\", \"wlan0\" } drop",
+            "\t\tmeta nfproto ipv4 iifname \"eth0.100\" oifname != { \"eth0.100\", \"hpk-gw0\", \"hpk0\" } drop",
+            "\t\tmeta nfproto ipv4 iifname \"up0\" oifname != { \"hpk-gw0\", \"hpk0\", \"up0\" } drop",
+            "\t\tmeta nfproto ipv4 iifname \"wlan0\" oifname != { \"hpk-gw0\", \"hpk0\", \"wlan0\" } drop",
         ],
         "{text}"
     );

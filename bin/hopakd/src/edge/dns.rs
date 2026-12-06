@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 
 use hopak_core::IpNet;
 use hopak_core::edge_dns::{
-    CategoryBits, DnsVerdict, DomainFilter, InspectContext, MAX_DNS_PACKET_LEN, ResponseInspection,
-    SinkholeMode, build_sinkhole_reply, inspect_upstream_response, parse_query,
+    CategoryBits, DnsVerdict, DomainFilter, ExpectedResponse, InspectContext, MAX_DNS_PACKET_LEN, QCLASS_IN,
+    ResponseInspection, SinkholeMode, build_sinkhole_reply, inspect_upstream_response, is_truncated_response,
+    packet_txid, parse_query,
 };
 use hopak_core::threat::ThreatInput;
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
@@ -26,6 +28,9 @@ pub const MAX_EDGE_DNS_CACHE: usize = 8192;
 /// Bounds socket descriptors and Tokio task count under a compromised-LAN DNS flood while leaving ample
 /// headroom for normal home Wi-Fi bursts.
 pub const MAX_INFLIGHT_DNS_QUERIES: usize = 128;
+
+/// Maximum mismatched UDP datagrams ignored on one connected upstream socket before giving up.
+const MAX_SPOOFED_UDP_DROPS: usize = 8;
 
 /// Upstream DNS query timeout (`2 s`). Long enough for tunneled high-RTT exits, short enough for client retry.
 const UPSTREAM_DNS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -220,6 +225,9 @@ async fn handle_one_query(
     let Ok(info) = parse_query(query) else {
         return;
     };
+    if info.qclass != QCLASS_IN {
+        return;
+    }
     let filter = shared.current_filter();
     let paused = shared.paused_privacy.load(Ordering::Relaxed);
     let enforce = shared.enforce_dns.load(Ordering::Relaxed);
@@ -255,7 +263,7 @@ async fn handle_one_query(
     }
 
     let use_mark = shared.use_exit_mark.load(Ordering::Relaxed);
-    let Some(resp) = forward_udp_upstream(query, &cfg.upstreams, use_mark).await else {
+    let Some((mut resp, upstream_txid)) = forward_udp_upstream(query, &cfg.upstreams, use_mark).await else {
         return;
     };
 
@@ -267,7 +275,12 @@ async fn handle_one_query(
         mesh6_ula: cfg.mesh6_ula,
         rebind_allow_suffixes: &cfg.rebind_allow,
     };
-    let Ok(inspection) = inspect_upstream_response(&resp, &info.qname, &ctx) else {
+    let expected = ExpectedResponse {
+        txid: upstream_txid,
+        qname: &info.qname,
+        qtype: info.qtype,
+    };
+    let Ok(inspection) = inspect_upstream_response(&resp, expected, &ctx) else {
         return;
     };
 
@@ -280,6 +293,10 @@ async fn handle_one_query(
 
     match inspection {
         ResponseInspection::Clean { .. } => {
+            // Restore the LAN client's original TXID only after upstream TXID + question verification.
+            if let Some(slot) = resp.get_mut(0..2) {
+                slot.copy_from_slice(&info.id.to_be_bytes());
+            }
             shared.cache_put(&info.qname, info.qtype, &resp);
             let _ignored = sock.send_to(&resp, peer).await;
         }
@@ -296,14 +313,25 @@ async fn handle_one_query(
     }
 }
 
+/// Forwards `query` to the configured upstream resolvers with a fresh CSPRNG 16-bit TXID on a
+/// connected UDP socket (`CORE-02`), falling back to DNS-over-TCP when `TC == 1`.
 async fn forward_udp_upstream(
     query: &[u8],
     upstreams: &[SocketAddr],
     _use_exit_mark: bool,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, u16)> {
     // Outbound exit-tunnel routing (`EDGE_DNS_MARK = 0x0088_0000`) is applied atomically in kernel
     // `table inet hopak-edge` (`chain edge_dns_output` via `@edge_dns_via_exit`) so `hopakd` stays
     // 100% `#![forbid(unsafe_code)]` with zero extra socket-option crates.
+    let mut id_bytes = [0_u8; 2];
+    if getrandom::fill(&mut id_bytes).is_err() {
+        return None;
+    }
+    let upstream_txid = u16::from_be_bytes(id_bytes);
+    let mut outbound = query.to_vec();
+    let id_slot = outbound.get_mut(0..2)?;
+    id_slot.copy_from_slice(&id_bytes);
+
     for &upstream in upstreams {
         let bind_addr: SocketAddr = match upstream.ip() {
             IpAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -312,14 +340,188 @@ async fn forward_udp_upstream(
         let Ok(sock) = UdpSocket::bind(bind_addr).await else {
             continue;
         };
-        if sock.send_to(query, upstream).await.is_err() {
+        // Connect the UDP socket to `upstream` so the kernel rejects datagrams from any other IP/port.
+        if sock.connect(upstream).await.is_err() {
             continue;
         }
+        if sock.send(&outbound).await.is_err() {
+            continue;
+        }
+        let deadline = tokio::time::Instant::now() + UPSTREAM_DNS_TIMEOUT;
         let mut resp = vec![0_u8; MAX_DNS_PACKET_LEN];
-        if let Ok(Ok(len)) = tokio::time::timeout(UPSTREAM_DNS_TIMEOUT, sock.recv(&mut resp)).await {
+        let mut bogus_count: usize = 0;
+        loop {
+            let Ok(recv_res) = tokio::time::timeout_at(deadline, sock.recv(&mut resp)).await else {
+                break;
+            };
+            let Ok(len) = recv_res else {
+                break;
+            };
+            let Some(pkt) = resp.get(..len) else {
+                break;
+            };
+            if packet_txid(pkt) != Some(upstream_txid) {
+                bogus_count = bogus_count.saturating_add(1);
+                if bogus_count >= MAX_SPOOFED_UDP_DROPS {
+                    break;
+                }
+                continue;
+            }
+            if is_truncated_response(pkt) {
+                if let Some(tcp_resp) =
+                    forward_tcp_upstream(upstream, &outbound, upstream_txid, deadline).await
+                {
+                    return Some((tcp_resp, upstream_txid));
+                }
+                break;
+            }
             resp.truncate(len);
-            return Some(resp);
+            return Some((resp, upstream_txid));
         }
     }
     None
+}
+
+async fn forward_tcp_upstream(
+    upstream: SocketAddr,
+    outbound: &[u8],
+    expected_txid: u16,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>> {
+    let query_len = u16::try_from(outbound.len()).ok()?;
+    let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(upstream))
+        .await
+        .ok()?
+        .ok()?;
+    let mut framed = Vec::with_capacity(outbound.len().saturating_add(2));
+    framed.extend_from_slice(&query_len.to_be_bytes());
+    framed.extend_from_slice(outbound);
+    tokio::time::timeout_at(deadline, stream.write_all(&framed))
+        .await
+        .ok()?
+        .ok()?;
+
+    let mut len_buf = [0_u8; 2];
+    tokio::time::timeout_at(deadline, stream.read_exact(&mut len_buf))
+        .await
+        .ok()?
+        .ok()?;
+    let resp_len = usize::from(u16::from_be_bytes(len_buf));
+    if !(12..=MAX_DNS_PACKET_LEN).contains(&resp_len) {
+        return None;
+    }
+    let mut resp = vec![0_u8; resp_len];
+    tokio::time::timeout_at(deadline, stream.read_exact(&mut resp))
+        .await
+        .ok()?
+        .ok()?;
+    if packet_txid(&resp) != Some(expected_txid) || is_truncated_response(&resp) {
+        return None;
+    }
+    Some(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use hopak_core::edge_dns::{DomainFilterBuilder, QTYPE_A};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn build_query(txid: u16, label: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&txid.to_be_bytes());
+        p.extend_from_slice(&0x0100_u16.to_be_bytes());
+        p.extend_from_slice(&1_u16.to_be_bytes());
+        p.extend_from_slice(&[0; 6]);
+        p.push(u8::try_from(label.len()).unwrap());
+        p.extend_from_slice(label);
+        p.extend_from_slice(b"\x07example\x00");
+        p.extend_from_slice(&QTYPE_A.to_be_bytes());
+        p.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        p
+    }
+
+    fn build_a_response(query: &[u8], txid: u16, tc: bool, ip: Ipv4Addr) -> Vec<u8> {
+        let mut resp = query.to_vec();
+        resp[0..2].copy_from_slice(&txid.to_be_bytes());
+        resp[2] = if tc { 0x83 } else { 0x81 };
+        resp[3] = 0x80;
+        resp[7] = 1;
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&QTYPE_A.to_be_bytes());
+        resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&60_u32.to_be_bytes());
+        resp.extend_from_slice(&4_u16.to_be_bytes());
+        resp.extend_from_slice(&ip.octets());
+        resp
+    }
+
+    #[tokio::test]
+    async fn upstream_forwarder_ignores_wrong_txid_and_falls_back_to_tcp_on_tc() {
+        let udp_srv = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = udp_srv.local_addr().unwrap();
+        let tcp_srv = TcpListener::bind(addr).await.unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            let (n, peer) = udp_srv.recv_from(&mut buf).await.unwrap();
+            let q = &buf[..n];
+            let upstream_txid = u16::from_be_bytes([q[0], q[1]]);
+            // First send a spoofed reply with the wrong TXID: forwarder must ignore it!
+            let bad = build_a_response(
+                q,
+                upstream_txid.wrapping_add(1),
+                false,
+                Ipv4Addr::new(198, 51, 100, 1),
+            );
+            udp_srv.send_to(&bad, peer).await.unwrap();
+            // Next send a truncated (TC=1) reply with the right TXID: forwarder must retry over TCP!
+            let tc = build_a_response(q, upstream_txid, true, Ipv4Addr::new(198, 51, 100, 2));
+            udp_srv.send_to(&tc, peer).await.unwrap();
+
+            let (mut stream, _) = tcp_srv.accept().await.unwrap();
+            let mut lbuf = [0_u8; 2];
+            stream.read_exact(&mut lbuf).await.unwrap();
+            let qlen = usize::from(u16::from_be_bytes(lbuf));
+            let mut tq = vec![0_u8; qlen];
+            stream.read_exact(&mut tq).await.unwrap();
+            let tcp_txid = u16::from_be_bytes([tq[0], tq[1]]);
+            assert_eq!(tcp_txid, upstream_txid);
+            let good = build_a_response(&tq, tcp_txid, false, Ipv4Addr::new(198, 51, 100, 3));
+            let mut framed = u16::try_from(good.len()).unwrap().to_be_bytes().to_vec();
+            framed.extend_from_slice(&good);
+            stream.write_all(&framed).await.unwrap();
+        });
+
+        let client_query = build_query(0x1234, b"www");
+        let (resp, upstream_txid) = forward_udp_upstream(&client_query, &[addr], false).await.unwrap();
+        srv_task.await.unwrap();
+
+        let filter = DomainFilterBuilder::new().build();
+        let ctx = InspectContext {
+            filter: &filter,
+            enabled_mask: CategoryBits::NONE,
+            paused_privacy: false,
+            mesh4: IpNet::new(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 0)), 24).unwrap(),
+            mesh6_ula: IpNet::new(IpAddr::V6("fd5e:1c2b:3a49::".parse().unwrap()), 48).unwrap(),
+            rebind_allow_suffixes: &[],
+        };
+        let insp = inspect_upstream_response(
+            &resp,
+            ExpectedResponse {
+                txid: upstream_txid,
+                qname: "www.example",
+                qtype: QTYPE_A,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(insp, ResponseInspection::Clean { rcode: 0, answers: 1 });
+        assert_eq!(&resp[resp.len() - 4..], &[198, 51, 100, 3]);
+    }
 }
