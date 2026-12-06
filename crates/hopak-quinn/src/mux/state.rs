@@ -553,6 +553,7 @@ impl PeerMuxState {
             }
             peer.tcp_session = None;
             peer.carrier = PeerCarrier::Udp;
+            peer.saw_udp_rx_since_poll = false;
         }
 
         let dest = if is_long_header {
@@ -700,6 +701,7 @@ impl PeerMuxState {
         {
             peer.tcp_session = None;
             peer.carrier = PeerCarrier::Udp;
+            peer.saw_udp_rx_since_poll = false;
             peer.tcp_next_dial_at = Some(now + Duration::from_secs(1));
         }
     }
@@ -1166,10 +1168,10 @@ impl PeerMuxState {
             peer.tcp_replay.promote_pending();
             let handshake_src = peer.pending_handshake.take();
             let roam_src = peer.pending_roam.take().map(|(addr, _)| addr);
+            peer.saw_udp_rx_since_poll = false;
+            peer.last_confirmed_udp_rx_frames = rx_frames;
             if peer.carrier == PeerCarrier::Udp {
                 peer.udp_unanswered_since = None;
-                peer.saw_udp_rx_since_poll = false;
-                peer.last_confirmed_udp_rx_frames = rx_frames;
             } else if let Some((recovery_addr, _)) = peer.pending_udp_recovery.take()
                 && tcp_mode != TcpFallbackMode::Force
                 && rx_frames > 0

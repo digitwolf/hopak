@@ -313,7 +313,10 @@ impl AgentFiles {
     /// those that are absent from the operating system's random source, the anchor or the join file,
     /// the cache and the spoke keys.
     pub fn load(dir: StateDir) -> Result<Self, AgentError> {
+        #[cfg(feature = "backend-quinn")]
         let mut files = Self::load_with(dir, &Random::system())?;
+        #[cfg(not(feature = "backend-quinn"))]
+        let files = Self::load_with(dir, &Random::system())?;
         #[cfg(feature = "backend-quinn")]
         if files.quic_seed.is_none() {
             let (seed, created) = load_or_create_quic_seed(&files.dir, &Random::system())?;
@@ -1048,7 +1051,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// Computes this node's `ML-DSA` SPKI commitment (`None` when `backend-quinn` is not compiled in).
     #[cfg(not(feature = "backend-quinn"))]
-    pub(super) fn local_quic_spki_commit(&mut self, _wg_pub: WgPublicKey) -> Option<QuicSpkiCommit> {
+    pub(super) const fn local_quic_spki_commit(&mut self, _wg_pub: WgPublicKey) -> Option<QuicSpkiCommit> {
+        let _ = self;
         None
     }
 

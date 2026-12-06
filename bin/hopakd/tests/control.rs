@@ -147,6 +147,21 @@ fn box_record_aged(local: &[&str], age_s: u64) -> Signed<NodeRecord> {
 /// `cap`.
 fn box_record_of(local: &[&str], age_s: u64, cap: u32) -> Signed<NodeRecord> {
     let issued = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - age_s;
+    #[cfg(feature = "backend-quinn")]
+    let quic_spki_commit = if cap >= 4 {
+        let seed = hopak_quinn::QuicIdentitySeed::from_bytes(&[0xD3; 32]);
+        let spki = hopak_quinn::derive_participant_spki_from_seed(
+            &seed,
+            box_mesh_key().public_key(),
+            hopak_core::PqSig::MlDsa87,
+        )
+        .unwrap();
+        hopak_quinn::QuicSpkiCommit::compute(&spki).as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "backend-quinn"))]
+    let quic_spki_commit = Vec::new();
     let message = wire::NodeRecord {
         mesh_id: mesh().into(),
         node_id: BOX.into(),
@@ -160,6 +175,7 @@ fn box_record_of(local: &[&str], age_s: u64, cap: u32) -> Signed<NodeRecord> {
         issued_at: issued,
         not_after: issued + 90 * 86_400,
         key_issued_at: if cap >= 4 { issued } else { 0 },
+        quic_spki_commit,
         ..wire::NodeRecord::default()
     };
     box_identity().sign(&NodeRecord::from_payload(encode_payload(&message).unwrap()).unwrap())
@@ -184,6 +200,7 @@ fn joined_box_with(dir: &Path, batch: Option<Batch>) -> AgentFiles {
     fs::write(state.identity_key(), [0xB3; 32]).unwrap();
     fs::write(state.mesh_key(), [0xC3; 32]).unwrap();
     fs::write(state.gateway_key(), [0xC4; 32]).unwrap();
+    fs::write(state.quic_key(), [0xD3; 32]).unwrap();
     let anchor = LocalAnchor {
         mesh: mesh(),
         node: node(BOX),
