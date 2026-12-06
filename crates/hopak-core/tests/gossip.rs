@@ -21,7 +21,7 @@ use hopak_core::gossip::{
 };
 use hopak_proto::inband::InBand;
 use hopak_proto::signed::encode_payload;
-use hopak_proto::{NodeId, RevocationList, RosterHash, Serial, WallTime, wire};
+use hopak_proto::{CrlNumber, NodeId, RevocationList, RosterHash, Serial, WallTime, wire};
 use hopak_trust::{TrustState, roster_hash};
 use proptest::prelude::*;
 
@@ -69,6 +69,7 @@ fn datagram(head: RosterHead) -> InBand {
         serial: head.serial,
         roster_hash: head.hash,
         fresh_time: WallTime::from(0),
+        crl_number: CrlNumber::from(0),
     }
 }
 
@@ -279,6 +280,7 @@ fn the_nodes_serial_with_a_hash_it_does_not_hold_starts_a_sync_and_an_equal_head
         serial: Serial::from(2),
         roster_hash: RosterHash::from_bytes([0xAB; 32]),
         fresh_time: WallTime::from(0),
+        crl_number: CrlNumber::from(0),
     };
     let out = gossip.step(
         s(1),
@@ -413,6 +415,7 @@ fn a_peer_that_claims_a_new_serial_every_second_causes_six_syncs_in_ten_minutes_
             serial: Serial::from(1 + second),
             roster_hash: RosterHash::from_bytes([0x11; 32]),
             fresh_time: WallTime::from(0),
+            crl_number: CrlNumber::from(0),
         };
         let out = gossip.step(
             s(second),
@@ -471,6 +474,7 @@ fn taken_back(state: &TrustState, mid: &InBand) -> (Vec<u64>, u32) {
         serial: Serial::from(99),
         roster_hash: RosterHash::from_bytes([0x11; 32]),
         fresh_time: WallTime::from(0),
+        crl_number: CrlNumber::from(0),
     };
     let mut started = Vec::new();
     let mut ends_at = None;
@@ -701,10 +705,12 @@ fn the_head_carries_the_newest_statement_about_the_roster_in_force() {
         fresh_time,
         serial,
         roster_hash,
+        crl_number,
     }) = head(&state)
     else {
         panic!("a head");
     };
+    assert_eq!(crl_number, CrlNumber::from(0));
     assert_eq!((serial, roster_hash), (Serial::from(1), head_at(1).hash));
     assert_eq!(fresh_time, WallTime::from(T0 + 300));
     // Without a statement, the epoch.
@@ -782,6 +788,7 @@ proptest! {
                             head_at(serial.max(1)).hash
                         },
                         fresh_time: WallTime::from(0),
+                        crl_number: CrlNumber::from(0),
                     };
                     gossip.step(now, GossipIn::InBand { from: node(from), msg: &msg }, &state)
                 }
@@ -941,4 +948,90 @@ fn equivocation_rival_rosters_and_standalone_crl_propagate_via_gossip() {
         [],
         "completed CRL push must not loop"
     );
+}
+
+#[test]
+fn inband_head_advertises_crl_number_and_triggers_sync_on_mismatch() {
+    let mut state_a = state_at(2);
+    let mut state_b = state_at(2);
+
+    // Apply CRL #3 on node A without advancing the roster serial.
+    let raw_crl = wire::RevocationList {
+        format: RevocationList::FORMAT,
+        mesh_id: mesh().into(),
+        crl_number: 3,
+        issued_at: T0 + 20,
+        next_update: T0 + 30 * 86_400,
+        entries: Vec::new(),
+    };
+    let crl = RevocationList::from_payload(encode_payload(&raw_crl).expect("encode crl")).expect("valid crl");
+    state_a
+        .apply_crl(common::authority().sign_crl(&crl))
+        .expect("apply crl on A");
+
+    // Node A's advertised Head carries crl_number == 3.
+    let head_a = head(&state_a).expect("head on A");
+    assert!(
+        matches!(head_a, InBand::Head { crl_number, .. } if crl_number == CrlNumber::from(3)),
+        "head must carry active CRL number: {head_a:?}"
+    );
+
+    // Node B holds the exact same roster serial & hash, but no CRL (0): receiving A's Head must trigger Sync.
+    let mut gossip_b = Gossip::new();
+    let _ = gossip_b.step(s(0), GossipIn::Peers(&views(&[HUB], true)), &state_b);
+    let out = gossip_b.step(
+        s(1),
+        GossipIn::InBand {
+            from: node(HUB),
+            msg: &head_a,
+        },
+        &state_b,
+    );
+    assert_eq!(
+        syncs(&out),
+        [node(HUB)],
+        "differing non-zero crl_number on same roster must trigger sync"
+    );
+
+    // Once B applies CRL #3 and sync ends, failures stay 0 and no repeat sync triggers.
+    state_b
+        .apply_crl(common::authority().sign_crl(&crl))
+        .expect("apply crl on B");
+    let _ = gossip_b.step(s(2), GossipIn::StateChanged, &state_b);
+    let _ = gossip_b.step(
+        s(2),
+        GossipIn::SyncEnded {
+            peer: node(HUB),
+            opened: true,
+        },
+        &state_b,
+    );
+    assert_eq!(gossip_b.peer(node(HUB)).unwrap().failures(), 0);
+    assert_eq!(syncs(&gossip_b.step(s(30), GossipIn::Tick, &state_b)), []);
+
+    // A lying peer advertising bogus crl_number 999 without delivering it backs off exponentially.
+    let bogus = InBand::Head {
+        serial: Serial::from(2),
+        roster_hash: head_at(2).hash,
+        fresh_time: WallTime::from(0),
+        crl_number: CrlNumber::from(999),
+    };
+    let out = gossip_b.step(
+        s(31),
+        GossipIn::InBand {
+            from: node(HUB),
+            msg: &bogus,
+        },
+        &state_b,
+    );
+    assert_eq!(syncs(&out), [node(HUB)]);
+    let _ = gossip_b.step(
+        s(32),
+        GossipIn::SyncEnded {
+            peer: node(HUB),
+            opened: true,
+        },
+        &state_b,
+    );
+    assert_eq!(gossip_b.peer(node(HUB)).unwrap().failures(), 1);
 }

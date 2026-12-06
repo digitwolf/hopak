@@ -73,6 +73,18 @@ impl fmt::Debug for QuicSpkiCommit {
     }
 }
 
+impl From<hopak_proto::QuicSpkiCommit> for QuicSpkiCommit {
+    fn from(commit: hopak_proto::QuicSpkiCommit) -> Self {
+        Self(*commit.as_bytes())
+    }
+}
+
+impl From<QuicSpkiCommit> for hopak_proto::QuicSpkiCommit {
+    fn from(commit: QuicSpkiCommit) -> Self {
+        Self::from_bytes(*commit.as_bytes())
+    }
+}
+
 /// Secret 32-byte seed of an offline Owner Root CA (`ML-DSA`).
 ///
 /// Wipes itself on drop and never formats its secret bytes in `Debug`.

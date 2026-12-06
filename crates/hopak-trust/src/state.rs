@@ -781,18 +781,27 @@ impl TrustState {
     }
 
     /// Applies the objects of one `Update`: the rosters in their order, then the node records, then the
-    /// freshness statements.
+    /// freshness statements, then any mesh CRLs.
     ///
     /// The order is the rule of DESIGN.md section 3.2 for a roster that raises a member's
     /// `min_record_seq`: it arrives with the member's new record, the roster is applied first, and the
     /// netmap is built once, after the batch, so the node is never seen without a record. An object that
     /// is refused does not stop the ones after it.
     pub fn apply_batch(&mut self, batch: Batch) -> BatchReport {
-        self.apply_batch_in(batch, Mode::Live)
+        self.apply_batch_in(batch, None, Mode::Live)
+    }
+
+    /// Like [`Self::apply_batch`], while also rejecting witness freshness statements stamped further than
+    /// [`crate::MAX_FRESHNESS_FUTURE_SKEW_SECS`] ahead of `now`.
+    ///
+    /// Live callers that hold a wall clock (coordinator and daemons) should prefer this method so a
+    /// compromised witness cannot poison its statement slot with a far-future timestamp.
+    pub fn apply_batch_at(&mut self, batch: Batch, now: WallTime) -> BatchReport {
+        self.apply_batch_in(batch, Some(now), Mode::Live)
     }
 
     /// [`Self::apply_batch`], in a mode.
-    fn apply_batch_in(&mut self, batch: Batch, mode: Mode) -> BatchReport {
+    fn apply_batch_in(&mut self, batch: Batch, now: Option<WallTime>, mode: Mode) -> BatchReport {
         let rosters = batch.rosters.into_iter().map(|wire| {
             let signed = Signed::from_wire(wire).map_err(|source| RosterRejection::NotVerified { source })?;
             self.apply_roster_in(signed, mode)
@@ -806,7 +815,7 @@ impl TrustState {
         let freshness = batch.freshness.into_iter().map(|wire| {
             let signed =
                 Signed::from_wire(wire).map_err(|source| FreshnessRejection::NotVerified { source })?;
-            self.apply_freshness_in(signed, None, mode)
+            self.apply_freshness_in(signed, now, mode)
         });
         let freshness = freshness.collect();
         let crls = batch.crls.into_iter().map(|wire| {
@@ -859,7 +868,7 @@ impl TrustState {
     /// in force, as it was saved, if every roster of the serial lists its node with the key that signed it.
     pub fn restore(mesh: MeshId, anchor: Anchor, saved: Batch) -> (Self, BatchReport) {
         let mut state = Self::new(mesh, anchor);
-        let report = state.apply_batch_in(saved, Mode::Rebuild);
+        let report = state.apply_batch_in(saved, None, Mode::Rebuild);
         (state, report)
     }
 }

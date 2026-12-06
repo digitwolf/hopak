@@ -1622,6 +1622,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     async fn take_signed(&mut self, batch: Batch, origin: Origin, logged: usize) -> (Taken, Vec<Signer>) {
         let mut taken = Taken::default();
         let from = origin.source();
+        let now = self.wall();
         let Some(state) = self.state.as_mut() else {
             return (taken, Vec::new());
         };
@@ -1631,7 +1632,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         }
         let before = (state.serial(), state.hash());
         let started = Instant::now();
-        let report = state.apply_batch(batch);
+        let report = state.apply_batch_at(batch, now);
         self.metrics.since(Step::Take, started);
         let after = (state.serial(), state.hash());
         let mut refusals = logged;
@@ -1769,14 +1770,14 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let (Some(serial), Some(hash)) = (state.serial(), state.hash()) else {
             return false;
         };
-        let signed = match freshness::sign(&self.keys, anchor.mesh, serial, hash, now) {
+        let signed = match freshness::sign(&self.keys, anchor.mesh, serial, hash, state.crl_number(), now) {
             Ok(signed) => signed,
             Err(error) => {
                 tracing::error!(error = %chain(&error), "witness freshness statement not signed");
                 return false;
             }
         };
-        match state.apply_freshness(signed) {
+        match state.apply_freshness_at(signed, now) {
             Ok(applied) => {
                 if applied.is_changed() {
                     tracing::info!(
@@ -1869,7 +1870,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         } else {
             let adopted = held
                 .filter(|r| r.wg_key() == self.keys.mesh.public_key())
-                .and_then(NodeRecord::key_issued_at)
+                .map(NodeRecord::effective_key_issued_at)
                 .unwrap_or(now);
             self.mesh_key_issued_at = Some(adopted);
             let _ignored = store_mesh_key_issued_at(&self.dir, adopted);

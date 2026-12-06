@@ -109,6 +109,7 @@ pub(crate) fn roster_message_with_spoke(serial: u64) -> wire::Roster {
         not_after: T0 + 180 * 86_400,
         renewals: 0,
         exit: false,
+        quic_spki_commit: Vec::new(),
     }];
     message
 }

@@ -561,6 +561,7 @@ fn freshness_statements_propagate_in_initial_sync_reconciliation() {
         serial: roster.serial().into(),
         roster_hash: roster_hash(&roster).into(),
         time: T0 + 120,
+        crl_number: 0,
     };
     let stmt =
         FreshnessStmt::from_payload(encode_payload(&raw_stmt).expect("encode stmt")).expect("valid stmt");

@@ -71,11 +71,12 @@ pub fn open_quinn_engine(
     if let Some(id_seed) = options.identity_seed {
         backend = backend.with_identity_seed(id_seed);
     }
-    for (peer, commit) in options.peer_spki_pins {
-        backend.pin_peer_spki(peer, commit);
-    }
     let mut engine = MeshEngine::new(backend, config, me, keys, trust, seed, now)?;
     engine.attach_quinn_defense(quinn_fast_drop, defense_rx);
+    engine.sync_peer_spki_pins_from_trust();
+    for (peer, commit) in options.peer_spki_pins {
+        engine.pin_peer_spki(peer, commit);
+    }
     Ok(engine)
 }
 
@@ -128,11 +129,12 @@ pub fn open_quinn_in_memory_with_options(
     if let Some(id_seed) = options.identity_seed {
         backend = backend.with_identity_seed(id_seed);
     }
-    for (peer, commit) in options.peer_spki_pins {
-        backend.pin_peer_spki(peer, commit);
-    }
     let mut engine = MeshEngine::new(backend, config, me, keys, trust, seed, now)?;
     engine.attach_quinn_defense(quinn_fast_drop, defense_rx);
+    engine.sync_peer_spki_pins_from_trust();
+    for (peer, commit) in options.peer_spki_pins {
+        engine.pin_peer_spki(peer, commit);
+    }
     Ok((engine, tap))
 }
 
@@ -141,6 +143,29 @@ impl QuinnMeshEngine {
     /// active session that does not match (`CRYPTO-04`).
     pub fn pin_peer_spki(&mut self, peer: WgPublicKey, commit: QuicSpkiCommit) {
         self.backend_mut().pin_peer_spki(peer, commit);
+    }
+
+    /// Propagates verified `quic_spki_commit` pins from [`TrustState`] (`NodeRecord` and `Spoke`
+    /// entries) into the underlying [`QuinnBackend`] (`CRYPTO-02`), immediately evicting any active
+    /// session whose certificate does not match the updated commitment (`CRYPTO-04`).
+    pub fn sync_peer_spki_pins_from_trust(&mut self) {
+        let mut pins: Vec<(WgPublicKey, QuicSpkiCommit)> = self
+            .trust()
+            .records()
+            .filter_map(|verified| {
+                let record = verified.object();
+                let commit = record.quic_spki_commit()?;
+                Some((record.wg_key(), QuicSpkiCommit::from(commit)))
+            })
+            .collect();
+        pins.extend(self.trust().spokes().filter_map(|spoke| {
+            let commit = spoke.quic_spki_commit()?;
+            Some((spoke.wg_key(), QuicSpkiCommit::from(commit)))
+        }));
+        let backend = self.backend_mut();
+        for (peer, commit) in pins {
+            backend.pin_peer_spki(peer, commit);
+        }
     }
 
     /// Hot-reloads Owner-CA DER CRLs and immediately closes any revoked active sessions (`CRYPTO-04`).

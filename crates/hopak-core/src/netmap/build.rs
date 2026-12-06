@@ -89,6 +89,8 @@ struct Cached {
     /// The hash of the roster that was compiled. The compiler reads the roster's payload and nothing else,
     /// so the hash names its input.
     roster: RosterHash,
+    /// Whether equal-serial rival rosters disagreed on `policy_toml` when this entry was built.
+    contested_policy: bool,
     policy: Result<NetmapPolicy, NetmapError>,
 }
 
@@ -121,23 +123,37 @@ impl NetmapBuilder {
         let Some(own) = state.member(me).or_else(|| state.contested_host(me)) else {
             return Err(refusal(state, me, serial, wall_now));
         };
-        let policy = self.policy(roster, hash).as_ref().map_err(|error| *error)?;
+        let contested_policy = state.has_contested_policy();
+        let policy = self
+            .policy(roster, hash, contested_policy)
+            .as_ref()
+            .map_err(|error| *error)?;
         let mut build = Build::new(state, roster, own, wall_now);
         let netmap = build.netmap(psks, policy);
         let netmap = netmap.map_err(|source| NetmapError::Address { serial, source })?;
         Ok((netmap, build.soonest))
     }
 
-    /// The policy of `roster` for this node, compiled now unless it is the roster seen last.
-    fn policy(&mut self, roster: &Roster, hash: RosterHash) -> &Result<NetmapPolicy, NetmapError> {
+    /// The policy of `roster` for this node, compiled now unless it is the roster seen last with the same
+    /// contested-policy status.
+    fn policy(
+        &mut self,
+        roster: &Roster,
+        hash: RosterHash,
+        contested_policy: bool,
+    ) -> &Result<NetmapPolicy, NetmapError> {
         let me = self.me;
-        let stale = self.compiled.as_ref().is_none_or(|cached| cached.roster != hash);
+        let stale = self
+            .compiled
+            .as_ref()
+            .is_none_or(|cached| cached.roster != hash || cached.contested_policy != contested_policy);
         if stale {
             self.compiled = None;
         }
         let cached = self.compiled.get_or_insert_with(|| Cached {
             roster: hash,
-            policy: enforced(roster, me),
+            contested_policy,
+            policy: enforced(roster, me, contested_policy),
         });
         &cached.policy
     }
@@ -165,9 +181,20 @@ fn refusal(state: &TrustState, me: NodeId, serial: Serial, now: WallTime) -> Net
 }
 
 /// The policy node `me` enforces under `roster` (DESIGN.md section 8.2): the compiled text, or, when the
-/// text cannot be used, the text without a rule beside the reason.
-fn enforced(roster: &Roster, me: NodeId) -> Result<NetmapPolicy, NetmapError> {
+/// text cannot be used or equal-serial rival rosters disagree on `policy_toml`, the text without a rule
+/// (fail-closed) beside any compiler fault.
+fn enforced(roster: &Roster, me: NodeId, contested_policy: bool) -> Result<NetmapPolicy, NetmapError> {
     let serial = roster.serial();
+    if contested_policy {
+        return match Compiled::without_rules(roster, me) {
+            Ok(compiled) => Ok(NetmapPolicy {
+                compiled,
+                fault: None,
+            }),
+            Err(WithoutRulesError::NotAMember { node }) => Err(NetmapError::NotAMember { node, serial }),
+            Err(WithoutRulesError::Address(source)) => Err(NetmapError::Address { serial, source }),
+        };
+    }
     let fault = match compile(roster, me) {
         Ok(compiled) => {
             return Ok(NetmapPolicy {
@@ -179,7 +206,10 @@ fn enforced(roster: &Roster, me: NodeId) -> Result<NetmapPolicy, NetmapError> {
         Err(PolicyError::NotAMember { node }) => return Err(NetmapError::NotAMember { node, serial }),
         Err(PolicyError::Address(source)) => return Err(NetmapError::Address { serial, source }),
         Err(
-            fault @ (PolicyError::TooLong { .. } | PolicyError::Syntax { .. } | PolicyError::Invalid { .. }),
+            fault @ (PolicyError::TooLong { .. }
+            | PolicyError::Syntax { .. }
+            | PolicyError::Invalid { .. }
+            | PolicyError::TooComplex { .. }),
         ) => fault,
     };
     match Compiled::without_rules(roster, me) {
@@ -392,18 +422,27 @@ impl<'a> Build<'a> {
             if !policy.visible().contains(&node) {
                 continue;
             }
-            if access == Access::Full {
-                // The entry changes when the record expires, when its mesh key hits mandatory 360-day
-                // expiration, or when this node is cut down, whichever first makes the standing another one.
-                let lapses = [Some(record.not_after()), record.key_expires_at(), self.cut_from]
-                    .into_iter()
-                    .flatten();
-                let changes = lapses
-                    .filter(|time| *time > now && state.peer_standing(me, node, *time) != standing)
-                    .min();
-                if let Some(time) = changes {
-                    self.note(time);
-                }
+            // The entry changes when the record expires, when its mesh key enters the 90-day soft-rotation
+            // window (`key_rotation_due` flips `false -> true`), when its mesh key hits mandatory 360-day
+            // expiration, or when this node is cut down, whichever first changes the entry.
+            let lapses = [
+                Some(record.not_after()),
+                record.key_rotation_due_at(),
+                record.key_expires_at(),
+                self.cut_from,
+            ]
+            .into_iter()
+            .flatten();
+            let rot_now = record.is_key_rotation_due(now);
+            let changes = lapses
+                .filter(|time| {
+                    *time > now
+                        && (state.peer_standing(me, node, *time) != standing
+                            || record.is_key_rotation_due(*time) != rot_now)
+                })
+                .min();
+            if let Some(time) = changes {
+                self.note(time);
             }
             held.push(Held {
                 member,

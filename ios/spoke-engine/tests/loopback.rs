@@ -468,16 +468,52 @@ fn a_full_tunnel_carries_the_internet_both_ways_and_a_mesh_only_spoke_drops_it()
 
 #[cfg(feature = "backend-quinn")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end SelfIssued PQC handshake, roam, sleep, wake, and stop scenario"
+)]
 fn quinn_self_issued_cnsa2_handshake_data_roam_endpoint_sleep_wake_and_stop() {
+    use hopak_proto::WgPublicKey;
+    use hopak_quinn::{QuicIdentitySeed, QuicSpkiCommit, derive_participant_spki_from_seed};
+    use hopak_trust::WgSecretKey;
     use hpk_spoke::options::{CertMode, PqKem, PqSig};
     use hpk_spoke::{SpokeBackend, TunnelOptions};
 
     let (spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
-    let opts = TunnelOptions {
+    let hub_cfg = config::parse(&hub_text).unwrap();
+    let spoke_cfg_template = config::parse(&spoke_text.replace("ENDPOINT", "127.0.0.1:51822")).unwrap();
+    let hub_sk = WgSecretKey::from_bytes(hub_cfg.private_key().unwrap().expose());
+    let spoke_sk = WgSecretKey::from_bytes(spoke_cfg_template.private_key().unwrap().expose());
+    let hub_seed = Zeroizing::new([0x31_u8; 32]);
+    let spoke_seed = Zeroizing::new([0x32_u8; 32]);
+    let hub_spki = derive_participant_spki_from_seed(
+        &QuicIdentitySeed::from_bytes(&hub_seed),
+        WgPublicKey::from_bytes(*hub_sk.public_key().as_bytes()),
+        PqSig::MlDsa87,
+    )
+    .unwrap();
+    let spoke_spki = derive_participant_spki_from_seed(
+        &QuicIdentitySeed::from_bytes(&spoke_seed),
+        WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
+        PqSig::MlDsa87,
+    )
+    .unwrap();
+    let hub_opts = TunnelOptions {
         backend: SpokeBackend::Quinn,
         cert_mode: CertMode::SelfIssued,
         pq_kem: PqKem::MlKem1024,
         pq_sig: PqSig::MlDsa87,
+        quic_identity_seed: Some(hub_seed),
+        peer_spki_commit: Some(*QuicSpkiCommit::compute(&spoke_spki).as_bytes()),
+        ..TunnelOptions::default()
+    };
+    let spoke_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::SelfIssued,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        quic_identity_seed: Some(spoke_seed),
+        peer_spki_commit: Some(*QuicSpkiCommit::compute(&hub_spki).as_bytes()),
         ..TunnelOptions::default()
     };
 
@@ -485,12 +521,12 @@ fn quinn_self_issued_cnsa2_handshake_data_roam_endpoint_sleep_wake_and_stop() {
     hub_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let hub = Side {
         engine: Engine::start_with_options(
-            &config::parse(&hub_text).unwrap(),
+            &hub_cfg,
             None,
             OwnedFd::from(hub_end),
             Framing::Plain,
             NetChange::SwapSocket,
-            opts.clone(),
+            hub_opts,
         )
         .unwrap(),
         tun: hub_tun,
@@ -508,7 +544,7 @@ fn quinn_self_issued_cnsa2_handshake_data_roam_endpoint_sleep_wake_and_stop() {
             OwnedFd::from(spoke_end),
             Framing::Utun,
             NetChange::SwapSocket,
-            opts,
+            spoke_opts,
         )
         .unwrap(),
         tun: spoke_tun,
@@ -578,12 +614,21 @@ fn quinn_self_issued_cnsa2_handshake_data_roam_endpoint_sleep_wake_and_stop() {
     reason = "one end-to-end OwnerCa + rogue CA rejection scenario, read top to bottom"
 )]
 fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use hopak_proto::WgPublicKey;
-    use hopak_quinn::{CaSecretSeed, OwnerCaSigner, derive_participant_spki};
+    use hopak_quinn::{
+        CERT_ROTATION_SECS, CaSecretSeed, OwnerCaSigner, QuicIdentitySeed, derive_participant_spki_from_seed,
+    };
     use hopak_trust::WgSecretKey;
     use hpk_spoke::options::{CertMode, PqKem, PqSig};
     use hpk_spoke::{SpokeBackend, TunnelOptions};
 
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(60);
     let (spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
     let hub_cfg = config::parse(&hub_text).unwrap();
     let spoke_cfg_template = config::parse(&spoke_text.replace("ENDPOINT", "127.0.0.1:51822")).unwrap();
@@ -592,18 +637,34 @@ fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
     let ca_cert = ca.root_ca_cert_der().unwrap();
     let hub_sk = WgSecretKey::from_bytes(hub_cfg.private_key().unwrap().expose());
     let spoke_sk = WgSecretKey::from_bytes(spoke_cfg_template.private_key().unwrap().expose());
-    let hub_spki = derive_participant_spki(&hub_sk, PqSig::MlDsa87).unwrap();
-    let spoke_spki = derive_participant_spki(&spoke_sk, PqSig::MlDsa87).unwrap();
+    let hub_seed = Zeroizing::new([0x41_u8; 32]);
+    let spoke_seed = Zeroizing::new([0x42_u8; 32]);
+    let hub_spki = derive_participant_spki_from_seed(
+        &QuicIdentitySeed::from_bytes(&hub_seed),
+        WgPublicKey::from_bytes(*hub_sk.public_key().as_bytes()),
+        PqSig::MlDsa87,
+    )
+    .unwrap();
+    let spoke_spki = derive_participant_spki_from_seed(
+        &QuicIdentitySeed::from_bytes(&spoke_seed),
+        WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
+        PqSig::MlDsa87,
+    )
+    .unwrap();
     let hub_leaf = ca
-        .issue_participant_cert(
+        .issue_participant_cert_at(
             WgPublicKey::from_bytes(*hub_sk.public_key().as_bytes()),
             &hub_spki,
+            now_secs,
+            CERT_ROTATION_SECS,
         )
         .unwrap();
     let spoke_leaf = ca
-        .issue_participant_cert(
+        .issue_participant_cert_at(
             WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
             &spoke_spki,
+            now_secs,
+            CERT_ROTATION_SECS,
         )
         .unwrap();
 
@@ -614,6 +675,7 @@ fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
         pq_sig: PqSig::MlDsa87,
         owner_ca_cert_der: Some(ca_cert.as_ref().to_vec()),
         participant_cert_der: Some(hub_leaf.as_ref().to_vec()),
+        quic_identity_seed: Some(hub_seed),
         ..TunnelOptions::default()
     };
     let spoke_opts = TunnelOptions {
@@ -623,6 +685,7 @@ fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
         pq_sig: PqSig::MlDsa87,
         owner_ca_cert_der: Some(ca_cert.as_ref().to_vec()),
         participant_cert_der: Some(spoke_leaf.as_ref().to_vec()),
+        quic_identity_seed: Some(spoke_seed.clone()),
         ..TunnelOptions::default()
     };
 
@@ -664,6 +727,8 @@ fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
         .spoke
         .wait_for("OwnerCa handshake", |s| s.handshake_age_s.is_some());
     assert_eq!(status.cert_mode, Some(CertMode::OwnerCa));
+    pair.hub
+        .wait_for("hub OwnerCa handshake", |s| s.handshake_age_s.is_some());
     exchange(&pair, b"pqc-owner-ca");
     stop_within_2s(&pair.spoke);
 
@@ -671,9 +736,11 @@ fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
     let rogue_ca = OwnerCaSigner::new(CaSecretSeed::from_bytes(&[0x99; 32]), PqSig::MlDsa87);
     let rogue_cert = rogue_ca.root_ca_cert_der().unwrap();
     let rogue_leaf = rogue_ca
-        .issue_participant_cert(
+        .issue_participant_cert_at(
             WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
             &spoke_spki,
+            now_secs,
+            CERT_ROTATION_SECS,
         )
         .unwrap();
     let rogue_opts = TunnelOptions {
@@ -683,6 +750,7 @@ fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
         pq_sig: PqSig::MlDsa87,
         owner_ca_cert_der: Some(rogue_cert.as_ref().to_vec()),
         participant_cert_der: Some(rogue_leaf.as_ref().to_vec()),
+        quic_identity_seed: Some(spoke_seed),
         ..TunnelOptions::default()
     };
     let (rogue_end, rogue_tun) = UnixDatagram::pair().unwrap();

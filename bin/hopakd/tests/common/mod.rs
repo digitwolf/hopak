@@ -53,6 +53,7 @@ pub(crate) fn roster_with_exit(serial: u64, exit: bool) -> Roster {
         not_after: 0,
         renewals: 0,
         exit,
+        quic_spki_commit: Vec::new(),
     };
     let message = wire::Roster {
         format: 1,
@@ -109,6 +110,7 @@ pub(crate) fn record() -> NodeRecord {
         not_after: T0 + 90 * 86_400,
         next_wg_pub: Vec::new(),
         key_issued_at: T0,
+        quic_spki_commit: Vec::new(),
     };
     NodeRecord::from_payload(encode_payload(&message).expect("a small record")).expect("a valid record")
 }

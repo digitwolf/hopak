@@ -919,6 +919,7 @@ mod tests {
                 renewals: 0,
                 tags: vec!["spoke".to_owned()],
                 exit: false,
+                quic_spki_commit: Vec::new(),
             }],
             policy_toml: policy_toml.to_owned(),
             ..Default::default()

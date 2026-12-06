@@ -137,6 +137,27 @@ pub(crate) fn authenticated_rx_frames(stats: &ConnectionStats) -> u64 {
         .saturating_add(f.path_response)
 }
 
+/// Arrival-time inner AEAD `frame_rx` baseline for pending roam / UDP confirmation (`CRYPTO-06`).
+///
+/// Sampled outside the `PeerMuxState` lock to avoid AB-BA lock inversion with `quinn::Connection`'s
+/// internal state mutex (which `quinn`'s driver holds when invoking `PeerMuxSocket::try_send`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RxBaseline {
+    /// Needs `conn.stats()` sampled outside the `PeerMuxState` lock before `poll_recv` returns.
+    Unsampled,
+    /// Snapshot of `authenticated_rx_frames(&conn.stats())` taken when the outer UDP packet arrived.
+    Sampled(u64),
+}
+
+impl RxBaseline {
+    const fn advanced_past(self, current: u64) -> bool {
+        match self {
+            Self::Unsampled => false,
+            Self::Sampled(base) => current > base,
+        }
+    }
+}
+
 /// Per-peer physical path and static-DH stealth state tracked by [`PeerMuxState`].
 #[derive(Debug, Clone)]
 struct MuxPeer {
@@ -155,14 +176,14 @@ struct MuxPeer {
     conn: Option<Connection>,
     /// `(src_addr, frames_at_arrival)` of the latest inbound outer UDP packet that passed per-peer
     /// static-DH MAC + anti-replay from a new address; promoted once `quinn`'s AEAD `frame_rx` advances.
-    pending_roam: Option<(SocketAddr, u64)>,
+    pending_roam: Option<(SocketAddr, RxBaseline)>,
     /// `frames_at_arrival` baseline recorded when an inbound UDP packet passed outer HMAC; clears
     /// `udp_unanswered_since` only once `quinn`'s inner AEAD `frame_rx` advances (`CRYPTO-06`).
-    pending_udp_confirm: Option<u64>,
+    pending_udp_confirm: Option<RxBaseline>,
     /// `(src_addr, frames_at_arrival)` recorded when an inbound UDP packet arrives while on TCP;
     /// promotes `Tcp -> Udp` carrier recovery only once `quinn`'s inner AEAD `frame_rx` advances
     /// (`CRYPTO-06`).
-    pending_udp_recovery: Option<(SocketAddr, u64)>,
+    pending_udp_recovery: Option<(SocketAddr, RxBaseline)>,
     /// Lock-free fast-path indicator mirroring whether any pending roam/UDP confirmation awaits
     /// `confirm_authenticated_rx`, so steady-state datagram reads avoid locking `PeerMuxState`.
     has_pending_roam: Arc<AtomicBool>,
@@ -217,6 +238,9 @@ pub(crate) struct PeerMuxState {
     /// Bounded recent `(slot, physical_addr)` hints retained briefly after `remove()` so `Incoming::ignore`
     /// can still report the physical source address in `UnknownPeer` defense telemetry.
     removed_slots: VecDeque<(u32, SocketAddr)>,
+    /// True when at least one peer has an `RxBaseline::Unsampled` pending entry awaiting sampling
+    /// outside the `PeerMuxState` lock.
+    has_unsampled_baselines: bool,
 }
 
 impl PeerMuxState {
@@ -246,6 +270,7 @@ impl PeerMuxState {
             by_slot: BTreeMap::new(),
             by_addr: BTreeMap::new(),
             removed_slots: VecDeque::new(),
+            has_unsampled_baselines: false,
         }
     }
 
@@ -489,7 +514,10 @@ impl PeerMuxState {
         let dest = if is_long_header {
             peer.pending_handshake.or(peer.endpoint)?
         } else {
-            peer.endpoint?
+            // Keep an established peer's confirmed endpoint sticky for 1-RTT traffic, while allowing
+            // a cold inbound responder (`endpoint == None`) to send `HANDSHAKE_DONE` / `NEW_CONNECTION_ID`
+            // Short-Header packets to the static-DH-authenticated handshake peer before `on_handshake_complete` runs.
+            peer.endpoint.or(peer.pending_handshake)?
         };
         if tcp_mode.is_enabled() {
             if peer.udp_unanswered_since.is_none() {
@@ -645,11 +673,65 @@ impl PeerMuxState {
         peer.tcp_next_dial_at = Some(now + delay);
     }
 
+    /// Returns live connections for peers that currently have a pending UDP confirmation or
+    /// `Tcp -> Udp` recovery awaiting an inner AEAD `frame_rx` check, so callers can sample
+    /// `conn.stats()` outside the `PeerMuxState` lock.
+    pub(crate) fn peers_needing_udp_confirm(&self) -> Vec<(WgPublicKey, Connection)> {
+        self.by_key
+            .values()
+            .filter(|peer| peer.pending_udp_confirm.is_some() || peer.pending_udp_recovery.is_some())
+            .filter_map(|peer| Some((peer.key, peer.conn.clone()?)))
+            .collect()
+    }
+
+    /// Returns whether any peer recorded an `RxBaseline::Unsampled` entry during this RX batch.
+    #[inline]
+    pub(crate) const fn has_unsampled_baselines(&self) -> bool {
+        self.has_unsampled_baselines
+    }
+
+    /// Collects `(peer_key, conn)` for peers with `RxBaseline::Unsampled` entries so `poll_recv`
+    /// can sample `conn.stats()` after releasing the `PeerMuxState` lock.
+    pub(crate) fn take_unsampled_baselines(&mut self) -> Vec<(WgPublicKey, Connection)> {
+        self.has_unsampled_baselines = false;
+        self.by_key
+            .values()
+            .filter(|peer| {
+                matches!(peer.pending_roam, Some((_, RxBaseline::Unsampled)))
+                    || matches!(peer.pending_udp_confirm, Some(RxBaseline::Unsampled))
+                    || matches!(peer.pending_udp_recovery, Some((_, RxBaseline::Unsampled)))
+            })
+            .filter_map(|peer| Some((peer.key, peer.conn.clone()?)))
+            .collect()
+    }
+
+    /// Fills in `RxBaseline::Unsampled` entries with arrival baselines sampled outside the lock.
+    pub(crate) fn apply_rx_baselines(&mut self, samples: &[(WgPublicKey, u64)]) {
+        for &(key, baseline) in samples {
+            let Some(peer) = self.by_key.get_mut(&key) else {
+                continue;
+            };
+            if let Some((_, b @ RxBaseline::Unsampled)) = peer.pending_roam.as_mut() {
+                *b = RxBaseline::Sampled(baseline);
+            }
+            if let Some(b @ RxBaseline::Unsampled) = peer.pending_udp_confirm.as_mut() {
+                *b = RxBaseline::Sampled(baseline);
+            }
+            if let Some((_, b @ RxBaseline::Unsampled)) = peer.pending_udp_recovery.as_mut() {
+                *b = RxBaseline::Sampled(baseline);
+            }
+        }
+    }
+
     /// Evaluates failover timeouts and UDP recovery probe schedules across all configured peers.
+    ///
+    /// `rx_samples` carries `(peer_key, authenticated_rx_frames(&conn.stats()))` sampled outside
+    /// the `PeerMuxState` lock to avoid AB-BA lock inversion with `quinn::Connection`.
     pub(crate) fn poll_tcp_actions(
         &mut self,
         now: Instant,
         settings: &TcpFallbackSettings,
+        rx_samples: &[(WgPublicKey, u64)],
     ) -> Vec<TcpDialPlan> {
         if !settings.mode.is_enabled() {
             return Vec::new();
@@ -671,7 +753,9 @@ impl PeerMuxState {
             // Advance any pending UDP recovery / unanswered-timer confirmation once `quinn`'s
             // inner AEAD `frame_rx` counter moves past the arrival baseline (`CRYPTO-06`), even
             // when the confirming UDP reply carried only QUIC ACK/PING frames.
-            confirm_peer_udp_state(peer, settings.mode, &self.counters);
+            if let Some(&(_, rx_frames)) = rx_samples.iter().find(|&&(k, _)| k == key) {
+                confirm_peer_udp_state(peer, rx_frames, settings.mode, &self.counters);
+            }
 
             if peer.carrier == PeerCarrier::Udp
                 && let Some(session) = peer.tcp_session.as_ref()
@@ -747,13 +831,26 @@ impl PeerMuxState {
             let Some(peer) = self.by_key.get_mut(&peer_key) else {
                 return Err(RejectReason::UnknownPeer);
             };
-            return match try_verify_and_record(peer, src_addr, header, quic_payload, true, carrier, tcp_mode)
-            {
+            let mut needs_sample = false;
+            let res = match try_verify_and_record(
+                peer,
+                src_addr,
+                header,
+                quic_payload,
+                true,
+                carrier,
+                tcp_mode,
+                &mut needs_sample,
+            ) {
                 VerifyOutcome::Accepted => Ok(virtual_peer_addr(peer.slot)),
                 VerifyOutcome::Replay => Err(RejectReason::Replay),
                 VerifyOutcome::MalformedInitial => Err(RejectReason::MalformedInitial),
                 VerifyOutcome::BadTag => Err(RejectReason::BadStealthTag),
             };
+            if needs_sample {
+                self.has_unsampled_baselines = true;
+            }
+            return res;
         }
 
         let fast_key = self.by_addr.get(&src_addr).copied().or_else(|| {
@@ -766,31 +863,73 @@ impl PeerMuxState {
         if let Some(key) = fast_key
             && let Some(peer) = self.by_key.get_mut(&key)
         {
-            match try_verify_and_record(peer, src_addr, header, quic_payload, true, carrier, tcp_mode) {
-                VerifyOutcome::Accepted => return Ok(virtual_peer_addr(peer.slot)),
+            let mut needs_sample = false;
+            let outcome = try_verify_and_record(
+                peer,
+                src_addr,
+                header,
+                quic_payload,
+                true,
+                carrier,
+                tcp_mode,
+                &mut needs_sample,
+            );
+            let slot = peer.slot;
+            if needs_sample {
+                self.has_unsampled_baselines = true;
+            }
+            match outcome {
+                VerifyOutcome::Accepted => return Ok(virtual_peer_addr(slot)),
                 VerifyOutcome::Replay => return Err(RejectReason::Replay),
                 VerifyOutcome::MalformedInitial => return Err(RejectReason::MalformedInitial),
                 VerifyOutcome::BadTag => {}
             }
         }
 
+        let mut needs_sample = false;
+        let mut matched_slot = None;
+        let mut malformed = false;
         for (key, peer) in &mut self.by_key {
             if Some(*key) == fast_key {
                 continue;
             }
-            match try_verify_and_record(peer, src_addr, header, quic_payload, false, carrier, tcp_mode) {
-                VerifyOutcome::Accepted => return Ok(virtual_peer_addr(peer.slot)),
-                VerifyOutcome::MalformedInitial => return Err(RejectReason::MalformedInitial),
+            match try_verify_and_record(
+                peer,
+                src_addr,
+                header,
+                quic_payload,
+                false,
+                carrier,
+                tcp_mode,
+                &mut needs_sample,
+            ) {
+                VerifyOutcome::Accepted => {
+                    matched_slot = Some(peer.slot);
+                    break;
+                }
+                VerifyOutcome::MalformedInitial => {
+                    malformed = true;
+                    break;
+                }
                 VerifyOutcome::Replay | VerifyOutcome::BadTag => {}
             }
+        }
+        if needs_sample {
+            self.has_unsampled_baselines = true;
+        }
+        if let Some(slot) = matched_slot {
+            return Ok(virtual_peer_addr(slot));
+        }
+        if malformed {
+            return Err(RejectReason::MalformedInitial);
         }
         Err(RejectReason::BadStealthTag)
     }
 
     /// Commits a pending inbound roam and any pending `Tcp -> Udp` carrier recovery /
-    /// `udp_unanswered_since` reset once `conn`'s AEAD-authenticated `frame_rx` has risen past
-    /// the baseline sampled when the packet arrived (`C1`, `CRYPTO-06`).
-    pub(crate) fn confirm_authenticated_rx(&mut self, key: WgPublicKey) -> ConfirmRxOutcome {
+    /// `udp_unanswered_since` reset once `conn`'s AEAD-authenticated `frame_rx` (`rx_frames`,
+    /// sampled outside the `PeerMuxState` lock) has risen past the arrival baseline (`C1`, `CRYPTO-06`).
+    pub(crate) fn confirm_authenticated_rx(&mut self, key: WgPublicKey, rx_frames: u64) -> ConfirmRxOutcome {
         let tcp_mode = self.tcp_mode;
         let promoted = {
             let Some(peer) = self.by_key.get_mut(&key) else {
@@ -799,9 +938,10 @@ impl PeerMuxState {
                     promoted: None,
                 };
             };
-            confirm_peer_udp_state(peer, tcp_mode, &self.counters);
-            let roam = if let (Some(conn), Some((roamed, baseline))) = (&peer.conn, peer.pending_roam)
-                && authenticated_rx_frames(&conn.stats()) > baseline
+            confirm_peer_udp_state(peer, rx_frames, tcp_mode, &self.counters);
+            let roam = if peer.conn.is_some()
+                && let Some((roamed, baseline)) = peer.pending_roam
+                && baseline.advanced_past(rx_frames)
             {
                 peer.pending_roam = None;
                 Some(roamed)
@@ -823,12 +963,13 @@ impl PeerMuxState {
 
     /// Installs the live mTLS `quinn::Connection` into `MuxPeer` upon handshake completion,
     /// promotes any staged boot epoch (`CRYPTO-03`), and returns the confirmed physical peer
-    /// endpoint, if known.
+    /// endpoint, if known. `rx_frames` must be sampled from `conn.stats()` outside the lock.
     pub(crate) fn on_handshake_complete(
         &mut self,
         key: WgPublicKey,
         conn: Connection,
         initiated_by_peer: bool,
+        rx_frames: u64,
     ) -> Option<SocketAddr> {
         let tcp_mode = self.tcp_mode;
         let new_ep = {
@@ -842,14 +983,14 @@ impl PeerMuxState {
                 peer.pending_udp_confirm = None;
             } else if let Some((recovery_addr, _)) = peer.pending_udp_recovery.take()
                 && tcp_mode != TcpFallbackMode::Force
-                && authenticated_rx_frames(&conn.stats()) > 0
+                && rx_frames > 0
             {
                 promote_tcp_to_udp(peer, recovery_addr, &self.counters);
             }
             peer.sync_pending_flag();
             let chosen = if initiated_by_peer {
                 handshake_src.or(roam_src)
-            } else if authenticated_rx_frames(&conn.stats()) > 0 {
+            } else if rx_frames > 0 {
                 roam_src
             } else {
                 None
@@ -892,21 +1033,25 @@ fn promote_tcp_to_udp(peer: &mut MuxPeer, src_addr: SocketAddr, counters: &TcpFa
     );
 }
 
-/// Checks whether `peer.conn`'s inner AEAD `frame_rx` has advanced past any pending UDP
-/// confirmation or `Tcp -> Udp` recovery baseline (`CRYPTO-06`).
-fn confirm_peer_udp_state(peer: &mut MuxPeer, tcp_mode: TcpFallbackMode, counters: &TcpFallbackCounters) {
-    let Some(conn) = &peer.conn else {
+/// Checks whether `peer.conn`'s inner AEAD `frame_rx` (`frames`, sampled outside the `PeerMuxState`
+/// lock) has advanced past any pending UDP confirmation or `Tcp -> Udp` recovery baseline (`CRYPTO-06`).
+fn confirm_peer_udp_state(
+    peer: &mut MuxPeer,
+    frames: u64,
+    tcp_mode: TcpFallbackMode,
+    counters: &TcpFallbackCounters,
+) {
+    if peer.conn.is_none() {
         return;
-    };
-    let frames = authenticated_rx_frames(&conn.stats());
+    }
     if let Some(baseline) = peer.pending_udp_confirm
-        && frames > baseline
+        && baseline.advanced_past(frames)
     {
         peer.udp_unanswered_since = None;
         peer.pending_udp_confirm = None;
     }
     if let Some((src_addr, baseline)) = peer.pending_udp_recovery
-        && frames > baseline
+        && baseline.advanced_past(frames)
     {
         if peer.carrier == PeerCarrier::Tcp && tcp_mode != TcpFallbackMode::Force {
             promote_tcp_to_udp(peer, src_addr, counters);
@@ -925,6 +1070,10 @@ enum VerifyOutcome {
     MalformedInitial,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-packet stealth verification avoiding temporary wrapper structs on the RX hot path"
+)]
 fn try_verify_and_record(
     peer: &mut MuxPeer,
     src_addr: SocketAddr,
@@ -933,6 +1082,7 @@ fn try_verify_and_record(
     check_replay_tag: bool,
     carrier: InboundCarrier,
     tcp_mode: TcpFallbackMode,
+    needs_sample: &mut bool,
 ) -> VerifyOutcome {
     let Some(stealth) = peer.stealth.as_ref() else {
         return VerifyOutcome::BadTag;
@@ -965,26 +1115,32 @@ fn try_verify_and_record(
 
     match carrier {
         InboundCarrier::Udp => {
-            if let Some(conn) = &peer.conn {
-                let baseline = authenticated_rx_frames(&conn.stats());
+            if peer.conn.is_some() {
                 // Gate `udp_unanswered_since` reset and `Tcp -> Udp` carrier recovery on inner
-                // QUIC AEAD confirmation (`confirm_authenticated_rx`, `CRYPTO-06`).
-                if peer.udp_unanswered_since.is_some() {
-                    let _ = peer.pending_udp_confirm.get_or_insert(baseline);
+                // QUIC AEAD confirmation (`confirm_authenticated_rx`, `CRYPTO-06`), sampling the
+                // arrival baseline outside the `PeerMuxState` lock to avoid AB-BA lock inversion.
+                if peer.udp_unanswered_since.is_some() && peer.pending_udp_confirm.is_none() {
+                    peer.pending_udp_confirm = Some(RxBaseline::Unsampled);
+                    *needs_sample = true;
                 }
-                if peer.carrier == PeerCarrier::Tcp && tcp_mode != TcpFallbackMode::Force {
-                    let _ = peer.pending_udp_recovery.get_or_insert((src_addr, baseline));
+                if peer.carrier == PeerCarrier::Tcp
+                    && tcp_mode != TcpFallbackMode::Force
+                    && peer.pending_udp_recovery.is_none()
+                {
+                    peer.pending_udp_recovery = Some((src_addr, RxBaseline::Unsampled));
+                    *needs_sample = true;
                 }
             }
             if is_long_header {
                 peer.pending_handshake = Some(src_addr);
             }
             if peer.endpoint.is_none_or(|ep| !same_endpoint(ep, src_addr)) {
-                let baseline = peer
-                    .conn
-                    .as_ref()
-                    .map(|c| authenticated_rx_frames(&c.stats()))
-                    .unwrap_or(0);
+                let baseline = if peer.conn.is_some() {
+                    *needs_sample = true;
+                    RxBaseline::Unsampled
+                } else {
+                    RxBaseline::Sampled(0)
+                };
                 peer.pending_roam = Some((src_addr, baseline));
             } else {
                 peer.pending_roam = None;

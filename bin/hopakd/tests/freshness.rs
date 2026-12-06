@@ -132,6 +132,7 @@ fn make_freshness(witness_id: u16, roster: &Roster, time: u64) -> Signed<Freshne
         serial: roster.serial().get(),
         roster_hash: hash.into(),
         time,
+        crl_number: 0,
     };
     let stmt = FreshnessStmt::from_payload(encode_payload(&message).unwrap()).unwrap();
     node_identity(witness_id).sign(&stmt)

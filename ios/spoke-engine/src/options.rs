@@ -16,6 +16,7 @@ pub use hopak_core::{
     TunnelSettingError,
 };
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 /// Maximum length of the JSON options payload accepted across the C ABI (two base64-encoded 32 KiB
 /// `ML-DSA-87` X.509 DER certificates plus metadata fit easily under 128 KiB).
@@ -116,7 +117,7 @@ pub enum OptionsError {
 }
 
 /// Runtime tunnel backend and post-quantum options for [`crate::Engine::start_with_options`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TunnelOptions {
     /// Active tunnel backend (`wireguard` or `quinn`).
     pub backend: SpokeBackend,
@@ -136,6 +137,32 @@ pub struct TunnelOptions {
     pub owner_ca_cert_der: Option<Vec<u8>>,
     /// Optional DER-encoded participant certificate signed by the Owner Root CA (`owner-ca` mode).
     pub participant_cert_der: Option<Vec<u8>>,
+    /// Optional independent 32-byte post-quantum QUIC identity seed (`CRYPTO-01`). Required in
+    /// `owner-ca` mode; wipes on drop and is redacted in [`fmt::Debug`].
+    pub quic_identity_seed: Option<Zeroizing<[u8; 32]>>,
+    /// Optional 32-byte `ML-DSA` SPKI commitment pinning the peer's certificate (`CRYPTO-02`).
+    pub peer_spki_commit: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for TunnelOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelOptions")
+            .field("backend", &self.backend)
+            .field("protocols", &self.protocols)
+            .field("quic_port", &self.quic_port)
+            .field("cert_mode", &self.cert_mode)
+            .field("pq_kem", &self.pq_kem)
+            .field("pq_sig", &self.pq_sig)
+            .field("congestion", &self.congestion)
+            .field("has_owner_ca_cert", &self.owner_ca_cert_der.is_some())
+            .field("has_participant_cert", &self.participant_cert_der.is_some())
+            .field(
+                "quic_identity_seed",
+                &self.quic_identity_seed.as_ref().map(|_| "<redacted>"),
+            )
+            .field("has_peer_spki_commit", &self.peer_spki_commit.is_some())
+            .finish()
+    }
 }
 
 impl Default for TunnelOptions {
@@ -150,6 +177,8 @@ impl Default for TunnelOptions {
             congestion: CongestionKind::Unconstrained,
             owner_ca_cert_der: None,
             participant_cert_der: None,
+            quic_identity_seed: None,
+            peer_spki_commit: None,
         }
     }
 }
@@ -234,6 +263,12 @@ impl TunnelOptions {
         }
         if let Some(raw) = str_field(obj, "participant_cert_base64")? {
             opts.participant_cert_der = Some(decode_cert_der("participant_cert_base64", raw)?);
+        }
+        if let Some(raw) = str_field(obj, "quic_identity_seed_base64")? {
+            opts.quic_identity_seed = Some(decode_secret_32("quic_identity_seed_base64", raw)?);
+        }
+        if let Some(raw) = str_field(obj, "peer_spki_commit_base64")? {
+            opts.peer_spki_commit = Some(*decode_secret_32("peer_spki_commit_base64", raw)?);
         }
 
         opts.validate()?;
@@ -349,6 +384,33 @@ fn decode_cert_der(field: &'static str, raw: &str) -> Result<Vec<u8>, OptionsErr
     Ok(decoded)
 }
 
+fn decode_secret_32(field: &'static str, raw: &str) -> Result<Zeroizing<[u8; 32]>, OptionsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OptionsError::InvalidField {
+            field,
+            detail: "32-byte base64 value cannot be empty".to_owned(),
+        });
+    }
+    let decoded =
+        Zeroizing::new(
+            STANDARD
+                .decode(trimmed.as_bytes())
+                .map_err(|_err| OptionsError::InvalidField {
+                    field,
+                    detail: "invalid standard base64 value".to_owned(),
+                })?,
+        );
+    let array: [u8; 32] = decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_err| OptionsError::InvalidField {
+            field,
+            detail: "decoded value must be exactly 32 bytes".to_owned(),
+        })?;
+    Ok(Zeroizing::new(array))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +455,24 @@ mod tests {
         .unwrap();
         assert_eq!(ok.owner_ca_cert_der.as_deref(), Some(&[1, 2, 3][..]));
         assert_eq!(ok.participant_cert_der.as_deref(), Some(&[4, 5, 6][..]));
+    }
+
+    #[test]
+    fn quic_identity_seed_and_spki_commit_decode_32_bytes_and_redact_debug() {
+        let seed = [0xAB_u8; 32];
+        let commit = [0xCD_u8; 32];
+        let json = serde_json::json!({
+            "quic_identity_seed_base64": STANDARD.encode(seed),
+            "peer_spki_commit_base64": STANDARD.encode(commit),
+        })
+        .to_string();
+        let parsed = TunnelOptions::from_json(&json).unwrap();
+        assert_eq!(parsed.quic_identity_seed.as_deref(), Some(&seed));
+        assert_eq!(parsed.peer_spki_commit, Some(commit));
+        let dbg = format!("{parsed:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("171"), "seed bytes must not appear in Debug: {dbg}");
+        assert!(TunnelOptions::from_json(r#"{"quic_identity_seed_base64": "AQID"}"#).is_err());
+        assert!(TunnelOptions::from_json(r#"{"peer_spki_commit_base64": "AQID"}"#).is_err());
     }
 }

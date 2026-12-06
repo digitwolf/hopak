@@ -159,6 +159,7 @@ fn box_record_of(local: &[&str], age_s: u64, cap: u32) -> Signed<NodeRecord> {
         local_endpoints: local.iter().map(ToString::to_string).collect(),
         issued_at: issued,
         not_after: issued + 90 * 86_400,
+        key_issued_at: if cap >= 4 { issued } else { 0 },
         ..wire::NodeRecord::default()
     };
     box_identity().sign(&NodeRecord::from_payload(encode_payload(&message).unwrap()).unwrap())

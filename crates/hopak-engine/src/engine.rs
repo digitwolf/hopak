@@ -509,7 +509,7 @@ impl<B: WgBackend> MeshEngine<B> {
         now: Mono,
         wall_now: WallTime,
     ) -> Result<(FreshnessOutcome, StepEffects), EngineError> {
-        let outcome = self.trust.apply_freshness(signed);
+        let outcome = self.trust.apply_freshness_at(signed, wall_now);
         let effects = match &outcome {
             Ok(applied) if applied.is_changed() => {
                 info!(node = self.me.get(), "applied verified freshness statement");
@@ -532,7 +532,7 @@ impl<B: WgBackend> MeshEngine<B> {
         now: Mono,
         wall_now: WallTime,
     ) -> Result<(BatchReport, StepEffects), EngineError> {
-        let report = self.trust.apply_batch(batch);
+        let report = self.trust.apply_batch_at(batch, wall_now);
         let effects = if report.is_changed() {
             info!(
                 node = self.me.get(),

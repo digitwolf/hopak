@@ -22,7 +22,7 @@ use webpki::EndEntityCert;
 
 use crate::certs::{extract_peer_key, peer_server_name};
 use crate::defense::DefenseTelemetry;
-use crate::mux::PeerMuxState;
+use crate::mux::{PeerMuxState, authenticated_rx_frames};
 use crate::slab::BytesSlabPool;
 use crate::tun::{
     EgressSource, Framing, GroCoalescer, PacketSink, READ_BUF_LEN, VIRTIO_READ_BUF_LEN,
@@ -47,6 +47,7 @@ pub(crate) struct PeerRuntime {
     pub(crate) allowed_gen: Arc<AtomicU64>,
     pub(crate) keepalive_s: u16,
     pub(crate) connection: Option<Connection>,
+    pub(crate) connection_initiated_by_me: bool,
     pub(crate) connecting: bool,
     pub(crate) handshake_at: Option<Instant>,
     pub(crate) staged: VecDeque<Bytes>,
@@ -67,6 +68,7 @@ impl PeerRuntime {
             allowed_gen: Arc::new(AtomicU64::new(1)),
             keepalive_s,
             connection: None,
+            connection_initiated_by_me: false,
             connecting: false,
             handshake_at: None,
             staged: VecDeque::with_capacity(16),
@@ -576,22 +578,26 @@ fn install_connection(pipe: &SharedPipeline, peer_key: WgPublicKey, conn: Connec
     peer.connecting = false;
     peer.connect_task = None;
 
-    // Simultaneous-open tie-breaker: when both sides dialed concurrently, keep the connection whose
-    // client has the smaller `WgPublicKey` so both sides converge onto the exact same session.
+    // Simultaneous-open tie-breaker: when both sides dialed concurrently (opposite directions),
+    // keep the connection whose client has the smaller `WgPublicKey` so both sides converge onto
+    // the exact same session. When a peer reconnects in the same direction (e.g. after sleep/wake
+    // or reboot while the prior inbound session is still open), the newer mTLS session replaces it.
     if let Some(existing) = &peer.connection
         && existing.close_reason().is_none()
     {
-        let keep_new = if initiated_by_me {
-            pipe.local_key < peer_key
-        } else {
-            peer_key < pipe.local_key
-        };
-        if !keep_new {
-            conn.close(VarInt::from_u32(0), b"duplicate simultaneous open");
-            return;
+        if peer.connection_initiated_by_me != initiated_by_me {
+            let keep_new = if initiated_by_me {
+                pipe.local_key < peer_key
+            } else {
+                peer_key < pipe.local_key
+            };
+            if !keep_new {
+                conn.close(VarInt::from_u32(0), b"duplicate simultaneous open");
+                return;
+            }
         }
         if let Some(old) = peer.connection.take() {
-            old.close(VarInt::from_u32(0), b"superseded by tie-breaker");
+            old.close(VarInt::from_u32(0), b"superseded by newer session");
         }
     }
     if let Some(handle) = peer.reader_task.take() {
@@ -601,9 +607,11 @@ fn install_connection(pipe: &SharedPipeline, peer_key: WgPublicKey, conn: Connec
         handle.abort();
     }
 
+    let rx_frames = authenticated_rx_frames(&conn.stats());
     let (pending_roam_flag, confirmed_ep) = {
         let mut mux_guard = pipe.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let confirmed_ep = mux_guard.on_handshake_complete(peer_key, conn.clone(), !initiated_by_me);
+        let confirmed_ep =
+            mux_guard.on_handshake_complete(peer_key, conn.clone(), !initiated_by_me, rx_frames);
         let flag = mux_guard
             .pending_roam_flag(&peer_key)
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
@@ -638,6 +646,7 @@ fn install_connection(pipe: &SharedPipeline, peer_key: WgPublicKey, conn: Connec
     ));
 
     peer.connection = Some(conn);
+    peer.connection_initiated_by_me = initiated_by_me;
     pipe.bump_route_gen();
     rearm_keepalive(&pipe.runtime, peer);
 }
@@ -659,6 +668,7 @@ fn try_read_datagram_now(conn: &Connection) -> Option<Result<Bytes, ConnectionEr
 fn validate_ingress_datagram(
     reader_pipe: &SharedPipeline,
     peer_key: WgPublicKey,
+    conn: &Connection,
     pending_roam_flag: &AtomicBool,
     rx_counter: &AtomicU64,
     allowed_snapshot: &RwLock<Arc<[IpNet]>>,
@@ -668,11 +678,12 @@ fn validate_ingress_datagram(
     datagram: &[u8],
 ) -> bool {
     if pending_roam_flag.load(Ordering::Acquire) {
+        let rx_frames = authenticated_rx_frames(&conn.stats());
         let outcome = reader_pipe
             .mux
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .confirm_authenticated_rx(peer_key);
+            .confirm_authenticated_rx(peer_key, rx_frames);
         if let Some(roamed) = outcome.promoted {
             reader_pipe.emit_peer_authenticated(roamed);
         }
@@ -724,6 +735,7 @@ fn spawn_peer_reader(
                 if validate_ingress_datagram(
                     &reader_pipe,
                     peer_key,
+                    &conn_for_reader,
                     &pending_roam_flag,
                     &rx_counter,
                     &allowed_snapshot,
@@ -740,6 +752,7 @@ fn spawn_peer_reader(
                             if validate_ingress_datagram(
                                 &reader_pipe,
                                 peer_key,
+                                &conn_for_reader,
                                 &pending_roam_flag,
                                 &rx_counter,
                                 &allowed_snapshot,
@@ -770,6 +783,7 @@ fn spawn_peer_reader(
                 if validate_ingress_datagram(
                     &reader_pipe,
                     peer_key,
+                    &conn_for_reader,
                     &pending_roam_flag,
                     &rx_counter,
                     &allowed_snapshot,

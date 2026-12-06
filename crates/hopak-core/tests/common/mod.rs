@@ -186,6 +186,7 @@ pub(crate) fn spoke(id: u8, name: &str, gateway: u8, not_after: u64) -> wire::Sp
         not_after,
         renewals: 0,
         exit: false,
+        quic_spki_commit: Vec::new(),
     }
 }
 
@@ -395,6 +396,7 @@ impl Scene {
                 serial,
                 roster_hash: hash.into(),
                 time: *time,
+                crl_number: 0,
             };
             let payload = encode_payload(&message).expect("a statement is short");
             let statement = FreshnessStmt::from_payload(payload).expect("the fixture statement is valid");

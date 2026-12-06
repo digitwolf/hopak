@@ -1450,3 +1450,50 @@ fn an_exit_spoke_keeps_its_exit_while_its_spoke_stays_in_force() {
     assert_eq!(peer_ids(&cut, DeviceId::Gateway), [20, 21]);
     assert_eq!(exit_ids(&cut), [20]);
 }
+
+#[test]
+fn contested_policy_invalidates_cached_netmap_and_fails_closed() {
+    // CRYPTO-13: even after NetmapBuilder caches the lower-hash roster's permissive policy,
+    // receiving an equal-serial rival roster with a different policy_toml must invalidate
+    // the cache and fail closed to Compiled::without_rules (zero user flows allowed).
+    let permissive =
+        "version = 1\n[[allow]]\nsrc = [\"phone-stock\"]\ndst = [\"nas\"]\nports = [\"tcp/443\"]\n";
+    let stricter = "version = 1\n[[allow]]\nsrc = [\"phone-stock\"]\ndst = [\"nas\"]\nports = [\"tcp/22\"]\n";
+
+    let mut scene = Scene::home().with_policy(permissive);
+    let mut state = scene.state();
+    let held = psks(&[STOCK, KIOSK]);
+    let mut builder = NetmapBuilder::new(node(HUB));
+
+    let (before, _) = builder.build(&state, &held, at(T0)).expect("initial netmap");
+    assert!(before.policy().fault().is_none(), "{:?}", before.policy());
+    assert!(
+        !before.policy().compiled().forward().is_empty(),
+        "initial permissive policy must allow traffic"
+    );
+
+    // Sign a rival roster at the same serial with a different policy_toml.
+    let mut rival = scene.roster.clone();
+    rival.policy_toml = stricter.to_owned();
+    scene.rival = Some(rival.clone());
+    let rival_validated =
+        hopak_proto::Roster::from_payload(hopak_proto::signed::encode_payload(&rival).expect("encode rival"))
+            .expect("valid rival");
+    state
+        .apply_roster(common::authority().sign(&rival_validated))
+        .expect("apply rival roster");
+    assert!(state.has_contested_policy(), "rival policies must be contested");
+
+    let (after, _) = builder.build(&state, &held, at(T0)).expect("contested netmap");
+    assert_eq!(
+        after.policy().compiled().forward(),
+        [],
+        "contested policy must fail closed with zero forward rules even when cached"
+    );
+    assert_eq!(
+        after,
+        build_netmap(&state, node(HUB), &held, at(T0))
+            .expect("fresh builder")
+            .0
+    );
+}

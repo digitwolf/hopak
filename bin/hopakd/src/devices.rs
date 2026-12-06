@@ -1452,6 +1452,7 @@ pub(crate) mod tests {
             not_after: 0,
             renewals: 0,
             exit,
+            quic_spki_commit: Vec::new(),
         });
         let granted = Roster::from_payload(encode_payload(&message).unwrap()).unwrap();
         let mut state = empty();

@@ -431,7 +431,7 @@ fn start_with_options_checks_compiled_backends_and_json() {
 )]
 fn the_c_abi_runs_a_quinn_pqc_spoke_with_options() {
     use hopak_proto::WgPublicKey;
-    use hopak_quinn::{CaSecretSeed, OwnerCaSigner, derive_participant_spki};
+    use hopak_quinn::{CaSecretSeed, OwnerCaSigner};
     use hopak_trust::WgSecretKey;
     use hpk_spoke::options::{CertMode, PqKem, PqSig};
     use hpk_spoke::{NetChange, SpokeBackend, TunnelOptions};
@@ -474,6 +474,11 @@ fn the_c_abi_runs_a_quinn_pqc_spoke_with_options() {
     assert_eq!(bad_rc, -13);
 
     // OwnerCa CNSA 2.0 end-to-end through `hpk_spoke_start_with_options`.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(60);
     let ca = OwnerCaSigner::new(CaSecretSeed::from_bytes(&[0x77; 32]), PqSig::MlDsa87);
     let ca_cert = ca.root_ca_cert_der().unwrap();
     let spoke_cfg_tmp = config::parse(&format!(
@@ -484,16 +489,34 @@ fn the_c_abi_runs_a_quinn_pqc_spoke_with_options() {
     .unwrap();
     let hub_sk = WgSecretKey::from_bytes(hub_cfg.private_key().unwrap().expose());
     let spoke_sk = WgSecretKey::from_bytes(spoke_cfg_tmp.private_key().unwrap().expose());
+    let hub_seed = Zeroizing::new([0x71_u8; 32]);
+    let spoke_seed = Zeroizing::new([0x72_u8; 32]);
+    let hub_spki = hopak_quinn::derive_participant_spki_from_seed(
+        &hopak_quinn::QuicIdentitySeed::from_bytes(&hub_seed),
+        WgPublicKey::from_bytes(*hub_sk.public_key().as_bytes()),
+        PqSig::MlDsa87,
+    )
+    .unwrap();
+    let spoke_spki = hopak_quinn::derive_participant_spki_from_seed(
+        &hopak_quinn::QuicIdentitySeed::from_bytes(&spoke_seed),
+        WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
+        PqSig::MlDsa87,
+    )
+    .unwrap();
     let hub_leaf = ca
-        .issue_participant_cert(
+        .issue_participant_cert_at(
             WgPublicKey::from_bytes(*hub_sk.public_key().as_bytes()),
-            &derive_participant_spki(&hub_sk, PqSig::MlDsa87).unwrap(),
+            &hub_spki,
+            now_secs,
+            hopak_quinn::CERT_ROTATION_SECS,
         )
         .unwrap();
     let spoke_leaf = ca
-        .issue_participant_cert(
+        .issue_participant_cert_at(
             WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
-            &derive_participant_spki(&spoke_sk, PqSig::MlDsa87).unwrap(),
+            &spoke_spki,
+            now_secs,
+            hopak_quinn::CERT_ROTATION_SECS,
         )
         .unwrap();
 
@@ -504,6 +527,7 @@ fn the_c_abi_runs_a_quinn_pqc_spoke_with_options() {
         pq_sig: PqSig::MlDsa87,
         owner_ca_cert_der: Some(ca_cert.as_ref().to_vec()),
         participant_cert_der: Some(hub_leaf.as_ref().to_vec()),
+        quic_identity_seed: Some(hub_seed),
         ..TunnelOptions::default()
     };
     let (hub_end, hub_tun) = UnixDatagram::pair().unwrap();
@@ -528,16 +552,19 @@ fn the_c_abi_runs_a_quinn_pqc_spoke_with_options() {
     ));
     let c_config = Zeroizing::new(CString::new(spoke_text.as_str()).unwrap().into_bytes_with_nul());
     let c_endpoint = CString::new(endpoint.to_string()).unwrap();
-    let options_json = serde_json::json!({
-        "backend": "quinn",
-        "cert_mode": "owner-ca",
-        "pq_kem": "mlkem1024",
-        "pq_sig": "mldsa87",
-        "owner_ca_cert_base64": STANDARD.encode(ca_cert.as_ref()),
-        "participant_cert_base64": STANDARD.encode(spoke_leaf.as_ref()),
-    })
-    .to_string();
-    let c_options = CString::new(options_json).unwrap();
+    let options_json = Zeroizing::new(
+        serde_json::json!({
+            "backend": "quinn",
+            "cert_mode": "owner-ca",
+            "pq_kem": "mlkem1024",
+            "pq_sig": "mldsa87",
+            "owner_ca_cert_base64": STANDARD.encode(ca_cert.as_ref()),
+            "participant_cert_base64": STANDARD.encode(spoke_leaf.as_ref()),
+            "quic_identity_seed_base64": STANDARD.encode(spoke_seed.as_slice()),
+        })
+        .to_string(),
+    );
+    let c_options = Zeroizing::new(CString::new(options_json.as_str()).unwrap().into_bytes_with_nul());
     let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
     spoke_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 
@@ -547,7 +574,7 @@ fn the_c_abi_runs_a_quinn_pqc_spoke_with_options() {
             c_config.as_ptr().cast(),
             c_endpoint.as_ptr(),
             spoke_end.as_raw_fd(),
-            c_options.as_ptr(),
+            c_options.as_ptr().cast(),
             None,
             std::ptr::null_mut(),
         )

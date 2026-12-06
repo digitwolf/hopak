@@ -369,6 +369,7 @@ fn claim(serial: u64) -> InBand {
         serial: Serial::from(serial),
         roster_hash: RosterHash::from_bytes([0x11; 32]),
         fresh_time: WallTime::from(0),
+        crl_number: hopak_proto::CrlNumber::from(0),
     }
 }
 
@@ -660,6 +661,7 @@ async fn a_head_is_fetched_within_a_minute_of_the_peers_sync_port_serving_after_
                 .object(),
         ),
         fresh_time: WallTime::from(0),
+        crl_number: hopak_proto::CrlNumber::from(0),
     };
     let announcer = tokio::spawn(async move {
         loop {
@@ -1000,6 +1002,7 @@ async fn a_peer_that_signs_its_own_record_again_and_again_is_cut_off_at_16_repea
             serial: 1,
             roster_hash: hash.into(),
             time,
+            crl_number: 0,
         };
         let payload = encode_payload(&message).unwrap();
         identity().sign(&FreshnessStmt::from_payload(payload).unwrap())
@@ -1007,7 +1010,7 @@ async fn a_peer_that_signs_its_own_record_again_and_again_is_cut_off_at_16_repea
     let (mut stream, _) = inbound(&wire, 40_008).await;
     let statements = (1..=40).map(|k| {
         Msg::Update(wire::Update {
-            freshness: vec![statement(T0 + 1000 + k).into_wire()],
+            freshness: vec![statement(T0 + k).into_wire()],
             ..wire::Update::default()
         })
     });

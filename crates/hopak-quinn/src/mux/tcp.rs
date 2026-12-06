@@ -846,9 +846,17 @@ pub(crate) fn spawn_tcp_supervisor(ctx: TcpFallbackRuntime) -> JoinHandle<()> {
         loop {
             tick.tick().await;
             let now = Instant::now();
+            let to_sample = {
+                let guard = ctx.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.peers_needing_udp_confirm()
+            };
+            let rx_samples: Vec<(WgPublicKey, u64)> = to_sample
+                .into_iter()
+                .map(|(key, conn)| (key, crate::mux::authenticated_rx_frames(&conn.stats())))
+                .collect();
             let plans = {
                 let mut guard = ctx.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.poll_tcp_actions(now, &ctx.settings)
+                guard.poll_tcp_actions(now, &ctx.settings, &rx_samples)
             };
 
             for plan in plans {

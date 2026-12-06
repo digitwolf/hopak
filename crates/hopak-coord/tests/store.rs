@@ -797,3 +797,53 @@ fn old_non_checkpoint_rosters_are_compacted_while_preserving_restore() -> TestRe
     assert_eq!(reopened.forged_rows(), 0);
     Ok(())
 }
+
+#[test]
+fn store_rejects_future_skew_freshness_statements_on_publish_and_update() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut store = initialised(dir.path());
+    submit(&mut store, signed_roster(1));
+    let state = store.state().expect("initialised state");
+    let roster = state.roster().expect("roster 1").object();
+    let hash = hopak_trust::roster_hash(roster);
+    let now_s = now().as_secs();
+    let too_far = now_s + hopak_trust::MAX_FRESHNESS_FUTURE_SKEW_SECS + 10;
+
+    let make_stmt = |time: u64| {
+        let msg = hopak_proto::wire::FreshnessStmt {
+            mesh_id: mesh().into(),
+            serial: 1,
+            roster_hash: hash.into(),
+            time,
+            crl_number: 0,
+        };
+        let payload = hopak_proto::signed::encode_payload(&msg).expect("encode");
+        let stmt = hopak_proto::FreshnessStmt::from_payload(payload).expect("valid");
+        common::hub_identity().sign(&stmt).into_wire()
+    };
+
+    let refused = store.publish_freshness(make_stmt(too_far), Origin::AgentSocket, now())?;
+    assert!(
+        matches!(
+            refused,
+            hopak_coord::FreshnessVerdict::Refused(hopak_trust::FreshnessRejection::FutureTime { .. })
+        ),
+        "publish_freshness must reject > now + 300s: {refused:?}"
+    );
+
+    let update = hopak_proto::wire::Update {
+        freshness: vec![make_stmt(too_far)],
+        ..hopak_proto::wire::Update::default()
+    };
+    let outcome = store.apply_update(update, Origin::AgentSocket, None, now())?;
+    assert_eq!(
+        outcome.refusals.len(),
+        1,
+        "apply_update must reject future-skew freshness statement"
+    );
+
+    // An in-bounds statement succeeds.
+    let ok = store.publish_freshness(make_stmt(now_s + 60), Origin::AgentSocket, now())?;
+    assert!(matches!(ok, hopak_coord::FreshnessVerdict::Stored), "{ok:?}");
+    Ok(())
+}

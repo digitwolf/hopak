@@ -152,6 +152,7 @@ pub fn sign_with_lifecycle(
         not_after: issued_at.saturating_add(VALIDITY_S),
         next_wg_pub: next_wg_pub.map(Vec::from).unwrap_or_default(),
         key_issued_at: key_issued,
+        quic_spki_commit: Vec::new(),
     };
     let record = NodeRecord::from_payload(encode_payload(&message)?)?;
     Ok(keys.identity.sign(&record))
@@ -450,6 +451,7 @@ mod tests {
             not_after: T0 + VALIDITY_S,
             next_wg_pub: Vec::new(),
             key_issued_at: T0,
+            quic_spki_commit: Vec::new(),
         };
         NodeRecord::from_payload(encode_payload(&message).unwrap()).unwrap()
     }

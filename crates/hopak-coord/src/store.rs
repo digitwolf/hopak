@@ -770,7 +770,8 @@ impl Store {
             .map_err(|source| FreshnessRejection::NotVerified { source })
             .and_then(|offered| {
                 let mut next = current.state.clone();
-                next.apply_freshness(offered).map(|applied| (applied, next))
+                next.apply_freshness_at(offered, now)
+                    .map(|applied| (applied, next))
             });
         match outcome {
             Ok((Applied::Changed(change), next)) => {
@@ -1745,7 +1746,7 @@ impl UpdateBatch<'_, '_> {
                     continue;
                 }
             };
-            match self.next.apply_freshness(offered) {
+            match self.next.apply_freshness_at(offered, self.now) {
                 Ok(Applied::Changed(change)) => {
                     self.changed = true;
                     tracing::info!(

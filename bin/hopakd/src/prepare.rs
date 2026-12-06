@@ -530,6 +530,7 @@ mod tests {
             not_after: T0 + 180 * DAY,
             renewals: 0,
             exit: false,
+            quic_spki_commit: Vec::new(),
         }
     }
 

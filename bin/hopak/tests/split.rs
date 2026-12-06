@@ -609,6 +609,7 @@ fn record_of(identity: &IdentitySecretKey, mesh: hopak_proto::MeshId, node: u32,
         cap,
         issued_at,
         not_after: issued_at + 7 * common::DAY,
+        key_issued_at: issued_at,
         ..wire::NodeRecord::default()
     };
     let payload = hopak_proto::signed::encode_payload(&message).unwrap();

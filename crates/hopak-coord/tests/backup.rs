@@ -46,6 +46,7 @@ fn signed_freshness(roster: &wire::Roster, time: u64) -> wire::Signed {
             serial: roster.serial,
             roster_hash: hash.into(),
             time,
+            crl_number: 0,
         })
         .expect("freshness encodes"),
     )

@@ -32,7 +32,7 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 pub(crate) use cid::MacCidGenerator;
-pub(crate) use state::{InboundCarrier, OutboundPlan, PeerMuxState};
+pub(crate) use state::{InboundCarrier, OutboundPlan, PeerMuxState, authenticated_rx_frames};
 pub use stealth::WIRE_HEADER_LEN;
 pub(crate) use tcp::{
     TcpFallbackCounters, TcpFallbackRuntime, TcpRxFrame, TcpRxQueue, bind_tcp_listener,
@@ -541,6 +541,22 @@ impl PeerMuxSocket {
                 };
                 accepted += 1;
             }
+        }
+        let to_sample = if guard.has_unsampled_baselines() {
+            guard.take_unsampled_baselines()
+        } else {
+            Vec::new()
+        };
+        drop(guard);
+        if !to_sample.is_empty() {
+            let samples: Vec<(hopak_proto::WgPublicKey, u64)> = to_sample
+                .into_iter()
+                .map(|(key, conn)| (key, authenticated_rx_frames(&conn.stats())))
+                .collect();
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .apply_rx_baselines(&samples);
         }
         accepted
     }

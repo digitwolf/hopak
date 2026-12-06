@@ -880,7 +880,9 @@ fn enrolment_text(rejection: &EnrolRejection) -> String {
         | EnrolRejection::IdentityKey { .. }
         | EnrolRejection::IdentityKeyHeld { .. }
         | EnrolRejection::Record { .. }
-        | EnrolRejection::RecordNode { .. } => chain(rejection).to_string(),
+        | EnrolRejection::RecordNode { .. }
+        | EnrolRejection::InviteRevoked { .. }
+        | EnrolRejection::KeyRevoked { .. } => chain(rejection).to_string(),
     }
 }
 

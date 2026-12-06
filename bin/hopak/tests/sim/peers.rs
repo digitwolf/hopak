@@ -187,6 +187,7 @@ impl SimPeers {
             serial: Serial::from(serial),
             roster_hash: RosterHash::from_bytes([0x99; 32]),
             fresh_time: WallTime::from(0),
+            crl_number: hopak_proto::CrlNumber::from(0),
         };
         let mut datagram = Vec::new();
         inband::encode(&head, &mut datagram).unwrap();

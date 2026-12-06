@@ -230,6 +230,7 @@ pub fn add_spoke(
         not_after,
         renewals: 0,
         exit: false,
+        quic_spki_commit: Vec::new(),
     });
 }
 

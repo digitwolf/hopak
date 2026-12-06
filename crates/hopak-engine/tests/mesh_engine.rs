@@ -877,6 +877,7 @@ fn inband_head_gossip_triggers_sync_for_higher_serial() {
             serial: hopak_proto::Serial::from(9),
             roster_hash: hopak_proto::RosterHash::from_bytes([0xAB; 32]),
             fresh_time: WallTime::from(T0 + 15),
+            crl_number: hopak_proto::CrlNumber::from(0),
         },
         &mut wire_head,
     )

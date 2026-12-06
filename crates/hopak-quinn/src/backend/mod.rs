@@ -28,9 +28,9 @@ use crate::certs::build_node_cert_with_seed;
 use crate::defense::{DefenseTelemetry, FastDropCache};
 use crate::error::QuinnError;
 use crate::mux::{
-    PeerMuxSocket, PeerMuxState, TcpFallbackCounters, TcpFallbackRuntime, TcpRxQueue, bind_tcp_listener,
-    bind_udp_socket, build_tcp_client_config, build_tcp_server_config, spawn_tcp_listener,
-    spawn_tcp_supervisor,
+    PeerMuxSocket, PeerMuxState, TcpFallbackCounters, TcpFallbackRuntime, TcpRxQueue,
+    authenticated_rx_frames, bind_tcp_listener, bind_udp_socket, build_tcp_client_config,
+    build_tcp_server_config, spawn_tcp_listener, spawn_tcp_supervisor,
 };
 use crate::settings::{
     CertMode, PeerCarrier, QuicIdentitySeed, QuicSpkiCommit, QuinnSettings, TcpFallbackStats,
@@ -819,6 +819,20 @@ impl QuinnBackend {
     }
 
     fn read_snapshot(&self) -> Result<Vec<PeerStats>, QuinnError> {
+        struct PeerSnapshotRow {
+            key: WgPublicKey,
+            conn: Option<quinn::Connection>,
+            handshake_at: Option<Instant>,
+            rx_bytes: u64,
+            tx_bytes: u64,
+        }
+        struct SampledPeerRow {
+            key: WgPublicKey,
+            rx_frames: Option<u64>,
+            handshake_at: Option<Instant>,
+            rx_bytes: u64,
+            tx_bytes: u64,
+        }
         let Some(active) = &self.active else {
             return Err(QuinnError::Tun {
                 ifname: self.device.interface(),
@@ -829,39 +843,61 @@ impl QuinnBackend {
             });
         };
         let now = Instant::now();
-        let peers = active
-            .pipeline
-            .peers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peer_rows: Vec<PeerSnapshotRow> = {
+            let peers = active
+                .pipeline
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            peers
+                .iter()
+                .map(|(key, peer)| PeerSnapshotRow {
+                    key: *key,
+                    conn: peer.connection.clone(),
+                    handshake_at: peer.handshake_at,
+                    rx_bytes: peer.rx_bytes.load(Ordering::Relaxed),
+                    tx_bytes: peer.tx_bytes.load(Ordering::Relaxed),
+                })
+                .collect()
+        };
+        // Sample `conn.stats()` outside `mux` lock to avoid AB-BA lock inversion with `quinn::Connection`.
+        let sampled: Vec<SampledPeerRow> = peer_rows
+            .into_iter()
+            .map(|row| SampledPeerRow {
+                key: row.key,
+                rx_frames: row.conn.as_ref().map(|c| authenticated_rx_frames(&c.stats())),
+                handshake_at: row.handshake_at,
+                rx_bytes: row.rx_bytes,
+                tx_bytes: row.tx_bytes,
+            })
+            .collect();
+
         let mut mux = active
             .pipeline
             .mux
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let mut stats = Vec::with_capacity(peers.len());
+        let mut stats = Vec::with_capacity(sampled.len());
         let mut promoted_endpoints = Vec::new();
-        for (key, peer) in peers.iter() {
-            let endpoint = if peer.connection.is_some() {
-                let outcome = mux.confirm_authenticated_rx(*key);
+        for row in sampled {
+            let endpoint = if let Some(frames) = row.rx_frames {
+                let outcome = mux.confirm_authenticated_rx(row.key, frames);
                 if let Some(roamed) = outcome.promoted {
                     promoted_endpoints.push(roamed);
                 }
                 outcome.current
             } else {
-                mux.endpoint_of(key)
+                mux.endpoint_of(&row.key)
             };
             stats.push(PeerStats {
-                key: *key,
+                key: row.key,
                 endpoint,
-                handshake_age: peer.handshake_at.map(|at| now.saturating_duration_since(at)),
-                rx_bytes: peer.rx_bytes.load(Ordering::Relaxed),
-                tx_bytes: peer.tx_bytes.load(Ordering::Relaxed),
+                handshake_age: row.handshake_at.map(|at| now.saturating_duration_since(at)),
+                rx_bytes: row.rx_bytes,
+                tx_bytes: row.tx_bytes,
             });
         }
         drop(mux);
-        drop(peers);
         for roamed in promoted_endpoints {
             active.pipeline.emit_peer_authenticated(roamed);
         }

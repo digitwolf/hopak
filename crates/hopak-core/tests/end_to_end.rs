@@ -130,6 +130,7 @@ fn roster_message(keys: &Keys, serial: u64) -> wire::Roster {
         not_after: SPOKE_LAPSES,
         renewals: 0,
         exit: false,
+        quic_spki_commit: Vec::new(),
     };
     wire::Roster {
         format: 1,
@@ -204,6 +205,7 @@ fn record(keys: &Keys) -> NodeRecord {
         not_after: T0 + 90 * DAY,
         next_wg_pub: Vec::new(),
         key_issued_at: 0,
+        quic_spki_commit: Vec::new(),
     };
     let payload = encode_payload(&message).expect("the record is far below its size limit");
     NodeRecord::from_payload(payload).expect("the agent signs valid records only")
@@ -216,6 +218,7 @@ fn statement(roster: &Roster, time: u64) -> FreshnessStmt {
         serial: roster.serial().into(),
         roster_hash: roster_hash(roster).into(),
         time,
+        crl_number: 0,
     };
     let payload = encode_payload(&message).expect("the statement is far below its size limit");
     FreshnessStmt::from_payload(payload).expect("the agent signs valid statements only")

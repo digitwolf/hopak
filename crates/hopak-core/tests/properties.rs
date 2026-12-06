@@ -669,10 +669,21 @@ proptest! {
         let world = World::new(&draw);
         for (me, now) in [1, 2].into_iter().flat_map(|me| times.iter().map(move |now| (me, *now))) {
             let (netmap, next) = world.build(me, now);
-            // Every expiry of a draw lies on the grid, so the first later moment of the grid with
-            // another netmap is the first such moment at all.
-            let grid = (1..).map(|step| now + 50 * step);
-            let mut grid = grid.take_while(|time| *time <= slot(LAST_SLOT) + 100);
+            // Every expiry of a draw lies on the grid or at a record's 90-day soft-rotation /
+            // 360-day mandatory key-expiry boundary (CRYPTO-07), so the first later moment in this
+            // sorted list with another netmap is the first such moment at all.
+            let grid = (1..)
+                .map(|step| now + 50 * step)
+                .take_while(|time| *time <= slot(LAST_SLOT) + 100)
+                .chain(
+                    [
+                        T0 + hopak_proto::KEY_ROTATION_SECS,
+                        T0 + hopak_proto::KEY_MAX_LIFETIME_SECS,
+                    ]
+                    .into_iter()
+                    .filter(|time| *time > now),
+                );
+            let mut grid = grid;
             let changes = grid.find(|time| world.build(me, *time).0 != netmap);
             prop_assert_eq!(next.map(u64::from), changes, "node {} at T0 + {}", me, now - T0);
             if let Some(time) = changes {

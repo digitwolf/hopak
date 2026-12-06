@@ -574,4 +574,22 @@ fn apply_freshness_at_rejects_future_skew_and_recovers_from_clockless_poisoning(
         .expect("valid statement replaces future-poisoned entry");
     assert!(matches!(recovered, Applied::Changed(_)));
     assert_eq!(verdict(&state, now), FreshnessVerdict::Fresh);
+
+    // apply_batch_at enforces the same future-skew rejection on incoming Update batches.
+    let report = state.apply_batch_at(
+        hopak_trust::Batch {
+            freshness: vec![statement(&state, NAS, max_ok + 60).into_wire()],
+            ..hopak_trust::Batch::default()
+        },
+        at(now),
+    );
+    assert_eq!(report.refused(), 1);
+    assert!(
+        matches!(
+            report.freshness.first(),
+            Some(Err(FreshnessRejection::FutureTime { .. }))
+        ),
+        "{:?}",
+        report.freshness
+    );
 }

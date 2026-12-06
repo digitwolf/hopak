@@ -161,6 +161,7 @@ pub enum GossipOut {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SyncGoal {
     claim: Option<RosterHead>,
+    crl_claim: Option<CrlNumber>,
     crl: Option<CrlNumber>,
 }
 
@@ -173,12 +174,18 @@ pub struct PeerGossip {
     sent: Option<(Mono, RosterHead)>,
     /// Rival roster heads last sent to this peer while equivocation is active.
     sent_rivals: Vec<RosterHead>,
+    /// CRL number last advertised to this peer in a `Head` (`None` when zero / no CRL).
+    sent_crl: Option<CrlNumber>,
+    /// Last non-zero CRL number advertised by this peer in a `Head`.
+    received_crl: Option<CrlNumber>,
     received: Option<(Mono, RosterHead, WallTime)>,
     answered: Option<Mono>,
     /// Whether a `Head` of the peer arrived since its session started here.
     greeted: bool,
     /// The head the peer last claimed that the node has not reached.
     claim: Option<RosterHead>,
+    /// A non-zero CRL number advertised by the peer that differs from this node's held CRL.
+    crl_claim: Option<CrlNumber>,
     /// Highest standalone CRL number already synced to this peer on an opened sync stream.
     pushed_crl: Option<CrlNumber>,
     /// Standalone CRL number awaiting a two-way sync stream with this peer.
@@ -199,10 +206,13 @@ impl PeerGossip {
             next_head: None,
             sent: None,
             sent_rivals: Vec::new(),
+            sent_crl: None,
+            received_crl: None,
             received: None,
             answered: None,
             greeted: false,
             claim: None,
+            crl_claim: None,
             pushed_crl: None,
             crl_sync_wanted: None,
             syncing: None,
@@ -290,7 +300,10 @@ impl Gossip {
         let syncs = self
             .peers
             .values()
-            .filter(|peer| (peer.claim.is_some() || peer.crl_sync_wanted.is_some()) && peer.syncing.is_none())
+            .filter(|peer| {
+                (peer.claim.is_some() || peer.crl_claim.is_some() || peer.crl_sync_wanted.is_some())
+                    && peer.syncing.is_none()
+            })
             .map(|peer| peer.next_sync);
         heads.chain(syncs).min()
     }
@@ -338,9 +351,10 @@ impl Gossip {
                     peer.next_head = Some(now.saturating_add(HEAD_INTERVAL));
                     send_heads(now, node, peer, ours, rivals, out);
                     if let Some(num) = crl
-                        && peer.pushed_crl.is_none_or(|pushed| num > pushed)
+                        && peer.pushed_crl != Some(num)
+                        && peer.received_crl != Some(num)
                     {
-                        peer.crl_sync_wanted = Some(peer.crl_sync_wanted.map(|w| w.max(num)).unwrap_or(num));
+                        peer.crl_sync_wanted = Some(num);
                     }
                 }
                 (true, false) => {
@@ -372,6 +386,7 @@ impl Gossip {
             serial,
             roster_hash,
             fresh_time,
+            crl_number,
         } = *msg
         else {
             return;
@@ -386,20 +401,33 @@ impl Gossip {
             return;
         };
         peer.received = Some((now, theirs, fresh_time));
+        peer.received_crl = (crl_number.get() > 0).then_some(crl_number);
         let first = !peer.greeted;
         peer.greeted = true;
+        let our_crl = state.crl_number().unwrap_or(CrlNumber::from(0));
+        if crl_number.get() > 0 && crl_number == our_crl {
+            peer.pushed_crl = Some(crl_number);
+            if peer.crl_sync_wanted == Some(crl_number) {
+                peer.crl_sync_wanted = None;
+            }
+        }
+        // A peer advertising a different non-zero CRL number may hold a newer or rank-0-override CRL
+        // that we lack; schedule a paced two-way sync to reconcile.
+        peer.crl_claim = (crl_number.get() > 0 && crl_number != our_crl).then_some(crl_number);
         let mine = ours.and_then(roster_head);
         if !reached(state, theirs) {
             peer.claim = Some(theirs);
             return;
         }
-        // The node is at the peer's head or past it: nothing to fetch. A sync that runs goes on, and is
-        // judged by the head it was started for. A head below its own, or another roster of its serial
-        // (including when this node holds rival equivocation rosters), is answered so the peer fetches
-        // what it lacks; so is the first head of the peer's session.
+        // The node is at the peer's head or past it: nothing to fetch for rosters. If the peer advertises
+        // a different non-zero CRL number, let `due()` open a paced sync rather than only answering.
         peer.claim = None;
+        if peer.crl_claim.is_some() {
+            return;
+        }
         let behind = mine.is_some_and(|mine| mine != theirs)
-            || rivals.iter().filter_map(roster_head).any(|r| r != theirs);
+            || rivals.iter().filter_map(roster_head).any(|r| r != theirs)
+            || our_crl != crl_number;
         let may_answer = peer
             .answered
             .is_none_or(|at| now >= at.saturating_add(ANSWER_PAUSE));
@@ -426,15 +454,22 @@ impl Gossip {
             if peer.claim.is_some_and(|claim| reached(state, claim)) {
                 peer.claim = None;
             }
+            if peer.crl_claim.is_some_and(|claim| crl == Some(claim)) {
+                peer.crl_claim = None;
+            }
             let sent = peer.sent.map(|(_, head)| head);
-            if peer.live && mine.is_some() && (sent != mine || peer.sent_rivals != rival_list) {
+            if peer.live
+                && mine.is_some()
+                && (sent != mine || peer.sent_rivals != rival_list || peer.sent_crl != crl)
+            {
                 send_heads(now, *node, peer, ours, rivals, out);
             }
             if peer.live
                 && let Some(num) = crl
-                && peer.pushed_crl.is_none_or(|pushed| num > pushed)
+                && peer.pushed_crl != Some(num)
+                && peer.received_crl != Some(num)
             {
-                peer.crl_sync_wanted = Some(peer.crl_sync_wanted.map(|w| w.max(num)).unwrap_or(num));
+                peer.crl_sync_wanted = Some(num);
             }
         }
     }
@@ -450,14 +485,26 @@ impl Gossip {
             return;
         };
         if opened && let Some(num) = started.crl {
-            peer.pushed_crl = Some(peer.pushed_crl.map(|pushed| pushed.max(num)).unwrap_or(num));
-            if peer.crl_sync_wanted.is_some_and(|wanted| wanted <= num) {
+            peer.pushed_crl = Some(num);
+            if peer.crl_sync_wanted == Some(num) {
+                peer.crl_sync_wanted = None;
+            }
+        }
+        if opened
+            && let Some(claim) = started.crl_claim
+            && state.crl_number() == Some(claim)
+        {
+            peer.pushed_crl = Some(claim);
+            if peer.crl_sync_wanted == Some(claim) {
                 peer.crl_sync_wanted = None;
             }
         }
         let claim_ok = started.claim.is_none_or(|claim| reached(state, claim));
+        let crl_claim_ok = started
+            .crl_claim
+            .is_none_or(|claim| state.crl_number() == Some(claim));
         let crl_ok = started.crl.is_none() || opened;
-        if claim_ok && crl_ok {
+        if claim_ok && crl_claim_ok && crl_ok {
             peer.failures = 0;
             peer.next_sync = now.saturating_add(SYNC_PAUSE);
         } else {
@@ -473,6 +520,12 @@ impl Gossip {
         if peer.claim.is_some_and(|claim| reached(state, claim)) {
             peer.claim = None;
         }
+        if peer
+            .crl_claim
+            .is_some_and(|claim| state.crl_number() == Some(claim))
+        {
+            peer.crl_claim = None;
+        }
     }
 
     /// Sends what is due at `now`: the periodic heads, and the syncs claims or CRL pushes wait for.
@@ -487,12 +540,13 @@ impl Gossip {
                 peer.next_head = Some(at.saturating_add(HEAD_INTERVAL.saturating_mul(intervals)));
                 send_heads(now, *node, peer, ours, rivals, out);
             }
-            if (peer.claim.is_some() || peer.crl_sync_wanted.is_some())
+            if (peer.claim.is_some() || peer.crl_claim.is_some() || peer.crl_sync_wanted.is_some())
                 && peer.syncing.is_none()
                 && now >= peer.next_sync
             {
                 peer.syncing = Some(SyncGoal {
                     claim: peer.claim,
+                    crl_claim: peer.crl_claim,
                     crl: peer.crl_sync_wanted,
                 });
                 peer.syncs = peer.syncs.saturating_add(1);
@@ -503,8 +557,8 @@ impl Gossip {
 }
 
 /// The `Head` of the roster `state` acts on: its serial, its hash (the lowest while rosters of one serial
-/// disagree, ISSUES #15), and the time of the newest freshness statement about it, or the epoch when the
-/// node holds none. `None` before the first roster.
+/// disagree, ISSUES #15), the time of the newest freshness statement about it (or the epoch when the node
+/// holds none), and the active CRL number (or `0` when none is held). `None` before the first roster.
 pub fn head(state: &TrustState) -> Option<InBand> {
     let (serial, hash) = (state.serial()?, state.hash()?);
     let fresh_time = state
@@ -514,10 +568,12 @@ pub fn head(state: &TrustState) -> Option<InBand> {
         .map(FreshnessStmt::time)
         .max()
         .unwrap_or(WallTime::from(0));
+    let crl_number = state.crl_number().unwrap_or(CrlNumber::from(0));
     Some(InBand::Head {
         serial,
         roster_hash: hash,
         fresh_time,
+        crl_number,
     })
 }
 
@@ -540,6 +596,7 @@ pub fn rival_heads(state: &TrustState) -> Vec<InBand> {
         .map(FreshnessStmt::time)
         .max()
         .unwrap_or(WallTime::from(0));
+    let crl_number = state.crl_number().unwrap_or(CrlNumber::from(0));
     let mut out = Vec::new();
     for roster in state.rosters_since(serial) {
         if roster.object().serial() != serial {
@@ -551,6 +608,7 @@ pub fn rival_heads(state: &TrustState) -> Vec<InBand> {
                 serial,
                 roster_hash: hash,
                 fresh_time,
+                crl_number,
             });
         }
     }
@@ -601,6 +659,9 @@ fn send_heads(
     };
     if let Some(head) = roster_head(msg) {
         peer.sent = Some((now, head));
+    }
+    if let InBand::Head { crl_number, .. } = *msg {
+        peer.sent_crl = (crl_number.get() > 0).then_some(crl_number);
     }
     out.push(GossipOut::SendInBand {
         to: node,

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use hopak_core::{DeviceId, DeviceSpec, IpNet, PeerOp, WgBackend as _};
 use hopak_proto::WgPublicKey;
-use hopak_quinn::{Framing as QuinnFraming, QuinnBackend, TunOpener};
+use hopak_quinn::{Framing as QuinnFraming, QuicIdentitySeed, QuicSpkiCommit, QuinnBackend, TunOpener};
 use hopak_trust::WgSecretKey;
 use tokio::sync::{mpsc, watch};
 
@@ -85,6 +85,12 @@ async fn start_quinn_backend(
 
     let mut backend = QuinnBackend::open(DeviceId::Gateway, setup.options.to_quinn_settings(), Some(opener))
         .map_err(|err| EngineError::Quinn(Box::new(err)))?;
+    if let Some(seed) = &setup.options.quic_identity_seed {
+        backend = backend.with_identity_seed(QuicIdentitySeed::from_bytes(seed));
+    }
+    if let Some(commit) = setup.options.peer_spki_commit {
+        backend.pin_peer_spki(setup.peer_key, QuicSpkiCommit::from_bytes(commit));
+    }
 
     let spec = DeviceSpec {
         device: DeviceId::Gateway,

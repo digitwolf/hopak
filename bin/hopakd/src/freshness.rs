@@ -8,7 +8,8 @@
 
 use hopak_proto::signed::encode_payload;
 use hopak_proto::{
-    FreshnessMode, FreshnessStmt, MeshId, NodeId, Roles, RosterHash, Serial, ValidationError, WallTime, wire,
+    CrlNumber, FreshnessMode, FreshnessStmt, MeshId, NodeId, Roles, RosterHash, Serial, ValidationError,
+    WallTime, wire,
 };
 use hopak_trust::{FreshnessVerdict, Signed, TrustState, Verified};
 
@@ -53,7 +54,8 @@ pub fn next_due(state: &TrustState, me: NodeId) -> Option<WallTime> {
     own_statement(state, me).and_then(|stmt| stmt.object().time().checked_add_secs(WITNESS_INTERVAL_S))
 }
 
-/// Signs a [`FreshnessStmt`] for `(mesh, serial, roster_hash)` at `now` with this node's identity key.
+/// Signs a [`FreshnessStmt`] for `(mesh, serial, roster_hash, crl_number)` at `now` with this node's
+/// identity key.
 ///
 /// # Errors
 ///
@@ -63,6 +65,7 @@ pub fn sign(
     mesh: MeshId,
     serial: Serial,
     roster_hash: RosterHash,
+    crl_number: Option<CrlNumber>,
     now: WallTime,
 ) -> Result<Signed<FreshnessStmt>, ValidationError> {
     let message = wire::FreshnessStmt {
@@ -70,6 +73,7 @@ pub fn sign(
         serial: serial.get(),
         roster_hash: roster_hash.into(),
         time: now.as_secs(),
+        crl_number: crl_number.map(CrlNumber::get).unwrap_or(0),
     };
     let stmt = FreshnessStmt::from_payload(encode_payload(&message)?)?;
     Ok(keys.identity.sign(&stmt))
@@ -127,10 +131,14 @@ mod tests {
 
         let serial = state.serial().unwrap();
         let hash = state.hash().unwrap();
-        let signed = sign(&keys(1), mesh(), serial, hash, t0).unwrap();
-        let applied = state.apply_freshness(signed).unwrap();
+        let signed = sign(&keys(1), mesh(), serial, hash, Some(CrlNumber::from(7)), t0).unwrap();
+        let applied = state.apply_freshness_at(signed, t0).unwrap();
         assert!(applied.is_changed());
         assert_eq!(own_statement(&state, node(1)).unwrap().object().time(), t0);
+        assert_eq!(
+            own_statement(&state, node(1)).unwrap().object().crl_number(),
+            Some(CrlNumber::from(7))
+        );
 
         // Not due again before an hour has elapsed.
         assert!(!needs_new(

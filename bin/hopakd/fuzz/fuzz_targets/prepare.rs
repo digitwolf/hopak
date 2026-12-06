@@ -59,7 +59,10 @@ fn state() -> Option<&'static TrustState> {
                     sync_port: 8767,
                     ..wire::Params::default()
                 }),
-                members: vec![member(1, "hub", "192.0.2.1:51820"), member(2, "box2", "192.0.2.2:51820")],
+                members: vec![
+                    member(1, "hub", "192.0.2.1:51820"),
+                    member(2, "box2", "192.0.2.2:51820"),
+                ],
                 spokes: vec![wire::Spoke {
                     node_id: 20,
                     name: "tablet".into(),
@@ -70,13 +73,19 @@ fn state() -> Option<&'static TrustState> {
                     not_after: 1_900_000_000 + 180 * 86_400,
                     renewals: 0,
                     exit: false,
+                    quic_spki_commit: Vec::new(),
                 }],
                 writer: "fuzz".into(),
                 ..wire::Roster::default()
             };
             let roster = Roster::from_payload(encode_payload(&message).ok()?).ok()?;
             let signed = Signed::from_wire(authority.sign(&roster).into_wire()).ok()?;
-            let mut state = TrustState::new(mesh, Anchor::AuthorityKey { key: authority.public_key() });
+            let mut state = TrustState::new(
+                mesh,
+                Anchor::AuthorityKey {
+                    key: authority.public_key(),
+                },
+            );
             state.apply_roster(signed).ok()?;
             Some(state)
         })

@@ -126,7 +126,15 @@ const _: () = {
 /// rollback operations across processes and concurrent in-process callers.
 #[derive(Debug)]
 pub struct UpdateLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing so a concurrently `fork()`ed
+        // child process (before `exec()` closes `O_CLOEXEC` descriptors) cannot keep the lock held.
+        let _unlocked = self.file.unlock();
+    }
 }
 
 impl UpdateLock {
@@ -149,7 +157,7 @@ impl UpdateLock {
             })?;
         let _perm = file.set_permissions(Permissions::from_mode(0o600));
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => Err(StateError::AlreadyLocked { path: lock_path }),
             Err(TryLockError::Error(source)) => Err(StateError::Io {
                 op: "locking",
