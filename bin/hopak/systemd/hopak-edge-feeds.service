@@ -1,0 +1,38 @@
+# Privilege-separated Threat-IP CIDR feed updater for Hopak Home Edge Shield.
+#
+# Runs independently of hopakd.service so hopakd stays strictly sans-HTTP with ProtectSystem=strict.
+# Downloads enabled curated presets over TLS 1.3 (strict preset allowlist, zero SSRF), validates
+# every list via hopak-core (>= 1 valid CIDR, <= 16 MiB), atomically swaps /var/lib/hopak/feeds/*.netset,
+# and notifies hopakd over agent.sock to reload kernel nftables interval sets.
+#
+# Enable with: sudo systemctl enable --now hopak-edge-feeds.timer
+
+[Unit]
+Description=hopak Edge Shield Threat-IP CIDR feed updater
+Documentation=https://github.com/digitwolf/hopak
+Wants=network-online.target
+After=network-online.target hopakd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hopak edge feeds update
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hopak
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+LimitCORE=0
+UMask=0022
+TimeoutStartSec=120

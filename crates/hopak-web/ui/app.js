@@ -198,16 +198,29 @@
     const peers = Array.isArray(status.peers) ? status.peers : [];
     const spokes = Array.isArray(status.spokes) ? status.spokes : [];
     const defense = status.defense || {};
+    const edge = status.edge || null;
     const serial = roster.serial ?? "-";
 
     $("sidebar-hub-name").textContent = node.name ? `${node.name} (Hub)` : "Hub Console";
     $("roster-pill").textContent = `Roster #${serial}`;
+
+    const edgeCard = edge
+      ? (() => {
+          const tf = edge.threat_feeds || {};
+          const c4 = tf.cidr_v4 ?? 0;
+          const c6 = tf.cidr_v6 ?? 0;
+          const stale = tf.stale_count ?? 0;
+          const staleNote = stale > 0 ? ` · ${esc(stale)} stale` : "";
+          return `<div class="kpi-card"><div class="kpi-label">Edge Threat Feeds</div><div class="kpi-value">${esc(c4 + c6)} CIDRs</div><div class="kpi-sub">Mode: ${esc(edge.mode || "off")} · v4:${esc(c4)} v6:${esc(c6)}${staleNote}</div></div>`;
+        })()
+      : "";
 
     $("overview-kpis").innerHTML = `
       <div class="kpi-card"><div class="kpi-label">Roster Serial</div><div class="kpi-value">#${esc(serial)}</div><div class="kpi-sub">${esc(roster.members ?? peers.length)} member(s)</div></div>
       <div class="kpi-card"><div class="kpi-label">Mesh Peers</div><div class="kpi-value">${esc(peers.length)}</div><div class="kpi-sub">${esc(node.mesh4 || "-")}</div></div>
       <div class="kpi-card"><div class="kpi-label">Devices / Spokes</div><div class="kpi-value">${esc(spokes.length)}</div><div class="kpi-sub">WireGuard &amp; iOS spokes</div></div>
       <div class="kpi-card"><div class="kpi-label">UDP Defense</div><div class="kpi-value">${esc(defense.active_bans ?? 0)} bans</div><div class="kpi-sub">Mode: ${esc(defense.mode || "off")} · ${esc(defense.total_drops ?? 0)} drops</div></div>
+      ${edgeCard}
     `;
 
     const coord = status.coordinator || {};

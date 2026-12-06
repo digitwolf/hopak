@@ -35,6 +35,13 @@ pub const EDGE_NFLOG_SNAPLEN: u32 = 128;
 pub const EDGE_THREAT_V4_SET: &str = "edge_threat_v4";
 /// Dynamic set holding C2/botnet/ransomware IPv6 addresses (`timeout` enabled).
 pub const EDGE_THREAT_V6_SET: &str = "edge_threat_v6";
+/// Static coalesced interval set holding external threat-IP feed IPv4 CIDRs (`flags interval`).
+pub const EDGE_THREAT_CIDR_V4_SET: &str = "edge_threat_cidr_v4";
+/// Static coalesced interval set holding external threat-IP feed IPv6 CIDRs (`flags interval`).
+pub const EDGE_THREAT_CIDR_V6_SET: &str = "edge_threat_cidr_v6";
+/// Maximum number of CIDRs emitted per `add element` statement in `nft -f -` transactions.
+/// Keeps individual script lines bounded for large threat-IP sets up to 65,536 entries.
+const NFT_ELEMENT_CHUNK_SIZE: usize = 256;
 /// Dynamic set holding quarantined LAN IPv4 client addresses (Bridge Mode only).
 pub const EDGE_QUARANTINE_V4_SET: &str = "edge_quarantine_v4";
 /// Dynamic set holding quarantined LAN IPv6 client addresses (Bridge Mode only).
@@ -148,6 +155,10 @@ pub struct EdgeFilterConfig {
     pub doh_v4: Vec<Ipv4Addr>,
     /// Known public `DoH` resolver IPv6 addresses blocked when `enforce_dns == true`.
     pub doh_v6: Vec<Ipv6Addr>,
+    /// Coalesced external threat-IP IPv4 CIDRs loaded into `@edge_threat_cidr_v4` (`flags interval`).
+    pub threat_cidr_v4: Vec<IpNet>,
+    /// Coalesced external threat-IP IPv6 CIDRs loaded into `@edge_threat_cidr_v6` (`flags interval`).
+    pub threat_cidr_v6: Vec<IpNet>,
     /// Whether to emit `nflog` group `89` helper rules (stripped via [`EdgeFilterScript::without_nflog`]).
     pub emit_nflog: bool,
 }
@@ -253,6 +264,8 @@ fn render_preamble(out: &mut Out, cfg: &EdgeFilterConfig) {
         ("edge_admin_v4", "ipv4_addr; flags interval"),
         ("edge_dns_bypass_v4", "ipv4_addr; flags interval"),
         ("edge_dns_bypass_v6", "ipv6_addr; flags interval"),
+        (EDGE_THREAT_CIDR_V4_SET, "ipv4_addr; flags interval"),
+        (EDGE_THREAT_CIDR_V6_SET, "ipv6_addr; flags interval"),
         ("edge_doh_v4", "ipv4_addr"),
         ("edge_doh_v6", "ipv6_addr"),
         ("edge_outer_ports", "inet_service"),
@@ -279,6 +292,8 @@ fn render_preamble(out: &mut Out, cfg: &EdgeFilterConfig) {
         "edge_admin_v4",
         "edge_dns_bypass_v4",
         "edge_dns_bypass_v6",
+        EDGE_THREAT_CIDR_V4_SET,
+        EDGE_THREAT_CIDR_V6_SET,
         "edge_doh_v4",
         "edge_doh_v6",
         "edge_outer_ports",
@@ -373,6 +388,20 @@ fn populate_static_sets(out: &mut Out, cfg: &EdgeFilterConfig) {
         out.line(format_args!(
             "add element {EDGE_TABLE} edge_dns_bypass_v6 {{ {} }}",
             dns_bypass_v6.join(", ")
+        ));
+    }
+    let threat_cidr_v4 = coalesce_ipnets_v4(&cfg.threat_cidr_v4);
+    for chunk in threat_cidr_v4.chunks(NFT_ELEMENT_CHUNK_SIZE) {
+        out.line(format_args!(
+            "add element {EDGE_TABLE} {EDGE_THREAT_CIDR_V4_SET} {{ {} }}",
+            chunk.join(", ")
+        ));
+    }
+    let threat_cidr_v6 = coalesce_ipnets_v6(&cfg.threat_cidr_v6);
+    for chunk in threat_cidr_v6.chunks(NFT_ELEMENT_CHUNK_SIZE) {
+        out.line(format_args!(
+            "add element {EDGE_TABLE} {EDGE_THREAT_CIDR_V6_SET} {{ {} }}",
+            chunk.join(", ")
         ));
     }
     if !cfg.doh_v4.is_empty() {
@@ -565,6 +594,12 @@ fn render_input_chain(out: &mut Out, cfg: &EdgeFilterConfig) {
         "\t\tiifname \"{wan}\" ip6 hoplimit 255 icmpv6 type {{ nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept"
     ));
     out.line(format_args!(
+        "\t\tiifname \"{wan}\" ip saddr @{EDGE_THREAT_CIDR_V4_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+    ));
+    out.line(format_args!(
+        "\t\tiifname \"{wan}\" ip6 saddr @{EDGE_THREAT_CIDR_V6_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+    ));
+    out.line(format_args!(
         "\t\tiifname \"{wan}\" udp dport @edge_outer_ports accept"
     ));
     out.line(format_args!(
@@ -633,6 +668,12 @@ fn render_forward_chain(out: &mut Out, cfg: &EdgeFilterConfig) {
     out.raw("\t\tct state related accept");
     out.raw("\t\tct state established ct direction reply accept");
     out.line(format_args!(
+        "\t\tiifname \"{wan}\" ip saddr @{EDGE_THREAT_CIDR_V4_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+    ));
+    out.line(format_args!(
+        "\t\tiifname \"{wan}\" ip6 saddr @{EDGE_THREAT_CIDR_V6_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+    ));
+    out.line(format_args!(
         "\t\tiifname \"{wan}\" oifname \"{lan}\" counter name edge_wan_fwd_drop goto edge_log_wan_drop"
     ));
     if !monitor {
@@ -667,6 +708,12 @@ fn render_forward_egress(out: &mut Out, cfg: &EdgeFilterConfig) {
     ));
     out.line(format_args!(
         "\t\tiifname \"{lan}\" ip6 daddr @{EDGE_THREAT_V6_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+    ));
+    out.line(format_args!(
+        "\t\tiifname \"{lan}\" ip saddr != @edge_bypass_v4 ip daddr @{EDGE_THREAT_CIDR_V4_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
+    ));
+    out.line(format_args!(
+        "\t\tiifname \"{lan}\" ip6 daddr @{EDGE_THREAT_CIDR_V6_SET} counter name edge_threat_ip_drop goto edge_log_threat_ip"
     ));
     out.line(format_args!(
         "\t\tiifname \"{lan}\" tcp dport {{ 25, 135-139, 445 }} counter name edge_egress_drop goto edge_log_egress"
@@ -1083,6 +1130,8 @@ mod tests {
             allow_lan_to_mesh: false,
             doh_v4: vec![Ipv4Addr::new(198, 51, 100, 53)],
             doh_v6: vec!["2001:db8::53".parse().unwrap()],
+            threat_cidr_v4: Vec::new(),
+            threat_cidr_v6: Vec::new(),
             emit_nflog: true,
         }
     }
@@ -1199,5 +1248,56 @@ mod tests {
             "{}",
             script.as_str()
         );
+    }
+
+    #[test]
+    fn threat_cidr_interval_sets_coalesce_and_match_wan_in_and_lan_out() {
+        let mut cfg = sample_cfg(LanTopology::Bridge);
+        cfg.threat_cidr_v4 = vec![
+            IpNet::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 25).unwrap(),
+            IpNet::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 128)), 25).unwrap(),
+            IpNet::from(Ipv4Addr::new(203, 0, 113, 9)),
+        ];
+        cfg.threat_cidr_v6 = vec![
+            IpNet::new(IpAddr::V6("2001:db8:cafe::".parse().unwrap()), 48).unwrap(),
+            IpNet::from("2001:db8:cafe::42".parse::<Ipv6Addr>().unwrap()),
+        ];
+
+        let enforce = render_edge_table(&cfg);
+        let text = enforce.as_str();
+        assert!(
+            text.contains("add set inet hopak-edge edge_threat_cidr_v4 { type ipv4_addr; flags interval; }")
+        );
+        assert!(
+            text.contains("add set inet hopak-edge edge_threat_cidr_v6 { type ipv6_addr; flags interval; }")
+        );
+        assert!(text.contains("flush set inet hopak-edge edge_threat_cidr_v4"));
+        assert!(text.contains("flush set inet hopak-edge edge_threat_cidr_v6"));
+        assert!(
+            text.contains("add element inet hopak-edge edge_threat_cidr_v4 { 198.51.100.0/24, 203.0.113.9 }"),
+            "{text}"
+        );
+        assert!(
+            text.contains("add element inet hopak-edge edge_threat_cidr_v6 { 2001:db8:cafe::/48 }"),
+            "{text}"
+        );
+        // WAN inbound and LAN outbound (honoring @edge_bypass_v4) match the interval sets.
+        assert!(text.contains(
+            "iifname \"eth0\" ip saddr @edge_threat_cidr_v4 counter name edge_threat_ip_drop goto edge_log_threat_ip"
+        ));
+        assert!(text.contains(
+            "iifname \"eth0\" ip6 saddr @edge_threat_cidr_v6 counter name edge_threat_ip_drop goto edge_log_threat_ip"
+        ));
+        assert!(text.contains(
+            "iifname \"eth1\" ip saddr != @edge_bypass_v4 ip daddr @edge_threat_cidr_v4 counter name edge_threat_ip_drop goto edge_log_threat_ip"
+        ));
+        assert!(text.contains(
+            "iifname \"eth1\" ip6 daddr @edge_threat_cidr_v6 counter name edge_threat_ip_drop goto edge_log_threat_ip"
+        ));
+        // Monitor mode logs without blocking via edge_log_threat_ip.
+        cfg.mode = EdgeMode::Monitor;
+        let monitor = render_edge_table(&cfg);
+        assert!(monitor.as_str().contains("hpk:mon-edge-threat "));
+        assert!(monitor.as_str().contains("@edge_threat_cidr_v4"));
     }
 }

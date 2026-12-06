@@ -4440,6 +4440,8 @@ fn sample_edge_filter_cfg() -> hopak_host::EdgeFilterConfig {
         allow_lan_to_mesh: false,
         doh_v4: vec![Ipv4Addr::new(198, 51, 100, 53)],
         doh_v6: vec!["2001:db8::53".parse().unwrap()],
+        threat_cidr_v4: vec![IpNet::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 0)), 24).unwrap()],
+        threat_cidr_v6: vec![IpNet::new(IpAddr::V6("2001:db8:dead::".parse().unwrap()), 48).unwrap()],
         emit_nflog: true,
     }
 }

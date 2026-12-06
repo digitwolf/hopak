@@ -1,0 +1,17 @@
+# Periodic timer for Hopak Home Edge Shield Threat-IP CIDR blocklist updates.
+# Runs every 6 hours with up to 15 minutes randomized jitter so upstream feed servers are not hammered.
+# Enable with: sudo systemctl enable --now hopak-edge-feeds.timer
+
+[Unit]
+Description=6-hourly Threat-IP CIDR feed refresh for Hopak Edge Shield
+Documentation=https://github.com/digitwolf/hopak
+
+[Timer]
+OnBootSec=10m
+OnUnitActiveSec=6h
+RandomizedDelaySec=15m
+Persistent=true
+Unit=hopak-edge-feeds.service
+
+[Install]
+WantedBy=timers.target

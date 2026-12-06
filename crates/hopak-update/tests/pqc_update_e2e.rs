@@ -904,3 +904,138 @@ async fn security_regressions_upd01_upd02_upd03_upd04() {
         "tampered previous.deb must fail SHA-384 check, got: {err:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feed_http_client_enforces_tls13_etag_not_modified_and_size_cap() {
+    use std::time::Duration;
+
+    use hopak_update::http::{ConditionalFetch, FeedHttpClient, HttpError};
+    use hyper::header::{ETAG, IF_NONE_MATCH};
+
+    let now = unix_now();
+    let ca = AdminCa::generate(now).expect("generate test CA");
+    let server_bundle = ca
+        .issue_server_cert(&["127.0.0.1".to_owned(), "localhost".to_owned()], now)
+        .expect("issue server cert");
+    let (certs, key) =
+        server_rustls_credentials(&server_bundle.cert_der, &ca.cert_der, &server_bundle.key_pkcs8);
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("single cert");
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls);
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_owned();
+                    let inm = req
+                        .headers()
+                        .get(IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let resp = match path.as_str() {
+                        "/drop.txt" if inm.as_deref() == Some("\"v1-etag\"") => Response::builder()
+                            .status(StatusCode::NOT_MODIFIED)
+                            .header(ETAG, "\"v1-etag\"")
+                            .body(FullBytes(None))
+                            .unwrap(),
+                        "/drop.txt" => Response::builder()
+                            .status(StatusCode::OK)
+                            .header(ETAG, "\"v1-etag\"")
+                            .body(FullBytes(Some(bytes::Bytes::from_static(
+                                b"; Spamhaus DROP\n198.51.100.0/24 ; SBL1\n",
+                            ))))
+                            .unwrap(),
+                        "/huge.txt" => Response::builder()
+                            .status(StatusCode::OK)
+                            .body(FullBytes(Some(bytes::Bytes::from(vec![b'A'; 4096]))))
+                            .unwrap(),
+                        _ => Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(FullBytes(None))
+                            .unwrap(),
+                    };
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ignored = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.cert_der.clone()))
+        .expect("add CA root");
+    let client = FeedHttpClient::with_roots(roots, vec![String::from("localhost")], "0.2.0")
+        .expect("build FeedHttpClient");
+
+    let url = format!("https://localhost:{}/drop.txt", addr.port());
+    let first = client
+        .get_conditional(&url, None, 64 * 1024, Duration::from_secs(10))
+        .await
+        .expect("initial 200 OK fetch");
+    let ConditionalFetch::Modified {
+        bytes,
+        etag,
+        tls_posture,
+    } = first
+    else {
+        panic!("expected Modified on first fetch");
+    };
+    assert!(String::from_utf8_lossy(&bytes).contains("198.51.100.0/24"));
+    assert_eq!(etag.as_deref(), Some("\"v1-etag\""));
+    assert!(tls_posture.contains("TLSv1_3"), "{tls_posture}");
+
+    // Second fetch with matching If-None-Match receives 304 Not Modified.
+    let second = client
+        .get_conditional(&url, etag.as_deref(), 64 * 1024, Duration::from_secs(10))
+        .await
+        .expect("304 fetch");
+    assert!(
+        matches!(second, ConditionalFetch::NotModified { .. }),
+        "expected NotModified, got {second:?}"
+    );
+
+    // Oversized body is rejected cleanly under max_bytes.
+    let huge_url = format!("https://localhost:{}/huge.txt", addr.port());
+    let err = client
+        .get_conditional(&huge_url, None, 1024, Duration::from_secs(10))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, HttpError::ResponseTooLarge { limit: 1024, .. }),
+        "expected ResponseTooLarge, got {err:?}"
+    );
+
+    // SSRF / non-allowlisted host is rejected before connecting.
+    let ssrf = client
+        .get_conditional(
+            "https://169.254.169.254/latest/meta-data",
+            None,
+            1024,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ssrf, HttpError::RejectedUrl { .. }),
+        "expected RejectedUrl, got {ssrf:?}"
+    );
+
+    task.abort();
+}

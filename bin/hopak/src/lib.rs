@@ -68,6 +68,7 @@ pub mod defense;
 pub mod device;
 pub mod doctor;
 pub mod edge;
+pub mod edge_feeds;
 pub mod enrol;
 pub mod join;
 pub mod log;

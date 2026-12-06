@@ -27,6 +27,9 @@ pub const EDGE_CONFIG_FILE: &str = "edge.json";
 /// Directory storing root-only third-party WireGuard private keys inside `/var/lib/hopak`.
 pub const EXT_EXITS_DIR: &str = "ext-exits";
 
+/// Directory storing local DNS and Threat-IP feed lists inside `/var/lib/hopak`.
+pub const FEEDS_DIR: &str = "feeds";
+
 /// Maximum accepted size of `edge.json` or an imported `.conf` file (`256 KiB`).
 pub const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
 
@@ -273,6 +276,104 @@ impl EdgeSettings {
             reason: "JSON encode failed",
         })?;
         files::write_atomic(&path, &bytes).map_err(|source| EdgeFilesError::Io { path, source })
+    }
+
+    /// Returns `true` if a `"threat_ip"` feed with exact identifier `name` is currently enabled.
+    pub fn has_threat_feed(&self, name: &str) -> bool {
+        self.feeds
+            .iter()
+            .any(|f| f.category == "threat_ip" && f.name == name)
+    }
+
+    /// Enables a curated Threat-IP preset by ID (`spamhaus-drop`, `spamhaus-dropv6`, `feodo-c2`,
+    /// `firehol-l1`, `et-compromised`, `cins-army`), pointing it at `<state_dir>/feeds/<id>.netset`.
+    ///
+    /// Returns `Ok(true)` if newly added, or `Ok(false)` if already present (updating its path if needed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeFilesError::Parse`] if `preset_id` is not a known built-in preset.
+    pub fn enable_threat_feed_preset(
+        &mut self,
+        state_dir: &Path,
+        preset_id: &str,
+    ) -> Result<bool, EdgeFilesError> {
+        let preset = hopak_core::edge::find_preset(preset_id).ok_or(EdgeFilesError::Parse {
+            reason: "unknown threat feed preset",
+        })?;
+        let target_path = state_dir.join(FEEDS_DIR).join(preset.filename);
+        if let Some(existing) = self
+            .feeds
+            .iter_mut()
+            .find(|f| f.category == "threat_ip" && f.name == preset.id)
+        {
+            existing.path = target_path;
+            return Ok(false);
+        }
+        self.feeds.push(FeedSource {
+            name: preset.id.to_owned(),
+            path: target_path,
+            category: String::from("threat_ip"),
+        });
+        Ok(true)
+    }
+
+    /// Enables all default-safe Tier-1 Threat-IP presets (`spamhaus-drop`, `spamhaus-dropv6`, `feodo-c2`),
+    /// returning how many presets were newly added.
+    pub fn enable_default_threat_feeds(&mut self, state_dir: &Path) -> usize {
+        let mut added = 0_usize;
+        for preset in hopak_core::edge::tier1_presets() {
+            if self
+                .enable_threat_feed_preset(state_dir, preset.id)
+                .unwrap_or(false)
+            {
+                added = added.saturating_add(1);
+            }
+        }
+        added
+    }
+
+    /// Enables a validated local Threat-IP feed file under a safe slug name and absolute non-traversal path.
+    ///
+    /// Returns `Ok(true)` if newly added or `Ok(false)` if updated in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EdgeFilesError::Parse`] if `name` is not a valid lowercase slug or `path` is relative or
+    /// contains `..` parent traversal segments.
+    pub fn enable_local_threat_feed(&mut self, name: &str, path: &Path) -> Result<bool, EdgeFilesError> {
+        if !is_valid_feed_name(name) {
+            return Err(EdgeFilesError::Parse {
+                reason: "invalid feed name (expected 1..=64 lowercase ASCII alphanumerics, '-', or '_')",
+            });
+        }
+        if !is_safe_local_feed_path(path) {
+            return Err(EdgeFilesError::Parse {
+                reason: "local feed path must be absolute and contain no '..' components",
+            });
+        }
+        if let Some(existing) = self
+            .feeds
+            .iter_mut()
+            .find(|f| f.category == "threat_ip" && f.name == name)
+        {
+            existing.path = path.to_path_buf();
+            return Ok(false);
+        }
+        self.feeds.push(FeedSource {
+            name: name.to_owned(),
+            path: path.to_path_buf(),
+            category: String::from("threat_ip"),
+        });
+        Ok(true)
+    }
+
+    /// Disables a `"threat_ip"` feed by name. Returns `true` if an entry was removed.
+    pub fn disable_threat_feed(&mut self, name: &str) -> bool {
+        let before = self.feeds.len();
+        self.feeds
+            .retain(|f| !(f.category == "threat_ip" && f.name == name));
+        self.feeds.len() < before
     }
 
     /// Serializes settings into a JSON value (contains zero private keys or secrets).
@@ -854,6 +955,25 @@ fn parse_string_array(arr: &[Value]) -> Vec<String> {
         .collect()
 }
 
+fn is_valid_feed_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
+fn is_safe_local_feed_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 /// Default emergency fail-open duration when CLI omits `--ttl` (`30 min`).
 pub const DEFAULT_CLI_EMERGENCY_TTL: Duration = Duration::from_mins(30);
 
@@ -928,6 +1048,65 @@ mod tests {
         let parsed = EdgeSettings::from_json(&legacy).unwrap();
         assert_eq!(parsed.doh_v4, DEFAULT_DOH_V4.to_vec());
         assert_eq!(parsed.doh_v6, DEFAULT_DOH_V6.to_vec());
+    }
+
+    #[test]
+    fn threat_feed_preset_management_and_roundtrip_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = EdgeSettings::default();
+
+        // Enable Tier-1 defaults idempotently.
+        assert_eq!(settings.enable_default_threat_feeds(dir.path()), 3);
+        assert_eq!(settings.enable_default_threat_feeds(dir.path()), 0);
+        assert!(settings.has_threat_feed("spamhaus-drop"));
+        assert!(settings.has_threat_feed("spamhaus-dropv6"));
+        assert!(settings.has_threat_feed("feodo-c2"));
+        assert!(!settings.has_threat_feed("firehol-l1"));
+
+        // Enable Tier-2 preset and reject unknown presets.
+        assert!(
+            settings
+                .enable_threat_feed_preset(dir.path(), "firehol-l1")
+                .unwrap()
+        );
+        assert!(
+            !settings
+                .enable_threat_feed_preset(dir.path(), "firehol-l1")
+                .unwrap()
+        );
+        let _err = settings
+            .enable_threat_feed_preset(dir.path(), "https://evil.invalid/list")
+            .unwrap_err();
+
+        // Local feed validation rejects relative paths and `..` traversal.
+        let _err = settings
+            .enable_local_threat_feed("custom", Path::new("relative/list.txt"))
+            .unwrap_err();
+        let _err = settings
+            .enable_local_threat_feed("custom", Path::new("/var/lib/hopak/../etc/passwd"))
+            .unwrap_err();
+        let _err = settings
+            .enable_local_threat_feed("../bad", Path::new("/var/lib/hopak/feeds/ok.txt"))
+            .unwrap_err();
+        assert!(
+            settings
+                .enable_local_threat_feed("custom-local", Path::new("/var/lib/hopak/feeds/custom.netset"))
+                .unwrap()
+        );
+
+        // Save and reload from disk.
+        settings.save(dir.path()).unwrap();
+        let mut loaded = EdgeSettings::load(dir.path()).unwrap();
+        assert_eq!(loaded, settings);
+
+        // Disable works cleanly and persists.
+        assert!(loaded.disable_threat_feed("firehol-l1"));
+        assert!(!loaded.disable_threat_feed("firehol-l1"));
+        assert!(!loaded.has_threat_feed("firehol-l1"));
+        loaded.save(dir.path()).unwrap();
+        let reloaded = EdgeSettings::load(dir.path()).unwrap();
+        assert!(!reloaded.has_threat_feed("firehol-l1"));
+        assert!(reloaded.has_threat_feed("spamhaus-drop"));
     }
 
     mod properties {

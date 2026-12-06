@@ -7,6 +7,7 @@
 
 mod config;
 mod router;
+mod threat_feed;
 
 pub use config::{
     DEFAULT_EMERGENCY_FAIL_OPEN_TTL, DEFAULT_FAILOVER_GRACE, DEFAULT_RECOVERY_HOLD, DEFAULT_SUSPECT_MISSES,
@@ -16,4 +17,9 @@ pub use config::{
 };
 pub use router::{
     EdgeAction, EdgeEvent, EdgeRouter, EdgeRouterSnapshot, ExitHealth, ExitState, ExitTargetStatus,
+};
+pub use threat_feed::{
+    CompiledThreatCidrs, MAX_THREAT_CIDR_ENTRIES, MAX_THREAT_FEED_FILE_BYTES, MIN_THREAT_PREFIX_V4,
+    MIN_THREAT_PREFIX_V6, ParsedThreatFeed, THREAT_FEED_PRESETS, THREAT_FEED_STALE_SECS, ThreatFeedPreset,
+    ThreatFeedTier, compile_threat_cidrs, find_preset, parse_threat_ip_list, tier1_presets,
 };

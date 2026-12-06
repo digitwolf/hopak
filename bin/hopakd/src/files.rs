@@ -144,6 +144,54 @@ pub(crate) enum Bounded {
     TooLong(u64),
 }
 
+/// Content and modification time of a non-symlink regular file read under a hard byte cap.
+pub(crate) struct RegularFileRead {
+    /// Raw file bytes (guaranteed `<= max`).
+    pub(crate) bytes: Vec<u8>,
+    /// File modification timestamp from the open file descriptor's metadata.
+    pub(crate) modified: Option<std::time::SystemTime>,
+}
+
+/// Opens `path` with `O_NOFOLLOW`, verifies it is a regular file (never a symlink, FIFO, or directory),
+/// enforces `max` bytes both before and during reading, and returns its bytes and `mtime`.
+///
+/// Returns `Ok(None)` if `path` does not exist.
+pub(crate) fn read_bounded_regular(path: &Path, max: u64) -> io::Result<Option<RegularFileRead>> {
+    let file = match OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let declared = meta.len();
+    if declared > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file size {declared} exceeds limit {max}"),
+        ));
+    }
+    let cap = usize::try_from(declared).unwrap_or(0).min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    let limit = max.saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file grew past limit {max} while reading"),
+        ));
+    }
+    Ok(Some(RegularFileRead {
+        bytes,
+        modified: meta.modified().ok(),
+    }))
+}
+
 /// Reads a secret file of at most `max` bytes into a `Zeroizing<Vec<u8>>`, opening with `O_NOFOLLOW`
 /// and verifying it is a regular file so symlinks/FIFOs cannot redirect or block key loads (`CORE-11`).
 pub(crate) fn read_bounded_secret(path: &Path, max: usize) -> io::Result<Option<Bounded>> {
@@ -244,5 +292,12 @@ mod tests {
         let link_dir = dir.path().join("link_dir");
         symlink(&real_dir, &link_dir).unwrap();
         assert!(ensure_dir(&link_dir).is_err());
+
+        // `read_bounded_regular` rejects symlinks and oversized files, and returns mtime on regular files.
+        assert!(read_bounded_regular(&link_file, 32).is_err());
+        assert!(read_bounded_regular(&real_file, 3).is_err());
+        let read = read_bounded_regular(&real_file, 32).unwrap().unwrap();
+        assert_eq!(read.bytes, b"secret");
+        assert!(read.modified.is_some());
     }
 }

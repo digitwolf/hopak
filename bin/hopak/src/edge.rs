@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::args::{
     EdgeBypassCommand, EdgeClientsArgs, EdgeCommand, EdgeDnsCommand, EdgeExitCommand, EdgeExtCommand,
-    EdgeFailModeArgs, EdgeFeedsCommand, EdgeQuarantineArgs, EdgeSetupArgs, EdgeStatusArgs, EdgeThreatsArgs,
+    EdgeFailModeArgs, EdgeQuarantineArgs, EdgeSetupArgs, EdgeStatusArgs, EdgeThreatsArgs,
     EdgeUnquarantineArgs, Paths,
 };
 use crate::untrusted::printable;
@@ -46,7 +46,7 @@ pub async fn run(paths: &Paths, cmd: EdgeCommand, out: &mut impl Write) -> anyho
         EdgeCommand::Quarantine(args) => run_quarantine(&paths.agent_socket, &args, out).await,
         EdgeCommand::Unquarantine(args) => run_unquarantine(&paths.agent_socket, &args, out).await,
         EdgeCommand::Bypass(sub) => run_bypass(&paths.agent_socket, sub, out).await,
-        EdgeCommand::Feeds(sub) => run_feeds(&paths.agent_socket, sub, out).await,
+        EdgeCommand::Feeds(sub) => crate::edge_feeds::run(&paths.agent_socket, sub, out).await,
         EdgeCommand::Ext(sub) => run_ext(sub, out),
     }
 }
@@ -165,6 +165,17 @@ fn render_status_human(val: &Value, out: &mut impl Write) -> anyhow::Result<()> 
             u("rebinding_blocked"),
             u("loaded_domains"),
             u("adblock_paused_s"),
+        )?;
+    }
+    if let Some(tf) = val.get("threat_feeds").and_then(Value::as_object) {
+        let u = |k: &str| tf.get(k).and_then(Value::as_u64).unwrap_or(0);
+        writeln!(
+            out,
+            "  threat_feeds: enabled={}  cidr_v4={}  cidr_v6={}  stale={}",
+            u("enabled_count"),
+            u("cidr_v4"),
+            u("cidr_v6"),
+            u("stale_count"),
         )?;
     }
     if let Some(k) = val.get("kernel").and_then(Value::as_object) {
@@ -432,22 +443,6 @@ async fn run_bypass(sock: &Path, sub: EdgeBypassCommand, out: &mut impl Write) -
     Ok(())
 }
 
-async fn run_feeds(sock: &Path, sub: EdgeFeedsCommand, out: &mut impl Write) -> anyhow::Result<()> {
-    let action = match sub {
-        EdgeFeedsCommand::Status => "status",
-        EdgeFeedsCommand::Reload => "reload",
-    };
-    let val = call_edge_json(
-        sock,
-        Req::EdgeFeedsCmd(wire::EdgeFeedsCmd {
-            action: action.to_owned(),
-        }),
-    )
-    .await?;
-    writeln!(out, "{}", serde_json::to_string_pretty(&val)?)?;
-    Ok(())
-}
-
 fn run_ext(sub: EdgeExtCommand, out: &mut impl Write) -> anyhow::Result<()> {
     match sub {
         EdgeExtCommand::Add {
@@ -519,7 +514,7 @@ fn run_ext(sub: EdgeExtCommand, out: &mut impl Write) -> anyhow::Result<()> {
     }
 }
 
-async fn call_edge_json(sock: &Path, req: Req) -> anyhow::Result<Value> {
+pub(crate) async fn call_edge_json(sock: &Path, req: Req) -> anyhow::Result<Value> {
     let mut client = LocalClient::connect(sock)
         .await
         .with_context(|| format!("connecting to agent socket {}", sock.display()))?;

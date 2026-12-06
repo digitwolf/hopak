@@ -24,7 +24,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::client::conn::http1;
-use hyper::header::{ACCEPT, HOST, LOCATION, USER_AGENT};
+use hyper::header::{ACCEPT, ETAG, HOST, IF_NONE_MATCH, LOCATION, USER_AGENT};
 use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject as _;
@@ -240,6 +240,315 @@ pub struct DownloadedArtifact {
     pub sha384: Sha384Digest,
     /// Negotiated TLS version and key-exchange group of the download connection.
     pub tls_posture: String,
+}
+
+/// Maximum accepted `ETag` header length (`256` ASCII bytes) to prevent header injection or bloat.
+const MAX_ETAG_LEN: usize = 256;
+
+/// Result of a conditional TLS 1.3 `GET` request supporting `If-None-Match` / `ETag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalFetch {
+    /// Upstream returned `304 Not Modified`; local cached feed remains current.
+    NotModified {
+        /// Sanitized `ETag` returned by the server, if any.
+        etag: Option<String>,
+        /// Negotiated TLS version and key-exchange group.
+        tls_posture: String,
+    },
+    /// Upstream returned `2xx` with bounded body bytes.
+    Modified {
+        /// Raw response body bytes (guaranteed `<= max_bytes`).
+        bytes: Vec<u8>,
+        /// Sanitized `ETag` returned by the server, if any.
+        etag: Option<String>,
+        /// Negotiated TLS version and key-exchange group.
+        tls_posture: String,
+    },
+}
+
+/// TLS 1.3 HTTPS client with strict host allowlist and conditional `If-None-Match` (`ETag`) support
+/// for curated external threat-IP feeds (zero SSRF).
+#[derive(Clone)]
+pub struct FeedHttpClient {
+    tls: Arc<ClientConfig>,
+    allowed_hosts: Vec<String>,
+    user_agent: String,
+}
+
+impl std::fmt::Debug for FeedHttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeedHttpClient")
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FeedHttpClient {
+    /// Builds a TLS 1.3 feed client using the system CA root bundle and a strict host allowlist.
+    pub fn with_system_roots(allowed_hosts: Vec<String>, current_version: &str) -> Result<Self, HttpError> {
+        let roots = load_system_roots()?;
+        Self::with_roots(roots, allowed_hosts, current_version)
+    }
+
+    /// Builds a TLS 1.3 feed client with explicit trust roots and host allowlist.
+    pub fn with_roots(
+        roots: RootCertStore,
+        allowed_hosts: Vec<String>,
+        current_version: &str,
+    ) -> Result<Self, HttpError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|source| HttpError::TlsConfig { source })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Self {
+            tls: Arc::new(tls),
+            allowed_hosts,
+            user_agent: format!("hopak/{current_version} (linux; edge-feeds)"),
+        })
+    }
+
+    /// Performs a conditional HTTPS `GET` over TLS 1.3 under `timeout` and `max_bytes`, validating
+    /// both `url` and every redirect hop against `https://` and `allowed_hosts`.
+    pub async fn get_conditional(
+        &self,
+        url: &str,
+        if_none_match: Option<&str>,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<ConditionalFetch, HttpError> {
+        let sanitized_inm = if_none_match.and_then(sanitize_etag);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut current = url.to_owned();
+        for _hop in 0..=MAX_REDIRECTS {
+            let parsed = validate_https_url(&current, &self.allowed_hosts)?;
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(HttpError::Timeout { url: current });
+            }
+            let (resp, conn_guard, tls_posture) = tokio::time::timeout(
+                rem,
+                self.single_feed_get(&parsed, &current, sanitized_inm.as_deref()),
+            )
+            .await
+            .map_err(|_elapsed| HttpError::Timeout { url: current.clone() })??;
+            let status = resp.status();
+            let resp_etag = resp
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_etag);
+            if matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                conn_guard.abort();
+                let loc = loc.ok_or_else(|| HttpError::RejectedUrl {
+                    url: current.clone(),
+                    reason: "redirect missing valid Location header",
+                })?;
+                current = resolve_redirect(&parsed, &loc)?;
+                continue;
+            }
+            if status == StatusCode::NOT_MODIFIED {
+                conn_guard.abort();
+                return Ok(ConditionalFetch::NotModified {
+                    etag: resp_etag.or(sanitized_inm),
+                    tls_posture,
+                });
+            }
+            if !status.is_success() {
+                conn_guard.abort();
+                return Err(HttpError::HttpStatus {
+                    status: status.as_u16(),
+                    url: current,
+                });
+            }
+            let bytes =
+                read_bounded_body(resp.into_body(), conn_guard, &current, max_bytes, deadline).await?;
+            return Ok(ConditionalFetch::Modified {
+                bytes,
+                etag: resp_etag,
+                tls_posture,
+            });
+        }
+        Err(HttpError::TooManyRedirects { url: url.to_owned() })
+    }
+
+    async fn single_feed_get(
+        &self,
+        parsed: &ParsedUrl,
+        raw_url: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<(hyper::Response<Incoming>, tokio::task::JoinHandle<()>, String), HttpError> {
+        let addr = format!("{}:{}", parsed.host, parsed.port);
+        let tcp = TcpStream::connect(&addr)
+            .await
+            .map_err(|source| HttpError::Connect {
+                host: parsed.host.clone(),
+                port: parsed.port,
+                source,
+            })?;
+        let server_name =
+            ServerName::try_from(parsed.host.clone()).map_err(|_err| HttpError::RejectedUrl {
+                url: raw_url.to_owned(),
+                reason: "invalid TLS server name",
+            })?;
+        let connector = TlsConnector::from(Arc::clone(&self.tls));
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|source| HttpError::Connect {
+                host: parsed.host.clone(),
+                port: parsed.port,
+                source,
+            })?;
+
+        let (_, conn) = tls_stream.get_ref();
+        let proto = conn
+            .protocol_version()
+            .map_or_else(|| "unknown".to_owned(), |v| format!("{v:?}"));
+        let kx = conn
+            .negotiated_key_exchange_group()
+            .map_or_else(|| "unknown".to_owned(), |g| format!("{:?}", g.name()));
+        let tls_posture = format!("{proto} / {kx}");
+
+        let io = TokioIo::new(tls_stream);
+        let (mut sender, conn_driver) = http1::handshake(io).await.map_err(|source| HttpError::Hyper {
+            url: raw_url.to_owned(),
+            source,
+        })?;
+        let handle = tokio::runtime::Handle::current();
+        let conn_guard = handle.spawn(async move {
+            if let Err(err) = conn_driver.await {
+                tracing::debug!(error = %err, "feed HTTP/1.1 connection closed");
+            }
+        });
+
+        let host_header = if parsed.port == 443 {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(&parsed.path_and_query)
+            .header(HOST, host_header)
+            .header(USER_AGENT, &self.user_agent)
+            .header(ACCEPT, "text/plain, */*;q=0.1");
+        if let Some(etag) = if_none_match {
+            builder = builder.header(IF_NONE_MATCH, etag);
+        }
+        let req = builder.body(EmptyBody).map_err(|_err| {
+            conn_guard.abort();
+            HttpError::RejectedUrl {
+                url: raw_url.to_owned(),
+                reason: "could not construct HTTP request",
+            }
+        })?;
+
+        let resp = sender.send_request(req).await.map_err(|source| {
+            conn_guard.abort();
+            HttpError::Hyper {
+                url: raw_url.to_owned(),
+                source,
+            }
+        })?;
+        Ok((resp, conn_guard, tls_posture))
+    }
+}
+
+async fn read_bounded_body(
+    mut body: Incoming,
+    conn_guard: tokio::task::JoinHandle<()>,
+    final_url: &str,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, HttpError> {
+    let mut buf = Vec::new();
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let read_fut = async {
+        while let Some(frame_res) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+            let frame = frame_res.map_err(|source| HttpError::Hyper {
+                url: final_url.to_owned(),
+                source,
+            })?;
+            if let Some(chunk) = frame.data_ref() {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(HttpError::ResponseTooLarge {
+                        url: final_url.to_owned(),
+                        limit: max_bytes as u64,
+                    });
+                }
+                buf.extend_from_slice(chunk);
+            }
+        }
+        Ok(())
+    };
+    let res = tokio::time::timeout(rem, read_fut)
+        .await
+        .map_err(|_elapsed| HttpError::Timeout {
+            url: final_url.to_owned(),
+        })?;
+    drop(body);
+    conn_guard.abort();
+    res?;
+    Ok(buf)
+}
+
+fn sanitize_etag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ETAG_LEN {
+        return None;
+    }
+    if trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn validate_https_url(raw: &str, allowed_hosts: &[String]) -> Result<ParsedUrl, HttpError> {
+    let uri: Uri = raw.parse().map_err(|_err| HttpError::RejectedUrl {
+        url: raw.to_owned(),
+        reason: "malformed URI",
+    })?;
+    if uri.scheme_str() != Some("https") {
+        return Err(HttpError::RejectedUrl {
+            url: raw.to_owned(),
+            reason: "only https:// URLs are permitted",
+        });
+    }
+    let authority = uri.authority().ok_or_else(|| HttpError::RejectedUrl {
+        url: raw.to_owned(),
+        reason: "missing URL host",
+    })?;
+    let host = authority.host().to_ascii_lowercase();
+    if !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+        return Err(HttpError::RejectedUrl {
+            url: raw.to_owned(),
+            reason: "host is outside the allowlist",
+        });
+    }
+    let port = authority.port_u16().unwrap_or(443);
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+    Ok(ParsedUrl {
+        host,
+        port,
+        path_and_query,
+    })
 }
 
 /// Post-quantum TLS 1.3 HTTPS client scoped to official GitHub release hosts.
@@ -762,5 +1071,21 @@ mod tests {
         let _err = client
             .parse_and_validate_url("https://evil.example.invalid/hopak.deb")
             .unwrap_err();
+    }
+
+    #[test]
+    fn feed_client_enforces_https_allowlist_and_sanitizes_etag() {
+        let allowed = vec![String::from("www.spamhaus.org")];
+        let _ok = validate_https_url("https://www.spamhaus.org/drop/drop.txt", &allowed).unwrap();
+        let _err = validate_https_url("http://www.spamhaus.org/drop/drop.txt", &allowed).unwrap_err();
+        let _err = validate_https_url("https://169.254.169.254/latest/meta-data", &allowed).unwrap_err();
+        let _err = validate_https_url("https://evil.example.invalid/drop.txt", &allowed).unwrap_err();
+
+        assert_eq!(
+            sanitize_etag("W/\"abc-123\""),
+            Some(String::from("W/\"abc-123\""))
+        );
+        assert_eq!(sanitize_etag("bad\r\nX-Inject: 1"), None);
+        assert_eq!(sanitize_etag(""), None);
     }
 }

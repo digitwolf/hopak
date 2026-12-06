@@ -565,10 +565,51 @@ pub enum EdgeBypassCommand {
 /// `edge feeds`.
 #[derive(Debug, Subcommand)]
 pub enum EdgeFeedsCommand {
-    /// Show loaded feed sources and compiled filter memory usage.
+    /// Show loaded feed sources, CIDR counts, staleness, and compiled filter memory usage.
     Status,
-    /// Reload all configured local feeds into RAM atomically.
+    /// Reload all configured local feeds into RAM and kernel nftables sets atomically.
     Reload,
+    /// List built-in Tier-1 and Tier-2 Threat-IP feed presets, enabled state, CIDR counts, and staleness.
+    List {
+        /// State directory holding `edge.json` and `feeds/` (defaults to `/var/lib/hopak`).
+        #[arg(long, default_value = "/var/lib/hopak")]
+        state_dir: PathBuf,
+        /// Print raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a built-in Threat-IP preset (`tier1` enables Tier-1 defaults) or a validated local feed.
+    Enable {
+        /// Preset ID (`spamhaus-drop`, `spamhaus-dropv6`, `feodo-c2`, `firehol-l1`, `et-compromised`,
+        /// `cins-army`), `tier1`, or custom slug when `--path` is passed.
+        preset: String,
+        /// Optional validated absolute local file path for a custom Threat-IP feed.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// State directory holding `edge.json` and `feeds/` (defaults to `/var/lib/hopak`).
+        #[arg(long, default_value = "/var/lib/hopak")]
+        state_dir: PathBuf,
+    },
+    /// Disable a configured Threat-IP feed preset or local feed in `edge.json`.
+    Disable {
+        /// Preset ID or configured feed name.
+        preset: String,
+        /// State directory holding `edge.json` (defaults to `/var/lib/hopak`).
+        #[arg(long, default_value = "/var/lib/hopak")]
+        state_dir: PathBuf,
+    },
+    /// Download enabled Threat-IP presets over TLS 1.3, validate, atomically swap, and reload `hopakd`.
+    Update {
+        /// Update only a single built-in preset ID.
+        #[arg(long)]
+        preset: Option<String>,
+        /// Skip notifying `hopakd` over `agent.sock` after updating files on disk.
+        #[arg(long)]
+        no_reload: bool,
+        /// State directory holding `edge.json` and `feeds/` (defaults to `/var/lib/hopak`).
+        #[arg(long, default_value = "/var/lib/hopak")]
+        state_dir: PathBuf,
+    },
 }
 
 /// `edge ext`: manage isolated third-party WireGuard VPN provider exit profiles (`hpk-ext0`).

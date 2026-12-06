@@ -137,9 +137,10 @@ pub use filter::{FilterScript, PINNED_SET, TABLE};
 pub use filter_edge::{
     DEFAULT_DOH_V4, DEFAULT_DOH_V6, EDGE_DNS_VIA_EXIT_SET, EDGE_FAIL_OPEN_SET, EDGE_KERNEL_COUNTER_NAMES,
     EDGE_NFLOG_GROUP, EDGE_NFLOG_SNAPLEN, EDGE_QUARANTINE_V4_SET, EDGE_QUARANTINE_V6_SET, EDGE_SCAN_BURST,
-    EDGE_SCAN_RATE_PER_SEC, EDGE_TABLE, EDGE_TABLE_NAME, EDGE_THREAT_V4_SET, EDGE_THREAT_V6_SET,
-    EdgeFilterConfig, EdgeFilterScript, EdgeKernelCounters, EdgeNftHandle, MAX_EDGE_QUARANTINE_SET_SIZE,
-    MAX_EDGE_THREAT_SET_SIZE, edge_teardown_script, render_edge_table,
+    EDGE_SCAN_RATE_PER_SEC, EDGE_TABLE, EDGE_TABLE_NAME, EDGE_THREAT_CIDR_V4_SET, EDGE_THREAT_CIDR_V6_SET,
+    EDGE_THREAT_V4_SET, EDGE_THREAT_V6_SET, EdgeFilterConfig, EdgeFilterScript, EdgeKernelCounters,
+    EdgeNftHandle, MAX_EDGE_QUARANTINE_SET_SIZE, MAX_EDGE_THREAT_SET_SIZE, edge_teardown_script,
+    render_edge_table,
 };
 pub use forwarding::{FlagChange, FlagFault, ForwardFlag, Forwarding, SysctlError};
 pub use monitor::{DEFAULT_MONITOR_DEBOUNCE, LinkMonitor};
