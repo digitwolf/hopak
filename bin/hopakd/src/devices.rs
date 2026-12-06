@@ -187,6 +187,25 @@ impl MeshBackend {
             Self::Quinn(_) => BackendKind::Quinn,
         }
     }
+
+    fn tcp_fallback_view(&self) -> Option<crate::status::TcpFallbackView> {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => None,
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => {
+                let stats = inner.tcp_fallback_stats();
+                Some(crate::status::TcpFallbackView {
+                    listen_addr: stats.listen_addr.map(|addr| addr.to_string()),
+                    active_peers: stats.active_peers,
+                    failover_switches: stats.failover_switches,
+                    udp_recoveries: stats.udp_recoveries,
+                    decoy_responses: stats.decoy_responses,
+                    rejected_upgrades: stats.rejected_upgrades,
+                })
+            }
+        }
+    }
 }
 
 impl WgBackend for MeshBackend {
@@ -812,8 +831,11 @@ impl Devices {
                 #[cfg(feature = "backend-quinn")]
                 {
                     let opener: TunOpener = Arc::new(open_quinn_tun);
-                    let mut quinn =
-                        QuinnBackend::open(DeviceId::Mesh, tunnel.to_quinn_settings(), Some(opener))?;
+                    let mut quinn = QuinnBackend::open(
+                        DeviceId::Mesh,
+                        tunnel.to_quinn_settings(DeviceId::Mesh),
+                        Some(opener),
+                    )?;
                     if let Some((tx, _, cache)) = &quinn_defense {
                         quinn = quinn
                             .with_defense_channel(tx.clone())
@@ -846,8 +868,11 @@ impl Devices {
                 #[cfg(feature = "backend-quinn")]
                 {
                     let opener: TunOpener = Arc::new(open_quinn_tun);
-                    let mut quinn =
-                        QuinnBackend::open(DeviceId::Gateway, tunnel.to_quinn_settings(), Some(opener))?;
+                    let mut quinn = QuinnBackend::open(
+                        DeviceId::Gateway,
+                        tunnel.to_quinn_settings(DeviceId::Gateway),
+                        Some(opener),
+                    )?;
                     if let Some((tx, _, cache)) = &quinn_defense {
                         quinn = quinn
                             .with_defense_channel(tx.clone())
@@ -887,6 +912,12 @@ impl Devices {
     #[inline]
     pub(crate) fn host_nflog_available(&self) -> Option<bool> {
         self.host.nflog_available()
+    }
+
+    /// Borrowed Linux host adapter for Edge Shield table, policy routing, and `hpk-ext0` management.
+    #[inline]
+    pub(crate) fn host(&self) -> &LinuxHost {
+        &self.host
     }
 
     /// How long the steps of the last [`Self::apply`] took, for the agent's metrics.
@@ -1123,6 +1154,11 @@ impl Devices {
     #[inline]
     pub fn uplinks(&self) -> &Uplinks {
         self.host.uplinks()
+    }
+
+    /// Live TCP/443 fallback carrier telemetry for `hpk0` when running `QuinnBackend`.
+    pub(crate) fn tcp_fallback_view(&self) -> Option<crate::status::TcpFallbackView> {
+        self.mesh.backend.tcp_fallback_view()
     }
 
     /// Clears the uplink flags the agent owns, and with the last of them removes table `inet hopak-exit`,

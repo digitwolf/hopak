@@ -89,6 +89,8 @@ fn empty_node_set(name: &str, sign: SignArgs) -> NodeSetArgs {
         rm_tags: Vec::new(),
         static_endpoints: Vec::new(),
         clear_static_endpoints: false,
+        allow_exits: Vec::new(),
+        clear_allowed_exits: false,
         sign,
     }
 }

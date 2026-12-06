@@ -9,8 +9,8 @@ package hopak.v1;
 // and the payload. The payload bytes travel and are stored exactly as signed, and a receiver verifies the
 // signature before it decodes them.
 message Signed {
-  // What the payload is: 1 roster, 2 node record, 3 redemption, 4 freshness statement. Kind 5, the control
-  // hello, exists only as a signing input and never travels in this message.
+  // What the payload is: 1 roster, 2 node record, 3 redemption, 4 freshness statement, 6 revocation list
+  // (CRL). Kind 5, the control hello, exists only as a signing input and never travels in this message.
   uint32 kind = 1;
   // The encoded payload message, exactly as it was signed.
   bytes payload = 2;

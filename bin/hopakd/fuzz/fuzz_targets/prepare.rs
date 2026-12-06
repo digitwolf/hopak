@@ -28,6 +28,7 @@ fn member(id: u32, name: &str, endpoint: &str) -> wire::Member {
             .to_wire(),
         roles: Roles::GATEWAY.bits(),
         spoke_endpoint: endpoint.into(),
+        allowed_exits: Vec::new(),
         ..wire::Member::default()
     }
 }

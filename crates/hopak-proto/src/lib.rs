@@ -113,6 +113,7 @@
 mod addr;
 mod check;
 mod codes;
+mod crl;
 mod endpoint;
 mod error;
 mod hash;
@@ -132,17 +133,27 @@ pub mod token;
 pub mod wire;
 
 pub use addr::{AddressPlan, Ipv6Prefix, MAX_RELAY_ID, Mesh4, Ula};
-pub use codes::{CandidateClass, FreshnessMode, InBandType, NoticeCode, SigAlg, SignedKind};
+pub use codes::{
+    CandidateClass, FreshnessMode, InBandType, NoticeCode, RevocationReason, RevocationTargetKind, SigAlg,
+    SignedKind,
+};
+pub use crl::{
+    MAX_CERT_SERIAL_LEN, MAX_CRL_ENTRIES, MAX_CRL_VALIDITY_SECS, RevocationEntry, RevocationList,
+    RevocationTarget,
+};
 pub use endpoint::{Endpoint, Host, MAX_ENDPOINTS};
 pub use error::{
     AddressError, Entry, FrameError, InBandError, KeyTextError, ObjectError, Rule, SyntaxError, TokenError,
     TokenField, TokenRule, ValidationError, ValueError,
 };
-pub use ids::{KeyId, MeshId, NodeId, PskCommit, RecordSeq, RosterHash, Serial, WallTime};
+pub use ids::{CrlNumber, KeyId, MeshId, NodeId, PskCommit, RecordSeq, RosterHash, Serial, WallTime};
 pub use inband::{Candidate, InBand};
 pub use keys::{SigPublicKey, WgPublicKey};
 pub use names::{DnsName, NodeName, Tag};
-pub use record::{FreshnessStmt, GatewayInterface, NodeRecord, Redemption};
+pub use record::{
+    FreshnessStmt, GatewayInterface, KEY_MAX_LIFETIME_SECS, KEY_ROTATION_SECS, KeyLifecycle, NodeRecord,
+    Redemption,
+};
 pub use report::{chain, sources};
 pub use roles::Roles;
 pub use roster::{Invite, Member, Params, Roster, Spoke};

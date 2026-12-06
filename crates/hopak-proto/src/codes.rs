@@ -77,6 +77,8 @@ wire_enum! {
         /// The control hello. It exists only as a signing input: the `Auth` message carries the bare
         /// signature, and no `Signed` of this kind travels.
         Hello = 5, "hello";
+        /// A mesh Certificate/Key Revocation List (CRL), signed by an authority.
+        Crl = 6, "revocation list";
     }
 }
 
@@ -162,5 +164,59 @@ wire_enum! {
         StoreUnwritable = 2, "store cannot be written";
         /// The node's software is below the roster's `min_cap`.
         UpgradeRequired = 3, "upgrade required";
+    }
+}
+
+wire_enum! {
+    /// What a revocation entry inside a [`RevocationList`](crate::RevocationList) identifies.
+    RevocationTargetKind, "revocation target kind" {
+        /// A 32-byte WireGuard (X25519) public key.
+        WgKey = 1, "WireGuard public key";
+        /// An 8-byte Ed25519 signing key identifier (`KeyId`).
+        SigKeyId = 2, "signing key id";
+        /// A 1-to-20-byte X.509 certificate serial number.
+        CertSerial = 3, "certificate serial";
+    }
+}
+
+wire_enum! {
+    /// RFC 5280 section 5.3.1 revocation reason code carried in mesh CRLs and X.509 v2 CRLs.
+    RevocationReason, "revocation reason" {
+        /// No specific reason stated (`0`).
+        Unspecified = 0, "unspecified";
+        /// Private key was compromised or suspected compromised (`1`).
+        KeyCompromise = 1, "key_compromise";
+        /// Issuing authority or CA key was compromised (`2`).
+        CaCompromise = 2, "ca_compromise";
+        /// Node or owner affiliation changed (`3`).
+        AffiliationChanged = 3, "affiliation_changed";
+        /// Key or certificate was replaced during rotation (`4`).
+        Superseded = 4, "superseded";
+        /// Node or service was decommissioned (`5`).
+        CessationOfOperation = 5, "cessation_of_operation";
+        /// Temporary suspension (`6`).
+        CertificateHold = 6, "certificate_hold";
+    }
+}
+
+impl std::str::FromStr for RevocationReason {
+    type Err = &'static str;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "unspecified" => Ok(Self::Unspecified),
+            "key_compromise" | "key-compromise" | "compromise" => Ok(Self::KeyCompromise),
+            "ca_compromise" | "ca-compromise" => Ok(Self::CaCompromise),
+            "affiliation_changed" | "affiliation-changed" => Ok(Self::AffiliationChanged),
+            "superseded" | "rotated" => Ok(Self::Superseded),
+            "cessation_of_operation" | "cessation-of-operation" | "cessation" => {
+                Ok(Self::CessationOfOperation)
+            }
+            "certificate_hold" | "certificate-hold" | "hold" => Ok(Self::CertificateHold),
+            _ => Err(
+                "unknown revocation reason (expected unspecified, key-compromise, ca-compromise, \
+                 affiliation-changed, superseded, cessation-of-operation, or certificate-hold)",
+            ),
+        }
     }
 }

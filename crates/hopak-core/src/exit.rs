@@ -7,10 +7,12 @@
 //!
 //! [`Netmap::exits`]: crate::Netmap::exits
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// The bits of an IPv4 address.
 const V4_BITS: u8 = 32;
+/// The bits of an IPv6 address.
+const V6_BITS: u8 = 128;
 
 /// The IPv4 prefixes an exit spoke may not reach through its gateway, each as a network address and a
 /// length in bits, in rising order and disjoint (DESIGN.md section 8.3, row 138).
@@ -74,11 +76,39 @@ pub fn exit_forwards_to(addr: Ipv4Addr) -> bool {
         .any(|(network, prefix_len)| holds(*network, *prefix_len, addr))
 }
 
+/// The IPv6 prefixes an exit node never forwards to for an exit client (DESIGN.md section 5.10, row 166):
+/// unspecified, loopback, IPv4-mapped, discard-only, unique local (including Hopak's ULA), link-local,
+/// and multicast, in rising order and disjoint.
+pub const EXIT_BLOCKED_V6: [(Ipv6Addr, u8); 7] = [
+    (Ipv6Addr::UNSPECIFIED, 128),
+    (Ipv6Addr::LOCALHOST, 128),
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0xFFFF, 0, 0), 96),
+    (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
+    (Ipv6Addr::new(0xFC00, 0, 0, 0, 0, 0, 0, 0), 7),
+    (Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 0), 10),
+    (Ipv6Addr::new(0xFF00, 0, 0, 0, 0, 0, 0, 0), 8),
+];
+
+/// Whether an exit node forwards IPv6 traffic to `addr`: true unless the address lies in
+/// [`EXIT_BLOCKED_V6`].
+pub fn exit_forwards_to_v6(addr: Ipv6Addr) -> bool {
+    !EXIT_BLOCKED_V6
+        .iter()
+        .any(|(network, prefix_len)| holds_v6(*network, *prefix_len, addr))
+}
+
 /// Whether the prefix of `prefix_len` bits at `network` holds `addr`. A length above 32 is taken as 32.
 fn holds(network: Ipv4Addr, prefix_len: u8, addr: Ipv4Addr) -> bool {
     let host_bits = u32::from(V4_BITS.saturating_sub(prefix_len));
     let mask = u32::MAX.checked_shl(host_bits).unwrap_or(0);
     u32::from(addr) & mask == u32::from(network) & mask
+}
+
+/// Whether the IPv6 prefix of `prefix_len` bits at `network` holds `addr`.
+fn holds_v6(network: Ipv6Addr, prefix_len: u8, addr: Ipv6Addr) -> bool {
+    let host_bits = u32::from(V6_BITS.saturating_sub(prefix_len));
+    let mask = u128::MAX.checked_shl(host_bits).unwrap_or(0);
+    u128::from(addr) & mask == u128::from(network) & mask
 }
 
 #[cfg(test)]
@@ -96,5 +126,16 @@ mod tests {
         let one = Ipv4Addr::new(192, 0, 2, 7);
         assert!(holds(one, 32, one) && !holds(one, 32, Ipv4Addr::new(192, 0, 2, 8)));
         assert!(holds(one, 40, one) && !holds(one, 40, Ipv4Addr::new(192, 0, 2, 8)));
+    }
+
+    #[test]
+    fn exit_v6_blocks_special_and_allows_global_unicast() {
+        assert!(!exit_forwards_to_v6(Ipv6Addr::LOCALHOST));
+        assert!(!exit_forwards_to_v6(Ipv6Addr::UNSPECIFIED));
+        assert!(!exit_forwards_to_v6("fd5e:1c2b:3a49::1".parse().unwrap()));
+        assert!(!exit_forwards_to_v6("fe80::1".parse().unwrap()));
+        assert!(!exit_forwards_to_v6("ff02::1".parse().unwrap()));
+        assert!(!exit_forwards_to_v6("::ffff:192.0.2.1".parse().unwrap()));
+        assert!(exit_forwards_to_v6("2001:db8::1".parse().unwrap()));
     }
 }

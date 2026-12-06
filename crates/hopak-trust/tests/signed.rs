@@ -203,6 +203,10 @@ fn a_payload_over_the_limit_of_its_kind_is_refused_unread() {
                 Signed::<FreshnessStmt>::from_wire(at).map(drop),
                 Signed::<FreshnessStmt>::from_wire(over).map(drop),
             ),
+            SignedKind::Crl => (
+                Signed::<hopak_proto::RevocationList>::from_wire(at).map(drop),
+                Signed::<hopak_proto::RevocationList>::from_wire(over).map(drop),
+            ),
             SignedKind::Hello => panic!("no envelope has the hello's kind"),
         };
         assert!(at.is_ok(), "{kind}: a payload at the limit is typed: {at:?}");

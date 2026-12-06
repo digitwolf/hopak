@@ -49,17 +49,17 @@ mod field {
     pub(super) const ENVELOPE_UPDATE: u32 = 4;
     /// `Envelope.enrol`.
     pub(super) const ENVELOPE_ENROL: u32 = 5;
-    /// `Envelope.publish_record`, `Envelope.submit_roster` and `Envelope.conflict`: messages that hold one
-    /// `Signed` as field 1.
-    pub(super) const ENVELOPE_ONE_SIGNED: [u32; 3] = [6, 7, 9];
+    /// `Envelope.publish_record`, `Envelope.submit_roster`, `Envelope.conflict` and `Envelope.submit_crl`:
+    /// messages that hold one `Signed` as field 1.
+    pub(super) const ENVELOPE_ONE_SIGNED: [u32; 4] = [6, 7, 9, 15];
     /// `Hello.heads`.
     pub(super) const HELLO_HEADS: u32 = 4;
     /// `Challenge.heads`.
     pub(super) const CHALLENGE_HEADS: u32 = 3;
     /// `Heads.record_seqs`.
     pub(super) const HEADS_RECORD_SEQS: u32 = 3;
-    /// The three lists of `Signed` in `Update`.
-    pub(super) const UPDATE_LISTS: RangeInclusive<u32> = 1..=3;
+    /// The four lists of `Signed` in `Update`: `roster_path` (1), `records` (2), `freshness` (3), `crls` (6).
+    pub(super) const UPDATE_LISTS: [u32; 4] = [1, 2, 3, 6];
     /// `Update.presence`.
     pub(super) const UPDATE_PRESENCE: u32 = 4;
     /// `Presence.online`.
@@ -233,14 +233,20 @@ pub fn encode(envelope: &Envelope, out: &mut Vec<u8>) -> Result<(), FrameError> 
 fn signed_within_limit(msg: &Msg) -> Result<(), FrameError> {
     let one = |signed: &Option<wire::Signed>| signed.iter().map(Message::encoded_len).max();
     let longest = match msg {
-        Msg::Update(update) => [&update.roster_path, &update.records, &update.freshness]
-            .into_iter()
-            .flatten()
-            .map(Message::encoded_len)
-            .max(),
+        Msg::Update(update) => [
+            &update.roster_path,
+            &update.records,
+            &update.freshness,
+            &update.crls,
+        ]
+        .into_iter()
+        .flatten()
+        .map(Message::encoded_len)
+        .max(),
         Msg::Enrol(enrol) => one(&enrol.redemption).max(one(&enrol.record)),
         Msg::PublishRecord(publish) => one(&publish.record),
         Msg::SubmitRoster(submit) => one(&submit.roster),
+        Msg::SubmitCrl(submit) => one(&submit.crl),
         Msg::Conflict(conflict) => one(&conflict.roster),
         Msg::Hello(_)
         | Msg::Challenge(_)
@@ -286,10 +292,15 @@ impl Census {
                 ..Self::default()
             },
             Msg::Update(update) => Self {
-                objects: [&update.roster_path, &update.records, &update.freshness]
-                    .into_iter()
-                    .map(Vec::len)
-                    .fold(0, usize::saturating_add),
+                objects: [
+                    &update.roster_path,
+                    &update.records,
+                    &update.freshness,
+                    &update.crls,
+                ]
+                .into_iter()
+                .map(Vec::len)
+                .fold(0, usize::saturating_add),
                 online: update
                     .presence
                     .as_ref()
@@ -301,6 +312,7 @@ impl Census {
             | Msg::Enrol(_)
             | Msg::PublishRecord(_)
             | Msg::SubmitRoster(_)
+            | Msg::SubmitCrl(_)
             | Msg::Ack(_)
             | Msg::Conflict(_)
             | Msg::Ping(_)
@@ -503,7 +515,7 @@ mod tests {
 
     /// The `Signed` entries of an update.
     fn listed(update: &wire::Update) -> usize {
-        update.roster_path.len() + update.records.len() + update.freshness.len()
+        update.roster_path.len() + update.records.len() + update.freshness.len() + update.crls.len()
     }
 
     /// One encoded protobuf field with a number from `numbers` and a value of any wire type.
@@ -581,14 +593,15 @@ mod tests {
         let update = wire::Update {
             roster_path: vec![signed.clone(); 2],
             records: vec![signed.clone(); 5],
-            freshness: vec![signed; 3],
+            freshness: vec![signed.clone(); 3],
+            crls: vec![signed; 1],
             presence: Some(wire::Presence {
                 online: vec![1, 2, 3],
             }),
             server_time: 1_800_000_000,
         };
         let body = Envelope::from(Msg::Update(update)).encode_to_vec();
-        assert_eq!(update_objects(&body), 10);
+        assert_eq!(update_objects(&body), 11);
         assert_eq!(
             update_objects(&Envelope::from(Msg::Ping(wire::Ping {})).encode_to_vec()),
             0

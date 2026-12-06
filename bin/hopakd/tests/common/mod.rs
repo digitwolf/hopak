@@ -81,6 +81,7 @@ pub(crate) fn roster_with_exit(serial: u64, exit: bool) -> Roster {
             static_endpoints: Vec::new(),
             min_record_seq: 0,
             spoke_endpoint: "home.example.net:51820".into(),
+            allowed_exits: Vec::new(),
         }],
         spokes: if serial >= 2 { vec![spoke] } else { Vec::new() },
         invites: Vec::new(),
@@ -107,6 +108,7 @@ pub(crate) fn record() -> NodeRecord {
         issued_at: T0,
         not_after: T0 + 90 * 86_400,
         next_wg_pub: Vec::new(),
+        key_issued_at: T0,
     };
     NodeRecord::from_payload(encode_payload(&message).expect("a small record")).expect("a valid record")
 }
@@ -117,5 +119,6 @@ pub(crate) fn batch(serial: u64) -> hopak_trust::Batch {
         rosters: vec![authority().sign(&roster(serial)).into_wire()],
         records: vec![identity().sign(&record()).into_wire()],
         freshness: Vec::new(),
+        crls: Vec::new(),
     }
 }

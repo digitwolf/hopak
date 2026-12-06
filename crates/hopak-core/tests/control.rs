@@ -289,6 +289,7 @@ impl Server {
                     seq: record.object().seq().get(),
                 })
                 .collect(),
+            crl_number: self.state.crl_number().map(u64::from).unwrap_or(0),
         }
     }
 
@@ -341,6 +342,7 @@ impl Server {
                         rosters: update.roster_path,
                         records: update.records,
                         freshness: update.freshness,
+                        crls: update.crls,
                     });
                 }
                 Msg::PublishRecord(publish) if self.authenticated => {
@@ -446,6 +448,7 @@ impl Server {
             freshness: Vec::new(),
             presence,
             server_time: T0 + 1,
+            crls: Vec::new(),
         }))
     }
 }
@@ -624,6 +627,7 @@ fn an_unauthenticated_stream_sends_what_the_servers_hello_lacks_at_once() {
         roster_serial: 1,
         roster_hash: roster_hash(&validated(&scene_at(1).roster)).into(),
         record_seqs: Vec::new(),
+        crl_number: 0,
     };
     let answer = framed(Msg::Hello(wire::Hello {
         cap: 1,
@@ -1125,6 +1129,7 @@ fn the_serial_the_server_holds_rises_with_the_rosters_that_go_either_way() {
         roster_serial: 1,
         roster_hash: roster_hash(&validated(&scene_at(1).roster)).into(),
         record_seqs: Vec::new(),
+        crl_number: 0,
     };
     let challenge = framed(Msg::Challenge(wire::Challenge {
         nonce_s: NONCE_S.to_vec(),

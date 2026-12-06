@@ -1558,6 +1558,7 @@ async fn forgeries(world: &World, seed: u64) -> (wire::Signed, wire::Signed) {
             rosters: update.roster_path.clone(),
             records: update.records.clone(),
             freshness: update.freshness.clone(),
+            crls: update.crls.clone(),
         });
         assert_eq!(report.refused(), 0, "{report:?}");
         state

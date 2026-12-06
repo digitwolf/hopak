@@ -57,6 +57,7 @@ fn loopback_settings(mode: CertMode, kem: PqKem, sig: PqSig, cc: CongestionKind)
         congestion: cc,
         owner_ca: None,
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ..QuinnSettings::default()
     }
 }
 

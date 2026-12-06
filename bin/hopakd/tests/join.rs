@@ -474,6 +474,7 @@ async fn play_enrolment(
         roster_serial: 2,
         roster_hash: token_message(SEED).roster_hash.clone(),
         record_seqs: Vec::new(),
+        crl_number: 0,
     };
     server
         .send(Msg::Challenge(wire::Challenge {

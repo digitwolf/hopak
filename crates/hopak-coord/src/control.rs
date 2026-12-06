@@ -894,6 +894,7 @@ fn name(msg: &Msg) -> &'static str {
         Msg::Enrol(_) => "Enrol",
         Msg::PublishRecord(_) => "PublishRecord",
         Msg::SubmitRoster(_) => "SubmitRoster",
+        Msg::SubmitCrl(_) => "SubmitCrl",
         Msg::Ack(_) => "Ack",
         Msg::Conflict(_) => "Conflict",
         Msg::Ping(_) => "Ping",
@@ -1058,6 +1059,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             Msg::Update(update) if member => return self.update(node, update).await,
             Msg::PublishRecord(publish) if member => return self.publish(node, publish).await,
             Msg::SubmitRoster(submit) if member => return self.submit(node, submit).await,
+            Msg::SubmitCrl(submit) if member => return self.submit_crl(node, submit).await,
             Msg::Enrol(enrol) if !member => return self.enrol(node, enrol).await,
             other @ (Msg::Hello(_)
             | Msg::Challenge(_)
@@ -1066,6 +1068,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             | Msg::Enrol(_)
             | Msg::PublishRecord(_)
             | Msg::SubmitRoster(_)
+            | Msg::SubmitCrl(_)
             | Msg::Ack(_)
             | Msg::Conflict(_)
             | Msg::Notice(_)
@@ -1116,6 +1119,18 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                     self.count_refusal(node, "statement", &chain(&rejection))
                 }
                 Ok(FreshnessVerdict::Stored | FreshnessVerdict::Held) => false,
+                Err(error) => return self.unanswered(node, &error, false).await,
+            };
+            if spent {
+                return self.close_refused(node).await;
+            }
+        }
+        for signed in update.crls {
+            let spent = match self.store.submit_crl(signed, origin).await {
+                Ok(crate::store::CrlVerdict::Refused(rejection)) => {
+                    self.count_refusal(node, "crl", &chain(&rejection))
+                }
+                Ok(crate::store::CrlVerdict::Stored { .. } | crate::store::CrlVerdict::Held { .. }) => false,
                 Err(error) => return self.unanswered(node, &error, false).await,
             };
             if spent {
@@ -1173,6 +1188,31 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             false
         };
         self.send(session::roster_answer(verdict)).await?;
+        self.after_refusal(node, spent).await
+    }
+
+    /// Answers a member's `SubmitCrl`: `Ack` or `Notice`; the authority signature is the authorisation.
+    async fn submit_crl(&mut self, node: NodeId, submit: wire::SubmitCrl) -> Result<Step, SessionError> {
+        let Some(signed) = submit.crl else {
+            const EMPTY: &str = "SubmitCrl holds no CRL";
+            let spent = self.count_refusal(node, "crl", &EMPTY);
+            self.send(notice(None, 0, EMPTY)).await?;
+            return self.after_refusal(node, spent).await;
+        };
+        let verdict = match self
+            .store
+            .submit_crl(signed, Origin::ControlStream { node })
+            .await
+        {
+            Ok(verdict) => verdict,
+            Err(error) => return self.unanswered(node, &error, false).await,
+        };
+        let spent = if let crate::store::CrlVerdict::Refused(rejection) = &verdict {
+            self.count_refusal(node, "crl", &chain(rejection))
+        } else {
+            false
+        };
+        self.send(session::crl_answer(verdict)).await?;
         self.after_refusal(node, spent).await
     }
 

@@ -87,6 +87,6 @@ pub use notify::{Notifier, READY, STOPPING};
 pub use service::{Clock, REQUEST_QUEUE, SWEEP_INTERVAL, StoreOwner, StoreService, system_clock};
 pub use snapshot::{Difference, Held, Snapshot};
 pub use store::{
-    EnrolVerdict, FreshnessVerdict, HeldRedemption, MAX_AUDIT_ROWS, Origin, REDEMPTION_HOLD, RecordFate,
-    RecordVerdict, Rejected, RosterVerdict, SCHEMA_VERSION, Settlement, Store,
+    CrlVerdict, EnrolVerdict, FreshnessVerdict, HeldRedemption, MAX_AUDIT_ROWS, Origin, REDEMPTION_HOLD,
+    RecordFate, RecordVerdict, Rejected, RosterVerdict, SCHEMA_VERSION, Settlement, Store,
 };

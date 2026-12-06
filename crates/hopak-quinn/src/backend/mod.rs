@@ -25,8 +25,12 @@ use crate::backend::dataplane::{
 use crate::certs::build_node_cert;
 use crate::defense::{DefenseTelemetry, FastDropCache};
 use crate::error::QuinnError;
-use crate::mux::{PeerMuxSocket, PeerMuxState, bind_udp_socket};
-use crate::settings::{QuicSpkiCommit, QuinnSettings};
+use crate::mux::{
+    PeerMuxSocket, PeerMuxState, TcpFallbackCounters, TcpFallbackRuntime, TcpRxQueue, bind_tcp_listener,
+    bind_udp_socket, build_tcp_client_config, build_tcp_server_config, spawn_tcp_listener,
+    spawn_tcp_supervisor,
+};
+use crate::settings::{PeerCarrier, QuicSpkiCommit, QuinnSettings, TcpFallbackStats};
 use crate::tun::{
     EgressSource, PacketSink, PacketTap, TunEndpoint, TunOpener, memory_pair, open_fd_endpoint,
 };
@@ -54,17 +58,29 @@ struct ActiveDevice {
     listen_port: u16,
     mtu: u16,
     local_udp_addr: SocketAddr,
+    local_tcp_addr: Option<SocketAddr>,
     spki_commit: QuicSpkiCommit,
+    crls: Arc<RwLock<Vec<Vec<u8>>>>,
     authorized: Arc<RwLock<AuthorizedPeers>>,
     pipeline: SharedPipeline,
+    tcp_rx: Arc<TcpRxQueue>,
+    tcp_counters: Arc<TcpFallbackCounters>,
     accept_task: JoinHandle<()>,
     egress_task: Option<JoinHandle<()>>,
+    tcp_listener_task: Option<JoinHandle<()>>,
+    tcp_supervisor_task: Option<JoinHandle<()>>,
 }
 
 impl Drop for ActiveDevice {
     fn drop(&mut self) {
         self.accept_task.abort();
         if let Some(handle) = self.egress_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.tcp_listener_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.tcp_supervisor_task.take() {
             handle.abort();
         }
         self.pipeline
@@ -191,6 +207,36 @@ impl QuinnBackend {
         self.active.as_ref().map(|dev| dev.local_udp_addr)
     }
 
+    /// Returns the bound local TCP/443 fallback listener `SocketAddr` when listening is active.
+    pub fn local_tcp_addr(&self) -> Option<SocketAddr> {
+        self.active.as_ref().and_then(|dev| dev.local_tcp_addr)
+    }
+
+    /// Returns live observability counters for the TCP/443 fallback carrier.
+    pub fn tcp_fallback_stats(&self) -> TcpFallbackStats {
+        let Some(active) = &self.active else {
+            return TcpFallbackStats::default();
+        };
+        let active_peers = active
+            .pipeline
+            .mux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_tcp_peer_count();
+        active.tcp_counters.snapshot(active.local_tcp_addr, active_peers)
+    }
+
+    /// Returns the active physical carrier (`Udp` or `Tcp`) for `peer`, if configured.
+    pub fn peer_carrier(&self, peer: &WgPublicKey) -> Option<PeerCarrier> {
+        let active = self.active.as_ref()?;
+        active
+            .pipeline
+            .mux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer_carrier(peer)
+    }
+
     /// Returns this node's deterministic X.509 `SubjectPublicKeyInfo` commitment once configured.
     pub fn local_spki_commit(&self) -> Option<QuicSpkiCommit> {
         self.active.as_ref().map(|dev| dev.spki_commit)
@@ -205,6 +251,19 @@ impl QuinnBackend {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             auth.upsert(peer, Some(commit));
+        }
+    }
+
+    /// Hot-reloads the DER-encoded RFC 5280 X.509 v2 CRLs enforced in [`CertMode::OwnerCa`] handshakes
+    /// without restarting the QUIC endpoint.
+    pub fn update_crls(&mut self, crl_ders: Vec<Vec<u8>>) {
+        self.settings.owner_ca_crls.clone_from(&crl_ders);
+        if let Some(active) = &self.active {
+            let mut guard = active
+                .crls
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = crl_ders;
         }
     }
 
@@ -240,6 +299,7 @@ impl QuinnBackend {
             Arc::new(udp),
             local_udp_addr,
             Arc::clone(&active.pipeline.mux),
+            Arc::clone(&active.tcp_rx),
             self.fast_drop.clone(),
             self.defense_tx.clone(),
         ));
@@ -340,37 +400,20 @@ impl QuinnBackend {
 
         let preserved = self.take_preserved_peers().await;
         let bundle = build_node_cert(&spec.private_key, &self.settings)?;
+        let crls = Arc::new(RwLock::new(self.settings.owner_ca_crls.clone()));
         let authorized = self.init_authorized_peers();
-        let (client_cfg, server_cfg) =
-            build_quic_configs(&bundle, &self.settings, Arc::clone(&authorized), spec.mtu)?;
+        let (client_cfg, server_cfg) = build_quic_configs(
+            &bundle,
+            &self.settings,
+            Arc::clone(&crls),
+            Arc::clone(&authorized),
+            spec.mtu,
+        )?;
 
-        let bind_addr = SocketAddr::new(self.settings.bind_ip, spec.listen_port);
-        let udp = bind_udp_socket(bind_addr).map_err(|source| QuinnError::Socket {
-            addr: bind_addr,
-            source: Box::new(source),
-        })?;
-        let local_udp_addr = udp.local_addr().map_err(|source| QuinnError::Socket {
-            addr: bind_addr,
-            source: Box::new(source),
-        })?;
-
-        let mux = Arc::new(Mutex::new(PeerMuxState::new(&spec.private_key)));
-        let mux_socket = Arc::new(PeerMuxSocket::new(
-            Arc::new(udp),
-            local_udp_addr,
-            Arc::clone(&mux),
-            self.fast_drop.clone(),
-            self.defense_tx.clone(),
-        ));
-        let endpoint_cfg = build_endpoint_config()?;
-        let runtime = quinn::default_runtime().ok_or(QuinnError::NoRuntime)?;
-        let mut endpoint =
-            Endpoint::new_with_abstract_socket(endpoint_cfg, Some(server_cfg), mux_socket, runtime).map_err(
-                |source| QuinnError::Tls {
-                    source: Box::new(source),
-                },
-            )?;
-        endpoint.set_default_client_config(client_cfg);
+        let (local_udp_addr, endpoint, mux, tcp_rx, tcp_counters) =
+            self.open_quic_endpoint(spec, client_cfg, server_cfg)?;
+        let (local_tcp_addr, tcp_listener_task, tcp_supervisor_task) =
+            self.start_tcp_fallback(&mux, &tcp_rx, &tcp_counters)?;
 
         let tun = self.setup_tun_io(spec.mtu)?;
         let peers = self.restore_preserved_peers(preserved, &authorized, &mux);
@@ -392,6 +435,8 @@ impl QuinnBackend {
         tracing::info!(
             device = self.device.interface(),
             udp = %local_udp_addr,
+            tcp_fallback = %self.settings.tcp_fallback.mode,
+            tcp_listen = ?local_tcp_addr,
             mtu = spec.mtu,
             cert_mode = %self.settings.cert_mode,
             kem = %self.settings.pq_kem,
@@ -404,13 +449,152 @@ impl QuinnBackend {
             listen_port: spec.listen_port,
             mtu: spec.mtu,
             local_udp_addr,
+            local_tcp_addr,
             spki_commit: bundle.spki_commit,
+            crls,
             authorized,
             pipeline,
+            tcp_rx,
+            tcp_counters,
             accept_task,
             egress_task,
+            tcp_listener_task,
+            tcp_supervisor_task,
         });
         Ok(())
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal helper returning bound UDP addr, QUIC endpoint, mux, TCP queue, and counters"
+    )]
+    fn open_quic_endpoint(
+        &self,
+        spec: &DeviceSpec,
+        client_cfg: quinn::ClientConfig,
+        server_cfg: quinn::ServerConfig,
+    ) -> Result<
+        (
+            SocketAddr,
+            Endpoint,
+            Arc<Mutex<PeerMuxState>>,
+            Arc<TcpRxQueue>,
+            Arc<TcpFallbackCounters>,
+        ),
+        QuinnError,
+    > {
+        let bind_addr = SocketAddr::new(self.settings.bind_ip, spec.listen_port);
+        let udp = bind_udp_socket(bind_addr).map_err(|source| QuinnError::Socket {
+            addr: bind_addr,
+            source: Box::new(source),
+        })?;
+        let local_udp_addr = udp.local_addr().map_err(|source| QuinnError::Socket {
+            addr: bind_addr,
+            source: Box::new(source),
+        })?;
+        let tcp_rx = Arc::new(TcpRxQueue::new());
+        let tcp_counters = Arc::new(TcpFallbackCounters::default());
+        let mux = Arc::new(Mutex::new(PeerMuxState::with_tcp_fallback(
+            &spec.private_key,
+            self.settings.tcp_fallback.mode,
+            Arc::clone(&tcp_counters),
+        )));
+        let mux_socket = Arc::new(PeerMuxSocket::new(
+            Arc::new(udp),
+            local_udp_addr,
+            Arc::clone(&mux),
+            Arc::clone(&tcp_rx),
+            self.fast_drop.clone(),
+            self.defense_tx.clone(),
+        ));
+        let endpoint_cfg = build_endpoint_config()?;
+        let runtime = quinn::default_runtime().ok_or(QuinnError::NoRuntime)?;
+        let mut endpoint =
+            Endpoint::new_with_abstract_socket(endpoint_cfg, Some(server_cfg), mux_socket, runtime).map_err(
+                |source| QuinnError::Tls {
+                    source: Box::new(source),
+                },
+            )?;
+        endpoint.set_default_client_config(client_cfg);
+        Ok((local_udp_addr, endpoint, mux, tcp_rx, tcp_counters))
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal tuple returning optional TCP bind addr, listener handle, and supervisor handle"
+    )]
+    fn start_tcp_fallback(
+        &self,
+        mux: &Arc<Mutex<PeerMuxState>>,
+        tcp_rx: &Arc<TcpRxQueue>,
+        tcp_counters: &Arc<TcpFallbackCounters>,
+    ) -> Result<(Option<SocketAddr>, Option<JoinHandle<()>>, Option<JoinHandle<()>>), QuinnError> {
+        let tcp_cfg = &self.settings.tcp_fallback;
+        if !tcp_cfg.mode.is_enabled() {
+            return Ok((None, None, None));
+        }
+        // Keep `tcp_rx` wake registration active whenever TCP fallback is enabled so outbound
+        // fallback sessions wake `PeerMuxSocket::poll_recv` even on client-only nodes without a
+        // local TCP listener.
+        tcp_rx.increment_active();
+
+        let client_tls = build_tcp_client_config()?;
+        let mut local_tcp_addr = None;
+        let mut listener_opt = None;
+        if let Some(listen_port) = tcp_cfg.listen_port {
+            let bind_addr = SocketAddr::new(self.settings.bind_ip, listen_port);
+            match bind_tcp_listener(bind_addr) {
+                Ok(listener) => {
+                    let bound = listener.local_addr().map_err(|source| QuinnError::TcpSocket {
+                        addr: bind_addr,
+                        source: Box::new(source),
+                    })?;
+                    local_tcp_addr = Some(bound);
+                    listener_opt = Some(listener);
+                }
+                Err(err)
+                    if tcp_cfg.listen_best_effort
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    tracing::warn!(
+                        %bind_addr,
+                        error = %err,
+                        "TCP/443 fallback listener port unavailable; continuing with UDP and outbound TCP fallback"
+                    );
+                }
+                Err(source) => {
+                    return Err(QuinnError::TcpSocket {
+                        addr: bind_addr,
+                        source: Box::new(source),
+                    });
+                }
+            }
+        }
+
+        let local_tcp_port = local_tcp_addr.map(|addr| addr.port()).unwrap_or(tcp_cfg.port);
+        let fallback_rt = TcpFallbackRuntime {
+            runtime: self.runtime.clone(),
+            settings: tcp_cfg.clone(),
+            mux: Arc::clone(mux),
+            rx_queue: Arc::clone(tcp_rx),
+            fast_drop: self.fast_drop.clone(),
+            telemetry: self.defense_tx.clone(),
+            counters: Arc::clone(tcp_counters),
+            client_tls,
+            local_tcp_port,
+        };
+
+        let listener_task = if let Some(listener) = listener_opt {
+            let server_tls = build_tcp_server_config(&tcp_cfg.sni)?;
+            Some(spawn_tcp_listener(fallback_rt.clone(), listener, server_tls))
+        } else {
+            None
+        };
+        let supervisor_task = Some(spawn_tcp_supervisor(fallback_rt));
+        Ok((local_tcp_addr, listener_task, supervisor_task))
     }
 
     async fn take_preserved_peers(&mut self) -> Vec<PreservedPeer> {
@@ -472,9 +656,10 @@ impl QuinnBackend {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .upsert(entry.key, self.pinned_spkis.get(&entry.key).copied());
-            mux.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .upsert(entry.key, entry.endpoint);
+            let mut mux_guard = mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            mux_guard.upsert(entry.key, entry.endpoint);
+            mux_guard.set_peer_allowed_ips(entry.key, &entry.allowed_ips);
+            drop(mux_guard);
             map.insert(
                 entry.key,
                 PeerRuntime::new(entry.key, entry.allowed_ips, entry.keepalive_s),
@@ -688,10 +873,11 @@ fn upsert_peer(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .upsert(key, pinned_spkis.get(&key).copied());
-    pipe.mux
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .upsert(key, initial_endpoint);
+    {
+        let mut mux_guard = pipe.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        mux_guard.upsert(key, initial_endpoint);
+        mux_guard.set_peer_allowed_ips(key, allowed_ips);
+    }
 
     let mut peers = pipe
         .peers

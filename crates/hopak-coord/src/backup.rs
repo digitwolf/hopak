@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use hopak_proto::{MeshId, RosterHash, Serial, SignedKind, WallTime, wire};
 use hopak_trust::{Anchor, Batch, BatchReport, Confirmation, TrustState, check_signature_key, roster_hash};
 use prost::Message as _;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 
 use crate::error::{BackupError, RestoreError, StoreError, chain};
 use crate::sha256;
@@ -200,6 +200,7 @@ pub fn encode_cache(batch: &Batch) -> Result<Vec<u8>, RestoreError> {
         freshness: batch.freshness.clone(),
         presence: None,
         server_time: 0,
+        crls: batch.crls.clone(),
     }
     .encode_to_vec();
     let len = CACHE_HEADER_LEN.saturating_add(content.len());
@@ -274,6 +275,7 @@ pub fn decode_cache(bytes: &[u8], path: &Path) -> Result<Batch, RestoreError> {
         rosters: update.roster_path,
         records: update.records,
         freshness: update.freshness,
+        crls: update.crls,
     })
 }
 
@@ -350,6 +352,29 @@ pub fn restore_from_backup(
     let (conn, row) = open_backup_for_restore(backup_path, expected_mesh, expected_anchor)?;
 
     let mesh_bytes = row.mesh.as_bytes().as_slice();
+    let has_crl_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'crl'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|source| StoreError::Read {
+            path: backup_path.to_owned(),
+            source,
+        })?
+        .is_some();
+    let crls = if has_crl_table {
+        read_raw_objects(
+            &conn,
+            backup_path,
+            "SELECT key_id, alg, sig, payload FROM crl WHERE mesh_id = ?1 ORDER BY crl_number",
+            mesh_bytes,
+            SignedKind::Crl,
+        )?
+    } else {
+        Vec::new()
+    };
     let batch = Batch {
         rosters: read_raw_objects(
             &conn,
@@ -372,6 +397,7 @@ pub fn restore_from_backup(
             mesh_bytes,
             SignedKind::Freshness,
         )?,
+        crls,
     };
     let objects = batch.clone();
     let (state, report) = TrustState::restore(row.mesh, row.anchor, batch);
@@ -651,6 +677,14 @@ fn first_rejection(report: &BatchReport) -> Option<(u64, String)> {
             }
         }
     }
+    for outcome in &report.crls {
+        if let Err(err) = outcome {
+            count = count.saturating_add(1);
+            if first.is_none() {
+                first = Some(chain(err).to_string());
+            }
+        }
+    }
     first.map(|reason| (count, reason))
 }
 
@@ -673,6 +707,12 @@ fn count_and_log_rejections(report: &BatchReport) -> Rejected {
         if let Err(err) = outcome {
             rejected.freshness = rejected.freshness.saturating_add(1);
             tracing::warn!(error = %chain(err), "unverified freshness row in backup omitted");
+        }
+    }
+    for outcome in &report.crls {
+        if let Err(err) = outcome {
+            rejected.crls = rejected.crls.saturating_add(1);
+            tracing::warn!(error = %chain(err), "unverified CRL row in backup omitted");
         }
     }
     rejected

@@ -136,6 +136,11 @@ impl Proposal {
     pub fn hash(&self) -> PlanHash {
         self.hash
     }
+
+    /// Consumes the proposal and returns its editable `wire::Roster` message.
+    pub(crate) fn into_message(self) -> wire::Roster {
+        self.message
+    }
 }
 
 /// The reachability difference from `before` to `after`, as `policy plan` prints it (DESIGN.md section 8.2):
@@ -173,7 +178,7 @@ fn unusable(error: PolicyError, what: &str) -> anyhow::Error {
 
 /// Runs the `[[test]]` cases of a roster's policy, writes each entry that fails and a summary line, and
 /// fails when an entry fails or the policy cannot be used. `what` names the text in the summary.
-fn run_tests(roster: &Roster, what: &str, out: &mut impl Write) -> anyhow::Result<()> {
+pub(crate) fn run_tests(roster: &Roster, what: &str, out: &mut impl Write) -> anyhow::Result<()> {
     let failures = hopak_policy::check(roster).map_err(|error| unusable(error, what))?;
     let policy = Policy::parse(roster.policy_toml()).map_err(|error| unusable(error, what))?;
     let cases = policy.tests().len();

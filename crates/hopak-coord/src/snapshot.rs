@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hopak_proto::frame::{MAX_FRAME_LEN, MAX_UPDATE_OBJECTS};
-use hopak_proto::{KeyId, MeshId, NodeId, RecordSeq, RosterHash, Serial, WallTime, wire};
+use hopak_proto::{CrlNumber, KeyId, MeshId, NodeId, RecordSeq, RosterHash, Serial, WallTime, wire};
 use hopak_trust::{TrustState, roster_hash};
 
 use crate::store::{HeldRedemption, Listed};
@@ -29,6 +29,7 @@ pub struct Snapshot {
     rosters: Vec<RosterItem>,
     records: Vec<RecordItem>,
     statements: Vec<StatementItem>,
+    crl: Option<CrlItem>,
     state: Option<TrustState>,
     history: Vec<Listed>,
     redemptions: Vec<RedemptionItem>,
@@ -66,6 +67,13 @@ struct StatementItem {
     signed: wire::Signed,
 }
 
+/// The active authority-signed mesh CRL of the snapshot.
+#[derive(Debug, Clone, PartialEq)]
+struct CrlItem {
+    number: CrlNumber,
+    signed: wire::Signed,
+}
+
 impl Snapshot {
     /// The snapshot of a store that holds no mesh yet: nothing to serve.
     pub fn empty() -> Self {
@@ -100,6 +108,10 @@ impl Snapshot {
                 signed: statement.to_wire(),
             })
             .collect();
+        let crl = state.crl().map(|crl| CrlItem {
+            number: crl.object().crl_number(),
+            signed: crl.to_wire(),
+        });
         Self {
             mesh: Some(state.mesh_id()),
             serial: state.serial(),
@@ -107,6 +119,7 @@ impl Snapshot {
             rosters,
             records,
             statements,
+            crl,
             state: Some(state.clone()),
             history: Vec::new(),
             redemptions: Vec::new(),
@@ -181,6 +194,7 @@ impl Snapshot {
                     seq: record.seq.get(),
                 })
                 .collect(),
+            crl_number: self.crl.as_ref().map(|c| c.number.get()).unwrap_or(0),
         }
     }
 
@@ -189,6 +203,7 @@ impl Snapshot {
     pub fn roster_heads(&self) -> wire::Heads {
         wire::Heads {
             record_seqs: Vec::new(),
+            crl_number: 0,
             ..self.heads()
         }
     }
@@ -202,6 +217,7 @@ pub struct Held {
     rosters: BTreeSet<RosterHash>,
     records: BTreeMap<NodeId, RecordSeq>,
     statements: BTreeMap<KeyId, (Serial, WallTime)>,
+    crl: CrlNumber,
 }
 
 impl Default for Held {
@@ -212,6 +228,7 @@ impl Default for Held {
             rosters: BTreeSet::new(),
             records: BTreeMap::new(),
             statements: BTreeMap::new(),
+            crl: CrlNumber::from(0),
         }
     }
 }
@@ -238,6 +255,7 @@ impl Held {
             rosters,
             records,
             statements: BTreeMap::new(),
+            crl: CrlNumber::from(heads.crl_number),
         }
     }
 
@@ -313,11 +331,17 @@ impl Held {
                 difference.freshness.push(statement.signed.clone());
             }
         }
+        if let Some(crl) = &snapshot.crl
+            && crl.number > self.crl
+        {
+            self.crl = crl.number;
+            difference.crls.push(crl.signed.clone());
+        }
         difference
     }
 }
 
-/// Signed objects one client lacks, in the three lists of an `Update`.
+/// Signed objects one client lacks, in the lists of an `Update`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Difference {
     /// Rosters, in rising order of serial.
@@ -326,6 +350,8 @@ pub struct Difference {
     pub records: Vec<wire::Signed>,
     /// Freshness statements.
     pub freshness: Vec<wire::Signed>,
+    /// Authority-signed mesh CRLs.
+    pub crls: Vec<wire::Signed>,
 }
 
 /// Room in a frame for the parts of an `Update` around its objects: the envelope's and the update's keys
@@ -335,13 +361,14 @@ const UPDATE_OVERHEAD: usize = 32;
 impl Difference {
     /// Whether the client lacks nothing.
     pub fn is_empty(&self) -> bool {
-        self.rosters.is_empty() && self.records.is_empty() && self.freshness.is_empty()
+        self.rosters.is_empty()
+            && self.records.is_empty()
+            && self.freshness.is_empty()
+            && self.crls.is_empty()
     }
 
     /// The `Update` messages that carry the difference, each within [`MAX_UPDATE_OBJECTS`] objects and the
-    /// frame limit (DESIGN.md section 4.2). Rosters come first, then records, then statements, so a client
-    /// that applies the frames in order applies a roster before the records it admits. An empty difference
-    /// is one empty `Update`, the answer that tells a client it holds everything.
+    /// frame limit (DESIGN.md section 4.2). Rosters come first, then records, then statements, then CRLs.
     pub fn into_updates(self, server_time: WallTime) -> Vec<wire::Update> {
         let empty = || wire::Update {
             server_time: server_time.as_secs(),
@@ -354,6 +381,7 @@ impl Difference {
             (List::Rosters, self.rosters),
             (List::Records, self.records),
             (List::Freshness, self.freshness),
+            (List::Crls, self.crls),
         ];
         for (list, signed) in lists
             .into_iter()
@@ -374,6 +402,7 @@ impl Difference {
                     List::Rosters => update.roster_path.push(signed),
                     List::Records => update.records.push(signed),
                     List::Freshness => update.freshness.push(signed),
+                    List::Crls => update.crls.push(signed),
                 }
             }
         }
@@ -381,12 +410,13 @@ impl Difference {
     }
 }
 
-/// One of the three lists of an `Update`.
+/// One of the lists of an `Update`.
 #[derive(Debug, Clone, Copy)]
 enum List {
     Rosters,
     Records,
     Freshness,
+    Crls,
 }
 
 /// What one `Signed` adds to an encoded `Update`: its key, its length and its bytes.
@@ -434,6 +464,7 @@ mod tests {
             rosters: vec![signed(100_000), signed(100_000), signed(100_000)],
             records: vec![signed(10); MAX_UPDATE_OBJECTS + 5],
             freshness: vec![signed(10)],
+            crls: Vec::new(),
         };
         let updates = difference.into_updates(WallTime::from(1));
         for update in &updates {

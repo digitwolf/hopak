@@ -451,6 +451,7 @@ proptest! {
             rosters: vec![envelope.clone()],
             records: vec![envelope.clone()],
             freshness: vec![envelope],
+            crls: vec![],
         });
         prop_assert_eq!(report.refused(), 3, "{:?}", report);
         prop_assert!(!report.is_changed());

@@ -1,0 +1,31 @@
+# Opt-in CNSA 2.0 post-quantum official GitHub auto-updater for Hopak.
+#
+# Runs independently of hopakd.service so hopakd keeps ProtectSystem=strict and minimal capabilities.
+# Verifies TLS 1.3 (X25519MLKEM768) + ML-DSA-87 release manifest signature + SHA-384 artifact digest
+# before installing (.deb via dpkg or atomic .tar.gz binary swap), then runs post-update health checks
+# with automatic rollback on failure.
+#
+# Enable with: sudo hopak update timer enable (or sudo systemctl enable --now hopak-update.timer)
+
+[Unit]
+Description=hopak PQC auto-updater (official GitHub releases)
+Documentation=https://github.com/digitwolf/hopak
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/hopak update apply --yes
+StateDirectory=hopak
+StateDirectoryMode=0700
+LimitCORE=0
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+TimeoutStartSec=300

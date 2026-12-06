@@ -308,6 +308,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                         rosters: vec![roster],
                         records: Vec::new(),
                         freshness: Vec::new(),
+                        crls: Vec::new(),
                     };
                     let origin = self.control_origin();
                     self.take(batch, origin, 0).await;

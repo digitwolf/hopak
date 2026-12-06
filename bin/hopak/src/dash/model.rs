@@ -306,6 +306,153 @@ pub struct Snapshot {
     pub performance: Option<Performance>,
     /// Adaptive UDP port defense summary; `None` when absent from status JSON.
     pub defense: Option<DefenseSummary>,
+    /// Home Edge Shield summary; `None` when absent or `mode == off`.
+    pub edge: Option<EdgeSummary>,
+    /// Cached official GitHub PQC update summary; `None` when absent from status JSON.
+    pub update: Option<UpdateSummary>,
+}
+
+/// Cached official GitHub PQC update summary surfaced in `hopak dash` Overview and Tips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSummary {
+    /// Currently running version, escaped.
+    pub current_version: String,
+    /// Latest official release version, escaped, if known.
+    pub latest_version: Option<String>,
+    /// Whether an update is available.
+    pub update_available: bool,
+    /// Short PQC signature verification label, escaped.
+    pub signature_status: String,
+    /// Whether the latest release passed `ML-DSA-87` verification.
+    pub verified: bool,
+}
+
+impl UpdateSummary {
+    /// Reads `status["update"]`; returns `None` when absent or not an object.
+    pub fn read(status: &Value) -> Option<Self> {
+        let obj = status.get("update")?.as_object()?;
+        let current_version = obj
+            .get("current_version")
+            .and_then(Value::as_str)
+            .map_or_else(|| "-".to_owned(), |s| printable(s).into_owned());
+        let latest_version = obj
+            .get("latest_version")
+            .and_then(Value::as_str)
+            .map(|s| printable(s).into_owned());
+        let update_available = obj
+            .get("update_available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_sig = obj
+            .get("signature_status")
+            .and_then(Value::as_str)
+            .unwrap_or("unchecked");
+        let verified = raw_sig == "verified";
+        let signature_status = match raw_sig {
+            "verified" => "ML-DSA-87 verified".to_owned(),
+            "unconfigured_key" => "key unconfigured".to_owned(),
+            "missing_signature" => "unsigned".to_owned(),
+            "invalid_signature" => "INVALID signature".to_owned(),
+            other => printable(other).into_owned(),
+        };
+        Some(Self {
+            current_version,
+            latest_version,
+            update_available,
+            signature_status,
+            verified,
+        })
+    }
+}
+
+/// Home Edge Shield summary surfaced in the dashboard top bar and Overview card
+/// (`DESIGN.md` section 5.10, `designs/home-edge-shield.md` §10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeSummary {
+    /// Enforcement posture (`enforce`, `monitor`, `off`), escaped.
+    pub mode: String,
+    /// Active exit target label (e.g., `node:2`, `ext:mullvad-sea`), if any.
+    pub active_exit: Option<String>,
+    /// Exit state label (`active:...`, `fail_open_degraded`, `fail_closed`, `emergency_fail_open`).
+    pub exit_state: String,
+    /// Fields rendered in the Overview `Home Edge Shield` card.
+    pub fields: Vec<Field>,
+}
+
+impl EdgeSummary {
+    /// Reads `status["edge"]`; returns `None` when absent or `mode == "off"`.
+    pub fn read(status: &Value) -> Option<Self> {
+        let obj = status.get("edge")?.as_object()?;
+        let mode = obj
+            .get("mode")
+            .and_then(Value::as_str)
+            .map_or_else(|| "off".to_owned(), |t| printable(t).into_owned());
+        if mode == "off" {
+            return None;
+        }
+        let exit_state = obj
+            .get("exit_state")
+            .and_then(Value::as_str)
+            .map_or_else(|| "-".to_owned(), |t| printable(t).into_owned());
+        let active_exit = obj
+            .get("active_exit")
+            .and_then(Value::as_str)
+            .map(|t| printable(t).into_owned());
+        let fail_mode = obj
+            .get("fail_mode")
+            .and_then(Value::as_str)
+            .map_or_else(|| "open".to_owned(), |t| printable(t).into_owned());
+        let topology = obj
+            .get("lan_topology")
+            .and_then(Value::as_str)
+            .map_or_else(|| "bridge".to_owned(), |t| printable(t).into_owned());
+
+        let exit_tone = if active_exit.is_some() {
+            Tone::Good
+        } else if exit_state == "fail_closed" {
+            Tone::Bad
+        } else {
+            Tone::Warn
+        };
+        let exit_text = match &active_exit {
+            Some(t) => format!("{t} (fail_mode: {fail_mode})"),
+            None => format!("{exit_state} (fail_mode: {fail_mode})"),
+        };
+        let mut fields = vec![
+            Field::new("posture", format!("{mode} ({topology})"), Tone::Good),
+            Field::new("exit", exit_text, exit_tone),
+        ];
+        if let Some(dns) = obj.get("dns").and_then(Value::as_object) {
+            let u = |k: &str| dns.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let ads = u("ads_blocked");
+            let threats = u("threats_blocked");
+            let total = u("total_queries");
+            let dns_tone = if threats > 0 { Tone::Warn } else { Tone::Accent };
+            fields.push(Field::new(
+                "dns shield",
+                format!("{ads} ads, {threats} threats / {total} queries"),
+                dns_tone,
+            ));
+        }
+        if let Some(k) = obj.get("kernel").and_then(Value::as_object) {
+            let u = |key: &str| k.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let wan = u("wan_in_drop").saturating_add(u("wan_fwd_drop"));
+            let threat_ip = u("threat_ip_drop");
+            let quar = u("quarantine_drop");
+            let ks = u("killswitch_drop");
+            fields.push(Field::new(
+                "firewall",
+                format!("wan {wan}, threat-ip {threat_ip}, quar {quar}, ks {ks}"),
+                Tone::Accent,
+            ));
+        }
+        Some(Self {
+            mode,
+            active_exit,
+            exit_state,
+            fields,
+        })
+    }
 }
 
 /// Adaptive UDP port defense summary surfaced in the dashboard bar and overview card
@@ -498,6 +645,8 @@ impl Snapshot {
             devices: devices(status),
             performance: Performance::read(status),
             defense: DefenseSummary::read(status),
+            edge: EdgeSummary::read(status),
+            update: UpdateSummary::read(status),
         }
     }
 }
@@ -528,6 +677,23 @@ fn node_card(status: &Value) -> Vec<Field> {
         text(&node["wg_port"]),
         text(&node["gw_port"])
     );
+    let software_field = match UpdateSummary::read(status) {
+        Some(upd) if upd.update_available => {
+            let target = upd.latest_version.as_deref().unwrap_or("new");
+            let tone = if upd.verified { Tone::Soon } else { Tone::Warn };
+            Field::new(
+                "software",
+                format!("{} -> {} ({})", upd.current_version, target, upd.signature_status),
+                tone,
+            )
+        }
+        Some(upd) => Field::new(
+            "software",
+            format!("{} (up to date)", upd.current_version),
+            Tone::Good,
+        ),
+        None => Field::new("software", text(&status["version"]), Tone::Dim),
+    };
     vec![
         Field::new("name", text(&node["name"]), Tone::Plain),
         Field::new("node", text(&node["node_id"]), Tone::Accent),
@@ -543,7 +709,7 @@ fn node_card(status: &Value) -> Vec<Field> {
         Field::new("mesh key", key(&node["mesh_key"]), Tone::Dim),
         Field::new("ports", ports, Tone::Accent),
         Field::new("device address", text(&node["spoke_endpoint"]), Tone::Plain),
-        Field::new("software", text(&status["version"]), Tone::Dim),
+        software_field,
     ]
 }
 

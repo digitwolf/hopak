@@ -106,9 +106,11 @@
 #![deny(unsafe_code)]
 
 pub mod doctor;
+mod edge_nflog;
 mod error;
 mod filter;
 mod filter_defense;
+mod filter_edge;
 mod forwarding;
 mod monitor;
 mod netlink;
@@ -117,6 +119,7 @@ mod nft;
 mod nft_batch;
 mod pin;
 mod plan;
+mod policy_route;
 mod probe;
 mod resolved;
 pub mod setup;
@@ -128,8 +131,16 @@ pub use doctor::{
     AgentDefense, AgentForwarding, Check, DefenseHost, Finding, Flag, ForwardChains, ForwardingFlags,
     KernelSupport, NftTable, Status, UfwNeeds, UfwRule, UfwStatus, resolve_notrack_ports,
 };
+pub use edge_nflog::{EdgeNflogEvent, EdgeNflogReader, parse_edge_nflog_packet};
 pub use error::{HostError, NetlinkError, NftError, ProbeError, ResolvectlError, Step};
 pub use filter::{FilterScript, PINNED_SET, TABLE};
+pub use filter_edge::{
+    EDGE_DNS_VIA_EXIT_SET, EDGE_FAIL_OPEN_SET, EDGE_KERNEL_COUNTER_NAMES, EDGE_NFLOG_GROUP,
+    EDGE_NFLOG_SNAPLEN, EDGE_QUARANTINE_V4_SET, EDGE_SCAN_BURST, EDGE_SCAN_RATE_PER_SEC, EDGE_TABLE,
+    EDGE_TABLE_NAME, EDGE_THREAT_V4_SET, EDGE_THREAT_V6_SET, EdgeFilterConfig, EdgeFilterScript,
+    EdgeKernelCounters, EdgeNftHandle, MAX_EDGE_QUARANTINE_SET_SIZE, MAX_EDGE_THREAT_SET_SIZE,
+    edge_teardown_script, render_edge_table,
+};
 pub use forwarding::{FlagChange, FlagFault, ForwardFlag, Forwarding, SysctlError};
 pub use monitor::{DEFAULT_MONITOR_DEBOUNCE, LinkMonitor};
 pub use netlink::{AddressChange, ApplyReport, ExitTableChange, LinuxHost, ROUTE_PROTOCOL, RouteChange};
@@ -144,6 +155,11 @@ pub use nft_batch::{
 };
 pub use pin::{DEFAULT_PIN_TTL, MAX_PIN_BATCH_ADDRS, PinError, PinHandle};
 pub use plan::InterfaceAddress;
+pub use policy_route::{
+    EDGE_BYPASS_MARK, EDGE_DNS_MARK, EDGE_MARK_MASK, EDGE_ROUTE_TABLE, EdgeRouteTarget, PolicyRuleSpec,
+    RULE_PRIO_DNS_EXIT, RULE_PRIO_LAN_BYPASS, RULE_PRIO_LAN_EXIT, RULE_PRIO_MAIN_SPECIFIC,
+    apply_edge_policy_routes, desired_policy_rules, teardown_edge_policy_routes,
+};
 pub use probe::{
     Proc, UfwForwardPolicy, read_defense_host, read_exit_table, read_forward_chains, read_nft_table,
     read_ufw_forward_policy, read_ufw_status,

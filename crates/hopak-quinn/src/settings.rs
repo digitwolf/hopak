@@ -1,10 +1,12 @@
 //! Settings for the side-by-side backend selector and `hopak-quinn`'s PQC & X.509 modes.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 pub use hopak_core::{
-    BackendKind, CertMode, CongestionKind, DEFAULT_QUIC_PORT, PqKem, PqSig, SupportedProtocols,
+    BackendKind, CertMode, CongestionKind, DEFAULT_QUIC_PORT, DEFAULT_TCP_FALLBACK_PORT,
+    DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
 };
 use sha2::{Digest as _, Sha256};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -106,6 +108,93 @@ pub struct OwnerCaMaterial {
     pub participant_cert_der: Vec<u8>,
 }
 
+/// Default duration an outbound UDP flow may go unanswered before automatic TCP/443 failover
+/// triggers (`designs/tcp-443-fallback.md` §3).
+pub const DEFAULT_TCP_FAILOVER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default interval between dual-sent UDP recovery probes while a peer runs on TCP/443 fallback
+/// (`designs/tcp-443-fallback.md` §3).
+pub const DEFAULT_UDP_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Active physical transport carrier currently carrying a peer's encrypted QUIC datagrams.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerCarrier {
+    /// Primary UDP carrier (`sendmmsg`/`recvmmsg`).
+    #[default]
+    Udp,
+    /// Fallback TLS 1.3 + HTTP/1.1 Upgrade over TCP/443 carrier.
+    Tcp,
+}
+
+impl PeerCarrier {
+    /// Canonical lowercase carrier name for status and structured logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
+impl fmt::Display for PeerCarrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Configuration for automatic UDP-to-TCP/443 TLS 1.3 fallback (`designs/tcp-443-fallback.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpFallbackSettings {
+    /// Failover policy (`Auto`, `Off`, or `Force`). Defaults to [`TcpFallbackMode::Off`] in
+    /// [`QuinnSettings::default`] so pure-UDP tests never open TCP sockets unless opted in.
+    pub mode: TcpFallbackMode,
+    /// Target remote TCP port dialed when failing over a peer from UDP (default `443`).
+    pub port: u16,
+    /// Optional local TCP port on which this node accepts inbound TLS 1.3 fallback connections
+    /// (`Some(0)` chooses an ephemeral OS port; `None` disables the listener on client-only nodes).
+    pub listen_port: Option<u16>,
+    /// When `true` and binding `listen_port` fails with `AddrInUse` or `PermissionDenied`, log a
+    /// warning and continue with UDP + outbound TCP dialing instead of failing `configure`.
+    pub listen_best_effort: bool,
+    /// TLS SNI and HTTP `Host` header presented on outer TCP/443 fallback connections.
+    pub sni: String,
+    /// Unanswered UDP duration before [`TcpFallbackMode::Auto`] dials TCP/443.
+    pub failover_timeout: Duration,
+    /// Interval between UDP recovery probes while a peer is active on TCP/443 in `Auto` mode.
+    pub udp_probe_interval: Duration,
+}
+
+impl Default for TcpFallbackSettings {
+    fn default() -> Self {
+        Self {
+            mode: TcpFallbackMode::Off,
+            port: DEFAULT_TCP_FALLBACK_PORT,
+            listen_port: None,
+            listen_best_effort: false,
+            sni: DEFAULT_TCP_FALLBACK_SNI.to_owned(),
+            failover_timeout: DEFAULT_TCP_FAILOVER_TIMEOUT,
+            udp_probe_interval: DEFAULT_UDP_RECOVERY_PROBE_INTERVAL,
+        }
+    }
+}
+
+/// Live observability snapshot of the TCP/443 fallback carrier inside [`crate::QuinnBackend`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TcpFallbackStats {
+    /// Local TCP listener address if this node is accepting inbound TCP/443 fallback connections.
+    pub listen_addr: Option<SocketAddr>,
+    /// Number of peers currently routed over TCP/443 fallback.
+    pub active_peers: usize,
+    /// Total times a peer switched from UDP to TCP/443 fallback.
+    pub failover_switches: u64,
+    /// Total times a peer recovered hitlessly from TCP/443 back to UDP.
+    pub udp_recoveries: u64,
+    /// Total unauthenticated HTTP/TLS probes answered with the `404 Not Found` decoy.
+    pub decoy_responses: u64,
+    /// Total rejected upgrade/handshake attempts (timeout, TLS error, bad token, replay).
+    pub rejected_upgrades: u64,
+}
+
 /// Complete configuration of a [`crate::QuinnBackend`] instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuinnSettings {
@@ -119,9 +208,14 @@ pub struct QuinnSettings {
     pub congestion: CongestionKind,
     /// Required certificate chain material when `cert_mode` is [`CertMode::OwnerCa`].
     pub owner_ca: Option<OwnerCaMaterial>,
+    /// Optional DER-encoded RFC 5280 X.509 v2 CRLs signed by the Owner Root CA and enforced
+    /// during [`CertMode::OwnerCa`] mTLS handshakes.
+    pub owner_ca_crls: Vec<Vec<u8>>,
     /// Local IP address on which the backend binds its UDP socket (`::` dual-stack by default, or
     /// `127.0.0.1` in isolated loopback tests).
     pub bind_ip: IpAddr,
+    /// Automatic UDP-to-TCP/443 TLS 1.3 fallback carrier settings.
+    pub tcp_fallback: TcpFallbackSettings,
 }
 
 impl Default for QuinnSettings {
@@ -132,7 +226,9 @@ impl Default for QuinnSettings {
             pq_sig: PqSig::MlDsa87,
             congestion: CongestionKind::Unconstrained,
             owner_ca: None,
+            owner_ca_crls: Vec::new(),
             bind_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            tcp_fallback: TcpFallbackSettings::default(),
         }
     }
 }

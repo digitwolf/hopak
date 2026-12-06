@@ -158,6 +158,7 @@ fn roster_message(keys: &Keys, serial: u64) -> wire::Roster {
             static_endpoints: vec!["home.example.net:51821".into()],
             min_record_seq: 0,
             spoke_endpoint: "home.example.net:51820".into(),
+            allowed_exits: Vec::new(),
         }],
         spokes: if with_spoke { vec![spoke] } else { Vec::new() },
         invites: Vec::new(),
@@ -202,6 +203,7 @@ fn record(keys: &Keys) -> NodeRecord {
         issued_at: T0,
         not_after: T0 + 90 * DAY,
         next_wg_pub: Vec::new(),
+        key_issued_at: 0,
     };
     let payload = encode_payload(&message).expect("the record is far below its size limit");
     NodeRecord::from_payload(payload).expect("the agent signs valid records only")
@@ -244,6 +246,7 @@ fn deliver(update: wire::Update) -> Result<Batch, Box<dyn std::error::Error>> {
         rosters: update.roster_path,
         records: update.records,
         freshness: update.freshness,
+        crls: update.crls,
     })
 }
 
@@ -260,6 +263,7 @@ fn hub_with_spoke(keys: &Keys) -> Result<TrustState, Box<dyn std::error::Error>>
         freshness: vec![keys.identity.sign(&statement(&second, T0 + 60)).into_wire()],
         presence: None,
         server_time: 0,
+        crls: Vec::new(),
     };
     // The machine that ran `init` is anchored on the authority's public key and holds nothing else.
     let anchor = Anchor::AuthorityKey {
@@ -548,6 +552,7 @@ fn restart_from_the_cache(keys: &Keys, state: &TrustState, device: &mut ModelDev
         rosters: load(rosters)?,
         records: load(records)?,
         freshness: load(freshness)?,
+        crls: Vec::new(),
     };
     let (restored, report) = TrustState::restore(state.mesh_id(), state.anchor(), read);
     assert_eq!(report.refused(), 0, "{report:?}");

@@ -439,6 +439,7 @@ async fn client_outputs<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     rosters: vec![roster],
                     records: Vec::new(),
                     freshness: Vec::new(),
+                    crls: Vec::new(),
                 };
                 let taken = channel.take(batch).await.ok_or_else(stopped)?;
                 stream.judge(1, taken).map_err(Some)?;
@@ -587,6 +588,7 @@ fn objects(batch: &Batch) -> usize {
         .len()
         .saturating_add(batch.records.len())
         .saturating_add(batch.freshness.len())
+        .saturating_add(batch.crls.len())
 }
 
 /// The end of a session whose driver is gone.

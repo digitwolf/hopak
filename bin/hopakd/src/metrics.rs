@@ -607,6 +607,112 @@ impl DefenseMetrics {
     }
 }
 
+/// Appends closed-cardinality Home Edge Shield metrics (`hopak_edge_*`) in Prometheus text
+/// exposition format 0.0.4 (`DESIGN.md` section 5.10, `designs/home-edge-shield.md` §6.3).
+///
+/// Strictly bounded labels only — never includes IP addresses, MACs, or queried domain names.
+pub fn write_edge_prometheus(m: &crate::edge::EdgeMetricsSnapshot, out: &mut String) {
+    let _infallible = writeln!(
+        out,
+        "# HELP hopak_edge_exit_up 1 while an encrypted Edge Shield exit tunnel is active."
+    );
+    let _infallible = writeln!(out, "# TYPE hopak_edge_exit_up gauge");
+    let _infallible = writeln!(out, "hopak_edge_exit_up {}", u8::from(m.exit_up));
+
+    let _infallible = writeln!(
+        out,
+        "# HELP hopak_edge_fail_open_active 1 while fail-open ISP fallback is engaged."
+    );
+    let _infallible = writeln!(out, "# TYPE hopak_edge_fail_open_active gauge");
+    let _infallible = writeln!(
+        out,
+        "hopak_edge_fail_open_active {}",
+        u8::from(m.fail_open_active)
+    );
+
+    let _infallible = writeln!(
+        out,
+        "# HELP hopak_edge_failovers_total Cumulative Edge Shield exit failover transitions."
+    );
+    let _infallible = writeln!(out, "# TYPE hopak_edge_failovers_total counter");
+    let _infallible = writeln!(out, "hopak_edge_failovers_total {}", m.failovers_total);
+
+    let _infallible = writeln!(
+        out,
+        "# HELP hopak_edge_dns_queries_total Edge DNS queries processed by verdict."
+    );
+    let _infallible = writeln!(out, "# TYPE hopak_edge_dns_queries_total counter");
+    let _infallible = writeln!(
+        out,
+        "hopak_edge_dns_queries_total{{verdict=\"all\"}} {}",
+        m.dns_queries_total
+    );
+    let _infallible = writeln!(
+        out,
+        "hopak_edge_dns_queries_total{{verdict=\"ad_blocked\"}} {}",
+        m.dns_ads_blocked_total
+    );
+    let _infallible = writeln!(
+        out,
+        "hopak_edge_dns_queries_total{{verdict=\"threat_blocked\"}} {}",
+        m.dns_threats_blocked_total
+    );
+    let _infallible = writeln!(
+        out,
+        "hopak_edge_dns_queries_total{{verdict=\"cname_cloak\"}} {}",
+        m.dns_cname_cloaks_total
+    );
+    let _infallible = writeln!(
+        out,
+        "hopak_edge_dns_queries_total{{verdict=\"dns_rebind\"}} {}",
+        m.dns_rebinding_total
+    );
+
+    let _infallible = writeln!(
+        out,
+        "# HELP hopak_edge_dns_filter_domains Currently compiled Edge DNS blocklist domain count."
+    );
+    let _infallible = writeln!(out, "# TYPE hopak_edge_dns_filter_domains gauge");
+    let _infallible = writeln!(out, "hopak_edge_dns_filter_domains {}", m.loaded_domains);
+
+    let _infallible = writeln!(
+        out,
+        "# HELP hopak_edge_quarantined_clients Currently quarantined LAN clients (Bridge Mode)."
+    );
+    let _infallible = writeln!(out, "# TYPE hopak_edge_quarantined_clients gauge");
+    let _infallible = writeln!(out, "hopak_edge_quarantined_clients {}", m.quarantined_clients);
+
+    let _infallible = writeln!(
+        out,
+        "# HELP hopak_edge_threats_total Edge Shield threat events by severity."
+    );
+    let _infallible = writeln!(out, "# TYPE hopak_edge_threats_total counter");
+    for (sev, count) in m.threats_by_severity {
+        let _infallible = writeln!(out, "hopak_edge_threats_total{{severity=\"{sev}\"}} {count}");
+    }
+
+    let _infallible = writeln!(
+        out,
+        "# HELP hopak_edge_drops_total Edge Shield kernel firewall packet drops by stage."
+    );
+    let _infallible = writeln!(out, "# TYPE hopak_edge_drops_total counter");
+    for (stage, count) in [
+        ("wan_bogon", m.kernel.wan_bogon_drop),
+        ("lan_spoof", m.kernel.lan_spoof_drop),
+        ("wan_in", m.kernel.wan_in_drop),
+        ("lan_in", m.kernel.lan_in_drop),
+        ("invalid", m.kernel.invalid_drop),
+        ("quarantine", m.kernel.quarantine_drop),
+        ("wan_fwd", m.kernel.wan_fwd_drop),
+        ("tunnel_in", m.kernel.tunnel_in_drop),
+        ("threat_ip", m.kernel.threat_ip_drop),
+        ("egress", m.kernel.egress_drop),
+        ("killswitch", m.kernel.killswitch_drop),
+    ] {
+        let _infallible = writeln!(out, "hopak_edge_drops_total{{stage=\"{stage}\"}} {count}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

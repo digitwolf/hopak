@@ -162,15 +162,15 @@ use hopak_proto::{Roster, RosterHash};
 
 pub use anchor::Anchor;
 pub use error::{
-    EnrolRejection, FreshnessRejection, KeyError, RecordRejection, RosterRejection, SealError, SignedError,
-    SpokeRefusal,
+    CrlRejection, EnrolRejection, FreshnessRejection, KeyError, RecordRejection, RosterRejection, SealError,
+    SignedError, SpokeRefusal,
 };
 pub use fingerprint::{EnrolFingerprint, Fingerprint};
 pub use hello::{ChannelBinding, HelloAuth, HelloNonce};
 pub use keys::{AuthoritySecretKey, CredentialSecretKey, IdentitySecretKey, InviteSeed, Psk, WgSecretKey};
 pub use outcome::{
-    Alarm, Applied, DroppedRecord, FreshnessChange, FreshnessOutcome, KeyHolder, RecordChange, RecordDrop,
-    RecordOutcome, RosterChange, RosterOutcome, RosterStep,
+    Alarm, Applied, CrlChange, CrlOutcome, DroppedRecord, FreshnessChange, FreshnessOutcome, KeyHolder,
+    RecordChange, RecordDrop, RecordOutcome, RosterChange, RosterOutcome, RosterStep,
 };
 pub use seal::{Passphrase, SealParams, Unsealed};
 pub use sig::{Signature, check_signature_key};

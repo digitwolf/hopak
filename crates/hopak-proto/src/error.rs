@@ -10,6 +10,7 @@ use std::net::Ipv4Addr;
 
 use crate::addr::{MAX_RELAY_ID, Mesh4};
 use crate::codes::{InBandType, SignedKind};
+use crate::crl::MAX_CRL_VALIDITY_SECS;
 use crate::endpoint::MAX_ENDPOINTS;
 use crate::frame::{MAX_FRAME_LEN, MAX_ONLINE, MAX_RECORD_HEADS, MAX_UPDATE_OBJECTS};
 use crate::ids::{NodeId, WallTime};
@@ -48,7 +49,7 @@ pub enum ValueError {
         got: u32,
     },
     /// A roles value has a bit that names no role.
-    #[error("role bits {got:#X} go beyond the known roles {known:#X}", known = Roles::ALL.bits())]
+    #[error("role bits {got:#X} go beyond the known roles {known:#X}", known = Roles::KNOWN.bits())]
     Roles {
         /// The bits found.
         got: u32,
@@ -463,6 +464,11 @@ pub enum Entry {
         /// The position in the list.
         index: usize,
     },
+    /// An entry of a revocation list's `entries`.
+    CrlEntry {
+        /// The position in the list.
+        index: usize,
+    },
 }
 
 impl Entry {
@@ -485,6 +491,7 @@ impl fmt::Display for Entry {
             Self::Spoke { index } => write!(f, "spokes[{index}]"),
             Self::Invite { index } => write!(f, "invites[{index}]"),
             Self::Tombstone { index } => write!(f, "tombstones[{index}]"),
+            Self::CrlEntry { index } => write!(f, "entries[{index}]"),
         }
     }
 }
@@ -604,6 +611,32 @@ pub enum Rule {
     /// A member without the gateway role has a `spoke_endpoint`.
     #[error("spoke_endpoint is set on a member without the gateway role")]
     SpokeEndpointWithoutRole,
+    /// A member's `allowed_exits` names a node id that is not a member of the roster.
+    #[error("allowed exit {exit} is not a member")]
+    UnknownExit {
+        /// The node id named in `allowed_exits`.
+        exit: NodeId,
+    },
+    /// A member's `allowed_exits` names a member without the exit role.
+    #[error("allowed exit {exit} is a member without the exit role")]
+    NotAnExit {
+        /// The node id named in `allowed_exits`.
+        exit: NodeId,
+    },
+    /// A member's `allowed_exits` names itself.
+    #[error("allowed exit {exit} cannot name the member itself")]
+    SelfExit {
+        /// The member's own node id.
+        exit: NodeId,
+    },
+    /// An exit node id appears twice in one member's `allowed_exits`.
+    #[error("allowed_exits[{item}] repeats allowed_exits[{first}]")]
+    DuplicateExit {
+        /// The position of the repetition.
+        item: usize,
+        /// The position of the earlier occurrence.
+        first: usize,
+    },
     /// A second member has the coordinator role.
     #[error("the coordinator role is already held by {first}")]
     SecondCoordinator {
@@ -637,6 +670,39 @@ pub enum Rule {
         issued_at: WallTime,
         /// When it expires.
         not_after: WallTime,
+    },
+    /// A node record's `key_issued_at` is later than the record's own `issued_at`.
+    #[error("key_issued_at {key_issued_at} is later than issued_at {issued_at}")]
+    KeyIssuedAfterRecord {
+        /// Claimed key creation timestamp.
+        key_issued_at: WallTime,
+        /// Record issue timestamp.
+        issued_at: WallTime,
+    },
+    /// A CRL's `next_update` is not later than `issued_at`.
+    #[error("next_update {next_update} is not later than issued_at {issued_at}")]
+    EmptyCrlValidity {
+        /// When the CRL was issued.
+        issued_at: WallTime,
+        /// Recommended next update time.
+        next_update: WallTime,
+    },
+    /// A CRL's `next_update` exceeds the maximum 360-day validity window.
+    #[error(
+        "next_update {next_update} is more than {max} seconds after issued_at {issued_at}",
+        max = MAX_CRL_VALIDITY_SECS
+    )]
+    LongCrlValidity {
+        /// When the CRL was issued.
+        issued_at: WallTime,
+        /// Recommended next update time.
+        next_update: WallTime,
+    },
+    /// A revocation target appears more than once in a CRL.
+    #[error("revocation target repeats {first}")]
+    DuplicateCrlTarget {
+        /// The earlier entry with the same target.
+        first: Entry,
     },
 }
 

@@ -372,6 +372,7 @@ fn state_with(rosters: &[wire::Signed], records: &[wire::Signed]) -> TrustState 
         rosters: rosters.to_vec(),
         records: records.to_vec(),
         freshness: Vec::new(),
+        crls: Vec::new(),
     });
     assert_eq!(report.refused(), 0, "{report:?}");
     state

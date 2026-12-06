@@ -6,13 +6,14 @@
 pub(crate) mod cid;
 pub(crate) mod state;
 pub(crate) mod stealth;
+pub(crate) mod tcp;
 
 use std::fmt;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 use hopak_core::defense::RejectReason;
 use quinn::udp::{RecvMeta, Transmit, UdpSockRef, UdpSocketState};
@@ -31,8 +32,13 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 pub(crate) use cid::MacCidGenerator;
-pub(crate) use state::PeerMuxState;
+pub(crate) use state::{InboundCarrier, OutboundPlan, PeerMuxState};
 pub use stealth::WIRE_HEADER_LEN;
+pub(crate) use tcp::{
+    TcpFallbackCounters, TcpFallbackRuntime, TcpRxFrame, TcpRxQueue, bind_tcp_listener,
+    build_tcp_client_config, build_tcp_server_config, encode_tcp_frame, spawn_tcp_listener,
+    spawn_tcp_supervisor,
+};
 
 use crate::defense::{DefenseTelemetry, FastDropCache, RejectBatchCoalescer};
 
@@ -102,7 +108,7 @@ pub(crate) fn tune_udp_socket(udp: &UdpSocket) {
     let _best_effort = sockopt::set_socket_send_buffer_size(udp, UDP_SOCKET_BUF_BYTES);
 }
 
-fn normalize_addr(mut addr: SocketAddr) -> SocketAddr {
+pub(crate) fn normalize_addr(mut addr: SocketAddr) -> SocketAddr {
     // Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) back to plain IPv4 so snapshots and
     // `SetEndpointIf` compare cleanly (`DESIGN.md` section 5.3).
     if let SocketAddr::V6(v6) = addr
@@ -140,12 +146,14 @@ fn to_rustix_any(dest: SocketAddr) -> SocketAddrAny {
     }
 }
 
-/// Custom `quinn::AsyncUdpSocket` multiplexing all peers over a single OS UDP socket.
+/// Custom `quinn::AsyncUdpSocket` multiplexing all peers over a single OS UDP socket plus an
+/// optional TLS 1.3 + HTTP/1.1 Upgrade TCP/443 fallback carrier (`designs/tcp-443-fallback.md`).
 pub(crate) struct PeerMuxSocket {
     udp: Arc<UdpSocket>,
     is_v6: bool,
     local_port: u16,
     state: Arc<Mutex<PeerMuxState>>,
+    tcp_rx: Arc<TcpRxQueue>,
     fast_drop: FastDropCache,
     telemetry: Option<DefenseTelemetry>,
 }
@@ -155,6 +163,7 @@ impl fmt::Debug for PeerMuxSocket {
         f.debug_struct("PeerMuxSocket")
             .field("local_port", &self.local_port)
             .field("is_v6", &self.is_v6)
+            .field("tcp_active", &self.tcp_rx.is_active())
             .field("has_defense_telemetry", &self.telemetry.is_some())
             .finish_non_exhaustive()
     }
@@ -165,6 +174,7 @@ impl PeerMuxSocket {
         udp: Arc<UdpSocket>,
         local_addr: SocketAddr,
         state: Arc<Mutex<PeerMuxState>>,
+        tcp_rx: Arc<TcpRxQueue>,
         fast_drop: FastDropCache,
         telemetry: Option<DefenseTelemetry>,
     ) -> Self {
@@ -173,6 +183,7 @@ impl PeerMuxSocket {
             is_v6: local_addr.is_ipv6(),
             local_port: local_addr.port(),
             state,
+            tcp_rx,
             fast_drop,
             telemetry,
         }
@@ -473,7 +484,8 @@ impl PeerMuxSocket {
                 else {
                     continue;
                 };
-                match guard.authenticate_inbound(raw.src_addr, &raw.header, quic_payload) {
+                match guard.authenticate_inbound(raw.src_addr, &raw.header, quic_payload, InboundCarrier::Udp)
+                {
                     Ok(vaddr) => vaddr,
                     Err(reason) => {
                         coalescer.push(raw.src_addr.ip(), raw.src_addr.port(), reason);
@@ -529,6 +541,62 @@ impl PeerMuxSocket {
                 };
                 accepted += 1;
             }
+        }
+        accepted
+    }
+
+    fn drain_tcp_rx_batch(
+        &self,
+        capacity: usize,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> usize {
+        let mut frames: Vec<TcpRxFrame> = Vec::with_capacity(capacity.min(16));
+        self.tcp_rx.drain_into(capacity, &mut frames);
+        if frames.is_empty() {
+            return 0;
+        }
+        let mut coalescer = RejectBatchCoalescer::new();
+        let mut accepted = 0_usize;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for frame in &frames {
+                let virtual_src = match guard.authenticate_inbound(
+                    frame.src_addr,
+                    &frame.header,
+                    &frame.payload,
+                    InboundCarrier::Tcp,
+                ) {
+                    Ok(vaddr) => vaddr,
+                    Err(reason) => {
+                        coalescer.push(frame.src_addr.ip(), frame.src_addr.port(), reason);
+                        continue;
+                    }
+                };
+                let Some(dst_buf) = bufs.get_mut(accepted) else {
+                    break;
+                };
+                let Some(dst_slice) = dst_buf.get_mut(..frame.payload.len()) else {
+                    continue;
+                };
+                dst_slice.copy_from_slice(&frame.payload);
+                if let Some(out_meta) = meta.get_mut(accepted) {
+                    *out_meta = RecvMeta {
+                        addr: virtual_src,
+                        len: frame.payload.len(),
+                        stride: frame.payload.len(),
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    accepted += 1;
+                }
+            }
+        }
+        if let Some(telemetry) = &self.telemetry {
+            coalescer.flush(telemetry, self.local_port);
         }
         accepted
     }
@@ -603,14 +671,20 @@ impl AsyncUdpSocket for PeerMuxSocket {
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         let contents = transmit.contents;
-        let seg_count = transmit
+        let stride_opt = transmit
             .segment_size
-            .filter(|&stride| stride > 0 && contents.len() > stride)
+            .filter(|&stride| stride > 0 && contents.len() > stride);
+        let seg_count = stride_opt
             .map(|stride| contents.len().div_ceil(stride).min(MAX_TX_SEGMENTS))
             .unwrap_or(1_usize);
 
         let is_long_header = contents.first().is_some_and(|b| (b & 0x80) != 0);
-        let prepared = {
+        let first_payload = if is_long_header {
+            stride_opt.and_then(|s| contents.get(..s)).or(Some(contents))
+        } else {
+            None
+        };
+        let plan = {
             let mut guard = self
                 .state
                 .lock()
@@ -619,24 +693,67 @@ impl AsyncUdpSocket for PeerMuxSocket {
                 transmit.destination,
                 is_long_header,
                 u64::try_from(seg_count).unwrap_or(1),
+                first_payload,
             )
         };
-        let Some((raw_dest, cipher, base_seq)) = prepared else {
+        let Some(plan) = plan else {
             // Drop silently when the peer has no endpoint yet (matches WireGuard staged behavior).
             return Ok(());
         };
-        let dest = self.map_dest(raw_dest);
 
-        #[cfg(target_os = "linux")]
-        if let Some(stride) = transmit.segment_size.filter(|&s| s > 0 && contents.len() > s) {
-            return self.send_segments(dest, &cipher, base_seq, contents, stride);
-        }
+        match plan {
+            OutboundPlan::Udp {
+                dest: raw_dest,
+                cipher,
+                base_seq,
+            } => {
+                let dest = self.map_dest(raw_dest);
 
-        if WIRE_HEADER_LEN.saturating_add(contents.len()) > MAX_UDP_DATAGRAM {
-            return Ok(());
+                #[cfg(target_os = "linux")]
+                if let Some(stride) = stride_opt {
+                    return self.send_segments(dest, &cipher, base_seq, contents, stride);
+                }
+
+                if WIRE_HEADER_LEN.saturating_add(contents.len()) > MAX_UDP_DATAGRAM {
+                    return Ok(());
+                }
+                let header = cipher.seal_header(base_seq, contents);
+                self.send_single(dest, &header, contents)
+            }
+            OutboundPlan::Tcp {
+                tx,
+                cipher,
+                base_seq,
+                udp_probe_dest,
+            } => {
+                let mut next_seq = base_seq;
+                if let Some(raw_udp_dest) = udp_probe_dest {
+                    let probe_chunk = stride_opt.and_then(|s| contents.get(..s)).unwrap_or(contents);
+                    if WIRE_HEADER_LEN.saturating_add(probe_chunk.len()) <= MAX_UDP_DATAGRAM {
+                        let probe_hdr = cipher.seal_header(next_seq, probe_chunk);
+                        let _best_effort =
+                            self.send_single(self.map_dest(raw_udp_dest), &probe_hdr, probe_chunk);
+                    }
+                    next_seq = next_seq.saturating_add(1);
+                }
+
+                if let Some(stride) = stride_opt {
+                    for chunk in contents.chunks(stride).take(MAX_TX_SEGMENTS) {
+                        let hdr = cipher.seal_header(next_seq, chunk);
+                        next_seq = next_seq.saturating_add(1);
+                        if let Some(frame) = encode_tcp_frame(&hdr, chunk) {
+                            let _drop_tail = tx.try_send(frame);
+                        }
+                    }
+                } else {
+                    let hdr = cipher.seal_header(next_seq, contents);
+                    if let Some(frame) = encode_tcp_frame(&hdr, contents) {
+                        let _drop_tail = tx.try_send(frame);
+                    }
+                }
+                Ok(())
+            }
         }
-        let header = cipher.seal_header(base_seq, contents);
-        self.send_single(dest, &header, contents)
     }
 
     fn poll_recv(
@@ -651,29 +768,46 @@ impl AsyncUdpSocket for PeerMuxSocket {
         }
 
         loop {
-            ready!(self.udp.poll_recv_ready(cx))?;
-            let mut raw_packets = [RawRxPacket::EMPTY; MAX_RX_BATCH];
-            let raw_count = self.drain_rx_batch(capacity, bufs, &mut raw_packets);
-            let Some(batch) = raw_packets.get_mut(..raw_count) else {
-                continue;
-            };
-            if batch.is_empty() {
-                continue;
+            if self.tcp_rx.has_data() {
+                let accepted = self.drain_tcp_rx_batch(capacity, bufs, meta);
+                if accepted > 0 {
+                    return Poll::Ready(Ok(accepted));
+                }
             }
 
-            let mut coalescer = RejectBatchCoalescer::new();
-            let accepted = if self.prefilter_rx_batch(batch, &mut coalescer) {
-                self.authenticate_rx_batch(batch, bufs, meta, &mut coalescer)
-            } else {
-                0
-            };
+            match self.udp.poll_recv_ready(cx) {
+                Poll::Ready(Ok(())) => {
+                    let mut raw_packets = [RawRxPacket::EMPTY; MAX_RX_BATCH];
+                    let raw_count = self.drain_rx_batch(capacity, bufs, &mut raw_packets);
+                    let Some(batch) = raw_packets.get_mut(..raw_count) else {
+                        continue;
+                    };
+                    if batch.is_empty() {
+                        continue;
+                    }
 
-            if let Some(telemetry) = &self.telemetry {
-                coalescer.flush(telemetry, self.local_port);
-            }
+                    let mut coalescer = RejectBatchCoalescer::new();
+                    let accepted = if self.prefilter_rx_batch(batch, &mut coalescer) {
+                        self.authenticate_rx_batch(batch, bufs, meta, &mut coalescer)
+                    } else {
+                        0
+                    };
 
-            if accepted > 0 {
-                return Poll::Ready(Ok(accepted));
+                    if let Some(telemetry) = &self.telemetry {
+                        coalescer.flush(telemetry, self.local_port);
+                    }
+
+                    if accepted > 0 {
+                        return Poll::Ready(Ok(accepted));
+                    }
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {
+                    if self.tcp_rx.is_active() && self.tcp_rx.register_waker_if_empty(cx) {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     }

@@ -19,8 +19,26 @@ use hopak_proto::wire::{self, local_reply::Reply, local_request::Req};
 use hopakd::LocalClient;
 use serde_json::Value;
 
+use hopak_update::state::{CachedUpdateState, SignatureStatus, read_cached_state};
+
 use crate::defense::DefenseView;
 use crate::untrusted::printable;
+
+/// Attaches the local cached PQC update status (`<state_dir>/update-state.json`) to an agent status
+/// document under `"update"`, when that file exists.
+///
+/// Leaving the document untouched when no cached file exists preserves backwards compatibility and
+/// keeps `hopakd` strictly sandboxed (`ProtectSystem=strict`) with zero GitHub network access.
+pub fn attach_cached_update(document: &mut Value, state_dir: &Path) {
+    let Some(cached) = read_cached_state(&CachedUpdateState::path_in(state_dir)) else {
+        return;
+    };
+    if let Value::Object(map) = document
+        && let Ok(val) = serde_json::to_value(&cached)
+    {
+        map.insert("update".to_owned(), val);
+    }
+}
 
 /// The agent's status document.
 pub async fn fetch(agent_socket: &Path) -> anyhow::Result<Value> {
@@ -56,9 +74,29 @@ fn tunnel(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         .get("protocols")
         .and_then(Value::as_str)
         .map_or_else(String::new, |p| format!(", protocols {}", printable(p)));
+    let extra_tcp = tun
+        .get("tcp_fallback")
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |mode| {
+            let port = tun
+                .get("tcp_fallback_port")
+                .and_then(Value::as_u64)
+                .unwrap_or(443);
+            let active = tun
+                .get("tcp_fallback_active_peers")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if mode == "off" {
+                ", tcp-fallback off".to_owned()
+            } else if active > 0 {
+                format!(", tcp-fallback {mode}:{port} ({active} active)")
+            } else {
+                format!(", tcp-fallback {mode}:{port}")
+            }
+        });
     writeln!(
         out,
-        "tunnel: quinn (cert-mode {}, kem {}, sig {}, cc {}{extra_port}{extra_proto})",
+        "tunnel: quinn (cert-mode {}, kem {}, sig {}, cc {}{extra_port}{extra_proto}{extra_tcp})",
         field("cert_mode"),
         field("pq_kem"),
         field("pq_sig"),
@@ -97,6 +135,45 @@ fn defense(value: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     }
     let _infallible = write!(line, ", {} dropped", view.total_drops);
     writeln!(out, "{line}")?;
+    Ok(())
+}
+
+/// Optional cached official GitHub PQC update summary attached by [`attach_cached_update`].
+/// Omitted when no cached update state exists.
+fn update_summary(value: &Value, out: &mut impl Write) -> anyhow::Result<()> {
+    let Some(obj) = value.as_object() else {
+        return Ok(());
+    };
+    let current = obj
+        .get("current_version")
+        .and_then(Value::as_str)
+        .map_or_else(|| "-".to_owned(), |s| printable(s).into_owned());
+    let latest = obj
+        .get("latest_version")
+        .and_then(Value::as_str)
+        .map(|s| printable(s).into_owned());
+    let available = obj
+        .get("update_available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sig_label = obj
+        .get("signature_status")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_value::<SignatureStatus>(Value::String(s.to_owned())).ok())
+        .map_or_else(|| "unchecked", SignatureStatus::as_str);
+    if available && let Some(latest) = latest {
+        writeln!(
+            out,
+            "update: {current} -> {latest} available ({sig_label}; run `sudo hopak update apply`)"
+        )?;
+    } else if let Some(latest) = latest {
+        writeln!(
+            out,
+            "update: {current} (up to date, latest {latest}, {sig_label})"
+        )?;
+    } else {
+        writeln!(out, "update: {current} ({sig_label})")?;
+    }
     Ok(())
 }
 
@@ -172,6 +249,7 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     mesh_names(&status["dns"], out)?;
     tunnel(status, out)?;
     defense(&status["defense"], out)?;
+    update_summary(&status["update"], out)?;
     devices(&status["devices"], out)?;
     spokes(status, out)?;
     let refused = status["refused"].as_u64().unwrap_or(0);

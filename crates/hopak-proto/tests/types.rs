@@ -244,18 +244,34 @@ fn the_key_id_is_the_first_8_bytes_of_sha_256_over_the_type_byte_and_the_key() {
 #[test]
 fn roles_are_the_four_bits_of_the_roster() -> TestResult {
     assert_eq!(
-        [Roles::COORDINATOR, Roles::RELAY, Roles::GATEWAY, Roles::WITNESS].map(Roles::bits),
-        [1, 2, 4, 8]
+        [
+            Roles::COORDINATOR,
+            Roles::RELAY,
+            Roles::GATEWAY,
+            Roles::WITNESS,
+            Roles::EXIT,
+            Roles::EDGE,
+        ]
+        .map(Roles::bits),
+        [1, 2, 4, 8, 16, 32]
     );
     assert_eq!(
-        (Roles::NONE.bits(), Roles::ALL.bits(), Roles::default()),
-        (0, 15, Roles::NONE)
+        (
+            Roles::NONE.bits(),
+            Roles::ALL.bits(),
+            Roles::KNOWN.bits(),
+            Roles::default()
+        ),
+        (0, 15, 63, Roles::NONE)
     );
     let hub = Roles::try_from(15)?;
     assert_eq!(
         hub,
         Roles::COORDINATOR | Roles::RELAY | Roles::GATEWAY | Roles::WITNESS
     );
+    let edge_exit = Roles::try_from(48)?;
+    assert_eq!(edge_exit, Roles::EXIT | Roles::EDGE);
+    assert_eq!(edge_exit.to_string(), "exit+edge");
     let vps = Roles::try_from(6)?;
     assert!(
         vps.contains(Roles::RELAY) && vps.contains(Roles::GATEWAY),
@@ -274,15 +290,15 @@ fn roles_are_the_four_bits_of_the_roster() -> TestResult {
 
 #[test]
 fn a_role_bit_that_names_no_role_is_rejected() {
-    assert_eq!(Roles::try_from(16), Err(ValueError::Roles { got: 16 }));
+    assert_eq!(Roles::try_from(64), Err(ValueError::Roles { got: 64 }));
     assert_eq!(
         Roles::try_from(0x8000_0001),
         Err(ValueError::Roles { got: 0x8000_0001 })
     );
-    assert_eq!(Roles::try_from(31), Err(ValueError::Roles { got: 31 }));
+    assert_eq!(Roles::try_from(127), Err(ValueError::Roles { got: 127 }));
     assert_eq!(
-        ValueError::Roles { got: 16 }.to_string(),
-        "role bits 0x10 go beyond the known roles 0xF"
+        ValueError::Roles { got: 64 }.to_string(),
+        "role bits 0x40 go beyond the known roles 0x3F"
     );
 }
 
@@ -417,11 +433,12 @@ fn an_unknown_number_is_an_error_and_never_a_default() {
             got: 0
         })
     );
+    assert_eq!(SignedKind::try_from(6), Ok(SignedKind::Crl));
     assert_eq!(
-        SignedKind::try_from(6),
+        SignedKind::try_from(7),
         Err(ValueError::Unknown {
             what: "signed object kind",
-            got: 6
+            got: 7
         })
     );
     assert_eq!(

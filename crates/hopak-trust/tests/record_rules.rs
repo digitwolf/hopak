@@ -455,6 +455,7 @@ fn a_roster_that_raises_min_record_seq_is_applied_together_with_the_new_record()
         rosters: vec![signed_roster(authority(0), &with_min_seq(2, 60)).into_wire()],
         records: vec![own_record(BOX, 60).into_wire()],
         freshness: vec![],
+        crls: vec![],
     };
     let report = state.apply_batch(batch);
     assert!(report.is_changed());

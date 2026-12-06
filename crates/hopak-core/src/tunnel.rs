@@ -18,6 +18,14 @@ pub const DEFAULT_QUIC_PORT: u16 = 51_822;
 /// WireGuard gateway port (`51820`), WireGuard mesh port (`51821`), and QUIC mesh port (`51822`).
 pub const DEFAULT_GW_QUIC_PORT: u16 = 51_823;
 
+/// Default TCP port used for TLS 1.3 + HTTP/1.1 Upgrade fallback when UDP is blocked
+/// (`designs/tcp-443-fallback.md`).
+pub const DEFAULT_TCP_FALLBACK_PORT: u16 = 443;
+
+/// Default TLS Server Name Indication (SNI) and HTTP `Host` header presented on TCP/443 fallback
+/// connections when the operator has not configured a custom domain.
+pub const DEFAULT_TCP_FALLBACK_SNI: &str = "relay.hopak.internal";
+
 /// An unrecognized text value while parsing a tunnel backend or protocol setting.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("unknown {what} setting `{got}`")]
@@ -311,9 +319,74 @@ impl FromStr for CongestionKind {
     }
 }
 
+/// Policy governing automatic UDP-to-TCP/443 TLS 1.3 fallback (`designs/tcp-443-fallback.md`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TcpFallbackMode {
+    /// Try UDP first, fail over hitlessly to TCP/443 if UDP is unanswered, and probe UDP periodically
+    /// to recover back to UDP automatically.
+    #[default]
+    Auto,
+    /// Disable TCP/443 fallback dialing and listening completely (pure UDP).
+    Off,
+    /// Route outbound peer traffic over TCP/443 immediately without waiting for UDP timeout.
+    Force,
+}
+
+impl TcpFallbackMode {
+    /// Canonical lowercase setting name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Force => "force",
+        }
+    }
+
+    /// Returns `true` when TCP/443 fallback is enabled (`Auto` or `Force`).
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl fmt::Display for TcpFallbackMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TcpFallbackMode {
+    type Err = TunnelSettingError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "off" | "disabled" | "none" => Ok(Self::Off),
+            "force" | "tcp" | "always" => Ok(Self::Force),
+            other => Err(TunnelSettingError {
+                what: "TCP fallback mode",
+                got: other.to_owned(),
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_fallback_mode_roundtrips_and_rejects_unknown() {
+        assert_eq!("auto".parse::<TcpFallbackMode>(), Ok(TcpFallbackMode::Auto));
+        assert_eq!("off".parse::<TcpFallbackMode>(), Ok(TcpFallbackMode::Off));
+        assert_eq!("force".parse::<TcpFallbackMode>(), Ok(TcpFallbackMode::Force));
+        assert_eq!(TcpFallbackMode::Auto.as_str(), "auto");
+        assert_eq!(TcpFallbackMode::Off.as_str(), "off");
+        assert_eq!(TcpFallbackMode::Force.as_str(), "force");
+        assert!(TcpFallbackMode::Auto.is_enabled());
+        assert!(TcpFallbackMode::Force.is_enabled());
+        assert!(!TcpFallbackMode::Off.is_enabled());
+        let _err = "invalid".parse::<TcpFallbackMode>().unwrap_err();
+    }
 
     #[test]
     fn supported_protocols_subset_and_parsing_rules() {

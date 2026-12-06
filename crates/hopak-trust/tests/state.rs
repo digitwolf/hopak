@@ -196,6 +196,7 @@ fn a_batch_applies_its_rosters_before_its_records_and_statements() {
         rosters: vec![signed_roster(authority(0), &next).into_wire()],
         records: vec![signed_record(identity(9), &record_message(BOX, T0)).into_wire()],
         freshness: vec![signed_statement(identity(NAS), 2, hash_of(&next), T0 + DAY).into_wire()],
+        crls: vec![],
     };
     let mut state = started(&mesh_roster(1));
     let report = state.apply_batch(batch.clone());
@@ -226,6 +227,7 @@ fn an_object_that_is_refused_does_not_stop_the_rest_of_its_batch() {
             own_record(BOX, T0).into_wire(),
         ],
         freshness: vec![],
+        crls: vec![],
     };
     let report = state.apply_batch(batch);
     assert_eq!(report.refused(), 2);
@@ -252,6 +254,7 @@ fn an_envelope_in_the_wrong_list_of_a_batch_is_refused_for_its_kind() {
         rosters: vec![record.clone()],
         records: vec![next.clone()],
         freshness: vec![record, next],
+        crls: vec![],
     });
     assert_eq!(report.refused(), 4);
     let Some(Err(RosterRejection::NotVerified { source })) = report.rosters.first() else {
@@ -283,6 +286,7 @@ fn a_batch_reports_the_alarms_its_objects_raised() {
         ],
         records: vec![signed_record(identity(BOX), &conflicting).into_wire()],
         freshness: vec![],
+        crls: vec![],
     });
     let alarms: Vec<Alarm> = report.alarms().collect();
     assert!(
@@ -379,6 +383,7 @@ fn the_seeds_of_the_state_fuzz_corpus_are_objects_the_state_takes() {
                 rosters: vec![envelope.clone()],
                 records: vec![envelope.clone()],
                 freshness: vec![envelope],
+                crls: vec![],
             });
             assert_eq!(report.refused(), 2, "an envelope is of one kind: {report:?}");
             taken += usize::from(report.is_changed());

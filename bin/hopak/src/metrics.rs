@@ -85,6 +85,7 @@ pub fn prometheus(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     steps(metrics, &mut text);
     counts(metrics, &mut text);
     gauges(status, metrics, &mut text);
+    edge_metrics(status, &mut text);
     out.write_all(text.as_bytes())?;
     Ok(())
 }
@@ -308,6 +309,104 @@ fn defense_drops_metrics(raw: &Value, total_drops: u64, text: &mut String) {
         let _infallible = writeln!(text, "# TYPE {PREFIX}_defense_drops_total counter");
         for (stage, val) in staged {
             let _infallible = writeln!(text, "{PREFIX}_defense_drops_total{{stage=\"{stage}\"}} {val}");
+        }
+    }
+}
+
+/// Emits closed-cardinality Home Edge Shield Prometheus metrics (`hopak_edge_*`) when `edge` is active
+/// (`DESIGN.md` section 5.10, `designs/home-edge-shield.md` §6.3). Never includes IPs or domain labels.
+fn edge_metrics(status: &Value, text: &mut String) {
+    let Some(edge) = status.get("edge").and_then(Value::as_object) else {
+        return;
+    };
+    if edge.get("mode").and_then(Value::as_str) == Some("off") {
+        return;
+    }
+    let exit_up = u8::from(edge.get("active_exit").and_then(Value::as_str).is_some());
+    let exit_state = edge.get("exit_state").and_then(Value::as_str).unwrap_or("");
+    let fail_open = u8::from(exit_state == "fail_open_degraded" || exit_state == "emergency_fail_open");
+    let _infallible = writeln!(
+        text,
+        "# HELP {PREFIX}_edge_exit_up 1 while an encrypted Home Edge Shield exit tunnel is active."
+    );
+    let _infallible = writeln!(text, "# TYPE {PREFIX}_edge_exit_up gauge");
+    let _infallible = writeln!(text, "{PREFIX}_edge_exit_up {exit_up}");
+
+    let _infallible = writeln!(
+        text,
+        "# HELP {PREFIX}_edge_fail_open_active 1 while fail-open ISP fallback is active."
+    );
+    let _infallible = writeln!(text, "# TYPE {PREFIX}_edge_fail_open_active gauge");
+    let _infallible = writeln!(text, "{PREFIX}_edge_fail_open_active {fail_open}");
+
+    let failovers = edge.get("failover_count").and_then(Value::as_u64).unwrap_or(0);
+    let _infallible = writeln!(
+        text,
+        "# HELP {PREFIX}_edge_failovers_total Cumulative Edge Shield exit failover transitions."
+    );
+    let _infallible = writeln!(text, "# TYPE {PREFIX}_edge_failovers_total counter");
+    let _infallible = writeln!(text, "{PREFIX}_edge_failovers_total {failovers}");
+
+    if let Some(dns) = edge.get("dns").and_then(Value::as_object) {
+        let u = |k: &str| dns.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let _infallible = writeln!(
+            text,
+            "# HELP {PREFIX}_edge_dns_queries_total Edge DNS queries processed by closed verdict label."
+        );
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_edge_dns_queries_total counter");
+        for (verdict, val) in [
+            ("all", u("total_queries")),
+            ("ad_blocked", u("ads_blocked")),
+            ("threat_blocked", u("threats_blocked")),
+            ("cname_cloak", u("cname_cloaks_blocked")),
+            ("dns_rebind", u("rebinding_blocked")),
+        ] {
+            let _infallible = writeln!(
+                text,
+                "{PREFIX}_edge_dns_queries_total{{verdict=\"{verdict}\"}} {val}"
+            );
+        }
+        let _infallible = writeln!(
+            text,
+            "# HELP {PREFIX}_edge_dns_filter_domains Loaded Edge DNS filter domain count."
+        );
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_edge_dns_filter_domains gauge");
+        let _infallible = writeln!(text, "{PREFIX}_edge_dns_filter_domains {}", u("loaded_domains"));
+    }
+
+    if let Some(threats) = edge.get("threats").and_then(Value::as_object) {
+        let _infallible = writeln!(
+            text,
+            "# HELP {PREFIX}_edge_threats_total Home Edge Shield threat events by closed severity label."
+        );
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_edge_threats_total counter");
+        for sev in ["info", "low", "medium", "high", "critical"] {
+            let count = threats.get(sev).and_then(Value::as_u64).unwrap_or(0);
+            let _infallible = writeln!(text, "{PREFIX}_edge_threats_total{{severity=\"{sev}\"}} {count}");
+        }
+    }
+
+    if let Some(kernel) = edge.get("kernel").and_then(Value::as_object) {
+        let _infallible = writeln!(
+            text,
+            "# HELP {PREFIX}_edge_drops_total Home Edge Shield kernel packet drops by closed stage."
+        );
+        let _infallible = writeln!(text, "# TYPE {PREFIX}_edge_drops_total counter");
+        for (stage, field) in [
+            ("wan_bogon", "wan_bogon_drop"),
+            ("lan_spoof", "lan_spoof_drop"),
+            ("wan_in", "wan_in_drop"),
+            ("lan_in", "lan_in_drop"),
+            ("invalid", "invalid_drop"),
+            ("quarantine", "quarantine_drop"),
+            ("wan_fwd", "wan_fwd_drop"),
+            ("tunnel_in", "tunnel_in_drop"),
+            ("threat_ip", "threat_ip_drop"),
+            ("egress", "egress_drop"),
+            ("killswitch", "killswitch_drop"),
+        ] {
+            let count = kernel.get(field).and_then(Value::as_u64).unwrap_or(0);
+            let _infallible = writeln!(text, "{PREFIX}_edge_drops_total{{stage=\"{stage}\"}} {count}");
         }
     }
 }

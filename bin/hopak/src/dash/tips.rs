@@ -171,6 +171,20 @@ fn needed(app: &App, snapshot: &Snapshot) -> Option<Tip> {
             Tone::Warn,
         ));
     }
+    if let Some(upd) = &snapshot.update
+        && upd.update_available
+    {
+        let ver = upd.latest_version.as_deref().unwrap_or("a newer version");
+        let tone = if upd.verified { Tone::Soon } else { Tone::Warn };
+        return Some(Tip::new(
+            format!(
+                "Hopak {ver} is available ({}): press space → \"Install official PQC update\" or run sudo \
+                 hopak update apply.",
+                upd.signature_status
+            ),
+            tone,
+        ));
+    }
     None
 }
 

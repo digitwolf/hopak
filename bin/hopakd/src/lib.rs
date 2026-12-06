@@ -98,6 +98,7 @@ mod upstream;
 pub mod cache;
 pub mod control;
 pub mod defense;
+pub mod edge;
 pub mod freshness;
 pub mod listen;
 pub mod local;

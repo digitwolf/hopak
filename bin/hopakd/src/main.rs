@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use hopak_core::defense::{DefenseMode, NotrackPolicy};
-use hopak_core::{BackendKind, CertMode, CongestionKind, IpNet, PqKem, PqSig, SupportedProtocols};
+use hopak_core::{
+    BackendKind, CertMode, CongestionKind, IpNet, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
+};
 use hopak_host::{LinkMonitor, Nft, Resolvectl};
 use hopak_proto::chain;
 use hopakd::defense::{
@@ -100,6 +102,21 @@ struct Args {
     /// Outer QUIC congestion controller for `--backend quinn`: `unconstrained` or `bbr`.
     #[arg(long, value_name = "CC")]
     quic_congestion: Option<CongestionKind>,
+    /// Automatic UDP-to-TCP/443 TLS 1.3 fallback policy (`--backend quinn`): `auto` (default),
+    /// `off`, or `force`. Overrides `tcp_fallback` in `<state_dir>/settings`.
+    #[arg(long, value_name = "MODE")]
+    tcp_fallback: Option<TcpFallbackMode>,
+    /// TCP port for TLS 1.3 + HTTP/1.1 Upgrade fallback (default: 443, or `tcp_fallback_port` in
+    /// `<state_dir>/settings`).
+    #[arg(long, value_name = "PORT", value_parser = port())]
+    tcp_fallback_port: Option<u16>,
+    /// Explicitly enable (`true`, fail if unavailable) or disable (`false`, client-only) the
+    /// inbound TCP/443 fallback listener on `hpk0`. Default is best-effort listen when enabled.
+    #[arg(long, value_name = "BOOL")]
+    tcp_fallback_listen: Option<bool>,
+    /// TLS SNI and HTTP `Host` header presented on TCP/443 fallback connections.
+    #[arg(long, value_name = "HOST")]
+    tcp_fallback_sni: Option<String>,
     /// Path to DER-encoded Owner Root CA certificate (required when `--cert-mode owner-ca`).
     #[arg(long, value_name = "PATH")]
     owner_ca_cert: Option<PathBuf>,
@@ -195,6 +212,10 @@ fn main() -> ExitCode {
             ban_threshold: args.defense_ban_threshold,
             flood_sources: args.defense_flood_sources,
         },
+        tcp_fallback: args.tcp_fallback,
+        tcp_fallback_port: args.tcp_fallback_port,
+        tcp_fallback_listen: args.tcp_fallback_listen,
+        tcp_fallback_sni: args.tcp_fallback_sni,
     };
     let state_handle = StateDir::new(&state_dir);
     // Files and persistent settings are read before the runtime serves anything.

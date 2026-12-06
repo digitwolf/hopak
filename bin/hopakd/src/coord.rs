@@ -285,6 +285,7 @@ pub(crate) fn heads(state: &TrustState) -> wire::Heads {
                 seq: record.object().seq().get(),
             })
             .collect(),
+        crl_number: state.crl_number().map(|n| n.get()).unwrap_or(0),
     }
 }
 
@@ -317,12 +318,19 @@ pub(crate) fn missing(state: &TrustState, theirs: &wire::Heads, me: NodeId) -> w
         })
         .map(Verified::to_wire)
         .collect();
+    let crls = state
+        .crl()
+        .filter(|crl| crl.object().crl_number().get() > theirs.crl_number)
+        .map(Verified::to_wire)
+        .into_iter()
+        .collect();
     wire::Update {
         roster_path,
         records,
         freshness: Vec::new(),
         presence: None,
         server_time: 0,
+        crls,
     }
 }
 

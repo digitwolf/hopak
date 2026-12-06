@@ -58,6 +58,11 @@ pub enum PeerDrop {
     /// The roster is stale under the `enforce` freshness mode, and the peer is neither a relay nor the
     /// coordinator host.
     CutDown,
+    /// The member's WireGuard key or identity signing key is revoked by the active mesh CRL.
+    KeyRevoked,
+    /// The member's WireGuard mesh key has reached its mandatory 360-day expiration deadline, and neither
+    /// end is a relay or the coordinator host.
+    KeyExpired,
 }
 
 impl Head {
@@ -148,6 +153,17 @@ impl TrustState {
             .map_err(|source| RecordRejection::NotVerified { source })?;
         let object = record.object();
         let (node, seq) = (object.node_id(), object.seq());
+        if mode == Mode::Live {
+            if self.is_sig_key_revoked(key_id) {
+                return Err(RecordRejection::SignerRevoked { node, key_id });
+            }
+            if let Some(revoked_key) = claims(object).find(|claimed| self.is_wg_key_revoked(*claimed)) {
+                return Err(RecordRejection::KeyRevoked {
+                    node,
+                    key: revoked_key,
+                });
+            }
+        }
         if let Some(signer) = signer {
             if node != signer.node {
                 let signer = signer.node;
@@ -229,6 +245,24 @@ impl TrustState {
         })
     }
 
+    /// The members in force whose WireGuard mesh key has reached the 90-day soft-rotation threshold (and has
+    /// not yet expired at 360 days), each as [`Alarm::KeyRotationDue`] in node-id order (DESIGN.md §3.6).
+    pub fn key_rotation_due(&self, now: WallTime) -> impl Iterator<Item = Alarm> + '_ {
+        self.records.iter().filter_map(move |(&node, record)| {
+            let object = record.object();
+            if object.key_lifecycle(now) != hopak_proto::KeyLifecycle::RotationDue {
+                return None;
+            }
+            let key_issued_at = object.key_issued_at()?;
+            let expires_at = object.key_expires_at()?;
+            Some(Alarm::KeyRotationDue {
+                node,
+                key_issued_at,
+                expires_at,
+            })
+        })
+    }
+
     /// What node `me` may hold of member `peer` at `now` (DESIGN.md sections 3.2 and 10.3).
     ///
     /// - While the peer's record is live, the entry is [`PeerStanding::Full`].
@@ -262,22 +296,33 @@ impl TrustState {
         let Some(record) = self.records.get(&peer) else {
             return PeerStanding::Dropped(PeerDrop::NoRecord);
         };
+        // A key revoked by the authority-signed mesh CRL is dropped immediately regardless of role:
+        // a compromised identity key or WireGuard key must never remain an active peer.
+        if self.is_sig_key_revoked(record.signer().key_id())
+            || self.is_wg_key_revoked(record.object().wg_key())
+        {
+            return PeerStanding::Dropped(PeerDrop::KeyRevoked);
+        }
         // A host whose entry the rosters disagree about stays a peer as for an expired record, in both
         // directions: it is where the roster that settles the serial comes from.
         if contested(peer) || contested(me) {
             return PeerStanding::ControlOnly;
         }
-        let expired = record.object().is_expired(now);
+        let record_expired = record.object().is_expired(now);
+        let key_expired = record.object().is_key_expired(now);
         let cut_down = self
             .freshness(now)
             .is_some_and(|freshness| freshness.verdict == FreshnessVerdict::CutDown);
         let (to_static, from_static) = (head.is_static_host(peer), head.is_static_host(me));
-        match (expired, cut_down) {
-            (false, false) => PeerStanding::Full,
-            (false, true) if to_static => PeerStanding::Full,
-            (true, _) | (false, true) if to_static || from_static => PeerStanding::ControlOnly,
-            (_, true) => PeerStanding::Dropped(PeerDrop::CutDown),
-            (true, false) => PeerStanding::Dropped(PeerDrop::RecordExpired),
+        match (record_expired, key_expired, cut_down) {
+            (false, false, false) => PeerStanding::Full,
+            (false, false, true) if to_static => PeerStanding::Full,
+            (true, _, _) | (_, true, _) | (false, false, true) if to_static || from_static => {
+                PeerStanding::ControlOnly
+            }
+            (_, _, true) => PeerStanding::Dropped(PeerDrop::CutDown),
+            (_, true, false) => PeerStanding::Dropped(PeerDrop::KeyExpired),
+            (true, false, false) => PeerStanding::Dropped(PeerDrop::RecordExpired),
         }
     }
 }

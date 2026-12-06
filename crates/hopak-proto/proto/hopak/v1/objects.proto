@@ -70,7 +70,8 @@ message Member {
   bytes identity_pub = 3;
   // The tags that policy selectors match.
   repeated string tags = 4;
-  // The node's roles as a bit set: 1 coordinator, 2 relay, 4 gateway, 8 witness. No other bit is defined.
+  // The node's roles as a bit set: 1 coordinator, 2 relay, 4 gateway, 8 witness, 16 exit, 32 edge.
+  // No other bit is defined.
   uint32 roles = 5;
   // The endpoints at which the node is reachable from outside, each as `host:port`.
   repeated string static_endpoints = 6;
@@ -78,6 +79,9 @@ message Member {
   uint64 min_record_seq = 7;
   // Gateways only: the `host:port` printed into spoke configurations.
   string spoke_endpoint = 8;
+  // Edge Shield (DESIGN.md section 5.10, row 166): ordered node ids of `exit` members this member is
+  // authorized to route internet traffic through. Empty (default) encodes zero bytes.
+  repeated uint32 allowed_exits = 9;
 }
 
 // A stock WireGuard client attached to one gateway (DESIGN.md section 9).
@@ -153,6 +157,9 @@ message NodeRecord {
   uint64 not_after = 12;
   // The next WireGuard public key of the mesh interface, announced before a rekey (DESIGN.md section 3.6).
   bytes next_wg_pub = 13;
+  // When the current WireGuard mesh key (`wg_pub`) was first minted or activated (Unix seconds; 0 means
+  // unspecified for legacy records). Soft rotation triggers at 90 days; mandatory expiration is 360 days.
+  uint64 key_issued_at = 14;
 }
 
 // The proof that an invitation was used (DESIGN.md section 3.4). It travels as the payload of a `Signed` of
@@ -179,6 +186,39 @@ message FreshnessStmt {
   bytes roster_hash = 3;
   // When the witness signed the statement.
   uint64 time = 4;
+}
+
+// One revoked key or certificate serial carried inside a `RevocationList` (DESIGN.md section 3.6).
+message RevocationEntry {
+  // What `target` identifies: 1 WireGuard public key (32 bytes), 2 signing key id (8 bytes), 3 X.509
+  // certificate serial number (1 to 20 bytes).
+  uint32 target_kind = 1;
+  // The revoked identifier bytes; its length is validated against `target_kind`.
+  bytes target = 2;
+  // When the key or certificate was revoked (Unix seconds; non-zero).
+  uint64 revoked_at = 3;
+  // RFC 5280 revocation reason code: 0 unspecified, 1 `key_compromise`, 2 `ca_compromise`,
+  // 3 `affiliation_changed`, 4 superseded, 5 `cessation_of_operation`, 6 `certificate_hold`.
+  uint32 reason = 4;
+  // Optional node id associated with the revoked material (0 if unspecified).
+  uint32 node_id = 5;
+}
+
+// An authority-signed Certificate/Key Revocation List (CRL) for a mesh (DESIGN.md section 3.6). It travels
+// as the payload of a `Signed` of kind 6, signed by any authority in the roster, and is at most 64 KiB long.
+message RevocationList {
+  // The format number: 1 in version one.
+  uint32 format = 1;
+  // The mesh this CRL belongs to: 32 bytes.
+  bytes mesh_id = 2;
+  // Monotonic CRL sequence number (>= 1). A higher number replaces a lower one.
+  uint64 crl_number = 3;
+  // When this CRL was signed (Unix seconds).
+  uint64 issued_at = 4;
+  // Recommended next update time (Unix seconds; must be later than `issued_at`, at most 360 days after).
+  uint64 next_update = 5;
+  // Revoked keys and certificate serials (at most 1024 entries; no duplicate targets).
+  repeated RevocationEntry entries = 6;
 }
 
 // A join token (DESIGN.md section 3.3). Its text form is `hpk1.` followed by the unpadded base64url of this

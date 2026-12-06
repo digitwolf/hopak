@@ -181,7 +181,14 @@ fn ask_agent(
                     tokio::time::timeout(FETCH_TIMEOUT, status::fetch(agent_socket)).await
                 });
                 let status = match answer {
-                    Ok(status) => status,
+                    Ok(Ok(mut doc)) => {
+                        status::attach_cached_update(
+                            &mut doc,
+                            std::path::Path::new(hopak_update::state::DEFAULT_STATE_DIR),
+                        );
+                        Ok(doc)
+                    }
+                    Ok(Err(err)) => Err(err),
                     Err(_) => Err(anyhow::anyhow!(
                         "the local agent did not answer within {} s",
                         FETCH_TIMEOUT.as_secs()

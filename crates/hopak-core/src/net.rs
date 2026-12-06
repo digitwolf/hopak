@@ -45,6 +45,18 @@ pub struct IpNet {
 }
 
 impl IpNet {
+    /// The IPv4 default prefix `0.0.0.0/0`.
+    pub const DEFAULT_V4: Self = Self {
+        addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        prefix_len: 0,
+    };
+
+    /// The IPv6 default prefix `::/0`.
+    pub const DEFAULT_V6: Self = Self {
+        addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        prefix_len: 0,
+    };
+
     /// Checks a prefix as a backend reads it back from a device.
     ///
     /// # Errors

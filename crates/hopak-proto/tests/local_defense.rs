@@ -331,8 +331,9 @@ fn existing_local_frames_remain_byte_for_byte_backwards_compatible() -> TestResu
 
 #[test]
 fn unknown_future_oneof_tags_and_trailing_fields_are_skipped_gracefully() -> TestResult {
-    // Field 13 (key 0x6A, wire type 2) is unknown to this version and must decode to `None`, not an error.
-    let unknown_oneof = [0x6A_u8, 0x02, 0x08, 0x01];
+    // Field 99 (key `(99 << 3) | 2 = 794` -> `[0x9A, 0x06]`, wire type 2) is unknown to this version and
+    // must decode to `None`, not an error.
+    let unknown_oneof = [0x9A_u8, 0x06, 0x02, 0x08, 0x01];
     assert_eq!(
         LocalRequest::decode(unknown_oneof.as_slice())?,
         LocalRequest { req: None }

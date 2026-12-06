@@ -147,6 +147,7 @@ fn make_batch(roster: Signed<Roster>) -> Batch {
             make_record(PEER).into_wire(),
         ],
         freshness: Vec::new(),
+        crls: Vec::new(),
     }
 }
 

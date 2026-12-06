@@ -1,0 +1,15 @@
+# Opt-in daily timer for CNSA 2.0 post-quantum Hopak auto-updates.
+# Installed disabled by default; enable with `sudo hopak update timer enable`.
+
+[Unit]
+Description=Daily check and PQC-verified update for Hopak
+Documentation=https://github.com/digitwolf/hopak
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+Unit=hopak-update.service
+
+[Install]
+WantedBy=timers.target

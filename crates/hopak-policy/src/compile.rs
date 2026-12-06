@@ -44,7 +44,7 @@ fn assemble(roster: &Roster, bound: &Bound<'_>, me: NodeId) -> Result<Compiled, 
         .ok_or(WithoutRulesError::NotAMember { node: me })?;
     Ok(Compiled {
         me,
-        visible: visible(bound, own),
+        visible: visible(roster, bound, own),
         ingress: ingress(bound, own),
         forward: forward(bound, own),
         relay_pairs: relay_pairs(roster, bound, own)?,
@@ -332,16 +332,26 @@ pub fn peers_with_everyone(roles: Roles) -> bool {
         .any(|role| roles.contains(role))
 }
 
-/// Whether two members hold each other as peers (DESIGN.md section 8.3). The rule is symmetric: a peer
-/// entry on one side alone is a session that never comes up.
-fn sees(bound: &Bound<'_>, a: &Who<'_>, b: &Who<'_>) -> bool {
-    a.node() != b.node() && (a.is_always_visible() || b.is_always_visible() || bound.connects(a, b))
+/// Whether `a` and `b` have an owner-signed member-exit relationship (`allowed_exits`, DESIGN.md §5.10).
+fn exit_pair(roster: &Roster, a: NodeId, b: NodeId) -> bool {
+    roster.member(a).is_some_and(|m| m.allowed_exits().contains(&b))
+        || roster.member(b).is_some_and(|m| m.allowed_exits().contains(&a))
 }
 
-fn visible(bound: &Bound<'_>, own: &Who<'_>) -> BTreeSet<NodeId> {
+/// Whether two members hold each other as peers (DESIGN.md section 8.3). The rule is symmetric: a peer
+/// entry on one side alone is a session that never comes up.
+fn sees(roster: &Roster, bound: &Bound<'_>, a: &Who<'_>, b: &Who<'_>) -> bool {
+    a.node() != b.node()
+        && (a.is_always_visible()
+            || b.is_always_visible()
+            || exit_pair(roster, a.node(), b.node())
+            || bound.connects(a, b))
+}
+
+fn visible(roster: &Roster, bound: &Bound<'_>, own: &Who<'_>) -> BTreeSet<NodeId> {
     bound
         .members()
-        .filter(|other| sees(bound, own, other))
+        .filter(|other| sees(roster, bound, own, other))
         .map(Who::node)
         .collect()
 }
@@ -410,7 +420,7 @@ fn relay_pairs(
     // The members are in the order of their node ids, so `a` is the lower of each pair.
     for (position, a) in others.iter().enumerate() {
         for b in others.iter().skip(position + 1) {
-            if sees(bound, a, b) {
+            if sees(roster, bound, a, b) {
                 pairs.push(RelayPair {
                     nodes: (a.node(), b.node()),
                     transports: (ula.transport(relay, a.node())?, ula.transport(relay, b.node())?),

@@ -11,7 +11,7 @@ use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, 
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use webpki::EndEntityCert;
 
-use crate::certs::{extract_peer_key, verify_owner_ca_chain};
+use crate::certs::{extract_peer_key, verify_owner_ca_chain_webpki};
 use crate::settings::{CertMode, PqSig, QuicSpkiCommit};
 
 /// How a `SelfIssued` peer's `ML-DSA` SPKI is authorized in the live peer table.
@@ -74,6 +74,7 @@ pub(crate) struct HopakVerifier {
     mode: CertMode,
     sig_alg: PqSig,
     root_ca_der: Option<CertificateDer<'static>>,
+    crls: Arc<RwLock<Vec<Vec<u8>>>>,
     authorized: Arc<RwLock<AuthorizedPeers>>,
     provider: Arc<CryptoProvider>,
     empty_hints: [DistinguishedName; 0],
@@ -84,6 +85,7 @@ impl HopakVerifier {
         mode: CertMode,
         sig_alg: PqSig,
         root_ca_der: Option<CertificateDer<'static>>,
+        crls: Arc<RwLock<Vec<Vec<u8>>>>,
         authorized: Arc<RwLock<AuthorizedPeers>>,
         provider: Arc<CryptoProvider>,
     ) -> Self {
@@ -91,6 +93,7 @@ impl HopakVerifier {
             mode,
             sig_alg,
             root_ca_der,
+            crls,
             authorized,
             provider,
             empty_hints: [],
@@ -127,8 +130,21 @@ impl HopakVerifier {
                     .root_ca_der
                     .as_ref()
                     .ok_or(Error::InvalidCertificate(CertificateError::UnknownIssuer))?;
-                verify_owner_ca_chain(end_entity, root, now)
-                    .map_err(|_err| Error::InvalidCertificate(CertificateError::UnknownIssuer))?;
+                let crl_ders = self
+                    .crls
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                verify_owner_ca_chain_webpki(end_entity, root, &crl_ders, now).map_err(|err| match err {
+                    webpki::Error::CertRevoked => Error::InvalidCertificate(CertificateError::Revoked),
+                    webpki::Error::CertExpired { .. } | webpki::Error::CrlExpired { .. } => {
+                        Error::InvalidCertificate(CertificateError::Expired)
+                    }
+                    webpki::Error::CertNotValidYet { .. } => {
+                        Error::InvalidCertificate(CertificateError::NotValidYet)
+                    }
+                    _ => Error::InvalidCertificate(CertificateError::UnknownIssuer),
+                })?;
+                drop(crl_ders);
                 let guard = self
                     .authorized
                     .read()

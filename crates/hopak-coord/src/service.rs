@@ -25,7 +25,7 @@ use crate::error::{ServiceError, chain};
 use crate::listen::MAX_LOCAL_SESSIONS;
 use crate::metrics::{CoordMetrics, StoreOp};
 use crate::snapshot::Snapshot;
-use crate::store::{EnrolVerdict, FreshnessVerdict, Origin, RecordVerdict, RosterVerdict, Store};
+use crate::store::{CrlVerdict, EnrolVerdict, FreshnessVerdict, Origin, RecordVerdict, RosterVerdict, Store};
 
 /// The longest the owner goes without looking at the clock for redemptions to drop.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -142,6 +142,11 @@ enum Request {
         record: wire::Signed,
         reply: oneshot::Sender<Result<EnrolVerdict, ServiceError>>,
     },
+    Crl {
+        signed: wire::Signed,
+        origin: Origin,
+        reply: oneshot::Sender<Result<CrlVerdict, ServiceError>>,
+    },
 }
 
 impl Request {
@@ -153,6 +158,7 @@ impl Request {
             Self::Freshness { .. } => StoreOp::Freshness,
             Self::Init { .. } => StoreOp::Init,
             Self::Enrol { .. } => StoreOp::Enrol,
+            Self::Crl { .. } => StoreOp::Crl,
         }
     }
 
@@ -204,6 +210,15 @@ impl Request {
                 let failed = verdict.is_err();
                 (Answer::Enrol(reply, verdict.map_err(ServiceError::from)), failed)
             }
+            Self::Crl {
+                signed,
+                origin,
+                reply,
+            } => {
+                let verdict = store.submit_crl(signed, origin, now);
+                let failed = verdict.is_err();
+                (Answer::Crl(reply, verdict.map_err(ServiceError::from)), failed)
+            }
         }
     }
 }
@@ -231,6 +246,10 @@ enum Answer {
         oneshot::Sender<Result<EnrolVerdict, ServiceError>>,
         Result<EnrolVerdict, ServiceError>,
     ),
+    Crl(
+        oneshot::Sender<Result<CrlVerdict, ServiceError>>,
+        Result<CrlVerdict, ServiceError>,
+    ),
 }
 
 impl Answer {
@@ -242,6 +261,7 @@ impl Answer {
             Self::Freshness(reply, verdict) => drop(reply.send(verdict)),
             Self::Init(reply, done) => drop(reply.send(done)),
             Self::Enrol(reply, verdict) => drop(reply.send(verdict)),
+            Self::Crl(reply, verdict) => drop(reply.send(verdict)),
         }
     }
 }
@@ -367,6 +387,20 @@ impl StoreService {
         let (reply, verdict) = oneshot::channel();
         self.ask(
             Request::Freshness {
+                signed,
+                origin,
+                reply,
+            },
+            verdict,
+        )
+        .await
+    }
+
+    /// Submits an authority-signed mesh CRL (DESIGN.md section 3.6).
+    pub async fn submit_crl(&self, signed: wire::Signed, origin: Origin) -> Result<CrlVerdict, ServiceError> {
+        let (reply, verdict) = oneshot::channel();
+        self.ask(
+            Request::Crl {
                 signed,
                 origin,
                 reply,

@@ -25,6 +25,8 @@ hopak-engine = { path = "crates/hopak-engine", version = "0.1.0" }
 hopak-coord = { path = "crates/hopak-coord", version = "0.1.0" }
 hopak-ffi = { path = "crates/hopak-ffi", version = "0.1.0" }
 hopak-sim = { path = "crates/hopak-sim", version = "0.1.0" }
+hopak-update = { path = "crates/hopak-update", version = "0.1.0" }
+hopak-web = { path = "crates/hopak-web", version = "0.1.0" }
 hopakd = { path = "bin/hopakd", version = "0.1.0", default-features = false }
 
 # External crates are added one at a time, by the change that first needs them: a minimum version,
@@ -36,6 +38,10 @@ anyhow = { version = "1", default-features = false, features = ["std"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 # ISC AND (Apache-2.0 OR ISC). Post-quantum ML-KEM and ML-DSA primitives for the QUIC backend.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["alloc", "aws-lc-sys"] }
+# MIT. HTTP router and JSON extractors for the router-style admin web server (`hopak-web`, ring 3).
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+# MIT OR Apache-2.0. Base64 and base64url encoding for PEM and iOS admin bundles (`hopak-web`).
+base64 = { version = "0.22", default-features = false, features = ["alloc", "std"] }
 # MIT. Reference-counted byte slices for QUIC RFC 9221 datagrams in `hopak-quinn`.
 bytes = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. The command lines of `hopakd` and `hopak` (DESIGN.md section 12.3).
@@ -58,6 +64,10 @@ futures-util = { version = "0.3", default-features = false }
 getrandom = { version = "0.4", default-features = false }
 # MIT OR Apache-2.0. HKDF-SHA256, which derives the invite keys from the invite seed (section 13.1).
 hkdf = { version = "0.13", default-features = false }
+# MIT. HTTP/1.1 server and client connection driver (`hopak-web` mTLS server, `hopak` PQC updater, ring 3).
+hyper = { version = "1", default-features = false, features = ["client", "http1", "server"] }
+# MIT. Tokio I/O adapter and HTTP/1.1 service bridge for `hyper` (`hopak-web`, ring 3).
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "tokio"] }
 # MIT OR Apache-2.0. The terminal QR code of `hopak admin spoke add` (DESIGN.md section 9.1), without the
 # image renderers.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
@@ -105,6 +115,8 @@ rustls = { version = "0.23", default-features = false, features = [
 rustls-pki-types = { version = "1.15", default-features = false, features = ["alloc", "std"] }
 # ISC. Strict X.509 v3 certificate parsing and ML-DSA chain verification for `hopak-quinn`.
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "aws-lc-rs", "std"] }
+# MIT OR Apache-2.0. Serialization/deserialization derive macros for the `hopak-web` REST API DTOs.
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
 # MIT OR Apache-2.0. `hopak status --json` and the status the agent hands the command line (section 12.3).
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. SHA-256, for key ids and the ULA prefix (DESIGN.md sections 2.3 and 7.1).
@@ -119,6 +131,10 @@ thiserror = { version = "2", default-features = false, features = ["std"] }
 toml ={ version = "1", default-features = false, features = ["parse", "std"] }
 # MIT. The async runtime (DESIGN.md section 12.4). Each crate enables only the features its role needs.
 tokio = { version = "1.54", default-features = false }
+# MIT OR Apache-2.0. Async TLS/mTLS acceptor wrapping `rustls` for `hopak-web` (ring 3).
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+# MIT. Service combinators used to connect `axum` routers to `hyper` mTLS connections (`hopak-web`, ring 3).
+tower = { version = "0.5", default-features = false, features = ["util"] }
 # MIT. Structured logging (DESIGN.md section 12.4).
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # MIT. The binaries' log subscriber, which writes to standard error for journald (section 11.1).

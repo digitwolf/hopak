@@ -38,6 +38,28 @@ message LocalRequest {
     DefenseBan defense_ban = 11;
     // Removes an active UDP port defense ban: `hopak defense unban`.
     DefenseUnban defense_unban = 12;
+    // Asks for the Home Edge Shield status summary: `hopak edge status`.
+    EdgeStatus edge_status = 13;
+    // Asks for recent Home Edge Shield threat events: `hopak edge threats`.
+    EdgeThreats edge_threats = 14;
+    // Asks for observed LAN clients and per-device stats: `hopak edge clients`.
+    EdgeClients edge_clients = 15;
+    // Selects an active exit target (Hopak node or external WG profile): `hopak edge exit select`.
+    EdgeExitSelect edge_exit_select = 16;
+    // Changes fail-open / fail-closed posture or triggers timed emergency fail-open: `hopak edge fail-mode`.
+    EdgeFailMode edge_fail_mode = 17;
+    // Controls Edge DNS ad-blocking, allow/block lists, and pause timer: `hopak edge dns`.
+    EdgeDnsCmd edge_dns_cmd = 18;
+    // Quarantines or unquarantines a LAN client IP: `hopak edge quarantine` / `unquarantine`.
+    EdgeQuarantine edge_quarantine = 19;
+    // Adds or removes a LAN client split-tunnel WAN bypass: `hopak edge bypass`.
+    EdgeBypass edge_bypass = 20;
+    // Inspects or reloads threat and ad-block feeds: `hopak edge feeds`.
+    EdgeFeedsCmd edge_feeds_cmd = 21;
+    // An authority-signed CRL the admin tool submits to the local agent.
+    SubmitCrl submit_crl = 22;
+    // Rotates the local node's WireGuard mesh key: `hopak rekey`.
+    LocalRekey rekey = 23;
   }
 }
 
@@ -120,6 +142,86 @@ message DefenseUnban {
   string target = 1;
 }
 
+// Asks for the Home Edge Shield status summary (`hopak edge status`).
+message EdgeStatus {}
+
+// Asks for a bounded page of recent Home Edge Shield threat events (`hopak edge threats`).
+message EdgeThreats {
+  // Maximum number of events to return; 0 uses the agent default, capped at 256.
+  uint32 limit = 1;
+  // Minimum severity filter: `"info"`, `"low"`, `"medium"`, `"high"`, `"critical"`, or empty for all.
+  string min_severity = 2;
+  // Optional LAN client IP filter; empty returns all clients.
+  string client_ip = 3;
+}
+
+// Asks for a bounded snapshot of observed LAN clients (`hopak edge clients`).
+message EdgeClients {
+  // Maximum number of clients to return; 0 uses the agent default, capped at 256.
+  uint32 limit = 1;
+}
+
+// Selects an active exit target (`hopak edge exit select <target>`).
+message EdgeExitSelect {
+  // Canonical exit identifier (`"hopak:<name>"`, `"ext:<name>"`, or `"auto"` for priority failover).
+  string target = 1;
+}
+
+// Updates the Edge Shield fail mode (`hopak edge fail-mode open|closed`) or starts timed fail-open.
+message EdgeFailMode {
+  // Target posture: `"open"`, `"closed"`, or `"emergency_open"`.
+  string mode = 1;
+  // Duration in seconds when `mode == "emergency_open"`; 0 uses the agent default.
+  uint64 ttl_s = 2;
+}
+
+// Controls Edge DNS ad-blocking (`hopak edge dns stats|pause|resume|allow|block|unallow|unblock`).
+message EdgeDnsCmd {
+  // Action: `"stats"`, `"pause"`, `"resume"`, `"allow"`, `"block"`, `"unallow"`, `"unblock"`.
+  string action = 1;
+  // Domain argument for allow/block actions.
+  string domain = 2;
+  // Pause duration in seconds for `"pause"`.
+  uint64 pause_s = 3;
+}
+
+// Quarantines or unquarantines a LAN client IP (`hopak edge quarantine` / `unquarantine`).
+message EdgeQuarantine {
+  // Target LAN IPv4 address.
+  string client_ip = 1;
+  // `true` to quarantine, `false` to release.
+  bool active = 2;
+  // Quarantine duration in seconds when `active == true`; 0 uses the agent default.
+  uint64 ttl_s = 3;
+  // Optional operator reason.
+  string reason = 4;
+}
+
+// Adds or removes a LAN split-tunnel WAN bypass entry (`hopak edge bypass add|rm|ls`).
+message EdgeBypass {
+  // Action: `"add"`, `"rm"`, or `"ls"`.
+  string action = 1;
+  // Target LAN IPv4 address or CIDR.
+  string target = 2;
+  // Optional human note for `"add"`.
+  string reason = 3;
+}
+
+// Inspects or reloads Edge Shield threat and ad-block feeds (`hopak edge feeds status|reload`).
+message EdgeFeedsCmd {
+  // Action: `"status"` or `"reload"`.
+  string action = 1;
+}
+
+// Requests immediate rotation or staged announce/commit of the local node's WireGuard mesh key
+// (`hopak rekey`, DESIGN.md section 3.6).
+message LocalRekey {
+  // Mode: 0 rotate now (ordinary node, or forced on a static host), 1 announce next key, 2 commit announced.
+  uint32 mode = 1;
+  // Bypass static-host guard when rotating immediately.
+  bool force = 2;
+}
+
 // The answer to one `LocalRequest`.
 message LocalReply {
   // The answer.
@@ -128,7 +230,7 @@ message LocalReply {
     LocalInitDone init_done = 1;
     // The answer to `LocalFetch`.
     LocalState state = 2;
-    // A roster or a preshared key was taken: the serial of the roster, or no object for a key.
+    // A roster, CRL or preshared key was taken.
     Ack ack = 3;
     // The request was refused; the text says why.
     Notice notice = 4;
@@ -148,6 +250,10 @@ message LocalReply {
     DefenseBanReply defense_ban = 11;
     // The answer to `DefenseUnban`.
     DefenseUnbanReply defense_unban = 12;
+    // The answer to any `Edge*` request, encoded as a bounded JSON document.
+    EdgeJsonReply edge_json = 13;
+    // The answer to `LocalRekey`.
+    LocalRekeyReply rekey = 14;
   }
 }
 
@@ -250,4 +356,26 @@ message DefenseUnbanReply {
   string target = 1;
   // Whether an active ban matching `target` was present and removed.
   bool removed = 2;
+}
+
+// The answer to an Edge Shield request (`EdgeStatus`, `EdgeThreats`, `EdgeClients`, etc.), as JSON.
+message EdgeJsonReply {
+  // Bounded UTF-8 JSON payload describing the Edge Shield status, snapshot, or command outcome.
+  string json = 1;
+}
+
+// The answer to `LocalRekey`.
+message LocalRekeyReply {
+  // The previous mesh WireGuard public key (32 bytes).
+  bytes old_wg_pub = 1;
+  // The active mesh WireGuard public key after the command (32 bytes).
+  bytes active_wg_pub = 2;
+  // The announced next mesh WireGuard public key, if staged (32 bytes, or empty).
+  bytes next_wg_pub = 3;
+  // Activation timestamp of the active mesh key (Unix seconds).
+  uint64 key_issued_at = 4;
+  // Sequence number of the newly signed node record.
+  uint64 record_seq = 5;
+  // Human-readable summary of the action taken (`rotated`, `announced`, `committed`).
+  string action = 6;
 }

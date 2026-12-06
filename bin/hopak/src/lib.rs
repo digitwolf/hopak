@@ -33,6 +33,7 @@
 //! | Print the agent's timings and counts for Prometheus | [`metrics::prometheus`] |
 //! | Check the host and apply what it lacks | [`doctor`] |
 //! | A dashboard on the terminal, with the admin commands one key away | [`dash`] |
+//! | Check for, PQC-verify (`ML-DSA-87` + `SHA-384`), install, and roll back GitHub releases | [`update`] |
 //! | Print text another process wrote | [`untrusted::printable`] |
 //!
 //! # Guarantees
@@ -61,10 +62,12 @@ pub mod authority_ops;
 pub mod backup;
 pub mod bugreport;
 pub mod coord;
+pub mod crl;
 pub mod dash;
 pub mod defense;
 pub mod device;
 pub mod doctor;
+pub mod edge;
 pub mod enrol;
 pub mod join;
 pub mod log;
@@ -73,8 +76,12 @@ pub mod netcheck;
 pub mod policy;
 #[cfg(feature = "backend-quinn")]
 pub mod quic_ca;
+pub mod rekey;
 pub mod roster;
 pub mod runner;
 pub mod status;
 pub mod stock;
 pub mod untrusted;
+pub mod update;
+pub mod web;
+pub mod web_backend;

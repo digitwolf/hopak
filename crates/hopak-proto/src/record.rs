@@ -6,6 +6,7 @@
 //! is that key its identity key), another record (is the sequence number higher) or a clock (has it
 //! expired) is the work of `hopak-trust` and `hopak-core`. So is the signature.
 
+use std::fmt;
 use std::net::SocketAddr;
 
 use crate::check::{At, Kept, lapsed};
@@ -38,6 +39,62 @@ impl GatewayInterface {
     }
 }
 
+/// Soft key-rotation interval in seconds: 90 days (DESIGN.md section 3.6).
+///
+/// Once a node's WireGuard mesh key or X.509 leaf certificate reaches 90 days of age, automatic rotation is
+/// triggered and status/alarms report `rotation_due` during the grace window up to
+/// [`KEY_MAX_LIFETIME_SECS`].
+pub const KEY_ROTATION_SECS: u64 = 90 * 24 * 3600;
+
+/// Mandatory hard key-expiration lifetime in seconds: 360 days (DESIGN.md section 3.6).
+///
+/// Any mesh key or X.509 participant/admin certificate older than 360 days is unconditionally expired and
+/// refused for application traffic.
+pub const KEY_MAX_LIFETIME_SECS: u64 = 360 * 24 * 3600;
+
+/// Lifecycle phase of a key or certificate under the 90-day soft rotation / 360-day mandatory expiration
+/// policy (DESIGN.md section 3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyLifecycle {
+    /// Key age is under 90 days (healthy).
+    Current,
+    /// Key age is at least 90 days and under 360 days (soft-rotation grace window; rotate soon).
+    RotationDue,
+    /// Key age has reached or exceeded 360 days (mandatory hard expiration).
+    Expired,
+}
+
+impl KeyLifecycle {
+    /// Evaluates the lifecycle state of a key created at `key_issued_at` as of `now`.
+    pub fn evaluate(key_issued_at: WallTime, now: WallTime) -> Self {
+        let Some(age) = now.secs_since(key_issued_at) else {
+            return Self::Current;
+        };
+        if age >= KEY_MAX_LIFETIME_SECS {
+            Self::Expired
+        } else if age >= KEY_ROTATION_SECS {
+            Self::RotationDue
+        } else {
+            Self::Current
+        }
+    }
+
+    /// Canonical lowercase label for JSON status and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::RotationDue => "rotation_due",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+impl fmt::Display for KeyLifecycle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A node's own statement of its WireGuard keys, with its structure checked (DESIGN.md sections 3.2 and
 /// 13.2).
 ///
@@ -58,6 +115,7 @@ pub struct NodeRecord {
     issued_at: WallTime,
     not_after: WallTime,
     next_wg_key: Option<WgPublicKey>,
+    key_issued_at: Option<WallTime>,
 }
 
 impl NodeRecord {
@@ -114,6 +172,18 @@ impl NodeRecord {
         } else {
             Some(at.value("next_wg_pub", wire.next_wg_pub.as_slice())?)
         };
+        let key_issued_at = if wire.key_issued_at == 0 {
+            None
+        } else {
+            let created = WallTime::from(wire.key_issued_at);
+            if created > issued_at {
+                return Err(at.fail(Rule::KeyIssuedAfterRecord {
+                    key_issued_at: created,
+                    issued_at,
+                }));
+            }
+            Some(created)
+        };
         Ok(Self {
             payload: Kept::new(payload),
             mesh_id,
@@ -128,6 +198,7 @@ impl NodeRecord {
             issued_at,
             not_after,
             next_wg_key,
+            key_issued_at,
         })
     }
 
@@ -216,6 +287,47 @@ impl NodeRecord {
     #[inline]
     pub fn next_wg_key(&self) -> Option<WgPublicKey> {
         self.next_wg_key
+    }
+
+    /// When the current WireGuard mesh key (`wg_pub`) was first minted or activated, or `None` on legacy
+    /// records that omitted `key_issued_at`.
+    #[inline]
+    pub fn key_issued_at(&self) -> Option<WallTime> {
+        self.key_issued_at
+    }
+
+    /// The time at which soft key rotation becomes due (`key_issued_at + 90 days`), if `key_issued_at` is
+    /// stated.
+    pub fn key_rotation_due_at(&self) -> Option<WallTime> {
+        self.key_issued_at
+            .and_then(|created| created.checked_add_secs(KEY_ROTATION_SECS))
+    }
+
+    /// The mandatory key expiration deadline (`key_issued_at + 360 days`), if `key_issued_at` is stated.
+    pub fn key_expires_at(&self) -> Option<WallTime> {
+        self.key_issued_at
+            .and_then(|created| created.checked_add_secs(KEY_MAX_LIFETIME_SECS))
+    }
+
+    /// Evaluates the 90-day rotation / 360-day mandatory expiration lifecycle of this record's mesh key at
+    /// `now`. Legacy records without `key_issued_at` report [`KeyLifecycle::Current`].
+    pub fn key_lifecycle(&self, now: WallTime) -> KeyLifecycle {
+        self.key_issued_at
+            .map(|created| KeyLifecycle::evaluate(created, now))
+            .unwrap_or(KeyLifecycle::Current)
+    }
+
+    /// Whether the node's mesh key has entered the 90-day soft-rotation grace window (or expired) at `now`.
+    pub fn is_key_rotation_due(&self, now: WallTime) -> bool {
+        matches!(
+            self.key_lifecycle(now),
+            KeyLifecycle::RotationDue | KeyLifecycle::Expired
+        )
+    }
+
+    /// Whether the node's mesh key has reached its mandatory 360-day expiration deadline at `now`.
+    pub fn is_key_expired(&self, now: WallTime) -> bool {
+        self.key_lifecycle(now) == KeyLifecycle::Expired
     }
 }
 

@@ -32,6 +32,8 @@ pub enum SpokeStanding {
         /// When it lapsed.
         not_after: WallTime,
     },
+    /// The spoke's WireGuard public key is revoked by the active mesh CRL.
+    Revoked,
 }
 
 /// The time at which this entry lapsed, if it has at `now`.
@@ -44,6 +46,9 @@ impl TrustState {
     /// spoke.
     pub fn spoke_standing(&self, spoke: NodeId, now: WallTime) -> Option<SpokeStanding> {
         let entry = self.spoke(spoke)?;
+        if self.is_wg_key_revoked(entry.wg_key()) {
+            return Some(SpokeStanding::Revoked);
+        }
         Some(match lapsed_at(entry, now) {
             Some(not_after) => SpokeStanding::Lapsed { not_after },
             None => SpokeStanding::Active {
@@ -82,6 +87,9 @@ impl TrustState {
         }
         if let Some(not_after) = lapsed_at(entry, now) {
             return Err(SpokeRefusal::Lapsed { spoke, not_after });
+        }
+        if self.is_wg_key_revoked(entry.wg_key()) {
+            return Err(SpokeRefusal::KeyRevoked { spoke });
         }
         // The entry commits in one of two forms: to the node id, when the authority machine made the key, or
         // to the device's public key, when its gateway did (section 9.1, shape 2; decision-log row 160). Both

@@ -35,11 +35,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hopak_proto::{
-    MeshId, NodeId, RecordSeq, Roster, RosterHash, Serial, SigPublicKey, SignedKind, WallTime, wire,
+    CrlNumber, MeshId, NodeId, RecordSeq, Roster, RosterHash, Serial, SigPublicKey, SignedKind, WallTime,
+    wire,
 };
 use hopak_trust::{
-    Anchor, Applied, Batch, BatchReport, FreshnessRejection, RecordRejection, RosterRejection, RosterStep,
-    Signed, TrustState, Verified, roster_hash,
+    Anchor, Applied, Batch, BatchReport, CrlRejection, FreshnessRejection, RecordRejection, RosterRejection,
+    RosterStep, Signed, TrustState, Verified, roster_hash,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -177,6 +178,23 @@ pub enum FreshnessVerdict {
     Refused(FreshnessRejection),
 }
 
+/// What became of a submitted mesh CRL.
+#[derive(Debug)]
+pub enum CrlVerdict {
+    /// The CRL is stored and is now active.
+    Stored {
+        /// Its monotonic sequence number.
+        number: CrlNumber,
+    },
+    /// The store already held this exact CRL.
+    Held {
+        /// Its monotonic sequence number.
+        number: CrlNumber,
+    },
+    /// The CRL was refused.
+    Refused(CrlRejection),
+}
+
 /// How many objects the store has refused since it was opened, by kind. Rows refused when the state was
 /// rebuilt are counted too.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -189,6 +207,8 @@ pub struct Rejected {
     pub freshness: u64,
     /// Redemptions, with the first records sent with them.
     pub enrolments: u64,
+    /// Mesh CRLs.
+    pub crls: u64,
 }
 
 /// The mesh the store serves, and the state verified from its rows.
@@ -588,6 +608,59 @@ impl Store {
         }
     }
 
+    /// Judges an authority-signed mesh CRL and stores it if its sequence number is higher than the one held
+    /// (DESIGN.md section 3.6).
+    pub fn submit_crl(
+        &mut self,
+        signed: wire::Signed,
+        origin: Origin,
+        now: WallTime,
+    ) -> Result<CrlVerdict, StoreError> {
+        let Self {
+            conn,
+            path,
+            mesh,
+            rejected,
+            forged_rows,
+            revision,
+        } = self;
+        let tx = begin(conn, path)?;
+        let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
+        let envelope = signed.clone();
+        let outcome = Signed::from_wire(signed)
+            .map_err(|source| CrlRejection::NotVerified { source })
+            .and_then(|offered| {
+                let mut next = current.state.clone();
+                next.apply_crl(offered).map(|applied| (applied, next))
+            });
+        match outcome {
+            Ok((Applied::Changed(change), next)) => {
+                commit_state(tx, path, current, next, now)?;
+                *revision = revision.wrapping_add(1);
+                tracing::info!(
+                    %origin,
+                    crl_number = %change.number,
+                    entries = change.entries,
+                    "mesh CRL stored"
+                );
+                Ok(CrlVerdict::Stored {
+                    number: change.number,
+                })
+            }
+            Ok((Applied::Unchanged, _)) => {
+                let number = current.state.crl_number().unwrap_or(CrlNumber::from(0));
+                finish(tx, path)?;
+                Ok(CrlVerdict::Held { number })
+            }
+            Err(rejection) => {
+                refuse(&tx, path, current, origin, &envelope, &rejection, now)?;
+                finish(tx, path)?;
+                rejected.crls = rejected.crls.saturating_add(1);
+                Ok(CrlVerdict::Refused(rejection))
+            }
+        }
+    }
+
     /// Judges the `Enrol` of a session that authenticated as invite `invite`, at `now`, and stores its
     /// redemption if it is the first valid one of that invite (DESIGN.md sections 3.4 and 4.2).
     ///
@@ -898,10 +971,20 @@ fn rebuild(
         SignedKind::Freshness,
         "freshness",
     )?;
+    let (crls, crl_rows) = read_objects(
+        tx,
+        path,
+        "SELECT rowid, key_id, alg, sig, payload, audited_hash FROM crl WHERE mesh_id = ?1 \
+         ORDER BY crl_number",
+        mesh,
+        SignedKind::Crl,
+        "crl",
+    )?;
     let batch = Batch {
         rosters,
         records,
         freshness,
+        crls,
     };
     let objects = batch.clone();
     let (state, report) = TrustState::restore(row.mesh, row.anchor, batch);
@@ -911,7 +994,7 @@ fn rebuild(
         row.mesh,
         &report,
         &objects,
-        [&roster_rows, &record_rows, &freshness_rows],
+        [&roster_rows, &record_rows, &freshness_rows, &crl_rows],
         rejected,
         forged_rows,
         now,
@@ -1019,12 +1102,12 @@ fn audit_rebuild(
     mesh: MeshId,
     report: &BatchReport,
     objects: &Batch,
-    rows: [&[RowRef]; 3],
+    rows: [&[RowRef]; 4],
     rejected: &mut Rejected,
     forged_rows: &mut u64,
     now: WallTime,
 ) -> Result<(), StoreError> {
-    let [roster_rows, record_rows, freshness_rows] = rows;
+    let [roster_rows, record_rows, freshness_rows, crl_rows] = rows;
     let refusals = report
         .rosters
         .iter()
@@ -1061,7 +1144,19 @@ fn audit_rebuild(
             Some((object, row, chain(error).to_string()))
         })
         .collect::<Vec<_>>();
-    for (object, row, reason) in refusals.into_iter().chain(records).chain(freshness) {
+    let crls = report
+        .crls
+        .iter()
+        .zip(&objects.crls)
+        .zip(crl_rows)
+        .filter_map(|((outcome, object), row)| {
+            let error = outcome.as_ref().err()?;
+            rejected.crls = rejected.crls.saturating_add(1);
+            *forged_rows = forged_rows.saturating_add(1);
+            Some((object, row, chain(error).to_string()))
+        })
+        .collect::<Vec<_>>();
+    for (object, row, reason) in refusals.into_iter().chain(records).chain(freshness).chain(crls) {
         let digest = envelope_digest(object);
         let already_audited = row.audited_hash.as_deref() == Some(digest.as_slice());
         tracing::warn!(
@@ -1119,6 +1214,7 @@ fn mark_audited(
         "roster" => "UPDATE roster SET audited_hash = ?1 WHERE rowid = ?2",
         "record" => "UPDATE record SET audited_hash = ?1 WHERE rowid = ?2",
         "freshness" => "UPDATE freshness SET audited_hash = ?1 WHERE rowid = ?2",
+        "crl" => "UPDATE crl SET audited_hash = ?1 WHERE rowid = ?2",
         _ => return Ok(()),
     };
     tx.execute(sql, params![digest.as_slice(), row.rowid])
@@ -1266,6 +1362,8 @@ fn commit_state(
         .map_err(write)?;
     tx.execute("DELETE FROM freshness WHERE mesh_id = ?1", [mesh.as_slice()])
         .map_err(write)?;
+    tx.execute("DELETE FROM crl WHERE mesh_id = ?1", [mesh.as_slice()])
+        .map_err(write)?;
     let saved = next.save();
     for signed in &saved.records {
         let Some((node, seq)) = record_head(signed) else {
@@ -1293,6 +1391,23 @@ fn commit_state(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 mesh.as_slice(),
+                signed.key_id,
+                i64::from(signed.alg),
+                signed.sig,
+                signed.payload,
+                secs(now)
+            ],
+        )
+        .map_err(write)?;
+    }
+    if let Some(crl) = next.crl() {
+        let signed = crl.to_wire();
+        tx.execute(
+            "INSERT OR REPLACE INTO crl (mesh_id, crl_number, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                mesh.as_slice(),
+                crl.object().crl_number().get().to_be_bytes(),
                 signed.key_id,
                 i64::from(signed.alg),
                 signed.sig,
@@ -1473,6 +1588,23 @@ fn write_restored_objects(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 mesh.as_bytes(),
+                signed.key_id,
+                i64::from(signed.alg),
+                signed.sig,
+                signed.payload,
+                secs(now)
+            ],
+        )
+        .map_err(write)?;
+    }
+    if let Some(crl) = state.crl() {
+        let signed = crl.to_wire();
+        tx.execute(
+            "INSERT OR REPLACE INTO crl (mesh_id, crl_number, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                mesh.as_bytes(),
+                crl.object().crl_number().get().to_be_bytes(),
                 signed.key_id,
                 i64::from(signed.alg),
                 signed.sig,

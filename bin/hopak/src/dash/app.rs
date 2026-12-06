@@ -161,13 +161,16 @@ pub(crate) enum Action {
     Doctor,
     SetupUfw,
     SetupNm,
+    UpdateCheck,
+    UpdateApply,
+    UpdateRollback,
     Refresh,
     Help,
     Quit,
 }
 
 /// The menu: a glyph, a label, the key that does the same outside the menu, and the action.
-pub(crate) const MENU: [(&str, &str, &str, Action); 20] = [
+pub(crate) const MENU: [(&str, &str, &str, Action); 23] = [
     (
         "◆",
         "Create a mesh with this computer as its hub",
@@ -245,6 +248,19 @@ pub(crate) const MENU: [(&str, &str, &str, Action); 20] = [
         Action::SetupNm,
     ),
     ("≡", "Print the status as text", "", Action::Status),
+    (
+        "↑",
+        "Check for official PQC updates (GitHub)",
+        "",
+        Action::UpdateCheck,
+    ),
+    (
+        "⬆",
+        "Install official PQC update (ML-DSA-87 + SHA-384)",
+        "",
+        Action::UpdateApply,
+    ),
+    ("↩", "Roll back previous Hopak update", "", Action::UpdateRollback),
     ("⟳", "Refresh now", "R", Action::Refresh),
     ("?", "Keyboard shortcuts", "?", Action::Help),
     ("⏻", "Quit", "q", Action::Quit),
@@ -257,7 +273,14 @@ impl Action {
         match self {
             Self::Form(FormKind::Init) | Self::Join => Some(false),
             Self::Form(_) | Self::SetupUfw | Self::SetupNm => Some(true),
-            Self::Status | Self::Doctor | Self::Refresh | Self::Help | Self::Quit => None,
+            Self::Status
+            | Self::Doctor
+            | Self::UpdateCheck
+            | Self::UpdateApply
+            | Self::UpdateRollback
+            | Self::Refresh
+            | Self::Help
+            | Self::Quit => None,
         }
     }
 }
@@ -737,6 +760,9 @@ impl App {
             Action::Status => run(&["status"]),
             Action::SetupUfw => run(&["setup", "--ufw"]),
             Action::SetupNm => run(&["setup", "--nm"]),
+            Action::UpdateCheck => run(&["update", "check"]),
+            Action::UpdateApply => run(&["update", "apply"]),
+            Action::UpdateRollback => run(&["update", "rollback"]),
             Action::Doctor => {
                 self.tab = Tab::Doctor;
                 self.checks = Checks::Running;

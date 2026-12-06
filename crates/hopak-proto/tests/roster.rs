@@ -1247,7 +1247,7 @@ fn a_wireguard_key_stands_once_among_spokes_and_invites() {
 
 #[test]
 fn a_role_bit_that_names_no_role_is_refused() {
-    for bits in [16, 17, 0x8000_0000] {
+    for bits in [64, 65, 0x8000_0000] {
         let rule = Rule::Value {
             field: "roles",
             error: ValueError::Roles { got: bits },
@@ -2143,6 +2143,7 @@ fn roster_from(prefix_len: u8, authorities: u8, choices: &[Choice]) -> wire::Ros
             } else {
                 String::new()
             },
+            allowed_exits: Vec::new(),
         });
     }
     let gateways: Vec<u32> = (roster.members.iter().filter(|member| member.roles & 4 == 4))
@@ -2460,5 +2461,84 @@ fn a_roster_at_the_size_limit_full_of_valid_entries_is_accepted() -> TestResult 
         model.member_by_name("m1200").map(hopak_proto::Member::node_id),
         Some(node(1200))
     );
+    Ok(())
+}
+
+#[test]
+fn member_allowed_exits_requires_distinct_exit_members() -> TestResult {
+    // Valid: member 3 (`edge`) references member 2 (`exit`).
+    let mut roster = base_roster();
+    roster.members[1].roles |= Roles::EXIT.bits();
+    roster.members[2].roles |= Roles::EDGE.bits();
+    roster.members[2].allowed_exits = vec![roster.members[1].node_id];
+    let model = validate(&roster)?;
+    let edge = model
+        .member(node(u16::try_from(roster.members[2].node_id).unwrap()))
+        .unwrap();
+    assert!(edge.roles().contains(Roles::EDGE));
+    assert_eq!(
+        edge.allowed_exits(),
+        &[node(u16::try_from(roster.members[1].node_id).unwrap())]
+    );
+
+    // Rejects referencing a member without `Roles::EXIT`.
+    let mut no_role = base_roster();
+    no_role.members[2].allowed_exits = vec![no_role.members[1].node_id];
+    assert!(matches!(
+        validate(&no_role).unwrap_err(),
+        ValidationError::Invalid {
+            rule: Rule::NotAnExit { .. },
+            ..
+        }
+    ));
+
+    // Rejects referencing self.
+    let mut self_exit = base_roster();
+    self_exit.members[1].roles |= Roles::EXIT.bits();
+    self_exit.members[1].allowed_exits = vec![self_exit.members[1].node_id];
+    assert!(matches!(
+        validate(&self_exit).unwrap_err(),
+        ValidationError::Invalid {
+            rule: Rule::SelfExit { .. },
+            ..
+        }
+    ));
+
+    // Rejects duplicates.
+    let mut dup = base_roster();
+    dup.members[1].roles |= Roles::EXIT.bits();
+    dup.members[2].allowed_exits = vec![dup.members[1].node_id, dup.members[1].node_id];
+    assert!(matches!(
+        validate(&dup).unwrap_err(),
+        ValidationError::Invalid {
+            rule: Rule::DuplicateExit { item: 1, first: 0 },
+            ..
+        }
+    ));
+
+    // Rejects unknown node id.
+    let mut unknown = base_roster();
+    unknown.members[2].allowed_exits = vec![200];
+    assert!(matches!(
+        validate(&unknown).unwrap_err(),
+        ValidationError::Invalid {
+            rule: Rule::UnknownExit { .. },
+            ..
+        }
+    ));
+
+    // Rejects more than MAX_ALLOWED_EXITS.
+    let mut too_many = base_roster();
+    too_many.members[2].allowed_exits = (10..30).collect();
+    assert!(matches!(
+        validate(&too_many).unwrap_err(),
+        ValidationError::Invalid {
+            rule: Rule::TooMany {
+                field: "allowed_exits",
+                ..
+            },
+            ..
+        }
+    ));
     Ok(())
 }

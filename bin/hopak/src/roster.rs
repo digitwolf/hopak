@@ -75,6 +75,7 @@ pub fn init_roster(
             static_endpoints: Vec::new(),
             min_record_seq: 0,
             spoke_endpoint: spoke_endpoint.to_string(),
+            allowed_exits: Vec::new(),
         }],
         spokes: Vec::new(),
         invites: Vec::new(),
@@ -101,6 +102,7 @@ impl Base {
                 rosters: update.roster_path,
                 records: update.records,
                 freshness: update.freshness,
+                crls: update.crls,
             },
         );
         let Some(roster) = state.roster().map(|roster| roster.object().clone()) else {
@@ -289,6 +291,7 @@ pub fn confirm_invite(
         static_endpoints: Vec::new(),
         min_record_seq: 0,
         spoke_endpoint: String::new(),
+        allowed_exits: Vec::new(),
     });
     Ok(invite.name)
 }
@@ -355,6 +358,8 @@ pub struct MemberEdits {
     pub static_endpoints: Option<Vec<Endpoint>>,
     /// Set `spoke_endpoint` when `Some`.
     pub spoke_endpoint: Option<Endpoint>,
+    /// Replace `allowed_exits` when `Some` (empty clears all authorized Hopak exits).
+    pub allowed_exits: Option<Vec<NodeId>>,
 }
 
 /// What [`edit_member`] changed on a member's entry.
@@ -368,6 +373,8 @@ pub struct MemberDiff {
     pub static_endpoints: Option<(Vec<String>, Vec<String>)>,
     /// `(before, after)` if spoke endpoint changed.
     pub spoke_endpoint: Option<(String, String)>,
+    /// `(before, after)` if `allowed_exits` changed.
+    pub allowed_exits: Option<(Vec<u32>, Vec<u32>)>,
 }
 
 impl MemberDiff {
@@ -377,6 +384,7 @@ impl MemberDiff {
             && self.tags.is_none()
             && self.static_endpoints.is_none()
             && self.spoke_endpoint.is_none()
+            && self.allowed_exits.is_none()
     }
 }
 
@@ -450,11 +458,28 @@ pub fn edit_member(
     let spoke_diff = (new_spoke != old_spoke).then_some((old_spoke, new_spoke.clone()));
     member.spoke_endpoint = new_spoke;
 
+    let exits_diff = if let Some(exits) = &edits.allowed_exits {
+        let old_exits = member.allowed_exits.clone();
+        let mut new_exits = Vec::with_capacity(exits.len());
+        for &exit_id in exits {
+            let raw = u32::from(exit_id);
+            if !new_exits.contains(&raw) {
+                new_exits.push(raw);
+            }
+        }
+        let changed = (new_exits != old_exits).then_some((old_exits, new_exits.clone()));
+        member.allowed_exits = new_exits;
+        changed
+    } else {
+        None
+    };
+
     Ok(MemberDiff {
         roles: roles_diff,
         tags: tags_diff,
         static_endpoints: static_diff,
         spoke_endpoint: spoke_diff,
+        allowed_exits: exits_diff,
     })
 }
 
@@ -836,6 +861,7 @@ mod tests {
                 rm_tags: Vec::new(),
                 static_endpoints: Some(vec![ep1.clone(), ep2.clone()]),
                 spoke_endpoint: None,
+                allowed_exits: None,
             },
         )
         .unwrap();

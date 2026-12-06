@@ -50,17 +50,20 @@ pub enum StoreOp {
     Enrol,
     /// Periodic or post-roster redemption `sweep`.
     Sweep,
+    /// `submit_crl`.
+    Crl,
 }
 
 impl StoreOp {
     /// Every store operation kind, in stable exposition order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Roster,
         Self::Record,
         Self::Freshness,
         Self::Init,
         Self::Enrol,
         Self::Sweep,
+        Self::Crl,
     ];
 
     /// Prometheus `op` label value.
@@ -72,6 +75,7 @@ impl StoreOp {
             Self::Init => "init",
             Self::Enrol => "enrol",
             Self::Sweep => "sweep",
+            Self::Crl => "crl",
         }
     }
 
@@ -83,6 +87,7 @@ impl StoreOp {
             Self::Init => 3,
             Self::Enrol => 4,
             Self::Sweep => 5,
+            Self::Crl => 6,
         }
     }
 }
@@ -145,16 +150,19 @@ pub enum RejectedKind {
     Enrolment,
     /// Forged or unverified rows found in the SQLite database during rebuilds.
     ForgedRow,
+    /// Rejected mesh CRLs.
+    Crl,
 }
 
 impl RejectedKind {
     /// Every rejected kind, in stable exposition order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Roster,
         Self::Record,
         Self::Freshness,
         Self::Enrolment,
         Self::ForgedRow,
+        Self::Crl,
     ];
 
     /// Prometheus `kind` label value.
@@ -165,6 +173,7 @@ impl RejectedKind {
             Self::Freshness => "freshness",
             Self::Enrolment => "enrolment",
             Self::ForgedRow => "forged_row",
+            Self::Crl => "crl",
         }
     }
 
@@ -175,6 +184,7 @@ impl RejectedKind {
             Self::Freshness => 2,
             Self::Enrolment => 3,
             Self::ForgedRow => 4,
+            Self::Crl => 5,
         }
     }
 }
@@ -384,6 +394,7 @@ impl CoordMetrics {
         self.set_rejected(RejectedKind::Freshness, rejected.freshness);
         self.set_rejected(RejectedKind::Enrolment, rejected.enrolments);
         self.set_rejected(RejectedKind::ForgedRow, store.forged_rows());
+        self.set_rejected(RejectedKind::Crl, rejected.crls);
     }
 
     /// Sets a rejected counter directly (monotonically raising it to `value`).

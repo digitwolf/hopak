@@ -32,7 +32,11 @@ pub mod tun;
 mod verify;
 
 pub use backend::QuinnBackend;
-pub use certs::{NodeCertBundle, OwnerCaSigner, build_node_cert, derive_participant_spki, peer_uri};
+pub use certs::{
+    CERT_MAX_LIFETIME_SECS, CERT_ROTATION_SECS, MIN_CERT_LIFETIME_SECS, NodeCertBundle, OwnerCaSigner,
+    RevokedCertEntry, SignedQuicCrl, build_node_cert, derive_participant_spki, extract_cert_serial, peer_uri,
+    verify_owner_ca_chain_with_crls,
+};
 pub use congestion::UnconstrainedTunnelConfig;
 pub use defense::{
     DEFAULT_DEFENSE_CHANNEL_CAPACITY, DEFAULT_FAST_DROP_CAP, DefenseTelemetry, DefenseTelemetryReceiver,
@@ -41,8 +45,10 @@ pub use defense::{
 pub use error::{BoxError, QuinnError};
 pub use mux::WIRE_HEADER_LEN;
 pub use settings::{
-    BackendKind, CaSecretSeed, CertMode, CongestionKind, DEFAULT_QUIC_PORT, OwnerCaMaterial, PqKem, PqSig,
-    QuicSpkiCommit, QuinnSettings, SECRET_LEN, SupportedProtocols,
+    BackendKind, CaSecretSeed, CertMode, CongestionKind, DEFAULT_QUIC_PORT, DEFAULT_TCP_FAILOVER_TIMEOUT,
+    DEFAULT_TCP_FALLBACK_PORT, DEFAULT_TCP_FALLBACK_SNI, DEFAULT_UDP_RECOVERY_PROBE_INTERVAL,
+    OwnerCaMaterial, PeerCarrier, PqKem, PqSig, QuicSpkiCommit, QuinnSettings, SECRET_LEN,
+    SupportedProtocols, TcpFallbackMode, TcpFallbackSettings, TcpFallbackStats,
 };
 pub use tun::{
     Framing, GroCoalescer, PacketTap, TunOpener, VIRTIO_NET_HDR_LEN, VirtioNetHdr, parse_ip_endpoints,

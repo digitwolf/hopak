@@ -783,6 +783,8 @@ async fn node_set(rig: &Rig, name: &str, endpoint: &str, force: bool) -> anyhow:
         rm_tags: Vec::new(),
         static_endpoints: Vec::new(),
         clear_static_endpoints: false,
+        allow_exits: Vec::new(),
+        clear_allowed_exits: false,
         sign,
     };
     let mut stdin = Scripted::piped(Vec::new());
@@ -969,6 +971,8 @@ async fn node_set_refuses_an_endpoint_the_roster_refuses() {
         rm_tags: Vec::new(),
         static_endpoints: Vec::new(),
         clear_static_endpoints: false,
+        allow_exits: Vec::new(),
+        clear_allowed_exits: false,
         sign,
     };
     let mut stdin = Scripted::piped(Vec::new());
@@ -1029,6 +1033,7 @@ async fn node_set_changes_the_spoke_endpoint_of_a_gateway_member_alone() {
             static_endpoints: vec!["198.51.100.20:51821".into()],
             min_record_seq: 0,
             spoke_endpoint: String::new(),
+            allowed_exits: Vec::new(),
         });
         message.members.push(wire::Member {
             node_id: 6,
@@ -1039,6 +1044,7 @@ async fn node_set_changes_the_spoke_endpoint_of_a_gateway_member_alone() {
             static_endpoints: vec!["198.51.100.9:51821".into()],
             min_record_seq: 3,
             spoke_endpoint: String::new(),
+            allowed_exits: Vec::new(),
         });
         let node = NodeId::new(7).unwrap();
         let seed = hopak_trust::InviteSeed::from_bytes(&[0x5E; 32]);

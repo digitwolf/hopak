@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use hopak_core::{BackendKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT};
 use hopak_proto::signed::encode_payload;
-use hopak_proto::{MeshId, NodeId, NodeRecord, RecordSeq, ValidationError, WallTime, wire};
+use hopak_proto::{MeshId, NodeId, NodeRecord, RecordSeq, ValidationError, WallTime, WgPublicKey, wire};
 use hopak_trust::Signed;
 
 use crate::state::NodeKeys;
 
-/// The capability of this version (DESIGN.md section 13.2): 3, a gateway that takes a device prepared on it
-/// (section 9.1, shape 2; decision-log row 162), which also serves the internet exit (2, row 138). An agent
-/// whose record holds another signs a new one ([`needs_new`]).
-pub const CAP: u32 = 3;
+/// The capability of this version (DESIGN.md section 13.2): 4, supporting Home Edge Shield
+/// (`Roles::EXIT` / `Roles::EDGE` and `Member.allowed_exits`, section 5.10, row 166), prepared devices
+/// (3, row 162), and spoke internet exits (2, row 138). An agent whose record holds another signs a new
+/// one ([`needs_new`]).
+pub const CAP: u32 = 4;
 /// How long a record holds: 90 days, the most a record may claim.
 pub const VALIDITY_S: u64 = 90 * 86_400;
 /// How old a record may be before the agent signs a new one: 7 days.
@@ -102,8 +103,40 @@ pub fn sign(
     last: Option<RecordSeq>,
     now: WallTime,
 ) -> Result<Signed<NodeRecord>, ValidationError> {
+    sign_with_lifecycle(
+        keys,
+        mesh,
+        node,
+        ports,
+        local_endpoints,
+        last,
+        now,
+        Some(now),
+        None,
+    )
+}
+
+/// Signs a new record with explicit `key_issued_at` (for 90-day rotation / 360-day expiry tracking)
+/// and optional `next_wg_pub` (for two-phase key rotation).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors NodeRecord's distinct cryptographic and lifecycle fields"
+)]
+pub fn sign_with_lifecycle(
+    keys: &NodeKeys,
+    mesh: MeshId,
+    node: NodeId,
+    ports: Ports,
+    local_endpoints: &[SocketAddr],
+    last: Option<RecordSeq>,
+    now: WallTime,
+    key_issued_at: Option<WallTime>,
+    next_wg_pub: Option<WgPublicKey>,
+) -> Result<Signed<NodeRecord>, ValidationError> {
     let issued_at = now.as_secs();
     let after_last = last.map(|last| last.get().saturating_add(1)).unwrap_or(0);
+    // Clamp key_issued_at <= issued_at so clock skew backward never violates Rule::KeyIssuedAfterRecord.
+    let key_issued = key_issued_at.map(|t| t.as_secs().min(issued_at)).unwrap_or(0);
     let message = wire::NodeRecord {
         mesh_id: mesh.into(),
         node_id: node.into(),
@@ -117,7 +150,8 @@ pub fn sign(
         local_endpoints: local_endpoints.iter().map(ToString::to_string).collect(),
         issued_at,
         not_after: issued_at.saturating_add(VALIDITY_S),
-        next_wg_pub: Vec::new(),
+        next_wg_pub: next_wg_pub.map(Vec::from).unwrap_or_default(),
+        key_issued_at: key_issued,
     };
     let record = NodeRecord::from_payload(encode_payload(&message)?)?;
     Ok(keys.identity.sign(&record))
@@ -152,6 +186,19 @@ pub fn needs_new(
     pace: EndpointPace,
     now: WallTime,
 ) -> bool {
+    needs_new_with_next(held, keys, ports, local_endpoints, pace, now, None)
+}
+
+/// Like [`needs_new`], also checking whether `next_wg_pub` changed or `key_issued_at` is missing.
+pub fn needs_new_with_next(
+    held: Option<&NodeRecord>,
+    keys: &NodeKeys,
+    ports: Ports,
+    local_endpoints: &[SocketAddr],
+    pace: EndpointPace,
+    now: WallTime,
+    next_wg_pub: Option<WgPublicKey>,
+) -> bool {
     let Some(record) = held else {
         return true;
     };
@@ -164,6 +211,7 @@ pub fn needs_new(
         || endpoints_moved
         || record.cap() != CAP
         || record.wg_key() != keys.mesh.public_key()
+        || record.next_wg_key() != next_wg_pub
         || record.wg_port() != ports.wg
         || gateway.map(|gateway| gateway.key()) != Some(keys.gateway.public_key())
         || gateway.map(|gateway| gateway.port()) != Some(ports.gw)
@@ -401,6 +449,7 @@ mod tests {
             issued_at: T0,
             not_after: T0 + VALIDITY_S,
             next_wg_pub: Vec::new(),
+            key_issued_at: T0,
         };
         NodeRecord::from_payload(encode_payload(&message).unwrap()).unwrap()
     }
@@ -409,7 +458,10 @@ mod tests {
     /// endpoints the old record publishes until the scans confirm others (DESIGN.md section 13.2, row 138).
     #[test]
     fn a_record_of_another_capability_is_signed_again_with_this_one_and_its_endpoints_kept() {
-        assert_eq!(CAP, 3, "the capability of a gateway that takes a prepared device");
+        assert_eq!(
+            CAP, 4,
+            "the capability of a node with Edge Shield + prepared devices + exit"
+        );
         let at = WallTime::from(T0 + 1);
         let pace = EndpointPace::Settled {
             seen_for: Duration::ZERO,
@@ -417,7 +469,7 @@ mod tests {
         let ports = Ports::default();
         let lan = endpoints(&["192.0.2.1:51821"]);
         // An older agent's capabilities, and a newer one's after a rollback.
-        for cap in [1, 2, 4] {
+        for cap in [1, 2, 3, 5] {
             let held = record_with_cap(cap, &lan);
             assert!(
                 needs_new(Some(&held), &keys(), ports, &lan, pace, at),

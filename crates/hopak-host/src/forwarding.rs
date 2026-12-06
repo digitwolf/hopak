@@ -79,6 +79,10 @@ impl ForwardFlag {
         if netmap.roles().contains(Roles::RELAY) {
             flags.insert(Self::Ipv6(DeviceId::Mesh));
         }
+        if netmap.roles().contains(Roles::EXIT) {
+            flags.insert(Self::Ipv4(DeviceId::Mesh));
+            flags.insert(Self::Ipv6(DeviceId::Mesh));
+        }
         flags.into_iter().collect()
     }
 

@@ -638,6 +638,7 @@ async fn gateways_of_every_kind(rig: &Rig) -> WgPublicKey {
                 identity_pub: identity(u8::try_from(node).unwrap()).public_key().to_wire(),
                 roles: roles.bits(),
                 spoke_endpoint: endpoint.into(),
+                allowed_exits: Vec::new(),
                 ..wire::Member::default()
             });
         }

@@ -118,6 +118,7 @@ impl Hub {
             rosters: vec![authority().sign(roster).into_wire()],
             records: vec![identity().sign(&common::record()).into_wire()],
             freshness: Vec::new(),
+            crls: Vec::new(),
         };
         cache::write(&state, &cache::encode(&batch).unwrap()).unwrap();
         let files = AgentFiles::load(state).unwrap();

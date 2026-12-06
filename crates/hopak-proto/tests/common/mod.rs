@@ -103,6 +103,7 @@ fn member() -> impl Strategy<Value = wire::Member> {
                     static_endpoints,
                     min_record_seq,
                     spoke_endpoint,
+                    allowed_exits: Vec::new(),
                 }
             },
         )
@@ -201,10 +202,11 @@ pub(crate) fn roster() -> impl Strategy<Value = wire::Roster> {
 /// A `NodeRecord` with arbitrary fields.
 pub(crate) fn node_record() -> impl Strategy<Value = wire::NodeRecord> {
     let keys = (bytes(40), bytes(40), bytes(40), bytes(40));
-    let numbers = (any::<[u32; 5]>(), any::<[u64; 3]>());
+    let numbers = (any::<[u32; 5]>(), any::<[u64; 4]>());
     (keys, numbers, texts(8)).prop_map(|(keys, numbers, local_endpoints)| {
         let (mesh_id, wg_pub, gw_pub, next_wg_pub) = keys;
-        let ([node_id, wg_port, gw_port, cap, features], [seq, issued_at, not_after]) = numbers;
+        let ([node_id, wg_port, gw_port, cap, features], [seq, issued_at, not_after, key_issued_at]) =
+            numbers;
         wire::NodeRecord {
             mesh_id,
             node_id,
@@ -219,6 +221,7 @@ pub(crate) fn node_record() -> impl Strategy<Value = wire::NodeRecord> {
             issued_at,
             not_after,
             next_wg_pub,
+            key_issued_at,
         }
     })
 }
@@ -306,13 +309,14 @@ pub(crate) fn token() -> impl Strategy<Value = wire::Token> {
 
 fn heads() -> impl Strategy<Value = wire::Heads> {
     let record = (any::<u32>(), any::<u64>()).prop_map(|(node_id, seq)| wire::RecordHead { node_id, seq });
-    (any::<u64>(), bytes(40), vec(record, 0..5)).prop_map(|(roster_serial, roster_hash, record_seqs)| {
-        wire::Heads {
+    (any::<u64>(), bytes(40), vec(record, 0..5), any::<u64>()).prop_map(
+        |(roster_serial, roster_hash, record_seqs, crl_number)| wire::Heads {
             roster_serial,
             roster_hash,
             record_seqs,
-        }
-    })
+            crl_number,
+        },
+    )
 }
 
 fn update() -> impl Strategy<Value = wire::Update> {
@@ -321,15 +325,17 @@ fn update() -> impl Strategy<Value = wire::Update> {
         vec(signed(60), 0..3),
         vec(signed(60), 0..4),
         vec(signed(60), 0..3),
+        vec(signed(60), 0..2),
     );
     (lists, proptest::option::of(presence), any::<u64>()).prop_map(|(lists, presence, server_time)| {
-        let (roster_path, records, freshness) = lists;
+        let (roster_path, records, freshness, crls) = lists;
         wire::Update {
             roster_path,
             records,
             freshness,
             presence,
             server_time,
+            crls,
         }
     })
 }
@@ -523,6 +529,7 @@ pub(crate) fn base_roster() -> wire::Roster {
                 static_endpoints: vec!["vps.example.net:51821".into(), "203.0.113.7:51821".into()],
                 min_record_seq: 0,
                 spoke_endpoint: "vps.example.net:51820".into(),
+                allowed_exits: Vec::new(),
             },
             wire::Member {
                 node_id: 1,
@@ -533,6 +540,7 @@ pub(crate) fn base_roster() -> wire::Roster {
                 static_endpoints: vec!["home.example.net:51821".into()],
                 min_record_seq: 1_799_000_000,
                 spoke_endpoint: "home.example.net:51820".into(),
+                allowed_exits: Vec::new(),
             },
             wire::Member {
                 node_id: 3,
@@ -611,6 +619,7 @@ pub(crate) fn base_record() -> wire::NodeRecord {
         issued_at: 1_800_000_000,
         not_after: 1_807_776_000,
         next_wg_pub: vec![0x53; 32],
+        key_issued_at: 0,
     }
 }
 

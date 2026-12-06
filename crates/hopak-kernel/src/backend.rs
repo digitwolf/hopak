@@ -29,6 +29,7 @@ const DUMP_ATTEMPTS: u32 = 3;
 /// It needs a Tokio runtime with I/O and time enabled; [`KernelBackend::open`] must be called on it.
 pub struct KernelBackend {
     device: DeviceId,
+    ifname: &'static str,
     genl: Genl,
     /// How allowed addresses are removed. It starts with `WGALLOWEDIP_F_REMOVE_ME` and falls back to the
     /// replace flag, for the life of the value, the first time the kernel refuses the flag.
@@ -39,6 +40,7 @@ impl fmt::Debug for KernelBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KernelBackend")
             .field("device", &self.device)
+            .field("ifname", &self.ifname)
             .field("removal", &self.removal)
             .finish_non_exhaustive()
     }
@@ -56,12 +58,28 @@ impl KernelBackend {
     /// [`KernelError::NoRuntime`] outside a Tokio runtime, and [`KernelError::Socket`] when no netlink socket
     /// can be opened.
     pub fn open(device: DeviceId) -> Result<Self, KernelError> {
+        Self::open_named(device, device.interface())
+    }
+
+    /// Opens an isolated kernel WireGuard backend for the Edge Shield third-party VPN provider interface
+    /// (`hpk-ext0`, `DESIGN.md` section 5.10). Uses the exact same zeroizing netlink path as `hpk0` while
+    /// keeping third-party keys strictly separated from Hopak mesh/gateway interfaces.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_external() -> Result<Self, KernelError> {
+        Self::open_named(DeviceId::Mesh, hopak_core::edge::EXT_EXIT_INTERFACE)
+    }
+
+    fn open_named(device: DeviceId, ifname: &'static str) -> Result<Self, KernelError> {
         // Registering a socket outside a runtime panics inside Tokio; refuse instead.
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(KernelError::NoRuntime);
         }
         Ok(Self {
             device,
+            ifname,
             genl: Genl::open()?,
             removal: Removal::RemoveMe,
         })
@@ -88,7 +106,7 @@ impl KernelBackend {
     }
 
     fn ifname(&self) -> &'static str {
-        self.device.interface()
+        self.ifname
     }
 
     /// Creates the link if it is absent, sets its key and port, and its MTU (DESIGN.md section 5.2).

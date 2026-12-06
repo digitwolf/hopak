@@ -6,9 +6,9 @@
 
 use std::fmt;
 
-use hopak_proto::{KeyId, NodeId, RecordSeq, RosterHash, Serial, WallTime, WgPublicKey};
+use hopak_proto::{CrlNumber, KeyId, NodeId, RecordSeq, RosterHash, Serial, WallTime, WgPublicKey};
 
-use crate::error::{FreshnessRejection, RecordRejection, RosterRejection};
+use crate::error::{CrlRejection, FreshnessRejection, RecordRejection, RosterRejection};
 
 /// What [`TrustState::apply_roster`](crate::TrustState::apply_roster) returns.
 pub type RosterOutcome = Result<Applied<RosterChange>, RosterRejection>;
@@ -16,6 +16,8 @@ pub type RosterOutcome = Result<Applied<RosterChange>, RosterRejection>;
 pub type RecordOutcome = Result<Applied<RecordChange>, RecordRejection>;
 /// What [`TrustState::apply_freshness`](crate::TrustState::apply_freshness) returns.
 pub type FreshnessOutcome = Result<Applied<FreshnessChange>, FreshnessRejection>;
+/// What [`TrustState::apply_crl`](crate::TrustState::apply_crl) returns.
+pub type CrlOutcome = Result<Applied<CrlChange>, CrlRejection>;
 
 /// The result of applying an object that was not refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +168,17 @@ pub struct FreshnessChange {
     pub replaced: Option<WallTime>,
 }
 
+/// What an applied mesh CRL changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrlChange {
+    /// The sequence number of the CRL now held.
+    pub number: CrlNumber,
+    /// The sequence number of the CRL it replaced, or `None` if no CRL was held before.
+    pub replaced: Option<CrlNumber>,
+    /// Number of revocation entries in the newly applied CRL.
+    pub entries: usize,
+}
+
 /// What holds a WireGuard public key, so that no node record of another node may claim it (DESIGN.md
 /// section 3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +245,21 @@ pub enum Alarm {
         /// The capability the roster asks for.
         min_cap: u32,
     },
+    /// Two different CRLs were signed with the same sequence number.
+    CrlConflict {
+        /// The conflicting CRL sequence number.
+        number: CrlNumber,
+    },
+    /// A member's WireGuard mesh key has reached the 90-day soft-rotation threshold and is in its grace
+    /// window before mandatory expiration at 360 days.
+    KeyRotationDue {
+        /// The member whose key is due for rotation.
+        node: NodeId,
+        /// When the key was originally created/activated.
+        key_issued_at: WallTime,
+        /// Mandatory hard expiration deadline (`key_issued_at + 360 days`).
+        expires_at: WallTime,
+    },
 }
 
 impl fmt::Display for Alarm {
@@ -264,6 +292,19 @@ impl fmt::Display for Alarm {
             Self::UpgradeRequired { node, cap, min_cap } => write!(
                 f,
                 "upgrade required: node {node} states capability {cap} and the roster asks for {min_cap}"
+            ),
+            Self::CrlConflict { number } => write!(
+                f,
+                "CRL conflict: two different revocation lists share CRL number {number}"
+            ),
+            Self::KeyRotationDue {
+                node,
+                key_issued_at,
+                expires_at,
+            } => write!(
+                f,
+                "key rotation due: node {node} key issued at {key_issued_at} reaches mandatory expiration at \
+                 {expires_at}"
             ),
         }
     }

@@ -39,6 +39,8 @@ message Envelope {
     // The listening socket of the control stream, from the agent on the coordinator host, on the
     // coordinator's agent socket only.
     ControlListener control_listener = 14;
+    // An authority-signed mesh CRL from an admin tool or member.
+    SubmitCrl submit_crl = 15;
   }
 }
 
@@ -50,6 +52,8 @@ message Heads {
   bytes roster_hash = 2;
   // The newest record the sender holds for each node.
   repeated RecordHead record_seqs = 3;
+  // The highest CRL number the sender holds; 0 when it holds no CRL.
+  uint64 crl_number = 4;
 }
 
 // Names one node record.
@@ -104,6 +108,8 @@ message Update {
   Presence presence = 4;
   // From the coordinator only: its wall clock; 0 otherwise.
   uint64 server_time = 5;
+  // Authority-signed mesh CRLs (`Signed` of kind 6).
+  repeated Signed crls = 6;
 }
 
 // Which nodes have a live control stream.
@@ -132,6 +138,12 @@ message SubmitRoster {
   Signed roster = 1;
 }
 
+// A signed mesh revocation list (CRL) from an admin tool or member.
+message SubmitCrl {
+  // The `RevocationList`, signed by an authority.
+  Signed crl = 1;
+}
+
 // The named object is stored.
 message Ack {
   // The object.
@@ -140,6 +152,8 @@ message Ack {
     uint64 roster_serial = 1;
     // The stored node record.
     RecordHead record = 2;
+    // The number of the stored revocation list (CRL).
+    uint64 crl_number = 3;
   }
 }
 

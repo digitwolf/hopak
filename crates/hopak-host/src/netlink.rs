@@ -27,12 +27,17 @@ use crate::doctor::{UfwStatus, resolve_notrack_ports};
 use crate::error::{EACCES, EEXIST, ENODEV, EPERM, HostError, NetlinkError, NftError, Step};
 use crate::filter::{FilterScript, public_v4_prefixes};
 use crate::filter_defense::defense_teardown_script;
+use crate::filter_edge::{EdgeFilterScript, edge_teardown_script};
 use crate::forwarding::{FlagChange, Forwarding};
 use crate::monitor::read_local_net;
 use crate::nft::Nft;
 use crate::nft_batch::{DEFAULT_TABLE_NAME, chain_exists};
 use crate::pin::{PinError, PinHandle};
 use crate::plan::{self, InterfaceAddress, RouteSpec};
+use crate::policy_route::{
+    EdgeRouteTarget, apply_edge_policy_routes, configure_ext_link_addrs, delete_link_by_name,
+    teardown_edge_policy_routes,
+};
 use crate::probe::{Proc, read_ufw_status};
 use crate::state::HostState;
 use crate::uplink::{EXIT_TABLE, IfName, UplinkChange, Uplinks, exit_table_text};
@@ -1099,6 +1104,81 @@ impl LinuxHost {
             .collect();
         let lead = self.default_route_links().await?;
         Ok(lead_first(found, &lead))
+    }
+
+    /// Applies `table inet hopak-edge` atomically, falling back to `script.without_nflog()` if the kernel
+    /// lacks `nfnetlink_log`. Returns `Ok(true)` when `nflog` group `89` rules were accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NftError`] if both the full and no-nflog transactions fail.
+    pub async fn apply_edge_table(&self, script: &EdgeFilterScript) -> Result<bool, NftError> {
+        match self.nft.load(script.as_str()).await {
+            Ok(()) => Ok(true),
+            Err(first) => {
+                let stripped = script.without_nflog();
+                if stripped.as_str() == script.as_str() {
+                    return Err(first);
+                }
+                self.nft.load(stripped.as_str()).await?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Removes `table inet hopak-edge` cleanly via an atomic `nft -f -` transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NftError`] if `nft` fails.
+    pub async fn teardown_edge_table(&self) -> Result<(), NftError> {
+        let script = edge_teardown_script();
+        self.nft.load(&script).await
+    }
+
+    /// Reconciles Edge Shield policy routing rules (`1000/1050/1100/1110`) and `table 87` routes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if netlink reconciliation fails.
+    pub async fn apply_edge_policy_routes(
+        &self,
+        lan_if: IfName,
+        target: &EdgeRouteTarget,
+    ) -> Result<(), HostError> {
+        apply_edge_policy_routes(&self.handle, lan_if, target).await
+    }
+
+    /// Removes all Edge Shield policy routing rules and `table 87` routes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if netlink teardown fails.
+    pub async fn teardown_edge_policy_routes(&self) -> Result<(), HostError> {
+        teardown_edge_policy_routes(&self.handle).await
+    }
+
+    /// Brings up and assigns provider addresses on the isolated external exit interface (`hpk-ext0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if netlink address/link setup fails.
+    pub async fn configure_ext_link(
+        &self,
+        ifname: &str,
+        v4: Ipv4Addr,
+        v6: Option<Ipv6Addr>,
+    ) -> Result<(), HostError> {
+        configure_ext_link_addrs(&self.handle, ifname, v4, v6).await
+    }
+
+    /// Deletes an isolated external exit interface (e.g., `hpk-ext0`) if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if deleting an existing link fails.
+    pub async fn delete_ext_link(&self, ifname: &str) -> Result<(), HostError> {
+        delete_link_by_name(&self.handle, ifname).await
     }
 
     /// The interfaces the main table's default route leaves by: those of the IPv4 default routes with the

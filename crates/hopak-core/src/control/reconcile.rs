@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hopak_proto::frame::{self, MAX_FRAME_LEN, MAX_UPDATE_OBJECTS};
 use hopak_proto::wire::{self, Envelope, envelope::Msg};
-use hopak_proto::{FrameError, NodeId, RecordSeq, RosterHash, Serial};
+use hopak_proto::{CrlNumber, FrameError, NodeId, RecordSeq, RosterHash, Serial};
 use hopak_trust::{TrustState, Verified, roster_hash};
 
 /// The most record heads a client's `Hello` carries.
@@ -40,6 +40,7 @@ pub fn heads(state: &TrustState) -> wire::Heads {
             seq: record.object().seq().get(),
         })
         .collect();
+    heads.crl_number = state.crl_number().map(CrlNumber::get).unwrap_or(0);
     heads
 }
 
@@ -50,6 +51,7 @@ pub(crate) fn roster_heads(state: &TrustState) -> wire::Heads {
         roster_serial: state.serial().map(Serial::get).unwrap_or(0),
         roster_hash: state.hash().map(Vec::from).unwrap_or_default(),
         record_seqs: Vec::new(),
+        crl_number: 0,
     }
 }
 
@@ -67,6 +69,8 @@ pub(crate) struct PeerHeld {
     rosters: BTreeSet<RosterHash>,
     /// The newest record the other end holds of each node.
     records: BTreeMap<NodeId, RecordSeq>,
+    /// The highest CRL number the other end holds.
+    crl: CrlNumber,
 }
 
 impl PeerHeld {
@@ -79,6 +83,7 @@ impl PeerHeld {
                 floor: Serial::from(0),
                 rosters: BTreeSet::new(),
                 records: BTreeMap::new(),
+                crl: CrlNumber::from(0),
             };
         };
         let mut records = BTreeMap::new();
@@ -98,6 +103,7 @@ impl PeerHeld {
                 .into_iter()
                 .collect(),
             records,
+            crl: CrlNumber::from(heads.crl_number),
         }
     }
 
@@ -147,6 +153,13 @@ impl PeerHeld {
                 push_unless_sent(&mut lacking.records, record, from_peer);
             }
         }
+        if let Some(crl) = state.crl() {
+            let number = crl.object().crl_number();
+            if number > self.crl {
+                self.crl = number;
+                push_unless_sent(&mut lacking.crls, crl, from_peer);
+            }
+        }
         lacking
     }
 }
@@ -170,18 +183,28 @@ pub(crate) struct Lacking {
     rosters: Vec<wire::Signed>,
     /// Records, in the order of their node ids: other nodes' records, and a sync server's own.
     records: Vec<wire::Signed>,
+    /// Authority-signed mesh CRLs.
+    crls: Vec<wire::Signed>,
     /// The client's own record, for `PublishRecord`.
     own: Option<wire::Signed>,
+}
+
+/// Which list of `Update` a queued signed object belongs to.
+#[derive(Clone, Copy)]
+enum UpdateSlot {
+    Roster,
+    Record,
+    Crl,
 }
 
 impl Lacking {
     /// Whether there is nothing to send.
     pub(crate) fn is_empty(&self) -> bool {
-        self.rosters.is_empty() && self.records.is_empty() && self.own.is_none()
+        self.rosters.is_empty() && self.records.is_empty() && self.crls.is_empty() && self.own.is_none()
     }
 
     /// Appends the frames that carry it to `out`: as many `Update` frames as the limits of a frame need,
-    /// rosters first in their order and then records, and then the client's own record as
+    /// rosters first in their order, then records, then CRLs, and then the client's own record as
     /// `PublishRecord`. With `at_least_one`, an `Update` goes out even when no object does: a server's first
     /// answer to a `Hello` (decision-log row 102). Returns how many `Update` frames it wrote.
     ///
@@ -192,19 +215,20 @@ impl Lacking {
         let mut frames = 0_u64;
         let mut update = wire::Update::default();
         let (mut objects, mut len) = (0_usize, 0_usize);
-        let rosters = self.rosters.into_iter().map(|signed| (true, signed));
-        let records = self.records.into_iter().map(|signed| (false, signed));
-        for (is_roster, signed) in rosters.chain(records) {
+        let rosters = self.rosters.into_iter().map(|s| (UpdateSlot::Roster, s));
+        let records = self.records.into_iter().map(|s| (UpdateSlot::Record, s));
+        let crls = self.crls.into_iter().map(|s| (UpdateSlot::Crl, s));
+        for (slot, signed) in rosters.chain(records).chain(crls) {
             let cost = element_len(&signed);
             if objects > 0 && (objects == MAX_UPDATE_OBJECTS || len.saturating_add(cost) > MAX_UPDATE_LEN) {
                 frame::encode(&Envelope::from(Msg::Update(std::mem::take(&mut update))), out)?;
                 frames = frames.saturating_add(1);
                 (objects, len) = (0, 0);
             }
-            if is_roster {
-                update.roster_path.push(signed);
-            } else {
-                update.records.push(signed);
+            match slot {
+                UpdateSlot::Roster => update.roster_path.push(signed),
+                UpdateSlot::Record => update.records.push(signed),
+                UpdateSlot::Crl => update.crls.push(signed),
             }
             objects = objects.saturating_add(1);
             len = len.saturating_add(cost);
@@ -318,6 +342,7 @@ mod tests {
             records: (0..=MAX_UPDATE_OBJECTS)
                 .map(|_| signed(10, 8, 64, 2, 1))
                 .collect(),
+            crls: Vec::new(),
             own: None,
         };
         let mut out = Vec::new();

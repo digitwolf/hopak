@@ -5,7 +5,7 @@ use std::ops::BitOr;
 
 use crate::error::ValueError;
 
-/// The roles of a roster member, a bit set: coordinator 1, relay 2, gateway 4, witness 8.
+/// The roles of a roster member, a bit set: coordinator 1, relay 2, gateway 4, witness 8, exit 16, edge 32.
 ///
 /// A value holds known bits only. A number from the wire with any other bit set does not convert: a new
 /// role changes who forwards and who is trusted for what, so a version that does not know it must not guess.
@@ -23,15 +23,23 @@ impl Roles {
     pub const GATEWAY: Self = Self(4);
     /// Signs freshness statements.
     pub const WITNESS: Self = Self(8);
-    /// Every role: the hub of a home-only mesh.
+    /// Serves as an internet exit node for authorized mesh members (DESIGN.md section 5.10, row 166).
+    pub const EXIT: Self = Self(16);
+    /// Acts as a first-hop perimeter edge router for a local LAN (DESIGN.md section 5.10, row 166).
+    pub const EDGE: Self = Self(32);
+    /// All four hub roles: coordinator, relay, gateway and witness (a home-only hub).
     pub const ALL: Self = Self(15);
+    /// Every defined role bit recognized by this version (`coordinator | relay | gateway | witness | exit | edge`).
+    pub const KNOWN: Self = Self(63);
 
     /// Each single role with its name, in bit order.
-    const NAMES: [(Self, &'static str); 4] = [
+    const NAMES: [(Self, &'static str); 6] = [
         (Self::COORDINATOR, "coordinator"),
         (Self::RELAY, "relay"),
         (Self::GATEWAY, "gateway"),
         (Self::WITNESS, "witness"),
+        (Self::EXIT, "exit"),
+        (Self::EDGE, "edge"),
     ];
 
     /// The bits, as they travel on the wire.
@@ -66,7 +74,7 @@ impl TryFrom<u32> for Roles {
 
     /// Converts from the wire form. A bit that names no role is an error.
     fn try_from(wire: u32) -> Result<Self, ValueError> {
-        if wire & !Self::ALL.0 == 0 {
+        if wire & !Self::KNOWN.0 == 0 {
             Ok(Self(wire))
         } else {
             Err(ValueError::Roles { got: wire })

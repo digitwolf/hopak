@@ -128,6 +128,7 @@ fn batch_three() -> Batch {
             record(BOX_B).into_wire(),
         ],
         freshness: Vec::new(),
+        crls: Vec::new(),
     }
 }
 

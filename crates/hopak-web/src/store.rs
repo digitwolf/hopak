@@ -1,0 +1,1329 @@
+//! Durable SQLite store for `hopak-web` PKI state, web login accounts, issued iOS mTLS
+//! certificates, and bounded administration audit logs.
+//!
+//! State lives inside a `0700` directory (default `/var/lib/hopak-web`) with `0600` database
+//! permissions. Web passwords are stored strictly as Argon2id PHC hashes (never plaintext), and
+//! issued client certificate private keys are never written to this database.
+
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD as B64_NO_PAD;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::WebError;
+use crate::perms::PermissionSet;
+use crate::pki::{
+    AdminCa, DEFAULT_CRL_VALIDITY_SECS, IssuedClientCert, ROTATION_CLIENT_CERT_DAYS, RevokedCertEntry,
+    SERVER_ROTATION_SECS, ServerCertBundle, SignedWebCrl, encode_serial_hex, unix_now, verify_leaf_cert,
+};
+
+/// Maximum number of audit entries retained in SQLite so disk usage remains bounded.
+const MAX_AUDIT_ROWS: i64 = 2_000;
+
+/// Minimum length for a web administration password.
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Maximum length for a web administration password (prevents CPU `DoS` in Argon2id).
+pub const MAX_PASSWORD_LEN: usize = 256;
+
+/// Public summary of a web login account (never includes password hashes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebUserRecord {
+    /// Login username.
+    pub username: String,
+    /// Granted permissions.
+    pub permissions: PermissionSet,
+    /// Whether login is disabled.
+    pub disabled: bool,
+    /// Creation timestamp (Unix seconds).
+    pub created_at: u64,
+    /// Last update timestamp (Unix seconds).
+    pub updated_at: u64,
+}
+
+/// Public summary of an issued iOS/client mTLS admin certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCertRecord {
+    /// Hub-assigned certificate identifier (`adm-...`).
+    pub cert_id: String,
+    /// Human-readable device label.
+    pub name: String,
+    /// Optional mesh spoke/device name.
+    pub spoke_name: Option<String>,
+    /// SHA-256 uppercase hex fingerprint of the leaf X.509 DER.
+    pub fingerprint: String,
+    /// Uppercase hexadecimal X.509 certificate serial number (used in RFC 5280 CRLs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_serial_hex: Option<String>,
+    /// Granted permissions enforced on every mTLS request.
+    pub permissions: PermissionSet,
+    /// Issue timestamp (Unix seconds).
+    pub issued_at: u64,
+    /// Expiration timestamp (Unix seconds).
+    pub not_after: u64,
+    /// Revocation timestamp if revoked.
+    pub revoked_at: Option<u64>,
+    /// Last time this certificate authenticated an API request.
+    pub last_seen_at: Option<u64>,
+}
+
+impl ClientCertRecord {
+    /// Returns `true` when this active certificate has reached the 90-day soft rotation threshold.
+    pub const fn is_rotation_due(&self, now_unix: u64) -> bool {
+        self.revoked_at.is_none()
+            && now_unix <= self.not_after
+            && now_unix.saturating_sub(self.issued_at) >= (ROTATION_CLIENT_CERT_DAYS as u64) * 86_400
+    }
+}
+
+/// Durable audit entry describing an administrative action from web or iOS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// Monotonic row ID.
+    pub id: i64,
+    /// Unix timestamp in seconds.
+    pub ts: u64,
+    /// Actor label (`web:<user>` or `cert:<name> (<id>)`).
+    pub actor: String,
+    /// Auth kind (`web-session`, `mtls-cert`, `cli`).
+    pub auth_kind: String,
+    /// Operation name (e.g. `device.add`, `cert.revoke`, `auth.login`).
+    pub action: String,
+    /// Target identifier (device name, cert ID, etc.).
+    pub target: String,
+    /// Outcome (`ok`, `denied`, `error`).
+    pub outcome: String,
+    /// Short bounded detail message.
+    pub detail: String,
+}
+
+/// Thread-safe handle to the `hopak-web` SQLite store.
+///
+/// The inner `std::sync::Mutex<Connection>` is locked only for brief SQLite statements (and heavy
+/// Argon2id hashing runs outside the lock).
+pub struct WebStore {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for WebStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WebStore {
+    /// Opens or initializes `<dir>/web.db` with strict `0700`/`0600` filesystem permissions.
+    pub fn open_dir(dir: &Path) -> Result<Self, WebError> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|source| WebError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        let db_path = dir.join("web.db");
+        let conn = Connection::open(&db_path).map_err(|source| WebError::Store {
+            op: "opening web.db",
+            source,
+        })?;
+        let _ignore = fs::set_permissions(&db_path, Permissions::from_mode(0o600));
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS pki_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 ca_cert_der BLOB NOT NULL,
+                 ca_key_pkcs8 BLOB NOT NULL,
+                 server_cert_der BLOB NOT NULL,
+                 server_key_pkcs8 BLOB NOT NULL,
+                 server_sans_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS web_users (
+                 username TEXT PRIMARY KEY,
+                 password_hash TEXT NOT NULL,
+                 permissions INTEGER NOT NULL,
+                 disabled INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS client_certs (
+                 cert_id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 spoke_name TEXT,
+                 fingerprint TEXT NOT NULL UNIQUE,
+                 cert_serial BLOB,
+                 permissions INTEGER NOT NULL,
+                 issued_at INTEGER NOT NULL,
+                 not_after INTEGER NOT NULL,
+                 revoked_at INTEGER,
+                 last_seen_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS crl_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 crl_number INTEGER NOT NULL,
+                 this_update INTEGER NOT NULL,
+                 next_update INTEGER NOT NULL,
+                 entries_count INTEGER NOT NULL,
+                 crl_der BLOB NOT NULL,
+                 crl_pem TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS audit_log (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ts INTEGER NOT NULL,
+                 actor TEXT NOT NULL,
+                 auth_kind TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 target TEXT NOT NULL,
+                 outcome TEXT NOT NULL,
+                 detail TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_client_certs_fp ON client_certs (fingerprint);",
+        )
+        .map_err(|source| WebError::Store {
+            op: "initializing web.db schema",
+            source,
+        })?;
+        ensure_cert_serial_column(&conn)?;
+        Ok(Self {
+            path: db_path,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Ensures the Hub Admin CA and server TLS certificate exist, automatically rotating the
+    /// server certificate if the requested SANs changed, if it has reached the 90-day soft
+    /// rotation age, or if it fails verification / has expired (360-day hard cutoff).
+    pub fn ensure_pki(&self, desired_sans: &[String]) -> Result<(AdminCa, ServerCertBundle), WebError> {
+        self.ensure_pki_at(desired_sans, unix_now())
+    }
+
+    /// Like [`Self::ensure_pki`], evaluated at an explicit Unix timestamp `now`.
+    pub fn ensure_pki_at(
+        &self,
+        desired_sans: &[String],
+        now: u64,
+    ) -> Result<(AdminCa, ServerCertBundle), WebError> {
+        let existing = self.load_pki()?;
+        if let Some((ca, server)) = existing {
+            let mut want = normalize_sans(desired_sans);
+            let mut have = normalize_sans(&server.sans);
+            want.sort();
+            have.sort();
+            let rotation_due = now.saturating_sub(server.issued_at) >= SERVER_ROTATION_SECS;
+            let still_valid = verify_leaf_cert(
+                &server.cert_der,
+                &ca.cert_der,
+                webpki::KeyUsage::server_auth(),
+                now,
+            )
+            .is_ok();
+            if want == have && !rotation_due && still_valid {
+                return Ok((ca, server));
+            }
+            let refreshed = ca.issue_server_cert(desired_sans, now)?;
+            self.save_pki(&ca, &refreshed, now)?;
+            return Ok((ca, refreshed));
+        }
+        let ca = AdminCa::generate(now)?;
+        let server = ca.issue_server_cert(desired_sans, now)?;
+        self.save_pki(&ca, &server, now)?;
+        Ok((ca, server))
+    }
+
+    /// Loads the persisted Hub Admin CA and server certificate, if initialized.
+    pub fn load_pki(&self) -> Result<Option<(AdminCa, ServerCertBundle)>, WebError> {
+        let guard = self.lock_conn()?;
+        let row = guard
+            .query_row(
+                "SELECT ca_cert_der, ca_key_pkcs8, server_cert_der, server_key_pkcs8,
+                        server_sans_json, updated_at
+                 FROM pki_state WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|source| WebError::Store {
+                op: "loading PKI state",
+                source,
+            })?;
+        let Some((ca_cert, ca_key, srv_cert, srv_key, sans_json, updated_at)) = row else {
+            return Ok(None);
+        };
+        let ca = AdminCa::from_der(ca_cert, ca_key)?;
+        let sans: Vec<String> = serde_json::from_str(&sans_json).unwrap_or_default();
+        let server = ServerCertBundle {
+            cert_der: srv_cert,
+            key_pkcs8: Zeroizing::new(srv_key),
+            sans,
+            issued_at: i64_to_u64(updated_at),
+        };
+        Ok(Some((ca, server)))
+    }
+
+    fn save_pki(&self, ca: &AdminCa, server: &ServerCertBundle, now: u64) -> Result<(), WebError> {
+        let sans_json = serde_json::to_string(&server.sans).unwrap_or_else(|_| "[]".to_owned());
+        let guard = self.lock_conn()?;
+        guard
+            .execute(
+                "INSERT INTO pki_state (id, ca_cert_der, ca_key_pkcs8, server_cert_der, server_key_pkcs8,
+                                        server_sans_json, updated_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   ca_cert_der = excluded.ca_cert_der,
+                   ca_key_pkcs8 = excluded.ca_key_pkcs8,
+                   server_cert_der = excluded.server_cert_der,
+                   server_key_pkcs8 = excluded.server_key_pkcs8,
+                   server_sans_json = excluded.server_sans_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    ca.cert_der.as_slice(),
+                    ca.key_pkcs8.as_slice(),
+                    server.cert_der.as_slice(),
+                    server.key_pkcs8.as_slice(),
+                    sans_json,
+                    u64_to_i64(now),
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "saving PKI state",
+                source,
+            })?;
+        Ok(())
+    }
+
+    /// Creates a new web login user with an Argon2id-hashed password.
+    pub fn create_user(
+        &self,
+        username: &str,
+        password: &str,
+        permissions: PermissionSet,
+    ) -> Result<WebUserRecord, WebError> {
+        let name = validate_username(username)?;
+        validate_password(password)?;
+        if permissions.is_empty() {
+            return Err(WebError::InvalidInput {
+                message: "user must have at least one permission".to_owned(),
+            });
+        }
+        let hash = hash_password(password)?;
+        let now = unix_now();
+        let guard = self.lock_conn()?;
+        let exists: bool = guard
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM web_users WHERE username = ?1)",
+                params![name],
+                |row| row.get(0),
+            )
+            .map_err(|source| WebError::Store {
+                op: "checking existing user",
+                source,
+            })?;
+        if exists {
+            return Err(WebError::Conflict {
+                kind: "user",
+                id: name.to_owned(),
+            });
+        }
+        guard
+            .execute(
+                "INSERT INTO web_users
+                    (username, password_hash, permissions, disabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+                params![
+                    name,
+                    hash.as_str(),
+                    i64::from(permissions.bits()),
+                    u64_to_i64(now)
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "creating user",
+                source,
+            })?;
+        Ok(WebUserRecord {
+            username: name.to_owned(),
+            permissions,
+            disabled: false,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Updates a user's password hash.
+    pub fn set_user_password(&self, username: &str, new_password: &str) -> Result<(), WebError> {
+        let name = validate_username(username)?;
+        validate_password(new_password)?;
+        let hash = hash_password(new_password)?;
+        let now = unix_now();
+        let guard = self.lock_conn()?;
+        let changed = guard
+            .execute(
+                "UPDATE web_users SET password_hash = ?1, updated_at = ?2 WHERE username = ?3",
+                params![hash.as_str(), u64_to_i64(now), name],
+            )
+            .map_err(|source| WebError::Store {
+                op: "updating password",
+                source,
+            })?;
+        if changed == 0 {
+            return Err(WebError::NotFound {
+                kind: "user",
+                id: name.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Updates a user's permissions and/or disabled state.
+    pub fn update_user(
+        &self,
+        username: &str,
+        permissions: Option<PermissionSet>,
+        disabled: Option<bool>,
+    ) -> Result<WebUserRecord, WebError> {
+        let name = validate_username(username)?;
+        if let Some(perms) = permissions
+            && perms.is_empty()
+        {
+            return Err(WebError::InvalidInput {
+                message: "user must have at least one permission".to_owned(),
+            });
+        }
+        let now = unix_now();
+        let guard = self.lock_conn()?;
+        let existing = guard
+            .query_row(
+                "SELECT permissions, disabled, created_at FROM web_users WHERE username = ?1",
+                params![name],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|source| WebError::Store {
+                op: "reading user for update",
+                source,
+            })?;
+        let Some((cur_bits, cur_dis, created_at)) = existing else {
+            return Err(WebError::NotFound {
+                kind: "user",
+                id: name.to_owned(),
+            });
+        };
+        let next_perms = match permissions {
+            Some(p) => p,
+            None => PermissionSet::from_bits(u16::try_from(cur_bits).unwrap_or(0))?,
+        };
+        let next_dis = disabled.unwrap_or(cur_dis != 0);
+        guard
+            .execute(
+                "UPDATE web_users SET permissions = ?1, disabled = ?2, updated_at = ?3 WHERE username = ?4",
+                params![
+                    i64::from(next_perms.bits()),
+                    i64::from(next_dis),
+                    u64_to_i64(now),
+                    name
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "updating user",
+                source,
+            })?;
+        Ok(WebUserRecord {
+            username: name.to_owned(),
+            permissions: next_perms,
+            disabled: next_dis,
+            created_at: i64_to_u64(created_at),
+            updated_at: now,
+        })
+    }
+
+    /// Removes a web login account.
+    pub fn delete_user(&self, username: &str) -> Result<(), WebError> {
+        let name = validate_username(username)?;
+        let guard = self.lock_conn()?;
+        let changed = guard
+            .execute("DELETE FROM web_users WHERE username = ?1", params![name])
+            .map_err(|source| WebError::Store {
+                op: "deleting user",
+                source,
+            })?;
+        if changed == 0 {
+            return Err(WebError::NotFound {
+                kind: "user",
+                id: name.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Lists all web login accounts in deterministic username order.
+    pub fn list_users(&self) -> Result<Vec<WebUserRecord>, WebError> {
+        let guard = self.lock_conn()?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT username, permissions, disabled, created_at, updated_at
+                 FROM web_users ORDER BY username ASC",
+            )
+            .map_err(|source| WebError::Store {
+                op: "preparing list_users",
+                source,
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|source| WebError::Store {
+                op: "querying list_users",
+                source,
+            })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (username, bits, disabled, created_at, updated_at) =
+                item.map_err(|source| WebError::Store {
+                    op: "reading user row",
+                    source,
+                })?;
+            let permissions = PermissionSet::from_bits(u16::try_from(bits).unwrap_or(0))?;
+            out.push(WebUserRecord {
+                username,
+                permissions,
+                disabled: disabled != 0,
+                created_at: i64_to_u64(created_at),
+                updated_at: i64_to_u64(updated_at),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Authenticates a web username and password with Argon2id.
+    ///
+    /// Runs Argon2id verification outside the SQLite mutex so concurrent requests never block.
+    pub fn verify_user_login(&self, username: &str, password: &str) -> Result<WebUserRecord, WebError> {
+        if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
+            return Err(WebError::Unauthorized {
+                reason: "invalid username or password",
+            });
+        }
+        let trimmed = username.trim();
+        let row = {
+            let guard = self.lock_conn()?;
+            guard
+                .query_row(
+                    "SELECT username, password_hash, permissions, disabled, created_at, updated_at
+                     FROM web_users WHERE username = ?1",
+                    params![trimmed],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|source| WebError::Store {
+                    op: "loading user for login",
+                    source,
+                })?
+        };
+        let Some((uname, phc, bits, disabled, created_at, updated_at)) = row else {
+            return Err(WebError::Unauthorized {
+                reason: "invalid username or password",
+            });
+        };
+        if disabled != 0 {
+            return Err(WebError::Unauthorized {
+                reason: "account is disabled",
+            });
+        }
+        if !verify_password(password, &phc) {
+            return Err(WebError::Unauthorized {
+                reason: "invalid username or password",
+            });
+        }
+        let permissions = PermissionSet::from_bits(u16::try_from(bits).unwrap_or(0))?;
+        Ok(WebUserRecord {
+            username: uname,
+            permissions,
+            disabled: false,
+            created_at: i64_to_u64(created_at),
+            updated_at: i64_to_u64(updated_at),
+        })
+    }
+
+    /// Records the public metadata of an issued client mTLS certificate (never its private key).
+    pub fn record_client_cert(&self, issued: &IssuedClientCert) -> Result<ClientCertRecord, WebError> {
+        let guard = self.lock_conn()?;
+        guard
+            .execute(
+                "INSERT INTO client_certs
+                    (cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                     not_after, revoked_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
+                params![
+                    issued.cert_id,
+                    issued.name,
+                    issued.spoke_name,
+                    issued.fingerprint,
+                    issued.cert_serial.as_slice(),
+                    i64::from(issued.permissions.bits()),
+                    u64_to_i64(issued.issued_at),
+                    u64_to_i64(issued.not_after),
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "recording client certificate",
+                source,
+            })?;
+        Ok(ClientCertRecord {
+            cert_id: issued.cert_id.clone(),
+            name: issued.name.clone(),
+            spoke_name: issued.spoke_name.clone(),
+            fingerprint: issued.fingerprint.clone(),
+            cert_serial_hex: Some(encode_serial_hex(&issued.cert_serial)),
+            permissions: issued.permissions,
+            issued_at: issued.issued_at,
+            not_after: issued.not_after,
+            revoked_at: None,
+            last_seen_at: None,
+        })
+    }
+
+    /// Looks up a registered client certificate by `cert_id` or `name` (preferring active ones).
+    pub fn get_client_cert(&self, id_or_name: &str) -> Result<Option<ClientCertRecord>, WebError> {
+        let guard = self.lock_conn()?;
+        let row = guard
+            .query_row(
+                "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                        not_after, revoked_at, last_seen_at
+                 FROM client_certs WHERE cert_id = ?1 OR name = ?1
+                 ORDER BY revoked_at IS NOT NULL ASC, issued_at DESC LIMIT 1",
+                params![id_or_name.trim()],
+                row_to_cert_tuple,
+            )
+            .optional()
+            .map_err(|source| WebError::Store {
+                op: "looking up client certificate by id or name",
+                source,
+            })?;
+        row.map(decode_cert_tuple).transpose()
+    }
+
+    /// Looks up a client certificate by its SHA-256 fingerprint, rejecting revoked or expired certs,
+    /// and updates `last_seen_at`.
+    pub fn authenticate_client_cert(
+        &self,
+        fingerprint: &str,
+        now_unix: u64,
+    ) -> Result<ClientCertRecord, WebError> {
+        let guard = self.lock_conn()?;
+        let row = guard
+            .query_row(
+                "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                        not_after, revoked_at, last_seen_at
+                 FROM client_certs WHERE fingerprint = ?1",
+                params![fingerprint],
+                row_to_cert_tuple,
+            )
+            .optional()
+            .map_err(|source| WebError::Store {
+                op: "looking up client certificate",
+                source,
+            })?;
+        let Some(raw) = row else {
+            return Err(WebError::Unauthorized {
+                reason: "client certificate is not registered on this hub",
+            });
+        };
+        let mut rec = decode_cert_tuple(raw)?;
+        if rec.revoked_at.is_some() {
+            return Err(WebError::Unauthorized {
+                reason: "client certificate has been revoked",
+            });
+        }
+        if now_unix > rec.not_after {
+            return Err(WebError::Unauthorized {
+                reason: "client certificate has expired",
+            });
+        }
+        let _ignore = guard.execute(
+            "UPDATE client_certs SET last_seen_at = ?1 WHERE cert_id = ?2",
+            params![u64_to_i64(now_unix), rec.cert_id],
+        );
+        rec.last_seen_at = Some(now_unix);
+        Ok(rec)
+    }
+
+    /// Updates a registered client certificate's granted permissions live (takes effect immediately).
+    pub fn update_client_cert_permissions(
+        &self,
+        id_or_name: &str,
+        permissions: PermissionSet,
+    ) -> Result<ClientCertRecord, WebError> {
+        if permissions.is_empty() {
+            return Err(WebError::InvalidInput {
+                message: "certificate must retain at least one permission; revoke it instead".to_owned(),
+            });
+        }
+        let guard = self.lock_conn()?;
+        let changed = guard
+            .execute(
+                "UPDATE client_certs SET permissions = ?1
+                 WHERE (cert_id = ?2 OR name = ?2) AND revoked_at IS NULL",
+                params![i64::from(permissions.bits()), id_or_name.trim()],
+            )
+            .map_err(|source| WebError::Store {
+                op: "updating client certificate permissions",
+                source,
+            })?;
+        if changed == 0 {
+            return Err(WebError::NotFound {
+                kind: "certificate",
+                id: id_or_name.to_owned(),
+            });
+        }
+        let raw = guard
+            .query_row(
+                "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                        not_after, revoked_at, last_seen_at
+                 FROM client_certs WHERE cert_id = ?1 OR name = ?1 LIMIT 1",
+                params![id_or_name.trim()],
+                row_to_cert_tuple,
+            )
+            .map_err(|source| WebError::Store {
+                op: "reading updated certificate",
+                source,
+            })?;
+        decode_cert_tuple(raw)
+    }
+
+    /// Immediately revokes a client mTLS certificate by `cert_id` or `name`.
+    pub fn revoke_client_cert(&self, id_or_name: &str) -> Result<ClientCertRecord, WebError> {
+        let now = unix_now();
+        let key = id_or_name.trim();
+        let guard = self.lock_conn()?;
+        let existing = guard
+            .query_row(
+                "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                        not_after, revoked_at, last_seen_at
+                 FROM client_certs WHERE cert_id = ?1 OR name = ?1
+                 ORDER BY revoked_at IS NOT NULL ASC, issued_at DESC LIMIT 1",
+                params![key],
+                row_to_cert_tuple,
+            )
+            .optional()
+            .map_err(|source| WebError::Store {
+                op: "finding certificate to revoke",
+                source,
+            })?;
+        let Some(raw) = existing else {
+            return Err(WebError::NotFound {
+                kind: "certificate",
+                id: key.to_owned(),
+            });
+        };
+        let mut rec = decode_cert_tuple(raw)?;
+        if rec.revoked_at.is_none() {
+            guard
+                .execute(
+                    "UPDATE client_certs SET revoked_at = ?1 WHERE cert_id = ?2",
+                    params![u64_to_i64(now), rec.cert_id],
+                )
+                .map_err(|source| WebError::Store {
+                    op: "revoking client certificate",
+                    source,
+                })?;
+            rec.revoked_at = Some(now);
+        }
+        Ok(rec)
+    }
+
+    /// Revokes a client mTLS certificate and immediately signs and persists an updated RFC 5280
+    /// X.509 v2 CRL under `ca`.
+    pub fn revoke_client_cert_and_rebuild_crl(
+        &self,
+        ca: &AdminCa,
+        id_or_name: &str,
+    ) -> Result<(ClientCertRecord, SignedWebCrl), WebError> {
+        let rec = self.revoke_client_cert(id_or_name)?;
+        let crl = self.rebuild_crl(ca, DEFAULT_CRL_VALIDITY_SECS)?;
+        Ok((rec, crl))
+    }
+
+    /// Loads the latest persisted RFC 5280 X.509 v2 CRL, if one has been generated.
+    pub fn load_crl(&self) -> Result<Option<SignedWebCrl>, WebError> {
+        let guard = self.lock_conn()?;
+        let row = guard
+            .query_row(
+                "SELECT crl_number, this_update, next_update, entries_count, crl_der, crl_pem
+                 FROM crl_state WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|source| WebError::Store {
+                op: "loading CRL state",
+                source,
+            })?;
+        Ok(row.map(
+            |(crl_number, this_update, next_update, entries_count, crl_der, crl_pem)| SignedWebCrl {
+                crl_number: i64_to_u64(crl_number),
+                this_update: i64_to_u64(this_update),
+                next_update: i64_to_u64(next_update),
+                entries_count: usize::try_from(entries_count).unwrap_or(0),
+                crl_der,
+                crl_pem,
+            },
+        ))
+    }
+
+    /// Returns a fresh RFC 5280 X.509 v2 CRL, automatically signing a new one if none is persisted
+    /// or if the existing CRL has passed `next_update`.
+    pub fn ensure_crl(&self, ca: &AdminCa) -> Result<SignedWebCrl, WebError> {
+        let now = unix_now();
+        if let Some(existing) = self.load_crl()?
+            && now < existing.next_update
+        {
+            return Ok(existing);
+        }
+        self.rebuild_crl(ca, DEFAULT_CRL_VALIDITY_SECS)
+    }
+
+    /// Re-signs and persists a fresh RFC 5280 X.509 v2 CRL containing every revoked client
+    /// certificate with a stored X.509 serial number, incrementing `cRLNumber` monotonically.
+    pub fn rebuild_crl(&self, ca: &AdminCa, validity_secs: u64) -> Result<SignedWebCrl, WebError> {
+        let now = unix_now();
+        let (next_num, entries) = {
+            let guard = self.lock_conn()?;
+            let current_num = guard
+                .query_row("SELECT crl_number FROM crl_state WHERE id = 1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()
+                .map_err(|source| WebError::Store {
+                    op: "reading current CRL number",
+                    source,
+                })?
+                .map(i64_to_u64)
+                .unwrap_or(0);
+            let mut stmt = guard
+                .prepare(
+                    "SELECT cert_serial, revoked_at FROM client_certs
+                     WHERE revoked_at IS NOT NULL AND cert_serial IS NOT NULL
+                     ORDER BY revoked_at ASC, cert_id ASC",
+                )
+                .map_err(|source| WebError::Store {
+                    op: "preparing revoked serial query",
+                    source,
+                })?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(|source| WebError::Store {
+                    op: "querying revoked serials",
+                    source,
+                })?;
+            let mut entries = Vec::new();
+            for item in rows {
+                let (serial, revoked_at) = item.map_err(|source| WebError::Store {
+                    op: "reading revoked serial row",
+                    source,
+                })?;
+                if !serial.is_empty() {
+                    entries.push(RevokedCertEntry {
+                        serial,
+                        revoked_at: i64_to_u64(revoked_at),
+                        reason: Some(1), // RFC 5280 keyCompromise / explicit revocation
+                    });
+                }
+            }
+            (current_num.saturating_add(1), entries)
+        };
+
+        let crl = ca.issue_crl(next_num, now, validity_secs, &entries)?;
+        let guard = self.lock_conn()?;
+        guard
+            .execute(
+                "INSERT INTO crl_state (id, crl_number, this_update, next_update, entries_count,
+                                        crl_der, crl_pem)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   crl_number = excluded.crl_number,
+                   this_update = excluded.this_update,
+                   next_update = excluded.next_update,
+                   entries_count = excluded.entries_count,
+                   crl_der = excluded.crl_der,
+                   crl_pem = excluded.crl_pem",
+                params![
+                    u64_to_i64(crl.crl_number),
+                    u64_to_i64(crl.this_update),
+                    u64_to_i64(crl.next_update),
+                    i64::try_from(crl.entries_count).unwrap_or(i64::MAX),
+                    crl.crl_der.as_slice(),
+                    crl.crl_pem.as_str(),
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "persisting CRL state",
+                source,
+            })?;
+        Ok(crl)
+    }
+
+    /// Lists all registered client certificates (active first, newest first).
+    pub fn list_client_certs(&self) -> Result<Vec<ClientCertRecord>, WebError> {
+        let guard = self.lock_conn()?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                        not_after, revoked_at, last_seen_at
+                 FROM client_certs
+                 ORDER BY revoked_at IS NOT NULL ASC, issued_at DESC, cert_id ASC",
+            )
+            .map_err(|source| WebError::Store {
+                op: "preparing list_client_certs",
+                source,
+            })?;
+        let rows = stmt
+            .query_map([], row_to_cert_tuple)
+            .map_err(|source| WebError::Store {
+                op: "querying list_client_certs",
+                source,
+            })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let raw = item.map_err(|source| WebError::Store {
+                op: "reading client_certs row",
+                source,
+            })?;
+            out.push(decode_cert_tuple(raw)?);
+        }
+        Ok(out)
+    }
+
+    /// Appends a bounded audit log entry and prunes old entries past the retention cap (2,000 rows).
+    pub fn record_audit(
+        &self,
+        actor: &str,
+        auth_kind: &str,
+        action: &str,
+        target: &str,
+        outcome: &str,
+        detail: &str,
+    ) {
+        let now = unix_now();
+        let detail_bounded: String = detail.chars().take(240).collect();
+        let Ok(guard) = self.lock_conn() else {
+            return;
+        };
+        let _ignore = guard.execute(
+            "INSERT INTO audit_log (ts, actor, auth_kind, action, target, outcome, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                u64_to_i64(now),
+                actor,
+                auth_kind,
+                action,
+                target,
+                outcome,
+                detail_bounded,
+            ],
+        );
+        let _ignore = guard.execute(
+            "DELETE FROM audit_log WHERE id NOT IN (
+                SELECT id FROM audit_log ORDER BY id DESC LIMIT ?1
+             )",
+            params![MAX_AUDIT_ROWS],
+        );
+    }
+
+    /// Returns the most recent `limit` audit log entries (capped at 500).
+    pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>, WebError> {
+        let capped = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+        let guard = self.lock_conn()?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts, actor, auth_kind, action, target, outcome, detail
+                 FROM audit_log ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|source| WebError::Store {
+                op: "preparing list_audit",
+                source,
+            })?;
+        let rows = stmt
+            .query_map(params![capped], |row| {
+                Ok(AuditEntry {
+                    id: row.get(0)?,
+                    ts: i64_to_u64(row.get::<_, i64>(1)?),
+                    actor: row.get(2)?,
+                    auth_kind: row.get(3)?,
+                    action: row.get(4)?,
+                    target: row.get(5)?,
+                    outcome: row.get(6)?,
+                    detail: row.get(7)?,
+                })
+            })
+            .map_err(|source| WebError::Store {
+                op: "querying list_audit",
+                source,
+            })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|source| WebError::Store {
+                op: "reading audit row",
+                source,
+            })?);
+        }
+        Ok(out)
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, WebError> {
+        self.conn.lock().map_err(|_err| WebError::Crypto {
+            what: "acquiring web store lock",
+        })
+    }
+}
+
+type RawCertTuple = (
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<Vec<u8>>,
+    i64,
+    i64,
+    i64,
+    Option<i64>,
+    Option<i64>,
+);
+
+fn row_to_cert_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCertTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn decode_cert_tuple(raw: RawCertTuple) -> Result<ClientCertRecord, WebError> {
+    let (
+        cert_id,
+        name,
+        spoke_name,
+        fingerprint,
+        cert_serial,
+        bits,
+        issued_at,
+        not_after,
+        revoked_at,
+        last_seen_at,
+    ) = raw;
+    let permissions = PermissionSet::from_bits(u16::try_from(bits).unwrap_or(0))?;
+    Ok(ClientCertRecord {
+        cert_id,
+        name,
+        spoke_name,
+        fingerprint,
+        cert_serial_hex: cert_serial.as_deref().map(encode_serial_hex),
+        permissions,
+        issued_at: i64_to_u64(issued_at),
+        not_after: i64_to_u64(not_after),
+        revoked_at: revoked_at.map(i64_to_u64),
+        last_seen_at: last_seen_at.map(i64_to_u64),
+    })
+}
+
+fn ensure_cert_serial_column(conn: &Connection) -> Result<(), WebError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(client_certs)")
+        .map_err(|source| WebError::Store {
+            op: "inspecting client_certs schema",
+            source,
+        })?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|source| WebError::Store {
+            op: "reading client_certs columns",
+            source,
+        })?;
+    for col in cols {
+        if col.map_err(|source| WebError::Store {
+            op: "decoding client_certs column name",
+            source,
+        })? == "cert_serial"
+        {
+            return Ok(());
+        }
+    }
+    conn.execute("ALTER TABLE client_certs ADD COLUMN cert_serial BLOB", [])
+        .map_err(|source| WebError::Store {
+            op: "adding cert_serial column to client_certs",
+            source,
+        })?;
+    Ok(())
+}
+
+fn normalize_sans(sans: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in sans {
+        let t = s.trim();
+        if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+            out.push(t.to_owned());
+        }
+    }
+    for def in ["localhost", "127.0.0.1", "::1"] {
+        if !out.iter().any(|x| x == def) {
+            out.push(def.to_owned());
+        }
+    }
+    out
+}
+
+fn validate_username(username: &str) -> Result<&str, WebError> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(WebError::InvalidInput {
+            message: "username must be 1 to 32 characters".to_owned(),
+        });
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(WebError::InvalidInput {
+            message: "username may contain only letters, digits, '.', '-', and '_'".to_owned(),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_password(password: &str) -> Result<(), WebError> {
+    if password.len() < MIN_PASSWORD_LEN {
+        return Err(WebError::InvalidInput {
+            message: format!("password must be at least {MIN_PASSWORD_LEN} characters"),
+        });
+    }
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(WebError::InvalidInput {
+            message: format!("password must be at most {MAX_PASSWORD_LEN} characters"),
+        });
+    }
+    Ok(())
+}
+
+/// Argon2id parameters: RFC 9106 second option in production (64 MiB, 3 iterations, 1 lane).
+/// In unit tests we use lighter parameters so tests execute quickly while exercising the full path.
+const fn argon2_cost() -> (u32, u32) {
+    #[cfg(test)]
+    {
+        (4_096, 1)
+    }
+    #[cfg(not(test))]
+    {
+        (65_536, 3)
+    }
+}
+
+fn hash_password(password: &str) -> Result<Zeroizing<String>, WebError> {
+    let mut salt_bytes = [0_u8; 16];
+    getrandom::fill(&mut salt_bytes).map_err(|_err| WebError::Crypto {
+        what: "generating Argon2id salt",
+    })?;
+    let (mem_kib, time_cost) = argon2_cost();
+    let params = Params::new(mem_kib, time_cost, 1, Some(32)).map_err(|_err| WebError::Crypto {
+        what: "configuring Argon2id parameters",
+    })?;
+    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut digest = Zeroizing::new([0_u8; 32]);
+    hasher
+        .hash_password_into(password.as_bytes(), &salt_bytes, digest.as_mut_slice())
+        .map_err(|_err| WebError::Crypto {
+            what: "hashing web user password",
+        })?;
+    let salt_b64 = B64_NO_PAD.encode(salt_bytes);
+    let hash_b64 = B64_NO_PAD.encode(digest.as_slice());
+    Ok(Zeroizing::new(format!(
+        "$argon2id$v=19$m={mem_kib},t={time_cost},p=1${salt_b64}${hash_b64}"
+    )))
+}
+
+fn verify_password(password: &str, phc: &str) -> bool {
+    let parts: Vec<&str> = phc.split('$').collect();
+    let [_, "argon2id", "v=19", param_str, salt_b64, hash_b64] = parts.as_slice() else {
+        return false;
+    };
+    let mut mem_kib = None;
+    let mut time_cost = None;
+    let mut lanes = None;
+    for kv in param_str.split(',') {
+        if let Some(v) = kv.strip_prefix("m=") {
+            mem_kib = v.parse::<u32>().ok();
+        } else if let Some(v) = kv.strip_prefix("t=") {
+            time_cost = v.parse::<u32>().ok();
+        } else if let Some(v) = kv.strip_prefix("p=") {
+            lanes = v.parse::<u32>().ok();
+        }
+    }
+    let (Some(m), Some(t), Some(p)) = (mem_kib, time_cost, lanes) else {
+        return false;
+    };
+    let Ok(salt_bytes) = B64_NO_PAD.decode(salt_b64) else {
+        return false;
+    };
+    let Ok(expected) = B64_NO_PAD.decode(hash_b64) else {
+        return false;
+    };
+    if expected.len() != 32 {
+        return false;
+    }
+    let Ok(params) = Params::new(m, t, p, Some(32)) else {
+        return false;
+    };
+    let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut actual = Zeroizing::new([0_u8; 32]);
+    if hasher
+        .hash_password_into(password.as_bytes(), &salt_bytes, actual.as_mut_slice())
+        .is_err()
+    {
+        return false;
+    }
+    // Constant-time equality over the 32-byte digest.
+    let mut diff = 0_u8;
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn u64_to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn i64_to_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn user_crud_and_argon2_login_verification() {
+        let dir = tempdir().unwrap();
+        let store = WebStore::open_dir(dir.path()).unwrap();
+
+        let created = store
+            .create_user("admin", "router-pass-1234", PermissionSet::FULL)
+            .unwrap();
+        assert_eq!(created.username, "admin");
+        let _err = store
+            .create_user("admin", "another-pass", PermissionSet::VIEWER)
+            .unwrap_err();
+
+        let authed = store.verify_user_login("admin", "router-pass-1234").unwrap();
+        assert_eq!(authed.permissions, PermissionSet::FULL);
+        let _err = store.verify_user_login("admin", "wrong-password").unwrap_err();
+
+        store
+            .update_user("admin", Some(PermissionSet::OPERATOR), Some(true))
+            .unwrap();
+        let _err = store.verify_user_login("admin", "router-pass-1234").unwrap_err();
+
+        store.update_user("admin", None, Some(false)).unwrap();
+        store.set_user_password("admin", "new-router-pass-5678").unwrap();
+        let _err = store.verify_user_login("admin", "router-pass-1234").unwrap_err();
+        let authed2 = store.verify_user_login("admin", "new-router-pass-5678").unwrap();
+        assert_eq!(authed2.permissions, PermissionSet::OPERATOR);
+    }
+
+    #[test]
+    fn client_cert_lifecycle_and_immediate_revocation() {
+        let dir = tempdir().unwrap();
+        let store = WebStore::open_dir(dir.path()).unwrap();
+        let (ca, _srv) = store.ensure_pki(&["100.80.7.1".to_owned()]).unwrap();
+        let now = unix_now();
+        let issued = ca
+            .issue_client_cert(
+                "my-iphone",
+                Some("phone-stock"),
+                PermissionSet::parse_spec("read,devices").unwrap(),
+                "https://100.80.7.1:8443",
+                30,
+                now,
+            )
+            .unwrap();
+        store.record_client_cert(&issued).unwrap();
+
+        let authed = store
+            .authenticate_client_cert(&issued.fingerprint, now + 10)
+            .unwrap();
+        assert_eq!(authed.name, "my-iphone");
+        assert_eq!(authed.permissions.to_csv(), "read,devices");
+        assert_eq!(authed.last_seen_at, Some(now + 10));
+
+        // Update permissions live.
+        let updated = store
+            .update_client_cert_permissions(&issued.cert_id, PermissionSet::VIEWER)
+            .unwrap();
+        assert_eq!(updated.permissions, PermissionSet::VIEWER);
+
+        // Revoke immediately blocks authentication.
+        store.revoke_client_cert(&issued.cert_id).unwrap();
+        let _err = store
+            .authenticate_client_cert(&issued.fingerprint, now + 20)
+            .unwrap_err();
+    }
+}

@@ -362,6 +362,9 @@ impl Prepared {
                 Err(SpokeRefusal::Lapsed { .. }) => Stage::Gone(format!(
                     "the entry of {name:?} (node {node}) in roster {serial} has expired already"
                 )),
+                Err(SpokeRefusal::KeyRevoked { .. }) => Stage::Gone(format!(
+                    "the WireGuard key of {name:?} (node {node}) is revoked by the mesh CRL"
+                )),
                 // The entry was just found, so neither of these can be.
                 Err(SpokeRefusal::NoRoster | SpokeRefusal::NotASpoke { .. }) => continue,
             };
@@ -510,6 +513,7 @@ mod tests {
                 .to_wire(),
             roles: roles.bits(),
             spoke_endpoint: endpoint.into(),
+            allowed_exits: Vec::new(),
             ..wire::Member::default()
         }
     }

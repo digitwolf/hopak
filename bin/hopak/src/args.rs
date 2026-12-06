@@ -4,7 +4,7 @@
 //! the passphrase of the authority key is read from the terminal without echo, or, for tests only, from a
 //! file that `--passphrase-file` names.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -112,6 +112,8 @@ pub enum Command {
     Setup(SetupArgs),
     /// Join a mesh with a join token from `hopak admin invite` (as root, on the new node).
     Join(JoinArgs),
+    /// Rotate, stage (`--announce`), or commit (`--commit`) this node's `hpk0` mesh key (90d rotation / 360d max).
+    Rekey(RekeyArgs),
     /// A dashboard on the terminal: this computer, the members and devices, the doctor's checks, and the
     /// admin commands one key away, with tips (as root, like `status`).
     Dash(DashArgs),
@@ -122,6 +124,9 @@ pub enum Command {
     /// Inspect and manage the adaptive UDP port defense firewall (`status`, `bans`, `ban`, `unban`).
     #[command(subcommand)]
     Defense(DefenseCommand),
+    /// Configure, monitor, and manage Home Edge Shield (perimeter firewall, exit failover, ad/malware DNS, threats).
+    #[command(subcommand)]
+    Edge(EdgeCommand),
     /// Change the mesh: everything that is signed with the authority key. Without a command, the
     /// dashboard opens with its menu of these commands.
     Admin(AdminArgs),
@@ -129,6 +134,31 @@ pub enum Command {
     /// makes a device's keys here and shows its QR code once the other computer has signed it.
     #[command(subcommand, name = "device", alias = "spoke")]
     Device(DeviceCommand),
+    /// Router-style HTTPS web administration UI and iOS mTLS admin certificate management.
+    #[command(subcommand)]
+    Web(WebCommand),
+    /// Check for, verify (PQC `ML-DSA-87` + `SHA-384`), install, or roll back official GitHub releases.
+    #[command(subcommand)]
+    Update(UpdateCommand),
+}
+
+/// `rekey`: rotate this node's `hpk0` mesh WireGuard key (90-day periodic rotation / 360-day max).
+#[derive(Debug, Clone, Copy, Args)]
+#[command(group(
+    ArgGroup::new("rekey_phase")
+        .args(["announce", "commit"])
+        .multiple(false)
+))]
+pub struct RekeyArgs {
+    /// Stage a fresh `next_mesh.key` and publish it in `NodeRecord.next_wg_pub` without switching keys yet.
+    #[arg(long)]
+    pub announce: bool,
+    /// Promote the staged `next_mesh.key` into active `mesh.key` and reconfigure `hpk0`.
+    #[arg(long)]
+    pub commit: bool,
+    /// Rotate immediately even on a relay, gateway, or coordinator host.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// `device` (`spoke` in DESIGN.md): what a gateway does for its devices without the authority key
@@ -291,6 +321,286 @@ pub struct DefenseUnbanArgs {
     pub target: BanKey,
 }
 
+/// `hopak edge` (`DESIGN.md` section 5.10): Home Edge Shield home-perimeter router management.
+#[derive(Debug, Subcommand)]
+pub enum EdgeCommand {
+    /// Write or update `/var/lib/hopak/edge.json` for Home Edge Shield (Xfinity WAN <-> Eero LAN).
+    Setup(EdgeSetupArgs),
+    /// Show Home Edge Shield status, active exit, failover counts, DNS ad/threat totals, and firewall counters.
+    Status(EdgeStatusArgs),
+    /// List or select the active encrypted exit endpoint (Hopak exit node or `ext:<profile>`).
+    #[command(subcommand)]
+    Exit(EdgeExitCommand),
+    /// Change failover posture (`open`, `closed`, or timed `emergency --ttl 30m`).
+    FailMode(EdgeFailModeArgs),
+    /// Show recent Home Edge Shield threat monitoring events.
+    Threats(EdgeThreatsArgs),
+    /// Show active LAN client risk scores, DNS stats, and quarantine state.
+    Clients(EdgeClientsArgs),
+    /// Inspect or control Edge DNS ad-blocking and allow/block domain overrides.
+    #[command(subcommand)]
+    Dns(EdgeDnsCommand),
+    /// Manually quarantine a compromised LAN client IPv4 address (Bridge Mode only).
+    Quarantine(EdgeQuarantineArgs),
+    /// Release a quarantined LAN client IPv4 address.
+    Unquarantine(EdgeUnquarantineArgs),
+    /// Manage per-device exit tunnel bypass IPv4 addresses or CIDRs.
+    #[command(subcommand)]
+    Bypass(EdgeBypassCommand),
+    /// Show or reload local DNS ad-block and threat feed lists.
+    #[command(subcommand)]
+    Feeds(EdgeFeedsCommand),
+    /// Manage isolated third-party WireGuard VPN provider exit profiles (`hpk-ext0`).
+    #[command(subcommand)]
+    Ext(EdgeExtCommand),
+}
+
+/// CLI choice for Edge Shield enforcement mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EdgeModeArg {
+    /// Disabled (zero host side effects).
+    Off,
+    /// Log/telemetry only (no drops or blocks).
+    Monitor,
+    /// Full firewall, exit routing, DNS ad/threat blocking, and containment enforcement.
+    Enforce,
+}
+
+/// CLI choice for Eero LAN topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EdgeTopologyArg {
+    /// Eero in Bridge Mode (per-device LAN visibility and client quarantine).
+    Bridge,
+    /// Eero in Router/Automatic Mode (drop-in transit subnet; source-IP quarantine disabled).
+    NatDownstream,
+}
+
+/// CLI choice for Edge Shield failover posture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EdgeFailModeArg {
+    /// Default: fall back to ISP/Xfinity if all exits stay down past grace (keeps firewall + DNS shield active).
+    Open,
+    /// Strict zero-leak kill switch: block LAN->WAN traffic whenever no exit is healthy.
+    Closed,
+}
+
+/// CLI choice for Edge Shield IPv6 handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EdgeIpv6Arg {
+    /// Default: block LAN IPv6 leaks when the active exit only tunnels IPv4.
+    BlockLanLeak,
+    /// Tunnel LAN IPv6 traffic through the active exit alongside IPv4.
+    Tunnel,
+}
+
+/// `edge setup`.
+#[derive(Debug, Clone, Args)]
+pub struct EdgeSetupArgs {
+    /// Upstream WAN interface connected to Xfinity modem (e.g., `eth0`).
+    #[arg(long)]
+    pub wan: Option<String>,
+    /// Downstream LAN interface connected to Eero Wi-Fi (e.g., `eth1`).
+    #[arg(long)]
+    pub lan: Option<String>,
+    /// Home LAN IPv4 prefix (e.g., `192.168.50.0/24` or `172.16.87.0/30`).
+    #[arg(long)]
+    pub lan_cidr: Option<String>,
+    /// Router LAN gateway IPv4 address (e.g., `192.168.50.1`).
+    #[arg(long)]
+    pub lan_gw: Option<std::net::Ipv4Addr>,
+    /// Eero topology (`bridge` or `nat-downstream`).
+    #[arg(long, value_enum)]
+    pub topology: Option<EdgeTopologyArg>,
+    /// Enforcement posture (`enforce`, `monitor`, or `off`).
+    #[arg(long, value_enum)]
+    pub mode: Option<EdgeModeArg>,
+    /// Failover posture (`open` default, or `closed` kill switch).
+    #[arg(long, value_enum)]
+    pub fail_mode: Option<EdgeFailModeArg>,
+    /// IPv6 handling (`block-lan-leak` default, or `tunnel`).
+    #[arg(long, value_enum)]
+    pub ipv6: Option<EdgeIpv6Arg>,
+    /// Intercept hardcoded LAN port-53 DNS and block `DoT`/`DoH` bypasses.
+    #[arg(long)]
+    pub enforce_dns: Option<bool>,
+    /// Optional Xfinity cable modem status page IPv4 reachable only from admin LAN hosts (e.g., `192.168.100.1`).
+    #[arg(long)]
+    pub modem_ui: Option<std::net::Ipv4Addr>,
+    /// State directory holding `edge.json` (defaults to `/var/lib/hopak`).
+    #[arg(long, default_value = "/var/lib/hopak")]
+    pub state_dir: PathBuf,
+}
+
+/// `edge status`.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct EdgeStatusArgs {
+    /// Print raw Edge Shield status JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `edge exit`.
+#[derive(Debug, Subcommand)]
+pub enum EdgeExitCommand {
+    /// List authorized Hopak exits and local `ext:<profile>` exits with health and RTT.
+    Ls {
+        /// Print raw JSON exit list.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pin an exit (`node:<id>` or `ext:<name>`) or restore automatic priority failover (`--auto`).
+    Select {
+        /// Exit target (`node:<id>`, `ext:<name>`, or `auto`).
+        target: Option<String>,
+        /// Restore automatic priority failover.
+        #[arg(long)]
+        auto: bool,
+    },
+}
+
+/// `edge fail-mode`.
+#[derive(Debug, Clone, Args)]
+pub struct EdgeFailModeArgs {
+    /// Failover mode (`open`, `closed`, or `emergency`).
+    pub mode: String,
+    /// Duration for `emergency` fail-open window (e.g., `30m`).
+    #[arg(long)]
+    pub ttl: Option<BanTtl>,
+}
+
+/// `edge threats`.
+#[derive(Debug, Clone, Args)]
+pub struct EdgeThreatsArgs {
+    /// Maximum threat events to return (`1..=512`, default `50`).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+    /// Minimum severity filter (`info`, `low`, `medium`, `high`, `critical`).
+    #[arg(long)]
+    pub severity: Option<String>,
+    /// Print raw JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `edge clients`.
+#[derive(Debug, Clone, Args)]
+pub struct EdgeClientsArgs {
+    /// Maximum LAN clients to return (`1..=256`, default `64`).
+    #[arg(long, default_value_t = 64)]
+    pub limit: u32,
+    /// Print raw JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `edge dns`.
+#[derive(Debug, Subcommand)]
+pub enum EdgeDnsCommand {
+    /// Show Edge DNS query, ad-block, threat-block, CNAME-cloak, and rebinding statistics.
+    Stats,
+    /// Temporarily pause ad/tracker blocking (malware/phishing/C2 blocking stays active).
+    Pause {
+        /// Pause duration (e.g., `10m`, `1h`).
+        #[arg(long, default_value = "10m")]
+        ttl: BanTtl,
+    },
+    /// Resume ad/tracker blocking immediately.
+    Resume,
+    /// Add a domain to the local Edge DNS allowlist.
+    Allow {
+        /// Domain name (e.g., `example.net`).
+        domain: String,
+    },
+    /// Add a domain to the local Edge DNS blocklist.
+    Block {
+        /// Domain name (e.g., `ads.example.net`).
+        domain: String,
+    },
+    /// Remove a domain from the local allowlist.
+    Unallow {
+        /// Domain name.
+        domain: String,
+    },
+    /// Remove a domain from the local blocklist.
+    Unblock {
+        /// Domain name.
+        domain: String,
+    },
+}
+
+/// `edge quarantine`.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct EdgeQuarantineArgs {
+    /// LAN client IPv4 address to quarantine (Bridge Mode only).
+    pub ip: std::net::Ipv4Addr,
+    /// Quarantine duration (default `1h`).
+    #[arg(long)]
+    pub ttl: Option<BanTtl>,
+}
+
+/// `edge unquarantine`.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct EdgeUnquarantineArgs {
+    /// LAN client IPv4 address to release from quarantine.
+    pub ip: std::net::Ipv4Addr,
+}
+
+/// `edge bypass`.
+#[derive(Debug, Subcommand)]
+pub enum EdgeBypassCommand {
+    /// Add a LAN IPv4 address or CIDR that bypasses the exit tunnel directly to WAN.
+    Add {
+        /// IPv4 address or CIDR.
+        target: String,
+    },
+    /// Remove a LAN IPv4 bypass entry.
+    Rm {
+        /// IPv4 address or CIDR.
+        target: String,
+    },
+    /// List configured LAN bypass entries.
+    Ls,
+}
+
+/// `edge feeds`.
+#[derive(Debug, Subcommand)]
+pub enum EdgeFeedsCommand {
+    /// Show loaded feed sources and compiled filter memory usage.
+    Status,
+    /// Reload all configured local feeds into RAM atomically.
+    Reload,
+}
+
+/// `edge ext`: manage isolated third-party WireGuard VPN provider exit profiles (`hpk-ext0`).
+#[derive(Debug, Subcommand)]
+pub enum EdgeExtCommand {
+    /// Import a standard WireGuard `.conf` file into `/var/lib/hopak/ext-exits/<name>.key` (`0600`).
+    Add {
+        /// Short profile name (`1..=32` lowercase alphanumerics/`-`/`_`, e.g., `provider-sea`).
+        name: String,
+        /// Path to standard WireGuard `.conf` file.
+        #[arg(long)]
+        conf: PathBuf,
+        /// State directory holding `edge.json` and `ext-exits/` (defaults to `/var/lib/hopak`).
+        #[arg(long, default_value = "/var/lib/hopak")]
+        state_dir: PathBuf,
+    },
+    /// Remove an external WireGuard exit profile and wipe its key file.
+    Rm {
+        /// Profile name.
+        name: String,
+        /// State directory (defaults to `/var/lib/hopak`).
+        #[arg(long, default_value = "/var/lib/hopak")]
+        state_dir: PathBuf,
+    },
+    /// List configured external WireGuard exit profiles (public metadata only).
+    Ls {
+        /// State directory (defaults to `/var/lib/hopak`).
+        #[arg(long, default_value = "/var/lib/hopak")]
+        state_dir: PathBuf,
+    },
+}
+
 /// Manual UDP defense ban lifetime (`1 s` to `24 h`, matching `hopak_core::defense::MAX_MANUAL_BAN_TTL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BanTtl(u64);
@@ -385,10 +695,68 @@ pub enum AdminCommand {
     /// Create or restore an encrypted backup archive of the authority key and hub state.
     #[command(subcommand)]
     Backup(BackupCommand),
+    /// Inspect, publish, or export the authority-signed mesh Certificate Revocation List (`RevocationList`).
+    #[command(subcommand)]
+    Crl(CrlCommand),
     /// Offline Owner Root CA tooling for post-quantum QUIC (`owner-ca` mode, `ML-DSA`).
     #[cfg(feature = "backend-quinn")]
     #[command(subcommand)]
     QuicCa(QuicCaCommand),
+}
+
+/// `admin crl`: authority-signed mesh Certificate Revocation List management.
+#[derive(Debug, Clone, Subcommand)]
+pub enum CrlCommand {
+    /// Show the active signed mesh CRL held by the local agent.
+    Ls {
+        /// Print the CRL as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add one or more revoked keys/serials to the mesh CRL, sign it, and distribute to agent & coordinator.
+    Revoke(CrlRevokeArgs),
+    /// Export the signed mesh CRL protobuf bytes (`Signed<RevocationList>`).
+    Export(CrlExportArgs),
+}
+
+/// `admin crl revoke`.
+#[derive(Debug, Clone, Args)]
+pub struct CrlRevokeArgs {
+    /// WireGuard public key (base64) to revoke across all members and spokes.
+    #[arg(long, value_name = "KEY")]
+    pub wg_key: Option<WgPublicKey>,
+    /// 8-byte signing identity key ID (16 hex chars) to revoke.
+    #[arg(long, value_name = "HEX16")]
+    pub sig_key_id: Option<String>,
+    /// X.509 certificate serial number (hex, 1..=20 bytes) to revoke.
+    #[arg(long, value_name = "HEX")]
+    pub cert_serial: Option<String>,
+    /// Member or spoke name in the current roster whose active keys should be revoked.
+    #[arg(long, value_name = "NAME")]
+    pub node: Option<String>,
+    /// RFC 5280 revocation reason (`unspecified`, `key-compromise`, `ca-compromise`,
+    /// `affiliation-changed`, `superseded`, `cessation-of-operation`, `certificate-hold`).
+    #[arg(long, value_name = "REASON", default_value = "key-compromise")]
+    pub reason: String,
+    /// CRL validity window in days (`1..=360`, default 30).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(1..=360)
+    )]
+    pub validity_days: u64,
+    /// Read the passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin crl export`.
+#[derive(Debug, Clone, Args)]
+pub struct CrlExportArgs {
+    /// Optional output file path for raw protobuf bytes (omitting prints hex to stdout).
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
 }
 
 /// `admin quic-ca`: offline Owner Root CA initialization and participant certificate issuance.
@@ -401,6 +769,8 @@ pub enum QuicCaCommand {
     ExportSpki(QuicCaExportArgs),
     /// Sign a participant X.509 v3 DER certificate using the offline Owner Root CA seed.
     Issue(QuicCaIssueArgs),
+    /// Sign an RFC 5280 X.509 v2 `ML-DSA` CRL revoking one or more participant certificates.
+    Crl(QuicCaCrlArgs),
 }
 
 /// `admin quic-ca init`.
@@ -452,6 +822,52 @@ pub struct QuicCaIssueArgs {
     /// Output path for the signed DER-encoded participant X.509 v3 certificate.
     #[arg(long, value_name = "PATH")]
     pub out: PathBuf,
+    /// Certificate lifetime in days (`1..=360`, default 90).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u64).range(1..=360)
+    )]
+    pub lifetime_days: u64,
+    /// Post-quantum signature algorithm (`mldsa87` or `mldsa65`).
+    #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
+    pub sig: PqSig,
+}
+
+/// `admin quic-ca crl`.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Args)]
+pub struct QuicCaCrlArgs {
+    /// Path to the 32-byte Owner Root CA secret seed created by `admin quic-ca init`.
+    #[arg(long, value_name = "PATH")]
+    pub ca_seed: PathBuf,
+    /// Output path for the signed RFC 5280 X.509 v2 CRL (DER by default, or PEM with `--pem`).
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Monotonically increasing RFC 5280 `cRLNumber` (`>= 1`).
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    pub crl_number: u64,
+    /// CRL `nextUpdate` validity span in days (`1..=360`, default 30).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(1..=360)
+    )]
+    pub validity_days: u64,
+    /// Path to a DER-encoded participant certificate to revoke (repeatable).
+    #[arg(long = "revoke-cert", value_name = "PATH")]
+    pub revoke_certs: Vec<PathBuf>,
+    /// Hexadecimal certificate serial number (1..=20 positive bytes) to revoke (repeatable).
+    #[arg(long = "revoke-serial", value_name = "HEX")]
+    pub revoke_serials: Vec<String>,
+    /// Optional RFC 5280 `CRLReason` (`key-compromise`, `superseded`, etc.).
+    #[arg(long, value_name = "REASON")]
+    pub reason: Option<String>,
+    /// Write PEM (`-----BEGIN X509 CRL-----`) instead of raw DER.
+    #[arg(long)]
+    pub pem: bool,
     /// Post-quantum signature algorithm (`mldsa87` or `mldsa65`).
     #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
     pub sig: PqSig,
@@ -546,9 +962,11 @@ impl FromStr for RoleName {
             "relay" => Roles::RELAY,
             "gateway" => Roles::GATEWAY,
             "witness" => Roles::WITNESS,
+            "exit" => Roles::EXIT,
+            "edge" => Roles::EDGE,
             _ => {
                 return Err(format!(
-                    "{text:?} is no role: coordinator, relay, gateway or witness"
+                    "{text:?} is no role: coordinator, relay, gateway, witness, exit or edge"
                 ));
             }
         };
@@ -652,6 +1070,21 @@ pub struct NodeSetArgs {
         conflicts_with = "static_endpoints"
     )]
     pub clear_static_endpoints: bool,
+    /// Authorize Hopak exit nodes for this member in failover priority order; repeat for multiple exits.
+    #[arg(
+        long = "allow-exit",
+        value_name = "MEMBER",
+        group = "change",
+        conflicts_with = "clear_allowed_exits"
+    )]
+    pub allow_exits: Vec<String>,
+    /// Clear all authorized Hopak exit nodes from the member's entry.
+    #[arg(
+        long = "clear-allowed-exits",
+        group = "change",
+        conflicts_with = "allow_exits"
+    )]
+    pub clear_allowed_exits: bool,
     /// The signing options.
     #[command(flatten)]
     pub sign: SignArgs,
@@ -1101,6 +1534,432 @@ impl FromStr for Expiry {
             .ok_or_else(|| format!("{text:?} is outside one hour to ten years"))?;
         Ok(Self::After(secs))
     }
+}
+
+/// `hopak web`: router-style HTTPS web administration server and iOS mTLS admin certificates.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebCommand {
+    /// Initialize the Hub Admin CA, server TLS certificate, and initial router login account.
+    Init(WebInitArgs),
+    /// Serve the HTTPS web interface and mTLS iOS admin API.
+    Serve(WebServeArgs),
+    /// Manage web login accounts (`add`, `passwd`, `rm`, `ls`).
+    #[command(subcommand)]
+    User(WebUserCommand),
+    /// Issue, edit, list, and revoke iOS spoke admin mTLS certificates.
+    #[command(subcommand)]
+    Cert(WebCertCommand),
+    /// Inspect the Hub Admin CA certificate and fingerprint.
+    #[command(subcommand)]
+    Ca(WebCaCommand),
+    /// Inspect, refresh, or export the Hub Admin CA RFC 5280 X.509 v2 CRL.
+    Crl(WebCrlArgs),
+}
+
+/// `hopak web init`.
+#[derive(Debug, Clone, Args)]
+pub struct WebInitArgs {
+    /// Directory storing `web.db` (mode `0700`).
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Initial web administrator username.
+    #[arg(long, value_name = "USER", default_value = "admin")]
+    pub username: String,
+    /// Permissions granted to the initial user (`full`, `operator`, `viewer`, or comma list).
+    #[arg(long, value_name = "PERMS", default_value = "full")]
+    pub perms: String,
+    /// Additional IP addresses or DNS names included in the HTTPS server certificate SANs.
+    #[arg(long = "san", value_name = "HOST_OR_IP")]
+    pub sans: Vec<String>,
+    /// Read the password from this file instead of the terminal (for automated setups/tests).
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub password_file: Option<PathBuf>,
+}
+
+/// `hopak web serve`.
+#[derive(Debug, Clone, Args)]
+pub struct WebServeArgs {
+    /// Directory storing `web.db` (mode `0700`).
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Address and port to bind the HTTPS/mTLS server on.
+    #[arg(long, value_name = "ADDR:PORT", default_value = "0.0.0.0:8443")]
+    pub listen: SocketAddr,
+    /// Explicit Hub Admin URL embedded into newly issued iOS admin bundles (`https://...`).
+    #[arg(long, value_name = "URL")]
+    pub hub_url: Option<String>,
+    /// Additional IP addresses or DNS names included in the HTTPS server certificate SANs.
+    #[arg(long = "san", value_name = "HOST_OR_IP")]
+    pub sans: Vec<String>,
+    /// Idle timeout in minutes before an unlocked authority key is automatically wiped from memory.
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        default_value_t = 15,
+        value_parser = clap::value_parser!(u64).range(1..=60)
+    )]
+    pub vault_timeout_mins: u64,
+}
+
+/// `hopak web user`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebUserCommand {
+    /// Create a new web login account.
+    Add(WebUserAddArgs),
+    /// Rotate a web user's password.
+    Passwd(WebUserPasswdArgs),
+    /// Delete a web login account.
+    Rm(WebUserRmArgs),
+    /// List configured web login accounts.
+    Ls {
+        /// Directory storing `web.db`.
+        #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+        web_dir: PathBuf,
+    },
+}
+
+/// `hopak web user add`.
+#[derive(Debug, Clone, Args)]
+pub struct WebUserAddArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Username to create.
+    pub username: String,
+    /// Permissions (`viewer`, `operator`, `full`, or comma list: `read,devices,invites,nodes,policy,defense,certs`).
+    #[arg(long, value_name = "PERMS", default_value = "operator")]
+    pub perms: String,
+    /// Read password from this file instead of the terminal.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub password_file: Option<PathBuf>,
+}
+
+/// `hopak web user passwd`.
+#[derive(Debug, Clone, Args)]
+pub struct WebUserPasswdArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Username whose password is updated.
+    pub username: String,
+    /// Read new password from this file instead of the terminal.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub password_file: Option<PathBuf>,
+}
+
+/// `hopak web user rm`.
+#[derive(Debug, Clone, Args)]
+pub struct WebUserRmArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Username to delete.
+    pub username: String,
+}
+
+/// `hopak web cert`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebCertCommand {
+    /// Issue a scoped ECDSA P-256 mTLS client certificate and `hpkadm1` iOS admin bundle.
+    Issue(WebCertIssueArgs),
+    /// Update an active client certificate's granted permissions live.
+    Perms(WebCertPermsArgs),
+    /// Immediately revoke an issued client certificate by ID or device name (and rebuild the CRL).
+    Revoke(WebCertRevokeArgs),
+    /// Rotate an issued client certificate (mints a fresh cert, revokes the old one, rebuilds the CRL).
+    Rotate(WebCertRotateArgs),
+    /// List issued client admin certificates and their permissions.
+    Ls {
+        /// Directory storing `web.db`.
+        #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+        web_dir: PathBuf,
+    },
+}
+
+/// `hopak web cert issue`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCertIssueArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Human-readable label for the admin device (e.g. `owner-iphone`).
+    pub name: String,
+    /// Optional mesh spoke name this iOS device connects as.
+    #[arg(long, value_name = "SPOKE")]
+    pub spoke: Option<String>,
+    /// Scoped permissions (`viewer`, `operator`, `full`, or comma list e.g. `read,devices,defense`).
+    #[arg(long, value_name = "PERMS", default_value = "operator")]
+    pub perms: String,
+    /// Certificate validity in days (1 to 360; 90-day soft rotation, 360-day mandatory cap).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u32).range(1..=360)
+    )]
+    pub days: u32,
+    /// Hub HTTPS URL reachable by the iOS spoke (defaults to hub mesh IPv4 on port 8443).
+    #[arg(long, value_name = "URL")]
+    pub hub_url: Option<String>,
+    /// Print the `hpkadm1` bundle as a terminal QR code for scanning in the iOS Hopak app.
+    #[arg(long)]
+    pub qr: bool,
+    /// Optional output file path for the `hpkadm1` bundle (written with mode `0600`).
+    #[arg(long = "out", value_name = "FILE")]
+    pub out_file: Option<PathBuf>,
+}
+
+/// `hopak web cert perms`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCertPermsArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Certificate ID (`adm-...`) or device name.
+    pub id: String,
+    /// Replacement permissions (`viewer`, `operator`, `full`, or comma list).
+    #[arg(long, value_name = "PERMS")]
+    pub perms: String,
+}
+
+/// `hopak web cert revoke`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCertRevokeArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Certificate ID (`adm-...`) or device name to revoke immediately.
+    pub id: String,
+}
+
+/// `hopak web cert rotate`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCertRotateArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Certificate ID (`adm-...`) or device name to rotate.
+    pub id: String,
+    /// Replacement certificate validity in days (`1..=360`, default 90).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u32).range(1..=360)
+    )]
+    pub days: u32,
+    /// Optional Hub HTTPS URL override.
+    #[arg(long, value_name = "URL")]
+    pub hub_url: Option<String>,
+    /// Print the replacement `hpkadm1` bundle as a terminal QR code.
+    #[arg(long)]
+    pub qr: bool,
+    /// Optional output file path for the replacement `hpkadm1` bundle (mode `0600`).
+    #[arg(long = "out", value_name = "FILE")]
+    pub out_file: Option<PathBuf>,
+}
+
+/// Output format for `hopak web crl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WebCrlFormat {
+    /// RFC 5280 PEM (`-----BEGIN X509 CRL-----`).
+    Pem,
+    /// Raw RFC 5280 DER bytes.
+    Der,
+    /// JSON metadata plus PEM text.
+    Json,
+}
+
+/// `hopak web crl`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCrlArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Output format (`pem`, `der`, or `json`).
+    #[arg(long, value_enum, default_value_t = WebCrlFormat::Pem)]
+    pub format: WebCrlFormat,
+    /// Force re-signing a fresh CRL with an incremented `cRLNumber`.
+    #[arg(long)]
+    pub refresh: bool,
+    /// Optional output file path (writes to stdout if omitted).
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+}
+
+/// `hopak web ca`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebCaCommand {
+    /// Show the Hub Admin CA fingerprint, server SANs, and PEM certificate.
+    Show {
+        /// Directory storing `web.db`.
+        #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+        web_dir: PathBuf,
+    },
+}
+
+/// `hopak update`: CNSA 2.0 post-quantum official GitHub release updater.
+#[derive(Debug, Clone, Subcommand)]
+pub enum UpdateCommand {
+    /// Show current version, cached release check, PQC posture, timer state, and rollback status.
+    Status(UpdateStatusArgs),
+    /// Query official GitHub Releases over PQC TLS 1.3 and verify the `ML-DSA-87` manifest signature.
+    Check(UpdateCheckArgs),
+    /// Download, verify (`ML-DSA-87` + `SHA-384`), install, and health-check an official release.
+    Apply(UpdateApplyArgs),
+    /// Restore the previous Hopak version from the local rollback snapshot.
+    Rollback(UpdateRollbackArgs),
+    /// Enable, disable, or inspect the opt-in `hopak-update.timer` systemd schedule.
+    Timer {
+        /// Action to perform on `hopak-update.timer`.
+        #[arg(value_enum)]
+        action: UpdateTimerAction,
+    },
+    /// Generate a CNSA 2.0 `ML-DSA-87` (FIPS 204 Level 5) release signing keypair.
+    Keygen(UpdateKeygenArgs),
+    /// Sign a `SHA384SUMS` manifest bound to a release tag using `ML-DSA-87`.
+    Sign(UpdateSignArgs),
+    /// Verify a `SHA384SUMS` manifest and `SHA384SUMS.mldsa87.sig` offline.
+    Verify(UpdateVerifyArgs),
+}
+
+/// Package installation strategy selectable via `hopak update apply --method`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum UpdateMethodArg {
+    /// Auto-detect `.deb` (via `dpkg-query`) vs `.tar.gz` atomic binary swap.
+    #[default]
+    Auto,
+    /// Force Debian `.deb` installation via `dpkg -i`.
+    Deb,
+    /// Force cross-distro `.tar.gz` atomic binary replacement.
+    Tarball,
+}
+
+/// Action for `hopak update timer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateTimerAction {
+    /// Enable and start `hopak-update.timer` for daily PQC auto-updates.
+    Enable,
+    /// Disable and stop `hopak-update.timer`.
+    Disable,
+    /// Print whether `hopak-update.timer` is enabled.
+    Status,
+}
+
+/// `hopak update status`.
+#[derive(Debug, Clone, Args)]
+pub struct UpdateStatusArgs {
+    /// Print status as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Override state directory holding `update-state.json` (default: `/var/lib/hopak`).
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+}
+
+/// `hopak update check`.
+#[derive(Debug, Clone, Args)]
+pub struct UpdateCheckArgs {
+    /// Print check outcome as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Consider GitHub pre-releases in addition to stable releases.
+    #[arg(long)]
+    pub include_prerelease: bool,
+    /// Additional trusted `ML-DSA-87` release public key file (`hopak-mldsa87-pub-v1:...`).
+    #[arg(long, value_name = "PATH")]
+    pub release_pubkey: Option<PathBuf>,
+    /// Override state directory holding `update-state.json` (default: `/var/lib/hopak`).
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+}
+
+/// `hopak update apply`.
+#[derive(Debug, Clone, Args)]
+pub struct UpdateApplyArgs {
+    /// Install a specific release tag or version (e.g. `v0.2.0` or `0.2.0`); defaults to latest.
+    #[arg(long, value_name = "VERSION")]
+    pub version: Option<String>,
+    /// Consider GitHub pre-releases when selecting latest.
+    #[arg(long)]
+    pub include_prerelease: bool,
+    /// Package installation method (`auto`, `deb`, or `tarball`).
+    #[arg(long, value_enum, default_value_t = UpdateMethodArg::Auto)]
+    pub method: UpdateMethodArg,
+    /// Download and cryptographically verify everything without modifying binaries or packages.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip `systemctl try-restart hopakd.service hopak-coord.service` after installing.
+    #[arg(long)]
+    pub no_restart: bool,
+    /// Allow installing a version equal to or older than the currently running binary.
+    #[arg(long)]
+    pub allow_downgrade: bool,
+    /// Run non-interactively (for `hopak-update.service` and scripts).
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Additional trusted `ML-DSA-87` release public key file (`hopak-mldsa87-pub-v1:...`).
+    #[arg(long, value_name = "PATH")]
+    pub release_pubkey: Option<PathBuf>,
+    /// Override state directory holding update staging and rollback snapshots.
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+}
+
+/// `hopak update rollback`.
+#[derive(Debug, Clone, Args)]
+pub struct UpdateRollbackArgs {
+    /// Skip `systemctl try-restart` after restoring the previous binaries.
+    #[arg(long)]
+    pub no_restart: bool,
+    /// Override state directory holding rollback snapshots.
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+}
+
+/// `hopak update keygen`.
+#[derive(Debug, Clone, Args)]
+pub struct UpdateKeygenArgs {
+    /// Output directory where `release.seed` (mode `0600`) and `release.pub` are written.
+    #[arg(long = "out", value_name = "DIR")]
+    pub out_dir: PathBuf,
+    /// Overwrite existing `release.seed` / `release.pub` files in `--out`.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// `hopak update sign`.
+#[derive(Debug, Clone, Args)]
+pub struct UpdateSignArgs {
+    /// Release tag bound into the `ML-DSA-87` signature transcript (e.g. `v0.2.0`).
+    #[arg(long, value_name = "TAG")]
+    pub tag: String,
+    /// Path to the `SHA384SUMS` manifest file to sign.
+    #[arg(long, value_name = "PATH")]
+    pub sums: PathBuf,
+    /// Path to the `ML-DSA-87` secret seed file (`0600`); if omitted, reads `HOPAK_RELEASE_MLDSA87_SEED`.
+    #[arg(long, value_name = "PATH")]
+    pub key_file: Option<PathBuf>,
+    /// Destination path for the armored signature (e.g. `SHA384SUMS.mldsa87.sig`).
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+}
+
+/// `hopak update verify`.
+#[derive(Debug, Clone, Args)]
+pub struct UpdateVerifyArgs {
+    /// Release tag bound into the `ML-DSA-87` signature transcript (e.g. `v0.2.0`).
+    #[arg(long, value_name = "TAG")]
+    pub tag: String,
+    /// Path to the `SHA384SUMS` manifest file.
+    #[arg(long, value_name = "PATH")]
+    pub sums: PathBuf,
+    /// Path to the `SHA384SUMS.mldsa87.sig` signature file.
+    #[arg(long, value_name = "PATH")]
+    pub sig: PathBuf,
+    /// Additional trusted `ML-DSA-87` public key file (`hopak-mldsa87-pub-v1:...`).
+    #[arg(long, value_name = "PATH")]
+    pub pubkey: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -1829,5 +2688,61 @@ mod tests {
             panic!("defense unban");
         };
         assert_eq!(unban.target.to_string(), "2001:db8:cafe:1::/64");
+    }
+
+    #[test]
+    fn update_subcommands_parse_cleanly() {
+        let cli = parse(&["update", "status", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update(UpdateCommand::Status(UpdateStatusArgs { json: true, .. }))
+        ));
+
+        let cli = parse(&["update", "check", "--include-prerelease"]).unwrap();
+        let Command::Update(UpdateCommand::Check(chk)) = cli.command else {
+            panic!("update check");
+        };
+        assert!(chk.include_prerelease);
+
+        let cli = parse(&[
+            "update",
+            "apply",
+            "--version",
+            "v0.2.0",
+            "--method",
+            "tarball",
+            "--dry-run",
+            "--yes",
+        ])
+        .unwrap();
+        let Command::Update(UpdateCommand::Apply(apply)) = cli.command else {
+            panic!("update apply");
+        };
+        assert_eq!(apply.version.as_deref(), Some("v0.2.0"));
+        assert_eq!(apply.method, UpdateMethodArg::Tarball);
+        assert!(apply.dry_run && apply.yes);
+
+        let cli = parse(&["update", "timer", "enable"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update(UpdateCommand::Timer {
+                action: UpdateTimerAction::Enable
+            })
+        ));
+
+        let cli = parse(&["update", "rollback", "--no-restart"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update(UpdateCommand::Rollback(UpdateRollbackArgs {
+                no_restart: true,
+                ..
+            }))
+        ));
+
+        let cli = parse(&["update", "keygen", "--out", "/tmp/keys"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update(UpdateCommand::Keygen(UpdateKeygenArgs { .. }))
+        ));
     }
 }

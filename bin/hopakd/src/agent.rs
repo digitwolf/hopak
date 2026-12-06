@@ -56,8 +56,8 @@ use hopak_core::{BackendKind, DeviceId, Mono, Netmap, NetmapBuilder, NetmapError
 use hopak_host::{FilterParams, IfName, LinkMonitor, Resolvectl};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
-    AddressPlan, MeshId, NodeId, NodeRecord, NoticeCode, Roster, Serial, SigPublicKey, Ula, WallTime,
-    WgPublicKey, chain,
+    AddressPlan, KEY_MAX_LIFETIME_SECS, KEY_ROTATION_SECS, MeshId, NodeId, NodeRecord, NoticeCode,
+    RevocationList, Roles, Roster, Serial, SigPublicKey, Ula, WallTime, WgPublicKey, chain,
 };
 use hopak_trust::{
     Anchor, Applied, Batch, FreshnessVerdict, Psk, RosterRejection, Signed, TrustState, Verified,
@@ -72,6 +72,7 @@ use crate::control::{Connector, ControlLink, LinkEvent, TcpConnector, mono};
 use crate::coord::{self, Asked, CoordLink, LinkError, Unanswered};
 use crate::defense::{DefenseBackend, DefenseRuntime, DefenseSettings, NoopDefenseBackend};
 use crate::devices::{Beside, Devices};
+use crate::edge::EdgeRuntime;
 use crate::endpoints;
 use crate::error::{AgentError, CacheError, StateError};
 use crate::freshness;
@@ -86,7 +87,10 @@ use crate::peers::{KernelPeers, PeerNet};
 use crate::prepare::{self, Look, PENDING_GONE, PENDING_INSTALLED, PENDING_WAITING, Prepared};
 use crate::psk::PskStore;
 use crate::record::{self, EndpointPace, Ports};
-use crate::state::{JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir};
+use crate::state::{
+    JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir, load_mesh_key_issued_at,
+    load_next_mesh_key, replace_mesh_key, store_mesh_key_issued_at, store_next_mesh_key,
+};
 use crate::status::{self, UplinkScan};
 use crate::text;
 use crate::tunnel::TunnelSettings;
@@ -292,6 +296,8 @@ impl CacheFile {
 pub struct AgentFiles {
     dir: StateDir,
     keys: NodeKeys,
+    mesh_key_issued_at: Option<WallTime>,
+    next_mesh_key: Option<WgSecretKey>,
     anchor: Option<LocalAnchor>,
     join: Option<JoinAnchor>,
     loaded: Loaded,
@@ -310,9 +316,11 @@ impl AgentFiles {
     pub fn load_with(dir: StateDir, random: &Random) -> Result<Self, AgentError> {
         dir.ensure()?;
         let (keys, created) = NodeKeys::load_or_create(&dir, random)?;
-        for what in created {
-            tracing::info!(key = what, "key created");
+        for what in &created {
+            tracing::info!(key = *what, "key created");
         }
+        let mesh_key_issued_at = load_mesh_key_issued_at(&dir)?;
+        let next_mesh_key = load_next_mesh_key(&dir)?;
         let anchor = LocalAnchor::load(&dir)?;
         let join = JoinAnchor::load(&dir)?;
         if anchor.is_some() && join.is_some() {
@@ -328,6 +336,8 @@ impl AgentFiles {
         Ok(Self {
             dir,
             keys,
+            mesh_key_issued_at,
+            next_mesh_key,
             anchor,
             join,
             loaded,
@@ -408,6 +418,10 @@ pub struct Agent<
 > {
     dir: StateDir,
     keys: NodeKeys,
+    /// When `keys.mesh` was issued (`mesh.key.meta`), enforcing 90-day soft rotation / 360-day hard expiry.
+    mesh_key_issued_at: Option<WallTime>,
+    /// Optional staged next `mesh.key` (`next_mesh.key`) for two-phase (`announce` -> `commit`) rotation.
+    next_mesh_key: Option<WgSecretKey>,
     ports: Ports,
     anchor: Option<Anchored>,
     /// The join file of a node that joined with a token: the coordinator host the token names, whose key
@@ -499,6 +513,8 @@ pub struct Agent<
     tunnel: TunnelSettings,
     /// Adaptive UDP port defense state machine, kernel netlink driver, and telemetry channels.
     defense: DefenseRuntime<F>,
+    /// Home Edge Shield supervisor (exit routing, Edge DNS ad-blocking, behavioral threat monitor).
+    edge: EdgeRuntime,
 }
 
 /// Where a signed object came from, for the log, the refusal counters and `status` (decision-log row 131).
@@ -609,6 +625,7 @@ enum Event<S, T> {
     Peer(PeerEvent<T>),
     Path(PathEvent),
     Defense(DefenseEvent),
+    EdgeThreat(hopak_core::threat::ThreatInput),
     IfIndex,
     Dns(DnsEvent),
     Timer,
@@ -664,6 +681,8 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
         let AgentFiles {
             dir,
             keys,
+            mesh_key_issued_at,
+            next_mesh_key,
             anchor,
             join,
             loaded,
@@ -699,11 +718,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
             path_active,
         );
         let defense = init_defense(&mut devices, now);
+        let edge = EdgeRuntime::load(dir.root().to_path_buf());
         let mut agent = Self {
             psk_store: PskStore::new(dir.spokes()),
             prepared: Prepared::default(),
             dir,
             keys,
+            mesh_key_issued_at,
+            next_mesh_key,
             ports: config.ports,
             builder: anchored.map(|anchor| NetmapBuilder::new(anchor.node)),
             anchor: anchored,
@@ -750,6 +772,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
             dns: DnsState::new(),
             tunnel: TunnelSettings::default(),
             defense,
+            edge,
         };
         agent.publishing = agent.publishes();
         agent.follow_upstream();
@@ -765,6 +788,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         Agent {
             dir: self.dir,
             keys: self.keys,
+            mesh_key_issued_at: self.mesh_key_issued_at,
+            next_mesh_key: self.next_mesh_key,
             ports: self.ports,
             anchor: self.anchor,
             join_anchor: self.join_anchor,
@@ -813,6 +838,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             dns: self.dns,
             tunnel: self.tunnel,
             defense: self.defense,
+            edge: self.edge,
         }
     }
 
@@ -824,6 +850,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         Agent {
             dir: self.dir,
             keys: self.keys,
+            mesh_key_issued_at: self.mesh_key_issued_at,
+            next_mesh_key: self.next_mesh_key,
             ports: self.ports,
             anchor: self.anchor,
             join_anchor: self.join_anchor,
@@ -872,6 +900,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             dns: self.dns,
             tunnel: self.tunnel,
             defense: self.defense.with_backend(backend, periodic),
+            edge: self.edge,
         }
     }
 
@@ -1091,6 +1120,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let mut watchdog_at = Instant::now();
         if *stop.borrow_and_update() {
             self.defense.stop();
+            self.edge.stop_workers();
             self.peers.stop_sessions();
             self.path_stop().await;
             self.dns_stop().await;
@@ -1114,6 +1144,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 event = self.peers.next_event() => Event::Peer(event),
                 event = self.path.next_event() => Event::Path(event),
                 event = self.defense.next_event() => Event::Defense(event),
+                event = self.edge.next_threat_input() => Event::EdgeThreat(event),
                 () = next_ifindex(&mut self.given_ifindex) => Event::IfIndex,
                 event = self.dns.next_event() => Event::Dns(event),
                 () = tokio::time::sleep_until(wake) => Event::Timer,
@@ -1127,6 +1158,11 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 Event::Peer(event) => self.on_peer(event).await,
                 Event::Path(event) => self.on_path_event(event).await,
                 Event::Defense(event) => self.on_defense_event(event).await,
+                Event::EdgeThreat(input) => {
+                    self.edge
+                        .on_threat_input(mono(self.origin, Instant::now()), input)
+                        .await;
+                }
                 Event::IfIndex => self.try_hand_over().await,
                 Event::Dns(event) => self.on_dns(event),
                 Event::Timer => self.on_timer().await,
@@ -1141,6 +1177,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         }
         self.answer_status_waiters(true).await;
         self.defense.stop();
+        self.edge.stop_workers();
         self.peers.stop_sessions();
         self.path_stop().await;
         self.dns_stop().await;
@@ -1193,6 +1230,11 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         self.peers_timer(now).await;
         self.path_timer(now).await;
         self.defense_timer(now).await;
+        if self.edge.mode() != hopak_core::edge::EdgeMode::Off {
+            let mnow = mono(self.origin, now);
+            self.edge.on_tick(mnow, now).await;
+            self.sync_edge_if_dirty().await;
+        }
         for expired in self.prepared.expire(now) {
             if expired.timed_out {
                 tracing::info!(device = %expired.name, "prepared device forgotten: its wait ran out");
@@ -1203,7 +1245,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if now >= self.rebuild_at {
             self.save_join().await;
             self.read_interfaces().await;
-            let record_changed = self.refresh_record();
+            let rotated = self.maybe_auto_rotate_mesh_key().await;
+            let record_changed = self.refresh_record() || rotated;
             let freshness_changed = self.refresh_freshness();
             if record_changed || freshness_changed {
                 self.persist().await;
@@ -1416,6 +1459,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                     rosters: update.roster_path,
                     records: update.records,
                     freshness: update.freshness,
+                    crls: update.crls,
                 };
                 let origin = Origin::Coordinator {
                     via: Via::AgentSock,
@@ -1467,6 +1511,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 | Msg::Enrol(_)
                 | Msg::PublishRecord(_)
                 | Msg::SubmitRoster(_)
+                | Msg::SubmitCrl(_)
                 | Msg::Ping(_)
                 | Msg::Init(_)
                 | Msg::ControlListener(_),
@@ -1519,7 +1564,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 .is_none_or(|theirs| theirs < ours)
                 .then(|| record.to_wire())
         });
-        if !update.roster_path.is_empty() || !update.records.is_empty() {
+        if !update.roster_path.is_empty() || !update.records.is_empty() || !update.crls.is_empty() {
             self.send(Msg::Update(update)).await;
         }
         if let Some(record) = own
@@ -1603,6 +1648,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             .filter_map(|outcome| outcome.as_ref().err())
         {
             log_refusal(origin, "freshness", &chain(rejection), refusals == 0);
+            refusals = refusals.saturating_add(1);
+        }
+        for rejection in report.crls.iter().filter_map(|outcome| outcome.as_ref().err()) {
+            log_refusal(origin, "crl", &chain(rejection), refusals == 0);
             refusals = refusals.saturating_add(1);
         }
         for alarm in report.alarms() {
@@ -1814,13 +1863,26 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             }
         }
         let held = state.record(anchor.node).map(Verified::object);
+        let key_issued_at = match self.mesh_key_issued_at {
+            Some(issued) => issued,
+            None => {
+                let adopted = held
+                    .filter(|r| r.wg_key() == self.keys.mesh.public_key())
+                    .and_then(NodeRecord::key_issued_at)
+                    .unwrap_or(now);
+                self.mesh_key_issued_at = Some(adopted);
+                let _ignored = store_mesh_key_issued_at(&self.dir, adopted);
+                adopted
+            }
+        };
+        let next_pub = self.next_mesh_key.as_ref().map(WgSecretKey::public_key);
         let advertised = self.ports.advertised(self.tunnel.backend);
-        if !record::needs_new(held, &self.keys, advertised, &wanted, pace, now) {
+        if !record::needs_new_with_next(held, &self.keys, advertised, &wanted, pace, now, next_pub) {
             return changed;
         }
         let last = held.map(NodeRecord::seq);
         let local = record::endpoints_to_sign(held, &wanted, pace, now).to_vec();
-        let signed = record::sign(
+        let signed = record::sign_with_lifecycle(
             &self.keys,
             anchor.mesh,
             anchor.node,
@@ -1828,6 +1890,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             &local,
             last,
             now,
+            Some(key_issued_at),
+            next_pub,
         );
         match signed {
             Ok(signed) => changed | take_own_record(state, anchor.node, signed),
@@ -1836,6 +1900,108 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 changed
             }
         }
+    }
+
+    /// Automatically rotates `mesh.key` on the 90-day soft schedule, enforces the 360-day hard
+    /// expiration cutoff, and immediately rotates away from any mesh key revoked by the active CRL.
+    async fn maybe_auto_rotate_mesh_key(&mut self) -> bool {
+        let now = self.wall();
+        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+            return false;
+        };
+        if !self.cache.is_accepting() {
+            return false;
+        }
+        let Some(member) = state.member(anchor.node) else {
+            return false;
+        };
+        let own_pub = self.keys.mesh.public_key();
+        let key_revoked = state.is_wg_key_revoked(own_pub);
+        let roles = member.roles();
+        let is_infra = roles.contains(Roles::RELAY)
+            || roles.contains(Roles::GATEWAY)
+            || roles.contains(Roles::COORDINATOR);
+        let issued_at = self.mesh_key_issued_at.or_else(|| {
+            state
+                .record(anchor.node)
+                .map(Verified::object)
+                .filter(|r| r.wg_key() == own_pub)
+                .and_then(NodeRecord::key_issued_at)
+        });
+        let age = issued_at.and_then(|t| now.secs_since(t)).unwrap_or(0);
+
+        if key_revoked {
+            tracing::warn!("local mesh key is listed in active CRL; rotating mesh.key immediately");
+            return self.rotate_mesh_key_now(now).await.is_ok();
+        }
+        if age < KEY_ROTATION_SECS {
+            return false;
+        }
+        if !is_infra || age >= KEY_MAX_LIFETIME_SECS {
+            let reason = if age >= KEY_MAX_LIFETIME_SECS {
+                "360-day mandatory key expiration reached"
+            } else {
+                "90-day periodic key rotation interval reached"
+            };
+            tracing::info!(age_secs = age, reason, "auto-rotating mesh.key");
+            if let Some(staged) = self.next_mesh_key.take() {
+                return self.install_mesh_key(staged, now).await.is_ok();
+            }
+            return self.rotate_mesh_key_now(now).await.is_ok();
+        }
+        // Infrastructure node in days 90..360: announce staged next_wg_pub once if not already staged.
+        if self.next_mesh_key.is_none() {
+            tracing::warn!(
+                age_secs = age,
+                "infrastructure mesh key reached 90-day rotation threshold; announcing next_wg_pub"
+            );
+            return self.stage_next_mesh_key_now().await.is_ok();
+        }
+        false
+    }
+
+    async fn rotate_mesh_key_now(&mut self, now: WallTime) -> Result<WgPublicKey, String> {
+        let mut raw = zeroize::Zeroizing::new([0_u8; 32]);
+        self.random
+            .fill(raw.as_mut_slice(), "rotated mesh key")
+            .map_err(|error| chain(&error).to_string())?;
+        let new_key = WgSecretKey::from_bytes(&raw);
+        self.install_mesh_key(new_key, now).await
+    }
+
+    async fn install_mesh_key(&mut self, new_key: WgSecretKey, now: WallTime) -> Result<WgPublicKey, String> {
+        let dir = self.dir.clone();
+        let disk_copy = WgSecretKey::from_bytes(new_key.expose_bytes());
+        let stored = tokio::task::spawn_blocking(move || replace_mesh_key(&dir, &disk_copy, now)).await;
+        match stored {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(chain(&error).to_string()),
+            Err(error) => return Err(chain(&error).to_string()),
+        }
+        let pub_key = new_key.public_key();
+        self.keys.mesh = new_key;
+        self.mesh_key_issued_at = Some(now);
+        self.next_mesh_key = None;
+        Ok(pub_key)
+    }
+
+    async fn stage_next_mesh_key_now(&mut self) -> Result<WgPublicKey, String> {
+        let mut raw = zeroize::Zeroizing::new([0_u8; 32]);
+        self.random
+            .fill(raw.as_mut_slice(), "staged next mesh key")
+            .map_err(|error| chain(&error).to_string())?;
+        let staged = WgSecretKey::from_bytes(&raw);
+        let dir = self.dir.clone();
+        let disk_copy = WgSecretKey::from_bytes(staged.expose_bytes());
+        let stored = tokio::task::spawn_blocking(move || store_next_mesh_key(&dir, &disk_copy)).await;
+        match stored {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(chain(&error).to_string()),
+            Err(error) => return Err(chain(&error).to_string()),
+        }
+        let pub_key = staged.public_key();
+        self.next_mesh_key = Some(staged);
+        Ok(pub_key)
     }
 
     /// Whether the roles in force make the node publish local endpoints: a relay's, a gateway's or, until
@@ -2035,11 +2201,14 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let built = builder.build(state, &self.psks, now);
         self.metrics.since(Step::NetmapBuild, started);
         match built {
-            Ok((netmap, next)) => {
+            Ok((mut netmap, next)) => {
                 self.netmap_error = None;
                 self.next_expiry = next;
                 if let Some(next) = next {
                     self.rebuild_at = self.rebuild_at.min(instant_at(next, now));
+                }
+                if self.edge.mode() != hopak_core::edge::EdgeMode::Off {
+                    edge_prepare_netmap(&mut self.edge, self.origin, &mut netmap).await;
                 }
                 let netmap = Arc::new(netmap);
                 self.netmap = Some(Arc::clone(&netmap));
@@ -2079,6 +2248,9 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                                     host = applied.host_changed,
                                     "devices brought to the netmap"
                                 );
+                            }
+                            if self.edge.mode() != hopak_core::edge::EdgeMode::Off {
+                                edge_sync_after_apply(&mut self.edge, devices.host(), &netmap, params).await;
                             }
                         }
                         Err(error) => {
@@ -2408,10 +2580,55 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             Some(Req::DefenseBans(req)) => self.defense_bans_reply(req),
             Some(Req::DefenseBan(req)) => self.defense_ban_reply(&req).await,
             Some(Req::DefenseUnban(req)) => self.defense_unban_reply(&req).await,
+            Some(Req::EdgeStatus(_)) => {
+                let now = Instant::now();
+                self.edge.handle_status(mono(self.origin, now), now)
+            }
+            Some(Req::EdgeThreats(req)) => self.edge.handle_threats(&req),
+            Some(Req::EdgeClients(req)) => self.edge.handle_clients(mono(self.origin, Instant::now()), &req),
+            Some(Req::EdgeExitSelect(req)) => {
+                self.edge
+                    .handle_exit_select(mono(self.origin, Instant::now()), &req)
+                    .await
+            }
+            Some(Req::EdgeFailMode(req)) => {
+                self.edge
+                    .handle_fail_mode(mono(self.origin, Instant::now()), &req)
+                    .await
+            }
+            Some(Req::EdgeDnsCmd(req)) => self.edge.handle_dns_cmd(Instant::now(), &req),
+            Some(Req::EdgeQuarantine(req)) => {
+                self.edge
+                    .handle_quarantine(mono(self.origin, Instant::now()), &req)
+                    .await
+            }
+            Some(Req::EdgeBypass(req)) => self.edge.handle_bypass(&req),
+            Some(Req::EdgeFeedsCmd(req)) => self.edge.handle_feeds(&req),
+            Some(Req::SubmitCrl(submit)) => self.submit_crl(submit).await,
+            Some(Req::Rekey(req)) => self.rekey(&req).await,
             None => notice("the agent knows no such request"),
         };
+        if self.edge.mode() != hopak_core::edge::EdgeMode::Off {
+            self.sync_edge_if_dirty().await;
+        }
         self.metrics.since(Step::LocalRequest, started);
         drop(reply.send(answer));
+    }
+
+    async fn sync_edge_if_dirty(&mut self) {
+        if self.edge.take_netmap_dirty() {
+            self.build_and_apply(false).await;
+        } else if self.edge.take_host_dirty()
+            && let (Some(devices), Some(netmap), Some(state)) =
+                (self.devices.as_ref(), self.netmap.as_ref(), self.state.as_ref())
+            && let Some(roster) = state.roster()
+        {
+            let params = self.filter_params(roster.object());
+            let outer_ports = edge_outer_ports(params);
+            self.edge
+                .sync_host_plane(devices.host(), netmap, &outer_ports)
+                .await;
+        }
     }
 
     /// Queues a `status` reply until the coordinator has answered a `Hello` sent now, or answers it at once
@@ -2549,6 +2766,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                     freshness: state.statements().map(Verified::to_wire).collect(),
                     presence: None,
                     server_time: 0,
+                    crls: state.crl().map(Verified::to_wire).into_iter().collect(),
                 },
             ),
             _ => (Vec::new(), 0, wire::Update::default()),
@@ -2626,6 +2844,138 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 }))
             }
         }
+    }
+
+    /// A signed mesh CRL from the admin tool: verified, applied, cached, and propagated.
+    async fn submit_crl(&mut self, submit: wire::SubmitCrl) -> wire::LocalReply {
+        let Some(signed_wire) = submit.crl else {
+            return notice("SubmitCrl holds no CRL");
+        };
+        if !self.cache.is_accepting() {
+            return notice(
+                "the cache could not be read: this agent accepts nothing until a restore or a new join",
+            );
+        }
+        let Some(state) = self.state.as_mut() else {
+            return notice("this agent has no mesh yet: run hopak admin init");
+        };
+        let started = Instant::now();
+        let signed: Signed<RevocationList> = match Signed::from_wire(signed_wire) {
+            Ok(signed) => signed,
+            Err(error) => return notice(&chain(&error).to_string()),
+        };
+        let applied = state.apply_crl(signed);
+        self.metrics.since(Step::Take, started);
+        match applied {
+            Ok(outcome) => {
+                let crl_number = state.crl_number().map(|n| n.get()).unwrap_or(0);
+                if outcome.is_changed() {
+                    self.metrics.add(Count::ObjectsTaken, 1);
+                    tracing::info!(crl_number, from = "admin", "mesh CRL applied");
+                    self.after_change().await;
+                    if let Some(error) = &self.cache_error {
+                        return wire::LocalReply::from(Reply::Notice(wire::Notice {
+                            code: u32::from(NoticeCode::StoreUnwritable),
+                            retry_after_s: 0,
+                            text: format!(
+                                "CRL {crl_number} is applied, but the cache could not be written: {error}"
+                            ),
+                        }));
+                    }
+                }
+                wire::LocalReply::from(Reply::Ack(wire::Ack {
+                    stored: Some(wire::ack::Stored::CrlNumber(crl_number)),
+                }))
+            }
+            Err(rejection) => {
+                self.refused_by(Origin::Admin, 1);
+                tracing::warn!(error = %chain(&rejection), from = "admin", "CRL refused");
+                notice(&chain(&rejection).to_string())
+            }
+        }
+    }
+
+    /// Rotates, stages, or commits this node's `hpk0` mesh WireGuard key on operator request.
+    async fn rekey(&mut self, req: &wire::LocalRekey) -> wire::LocalReply {
+        if !self.cache.is_accepting() {
+            return notice(
+                "the cache could not be read: this agent refuses key rotation until cache recovery",
+            );
+        }
+        let Some(anchor) = self.anchor else {
+            return notice("this agent has no mesh yet: run hopak admin init or hopak join");
+        };
+        let now = self.wall();
+        let old_wg_pub = self.keys.mesh.public_key();
+        let is_infra = self
+            .state
+            .as_ref()
+            .and_then(|s| s.member(anchor.node))
+            .is_some_and(|m| {
+                let r = m.roles();
+                r.contains(Roles::RELAY) || r.contains(Roles::GATEWAY) || r.contains(Roles::COORDINATOR)
+            });
+        let action_label = match req.mode {
+            // 0 = rotate now (generate new mesh.key, persist, re-sign NodeRecord, reconfigure hpk0)
+            0 => {
+                if is_infra && !req.force {
+                    return notice(
+                        "this node is a relay, gateway, or coordinator: use `hopak rekey --announce` then \
+                         `hopak rekey --commit` for zero-downtime rotation, or pass `--force` to rotate immediately",
+                    );
+                }
+                if let Err(err) = self.rotate_mesh_key_now(now).await {
+                    return notice(&format!("rotating mesh.key failed: {err}"));
+                }
+                "rotated"
+            }
+            // 1 = announce next_wg_pub (stage next_mesh.key and publish in NodeRecord)
+            1 => {
+                if let Err(err) = self.stage_next_mesh_key_now().await {
+                    return notice(&format!("staging next_mesh.key failed: {err}"));
+                }
+                "announced"
+            }
+            // 2 = commit staged next_mesh.key into mesh.key
+            2 => {
+                let Some(staged) = self.next_mesh_key.take() else {
+                    return notice("no staged next_mesh.key to commit; run `hopak rekey --announce` first");
+                };
+                if let Err(err) = self.install_mesh_key(staged, now).await {
+                    return notice(&format!("committing next_mesh.key failed: {err}"));
+                }
+                "committed"
+            }
+            other => {
+                return notice(&format!("unknown rekey mode {other}"));
+            }
+        };
+        let changed = self.refresh_record();
+        if changed {
+            self.after_change().await;
+        } else {
+            self.reconcile(true).await;
+        }
+        let seq = self
+            .state
+            .as_ref()
+            .and_then(|s| s.record(anchor.node))
+            .map(|r| r.object().seq().get())
+            .unwrap_or(0);
+        let key_issued_at = self.mesh_key_issued_at.unwrap_or(now).as_secs();
+        let next_wg_pub = self
+            .next_mesh_key
+            .as_ref()
+            .map(|k| Vec::from(k.public_key()))
+            .unwrap_or_default();
+        wire::LocalReply::from(Reply::Rekey(wire::LocalRekeyReply {
+            old_wg_pub: old_wg_pub.into(),
+            active_wg_pub: self.keys.mesh.public_key().into(),
+            next_wg_pub,
+            key_issued_at,
+            record_seq: seq,
+            action: action_label.to_owned(),
+        }))
     }
 
     /// A spoke's preshared key: kept only if it matches the commitment of a verified spoke entry that names
@@ -2775,6 +3125,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         }
         let view = status::View {
             keys: &self.keys,
+            mesh_key_issued_at: self.mesh_key_issued_at,
+            next_mesh_key: self.next_mesh_key.as_ref().map(WgSecretKey::public_key),
             ports: self.ports,
             me: self.anchor.map(|anchor| (anchor.mesh, anchor.node)),
             enrolment: self.enrolment.as_ref().map(Enrolment::view),
@@ -2812,7 +3164,12 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             metrics: &self.metrics,
             dns: self.dns_view(),
             tunnel: &self.tunnel,
+            tcp_fallback: self.devices.as_ref().and_then(Devices::tcp_fallback_view),
             defense: self.defense_view(),
+            edge: (self.edge.mode() != hopak_core::edge::EdgeMode::Off).then(|| {
+                let now_inst = Instant::now();
+                self.edge.status_json(mono(self.origin, now_inst), now_inst)
+            }),
         };
         let json = status::render(&view).to_string();
         self.metrics.since(Step::Status, started);
@@ -3092,6 +3449,48 @@ fn instant_at(at: WallTime, now: WallTime) -> Instant {
     Instant::now() + wait.clamp(MIN_WAKE, REBUILD_INTERVAL)
 }
 
+async fn edge_prepare_netmap(edge: &mut crate::edge::EdgeRuntime, origin: Instant, netmap: &mut Netmap) {
+    let mnow = mono(origin, Instant::now());
+    edge.sync_authorized_exits(mnow, netmap.allowed_exits()).await;
+    let _changed = netmap.set_active_exit(edge.active_hopak_exit(), edge.tunnel_ipv6());
+    let _clear = edge.take_netmap_dirty();
+}
+
+async fn edge_sync_after_apply(
+    edge: &mut crate::edge::EdgeRuntime,
+    host: &hopak_host::LinuxHost,
+    netmap: &Netmap,
+    params: FilterParams,
+) {
+    let outer_ports = edge_outer_ports(params);
+    edge.sync_host_plane(host, netmap, &outer_ports).await;
+    let plan = netmap.address_plan();
+    edge.start_workers(
+        hopak_core::IpNet::from(plan.mesh4()),
+        hopak_core::IpNet::from(plan.ula().prefix()),
+    );
+    let _clear = edge.take_host_dirty();
+}
+
+/// Collects active outer tunnel UDP ports from [`FilterParams`] for `table inet hopak-edge`.
+fn edge_outer_ports(params: FilterParams) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(4);
+    for p in [
+        Some(params.wg_port()),
+        params.quic_port(),
+        params.gw_wg_port(),
+        params.gw_quic_port(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if p != 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    ports
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3132,7 +3531,6 @@ mod tests {
         //! test data that configures a device inside that namespace alone.
 
         use hopak_host::Nft;
-        use hopak_proto::Roles;
         use serde_json::{Value, json};
 
         use super::*;

@@ -187,9 +187,12 @@ pub struct Member {
     static_endpoints: Vec<Endpoint>,
     min_record_seq: RecordSeq,
     spoke_endpoint: Option<Endpoint>,
+    allowed_exits: Vec<NodeId>,
 }
 
 impl Member {
+    /// Maximum number of authorized exit node ids listed on one member (DESIGN.md section 5.10, row 166).
+    pub const MAX_ALLOWED_EXITS: usize = 16;
     /// The node's number, which has an IPv4 address in the mesh prefix.
     #[inline]
     pub fn node_id(&self) -> NodeId {
@@ -244,6 +247,13 @@ impl Member {
         self.spoke_endpoint.as_ref()
     }
 
+    /// The ordered `node_id`s of `Roles::EXIT` members this member is authorized to route internet
+    /// traffic through (DESIGN.md section 5.10, row 166).
+    #[inline]
+    pub fn allowed_exits(&self) -> &[NodeId] {
+        &self.allowed_exits
+    }
+
     /// Checks the fields of one member.
     fn validate(at: At, plan: AddressPlan, wire: wire::Member) -> Result<Self, ValidationError> {
         let node_id = node_id(at, plan, wire.node_id)?;
@@ -256,6 +266,24 @@ impl Member {
         if spoke_endpoint.is_some() && !roles.contains(Roles::GATEWAY) {
             return Err(at.fail(Rule::SpokeEndpointWithoutRole));
         }
+        if wire.allowed_exits.len() > Self::MAX_ALLOWED_EXITS {
+            return Err(at.fail(Rule::TooMany {
+                field: "allowed_exits",
+                got: wire.allowed_exits.len(),
+                max: Self::MAX_ALLOWED_EXITS,
+            }));
+        }
+        let mut allowed_exits = Vec::with_capacity(wire.allowed_exits.len());
+        for (item, raw_exit) in wire.allowed_exits.into_iter().enumerate() {
+            let exit: NodeId = at.value("allowed_exits", raw_exit)?;
+            if exit == node_id {
+                return Err(at.fail(Rule::SelfExit { exit }));
+            }
+            if let Some(first) = allowed_exits.iter().position(|&prev| prev == exit) {
+                return Err(at.fail(Rule::DuplicateExit { item, first }));
+            }
+            allowed_exits.push(exit);
+        }
         Ok(Self {
             node_id,
             name,
@@ -265,6 +293,7 @@ impl Member {
             static_endpoints,
             min_record_seq: RecordSeq::from(wire.min_record_seq),
             spoke_endpoint,
+            allowed_exits,
         })
     }
 }
@@ -967,6 +996,22 @@ fn members(
             return Err(at.fail(Rule::SecondCoordinator { first }));
         }
         members.push(member);
+    }
+    // Cross-member check: every `allowed_exits` target must name a member with `Roles::EXIT`.
+    for (position, member) in members.iter().enumerate() {
+        let at = At::new(KIND, Entry::Member { index: position });
+        for &exit in &member.allowed_exits {
+            let target = match index.ids.get(&exit) {
+                Some(&Slot::Member(idx)) => members.get(idx),
+                Some(Slot::Spoke(_) | Slot::Invite(_) | Slot::Tombstone(_)) | None => None,
+            };
+            let Some(target) = target else {
+                return Err(at.fail(Rule::UnknownExit { exit }));
+            };
+            if !target.roles.contains(Roles::EXIT) {
+                return Err(at.fail(Rule::NotAnExit { exit }));
+            }
+        }
     }
     Ok(members)
 }

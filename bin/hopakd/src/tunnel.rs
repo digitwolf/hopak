@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 
 use hopak_core::defense::DefenseSettingError;
 use hopak_core::{
-    BackendKind, CertMode, CongestionKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT, PqKem, PqSig,
-    SupportedProtocols, TunnelSettingError,
+    BackendKind, CertMode, CongestionKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT,
+    DEFAULT_TCP_FALLBACK_PORT, DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
+    TunnelSettingError,
 };
 
 use crate::defense::{DefenseOverrides, DefenseSettings, parse_allow_list, resolve_defense_settings};
@@ -77,6 +78,15 @@ pub struct TunnelSettings {
     pub participant_cert_der: Option<Vec<u8>>,
     /// Adaptive UDP port defense firewall settings (`designs/udp-port-defense-firewall.md` §3.3).
     pub defense: DefenseSettings,
+    /// Automatic UDP-to-TCP/443 TLS 1.3 fallback policy (`auto`, `off`, or `force`).
+    pub tcp_fallback: TcpFallbackMode,
+    /// Remote dial and local listen port for TCP/443 fallback (`443` by default).
+    pub tcp_fallback_port: u16,
+    /// Explicit TCP/443 listener toggle (`None` = auto best-effort on `hpk0`, `Some(true)` =
+    /// mandatory bind on `hpk0`, `Some(false)` = outbound client fallback only).
+    pub tcp_fallback_listen: Option<bool>,
+    /// TLS SNI and HTTP `Host` header presented on TCP/443 fallback connections.
+    pub tcp_fallback_sni: String,
 }
 
 impl Default for TunnelSettings {
@@ -94,6 +104,10 @@ impl Default for TunnelSettings {
             owner_ca_cert_der: None,
             participant_cert_der: None,
             defense: DefenseSettings::default(),
+            tcp_fallback: TcpFallbackMode::Auto,
+            tcp_fallback_port: DEFAULT_TCP_FALLBACK_PORT,
+            tcp_fallback_listen: None,
+            tcp_fallback_sni: DEFAULT_TCP_FALLBACK_SNI.to_owned(),
         }
     }
 }
@@ -125,6 +139,14 @@ pub struct TunnelOverrides {
     pub participant_cert: Option<PathBuf>,
     /// Overrides for adaptive UDP port defense settings.
     pub defense: DefenseOverrides,
+    /// Override for the TCP/443 fallback mode (`auto`, `off`, or `force`).
+    pub tcp_fallback: Option<TcpFallbackMode>,
+    /// Override for the TCP/443 fallback port (`1..=65535`).
+    pub tcp_fallback_port: Option<u16>,
+    /// Override for enabling or disabling the inbound TCP/443 fallback listener.
+    pub tcp_fallback_listen: Option<bool>,
+    /// Override for the TLS SNI / HTTP `Host` header on TCP/443 fallback connections.
+    pub tcp_fallback_sni: Option<String>,
 }
 
 impl TunnelSettings {
@@ -133,9 +155,12 @@ impl TunnelSettings {
         self.owner_ca_cert_der.is_some() && self.participant_cert_der.is_some()
     }
 
-    /// Converts into [`hopak_quinn::QuinnSettings`] when compiled with `backend-quinn`.
+    /// Converts into [`hopak_quinn::QuinnSettings`] for `device` when compiled with `backend-quinn`.
+    ///
+    /// Only the mesh device (`DeviceId::Mesh`) binds the inbound TCP/443 fallback listener so
+    /// dual-device hubs (`hpk0` + `hpk-gw0`) never collide on the same TCP port.
     #[cfg(feature = "backend-quinn")]
-    pub fn to_quinn_settings(&self) -> hopak_quinn::QuinnSettings {
+    pub fn to_quinn_settings(&self, device: hopak_core::DeviceId) -> hopak_quinn::QuinnSettings {
         let owner_ca = match (&self.owner_ca_cert_der, &self.participant_cert_der) {
             (Some(root), Some(leaf)) => Some(hopak_quinn::OwnerCaMaterial {
                 root_ca_cert_der: root.clone(),
@@ -143,12 +168,30 @@ impl TunnelSettings {
             }),
             _ => None,
         };
+        let (listen_port, listen_best_effort) =
+            if device == hopak_core::DeviceId::Mesh && self.tcp_fallback.is_enabled() {
+                match self.tcp_fallback_listen {
+                    Some(true) => (Some(self.tcp_fallback_port), false),
+                    Some(false) => (None, false),
+                    None => (Some(self.tcp_fallback_port), true),
+                }
+            } else {
+                (None, false)
+            };
         hopak_quinn::QuinnSettings {
             cert_mode: self.cert_mode,
             pq_kem: self.pq_kem,
             pq_sig: self.pq_sig,
             congestion: self.congestion,
             owner_ca,
+            tcp_fallback: hopak_quinn::TcpFallbackSettings {
+                mode: self.tcp_fallback,
+                port: self.tcp_fallback_port,
+                listen_port,
+                listen_best_effort,
+                sni: self.tcp_fallback_sni.clone(),
+                ..hopak_quinn::TcpFallbackSettings::default()
+            },
             ..hopak_quinn::QuinnSettings::default()
         }
     }
@@ -209,6 +252,12 @@ impl TunnelSettings {
         let _infallible = writeln!(text, "defense_ban_ttl_s = {}", self.defense.ban_ttl_s);
         let _infallible = writeln!(text, "defense_ban_threshold = {}", self.defense.ban_threshold);
         let _infallible = writeln!(text, "defense_flood_sources = {}", self.defense.flood_sources);
+        let _infallible = writeln!(text, "tcp_fallback = {}", self.tcp_fallback);
+        let _infallible = writeln!(text, "tcp_fallback_port = {}", self.tcp_fallback_port);
+        if let Some(listen) = self.tcp_fallback_listen {
+            let _infallible = writeln!(text, "tcp_fallback_listen = {listen}");
+        }
+        let _infallible = writeln!(text, "tcp_fallback_sni = {}", self.tcp_fallback_sni);
         text
     }
 
@@ -242,6 +291,10 @@ fn merge_overrides(base: TunnelOverrides, high: &TunnelOverrides) -> TunnelOverr
         owner_ca_cert: high.owner_ca_cert.clone().or(base.owner_ca_cert),
         participant_cert: high.participant_cert.clone().or(base.participant_cert),
         defense: high.defense.clone(),
+        tcp_fallback: high.tcp_fallback.or(base.tcp_fallback),
+        tcp_fallback_port: high.tcp_fallback_port.or(base.tcp_fallback_port),
+        tcp_fallback_listen: high.tcp_fallback_listen.or(base.tcp_fallback_listen),
+        tcp_fallback_sni: high.tcp_fallback_sni.clone().or(base.tcp_fallback_sni),
     }
 }
 
@@ -294,6 +347,32 @@ fn apply_merged_overrides(
     }
     if let Some(cc) = merged.congestion {
         out.congestion = cc;
+    }
+    if let Some(mode) = merged.tcp_fallback {
+        out.tcp_fallback = mode;
+    }
+    if let Some(port) = merged.tcp_fallback_port {
+        if port == 0 {
+            return Err(StateError::SettingsSyntax {
+                path: settings_path.to_owned(),
+                line: 0,
+                detail: "tcp_fallback_port must be between 1 and 65535".to_owned(),
+            });
+        }
+        out.tcp_fallback_port = port;
+    }
+    if let Some(listen) = merged.tcp_fallback_listen {
+        out.tcp_fallback_listen = Some(listen);
+    }
+    if let Some(sni) = &merged.tcp_fallback_sni {
+        if sni.is_empty() || sni.len() > 253 || !sni.is_ascii() {
+            return Err(StateError::SettingsSyntax {
+                path: settings_path.to_owned(),
+                line: 0,
+                detail: "tcp_fallback_sni must be a non-empty ASCII hostname (<= 253 chars)".to_owned(),
+            });
+        }
+        out.tcp_fallback_sni.clone_from(sni);
     }
     Ok(())
 }
@@ -437,6 +516,19 @@ fn parse_overrides_text(path: &Path, text: &str) -> Result<TunnelOverrides, Stat
             "congestion" => out.congestion = Some(val.parse().map_err(bad)?),
             "owner_ca_cert" => out.owner_ca_cert = Some(PathBuf::from(val)),
             "participant_cert" => out.participant_cert = Some(PathBuf::from(val)),
+            "tcp_fallback" => out.tcp_fallback = Some(val.parse().map_err(bad)?),
+            "tcp_fallback_port" => {
+                out.tcp_fallback_port = Some(parse_u16_setting(path, line_no, "tcp_fallback_port", val)?);
+            }
+            "tcp_fallback_listen" => {
+                out.tcp_fallback_listen =
+                    Some(val.parse::<bool>().map_err(|_err| StateError::SettingsSyntax {
+                        path: path.to_owned(),
+                        line: line_no,
+                        detail: format!("invalid tcp_fallback_listen `{val}` (expected true or false)"),
+                    })?);
+            }
+            "tcp_fallback_sni" => out.tcp_fallback_sni = Some(val.to_owned()),
             other => {
                 if !parse_defense_key(path, line_no, other, val, &mut out.defense)? {
                     return Err(StateError::SettingsSyntax {
@@ -563,11 +655,23 @@ mod tests {
                 owner_ca_cert_der: None,
                 participant_cert_der: None,
                 defense: DefenseSettings::default(),
+                tcp_fallback: TcpFallbackMode::Force,
+                tcp_fallback_port: 8443,
+                tcp_fallback_listen: Some(true),
+                tcp_fallback_sni: "edge.example.com".to_owned(),
             };
             custom.store(&dir, None).expect("store");
 
             let loaded = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).expect("load stored");
             assert_eq!(loaded, custom);
+            let q_mesh = loaded.to_quinn_settings(hopak_core::DeviceId::Mesh);
+            assert_eq!(q_mesh.tcp_fallback.mode, TcpFallbackMode::Force);
+            assert_eq!(q_mesh.tcp_fallback.port, 8443);
+            assert_eq!(q_mesh.tcp_fallback.listen_port, Some(8443));
+            assert!(!q_mesh.tcp_fallback.listen_best_effort);
+            assert_eq!(q_mesh.tcp_fallback.sni, "edge.example.com");
+            let q_gw = loaded.to_quinn_settings(hopak_core::DeviceId::Gateway);
+            assert_eq!(q_gw.tcp_fallback.listen_port, None);
 
             // `owner-ca` on `quinn` without cert paths fails cleanly.
             let missing_ca = TunnelOverrides {

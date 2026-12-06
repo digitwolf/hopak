@@ -215,6 +215,17 @@ fn draw_bar(frame: &mut Frame<'_>, app: &App, now: Instant, area: Rect) {
                 right.push(toned(label, tone));
             }
         }
+        if let Some(edge) = &snapshot.edge {
+            let (mark, label, tone) = if let Some(exit) = &edge.active_exit {
+                ("   ● ", format!("SHIELD ({exit})"), Tone::Good)
+            } else if edge.exit_state == "fail_closed" {
+                ("   ✗ ", "SHIELD CLOSED".to_owned(), Tone::Bad)
+            } else {
+                ("   ▲ ", "SHIELD FAIL-OPEN".to_owned(), Tone::Warn)
+            };
+            right.push(toned(mark, tone));
+            right.push(toned(label, tone));
+        }
     }
     if let Some(updated) = app.updated {
         let age = now.saturating_duration_since(updated).as_secs();
@@ -404,16 +415,27 @@ fn draw_overview(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Re
         fields_card(frame, "Enrolment", &snapshot.enrolment, enrolment);
         rest
     };
-    let health_area = if let Some(defense) = &snapshot.defense {
-        let [defense_area, health] = Layout::vertical([
+    let after_defense = if let Some(defense) = &snapshot.defense {
+        let [defense_area, rest] = Layout::vertical([
             Constraint::Length(clamp(defense.fields.len()).saturating_add(2)),
             Constraint::Fill(1),
         ])
         .areas(left_after_enrolment);
         fields_card(frame, "Defense", &defense.fields, defense_area);
-        health
+        rest
     } else {
         left_after_enrolment
+    };
+    let health_area = if let Some(edge) = &snapshot.edge {
+        let [edge_area, health] = Layout::vertical([
+            Constraint::Length(clamp(edge.fields.len()).saturating_add(2)),
+            Constraint::Fill(1),
+        ])
+        .areas(after_defense);
+        fields_card(frame, "Home Edge Shield", &edge.fields, edge_area);
+        health
+    } else {
+        after_defense
     };
     let mut lines: Vec<Line<'_>> = snapshot
         .health

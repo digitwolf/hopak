@@ -11,7 +11,10 @@ use hopak_core::dns::Zone;
 use hopak_core::path::PathState;
 use hopak_core::{DeviceId, Netmap, NetmapError, Peer, PeerKind, PeerStats, WgError};
 use hopak_host::{ForwardFlag, Forwarding, IfName, Uplinks, server_arg};
-use hopak_proto::{Candidate, MeshId, NodeId, RosterHash, Serial, WallTime, chain};
+use hopak_proto::{
+    Candidate, KEY_MAX_LIFETIME_SECS, KEY_ROTATION_SECS, KeyLifecycle, MeshId, NodeId, RosterHash, Serial,
+    WallTime, WgPublicKey, chain,
+};
 use hopak_trust::{FreshnessVerdict, Psk, SpokeStanding, TrustState, Verified};
 use serde_json::{Value, json};
 
@@ -41,6 +44,10 @@ pub(crate) type Snapshots = [(DeviceId, Result<Vec<PeerStats>, WgError>); 2];
 pub(crate) struct View<'a> {
     /// The node's keys; only their public halves are shown.
     pub(crate) keys: &'a NodeKeys,
+    /// When `keys.mesh` was issued (used for 90-day rotation / 360-day expiry lifecycle).
+    pub(crate) mesh_key_issued_at: Option<WallTime>,
+    /// Optional staged next mesh WireGuard public key for two-phase key rotation.
+    pub(crate) next_mesh_key: Option<WgPublicKey>,
     /// The ports of the two devices.
     pub(crate) ports: Ports,
     /// The mesh and the node id, once `init` or `join` wrote the anchor or the join file.
@@ -98,8 +105,29 @@ pub(crate) struct View<'a> {
     pub(crate) dns: DnsView<'a>,
     /// The active mesh tunnel backend and PQC certificate mode.
     pub(crate) tunnel: &'a TunnelSettings,
+    /// Live TCP/443 fallback carrier telemetry when `hpk0` runs `QuinnBackend`.
+    pub(crate) tcp_fallback: Option<TcpFallbackView>,
     /// Aggregate adaptive UDP port defense telemetry (never exposes raw source IPs).
     pub(crate) defense: DefenseView,
+    /// Optional Home Edge Shield summary (present whenever `edge.mode != off`).
+    pub(crate) edge: Option<Value>,
+}
+
+/// Live TCP/443 fallback carrier snapshot rendered under `"tunnel"` in `status --json`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct TcpFallbackView {
+    /// Bound local TCP/443 fallback listener address, if listening.
+    pub(crate) listen_addr: Option<String>,
+    /// Number of peers currently routed over TCP/443 fallback.
+    pub(crate) active_peers: usize,
+    /// Total UDP-to-TCP/443 failover transitions since daemon start.
+    pub(crate) failover_switches: u64,
+    /// Total hitless TCP/443-to-UDP recoveries since daemon start.
+    pub(crate) udp_recoveries: u64,
+    /// Total unauthenticated HTTPS probes served the `404 Not Found` decoy.
+    pub(crate) decoy_responses: u64,
+    /// Total rejected TCP/443 upgrade attempts.
+    pub(crate) rejected_upgrades: u64,
 }
 
 /// Aggregate snapshot of the UDP port defense subsystem for `status --json` and `DefenseStatusReply`
@@ -440,7 +468,32 @@ pub(crate) fn render(view: &View<'_>) -> Value {
     let me = view.me.map(|(_, node)| node);
     let member = me.and_then(|me| state.and_then(|state| state.member(me)));
     let record = me.and_then(|me| state.and_then(|state| state.record(me)));
-    json!({
+    let key_issued_at = view
+        .mesh_key_issued_at
+        .or_else(|| record.and_then(|r| r.object().key_issued_at()));
+    let key_rotation_due_at =
+        key_issued_at.map(|t| WallTime::from(t.as_secs().saturating_add(KEY_ROTATION_SECS)));
+    let key_expires_at =
+        key_issued_at.map(|t| WallTime::from(t.as_secs().saturating_add(KEY_MAX_LIFETIME_SECS)));
+    let key_lifecycle = match key_issued_at {
+        None => "current",
+        Some(issued) => match view.now.secs_since(issued) {
+            Some(age) if age >= KEY_MAX_LIFETIME_SECS => "expired",
+            Some(age) if age >= KEY_ROTATION_SECS => "rotation_due",
+            _ => "current",
+        },
+    };
+    let crl = state.and_then(TrustState::crl).map(|verified| {
+        let obj = verified.object();
+        json!({
+            "number": obj.crl_number().get(),
+            "entries": obj.entries().len(),
+            "issued_at": obj.issued_at().as_secs(),
+            "next_update": obj.next_update().as_secs(),
+            "stale": obj.is_stale(view.now),
+        })
+    });
+    let mut doc = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "node": {
             "initialised": view.me.is_some(),
@@ -451,6 +504,11 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "roles_bits": member.map(|member| member.roles().bits()),
             "identity": view.keys.identity.public_key().to_string(),
             "mesh_key": view.keys.mesh.public_key().to_string(),
+            "mesh_key_issued_at": key_issued_at.map(WallTime::as_secs),
+            "mesh_key_rotation_due_at": key_rotation_due_at.map(WallTime::as_secs),
+            "mesh_key_expires_at": key_expires_at.map(WallTime::as_secs),
+            "mesh_key_lifecycle": key_lifecycle,
+            "next_mesh_key": view.next_mesh_key.map(|k| k.to_string()),
             "gateway_key": view.keys.gateway.public_key().to_string(),
             "wg_port": view.ports.wg,
             "gw_port": view.ports.gw,
@@ -479,7 +537,14 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "seq": record.object().seq().get(),
             "issued_at": record.object().issued_at().as_secs(),
             "not_after": record.object().not_after().as_secs(),
+            "key_issued_at": record.object().key_issued_at().map(WallTime::as_secs),
+            "key_lifecycle": match record.object().key_lifecycle(view.now) {
+                KeyLifecycle::Current => "current",
+                KeyLifecycle::RotationDue => "rotation_due",
+                KeyLifecycle::Expired => "expired",
+            },
         })),
+        "crl": crl,
         "cache": cache(view.cache, view.cache_file, view.cache_error),
         "enrolment": view.enrolment.map(|enrolment| enrolment_json(&enrolment)),
         "bootstrap": view.bootstrap.map(|(plan, key)| bootstrap_json(&plan, key)),
@@ -513,21 +578,38 @@ pub(crate) fn render(view: &View<'_>) -> Value {
                 .map(|alarm| format!("{alarm:?}"))
                 .collect::<Vec<_>>()
         }),
-        "tunnel": {
-            "backend": view.tunnel.backend.as_str(),
-            "protocols": view.tunnel.protocols.as_str(),
-            "compiled_backends": compiled_backends().as_str(),
-            "wg_port": view.ports.wg,
-            "quic_port": view.ports.quic,
-            "cert_mode": view.tunnel.cert_mode.as_str(),
-            "pq_kem": view.tunnel.pq_kem.as_str(),
-            "pq_sig": view.tunnel.pq_sig.as_str(),
-            "congestion": view.tunnel.congestion.as_str(),
-            "owner_ca_configured": view.tunnel.owner_ca_configured(),
-        },
+        "tunnel": tunnel_json(view),
         "defense": defense_json(&view.defense),
         "metrics": view.metrics.to_json(),
         "now": view.now.as_secs(),
+    });
+    if let (Some(obj), Some(edge)) = (doc.as_object_mut(), view.edge.as_ref()) {
+        obj.insert(String::from("edge"), edge.clone());
+    }
+    doc
+}
+
+fn tunnel_json(view: &View<'_>) -> Value {
+    json!({
+        "backend": view.tunnel.backend.as_str(),
+        "protocols": view.tunnel.protocols.as_str(),
+        "compiled_backends": compiled_backends().as_str(),
+        "wg_port": view.ports.wg,
+        "quic_port": view.ports.quic,
+        "cert_mode": view.tunnel.cert_mode.as_str(),
+        "pq_kem": view.tunnel.pq_kem.as_str(),
+        "pq_sig": view.tunnel.pq_sig.as_str(),
+        "congestion": view.tunnel.congestion.as_str(),
+        "owner_ca_configured": view.tunnel.owner_ca_configured(),
+        "tcp_fallback": view.tunnel.tcp_fallback.as_str(),
+        "tcp_fallback_port": view.tunnel.tcp_fallback_port,
+        "tcp_fallback_sni": view.tunnel.tcp_fallback_sni,
+        "tcp_fallback_listen_addr": view.tcp_fallback.as_ref().and_then(|t| t.listen_addr.as_deref()),
+        "tcp_fallback_active_peers": view.tcp_fallback.as_ref().map(|t| t.active_peers).unwrap_or(0),
+        "tcp_fallback_failover_switches": view.tcp_fallback.as_ref().map(|t| t.failover_switches).unwrap_or(0),
+        "tcp_fallback_udp_recoveries": view.tcp_fallback.as_ref().map(|t| t.udp_recoveries).unwrap_or(0),
+        "tcp_fallback_decoy_responses": view.tcp_fallback.as_ref().map(|t| t.decoy_responses).unwrap_or(0),
+        "tcp_fallback_rejected_upgrades": view.tcp_fallback.as_ref().map(|t| t.rejected_upgrades).unwrap_or(0),
     })
 }
 
@@ -1009,6 +1091,7 @@ fn spokes(view: &View<'_>) -> Value {
                 "standing": match standing {
                     Some(SpokeStanding::Active { .. }) => "active",
                     Some(SpokeStanding::Lapsed { .. }) => "lapsed",
+                    Some(SpokeStanding::Revoked) => "revoked",
                     None => "withheld",
                 },
                 "psk_held": me == Some(spoke.gateway()) && view.psks.contains_key(&node),

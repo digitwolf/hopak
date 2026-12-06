@@ -330,6 +330,7 @@ fn openings(records: usize) -> [wire::Envelope; 2] {
         roster_serial: 7,
         roster_hash: vec![0x33; 32],
         record_seqs: vec![wire::RecordHead::default(); records],
+        crl_number: 0,
     };
     let hello = wire::Hello {
         heads: Some(heads.clone()),
@@ -698,8 +699,8 @@ fn a_control_listener_is_a_frame_without_a_message_to_a_receiver_that_predates_i
         .collect::<Result<_, _>>()?;
     assert_eq!(old, [None, Some(OldMsg::Ping(wire::Ping {}))]);
 
-    // This version reads the number after its last in the same way.
-    assert_eq!(decode_envelope(&[0x7A, 0x00]), Err(FrameError::NoMessage));
+    // This version reads the number after its last (field 16) in the same way.
+    assert_eq!(decode_envelope(&[0x82, 0x01, 0x00]), Err(FrameError::NoMessage));
     Ok(())
 }
 

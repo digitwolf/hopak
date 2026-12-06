@@ -756,6 +756,7 @@ async fn open_virtio_backend(seed: u8) -> (QuinnBackend, UnixDatagram, hopak_pro
         congestion: CongestionKind::Unconstrained,
         owner_ca: None,
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ..QuinnSettings::default()
     };
     let sk = WgSecretKey::from_bytes(&[seed; 32]);
     let pk = sk.public_key();

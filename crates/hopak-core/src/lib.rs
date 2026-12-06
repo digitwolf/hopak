@@ -191,8 +191,11 @@
 pub mod control;
 pub mod defense;
 pub mod dns;
+pub mod edge;
+pub mod edge_dns;
 pub mod gossip;
 pub mod path;
+pub mod threat;
 
 mod backend;
 mod candidate;
@@ -209,15 +212,16 @@ pub use backend::{BackendCaps, DeviceId, DeviceSpec, PeerOp, PeerStats, WgBacken
 pub use candidate::sanitise;
 pub use diff::{diff, prune};
 pub use error::{CandidateError, IpNetError, NetmapError, WgError};
-pub use exit::{EXIT_BLOCKED_V4, exit_forwards_to};
+pub use exit::{EXIT_BLOCKED_V4, EXIT_BLOCKED_V6, exit_forwards_to, exit_forwards_to_v6};
 pub use net::IpNet;
 pub use netmap::{
-    Access, Device, ExitSpoke, KEEPALIVE_S, Keepalive, MemberPeer, Netmap, NetmapBuilder, NetmapPolicy, Peer,
-    PeerKind, Relay, Route, SpokePeer, build_netmap,
+    Access, Device, ExitMember, ExitSpoke, KEEPALIVE_S, Keepalive, MemberPeer, Netmap, NetmapBuilder,
+    NetmapPolicy, Peer, PeerKind, Relay, Route, SpokePeer, build_netmap,
 };
 pub use sync::DeviceSync;
 pub use time::{Mono, Seed};
 pub use tunnel::{
-    BackendKind, CertMode, CongestionKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT, PqKem, PqSig,
-    SupportedProtocols, TunnelSettingError,
+    BackendKind, CertMode, CongestionKind, DEFAULT_GW_QUIC_PORT, DEFAULT_QUIC_PORT,
+    DEFAULT_TCP_FALLBACK_PORT, DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
+    TunnelSettingError,
 };

@@ -14,6 +14,7 @@
 use prost::Message;
 
 use crate::codes::SignedKind;
+use crate::crl::RevocationList;
 use crate::error::{ObjectError, ValidationError};
 use crate::ids::MeshId;
 use crate::record::{FreshnessStmt, NodeRecord, Redemption};
@@ -29,6 +30,8 @@ pub const MAX_NODE_RECORD_LEN: usize = 4 * 1024;
 pub const MAX_REDEMPTION_LEN: usize = 256;
 /// The longest freshness statement payload, in bytes. A statement is about 90 bytes.
 pub const MAX_FRESHNESS_LEN: usize = 256;
+/// The longest revocation list (CRL) payload, in bytes: 64 KiB, comfortably holding 1024 entries.
+pub const MAX_CRL_LEN: usize = 64 * 1024;
 /// The longest encoded `Signed`, in bytes: the longest payload and 128 bytes for the other fields, which
 /// take 84 with an Ed25519 signature.
 pub const MAX_SIGNED_LEN: usize = MAX_ROSTER_LEN + 128;
@@ -72,6 +75,12 @@ impl sealed::Sealed for wire::FreshnessStmt {}
 impl Payload for wire::FreshnessStmt {
     const KIND: SignedKind = SignedKind::Freshness;
     const MAX_LEN: usize = MAX_FRESHNESS_LEN;
+}
+
+impl sealed::Sealed for wire::RevocationList {}
+impl Payload for wire::RevocationList {
+    const KIND: SignedKind = SignedKind::Crl;
+    const MAX_LEN: usize = MAX_CRL_LEN;
 }
 
 /// A signed object in its validated form: a [`Roster`], a [`NodeRecord`], a [`Redemption`] or a
@@ -133,6 +142,7 @@ validated!(Roster, wire::Roster);
 validated!(NodeRecord, wire::NodeRecord);
 validated!(Redemption, wire::Redemption);
 validated!(FreshnessStmt, wire::FreshnessStmt);
+validated!(RevocationList, wire::RevocationList);
 
 /// Decodes a `Signed` of at most [`MAX_SIGNED_LEN`] bytes.
 ///

@@ -52,6 +52,7 @@ pub fn encode(batch: &Batch) -> Result<Vec<u8>, CacheError> {
         freshness: batch.freshness.clone(),
         presence: None,
         server_time: 0,
+        crls: batch.crls.clone(),
     }
     .encode_to_vec();
     let len = HEADER_LEN.saturating_add(content.len());
@@ -123,6 +124,7 @@ pub fn decode(bytes: &[u8], path: &Path) -> Result<Batch, CacheError> {
         rosters: update.roster_path,
         records: update.records,
         freshness: update.freshness,
+        crls: update.crls,
     })
 }
 

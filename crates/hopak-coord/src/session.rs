@@ -348,6 +348,18 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                     Err(error) => self.unanswered(&error).await,
                 }
             }
+            Msg::SubmitCrl(submit) => {
+                let Some(signed) = submit.crl else {
+                    return self
+                        .notice(None, 0, "SubmitCrl holds no CRL")
+                        .await
+                        .map(|()| Flow::Go);
+                };
+                match self.store.submit_crl(signed, origin).await {
+                    Ok(verdict) => self.send(crl_answer(verdict)).await.map(|()| Flow::Go),
+                    Err(error) => self.unanswered(&error).await,
+                }
+            }
             Msg::PublishRecord(publish) => {
                 let Some(signed) = publish.record else {
                     return self
@@ -611,6 +623,18 @@ pub(crate) fn record_answer(verdict: RecordVerdict) -> Msg {
     }
 }
 
+/// The answer to a `SubmitCrl` the store judged: `Ack` or a `Notice`.
+pub(crate) fn crl_answer(verdict: crate::store::CrlVerdict) -> Msg {
+    match verdict {
+        crate::store::CrlVerdict::Stored { number } | crate::store::CrlVerdict::Held { number } => {
+            Msg::Ack(wire::Ack {
+                stored: Some(wire::ack::Stored::CrlNumber(number.get())),
+            })
+        }
+        crate::store::CrlVerdict::Refused(rejection) => notice(None, 0, &chain(&rejection).to_string()),
+    }
+}
+
 /// Judges and stores every object of an `Update` a local client sent, rosters first (section 4.3). The
 /// store logs and audits what it refuses; the client is told nothing. Stops at the first request the store
 /// does not answer, and returns its error: the objects after it are not judged.
@@ -623,6 +647,9 @@ async fn take_update(store: &StoreService, update: wire::Update, origin: Origin)
     }
     for signed in update.freshness {
         store.publish_freshness(signed, origin).await?;
+    }
+    for signed in update.crls {
+        store.submit_crl(signed, origin).await?;
     }
     Ok(())
 }

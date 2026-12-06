@@ -238,6 +238,140 @@ async fn sign_invite(
     Ok((state, invite))
 }
 
+/// Signs a join invite into the roster and returns `(node_id, serial, token_text, not_after)` without
+/// blocking for the newcomer's redemption (used by `hopak web`).
+pub(crate) async fn sign_invite_for_web(
+    paths: &Paths,
+    args: &InviteArgs,
+    session: &mut Session,
+    out: &mut impl Write,
+) -> anyhow::Result<(NodeId, Serial, String, WallTime)> {
+    let mesh = session.mesh;
+    let name = args.name.as_str();
+    let now = session.clock.now();
+    let roles = args.roles.iter().fold(Roles::NONE, |roles, role| roles | role.0);
+    check_invite(session.base.roster(), name, roles, now)?;
+    let host = introducer(&session.base)?;
+    let node = roster::next_node_id(session.base.roster())?;
+    let seed = new_seed(&Random::system())?;
+    let not_after = now
+        .checked_add_secs(args.expires.secs())
+        .context("the expiry is too far")?;
+    let mut message = session.base.message()?;
+    roster::add_invite(
+        &mut message,
+        &NewInvite {
+            node,
+            name,
+            credential: seed
+                .credential_key(mesh, node)
+                .context("deriving the invite credential key")?
+                .public_key(),
+            wg_key: seed
+                .wg_key(mesh, node)
+                .context("deriving the invite WireGuard key")?
+                .public_key(),
+            tags: &args.tags,
+            roles,
+            not_after,
+        },
+    );
+    let roster = session.successor(message)?;
+    let serial = roster.serial();
+    let text = join_token(mesh, session, &roster, &host, node, &seed, not_after)?;
+    drop(seed);
+    let signed = session.sign_and_record(&roster, out)?;
+    session.hand_signed(&signed, serial, out).await?;
+    session.finish(paths, &signed, serial, out).await?;
+    let token_str = text.expose_str().to_owned();
+    Ok((node, serial, token_str, not_after))
+}
+
+/// Lists all valid unconfirmed redemptions currently held by the coordinator for open or lapsed invites.
+pub(crate) async fn pending_redemptions_for_web(
+    paths: &Paths,
+    base: &crate::roster::Base,
+    now: WallTime,
+) -> anyhow::Result<Vec<(String, NodeId, String, u64, bool)>> {
+    let state = base.state();
+    let mesh = state.mesh_id();
+    let invites: Vec<Invite> = base.roster().invites().to_vec();
+    if invites.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut watch = Watch::open(paths, mesh)
+        .await
+        .context("the coordinator, which holds the redemptions, is not reachable")?;
+    let deadline = Instant::now() + COLLECT;
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(enrol) = watch
+        .next_enrol(deadline.saturating_duration_since(Instant::now()))
+        .await?
+    {
+        for inv in &invites {
+            if seen.contains(&inv.node_id()) {
+                continue;
+            }
+            if let Pushed::Valid { enrolment, late } = judge(state, enrol.clone(), inv, now) {
+                let identity_key = enrolment.redemption().object().identity_key();
+                let fp = hopak_trust::EnrolFingerprint::of(mesh, inv.node_id(), &identity_key).to_string();
+                seen.insert(inv.node_id());
+                out.push((
+                    inv.name().as_str().to_owned(),
+                    inv.node_id(),
+                    fp,
+                    inv.not_after().as_secs(),
+                    late,
+                ));
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Confirms a pending redemption using an already-opened [`Session`] and an explicit fingerprint match.
+pub(crate) async fn confirm_for_web(
+    paths: &Paths,
+    name: &str,
+    fingerprint_given: &str,
+    session: &mut Session,
+    out: &mut impl Write,
+) -> anyhow::Result<Serial> {
+    let given = compact_given(fingerprint_given)?;
+    let mesh = session.mesh;
+    let invite = session
+        .base
+        .roster()
+        .invite_by_name(name)
+        .cloned()
+        .with_context(|| format!("no open invite named {name:?}"))?;
+    let pushed = collect(paths, session.base.state(), &invite, &session.clock)
+        .await?
+        .with_context(|| format!("no redemption for {name:?} yet"))?;
+    let (enrolment, late) = match pushed {
+        Pushed::Valid { enrolment, late } => (*enrolment, late),
+        Pushed::Refused(rejection) => bail!(
+            "the coordinator holds a redemption of {name} that does not verify: {}",
+            printable(&chain(&rejection).to_string())
+        ),
+        Pushed::Other => bail!("no redemption for {name:?} yet"),
+    };
+    let fp = show_redemption(mesh, &invite, &enrolment, late, out)?;
+    if given != compact(fp) {
+        bail!("the fingerprint given does not match the redemption's ({fp}); nothing was signed");
+    }
+    let next_serial = session
+        .base
+        .roster()
+        .serial()
+        .next()
+        .context("roster serial overflow")?;
+    sign_member(session, paths, &invite, &enrolment, out).await?;
+    Ok(next_serial)
+}
+
 /// `hopak admin confirm` (DESIGN.md section 3.4, step 4). An error when the base lists no invite of that
 /// name and no member, when the coordinator holds no redemption for it, or when the fingerprint does not
 /// match: nothing is signed then.

@@ -17,8 +17,8 @@ use hopak_proto::{
 use hopak_trust::{Alarm, FreshnessVerdict, PeerDrop, PeerStanding, Psk, TrustState};
 
 use super::{
-    Access, Device, ExitSpoke, KEEPALIVE_S, Keepalive, MemberPeer, Netmap, NetmapPolicy, Peer, PeerKind,
-    Relay, Route, SpokePeer,
+    Access, Device, ExitMember, ExitSpoke, KEEPALIVE_S, Keepalive, MemberPeer, Netmap, NetmapPolicy, Peer,
+    PeerKind, Relay, Route, SpokePeer,
 };
 use crate::backend::DeviceId;
 use crate::candidate::sanitise;
@@ -152,7 +152,12 @@ fn refusal(state: &TrustState, me: NodeId, serial: Serial, now: WallTime) -> Net
     match state.peer_standing(me, me, now) {
         PeerStanding::Dropped(PeerDrop::Contested) => NetmapError::Contested { node: me, serial },
         PeerStanding::Dropped(
-            PeerDrop::NotAMember | PeerDrop::NoRecord | PeerDrop::RecordExpired | PeerDrop::CutDown,
+            PeerDrop::NotAMember
+            | PeerDrop::NoRecord
+            | PeerDrop::RecordExpired
+            | PeerDrop::CutDown
+            | PeerDrop::KeyRevoked
+            | PeerDrop::KeyExpired,
         )
         | PeerStanding::Full
         | PeerStanding::ControlOnly => NetmapError::NotAMember { node: me, serial },
@@ -244,9 +249,11 @@ impl<'a> Build<'a> {
                 .upgrade_required()
                 .filter_map(|alarm| match alarm {
                     Alarm::UpgradeRequired { node, .. } => Some(node),
-                    Alarm::Equivocation { .. } | Alarm::RecordConflict { .. } | Alarm::KeyClaim { .. } => {
-                        None
-                    }
+                    Alarm::Equivocation { .. }
+                    | Alarm::RecordConflict { .. }
+                    | Alarm::KeyClaim { .. }
+                    | Alarm::CrlConflict { .. }
+                    | Alarm::KeyRotationDue { .. } => None,
                 })
                 .collect(),
             soonest: None,
@@ -337,6 +344,8 @@ impl<'a> Build<'a> {
         } else {
             None
         };
+        let member_exits = self.member_exits(&held)?;
+        let allowed_exits = self.allowed_exits(&held);
         Ok(Netmap {
             me: self.me,
             roles: self.own.roles(),
@@ -344,6 +353,8 @@ impl<'a> Build<'a> {
             mesh,
             gateway,
             exits: self.exits(&spokes.installed)?,
+            member_exits,
+            allowed_exits,
             routes: self.routes(&relays, &spokes.installed, own_v4, own_v6)?,
             relays,
             policy: NetmapPolicy {
@@ -382,10 +393,11 @@ impl<'a> Build<'a> {
                 continue;
             }
             if access == Access::Full {
-                // The entry changes when the record expires or when this node is cut down, whichever
-                // first makes the standing another one. Restricted access is where both lead and ends
-                // with a new object only.
-                let lapses = [Some(record.not_after()), self.cut_from].into_iter().flatten();
+                // The entry changes when the record expires, when its mesh key hits mandatory 360-day
+                // expiration, or when this node is cut down, whichever first makes the standing another one.
+                let lapses = [Some(record.not_after()), record.key_expires_at(), self.cut_from]
+                    .into_iter()
+                    .flatten();
                 let changes = lapses
                     .filter(|time| *time > now && state.peer_standing(me, node, *time) != standing)
                     .min();
@@ -423,7 +435,11 @@ impl<'a> Build<'a> {
                 .filter(|psk| state.admit_spoke(me, node, psk, now).is_ok());
             if let Some(psk) = admitted {
                 spokes.installed.push((spoke, psk));
-            } else if gateway != me && carriers.contains(&gateway) && !spoke.is_expired(now) {
+            } else if gateway != me
+                && carriers.contains(&gateway)
+                && !spoke.is_expired(now)
+                && !state.is_wg_key_revoked(spoke.wg_key())
+            {
                 spokes.carried.entry(gateway).or_default().push(spoke);
             } else {
                 gone.insert(node);
@@ -483,6 +499,7 @@ impl<'a> Build<'a> {
                 wg_port: record.wg_port(),
                 mobile: record.is_mobile(),
                 upgrade_required: self.upgrades.contains(&node),
+                key_rotation_due: record.is_key_rotation_due(self.now),
                 local_endpoints: local.collect(),
             }),
             allowed_ips,
@@ -569,6 +586,45 @@ impl<'a> Build<'a> {
         }
         exits.sort_unstable_by_key(ExitSpoke::node);
         Ok(exits)
+    }
+
+    /// The members that may send their internet traffic through this `Roles::EXIT` node, in rising
+    /// node-id order (DESIGN.md section 5.10, row 166).
+    fn member_exits(&self, held: &[Held<'a>]) -> Result<Vec<ExitMember>, AddressError> {
+        if !self.has(Roles::EXIT) {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for peer in held {
+            if peer.access != Access::Full {
+                continue;
+            }
+            if !peer.member.allowed_exits().contains(&self.me) {
+                continue;
+            }
+            let node = peer.member.node_id();
+            let (v4, v6) = self.plan.app(node)?;
+            out.push(ExitMember { node, v4, v6 });
+        }
+        out.sort_unstable_by_key(|m| m.node);
+        Ok(out)
+    }
+
+    /// The live, full-access `Roles::EXIT` peers that this member is authorized to route through,
+    /// preserving the roster's priority order (DESIGN.md section 5.10, row 166).
+    fn allowed_exits(&self, held: &[Held<'a>]) -> Vec<NodeId> {
+        self.own
+            .allowed_exits()
+            .iter()
+            .copied()
+            .filter(|exit_id| {
+                held.iter().any(|peer| {
+                    peer.access == Access::Full
+                        && peer.member.node_id() == *exit_id
+                        && peer.member.roles().contains(Roles::EXIT)
+                })
+            })
+            .collect()
     }
 
     /// The routes of DESIGN.md section 7.3, in the order of its listing.

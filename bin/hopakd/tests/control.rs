@@ -171,6 +171,7 @@ fn joined_box(dir: &Path, cached: bool) -> AgentFiles {
         rosters: vec![roster(1).into_wire()],
         records: vec![hub_record().into_wire()],
         freshness: Vec::new(),
+        crls: Vec::new(),
     };
     joined_box_with(dir, cached.then_some(batch))
 }
@@ -433,6 +434,7 @@ fn hub_heads(box_heads: &wire::Heads) -> wire::Heads {
         roster_serial: box_heads.roster_serial,
         roster_hash: box_heads.roster_hash.clone(),
         record_seqs: vec![wire::RecordHead { node_id: 1, seq: T0 }],
+        crl_number: 0,
     }
 }
 
@@ -789,6 +791,7 @@ fn relay_box_with(own: Signed<NodeRecord>, addresses: Option<Vec<IpAddr>>) -> Bo
         rosters: vec![roster_with(1, Roles::ALL, Roles::RELAY).into_wire()],
         records: vec![hub_record().into_wire(), own.into_wire()],
         freshness: Vec::new(),
+        crls: Vec::new(),
     };
     let files = joined_box_with(dir.path(), Some(batch));
     BoxAgent::start_from(dir, files, addresses, false)

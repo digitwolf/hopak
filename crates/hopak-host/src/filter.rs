@@ -441,6 +441,9 @@ struct Facts {
     /// The app addresses of this gateway's exit spokes, in rising order; empty on every other node.
     exit_v4: Vec<Ipv4Addr>,
     exit_v6: Vec<Ipv6Addr>,
+    /// The app addresses of mesh members authorized to use this `Roles::EXIT` node (DESIGN.md §5.10).
+    member_exit_v4: Vec<Ipv4Addr>,
+    member_exit_v6: Vec<Ipv6Addr>,
 }
 
 impl Facts {
@@ -530,13 +533,35 @@ impl Facts {
             visible_v6: visible.iter().map(|(_, v6)| *v6).collect(),
             exit_v4: sorted(exits.iter().map(hopak_core::ExitSpoke::v4).collect()),
             exit_v6: sorted(exits.iter().map(hopak_core::ExitSpoke::v6).collect()),
+            member_exit_v4: sorted(
+                netmap
+                    .member_exits()
+                    .iter()
+                    .map(hopak_core::ExitMember::v4)
+                    .collect(),
+            ),
+            member_exit_v6: sorted(
+                netmap
+                    .member_exits()
+                    .iter()
+                    .map(hopak_core::ExitMember::v6)
+                    .collect(),
+            ),
         }
     }
 
-    /// Whether this node is a gateway with exit spokes: the one condition of every line of the internet exit
-    /// (DESIGN.md section 8.3, row 138).
+    /// Whether this node forwards internet exit traffic for spokes or authorized exit members
+    /// (DESIGN.md section 8.3, row 138; section 5.10, row 166).
     fn has_exits(&self) -> bool {
+        !self.exit_v4.is_empty() || !self.member_exit_v4.is_empty()
+    }
+
+    fn has_spoke_exits(&self) -> bool {
         !self.exit_v4.is_empty()
+    }
+
+    fn has_member_exits(&self) -> bool {
+        !self.member_exit_v4.is_empty()
     }
 
     /// The interface a source arrives on at this node: a spoke of this gateway on the spoke device, every
@@ -908,37 +933,63 @@ fn exit_head(ours: &str) -> String {
 /// 1500 learns the segment size of the mesh: 1240 with `hpk-gw0` at 1280, as the spike of 2026-12-01 showed.
 fn exit_clamp(out: &mut Out, facts: &Facts, ours: &str) {
     let clamp = "tcp flags syn tcp option maxseg size set rt mtu";
-    let exits = set(&facts.exit_v4);
-    out.line(2, format_args!("{} ip saddr {exits} {clamp}", exit_head(ours)));
-    out.line(
-        2,
-        format_args!(
-            "iifname != {ours} oifname \"{}\" ip daddr {exits} {clamp}",
-            DeviceId::Gateway.interface()
-        ),
-    );
+    if facts.has_spoke_exits() {
+        let exits = set(&facts.exit_v4);
+        out.line(2, format_args!("{} ip saddr {exits} {clamp}", exit_head(ours)));
+        out.line(
+            2,
+            format_args!(
+                "iifname != {ours} oifname \"{}\" ip daddr {exits} {clamp}",
+                DeviceId::Gateway.interface()
+            ),
+        );
+    }
+    if facts.has_member_exits() {
+        let mesh = DeviceId::Mesh.interface();
+        let exits = set(&facts.member_exit_v4);
+        out.line(
+            2,
+            format_args!("iifname \"{mesh}\" oifname != {ours} ip saddr {exits} {clamp}"),
+        );
+        out.line(
+            2,
+            format_args!("iifname != {ours} oifname \"{mesh}\" ip daddr {exits} {clamp}"),
+        );
+    }
 }
 
-/// The exit itself, after the compiled spoke rules (DESIGN.md section 8.3, row 138): IPv4 of an exit spoke
-/// that leaves through an interface not ours is accepted unless its destination is in the blocked list,
-/// and refused at once otherwise; its IPv6 is refused, so that a dual-stack app falls back to IPv4 without
-/// waiting for a time-out.
-///
-/// A packet without a conntrack entry, or with an invalid one, is dropped first: NAT leaves such a packet as
-/// it is, so it would leave the uplink with its mesh source.
+/// The exit itself, after the compiled spoke rules (DESIGN.md section 8.3, row 138; §5.10, row 166): IPv4
+/// of an exit spoke or authorized exit member that leaves through an interface not ours is accepted unless
+/// its destination is in the blocked list, and refused at once otherwise; IPv6 is refused when not tunneled.
 fn exit_forward(out: &mut Out, facts: &Facts, ours: &str) {
-    let head = exit_head(ours);
-    let v4 = format!("{head} ip saddr {}", set(&facts.exit_v4));
-    out.line(2, format_args!("{v4} ct state {{ invalid, untracked }} drop"));
-    out.line(2, format_args!("{v4} ip daddr != @exit_blocked_v4 accept"));
-    out.line(2, format_args!("{v4} reject with icmp admin-prohibited"));
-    out.line(
-        2,
-        format_args!(
-            "{head} ip6 saddr {} reject with icmpv6 admin-prohibited",
-            set(&facts.exit_v6)
-        ),
-    );
+    if facts.has_spoke_exits() {
+        let head = exit_head(ours);
+        let v4 = format!("{head} ip saddr {}", set(&facts.exit_v4));
+        out.line(2, format_args!("{v4} ct state {{ invalid, untracked }} drop"));
+        out.line(2, format_args!("{v4} ip daddr != @exit_blocked_v4 accept"));
+        out.line(2, format_args!("{v4} reject with icmp admin-prohibited"));
+        out.line(
+            2,
+            format_args!(
+                "{head} ip6 saddr {} reject with icmpv6 admin-prohibited",
+                set(&facts.exit_v6)
+            ),
+        );
+    }
+    if facts.has_member_exits() {
+        let head = format!("iifname \"{}\" oifname != {ours}", DeviceId::Mesh.interface());
+        let v4 = format!("{head} ip saddr {}", set(&facts.member_exit_v4));
+        out.line(2, format_args!("{v4} ct state {{ invalid, untracked }} drop"));
+        out.line(2, format_args!("{v4} ip daddr != @exit_blocked_v4 accept"));
+        out.line(2, format_args!("{v4} reject with icmp admin-prohibited"));
+        out.line(
+            2,
+            format_args!(
+                "{head} ip6 saddr {} reject with icmpv6 admin-prohibited",
+                set(&facts.member_exit_v6)
+            ),
+        );
+    }
 }
 
 fn forwarded(out: &mut Out, inbound: &str, outbound: &str, rule: &ForwardRule) {
@@ -977,7 +1028,7 @@ fn output(out: &mut Out, facts: &Facts, netmap: &Netmap, params: FilterParams) {
         let spokes = DeviceId::Gateway.interface();
         let prefix = format!("oifname \"{spokes}\" ");
         stateful(out, 2, &prefix);
-        if facts.has_exits() {
+        if facts.has_spoke_exits() {
             // The gateway's own errors about an exit flow (DESIGN.md section 8.3, row 138): the IPv6
             // reject reached the device only with its line in the spike of 2026-12-01. The IPv4 errors
             // arrived without theirs, which stays for an error that conntrack does not count as related.
@@ -1022,10 +1073,22 @@ fn postrouting(out: &mut Out, facts: &Facts) {
         2,
         format_args!("type nat hook postrouting priority {NAT_PRIORITY}; policy accept;"),
     );
-    out.line(
-        2,
-        format_args!("{} ip saddr {} masquerade", exit_head(&ours), set(&facts.exit_v4)),
-    );
+    if facts.has_spoke_exits() {
+        out.line(
+            2,
+            format_args!("{} ip saddr {} masquerade", exit_head(&ours), set(&facts.exit_v4)),
+        );
+    }
+    if facts.has_member_exits() {
+        out.line(
+            2,
+            format_args!(
+                "iifname \"{}\" oifname != {ours} ip saddr {} masquerade",
+                DeviceId::Mesh.interface(),
+                set(&facts.member_exit_v4)
+            ),
+        );
+    }
     out.line(1, "}");
 }
 

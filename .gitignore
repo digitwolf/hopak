@@ -58,3 +58,10 @@ __pycache__/
 *.log
 spikes/*/results/**/logs/
 spikes/s2-nested/results/c/sink.json
+
+# Ubuntu appliance build outputs and local host overrides (SSH keys, password hashes)
+*.iso
+*.deb
+deploy/ubuntu-appliance/out/
+deploy/ubuntu-appliance/cache/
+deploy/ubuntu-appliance/local.env

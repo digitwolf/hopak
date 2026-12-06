@@ -398,6 +398,8 @@ impl World {
             rm_tags: Vec::new(),
             static_endpoints: Vec::new(),
             clear_static_endpoints: false,
+            allow_exits: Vec::new(),
+            clear_allowed_exits: false,
             sign: self.rig.sign(),
         };
         let held = self.box2.as_ref().map(|box2| box2.invited.app);

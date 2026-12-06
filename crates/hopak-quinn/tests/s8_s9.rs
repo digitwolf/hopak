@@ -70,6 +70,7 @@ fn cnsa2_settings(bind_ip: IpAddr) -> QuinnSettings {
         congestion: CongestionKind::Unconstrained,
         owner_ca: None,
         bind_ip,
+        ..QuinnSettings::default()
     }
 }
 

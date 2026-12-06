@@ -50,6 +50,8 @@ pub struct Netmap {
     mesh: Device,
     gateway: Option<Device>,
     exits: Vec<ExitSpoke>,
+    member_exits: Vec<ExitMember>,
+    allowed_exits: Vec<NodeId>,
     routes: Vec<Route>,
     relays: Vec<Relay>,
     policy: NetmapPolicy,
@@ -98,6 +100,46 @@ impl Netmap {
     #[inline]
     pub fn exits(&self) -> &[ExitSpoke] {
         &self.exits
+    }
+
+    /// The mesh members authorized to send internet traffic through this `Roles::EXIT` node
+    /// (DESIGN.md section 5.10, row 166), in rising node-id order. Empty unless this node holds
+    /// [`Roles::EXIT`].
+    #[inline]
+    pub fn member_exits(&self) -> &[ExitMember] {
+        &self.member_exits
+    }
+
+    /// The live, full-access [`Roles::EXIT`] members that this node is authorized by the signed roster
+    /// to route internet traffic through, in roster priority order (DESIGN.md section 5.10, row 166).
+    #[inline]
+    pub fn allowed_exits(&self) -> &[NodeId] {
+        &self.allowed_exits
+    }
+
+    /// Updates `0.0.0.0/0` (and `::/0` when `tunnel_ipv6` is true) on `hpk0`'s peer list so that at most
+    /// one authorized [`Roles::EXIT`] peer holds the default route(s) (DESIGN.md section 5.10, row 166).
+    ///
+    /// Returns `true` when `active_exit` is `None` (cleared) or matched a live authorized exit peer, and
+    /// `false` if `active_exit` was not among [`Self::allowed_exits`].
+    pub fn set_active_exit(&mut self, active_exit: Option<NodeId>, tunnel_ipv6: bool) -> bool {
+        let default_v4 = IpNet::DEFAULT_V4;
+        let default_v6 = IpNet::DEFAULT_V6;
+        let target = active_exit.filter(|id| self.allowed_exits.contains(id));
+        for peer in &mut self.mesh.peers {
+            peer.allowed_ips
+                .retain(|net| *net != default_v4 && *net != default_v6);
+            let is_target = target.is_some_and(|want| peer.node() == want);
+            if is_target {
+                peer.allowed_ips.push(default_v4);
+                if tunnel_ipv6 {
+                    peer.allowed_ips.push(default_v6);
+                }
+                peer.allowed_ips.sort();
+                peer.allowed_ips.dedup();
+            }
+        }
+        active_exit.is_none() || target.is_some()
     }
 
     /// The device with this id, or `None` for the spoke device of a node that is no gateway.
@@ -312,6 +354,7 @@ pub struct MemberPeer {
     wg_port: u16,
     mobile: bool,
     upgrade_required: bool,
+    key_rotation_due: bool,
     local_endpoints: Vec<SocketAddr>,
 }
 
@@ -348,6 +391,13 @@ impl MemberPeer {
     #[inline]
     pub fn upgrade_required(&self) -> bool {
         self.upgrade_required
+    }
+
+    /// Whether the member's WireGuard mesh key has entered the 90-day soft-rotation grace window (DESIGN.md
+    /// section 3.6). The peer remains active until mandatory expiration at 360 days.
+    #[inline]
+    pub fn key_rotation_due(&self) -> bool {
+        self.key_rotation_due
     }
 
     /// The interface addresses the member publishes in its node record, as relays and gateways do: local
@@ -464,6 +514,35 @@ impl ExitSpoke {
     }
 
     /// The spoke's app IPv6 address, from which the gateway refuses internet traffic.
+    #[inline]
+    pub fn v6(&self) -> Ipv6Addr {
+        self.v6
+    }
+}
+
+/// A mesh member authorized to use this [`Roles::EXIT`] node as its internet exit (DESIGN.md section
+/// 5.10, row 166), with the two app addresses its masqueraded traffic arrives from on `hpk0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitMember {
+    node: NodeId,
+    v4: Ipv4Addr,
+    v6: Ipv6Addr,
+}
+
+impl ExitMember {
+    /// The member's node id.
+    #[inline]
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// The member's app IPv4 address on `hpk0`.
+    #[inline]
+    pub fn v4(&self) -> Ipv4Addr {
+        self.v4
+    }
+
+    /// The member's app IPv6 address on `hpk0`.
     #[inline]
     pub fn v6(&self) -> Ipv6Addr {
         self.v6

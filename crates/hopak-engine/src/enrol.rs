@@ -373,6 +373,7 @@ impl EnrolmentState {
             features: if mobile { FEATURE_MOBILE } else { 0 },
             issued_at,
             not_after,
+            key_issued_at: issued_at,
             ..Default::default()
         };
         let record_payload = encode_payload(&wire_record).map_err(|source| EngineError::EnrolObject {

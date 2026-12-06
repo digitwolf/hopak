@@ -182,6 +182,7 @@ fn held(serial: u64, hub_seq: u64, box_seq: u64) -> Batch {
         rosters: (1..=serial).map(|serial| roster(serial).into_wire()).collect(),
         records: vec![record(HUB, hub_seq).into_wire(), record(BOX, box_seq).into_wire()],
         freshness: Vec::new(),
+        crls: Vec::new(),
     }
 }
 
@@ -405,6 +406,7 @@ fn hub_hello(serial: u64) -> Msg {
             roster_serial: serial,
             roster_hash: vec![0x11; 32],
             record_seqs: Vec::new(),
+            crl_number: 0,
         }),
         nonce_c: Vec::new(),
     })
@@ -956,6 +958,7 @@ async fn a_peer_that_signs_its_own_record_again_and_again_is_cut_off_at_16_repea
         rosters: vec![roster_listing(1, &authority(), &extra).into_wire()],
         records: vec![record(HUB, T0).into_wire(), record(BOX, T0).into_wire()],
         freshness: Vec::new(),
+        crls: Vec::new(),
     };
     let boxed = start(BOX, &held, &wire);
     boxed

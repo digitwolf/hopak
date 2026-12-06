@@ -86,6 +86,7 @@ pub(crate) fn roster_message(serial: u64) -> wire::Roster {
             roles: Roles::ALL.bits(),
             static_endpoints: vec!["home.example.net:51821".into()],
             spoke_endpoint: "home.example.net:51820".into(),
+            allowed_exits: Vec::new(),
             ..Default::default()
         }],
         policy_toml: "version = 1\n".into(),

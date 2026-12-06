@@ -4415,3 +4415,145 @@ fn linux_tun_vnet_hdr_offload_and_multi_queue() {
     verify_multi_queue_vnet_hdr();
     verify_plain_tun();
 }
+
+fn sample_edge_filter_cfg() -> hopak_host::EdgeFilterConfig {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    hopak_host::EdgeFilterConfig {
+        wan_if: IfName::new("wan0").unwrap(),
+        lan_if: IfName::new("lan0").unwrap(),
+        lan_cidr: IpNet::new(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 0)), 24).unwrap(),
+        lan_gw_ip: Ipv4Addr::new(192, 168, 50, 1),
+        wan_connected_v4: None,
+        mesh4: IpNet::new(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 0)), 24).unwrap(),
+        mesh6_ula: IpNet::new(IpAddr::V6("fd5e:1c2b:3a49::".parse().unwrap()), 48).unwrap(),
+        outer_tunnel_ports: vec![51_821, 51_822],
+        mode: hopak_core::edge::EdgeMode::Enforce,
+        lan_topology: hopak_core::edge::LanTopology::Bridge,
+        ipv6_mode: hopak_core::edge::Ipv6Mode::BlockLanLeak,
+        enforce_dns: true,
+        bypass_v4: vec![IpNet::from(Ipv4Addr::new(192, 168, 50, 20))],
+        admin_v4: vec![IpNet::from(Ipv4Addr::new(192, 168, 50, 10))],
+        dns_bypass_v4: Vec::new(),
+        modem_ui_ip: Some(Ipv4Addr::new(192, 168, 100, 1)),
+        allow_lan_to_mesh: false,
+        doh_v4: vec![Ipv4Addr::new(198, 51, 100, 53)],
+        emit_nflog: true,
+    }
+}
+
+/// Real-kernel verification of Home Edge Shield (`table inet hopak-edge`, `EdgeNftHandle` dynamic sets
+/// `@edge_fail_open_active`, `@edge_dns_via_exit`, `@edge_threat_v4`, `@edge_quarantine_v4`,
+/// `NFT_MSG_GETOBJ` counters, and `rtnetlink` policy routing `table 87` + rules `1000/1050/1100/1110`)
+/// inside an unprivileged network namespace.
+#[test]
+#[ignore = "changes a network namespace: run by crates/hopak-host/netns-test.sh"]
+fn edge_shield_table_dynamic_sets_counters_and_policy_routes_work_in_kernel() {
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    scratch_namespace();
+    sh(&["ip", "link", "add", "wan0", "type", "dummy"]);
+    sh(&["ip", "link", "add", "lan0", "type", "dummy"]);
+    sh(&["ip", "link", "add", "hpk0", "type", "dummy"]);
+    sh(&["ip", "link", "set", "wan0", "up"]);
+    sh(&["ip", "link", "set", "lan0", "up"]);
+    sh(&["ip", "link", "set", "hpk0", "up"]);
+
+    let script = hopak_host::render_edge_table(&sample_edge_filter_cfg());
+
+    block_on(async {
+        let (host, connection) = LinuxHost::connect(hopak_host::Nft::default()).unwrap();
+        let task = tokio::spawn(connection);
+
+        // 1. Atomic apply of table inet hopak-edge.
+        let _nflog_ok = host.apply_edge_table(&script).await.unwrap();
+        let listed = sh(&["nft", "list", "table", "inet", "hopak-edge"]);
+        assert!(listed.contains("edge_fail_open_active"), "{listed}");
+        assert!(listed.contains("edge_dns_via_exit"), "{listed}");
+        assert!(listed.contains("edge_quarantine_v4"), "{listed}");
+
+        // 2. Dynamic netlink set mutations (zero nft fork/exec) + NFT_MSG_GETOBJ counter reads.
+        let mut handle = hopak_host::EdgeNftHandle::open().unwrap();
+        handle.set_fail_open_gate(true).await.unwrap();
+        handle.set_dns_via_exit(true).await.unwrap();
+        handle
+            .add_threat_v4(Ipv4Addr::new(203, 0, 113, 66), Duration::from_secs(300))
+            .await
+            .unwrap();
+        handle
+            .quarantine_v4(Ipv4Addr::new(192, 168, 50, 99), Duration::from_secs(300))
+            .await
+            .unwrap();
+
+        let after_add = sh(&["nft", "list", "table", "inet", "hopak-edge"]);
+        assert!(after_add.contains("203.0.113.66"), "{after_add}");
+        assert!(after_add.contains("192.168.50.99"), "{after_add}");
+
+        // Non-destructive reload MUST preserve live dynamic elements!
+        let _nflog_ok2 = host.apply_edge_table(&script).await.unwrap();
+        let after_reload = sh(&["nft", "list", "table", "inet", "hopak-edge"]);
+        assert!(
+            after_reload.contains("203.0.113.66"),
+            "reload wiped threat IP: {after_reload}"
+        );
+        assert!(
+            after_reload.contains("192.168.50.99"),
+            "reload wiped quarantine: {after_reload}"
+        );
+
+        let counters = handle.read_counters().await.unwrap();
+        assert_eq!(counters.exit_pass, 0);
+
+        handle.set_fail_open_gate(false).await.unwrap();
+        handle.set_dns_via_exit(false).await.unwrap();
+        handle
+            .unquarantine_v4(Ipv4Addr::new(192, 168, 50, 99))
+            .await
+            .unwrap();
+        handle
+            .remove_threat_v4(Ipv4Addr::new(203, 0, 113, 66))
+            .await
+            .unwrap();
+
+        // 3. Policy routing table 87 + rules 1000/1050/1100/1110 across all 3 target modes.
+        let lan = IfName::new("lan0").unwrap();
+        host.apply_edge_policy_routes(
+            lan,
+            &hopak_host::EdgeRouteTarget::Interface {
+                iface: String::from("hpk0"),
+                tunnel_ipv6: false,
+            },
+        )
+        .await
+        .unwrap();
+        let rules = sh(&["ip", "rule", "show"]);
+        assert!(rules.contains("1000:"), "{rules}");
+        assert!(rules.contains("1050:"), "{rules}");
+        assert!(rules.contains("1100:"), "{rules}");
+        assert!(rules.contains("1110:"), "{rules}");
+        let t87 = sh(&["ip", "route", "show", "table", "87"]);
+        assert!(t87.contains("default dev hpk0"), "{t87}");
+
+        host.apply_edge_policy_routes(lan, &hopak_host::EdgeRouteTarget::FailClosedUnreachable)
+            .await
+            .unwrap();
+        let t87_closed = sh(&["ip", "route", "show", "table", "87"]);
+        assert!(t87_closed.contains("unreachable default"), "{t87_closed}");
+
+        host.apply_edge_policy_routes(lan, &hopak_host::EdgeRouteTarget::FailOpenMain)
+            .await
+            .unwrap();
+        let t87_open = sh(&["ip", "route", "show", "table", "87"]);
+        assert!(t87_open.trim().is_empty(), "{t87_open}");
+
+        // 4. Clean teardown removes table inet hopak-edge and all policy rules.
+        host.teardown_edge_policy_routes().await.unwrap();
+        host.teardown_edge_table().await.unwrap();
+        let tables_after = sh(&["nft", "list", "tables"]);
+        assert!(!tables_after.contains("hopak-edge"), "{tables_after}");
+
+        drop(host);
+        task.abort();
+    });
+}

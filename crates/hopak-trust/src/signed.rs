@@ -11,8 +11,8 @@ use std::marker::PhantomData;
 
 use hopak_proto::signed::{self, Validated};
 use hopak_proto::{
-    FreshnessStmt, KeyId, MeshId, NodeRecord, ObjectError, Redemption, Roster, SigAlg, SigPublicKey,
-    SignedKind, wire,
+    FreshnessStmt, KeyId, MeshId, NodeRecord, ObjectError, Redemption, RevocationList, Roster, SigAlg,
+    SigPublicKey, SignedKind, wire,
 };
 
 use crate::error::SignedError;
@@ -29,6 +29,7 @@ const fn max_payload_len(kind: SignedKind) -> usize {
         SignedKind::Freshness => signed::MAX_FRESHNESS_LEN,
         // No `Signed` of this kind travels: the signed bytes of a hello have one length.
         SignedKind::Hello => HelloAuth::LEN,
+        SignedKind::Crl => signed::MAX_CRL_LEN,
     }
 }
 
@@ -242,6 +243,13 @@ impl AuthoritySecretKey {
     /// authority of the roster before is not judged here; every receiver judges it.
     pub fn sign(&self, roster: &Roster) -> Signed<Roster> {
         sign_object(self.key_pair(), roster)
+    }
+
+    /// Signs a mesh Certificate/Key Revocation List (CRL) (DESIGN.md section 3.6).
+    ///
+    /// Like [`Self::sign`], the payload signed is the validated CRL's own wire bytes, never a re-encoding.
+    pub fn sign_crl(&self, crl: &RevocationList) -> Signed<RevocationList> {
+        sign_object(self.key_pair(), crl)
     }
 }
 

@@ -63,6 +63,15 @@ pub enum QuinnError {
         #[source]
         source: Box<io::Error>,
     },
+    /// Binding or configuring the TCP/443 fallback listener socket failed.
+    #[error("binding TCP fallback socket at {addr}")]
+    TcpSocket {
+        /// The address being bound.
+        addr: SocketAddr,
+        /// The OS error.
+        #[source]
+        source: Box<io::Error>,
+    },
     /// Opening or registering the TUN packet interface failed.
     #[error("opening TUN interface {ifname}")]
     Tun {
@@ -93,7 +102,9 @@ pub enum QuinnError {
 impl From<QuinnError> for WgError {
     fn from(error: QuinnError) -> Self {
         match &error {
-            QuinnError::Socket { source, .. } | QuinnError::Tun { source, .. } => match source.kind() {
+            QuinnError::Socket { source, .. }
+            | QuinnError::TcpSocket { source, .. }
+            | QuinnError::Tun { source, .. } => match source.kind() {
                 io::ErrorKind::PermissionDenied => return Self::Permission,
                 io::ErrorKind::NotFound => return Self::NoDevice,
                 io::ErrorKind::AddrInUse | io::ErrorKind::WouldBlock => return Self::Busy,

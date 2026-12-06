@@ -138,6 +138,7 @@ fn member() -> (wire::Member, Vec<u8>) {
         static_endpoints: vec![String::from("f6a"), String::from("f6b")],
         min_record_seq: WIDE + 7,
         spoke_endpoint: String::from("f8"),
+        allowed_exits: Vec::new(),
     };
     let bytes = [
         varint(1, 101),
@@ -230,12 +231,14 @@ fn heads() -> (wire::Heads, Vec<u8>) {
         roster_serial: WIDE + 1,
         roster_hash: vec![2; 32],
         record_seqs: vec![record; 2],
+        crl_number: WIDE + 4,
     };
     let bytes = [
         varint(1, WIDE + 1),
         delimited(2, &[2; 32]),
         delimited(3, &record_bytes),
         delimited(3, &record_bytes),
+        varint(4, WIDE + 4),
     ]
     .concat();
     (value, bytes)
@@ -331,6 +334,7 @@ fn a_node_record_has_the_layout_of_section_13_2() {
         issued_at: WIDE + 11,
         not_after: WIDE + 12,
         next_wg_pub: vec![13; 32],
+        key_issued_at: WIDE + 14,
     };
     let expected = [
         delimited(1, &[1; 32]),
@@ -347,6 +351,7 @@ fn a_node_record_has_the_layout_of_section_13_2() {
         varint(11, WIDE + 11),
         varint(12, WIDE + 12),
         delimited(13, &[13; 32]),
+        varint(14, WIDE + 14),
     ]
     .concat();
     check(&record, &expected);
@@ -497,7 +502,7 @@ fn handshake() -> [(Msg, Vec<u8>); 3] {
 /// Presence presence = 4; uint64 server_time = 5; }` with `Presence { repeated uint32 online = 1; }`
 fn update() -> (Msg, Vec<u8>) {
     let ((roster, roster_bytes), (record, record_bytes)) = (signed(1), signed(2));
-    let (statement, statement_bytes) = signed(3);
+    let ((statement, statement_bytes), (crl, crl_bytes)) = (signed(3), signed(6));
     let update = wire::Update {
         roster_path: vec![roster; 2],
         records: vec![record],
@@ -506,6 +511,7 @@ fn update() -> (Msg, Vec<u8>) {
             online: vec![101_u32, 70_000_u32],
         }),
         server_time: WIDE + 5,
+        crls: vec![crl],
     };
     let bytes = [
         delimited(1, &roster_bytes),
@@ -514,6 +520,7 @@ fn update() -> (Msg, Vec<u8>) {
         delimited(3, &statement_bytes),
         delimited(4, &packed(1, &[101, 70_000])),
         varint(5, WIDE + 5),
+        delimited(6, &crl_bytes),
     ]
     .concat();
     (Msg::Update(update), bytes)
@@ -599,6 +606,7 @@ fn envelope_number(msg: &Msg) -> u32 {
         Msg::Notice(_) => 12,
         Msg::Init(_) => 13,
         Msg::ControlListener(_) => 14,
+        Msg::SubmitCrl(_) => 15,
     }
 }
 
@@ -759,6 +767,17 @@ fn local_request_number(req: &wire::local_request::Req) -> u32 {
         Req::DefenseBans(_) => 10,
         Req::DefenseBan(_) => 11,
         Req::DefenseUnban(_) => 12,
+        Req::EdgeStatus(_) => 13,
+        Req::EdgeThreats(_) => 14,
+        Req::EdgeClients(_) => 15,
+        Req::EdgeExitSelect(_) => 16,
+        Req::EdgeFailMode(_) => 17,
+        Req::EdgeDnsCmd(_) => 18,
+        Req::EdgeQuarantine(_) => 19,
+        Req::EdgeBypass(_) => 20,
+        Req::EdgeFeedsCmd(_) => 21,
+        Req::SubmitCrl(_) => 22,
+        Req::Rekey(_) => 23,
     }
 }
 
@@ -783,6 +802,8 @@ fn local_reply_number(reply: &wire::local_reply::Reply) -> u32 {
         Reply::DefenseBans(_) => 10,
         Reply::DefenseBan(_) => 11,
         Reply::DefenseUnban(_) => 12,
+        Reply::EdgeJson(_) => 13,
+        Reply::Rekey(_) => 14,
     }
 }
 

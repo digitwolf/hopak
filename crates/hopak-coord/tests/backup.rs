@@ -248,6 +248,7 @@ fn restore_from_cache_round_trip_and_existing_db_anchor_fallback() -> TestResult
         rosters: vec![r1, r2],
         records: vec![rec],
         freshness: vec![fresh],
+        crls: vec![],
     };
     let _report = trust.apply_batch(batch);
     let cache_bytes = encode_cache(&trust.save())?;
@@ -315,6 +316,7 @@ fn tampered_cache_is_rejected_and_leaves_existing_database_untouched() -> TestRe
         rosters: vec![signed_roster(1)],
         records: vec![],
         freshness: vec![],
+        crls: vec![],
     };
     let mut truncated = encode_cache(&valid_batch)?;
     truncated.pop();
@@ -343,6 +345,7 @@ fn tampered_cache_is_rejected_and_leaves_existing_database_untouched() -> TestRe
         ],
         records: vec![],
         freshness: vec![],
+        crls: vec![],
     })?;
     let forged_path = dir.path().join("forged.bin");
     std::fs::write(&forged_path, &forged_cache)?;
@@ -360,6 +363,7 @@ fn tampered_cache_is_rejected_and_leaves_existing_database_untouched() -> TestRe
         rosters: vec![signed_roster(1)],
         records: vec![tampered_rec],
         freshness: vec![],
+        crls: vec![],
     })?;
     let bad_rec_path = dir.path().join("bad-rec.bin");
     std::fs::write(&bad_rec_path, &bad_rec_cache)?;
@@ -458,6 +462,7 @@ async fn restoring_an_older_backup_catches_up_when_newer_objects_return_from_pee
             freshness: vec![],
             presence: None,
             server_time: 0,
+            crls: vec![],
         }),
     )
     .await;

@@ -49,6 +49,10 @@ const ANCHOR_HEADER: &str = "hopak-anchor 1";
 const MAX_JOIN_LEN: usize = 4096;
 /// The first line of the join file: its format and version.
 const JOIN_HEADER: &str = "hopak-join 1";
+/// The first line of the mesh key metadata file.
+const KEY_META_HEADER: &str = "hopak-key-meta 1";
+/// The largest key metadata file the agent reads.
+const MAX_KEY_META_LEN: usize = 128;
 
 /// The agent's state directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +79,16 @@ impl StateDir {
     /// The key of `hpk0`.
     pub fn mesh_key(&self) -> PathBuf {
         self.root.join("mesh.key")
+    }
+
+    /// Metadata file recording when `mesh.key` was issued (`created_at` Unix seconds).
+    pub fn mesh_key_meta(&self) -> PathBuf {
+        self.root.join("mesh.key.meta")
+    }
+
+    /// Optional staged next WireGuard key of `hpk0` for two-phase (`announce` -> `commit`) rotation.
+    pub fn next_mesh_key(&self) -> PathBuf {
+        self.root.join("next_mesh.key")
     }
 
     /// The key of `hpk-gw0`.
@@ -196,6 +210,112 @@ impl NodeKeys {
         }
         Ok(())
     }
+}
+
+/// Reads the persisted issuance timestamp of `mesh.key` from `mesh.key.meta`, if present and valid.
+pub fn load_mesh_key_issued_at(dir: &StateDir) -> Result<Option<WallTime>, StateError> {
+    let path = dir.mesh_key_meta();
+    let read = files::read_bounded(&path, MAX_KEY_META_LEN).map_err(|source| StateError::Io {
+        action: "reading",
+        path: path.clone(),
+        source,
+    })?;
+    let Some(Bounded::Read(content)) = read else {
+        return Ok(None);
+    };
+    let Ok(text) = std::str::from_utf8(&content) else {
+        return Ok(None);
+    };
+    let mut lines = text.split_terminator('\n');
+    if lines.next() != Some(KEY_META_HEADER) {
+        return Ok(None);
+    }
+    let Some(secs) = lines
+        .next()
+        .and_then(|line| line.strip_prefix("created_at "))
+        .and_then(decimal)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(WallTime::from(secs)))
+}
+
+/// Persists `issued_at` for `mesh.key` crash-consistently with mode 0600.
+pub fn store_mesh_key_issued_at(dir: &StateDir, issued_at: WallTime) -> Result<(), StateError> {
+    let path = dir.mesh_key_meta();
+    let content = format!("{KEY_META_HEADER}\ncreated_at {}\n", issued_at.as_secs());
+    files::write_atomic(&path, content.as_bytes()).map_err(|source| StateError::Io {
+        action: "writing",
+        path,
+        source,
+    })
+}
+
+/// Reads an optional staged `next_mesh.key`, if present.
+pub fn load_next_mesh_key(dir: &StateDir) -> Result<Option<WgSecretKey>, StateError> {
+    let path = dir.next_mesh_key();
+    let read = files::read_bounded(&path, KEY_LEN).map_err(|source| StateError::Io {
+        action: "reading",
+        path: path.clone(),
+        source,
+    })?;
+    match read {
+        None => Ok(None),
+        Some(Bounded::Read(content)) => {
+            let Ok(bytes) = <&[u8; KEY_LEN]>::try_from(content.as_slice()) else {
+                return Err(StateError::KeyLength {
+                    path,
+                    len: u64::try_from(content.len()).unwrap_or(u64::MAX),
+                });
+            };
+            let mut buf = Zeroizing::new([0_u8; KEY_LEN]);
+            buf.copy_from_slice(bytes);
+            Ok(Some(WgSecretKey::from_bytes(&buf)))
+        }
+        Some(Bounded::TooLong(len)) => Err(StateError::KeyLength { path, len }),
+    }
+}
+
+/// Atomically writes a staged `next_mesh.key` with mode 0600.
+pub fn store_next_mesh_key(dir: &StateDir, key: &WgSecretKey) -> Result<(), StateError> {
+    let path = dir.next_mesh_key();
+    files::write_atomic(&path, key.expose_bytes()).map_err(|source| StateError::Io {
+        action: "writing",
+        path,
+        source,
+    })
+}
+
+/// Removes a staged `next_mesh.key` if it exists.
+pub fn remove_next_mesh_key(dir: &StateDir) -> Result<(), StateError> {
+    let path = dir.next_mesh_key();
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(StateError::Io {
+            action: "removing",
+            path,
+            source,
+        }),
+    }
+}
+
+/// Atomically replaces `mesh.key` with `new_key`, updates `mesh.key.meta` to `issued_at`, and clears
+/// any staged `next_mesh.key`.
+pub fn replace_mesh_key(
+    dir: &StateDir,
+    new_key: &WgSecretKey,
+    issued_at: WallTime,
+) -> Result<(), StateError> {
+    let path = dir.mesh_key();
+    files::write_atomic(&path, new_key.expose_bytes()).map_err(|source| StateError::Io {
+        action: "writing",
+        path,
+        source,
+    })?;
+    store_mesh_key_issued_at(dir, issued_at)?;
+    remove_next_mesh_key(dir)?;
+    Ok(())
 }
 
 /// Fills `bytes` from the operating system's random source.

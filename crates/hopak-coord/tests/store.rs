@@ -64,7 +64,15 @@ fn a_new_database_is_created_at_the_current_schema_in_wal_mode_without_a_copy() 
     tables.sort();
     assert_eq!(
         tables,
-        ["audit", "freshness", "mesh", "record", "redemption", "roster"]
+        [
+            "audit",
+            "crl",
+            "freshness",
+            "mesh",
+            "record",
+            "redemption",
+            "roster"
+        ]
     );
     let copies: Vec<_> = std::fs::read_dir(dir.path())?
         .filter_map(Result::ok)

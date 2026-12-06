@@ -1,13 +1,17 @@
 //! Deterministic pure-Rust ASN.1 DER X.509 v3 certificate builder for `SelfIssued` and `OwnerCa`
 //! `ML-DSA` participant certificates.
 
-use aws_lc_rs::signature::{self, KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{self, EcdsaKeyPair, KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm};
 use hkdf::Hkdf;
 use hopak_proto::WgPublicKey;
 use hopak_trust::WgSecretKey;
 use rustls_pki_types::{AlgorithmIdentifier, CertificateDer, PrivatePkcs8KeyDer, UnixTime, alg_id};
 use sha2::{Digest as _, Sha256};
-use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
+use webpki::{
+    BorrowedCertRevocationList, CertRevocationList, EndEntityCert, ExpirationPolicy, KeyUsage,
+    RevocationCheckDepth, RevocationOptionsBuilder, UnknownStatusPolicy, anchor_from_trusted_cert,
+};
 use zeroize::Zeroizing;
 
 use crate::error::QuinnError;
@@ -28,6 +32,8 @@ const CA_PQDSA_LABEL: &[u8] = b"hopak/v1/quic-owner-ca-mldsa";
 const CA_SERIAL_LABEL: &[u8] = b"hopak/v1/quic-ca-serial";
 /// Serial-number hash label for participant leaf certificates.
 const LEAF_SERIAL_LABEL: &[u8] = b"hopak/v1/quic-leaf-serial";
+/// Serial-number hash label for outer TCP/443 TLS 1.3 cover certificates.
+const TCP_COVER_SERIAL_LABEL: &[u8] = b"hopak/v1/tcp-cover-serial";
 
 /// OID `2.5.4.3` (`id-at-commonName`).
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
@@ -37,6 +43,10 @@ const OID_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F];
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
 /// OID `2.5.29.19` (`id-ce-basicConstraints`).
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
+/// OID `2.5.29.20` (`id-ce-cRLNumber`).
+const OID_CRL_NUMBER: &[u8] = &[0x55, 0x1D, 0x14];
+/// OID `2.5.29.21` (`id-ce-cRLReasons`).
+const OID_CRL_REASON: &[u8] = &[0x55, 0x1D, 0x15];
 /// OID `2.5.29.37` (`id-ce-extKeyUsage`).
 const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25];
 /// OID `1.3.6.1.5.5.7.3.1` (`id-kp-serverAuth`).
@@ -44,12 +54,47 @@ const OID_EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0
 /// OID `1.3.6.1.5.5.7.3.2` (`id-kp-clientAuth`).
 const OID_EKU_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 
+/// Soft periodic key/certificate rotation interval (90 days in seconds).
+pub const CERT_ROTATION_SECS: u64 = 90 * 86_400;
+/// Mandatory maximum lifetime of a participant certificate or CRL (360 days in seconds).
+pub const CERT_MAX_LIFETIME_SECS: u64 = 360 * 86_400;
+/// Minimum accepted participant certificate lifetime (1 day in seconds).
+pub const MIN_CERT_LIFETIME_SECS: u64 = 86_400;
+/// Maximum RFC 5280 certificate serial number length in bytes.
+const MAX_CERT_SERIAL_LEN: usize = 20;
+
 /// Fixed RFC 5280 `UTCTime` validity start (`2025-01-01T00:00:00Z`).
 const NOT_BEFORE_UTC: &[u8] = b"250101000000Z";
 /// Fixed RFC 5280 `UTCTime` validity end (`2049-12-31T23:59:59Z`); live expiry is enforced by `Roster`.
 const NOT_AFTER_UTC: &[u8] = b"491231235959Z";
 /// Reference timestamp inside `[NOT_BEFORE_UTC, NOT_AFTER_UTC]` used for structural self-checks.
 const SELF_CHECK_UNIX_SECS: u64 = 1_800_000_000;
+
+/// A single revoked certificate serial entry placed in an Owner-CA RFC 5280 X.509 v2 CRL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedCertEntry {
+    /// Positive big-endian certificate serial number bytes (`1..=20` bytes, no leading zero sign byte).
+    pub serial: Vec<u8>,
+    /// Unix timestamp (seconds) when the certificate was revoked.
+    pub revoked_at: u64,
+    /// Optional RFC 5280 §5.3.1 `CRLReason` code (`0..=6`, excluding `7`).
+    pub reason: Option<u8>,
+}
+
+/// A signed RFC 5280 X.509 v2 CRL issued by an [`OwnerCaSigner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedQuicCrl {
+    /// Monotonically increasing RFC 5280 `cRLNumber` (`>= 1`).
+    pub crl_number: u64,
+    /// Unix timestamp (seconds) of `thisUpdate`.
+    pub this_update: u64,
+    /// Unix timestamp (seconds) of `nextUpdate`.
+    pub next_update: u64,
+    /// DER-encoded RFC 5280 `CertificateList`.
+    pub crl_der: Vec<u8>,
+    /// PEM-encoded RFC 5280 `CertificateList` (`-----BEGIN X509 CRL-----`).
+    pub crl_pem: String,
+}
 
 /// Supported `webpki` verification algorithms for X.509 chains.
 pub(crate) static WEBPKI_PQ_ALGS: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm] =
@@ -93,7 +138,7 @@ impl OwnerCaSigner {
         let serial = deterministic_serial(CA_SERIAL_LABEL, &spki);
         let dn = encode_common_name(ROOT_CA_CN);
         let extensions = encode_ca_extensions();
-        let tbs = encode_tbs(&serial, alg, &dn, &dn, &spki, &extensions);
+        let tbs = encode_tbs(&serial, alg, &dn, &encode_validity(), &dn, &spki, &extensions);
         let cert = sign_tbs(&key_pair, alg, &tbs)?;
         Ok(CertificateDer::from(cert))
     }
@@ -123,6 +168,7 @@ impl OwnerCaSigner {
             &serial,
             alg,
             &issuer_dn,
+            &encode_validity(),
             &subject_dn,
             participant_spki_der,
             &extensions,
@@ -131,6 +177,154 @@ impl OwnerCaSigner {
         let check_now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(SELF_CHECK_UNIX_SECS));
         verify_owner_ca_chain(&leaf, &ca_cert, check_now)?;
         Ok(leaf)
+    }
+
+    /// Signs a participant X.509 v3 leaf certificate with an explicit `[now_unix, now_unix + lifetime_secs]`
+    /// validity window enforcing Hopak's 90-day soft rotation / 360-day mandatory maximum lifetime policy.
+    ///
+    /// Including `now_unix` in the deterministic serial input ensures every rotated certificate receives
+    /// a distinct serial number so revoking an older certificate never collides with its replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::Certificate`] if `lifetime_secs` is outside
+    /// `[MIN_CERT_LIFETIME_SECS, CERT_MAX_LIFETIME_SECS]` (`1..=360` days), if timestamps overflow,
+    /// or if `webpki` chain self-verification fails.
+    pub fn issue_participant_cert_at(
+        &self,
+        peer_key: WgPublicKey,
+        participant_spki_der: &[u8],
+        now_unix: u64,
+        lifetime_secs: u64,
+    ) -> Result<CertificateDer<'static>, QuinnError> {
+        if !(MIN_CERT_LIFETIME_SECS..=CERT_MAX_LIFETIME_SECS).contains(&lifetime_secs) {
+            return Err(QuinnError::Certificate {
+                what: "participant certificate lifetime must be between 1 and 360 days",
+            });
+        }
+        let not_after = now_unix
+            .checked_add(lifetime_secs)
+            .ok_or(QuinnError::Certificate {
+                what: "participant certificate validity timestamp overflow",
+            })?;
+        let ca_pair = self.key_pair()?;
+        let ca_cert = self.root_ca_cert_der()?;
+        let alg = alg_identifier(self.sig_alg);
+        let issuer_dn = encode_common_name(ROOT_CA_CN);
+        let subject_dn = encode_common_name(&peer_cn(peer_key));
+        let mut serial_input = Vec::with_capacity(32 + 8 + participant_spki_der.len());
+        serial_input.extend_from_slice(peer_key.as_bytes());
+        serial_input.extend_from_slice(&now_unix.to_be_bytes());
+        serial_input.extend_from_slice(participant_spki_der);
+        let serial = deterministic_serial(LEAF_SERIAL_LABEL, &serial_input);
+        let validity = encode_validity_window(now_unix, not_after)?;
+        let extensions = encode_leaf_extensions(peer_key);
+        let tbs = encode_tbs(
+            &serial,
+            alg,
+            &issuer_dn,
+            &validity,
+            &subject_dn,
+            participant_spki_der,
+            &extensions,
+        );
+        let leaf = CertificateDer::from(sign_tbs(&ca_pair, alg, &tbs)?);
+        let check_now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now_unix));
+        verify_owner_ca_chain(&leaf, &ca_cert, check_now)?;
+        Ok(leaf)
+    }
+
+    /// Signs a strict RFC 5280 X.509 v2 Certificate Revocation List (`CertificateList`) under this
+    /// Owner Root CA's `ML-DSA` key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::Certificate`] if `crl_number == 0`, if `next_update <= this_update`, if
+    /// the validity span exceeds `360` days, if any entry has an invalid serial/reason, or if the
+    /// generated DER fails `webpki` structural parsing; returns [`QuinnError::Crypto`] on signing error.
+    pub fn issue_crl(
+        &self,
+        crl_number: u64,
+        this_update: u64,
+        next_update: u64,
+        entries: &[RevokedCertEntry],
+    ) -> Result<SignedQuicCrl, QuinnError> {
+        if crl_number == 0 {
+            return Err(QuinnError::Certificate {
+                what: "CRL number must be >= 1",
+            });
+        }
+        let span =
+            next_update
+                .checked_sub(this_update)
+                .filter(|&d| d > 0)
+                .ok_or(QuinnError::Certificate {
+                    what: "CRL nextUpdate must be strictly after thisUpdate",
+                })?;
+        if span > CERT_MAX_LIFETIME_SECS {
+            return Err(QuinnError::Certificate {
+                what: "CRL validity window must not exceed 360 days",
+            });
+        }
+
+        let ca_pair = self.key_pair()?;
+        let alg = alg_identifier(self.sig_alg);
+        let issuer_dn = encode_common_name(ROOT_CA_CN);
+        let this_update_der = encode_x509_time(this_update)?;
+        let next_update_der = encode_x509_time(next_update)?;
+
+        let mut tbs_body = Vec::with_capacity(256 + entries.len() * 48);
+        // TBSCertList.version = v2 (INTEGER 1).
+        tbs_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+        tbs_body.extend_from_slice(&der_tlv(0x30, alg.as_ref()));
+        tbs_body.extend_from_slice(&issuer_dn);
+        tbs_body.extend_from_slice(&this_update_der);
+        tbs_body.extend_from_slice(&next_update_der);
+
+        if !entries.is_empty() {
+            let mut revoked_seq = Vec::with_capacity(entries.len() * 40);
+            for entry in entries {
+                let serial_der = encode_der_positive_int_bytes(&entry.serial)?;
+                let rev_time_der = encode_x509_time(entry.revoked_at)?;
+                let mut row = Vec::with_capacity(serial_der.len() + rev_time_der.len() + 24);
+                row.extend_from_slice(&serial_der);
+                row.extend_from_slice(&rev_time_der);
+                if let Some(reason) = entry.reason {
+                    if reason > 10 || reason == 7 {
+                        return Err(QuinnError::Certificate {
+                            what: "invalid RFC 5280 CRLReason code",
+                        });
+                    }
+                    let reason_ext = encode_extension(OID_CRL_REASON, false, &[0x0A, 0x01, reason]);
+                    row.extend_from_slice(&der_tlv(0x30, &reason_ext));
+                }
+                revoked_seq.extend_from_slice(&der_tlv(0x30, &row));
+            }
+            tbs_body.extend_from_slice(&der_tlv(0x30, &revoked_seq));
+        }
+
+        let crl_num_der = encode_der_u64(crl_number);
+        let crl_num_ext = encode_extension(OID_CRL_NUMBER, false, &crl_num_der);
+        let crl_exts = der_tlv(0xA0, &der_tlv(0x30, &crl_num_ext));
+        tbs_body.extend_from_slice(&crl_exts);
+
+        let tbs = der_tlv(0x30, &tbs_body);
+        let crl_der = sign_tbs(&ca_pair, alg, &tbs)?;
+
+        // Self-check DER structure with rustls-webpki.
+        let _parsed =
+            BorrowedCertRevocationList::from_der(&crl_der).map_err(|_err| QuinnError::Certificate {
+                what: "generated X.509 v2 CRL failed webpki parsing",
+            })?;
+
+        let crl_pem = encode_pem("X509 CRL", &crl_der);
+        Ok(SignedQuicCrl {
+            crl_number,
+            this_update,
+            next_update,
+            crl_der,
+            crl_pem,
+        })
     }
 
     fn key_pair(&self) -> Result<PqdsaKeyPair, QuinnError> {
@@ -197,7 +391,7 @@ pub fn build_node_cert(secret: &WgSecretKey, settings: &QuinnSettings) -> Result
             serial_input.extend_from_slice(&spki_der);
             let serial = deterministic_serial(LEAF_SERIAL_LABEL, &serial_input);
             let extensions = encode_leaf_extensions(peer_key);
-            let tbs = encode_tbs(&serial, alg, &dn, &dn, &spki_der, &extensions);
+            let tbs = encode_tbs(&serial, alg, &dn, &encode_validity(), &dn, &spki_der, &extensions);
             let cert = CertificateDer::from(sign_tbs(&key_pair, alg, &tbs)?);
             // Parse once with webpki to guarantee strict RFC 5280 structural validity.
             let parsed = EndEntityCert::try_from(&cert).map_err(|_err| QuinnError::Certificate {
@@ -234,11 +428,7 @@ pub fn build_node_cert(secret: &WgSecretKey, settings: &QuinnSettings) -> Result
                     found: extracted,
                 });
             }
-            verify_owner_ca_chain(
-                &leaf,
-                &root,
-                UnixTime::since_unix_epoch(std::time::Duration::from_secs(SELF_CHECK_UNIX_SECS)),
-            )?;
+            verify_owner_ca_chain_with_crls(&leaf, &root, &settings.owner_ca_crls, UnixTime::now())?;
             leaf
         }
     };
@@ -251,44 +441,184 @@ pub fn build_node_cert(secret: &WgSecretKey, settings: &QuinnSettings) -> Result
     })
 }
 
+/// Builds a fresh, RFC 5280-valid self-signed ECDSA P-256 cover certificate for the outer TLS 1.3
+/// TCP/443 fallback carrier (`designs/tcp-443-fallback.md` §2.1).
+///
+/// The outer certificate provides standard HTTPS transport camouflage only; cryptographic peer
+/// authentication and CNSA 2.0 confidentiality remain enforced by `PeerStealthKeys` static-DH GMAC
+/// and the inner `quinn` mTLS session.
+pub(crate) fn build_tcp_cover_cert(
+    sni: &str,
+) -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>), QuinnError> {
+    let rng = SystemRandom::new();
+    let pkcs8_doc =
+        EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(|_err| {
+            QuinnError::Crypto {
+                what: "TCP fallback ECDSA P-256 keypair",
+            }
+        })?;
+    let key_pair = EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8_doc.as_ref())
+        .map_err(|_err| QuinnError::Crypto {
+        what: "parsing TCP fallback ECDSA P-256 PKCS#8",
+    })?;
+    let spki_der = encode_spki(alg_id::ECDSA_P256, key_pair.public_key().as_ref());
+    let cn = if sni.is_empty() {
+        crate::settings::DEFAULT_TCP_FALLBACK_SNI
+    } else {
+        sni
+    };
+    let dn = encode_common_name(cn);
+    let serial = deterministic_serial(TCP_COVER_SERIAL_LABEL, &spki_der);
+    let extensions = encode_cover_leaf_extensions(cn);
+    let tbs = encode_tbs(
+        &serial,
+        alg_id::ECDSA_SHA256,
+        &dn,
+        &encode_validity(),
+        &dn,
+        &spki_der,
+        &extensions,
+    );
+    let sig = key_pair.sign(&rng, &tbs).map_err(|_err| QuinnError::Crypto {
+        what: "signing TCP fallback ECDSA cover certificate",
+    })?;
+    let sig_alg = der_tlv(0x30, alg_id::ECDSA_SHA256.as_ref());
+    let sig_bits = der_bit_string(0, sig.as_ref());
+    let mut cert = Vec::with_capacity(tbs.len() + sig_alg.len() + sig_bits.len());
+    cert.extend_from_slice(&tbs);
+    cert.extend_from_slice(&sig_alg);
+    cert.extend_from_slice(&sig_bits);
+    let cert_der = CertificateDer::from(der_tlv(0x30, &cert));
+    let _parsed = EndEntityCert::try_from(&cert_der).map_err(|_err| QuinnError::Certificate {
+        what: "TCP fallback ECDSA cover cert failed webpki parsing",
+    })?;
+    let pkcs8_der = PrivatePkcs8KeyDer::from(pkcs8_doc.as_ref().to_vec());
+    Ok((cert_der, pkcs8_der))
+}
+
 /// Verifies that `leaf` chains to `root_ca` under `ML-DSA` for both server and client auth.
 pub(crate) fn verify_owner_ca_chain(
     leaf: &CertificateDer<'_>,
     root_ca: &CertificateDer<'_>,
     now: UnixTime,
 ) -> Result<(), QuinnError> {
-    let anchor = anchor_from_trusted_cert(root_ca).map_err(|_err| QuinnError::Certificate {
-        what: "root CA certificate rejected as trust anchor",
-    })?;
-    let ee = EndEntityCert::try_from(leaf).map_err(|_err| QuinnError::Certificate {
-        what: "end-entity certificate rejected by webpki",
-    })?;
+    verify_owner_ca_chain_with_crls(leaf, root_ca, &[], now)
+}
+
+/// Verifies that `leaf` chains to `root_ca` under `ML-DSA` for both `serverAuth` and `clientAuth`,
+/// enforcing any provided DER-encoded RFC 5280 X.509 v2 CRLs (checking CRL signature, `nextUpdate`,
+/// and serial revocation status).
+///
+/// # Errors
+///
+/// Returns [`QuinnError::Certificate`] if the chain, validity window, CRL signature/freshness, or
+/// revocation status check fails.
+pub fn verify_owner_ca_chain_with_crls(
+    leaf: &CertificateDer<'_>,
+    root_ca: &CertificateDer<'_>,
+    crl_ders: &[Vec<u8>],
+    now: UnixTime,
+) -> Result<(), QuinnError> {
+    verify_owner_ca_chain_webpki(leaf, root_ca, crl_ders, now).map_err(|err| match err {
+        webpki::Error::CertRevoked => QuinnError::Certificate {
+            what: "owner-CA certificate revoked by CRL",
+        },
+        webpki::Error::CertExpired { .. } => QuinnError::Certificate {
+            what: "owner-CA certificate expired",
+        },
+        webpki::Error::CertNotValidYet { .. } => QuinnError::Certificate {
+            what: "owner-CA certificate not valid yet",
+        },
+        webpki::Error::CrlExpired { .. } => QuinnError::Certificate {
+            what: "owner-CA CRL expired",
+        },
+        _ => QuinnError::Certificate {
+            what: "owner-CA chain or CRL verification failed",
+        },
+    })
+}
+
+pub(crate) fn verify_owner_ca_chain_webpki(
+    leaf: &CertificateDer<'_>,
+    root_ca: &CertificateDer<'_>,
+    crl_ders: &[Vec<u8>],
+    now: UnixTime,
+) -> Result<(), webpki::Error> {
+    let anchor = anchor_from_trusted_cert(root_ca)?;
+    let ee = EndEntityCert::try_from(leaf)?;
     let anchors = [anchor];
-    ee.verify_for_usage(
-        WEBPKI_PQ_ALGS,
-        &anchors,
-        &[],
-        now,
-        KeyUsage::server_auth(),
-        None,
-        None,
-    )
-    .map_err(|_err| QuinnError::Certificate {
-        what: "owner-CA serverAuth chain verification failed",
-    })?;
-    ee.verify_for_usage(
-        WEBPKI_PQ_ALGS,
-        &anchors,
-        &[],
-        now,
-        KeyUsage::client_auth(),
-        None,
-        None,
-    )
-    .map_err(|_err| QuinnError::Certificate {
-        what: "owner-CA clientAuth chain verification failed",
-    })?;
+
+    let parsed_crls: Vec<CertRevocationList<'_>> = crl_ders
+        .iter()
+        .map(|der| BorrowedCertRevocationList::from_der(der).map(CertRevocationList::Borrowed))
+        .collect::<Result<Vec<_>, _>>()?;
+    let crl_refs: Vec<&CertRevocationList<'_>> = parsed_crls.iter().collect();
+
+    for usage in [KeyUsage::server_auth(), KeyUsage::client_auth()] {
+        let rev_opts = if crl_refs.is_empty() {
+            None
+        } else {
+            let builder = RevocationOptionsBuilder::new(&crl_refs)
+                .map_err(|_err| webpki::Error::UnknownRevocationStatus)?;
+            Some(
+                builder
+                    .with_depth(RevocationCheckDepth::EndEntity)
+                    .with_status_policy(UnknownStatusPolicy::Deny)
+                    .with_expiration_policy(ExpirationPolicy::Enforce)
+                    .build(),
+            )
+        };
+        ee.verify_for_usage(WEBPKI_PQ_ALGS, &anchors, &[], now, usage, rev_opts, None)?;
+    }
     Ok(())
+}
+
+/// Extracts the positive big-endian `serialNumber` bytes (without DER leading sign `0x00`) from a
+/// DER-encoded X.509 certificate.
+///
+/// # Errors
+///
+/// Returns [`QuinnError::Certificate`] if the DER structure is truncated, malformed, or carries a
+/// non-positive or oversized (`> 20` bytes) serial number.
+pub fn extract_cert_serial(cert_der: impl AsRef<[u8]>) -> Result<Vec<u8>, QuinnError> {
+    let (outer_tag, outer_val, _) = read_der_tlv(cert_der.as_ref())?;
+    if outer_tag != 0x30 {
+        return Err(QuinnError::Certificate {
+            what: "X.509 certificate outer tag is not SEQUENCE",
+        });
+    }
+    let (tbs_tag, tbs_val, _) = read_der_tlv(outer_val)?;
+    if tbs_tag != 0x30 {
+        return Err(QuinnError::Certificate {
+            what: "X.509 TBSCertificate is not SEQUENCE",
+        });
+    }
+    let (first_tag, first_val, after_first) = read_der_tlv(tbs_val)?;
+    let serial_bytes = if first_tag == 0xA0 {
+        let (serial_tag, serial_val, _) = read_der_tlv(after_first)?;
+        if serial_tag != 0x02 {
+            return Err(QuinnError::Certificate {
+                what: "X.509 serialNumber is not INTEGER",
+            });
+        }
+        serial_val
+    } else if first_tag == 0x02 {
+        first_val
+    } else {
+        return Err(QuinnError::Certificate {
+            what: "unexpected tag at start of TBSCertificate",
+        });
+    };
+    let trimmed = match serial_bytes {
+        [0x00, rest @ ..] if !rest.is_empty() => rest,
+        other => other,
+    };
+    if trimmed.is_empty() || trimmed.len() > MAX_CERT_SERIAL_LEN || trimmed.iter().all(|&b| b == 0) {
+        return Err(QuinnError::Certificate {
+            what: "X.509 serialNumber is empty, zero, or exceeds 20 bytes",
+        });
+    }
+    Ok(trimmed.to_vec())
 }
 
 /// Extracts the `WgPublicKey` encoded in `urn:hopak:peer:<HEX64>` of `cert`'s SAN URI list.
@@ -423,6 +753,199 @@ fn encode_validity() -> Vec<u8> {
     der_tlv(0x30, &inner)
 }
 
+fn encode_validity_window(not_before: u64, not_after: u64) -> Result<Vec<u8>, QuinnError> {
+    let nb = encode_x509_time(not_before)?;
+    let na = encode_x509_time(not_after)?;
+    let mut inner = Vec::with_capacity(nb.len() + na.len());
+    inner.extend_from_slice(&nb);
+    inner.extend_from_slice(&na);
+    Ok(der_tlv(0x30, &inner))
+}
+
+fn encode_x509_time(unix_secs: u64) -> Result<Vec<u8>, QuinnError> {
+    use std::fmt::Write as _;
+
+    let days = unix_secs / 86_400;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days)?;
+    let mut text = String::with_capacity(15);
+    if (1950..=2049).contains(&year) {
+        let yy = year % 100;
+        let _infallible = write!(text, "{yy:02}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z");
+        Ok(der_tlv(0x17, text.as_bytes()))
+    } else if (2050..=9999).contains(&year) {
+        let _infallible = write!(
+            text,
+            "{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z"
+        );
+        Ok(der_tlv(0x18, text.as_bytes()))
+    } else {
+        Err(QuinnError::Certificate {
+            what: "X.509 timestamp year out of RFC 5280 range",
+        })
+    }
+}
+
+fn civil_from_days(days_since_epoch: u64) -> Result<(u32, u32, u32), QuinnError> {
+    let z = i64::try_from(days_since_epoch)
+        .ok()
+        .and_then(|d| d.checked_add(719_468))
+        .ok_or(QuinnError::Certificate {
+            what: "X.509 timestamp overflow",
+        })?;
+    let era = z.div_euclid(146_097);
+    let doe = u64::try_from(z.rem_euclid(146_097)).map_err(|_err| QuinnError::Certificate {
+        what: "X.509 timestamp calculation",
+    })?;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe)
+        .ok()
+        .and_then(|val| era.checked_mul(400).and_then(|base| base.checked_add(val)))
+        .ok_or(QuinnError::Certificate {
+            what: "X.509 timestamp year overflow",
+        })?;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let year_u32 = u32::try_from(year).map_err(|_err| QuinnError::Certificate {
+        what: "X.509 timestamp year negative",
+    })?;
+    let month_u32 = u32::try_from(month).map_err(|_err| QuinnError::Certificate {
+        what: "X.509 timestamp month invalid",
+    })?;
+    let day_u32 = u32::try_from(day).map_err(|_err| QuinnError::Certificate {
+        what: "X.509 timestamp day invalid",
+    })?;
+    Ok((year_u32, month_u32, day_u32))
+}
+
+fn encode_der_positive_int_bytes(raw: &[u8]) -> Result<Vec<u8>, QuinnError> {
+    let first_nonzero = raw.iter().position(|&b| b != 0);
+    let Some(start) = first_nonzero else {
+        return Err(QuinnError::Certificate {
+            what: "certificate serial must be positive and non-empty",
+        });
+    };
+    let trimmed = raw.get(start..).unwrap_or_default();
+    if trimmed.is_empty() || trimmed.len() > MAX_CERT_SERIAL_LEN {
+        return Err(QuinnError::Certificate {
+            what: "certificate serial length must be 1..=20 bytes",
+        });
+    }
+    let needs_pad = trimmed.first().is_some_and(|&b| b & 0x80 != 0);
+    let mut payload = Vec::with_capacity(trimmed.len() + usize::from(needs_pad));
+    if needs_pad {
+        payload.push(0x00);
+    }
+    payload.extend_from_slice(trimmed);
+    Ok(der_tlv(0x02, &payload))
+}
+
+fn encode_der_u64(val: u64) -> Vec<u8> {
+    if val == 0 {
+        return der_tlv(0x02, &[0x00]);
+    }
+    let be = val.to_be_bytes();
+    let start = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+    let trimmed = be.get(start..).unwrap_or(&[0x00]);
+    let needs_pad = trimmed.first().is_some_and(|&b| b & 0x80 != 0);
+    let mut payload = Vec::with_capacity(trimmed.len() + usize::from(needs_pad));
+    if needs_pad {
+        payload.push(0x00);
+    }
+    payload.extend_from_slice(trimmed);
+    der_tlv(0x02, &payload)
+}
+
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), QuinnError> {
+    let (&tag, rest) = input.split_first().ok_or(QuinnError::Certificate {
+        what: "truncated DER TLV tag",
+    })?;
+    let (&first_len, rest) = rest.split_first().ok_or(QuinnError::Certificate {
+        what: "truncated DER TLV length",
+    })?;
+    let (len, after_len) = if first_len < 0x80 {
+        (usize::from(first_len), rest)
+    } else {
+        let num_octets = usize::from(first_len & 0x7F);
+        if num_octets == 0 || num_octets > 4 {
+            return Err(QuinnError::Certificate {
+                what: "invalid DER TLV definite length",
+            });
+        }
+        let (len_bytes, tail) = rest.split_at_checked(num_octets).ok_or(QuinnError::Certificate {
+            what: "truncated DER TLV multi-byte length",
+        })?;
+        let mut acc: usize = 0;
+        for &b in len_bytes {
+            acc = (acc << 8) | usize::from(b);
+        }
+        (acc, tail)
+    };
+    let (value, trailing) = after_len.split_at_checked(len).ok_or(QuinnError::Certificate {
+        what: "truncated DER TLV payload",
+    })?;
+    Ok((tag, value, trailing))
+}
+
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    let (chunks, rem) = der.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        for shift in [18, 12, 6, 0] {
+            let idx = usize::try_from((n >> shift) & 0x3F).unwrap_or(0);
+            if let Some(&ch) = TABLE.get(idx) {
+                b64.push(char::from(ch));
+            }
+        }
+    }
+    match rem {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            for shift in [18, 12] {
+                let idx = usize::try_from((n >> shift) & 0x3F).unwrap_or(0);
+                if let Some(&ch) = TABLE.get(idx) {
+                    b64.push(char::from(ch));
+                }
+            }
+            b64.push_str("==");
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            for shift in [18, 12, 6] {
+                let idx = usize::try_from((n >> shift) & 0x3F).unwrap_or(0);
+                if let Some(&ch) = TABLE.get(idx) {
+                    b64.push(char::from(ch));
+                }
+            }
+            b64.push('=');
+        }
+        _ => {}
+    }
+
+    let mut out = String::with_capacity(label.len() * 2 + b64.len() + b64.len() / 64 + 32);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        if let Ok(s) = std::str::from_utf8(line) {
+            out.push_str(s);
+            out.push('\n');
+        }
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
 fn encode_ca_extensions() -> Vec<u8> {
     // BasicConstraints: cA = TRUE, pathLenConstraint = 0.
     let bc_val = der_tlv(0x30, &[0x01, 0x01, 0xFF, 0x02, 0x01, 0x00]);
@@ -467,6 +990,23 @@ fn encode_leaf_extensions(peer_key: WgPublicKey) -> Vec<u8> {
     der_tlv(0xA3, &der_tlv(0x30, &seq))
 }
 
+fn encode_cover_leaf_extensions(dns_name: &str) -> Vec<u8> {
+    let bc_val = der_tlv(0x30, &[]);
+    let bc_ext = encode_extension(OID_BASIC_CONSTRAINTS, true, &bc_val);
+    let ku_val = der_bit_string(7, &[0x80]);
+    let ku_ext = encode_extension(OID_KEY_USAGE, true, &ku_val);
+    let server_auth = der_tlv(0x06, OID_EKU_SERVER_AUTH);
+    let eku_ext = encode_extension(OID_EXT_KEY_USAGE, false, &der_tlv(0x30, &server_auth));
+    let dns_gn = der_tlv(0x82, dns_name.as_bytes());
+    let san_ext = encode_extension(OID_SUBJECT_ALT_NAME, false, &der_tlv(0x30, &dns_gn));
+    let mut seq = Vec::with_capacity(bc_ext.len() + ku_ext.len() + eku_ext.len() + san_ext.len());
+    seq.extend_from_slice(&bc_ext);
+    seq.extend_from_slice(&ku_ext);
+    seq.extend_from_slice(&eku_ext);
+    seq.extend_from_slice(&san_ext);
+    der_tlv(0xA3, &der_tlv(0x30, &seq))
+}
+
 fn encode_extension(oid_bytes: &[u8], critical: bool, value_der: &[u8]) -> Vec<u8> {
     let oid = der_tlv(0x06, oid_bytes);
     let octets = der_tlv(0x04, value_der);
@@ -483,6 +1023,7 @@ fn encode_tbs(
     serial: &[u8; 16],
     alg: AlgorithmIdentifier,
     issuer_dn: &[u8],
+    validity: &[u8],
     subject_dn: &[u8],
     spki_der: &[u8],
     extensions: &[u8],
@@ -490,7 +1031,6 @@ fn encode_tbs(
     let version = [0xA0, 0x03, 0x02, 0x01, 0x02];
     let serial_der = der_tlv(0x02, serial);
     let sig_alg = der_tlv(0x30, alg.as_ref());
-    let validity = encode_validity();
     let mut body = Vec::with_capacity(
         version.len()
             + serial_der.len()
@@ -505,7 +1045,7 @@ fn encode_tbs(
     body.extend_from_slice(&serial_der);
     body.extend_from_slice(&sig_alg);
     body.extend_from_slice(issuer_dn);
-    body.extend_from_slice(&validity);
+    body.extend_from_slice(validity);
     body.extend_from_slice(subject_dn);
     body.extend_from_slice(spki_der);
     body.extend_from_slice(extensions);

@@ -5,8 +5,8 @@
 //! signature, a passphrase, a plaintext or any other part of a secret.
 
 use hopak_proto::{
-    KeyId, MeshId, NodeId, ObjectError, RecordSeq, RosterHash, Serial, SigAlg, SignedKind, ValidationError,
-    ValueError, WallTime, WgPublicKey,
+    CrlNumber, KeyId, MeshId, NodeId, ObjectError, RecordSeq, RosterHash, Serial, SigAlg, SignedKind,
+    ValidationError, ValueError, WallTime, WgPublicKey,
 };
 
 use crate::outcome::{Alarm, KeyHolder};
@@ -376,6 +376,22 @@ pub enum RecordRejection {
         /// What holds it.
         holder: KeyHolder,
     },
+    /// The record claims a WireGuard key that has been revoked by the active mesh CRL.
+    #[error("the record of node {node} claims WireGuard key {key}, which is revoked by the mesh CRL")]
+    KeyRevoked {
+        /// The node whose record claims the revoked key.
+        node: NodeId,
+        /// The revoked WireGuard public key.
+        key: WgPublicKey,
+    },
+    /// The identity key that signed the record has been revoked by the active mesh CRL.
+    #[error("node {node} identity key {key_id} is revoked by the mesh CRL")]
+    SignerRevoked {
+        /// The node.
+        node: NodeId,
+        /// The revoked signing key id.
+        key_id: KeyId,
+    },
 }
 
 impl RecordRejection {
@@ -393,7 +409,56 @@ impl RecordRejection {
             | Self::UnknownSigner { .. }
             | Self::WrongSigner { .. }
             | Self::BelowMinSeq { .. }
-            | Self::LowerSeq { .. } => None,
+            | Self::LowerSeq { .. }
+            | Self::KeyRevoked { .. }
+            | Self::SignerRevoked { .. } => None,
+        }
+    }
+}
+
+/// Why a mesh CRL was not applied (DESIGN.md section 3.6). The state is unchanged.
+#[derive(Debug, thiserror::Error)]
+pub enum CrlRejection {
+    /// The state holds no roster yet, so no authority key is known.
+    #[error("no roster is held to judge a CRL by")]
+    NoRoster,
+    /// The envelope is no CRL envelope, the signature does not hold, or the payload is invalid.
+    #[error("CRL could not be verified")]
+    NotVerified {
+        /// What verification found.
+        source: SignedError,
+    },
+    /// The envelope names a key that is not an authority in the roster in force.
+    #[error("CRL names key {key_id} as its signer, which is no authority in force")]
+    UnknownSigner {
+        /// The key id in the envelope.
+        key_id: KeyId,
+    },
+    /// The CRL number is lower than the CRL already held: replay or rollback.
+    #[error("CRL #{got} is older than CRL #{held}, which this node holds")]
+    LowerNumber {
+        /// The CRL number held.
+        held: CrlNumber,
+        /// The CRL number offered.
+        got: CrlNumber,
+    },
+    /// A second, different CRL with the same CRL number as the one held.
+    #[error("a second, different CRL was signed with number {number}")]
+    NumberConflict {
+        /// The conflicting CRL number.
+        number: CrlNumber,
+    },
+}
+
+impl CrlRejection {
+    /// The alarm that this refusal raises, if any.
+    pub fn alarm(&self) -> Option<Alarm> {
+        match *self {
+            Self::NumberConflict { number } => Some(Alarm::CrlConflict { number }),
+            Self::NoRoster
+            | Self::NotVerified { .. }
+            | Self::UnknownSigner { .. }
+            | Self::LowerNumber { .. } => None,
         }
     }
 }
@@ -577,6 +642,12 @@ pub enum SpokeRefusal {
         /// The spoke.
         spoke: NodeId,
     },
+    /// The spoke's WireGuard public key has been revoked by the active mesh CRL.
+    #[error("spoke {spoke} key is revoked by the mesh CRL")]
+    KeyRevoked {
+        /// The spoke.
+        spoke: NodeId,
+    },
 }
 
 const _: () = {
@@ -587,6 +658,7 @@ const _: () = {
     is_error::<RosterRejection>();
     is_error::<RecordRejection>();
     is_error::<FreshnessRejection>();
+    is_error::<CrlRejection>();
     is_error::<EnrolRejection>();
     is_error::<SpokeRefusal>();
     assert!(size_of::<KeyError>() <= 16, "keep the Err side small");
@@ -595,6 +667,7 @@ const _: () = {
     assert!(size_of::<RosterRejection>() <= 96, "keep the Err side small");
     assert!(size_of::<RecordRejection>() <= 96, "keep the Err side small");
     assert!(size_of::<FreshnessRejection>() <= 96, "keep the Err side small");
+    assert!(size_of::<CrlRejection>() <= 96, "keep the Err side small");
     assert!(size_of::<EnrolRejection>() <= 104, "keep the Err side small");
     assert!(size_of::<SpokeRefusal>() <= 16, "keep the Err side small");
 };

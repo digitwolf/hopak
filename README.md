@@ -200,6 +200,46 @@ worked-out fallback. The two that matter most:
   helper.
 - The open items of `ISSUES.md`. Most need a sentence in the design before the next crates are built.
 
+## Ubuntu APT Repository (Auto-Updating)
+
+Tagged releases (`vX.Y.Z`) publish signed `.deb` packages (`amd64` and `arm64`) to the GitHub Pages APT repository at `https://digitwolf.github.io/hopak/apt`.
+
+### Install on Ubuntu (24.04 / 26.04)
+
+```bash
+sudo install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://digitwolf.github.io/hopak/apt/hopak-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/hopak-archive-keyring.gpg >/dev/null
+curl -fsSL https://digitwolf.github.io/hopak/apt/hopak.sources \
+  | sudo tee /etc/apt/sources.list.d/hopak.sources >/dev/null
+sudo apt-get update
+sudo apt-get install -y hopak
+```
+
+The `hopak` `.deb` installs `/etc/apt/apt.conf.d/52-hopak-unattended-upgrades` (a `dpkg` conffile) allowing `origin=Hopak,label=Hopak`, so Ubuntu's `unattended-upgrades` service automatically keeps Hopak up to date. Verify with:
+
+```bash
+sudo unattended-upgrade --dry-run --debug
+```
+
+> **Note:** Keep `hopak-update.timer` disabled (the default) when using APT + `unattended-upgrades` so the two updaters do not compete for `dpkg` locks.
+
+### Maintainer One-Time Setup (GitHub Actions Secrets)
+
+`.github/workflows/release.yml` signs the APT repository metadata using `tools/build-apt-repo.sh`, pushes only the lightweight signed metadata (~25 KiB, no `.deb` binaries) to the orphan `apt-repo` branch, and triggers `.github/workflows/pages.yml` to assemble `docs/` + `/apt/` (fetching and SHA-256-verifying the `.deb` assets from GitHub Releases).
+
+1. Generate a dedicated Ed25519/RSA signing key (offline or for CI):
+   ```bash
+   gpg --quick-generate-key "Hopak APT Release Signing <noreply@users.noreply.github.com>" ed25519 sign 3y
+   gpg --list-secret-keys --keyid-format LONG
+   gpg --armor --export-secret-keys <KEY_ID>
+   ```
+2. Add the repository secrets in **Settings → Secrets and variables → Actions**:
+   - `APT_GPG_PRIVATE_KEY`: armored (or base64-encoded) output of `gpg --armor --export-secret-keys <KEY_ID>`
+   - `APT_GPG_PASSPHRASE`: passphrase for the key (omit if the dedicated CI key has no passphrase)
+   - `HOPAK_RELEASE_MLDSA87_SEED`: PQC release signing seed from `hopak update keygen --out ./keys`
+3. Tag and push a release (`git tag v0.2.0 && git push origin v0.2.0`) to publish the GitHub Release, update `apt-repo`, and deploy `https://digitwolf.github.io/hopak/apt`.
+
 ## Building and checking
 
 ```

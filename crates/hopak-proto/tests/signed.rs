@@ -381,7 +381,7 @@ fn an_unknown_number_is_kept_as_it_arrived_and_fails_only_when_it_is_given_a_mea
         ..Default::default()
     };
     let member = wire::Member {
-        roles: 16,
+        roles: 64,
         ..Default::default()
     };
     let roster = wire::Roster {

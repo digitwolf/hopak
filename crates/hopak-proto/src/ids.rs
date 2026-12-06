@@ -248,6 +248,41 @@ impl fmt::Display for RecordSeq {
     }
 }
 
+/// The monotonic sequence number of a mesh Certificate/Key Revocation List (CRL) (DESIGN.md section 3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CrlNumber(u64);
+
+impl CrlNumber {
+    /// The number.
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The next CRL number (`self + 1`), or `None` on overflow.
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+impl From<u64> for CrlNumber {
+    fn from(wire: u64) -> Self {
+        Self(wire)
+    }
+}
+
+impl From<CrlNumber> for u64 {
+    fn from(number: CrlNumber) -> Self {
+        number.0
+    }
+}
+
+impl fmt::Display for CrlNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Wall-clock time in whole seconds since the Unix epoch, as on the wire (DESIGN.md section 12.1).
 ///
 /// It is compared with signed dates such as `not_after` and `issued_at`. The driver reads the clock and

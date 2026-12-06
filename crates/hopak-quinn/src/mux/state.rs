@@ -1,22 +1,87 @@
 //! Per-peer physical path, virtual slot, and stealth authentication table for [`super::PeerMuxSocket`].
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
+use hopak_core::IpNet;
 use hopak_core::defense::RejectReason;
 use hopak_proto::WgPublicKey;
 use hopak_trust::WgSecretKey;
 use quinn::{Connection, ConnectionStats};
+use tokio::sync::mpsc;
 
 use crate::defense::validate_quic_header;
 use crate::mux::stealth::{PeerStealthCipher, PeerStealthKeys, ReplayWindow, WIRE_HEADER_LEN};
+use crate::mux::tcp::{
+    TcpFallbackCounters, fallback_target_addr, is_unspecified_or_multicast, upgrade_auth_payload,
+};
+use crate::settings::{PeerCarrier, TcpFallbackMode, TcpFallbackSettings};
 
 /// Bounded ring of recently removed `(slot, last_physical_addr)` pairs so an in-flight `Incoming`
 /// ignored right after `PeerOp::Remove` can still attribute `RejectReason::UnknownPeer` telemetry.
 const MAX_REMOVED_SLOT_HINTS: usize = 32;
+/// Maximum exponential backoff exponent (`1s << 4 = 16s`, clamped to 15 s) between failed TCP dials.
+const MAX_TCP_BACKOFF_EXP: u8 = 4;
+/// Upper cap on reconnect backoff between failed TCP/443 fallback dial attempts.
+const MAX_TCP_BACKOFF: Duration = Duration::from_secs(15);
+
+/// Which physical carrier delivered an inbound stealth-wrapped QUIC datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboundCarrier {
+    /// Primary UDP socket (`sendmmsg`/`recvmmsg`).
+    Udp,
+    /// Fallback TLS 1.3 + HTTP/1.1 Upgrade TCP/443 session.
+    Tcp,
+}
+
+/// Action returned by [`PeerMuxState::prepare_outbound`] telling [`super::PeerMuxSocket::try_send`]
+/// which physical carrier to transmit on.
+pub(crate) enum OutboundPlan {
+    /// Transmit directly over the primary UDP socket (zero-regression fast path).
+    Udp {
+        dest: SocketAddr,
+        cipher: Arc<PeerStealthCipher>,
+        base_seq: u64,
+    },
+    /// Transmit over the peer's active TCP/443 fallback session, optionally dual-sending a single
+    /// UDP recovery probe when `udp_probe_dest` is `Some`.
+    Tcp {
+        tx: mpsc::Sender<Bytes>,
+        cipher: Arc<PeerStealthCipher>,
+        base_seq: u64,
+        udp_probe_dest: Option<SocketAddr>,
+    },
+}
+
+/// Token identifying an installed TCP fallback session so stale cleanups never remove a newer session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TcpSessionHandle {
+    pub(crate) id: u64,
+}
+
+/// Work item returned by [`PeerMuxState::poll_tcp_actions`] to initiate an outbound TCP/443 fallback dial.
+pub(crate) struct TcpDialPlan {
+    pub(crate) peer_key: WgPublicKey,
+    pub(crate) target_addr: SocketAddr,
+    pub(crate) cipher: Arc<PeerStealthCipher>,
+    pub(crate) upgrade_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTcpSession {
+    id: u64,
+    tx: mpsc::Sender<Bytes>,
+    initiated_by_us: bool,
+    last_udp_probe: Instant,
+    udp_probe_pending: bool,
+    /// Set on the responder when UDP recovery begins so in-flight TCP frames drain cleanly while
+    /// the initiator receives our UDP reply and closes the TCP stream.
+    draining_since: Option<Instant>,
+}
 
 /// Result of [`PeerMuxState::confirm_authenticated_rx`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +159,22 @@ struct MuxPeer {
     /// Source address of an in-flight inbound QUIC `Initial`/`Handshake` flight that passed the
     /// static-DH tag check, allowing the responder to return `ServerHello` before mTLS completes.
     pending_handshake: Option<SocketAddr>,
+    /// Allowed tunnel IP prefixes routed through this peer (used to detect nested ULA relay handles).
+    allowed_ips: Vec<IpNet>,
+    /// Active physical carrier (`Udp` or `Tcp`).
+    carrier: PeerCarrier,
+    /// Installed TCP/443 fallback session when `carrier == PeerCarrier::Tcp`.
+    tcp_session: Option<ActiveTcpSession>,
+    /// True while an outbound TCP/443 dial task is in flight for this peer.
+    tcp_dialing: bool,
+    /// Earliest instant at which the next outbound TCP/443 dial attempt is permitted.
+    tcp_next_dial_at: Option<Instant>,
+    /// Exponential backoff step for failed outbound TCP/443 dials.
+    tcp_backoff_exp: u8,
+    /// Timestamp of the first outbound UDP packet sent since the last authenticated UDP reply.
+    udp_unanswered_since: Option<Instant>,
+    /// Last outbound QUIC Long-Header Initial cached for instant replay when TCP/443 connects.
+    cached_initial: Option<Bytes>,
 }
 
 /// Mutable routing and stealth-authentication table shared between [`super::PeerMuxSocket`] and
@@ -102,6 +183,9 @@ struct MuxPeer {
 pub(crate) struct PeerMuxState {
     local_secret: WgSecretKey,
     next_slot: u32,
+    next_tcp_session_id: u64,
+    tcp_mode: TcpFallbackMode,
+    counters: Arc<TcpFallbackCounters>,
     by_key: BTreeMap<WgPublicKey, MuxPeer>,
     by_slot: BTreeMap<u32, WgPublicKey>,
     /// Fast endpoint index mapping normalized active physical endpoints back to their `WgPublicKey`.
@@ -112,10 +196,26 @@ pub(crate) struct PeerMuxState {
 }
 
 impl PeerMuxState {
+    #[cfg(test)]
     pub(crate) fn new(local_secret: &WgSecretKey) -> Self {
+        Self::with_tcp_fallback(
+            local_secret,
+            TcpFallbackMode::Off,
+            Arc::new(TcpFallbackCounters::default()),
+        )
+    }
+
+    pub(crate) fn with_tcp_fallback(
+        local_secret: &WgSecretKey,
+        tcp_mode: TcpFallbackMode,
+        counters: Arc<TcpFallbackCounters>,
+    ) -> Self {
         Self {
             local_secret: WgSecretKey::from_bytes(local_secret.expose_bytes()),
             next_slot: 1,
+            next_tcp_session_id: 1,
+            tcp_mode,
+            counters,
             by_key: BTreeMap::new(),
             by_slot: BTreeMap::new(),
             by_addr: BTreeMap::new(),
@@ -131,7 +231,20 @@ impl PeerMuxState {
             self.by_addr.remove(&old);
         }
         if let Some(peer) = self.by_key.get_mut(&key) {
+            let ip_changed = match (old_ep, new_ep) {
+                (Some(a), Some(b)) => a.ip() != b.ip(),
+                (Some(_), None) => true,
+                _ => false,
+            };
             peer.endpoint = new_ep;
+            if ip_changed {
+                // Close any TCP fallback session pinned to the previous physical IP so failover
+                // targets the new endpoint immediately.
+                peer.tcp_session = None;
+                peer.carrier = PeerCarrier::Udp;
+                peer.tcp_backoff_exp = 0;
+                peer.tcp_next_dial_at = None;
+            }
         }
         if let Some(ep) = new_ep {
             self.by_addr.insert(ep, key);
@@ -169,9 +282,47 @@ impl PeerMuxState {
                 pending_roam: None,
                 has_pending_roam: Arc::clone(&has_pending_roam),
                 pending_handshake: None,
+                allowed_ips: Vec::new(),
+                carrier: PeerCarrier::Udp,
+                tcp_session: None,
+                tcp_dialing: false,
+                tcp_next_dial_at: None,
+                tcp_backoff_exp: 0,
+                udp_unanswered_since: None,
+                cached_initial: None,
             },
         );
         (slot, has_pending_roam)
+    }
+
+    /// Updates a peer's `allowed_ips` snapshot so nested relay transport addresses routed via `hpk0`
+    /// are excluded from physical TCP/443 fallback dialing.
+    pub(crate) fn set_peer_allowed_ips(&mut self, key: WgPublicKey, allowed_ips: &[IpNet]) {
+        if let Some(peer) = self.by_key.get_mut(&key) {
+            peer.allowed_ips.clear();
+            peer.allowed_ips.extend_from_slice(allowed_ips);
+        }
+    }
+
+    /// Returns `true` when `ip` falls inside any configured peer's `allowed_ips` (indicating a
+    /// nested relay transport address inside `hpk0` rather than a physical uplink IP).
+    fn is_nested_tunnel_ip(&self, ip: IpAddr) -> bool {
+        self.by_key
+            .values()
+            .any(|peer| peer.allowed_ips.iter().any(|net| net.contains(ip)))
+    }
+
+    /// Returns the number of peers currently routed over TCP/443 fallback.
+    pub(crate) fn active_tcp_peer_count(&self) -> usize {
+        self.by_key
+            .values()
+            .filter(|peer| peer.carrier == PeerCarrier::Tcp && peer.tcp_session.is_some())
+            .count()
+    }
+
+    /// Returns the active physical carrier for `key`, if configured.
+    pub(crate) fn peer_carrier(&self, key: &WgPublicKey) -> Option<PeerCarrier> {
+        self.by_key.get(key).map(|peer| peer.carrier)
     }
 
     pub(crate) fn pending_roam_flag(&self, key: &WgPublicKey) -> Option<Arc<AtomicBool>> {
@@ -261,51 +412,301 @@ impl PeerMuxState {
         }
     }
 
-    /// Reserves `count` consecutive monotonic sequence numbers and returns the starting `seq`,
-    /// destination, and pre-expanded stealth TX cipher in one lock with zero syscalls.
+    /// Reserves `count` consecutive monotonic sequence numbers and returns the carrier plan
+    /// (`Udp` fast path or `Tcp` fallback with optional dual-sent UDP recovery probe).
     pub(crate) fn prepare_outbound(
         &mut self,
         virtual_dst: SocketAddr,
         is_long_header: bool,
         count: u64,
-    ) -> Option<(SocketAddr, Arc<PeerStealthCipher>, u64)> {
+        first_payload_for_cache: Option<&[u8]>,
+    ) -> Option<OutboundPlan> {
         let slot = slot_from_virtual(virtual_dst)?;
         let peer_key = *self.by_slot.get(&slot)?;
+
+        let tcp_mode = self.tcp_mode;
         let peer = self.by_key.get_mut(&peer_key)?;
+        let stealth = peer.stealth.as_ref()?;
+        let cipher = Arc::clone(&stealth.tx);
+        let step = count.max(1);
+
+        if peer.carrier == PeerCarrier::Tcp
+            && let Some(session) = peer.tcp_session.as_mut()
+        {
+            if !session.tx.is_closed() {
+                let udp_probe_dest = if session.udp_probe_pending && tcp_mode == TcpFallbackMode::Auto {
+                    session.udp_probe_pending = false;
+                    peer.endpoint
+                } else {
+                    None
+                };
+                let extra = u64::from(udp_probe_dest.is_some());
+                let first_seq = peer.tx_seq.saturating_add(1);
+                peer.tx_seq = peer.tx_seq.saturating_add(step.saturating_add(extra));
+                return Some(OutboundPlan::Tcp {
+                    tx: session.tx.clone(),
+                    cipher,
+                    base_seq: first_seq,
+                    udp_probe_dest,
+                });
+            }
+            peer.tcp_session = None;
+            peer.carrier = PeerCarrier::Udp;
+        }
+
         let dest = if is_long_header {
             peer.pending_handshake.or(peer.endpoint)?
         } else {
             peer.endpoint?
         };
-        let stealth = peer.stealth.as_ref()?;
-        let step = count.max(1);
+        if tcp_mode.is_enabled() {
+            if peer.udp_unanswered_since.is_none() {
+                peer.udp_unanswered_since = Some(Instant::now());
+            }
+            if is_long_header
+                && peer.conn.is_none()
+                && let Some(payload) = first_payload_for_cache
+                && payload.len() <= crate::mux::MAX_UDP_DATAGRAM
+            {
+                peer.cached_initial = Some(Bytes::copy_from_slice(payload));
+            }
+        }
         let first_seq = peer.tx_seq.saturating_add(1);
         peer.tx_seq = peer.tx_seq.saturating_add(step);
-        Some((dest, Arc::clone(&stealth.tx), first_seq))
+        Some(OutboundPlan::Udp {
+            dest,
+            cipher,
+            base_seq: first_seq,
+        })
     }
 
-    /// Authenticates an inbound UDP packet against authorized peers' static-DH keys, anti-replay
-    /// window, and pre-`quinn` QUIC header sanity checks (`designs/udp-port-defense-firewall.md` §2.3).
+    /// Authenticates an inbound HTTP/1.1 Upgrade `Authorization` static-DH stealth token bound to
+    /// `ws_key_raw` against all configured peers and their anti-replay windows.
+    pub(crate) fn authenticate_tcp_upgrade(
+        &mut self,
+        ws_key_raw: &[u8; 16],
+        header: &[u8; WIRE_HEADER_LEN],
+    ) -> Result<WgPublicKey, RejectReason> {
+        let payload = upgrade_auth_payload(ws_key_raw);
+        let mut saw_replay = false;
+        for (key, peer) in &mut self.by_key {
+            let Some(stealth) = peer.stealth.as_ref() else {
+                continue;
+            };
+            let Some((seq, got_tag)) = stealth.rx.unmask_seq(header) else {
+                continue;
+            };
+            if !peer.replay.accepts(seq) {
+                if stealth.rx.verify_tag(seq, &got_tag, &payload) {
+                    saw_replay = true;
+                }
+                continue;
+            }
+            if !stealth.rx.verify_tag(seq, &got_tag, &payload) {
+                continue;
+            }
+            if !peer.replay.record(seq) {
+                saw_replay = true;
+                continue;
+            }
+            return Ok(*key);
+        }
+        if saw_replay {
+            Err(RejectReason::Replay)
+        } else {
+            Err(RejectReason::BadStealthTag)
+        }
+    }
+
+    /// Installs an authenticated TCP/443 fallback session for `key` and switches its carrier to `Tcp`.
+    pub(crate) fn install_tcp_session(
+        &mut self,
+        key: WgPublicKey,
+        tx: mpsc::Sender<Bytes>,
+        initiated_by_us: bool,
+        now: Instant,
+    ) -> Option<TcpSessionHandle> {
+        let id = self.next_tcp_session_id;
+        self.next_tcp_session_id = self.next_tcp_session_id.saturating_add(1);
+        let peer = self.by_key.get_mut(&key)?;
+        peer.carrier = PeerCarrier::Tcp;
+        peer.tcp_session = Some(ActiveTcpSession {
+            id,
+            tx,
+            initiated_by_us,
+            last_udp_probe: now,
+            udp_probe_pending: false,
+            draining_since: None,
+        });
+        peer.tcp_dialing = false;
+        peer.tcp_backoff_exp = 0;
+        peer.tcp_next_dial_at = None;
+        peer.udp_unanswered_since = None;
+        Some(TcpSessionHandle { id })
+    }
+
+    /// Consumes a cached outbound QUIC Long-Header Initial for immediate replay over a newly
+    /// connected TCP/443 fallback stream.
+    pub(crate) fn take_cached_initial_for_tcp(
+        &mut self,
+        key: WgPublicKey,
+    ) -> Option<(Arc<PeerStealthCipher>, u64, Bytes)> {
+        let peer = self.by_key.get_mut(&key)?;
+        if peer.conn.is_some() {
+            peer.cached_initial = None;
+            return None;
+        }
+        let payload = peer.cached_initial.take()?;
+        let stealth = peer.stealth.as_ref()?;
+        peer.tx_seq = peer.tx_seq.saturating_add(1);
+        Some((Arc::clone(&stealth.tx), peer.tx_seq, payload))
+    }
+
+    /// Removes `session_id` on TCP stream close, leaving any newer replacement session untouched.
+    pub(crate) fn remove_tcp_session(&mut self, key: WgPublicKey, session_id: u64, now: Instant) {
+        let Some(peer) = self.by_key.get_mut(&key) else {
+            return;
+        };
+        if peer
+            .tcp_session
+            .as_ref()
+            .is_some_and(|session| session.id == session_id)
+        {
+            peer.tcp_session = None;
+            peer.carrier = PeerCarrier::Udp;
+            peer.tcp_next_dial_at = Some(now + Duration::from_secs(1));
+        }
+    }
+
+    /// Records a failed outbound TCP/443 dial attempt with bounded exponential backoff.
+    pub(crate) fn on_tcp_dial_failed(&mut self, key: WgPublicKey, now: Instant) {
+        let Some(peer) = self.by_key.get_mut(&key) else {
+            return;
+        };
+        peer.tcp_dialing = false;
+        let secs = 1_u64
+            .checked_shl(u32::from(peer.tcp_backoff_exp.min(MAX_TCP_BACKOFF_EXP)))
+            .unwrap_or(15);
+        let delay = Duration::from_secs(secs).min(MAX_TCP_BACKOFF);
+        peer.tcp_backoff_exp = peer.tcp_backoff_exp.saturating_add(1).min(MAX_TCP_BACKOFF_EXP);
+        peer.tcp_next_dial_at = Some(now + delay);
+    }
+
+    /// Evaluates failover timeouts and UDP recovery probe schedules across all configured peers.
+    pub(crate) fn poll_tcp_actions(
+        &mut self,
+        now: Instant,
+        settings: &TcpFallbackSettings,
+    ) -> Vec<TcpDialPlan> {
+        if !settings.mode.is_enabled() {
+            return Vec::new();
+        }
+        let peer_keys: Vec<WgPublicKey> = self.by_key.keys().copied().collect();
+        let mut plans = Vec::new();
+
+        for key in peer_keys {
+            let Some(endpoint) = self.by_key.get(&key).and_then(|p| p.endpoint) else {
+                continue;
+            };
+            if is_unspecified_or_multicast(endpoint.ip()) || self.is_nested_tunnel_ip(endpoint.ip()) {
+                continue;
+            }
+            let Some(peer) = self.by_key.get_mut(&key) else {
+                continue;
+            };
+
+            if peer.carrier == PeerCarrier::Udp
+                && let Some(session) = peer.tcp_session.as_ref()
+                && session
+                    .draining_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_secs(2))
+            {
+                peer.tcp_session = None;
+            }
+
+            if peer.carrier == PeerCarrier::Tcp
+                && let Some(session) = peer.tcp_session.as_mut()
+            {
+                if settings.mode == TcpFallbackMode::Auto
+                    && session.initiated_by_us
+                    && now.saturating_duration_since(session.last_udp_probe) >= settings.udp_probe_interval
+                {
+                    session.last_udp_probe = now;
+                    session.udp_probe_pending = true;
+                }
+                continue;
+            }
+
+            if peer.tcp_dialing {
+                continue;
+            }
+            if peer.tcp_next_dial_at.is_some_and(|next| now < next) {
+                continue;
+            }
+
+            let should_dial = match settings.mode {
+                TcpFallbackMode::Off => false,
+                TcpFallbackMode::Force => peer.udp_unanswered_since.is_some() || peer.conn.is_some(),
+                TcpFallbackMode::Auto => peer
+                    .udp_unanswered_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= settings.failover_timeout),
+            };
+            if !should_dial {
+                continue;
+            }
+            let Some(stealth) = peer.stealth.as_ref() else {
+                continue;
+            };
+            peer.tcp_dialing = true;
+            peer.tx_seq = peer.tx_seq.saturating_add(1);
+            plans.push(TcpDialPlan {
+                peer_key: key,
+                target_addr: fallback_target_addr(endpoint, settings.port),
+                cipher: Arc::clone(&stealth.tx),
+                upgrade_seq: peer.tx_seq,
+            });
+        }
+        plans
+    }
+
+    /// Authenticates an inbound UDP or TCP/443 packet against authorized peers' static-DH keys,
+    /// anti-replay window, and pre-`quinn` QUIC header sanity checks
+    /// (`designs/udp-port-defense-firewall.md` §2.3, `designs/tcp-443-fallback.md` §3).
     ///
-    /// Uses the `by_addr` index for `O(log n)` steady-state lookup, falling back to remaining
-    /// authorized peers only on cold handshakes or address roams.
+    /// Uses the `by_addr` index for `O(log n)` steady-state UDP lookup, falling back to remaining
+    /// authorized peers only on cold handshakes, address roams, or TCP/443 carrier arrivals.
     pub(crate) fn authenticate_inbound(
         &mut self,
         src_addr: SocketAddr,
         header: &[u8; WIRE_HEADER_LEN],
         quic_payload: &[u8],
+        carrier: InboundCarrier,
     ) -> Result<SocketAddr, RejectReason> {
-        let fast_key = self.by_addr.get(&src_addr).copied().or_else(|| {
-            self.by_key
-                .values()
-                .find(|p| p.pending_handshake.is_some_and(|ep| same_endpoint(ep, src_addr)))
-                .map(|p| p.key)
-        });
+        let fast_key = if carrier == InboundCarrier::Udp {
+            self.by_addr.get(&src_addr).copied().or_else(|| {
+                self.by_key
+                    .values()
+                    .find(|p| p.pending_handshake.is_some_and(|ep| same_endpoint(ep, src_addr)))
+                    .map(|p| p.key)
+            })
+        } else {
+            None
+        };
 
+        let tcp_mode = self.tcp_mode;
         if let Some(key) = fast_key
             && let Some(peer) = self.by_key.get_mut(&key)
         {
-            match try_verify_and_record(peer, src_addr, header, quic_payload, true) {
+            match try_verify_and_record(
+                peer,
+                src_addr,
+                header,
+                quic_payload,
+                true,
+                carrier,
+                tcp_mode,
+                &self.counters,
+            ) {
                 VerifyOutcome::Accepted => return Ok(virtual_peer_addr(peer.slot)),
                 VerifyOutcome::Replay => return Err(RejectReason::Replay),
                 VerifyOutcome::MalformedInitial => return Err(RejectReason::MalformedInitial),
@@ -317,7 +718,16 @@ impl PeerMuxState {
             if Some(*key) == fast_key {
                 continue;
             }
-            match try_verify_and_record(peer, src_addr, header, quic_payload, false) {
+            match try_verify_and_record(
+                peer,
+                src_addr,
+                header,
+                quic_payload,
+                false,
+                carrier,
+                tcp_mode,
+                &self.counters,
+            ) {
                 VerifyOutcome::Accepted => return Ok(virtual_peer_addr(peer.slot)),
                 VerifyOutcome::MalformedInitial => return Err(RejectReason::MalformedInitial),
                 VerifyOutcome::Replay | VerifyOutcome::BadTag => {}
@@ -377,6 +787,7 @@ impl PeerMuxState {
                 None
             };
             peer.conn = Some(conn);
+            peer.cached_initial = None;
             chosen
         };
         if let Some(addr) = new_ep {
@@ -394,12 +805,19 @@ enum VerifyOutcome {
     MalformedInitial,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path packet authentication avoids allocating a wrapper struct per datagram"
+)]
 fn try_verify_and_record(
     peer: &mut MuxPeer,
     src_addr: SocketAddr,
     header: &[u8; WIRE_HEADER_LEN],
     quic_payload: &[u8],
     check_replay_tag: bool,
+    carrier: InboundCarrier,
+    tcp_mode: TcpFallbackMode,
+    counters: &TcpFallbackCounters,
 ) -> VerifyOutcome {
     let Some(stealth) = peer.stealth.as_ref() else {
         return VerifyOutcome::BadTag;
@@ -426,19 +844,51 @@ fn try_verify_and_record(
     if !validate_quic_header(quic_payload) {
         return VerifyOutcome::MalformedInitial;
     }
-    if quic_payload.first().is_some_and(|b| (b & 0x80) != 0) {
-        peer.pending_handshake = Some(src_addr);
-    }
-    if peer.endpoint.is_none_or(|ep| !same_endpoint(ep, src_addr)) {
-        let baseline = peer
-            .conn
-            .as_ref()
-            .map(|c| authenticated_rx_frames(&c.stats()))
-            .unwrap_or(0);
-        peer.pending_roam = Some((src_addr, baseline));
-        peer.has_pending_roam.store(true, Ordering::Release);
-    } else if peer.pending_roam.take().is_some() {
-        peer.has_pending_roam.store(false, Ordering::Release);
+
+    match carrier {
+        InboundCarrier::Udp => {
+            peer.udp_unanswered_since = None;
+            if peer.carrier == PeerCarrier::Tcp && tcp_mode != TcpFallbackMode::Force {
+                // Hitless UDP recovery (`designs/tcp-443-fallback.md` §3): switch outbound traffic
+                // back to UDP immediately. Initiators close the superseded TCP stream at once;
+                // responders drain briefly so in-flight frames finish and our UDP reply reaches
+                // the initiator before any TCP FIN.
+                peer.carrier = PeerCarrier::Udp;
+                if let Some(session) = peer.tcp_session.as_mut() {
+                    if session.initiated_by_us {
+                        peer.tcp_session = None;
+                    } else {
+                        session.draining_since = Some(Instant::now());
+                    }
+                }
+                peer.tcp_backoff_exp = 0;
+                peer.tcp_next_dial_at = None;
+                counters.udp_recoveries.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    peer = %peer.key,
+                    endpoint = %src_addr,
+                    "recovered peer hitlessly from TCP/443 fallback back to UDP"
+                );
+            }
+            if quic_payload.first().is_some_and(|b| (b & 0x80) != 0) {
+                peer.pending_handshake = Some(src_addr);
+            }
+            if peer.endpoint.is_none_or(|ep| !same_endpoint(ep, src_addr)) {
+                let baseline = peer
+                    .conn
+                    .as_ref()
+                    .map(|c| authenticated_rx_frames(&c.stats()))
+                    .unwrap_or(0);
+                peer.pending_roam = Some((src_addr, baseline));
+                peer.has_pending_roam.store(true, Ordering::Release);
+            } else if peer.pending_roam.take().is_some() {
+                peer.has_pending_roam.store(false, Ordering::Release);
+            }
+        }
+        InboundCarrier::Tcp => {
+            // TCP/443 arrivals never overwrite `peer.endpoint` with the ephemeral TCP source port,
+            // preserving the real UDP endpoint for `PathManager` and periodic UDP recovery probes.
+        }
     }
     VerifyOutcome::Accepted
 }
@@ -455,7 +905,7 @@ fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     use super::*;
 
@@ -483,26 +933,26 @@ mod tests {
         let valid_short = [0x40_u8; 48];
         let hdr_1 = peer_keys.tx.seal_header(10, &valid_short);
         assert_eq!(
-            mux.authenticate_inbound(peer_addr, &hdr_1, &valid_short),
+            mux.authenticate_inbound(peer_addr, &hdr_1, &valid_short, InboundCarrier::Udp),
             Ok(virtual_peer_addr(slot))
         );
 
         // Exact replay from known endpoint (`fast_key` match) -> Replay.
         assert_eq!(
-            mux.authenticate_inbound(peer_addr, &hdr_1, &valid_short),
+            mux.authenticate_inbound(peer_addr, &hdr_1, &valid_short, InboundCarrier::Udp),
             Err(RejectReason::Replay)
         );
 
         // Random garbage from known endpoint -> BadStealthTag (never misclassified as Replay).
         let garbage_hdr = [0xFF_u8; WIRE_HEADER_LEN];
         assert_eq!(
-            mux.authenticate_inbound(peer_addr, &garbage_hdr, &valid_short),
+            mux.authenticate_inbound(peer_addr, &garbage_hdr, &valid_short, InboundCarrier::Udp),
             Err(RejectReason::BadStealthTag)
         );
 
         // Replay from an unknown IP -> BadStealthTag (avoids O(N) tag work for unknown-IP replays).
         assert_eq!(
-            mux.authenticate_inbound(unknown_addr, &hdr_1, &valid_short),
+            mux.authenticate_inbound(unknown_addr, &hdr_1, &valid_short, InboundCarrier::Udp),
             Err(RejectReason::BadStealthTag)
         );
 
@@ -510,7 +960,7 @@ mod tests {
         let malformed_initial = [0xC0, 0xDE, 0xAD, 0xBE, 0xEF, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0];
         let hdr_2 = peer_keys.tx.seal_header(11, &malformed_initial);
         assert_eq!(
-            mux.authenticate_inbound(peer_addr, &hdr_2, &malformed_initial),
+            mux.authenticate_inbound(peer_addr, &hdr_2, &malformed_initial, InboundCarrier::Udp),
             Err(RejectReason::MalformedInitial)
         );
     }

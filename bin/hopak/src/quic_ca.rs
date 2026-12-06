@@ -6,13 +6,19 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{Context, bail};
-use hopak_proto::WgPublicKey;
-use hopak_quinn::{CaSecretSeed, OwnerCaSigner, SECRET_LEN, derive_participant_spki};
+use hopak_proto::{RevocationReason, WgPublicKey};
+use hopak_quinn::{
+    CaSecretSeed, OwnerCaSigner, RevokedCertEntry, SECRET_LEN, derive_participant_spki, extract_cert_serial,
+};
+use hopakd::text::parse_hex;
 use hopakd::{NodeKeys, Random, StateDir};
 use zeroize::Zeroizing;
 
-use crate::args::{QuicCaExportArgs, QuicCaInitArgs, QuicCaIssueArgs};
+use crate::args::{DAY, QuicCaCrlArgs, QuicCaExportArgs, QuicCaInitArgs, QuicCaIssueArgs};
 
 /// Writes a secret file with `0600` permissions.
 fn write_secret_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -117,17 +123,83 @@ pub fn issue(args: &QuicCaIssueArgs, out: &mut impl Write) -> anyhow::Result<()>
         }
     };
 
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let lifetime_secs = args.lifetime_days.saturating_mul(DAY);
     let signer = OwnerCaSigner::new(seed, args.sig);
     let leaf = signer
-        .issue_participant_cert(peer_key, &spki_der)
+        .issue_participant_cert_at(peer_key, &spki_der, now, lifetime_secs)
         .context("signing participant certificate")?;
     write_public_file(&args.out, leaf.as_ref())?;
     writeln!(
         out,
-        "issued {} participant cert ({} bytes) for {} to {}",
+        "issued {} participant cert ({} bytes, valid {} days) for {} to {}",
         args.sig,
         leaf.as_ref().len(),
+        args.lifetime_days,
         peer_key,
+        args.out.display()
+    )?;
+    Ok(())
+}
+
+/// Signs an RFC 5280 X.509 v2 `ML-DSA` CRL revoking the specified participant certificates/serials.
+pub fn crl(args: &QuicCaCrlArgs, out: &mut impl Write) -> anyhow::Result<()> {
+    let seed = read_ca_seed(&args.ca_seed)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let reason = match &args.reason {
+        Some(text) => {
+            let parsed = RevocationReason::from_str(text)
+                .map_err(|_| anyhow::anyhow!("unknown revocation reason {text:?}"))?;
+            Some(u8::try_from(u32::from(parsed)).unwrap_or(0))
+        }
+        None => None,
+    };
+
+    let mut entries = Vec::new();
+    for cert_path in &args.revoke_certs {
+        let der =
+            fs::read(cert_path).with_context(|| format!("reading certificate {}", cert_path.display()))?;
+        let serial = extract_cert_serial(&der)
+            .with_context(|| format!("extracting serial from {}", cert_path.display()))?;
+        entries.push(RevokedCertEntry {
+            serial,
+            revoked_at: now,
+            reason,
+        });
+    }
+    for hex_serial in &args.revoke_serials {
+        let serial = parse_hex(hex_serial).with_context(|| format!("invalid hex serial {hex_serial:?}"))?;
+        entries.push(RevokedCertEntry {
+            serial,
+            revoked_at: now,
+            reason,
+        });
+    }
+
+    let signer = OwnerCaSigner::new(seed, args.sig);
+    let next_update = now.saturating_add(args.validity_days.saturating_mul(DAY));
+    let signed = signer
+        .issue_crl(args.crl_number, now, next_update, &entries)
+        .context("signing Owner-CA X.509 v2 CRL")?;
+    if args.pem {
+        write_public_file(&args.out, signed.crl_pem.as_bytes())?;
+    } else {
+        write_public_file(&args.out, &signed.crl_der)?;
+    }
+    writeln!(
+        out,
+        "issued {} X.509 v2 CRL #{} ({} revoked entries, valid {} days, {}) to {}",
+        args.sig,
+        signed.crl_number,
+        entries.len(),
+        args.validity_days,
+        if args.pem { "PEM" } else { "DER" },
         args.out.display()
     )?;
     Ok(())

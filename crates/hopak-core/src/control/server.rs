@@ -254,6 +254,7 @@ impl SyncServer {
                 | Msg::Enrol(_)
                 | Msg::PublishRecord(_)
                 | Msg::SubmitRoster(_)
+                | Msg::SubmitCrl(_)
                 | Msg::Ack(_)
                 | Msg::Conflict(_)
                 | Msg::Notice(_)
@@ -276,6 +277,7 @@ impl SyncServer {
                 | Msg::Auth(_)
                 | Msg::Enrol(_)
                 | Msg::SubmitRoster(_)
+                | Msg::SubmitCrl(_)
                 | Msg::Ack(_)
                 | Msg::Conflict(_)
                 | Msg::Notice(_)
@@ -317,13 +319,18 @@ impl SyncServer {
             rosters: update.roster_path,
             records: update.records,
             freshness: update.freshness,
+            crls: update.crls,
         };
-        let lists = [&batch.rosters, &batch.records, &batch.freshness];
+        let lists = [&batch.rosters, &batch.records, &batch.freshness, &batch.crls];
         lists
             .into_iter()
             .flatten()
             .for_each(|signed| self.remember(signed));
-        if !(batch.rosters.is_empty() && batch.records.is_empty() && batch.freshness.is_empty()) {
+        if !(batch.rosters.is_empty()
+            && batch.records.is_empty()
+            && batch.freshness.is_empty()
+            && batch.crls.is_empty())
+        {
             out.push(ServerOut::Received(batch));
         }
     }

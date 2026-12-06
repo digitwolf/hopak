@@ -14,20 +14,26 @@ use clap::Parser;
 use hopak::args::QuicCaCommand;
 use hopak::args::{
     AdminArgs, AdminCommand, AuthorityCommand, BackupCommand, Cli, Command, DashArgs, DeviceCommand,
-    NodeCommand, Paths, PolicyCommand, SpokeCommand,
+    NodeCommand, Paths, PolicyCommand, SpokeCommand, WebCommand,
 };
 #[cfg(feature = "backend-quinn")]
 use hopak::quic_ca;
 use hopak::runner::{self, Clock, Random, Runner, SystemConsole};
 use hopak::untrusted::printable;
 use hopak::{
-    admin, authority_ops, backup, bugreport, dash, defense, device, doctor, enrol, join, log, metrics,
-    netcheck, policy, status,
+    admin, authority_ops, backup, bugreport, crl, dash, defense, device, doctor, edge, enrol, join, log,
+    metrics, netcheck, policy, rekey, status, update, web,
 };
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let use_multi_thread = matches!(cli.command, Command::Web(WebCommand::Serve(_)));
+    let runtime = if use_multi_thread {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build()
+    } else {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()
+    };
+    let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(error) => {
             let _best_effort = writeln!(std::io::stderr(), "hopak: no runtime: {error}");
@@ -68,7 +74,12 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
     // private and preshared keys.
     if matches!(
         cli.command,
-        Command::Join(_) | Command::Admin(_) | Command::Device(_)
+        Command::Join(_)
+            | Command::Admin(_)
+            | Command::Device(_)
+            | Command::Web(_)
+            | Command::Edge(_)
+            | Command::Update(_)
     ) {
         runner::no_core_dumps()?;
     }
@@ -82,7 +93,11 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
     };
     match cli.command {
         Command::Status { json } => {
-            let document = status::fetch(&paths.agent_socket).await?;
+            let mut document = status::fetch(&paths.agent_socket).await?;
+            status::attach_cached_update(
+                &mut document,
+                std::path::Path::new(hopak_update::state::DEFAULT_STATE_DIR),
+            );
             if json {
                 writeln!(out, "{}", serde_json::to_string_pretty(&document)?)?;
             } else {
@@ -135,7 +150,9 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
         Command::Bugreport(args) => bugreport::run(paths, &args, out).await?,
         Command::Netcheck(args) => netcheck::run(paths, &args, out).await?,
         Command::Defense(command) => defense::run(paths, command, out).await?,
+        Command::Edge(command) => edge::run(paths, command, out).await?,
         Command::Join(args) => join::join(paths, &args, &mut runner, out).await?,
+        Command::Rekey(args) => rekey::run(paths, &args, out).await?,
         Command::Device(DeviceCommand::Prepare(args)) => {
             // The interrupts are watched before any key is made (DESIGN.md section 9.1, shape 2).
             let cancel = device::interrupts()?;
@@ -144,6 +161,8 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
         Command::Admin(AdminArgs {
             command: Some(command),
         }) => admin_command(paths, command, &mut runner, out).await?,
+        Command::Web(command) => web::run(paths, command, out).await?,
+        Command::Update(command) => update::run(paths, command, out).await?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -186,11 +205,14 @@ async fn admin_command(
             backup::create(paths, &args, &runner.clock, out).await
         }
         AdminCommand::Backup(BackupCommand::Restore(args)) => backup::restore(paths, &args, out),
+        AdminCommand::Crl(cmd) => crl::run(paths, cmd, runner, out).await,
         #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::Init(args)) => quic_ca::init(&args, out),
         #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::ExportSpki(args)) => quic_ca::export_spki(&args, out),
         #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::Issue(args)) => quic_ca::issue(&args, out),
+        #[cfg(feature = "backend-quinn")]
+        AdminCommand::QuicCa(QuicCaCommand::Crl(args)) => quic_ca::crl(&args, out),
     }
 }

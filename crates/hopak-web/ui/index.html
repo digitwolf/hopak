@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hopak Mesh Router Admin</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <!-- Router Login View -->
+  <div id="login-view" class="login-shell hidden">
+    <div class="login-card">
+      <div class="brand-row">
+        <div class="brand-mark">H</div>
+        <div>
+          <h1>Hopak Admin</h1>
+          <p class="muted">Mesh VPN Gateway &amp; Controller</p>
+        </div>
+      </div>
+      <form id="login-form" autocomplete="on">
+        <label class="field">
+          <span>Username</span>
+          <input id="login-username" name="username" type="text" required autocomplete="username" placeholder="admin">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" name="password" type="password" required autocomplete="current-password" placeholder="Enter router admin password">
+        </label>
+        <div id="login-error" class="alert error hidden"></div>
+        <button id="login-submit" class="btn primary full" type="submit">Sign In</button>
+      </form>
+      <div class="login-footer">
+        <span class="muted">Authorized network access only.</span>
+        <a href="/api/v1/ca.pem" class="link-subtle">Download Hub CA (.pem)</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Authenticated Router Console -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark">H</div>
+        <div>
+          <div class="brand-title">Hopak</div>
+          <div id="sidebar-hub-name" class="brand-sub">Hub Console</div>
+        </div>
+      </div>
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-tab="overview">Overview</button>
+        <button class="nav-item" data-tab="devices">Devices &amp; Spokes</button>
+        <button class="nav-item" data-tab="members">Members &amp; Invites</button>
+        <button class="nav-item" data-tab="policy">Access Policy</button>
+        <button class="nav-item" data-tab="defense">UDP Port Defense</button>
+        <button class="nav-item" data-tab="diagnostics">Diagnostics &amp; Logs</button>
+        <button class="nav-item" data-tab="access" data-perm="certs">Admin Access &amp; iOS Certs</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="actor-card">
+          <div id="actor-name" class="actor-name">-</div>
+          <div id="actor-kind" class="actor-kind muted">-</div>
+        </div>
+        <button id="logout-btn" class="btn ghost full" type="button">Sign Out</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h2 id="page-title">Overview</h2>
+          <span id="roster-pill" class="pill neutral">Roster #-</span>
+        </div>
+        <div class="topbar-right">
+          <button id="vault-pill" class="pill warn clickable" type="button" title="Unlock or lock the sealed authority key">
+            Authority Key: Locked
+          </button>
+          <button id="refresh-btn" class="btn ghost sm" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <div id="toast-bar" class="toast hidden"></div>
+
+      <!-- TAB: Overview -->
+      <section id="tab-overview" class="tab-panel">
+        <div class="kpi-grid" id="overview-kpis"></div>
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head"><h3>Hub &amp; Coordinator</h3></div>
+            <div id="overview-hub-details" class="kv-list"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Host Diagnostics</h3></div>
+            <div id="overview-doctor-summary"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Active Peers &amp; Paths</h3></div>
+          <div class="table-wrap" id="overview-peers"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Devices (Spokes) -->
+      <section id="tab-devices" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h3>Add WireGuard / iOS Spoke Device</h3>
+            <span class="muted">Generates a one-time QR code and wg-quick profile</span>
+          </div>
+          <form id="device-add-form" class="form-grid">
+            <label class="field">
+              <span>Device Name</span>
+              <input id="dev-name" type="text" required placeholder="my-iphone">
+            </label>
+            <label class="field">
+              <span>Tags (comma separated)</span>
+              <input id="dev-tags" type="text" placeholder="phone, personal">
+            </label>
+            <label class="field">
+              <span>Gateway (optional)</span>
+              <input id="dev-gateway" type="text" placeholder="local hub">
+            </label>
+            <label class="field">
+              <span>Validity (days)</span>
+              <input id="dev-days" type="number" min="1" max="3650" value="180">
+            </label>
+            <label class="field">
+              <span>LAN Endpoint Override (optional)</span>
+              <input id="dev-lan" type="text" placeholder="192.0.2.10:51820">
+            </label>
+            <label class="field">
+              <span>Exit DNS IPv4 (comma separated)</span>
+              <input id="dev-dns" type="text" placeholder="1.1.1.1, 9.9.9.9">
+            </label>
+            <label class="check-row">
+              <input id="dev-exit" type="checkbox">
+              <span>Allow IPv4 Internet Exit through Gateway</span>
+            </label>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">Add Device &amp; Show QR</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>Configured Devices</h3></div>
+          <div class="table-wrap" id="devices-table"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Members & Invites -->
+      <section id="tab-members" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h3>Invite Mesh Member</h3>
+            <span class="muted">Creates a short-lived hpk1 join token &amp; QR code</span>
+          </div>
+          <form id="invite-create-form" class="form-grid">
+            <label class="field">
+              <span>Member Name</span>
+              <input id="inv-name" type="text" required placeholder="linux-box2">
+            </label>
+            <label class="field">
+              <span>Tags (comma separated)</span>
+              <input id="inv-tags" type="text" placeholder="server">
+            </label>
+            <label class="field">
+              <span>Roles (comma separated)</span>
+              <input id="inv-roles" type="text" placeholder="relay, gateway, witness">
+            </label>
+            <label class="field">
+              <span>Expires In</span>
+              <input id="inv-expires" type="text" value="15m" placeholder="15m or 2h">
+            </label>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">Create Join Invite</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>Pending Enrolments &amp; Open Invites</h3></div>
+          <div class="table-wrap" id="invites-table"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>Mesh Members</h3></div>
+          <div class="table-wrap" id="members-table"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Access Policy -->
+      <section id="tab-policy" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h3>Mesh Access Policy (TOML)</h3>
+            <span id="policy-serial-label" class="muted">Roster #-</span>
+          </div>
+          <textarea id="policy-editor" class="code-editor" rows="16" spellcheck="false"></textarea>
+          <div class="btn-row">
+            <button id="policy-check-btn" class="btn ghost" type="button">Run Tests (Check)</button>
+            <button id="policy-plan-btn" class="btn ghost" type="button">Preview Diff (Plan)</button>
+            <button id="policy-apply-btn" class="btn primary" type="button" disabled>Sign &amp; Apply Planned Policy</button>
+          </div>
+          <div id="policy-output" class="output-box hidden"></div>
+        </div>
+      </section>
+
+      <!-- TAB: UDP Port Defense -->
+      <section id="tab-defense" class="tab-panel hidden">
+        <div class="kpi-grid" id="defense-kpis"></div>
+        <div class="card">
+          <div class="card-head"><h3>Manual IP / IPv6 /64 Ban</h3></div>
+          <form id="defense-ban-form" class="form-grid">
+            <label class="field">
+              <span>Target IP or IPv6 /64 CIDR</span>
+              <input id="ban-target" type="text" required placeholder="203.0.113.45 or 2001:db8:abcd::/64">
+            </label>
+            <label class="field">
+              <span>Duration (1s to 24h)</span>
+              <input id="ban-ttl" type="text" value="1h" placeholder="10m, 1h, 1d">
+            </label>
+            <label class="field">
+              <span>Reason (optional)</span>
+              <input id="ban-reason" type="text" placeholder="manual block">
+            </label>
+            <div class="form-actions">
+              <button class="btn danger" type="submit">Ban Target</button>
+            </div>
+          </form>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Active Defense Bans</h3></div>
+          <div class="table-wrap" id="defense-bans-table"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Diagnostics & Logs -->
+      <section id="tab-diagnostics" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h3>Software Updates (Official GitHub · PQC)</h3>
+            <span class="muted">TLS 1.3 (X25519MLKEM768) · ML-DSA-87 · SHA-384</span>
+          </div>
+          <div id="update-status-kv" class="kv-list"></div>
+          <div class="btn-row" data-perm="updates" style="margin-top:12px">
+            <button id="update-check-btn" class="btn ghost" type="button">Check GitHub Releases</button>
+            <button id="update-dryrun-btn" class="btn ghost" type="button">Dry-Run PQC Verify</button>
+            <button id="update-apply-btn" class="btn primary" type="button">Install Official Update</button>
+            <button id="update-rollback-btn" class="btn danger" type="button">Rollback Previous</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Doctor Checks</h3></div>
+          <div class="table-wrap" id="doctor-table"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Verified Roster History</h3></div>
+          <div class="table-wrap" id="roster-log-table"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Web &amp; iOS Admin Audit Log</h3></div>
+          <div class="table-wrap" id="audit-log-table"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Admin Access & iOS Certificates -->
+      <section id="tab-access" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h3>Issue iOS Spoke Admin Certificate (mTLS)</h3>
+            <span class="muted">ECDSA P-256 client cert + Hub CA trust bundle for the iOS Hopak app</span>
+          </div>
+          <form id="cert-issue-form" class="form-grid">
+            <label class="field">
+              <span>Device Label</span>
+              <input id="cert-name" type="text" required placeholder="owner-iphone">
+            </label>
+            <label class="field">
+              <span>Associated Spoke Name (optional)</span>
+              <input id="cert-spoke" type="text" placeholder="phone-stock">
+            </label>
+            <label class="field">
+              <span>Hub Admin URL (reachable over mesh)</span>
+              <input id="cert-hub-url" type="text" required placeholder="https://100.80.7.1:8443">
+            </label>
+            <label class="field">
+              <span>Validity (days, 1-365)</span>
+              <input id="cert-days" type="number" min="1" max="365" value="90">
+            </label>
+            <div class="field span-full">
+              <span>Granted Permissions</span>
+              <div class="preset-row">
+                <button type="button" class="btn ghost xs" data-cert-preset="viewer">Preset: Viewer</button>
+                <button type="button" class="btn ghost xs" data-cert-preset="operator">Preset: Operator</button>
+                <button type="button" class="btn ghost xs" data-cert-preset="full">Preset: Full Admin</button>
+              </div>
+              <div class="perm-checks" id="cert-perm-checks">
+                <label><input type="checkbox" value="read" checked> read</label>
+                <label><input type="checkbox" value="devices" checked> devices</label>
+                <label><input type="checkbox" value="invites"> invites</label>
+                <label><input type="checkbox" value="nodes"> nodes</label>
+                <label><input type="checkbox" value="policy"> policy</label>
+                <label><input type="checkbox" value="defense" checked> defense</label>
+                <label><input type="checkbox" value="certs"> certs</label>
+                <label><input type="checkbox" value="updates"> updates</label>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">Issue iOS Admin Certificate</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Issued iOS &amp; Client Admin Certificates</h3>
+            <a href="/api/v1/ca.pem" class="btn ghost xs">Download Hub Admin CA (.pem)</a>
+          </div>
+          <div class="table-wrap" id="certs-table"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>Web Admin Users</h3></div>
+          <form id="user-create-form" class="form-grid">
+            <label class="field">
+              <span>Username</span>
+              <input id="usr-name" type="text" required placeholder="operator">
+            </label>
+            <label class="field">
+              <span>Password (min 8 chars)</span>
+              <input id="usr-pass" type="password" required minlength="8" placeholder="Strong passphrase">
+            </label>
+            <label class="field">
+              <span>Permission Preset</span>
+              <select id="usr-preset">
+                <option value="full">Full Admin (all permissions)</option>
+                <option value="operator">Operator (read, devices, invites, defense)</option>
+                <option value="viewer">Viewer (read only)</option>
+              </select>
+            </label>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">Add Web User</button>
+            </div>
+          </form>
+          <div class="table-wrap" id="users-table"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Authority Unlock Modal -->
+  <div id="vault-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Unlock Authority Signing Key</h3>
+        <button class="icon-btn" id="vault-modal-close" type="button">&times;</button>
+      </div>
+      <p class="muted">
+        Enter the passphrase for <code>/var/lib/hopak-admin/authority.key</code>. The unsealed key is
+        kept in zeroized memory and automatically wiped after the idle timeout.
+      </p>
+      <form id="vault-unlock-form">
+        <label class="field">
+          <span>Authority Passphrase</span>
+          <input id="vault-passphrase" type="password" required autocomplete="off" placeholder="Authority key passphrase">
+        </label>
+        <div id="vault-error" class="alert error hidden"></div>
+        <div class="btn-row end">
+          <button id="vault-lock-now" class="btn ghost hidden" type="button">Lock &amp; Wipe Now</button>
+          <button class="btn primary" type="submit">Unlock Authority Key</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- One-time Secret / QR Display Modal -->
+  <div id="secret-modal" class="modal-backdrop hidden">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h3 id="secret-modal-title">Provisioning Secret</h3>
+        <button class="icon-btn" id="secret-modal-close" type="button">&times;</button>
+      </div>
+      <p id="secret-modal-note" class="muted"></p>
+      <div id="secret-qr-wrap" class="qr-box"></div>
+      <label class="field">
+        <span id="secret-text-label">Configuration / Bundle</span>
+        <textarea id="secret-text" class="code-editor" rows="7" readonly></textarea>
+      </label>
+      <div class="btn-row end">
+        <button id="secret-copy-btn" class="btn ghost" type="button">Copy to Clipboard</button>
+        <button id="secret-download-btn" class="btn primary" type="button">Download File</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

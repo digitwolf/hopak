@@ -40,6 +40,7 @@ const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 pub(crate) fn build_quic_configs(
     bundle: &NodeCertBundle,
     settings: &QuinnSettings,
+    crls: Arc<RwLock<Vec<Vec<u8>>>>,
     authorized: Arc<RwLock<AuthorizedPeers>>,
     mtu: u16,
 ) -> Result<(ClientConfig, ServerConfig), QuinnError> {
@@ -59,6 +60,7 @@ pub(crate) fn build_quic_configs(
         settings.cert_mode,
         settings.pq_sig,
         root_ca,
+        crls,
         authorized,
         Arc::clone(&provider),
     ));

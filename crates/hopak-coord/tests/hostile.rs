@@ -42,6 +42,7 @@ fn state() -> &'static TrustState {
             rosters: vec![join_roster(1, Join::Invited)],
             records: vec![common::signed_record(T0), box_record(T0)],
             freshness: Vec::new(),
+            crls: Vec::new(),
         });
         assert_eq!(report.refused(), 0);
         state

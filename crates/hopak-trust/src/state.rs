@@ -15,17 +15,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
 use hopak_proto::{
-    FreshnessStmt, Invite, KeyId, Member, MeshId, NodeId, NodeRecord, RecordSeq, Roles, Roster, RosterHash,
-    Serial, SigPublicKey, Spoke, WallTime, WgPublicKey, wire,
+    FreshnessStmt, Invite, KeyId, Member, MeshId, NodeId, NodeRecord, RecordSeq, RevocationList, Roles,
+    Roster, RosterHash, Serial, SigPublicKey, Spoke, WallTime, WgPublicKey, wire,
 };
 
 use crate::anchor::Anchor;
-use crate::error::{FreshnessRejection, RecordRejection, RosterRejection};
+use crate::error::{CrlRejection, FreshnessRejection, RecordRejection, RosterRejection};
 use crate::outcome::{
-    Alarm, Applied, DroppedRecord, FreshnessOutcome, KeyHolder, RecordOutcome, RosterOutcome,
+    Alarm, Applied, CrlOutcome, DroppedRecord, FreshnessOutcome, KeyHolder, RecordOutcome, RosterOutcome,
 };
 use crate::signed::{Signed, Verified};
 
+mod crl;
 mod enrol;
 mod fresh;
 mod record;
@@ -275,6 +276,8 @@ pub struct Batch {
     pub records: Vec<wire::Signed>,
     /// Freshness statements.
     pub freshness: Vec<wire::Signed>,
+    /// Authority-signed mesh CRLs.
+    pub crls: Vec<wire::Signed>,
 }
 
 /// What became of each object of a [`Batch`], in the order of its lists.
@@ -286,6 +289,8 @@ pub struct BatchReport {
     pub records: Vec<RecordOutcome>,
     /// One outcome for each freshness statement.
     pub freshness: Vec<FreshnessOutcome>,
+    /// One outcome for each mesh CRL.
+    pub crls: Vec<CrlOutcome>,
 }
 
 impl BatchReport {
@@ -294,6 +299,7 @@ impl BatchReport {
         self.rosters.iter().flatten().any(Applied::is_changed)
             || self.records.iter().flatten().any(Applied::is_changed)
             || self.freshness.iter().flatten().any(Applied::is_changed)
+            || self.crls.iter().flatten().any(Applied::is_changed)
     }
 
     /// How many objects were refused.
@@ -301,7 +307,8 @@ impl BatchReport {
         let rosters = self.rosters.iter().filter(|outcome| outcome.is_err()).count();
         let records = self.records.iter().filter(|outcome| outcome.is_err()).count();
         let freshness = self.freshness.iter().filter(|outcome| outcome.is_err()).count();
-        rosters + records + freshness
+        let crls = self.crls.iter().filter(|outcome| outcome.is_err()).count();
+        rosters + records + freshness + crls
     }
 
     /// The alarms the batch raised, rosters first.
@@ -314,7 +321,11 @@ impl BatchReport {
             .records
             .iter()
             .filter_map(|outcome| outcome.as_ref().err().and_then(RecordRejection::alarm));
-        rosters.chain(records)
+        let crls = self
+            .crls
+            .iter()
+            .filter_map(|outcome| outcome.as_ref().err().and_then(CrlRejection::alarm));
+        rosters.chain(records).chain(crls)
     }
 }
 
@@ -427,6 +438,8 @@ pub struct TrustState {
     held: BTreeMap<NodeId, Verified<NodeRecord>>,
     /// The newest statement of each witness about a roster held at the head.
     statements: BTreeMap<NodeId, Verified<FreshnessStmt>>,
+    /// The active authority-signed mesh CRL, if any.
+    crl: Option<Verified<RevocationList>>,
 }
 
 impl TrustState {
@@ -440,6 +453,7 @@ impl TrustState {
             records: BTreeMap::new(),
             held: BTreeMap::new(),
             statements: BTreeMap::new(),
+            crl: None,
         }
     }
 
@@ -598,13 +612,20 @@ impl TrustState {
     /// (DESIGN.md section 12.2).
     pub fn next_expiry(&self, now: WallTime) -> Option<WallTime> {
         let records = self.records.values().map(|record| record.object().not_after());
+        let key_expiries = self
+            .records
+            .values()
+            .filter_map(|record| record.object().key_expires_at());
         let spokes = self.spokes().filter_map(Spoke::not_after);
         let invites = self.invites().map(Invite::not_after);
         let stale = self.freshness(now).and_then(|freshness| freshness.stale_from());
+        let crl_next = self.crl.as_ref().map(|crl| crl.object().next_update());
         records
+            .chain(key_expiries)
             .chain(spokes)
             .chain(invites)
             .chain(stale)
+            .chain(crl_next)
             .filter(|time| *time > now)
             .min()
     }
@@ -732,10 +753,16 @@ impl TrustState {
             self.apply_freshness(signed)
         });
         let freshness = freshness.collect();
+        let crls = batch.crls.into_iter().map(|wire| {
+            let signed = Signed::from_wire(wire).map_err(|source| CrlRejection::NotVerified { source })?;
+            self.apply_crl(signed)
+        });
+        let crls = crls.collect();
         BatchReport {
             rosters,
             records,
             freshness,
+            crls,
         }
     }
 
@@ -752,6 +779,7 @@ impl TrustState {
                 .collect(),
             records: self.every_record().map(Verified::to_wire).collect(),
             freshness: self.statements().map(Verified::to_wire).collect(),
+            crls: self.crl.iter().map(Verified::to_wire).collect(),
         }
     }
 

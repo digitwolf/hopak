@@ -142,7 +142,7 @@ use std::time::Duration;
 
 use hopak_proto::frame::{self, FrameDecoder, decode_envelope};
 use hopak_proto::wire::{self, Envelope, envelope::Msg};
-use hopak_proto::{MeshId, NodeId, NodeRecord, NoticeCode, RecordSeq, Redemption, Serial};
+use hopak_proto::{CrlNumber, MeshId, NodeId, NodeRecord, NoticeCode, RecordSeq, Redemption, Serial};
 use hopak_proto::{SigPublicKey, WallTime};
 use hopak_trust::{Batch, ChannelBinding, HelloAuth, HelloNonce, Signature, Signed, TrustState};
 
@@ -276,6 +276,8 @@ pub enum MessageKind {
     Init,
     /// `ControlListener`.
     ControlListener,
+    /// `SubmitCrl`.
+    SubmitCrl,
 }
 
 impl MessageKind {
@@ -289,6 +291,7 @@ impl MessageKind {
             Msg::Enrol(_) => Self::Enrol,
             Msg::PublishRecord(_) => Self::PublishRecord,
             Msg::SubmitRoster(_) => Self::SubmitRoster,
+            Msg::SubmitCrl(_) => Self::SubmitCrl,
             Msg::Ack(_) => Self::Ack,
             Msg::Conflict(_) => Self::Conflict,
             Msg::Ping(_) => Self::Ping,
@@ -332,6 +335,8 @@ pub enum Stored {
         /// The record's sequence number.
         seq: RecordSeq,
     },
+    /// A mesh CRL with this sequence number.
+    Crl(CrlNumber),
     /// No object: the answer to a request that stores none, such as `Enrol`.
     Nothing,
 }
@@ -701,6 +706,7 @@ impl ControlClient {
                 | Msg::Enrol(_)
                 | Msg::PublishRecord(_)
                 | Msg::SubmitRoster(_)
+                | Msg::SubmitCrl(_)
                 | Msg::Ack(_)
                 | Msg::Conflict(_)
                 | Msg::Init(_)
@@ -767,6 +773,7 @@ impl ControlClient {
                             seq: RecordSeq::from(head.seq),
                         })
                     }
+                    Some(wire::ack::Stored::CrlNumber(number)) => Some(Stored::Crl(CrlNumber::from(number))),
                 };
                 match stored {
                     Some(stored) => out.push(ControlOut::Ack(stored)),
@@ -790,6 +797,7 @@ impl ControlClient {
             | Msg::Enrol(_)
             | Msg::PublishRecord(_)
             | Msg::SubmitRoster(_)
+            | Msg::SubmitCrl(_)
             | Msg::Init(_)
             | Msg::ControlListener(_) => self.skip(),
         }
@@ -804,17 +812,20 @@ impl ControlClient {
             freshness,
             presence,
             server_time,
+            crls,
         } = update;
         let batch = if enrolment {
             let others = records
                 .len()
                 .saturating_add(freshness.len())
+                .saturating_add(crls.len())
                 .saturating_add(usize::from(presence.is_some()));
             self.drop_objects(others);
             Batch {
                 rosters: roster_path,
                 records: Vec::new(),
                 freshness: Vec::new(),
+                crls: Vec::new(),
             }
         } else {
             if let Some(presence) = presence {
@@ -826,17 +837,22 @@ impl ControlClient {
                 rosters: roster_path,
                 records,
                 freshness,
+                crls,
             }
         };
         if server_time != 0 {
             out.push(ControlOut::ServerTime(WallTime::from(server_time)));
         }
-        let lists = [&batch.rosters, &batch.records, &batch.freshness];
+        let lists = [&batch.rosters, &batch.records, &batch.freshness, &batch.crls];
         lists
             .into_iter()
             .flatten()
             .for_each(|signed| self.remember(signed));
-        if !(batch.rosters.is_empty() && batch.records.is_empty() && batch.freshness.is_empty()) {
+        if !(batch.rosters.is_empty()
+            && batch.records.is_empty()
+            && batch.freshness.is_empty()
+            && batch.crls.is_empty())
+        {
             out.push(ControlOut::Received(batch));
         }
     }

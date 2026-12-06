@@ -286,7 +286,7 @@ impl NflogReader {
     }
 }
 
-async fn send_and_await_ack(
+pub(crate) async fn send_and_await_ack(
     socket: &TokioSocket,
     msg: &[u8],
     expected_seq: u32,
