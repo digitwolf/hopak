@@ -47,7 +47,7 @@ usage: hopak-coord [--state-dir DIR] [--runtime-dir DIR] [--admin-group NAME|non
        hopak-coord backup --output FILE [--state-dir DIR] [--log-level LEVEL]
        hopak-coord restore (--from-cache FILE | --from-backup FILE)
                     [--mesh-id HEX] [--authority-key Ed25519:HEX] [--state-dir DIR]
-                    [--log-level LEVEL]
+                    [--force-new-anchor] [--allow-rollback] [--log-level LEVEL]
        hopak-coord --help | --version
 ";
 
@@ -124,6 +124,10 @@ pub struct RestoreConfig {
     pub mesh: Option<MeshId>,
     /// Optional trusted anchor (required for `--from-cache` when no existing database holds one).
     pub anchor: Option<Anchor>,
+    /// Permit replacing an existing database belonging to a different mesh or anchor.
+    pub force_new_anchor: bool,
+    /// Permit restoring a backup whose roster serial or CRL number is lower than the existing database.
+    pub allow_rollback: bool,
     /// How much is logged.
     pub log: LogLevel,
 }
@@ -180,6 +184,8 @@ struct ParsedOptions {
     output: Option<PathBuf>,
     from_cache: Option<PathBuf>,
     from_backup: Option<PathBuf>,
+    force_new_anchor: bool,
+    allow_rollback: bool,
 }
 
 /// Reads the arguments after the program name.
@@ -213,6 +219,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, env: &Environment) -> Res
         output: None,
         from_cache: None,
         from_backup: None,
+        force_new_anchor: false,
+        allow_rollback: false,
     };
     while let Some(arg) = args.next() {
         let mut value = |option: &'static str| args.next().ok_or(UsageError::Missing { option });
@@ -253,6 +261,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, env: &Environment) -> Res
             }
             Some("--from-backup") if sub == Subcommand::Restore => {
                 opts.from_backup = Some(PathBuf::from(value("--from-backup")?));
+            }
+            Some("--force-new-anchor") if sub == Subcommand::Restore => {
+                opts.force_new_anchor = true;
+            }
+            Some("--allow-rollback") if sub == Subcommand::Restore => {
+                opts.allow_rollback = true;
             }
             _ => {
                 return Err(UsageError::Unknown {
@@ -309,6 +323,8 @@ fn build_command(opts: ParsedOptions) -> Result<Command, UsageError> {
                 source,
                 mesh: opts.mesh,
                 anchor: opts.key.map(|key| Anchor::AuthorityKey { key }),
+                force_new_anchor: opts.force_new_anchor,
+                allow_rollback: opts.allow_rollback,
                 log: opts.log,
             }))
         }
@@ -583,6 +599,8 @@ mod tests {
                 source: RestoreSource::Cache(PathBuf::from("/tmp/cache.bin")),
                 mesh: Some(MeshId::from_bytes([0x22; 32])),
                 anchor: Some(Anchor::AuthorityKey { key }),
+                force_new_anchor: false,
+                allow_rollback: false,
                 log: LogLevel::Info,
             })
         );
@@ -595,6 +613,8 @@ mod tests {
                 source: RestoreSource::Backup(PathBuf::from("/tmp/bak.db")),
                 mesh: None,
                 anchor: None,
+                force_new_anchor: false,
+                allow_rollback: false,
                 log: LogLevel::Info,
             })
         );

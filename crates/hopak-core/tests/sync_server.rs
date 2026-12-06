@@ -22,8 +22,8 @@ use hopak_core::control::{
 use hopak_proto::frame::{self, FrameDecoder, MAX_FRAME_LEN, MAX_UPDATE_OBJECTS, decode_envelope};
 use hopak_proto::signed::encode_payload;
 use hopak_proto::wire::{self, Envelope, envelope::Msg};
-use hopak_proto::{FrameError, NodeRecord, RecordSeq, Serial};
-use hopak_trust::{HelloNonce, Signed, TrustState, Verified};
+use hopak_proto::{FrameError, FreshnessStmt, NodeRecord, RecordSeq, Serial};
+use hopak_trust::{HelloNonce, Signed, TrustState, Verified, roster_hash};
 use proptest::prelude::*;
 
 /// The capability both ends state.
@@ -549,6 +549,33 @@ fn what_the_client_sent_is_not_sent_back_and_a_later_change_goes_out_once() {
         .server
         .step(pair.now, ControlIn::StateChanged, &pair.server_state);
     assert_eq!(out, []);
+}
+
+#[test]
+fn freshness_statements_propagate_in_initial_sync_reconciliation() {
+    let mut hub = state_with(2, &[(HUB, T0)]);
+    let boxed = state_with(2, &[(HUB, T0), (BOX, T0 + 1)]);
+    let roster = hub.roster().expect("roster 2").object().clone();
+    let raw_stmt = wire::FreshnessStmt {
+        mesh_id: mesh().into(),
+        serial: roster.serial().into(),
+        roster_hash: roster_hash(&roster).into(),
+        time: T0 + 120,
+    };
+    let stmt =
+        FreshnessStmt::from_payload(encode_payload(&raw_stmt).expect("encode stmt")).expect("valid stmt");
+    hub.apply_freshness(identity(HUB).sign(&stmt))
+        .expect("hub witness signs freshness statement");
+    assert_eq!(hub.statements().count(), 1);
+    assert_eq!(boxed.statements().count(), 0);
+
+    let mut pair = Pair::new(boxed, hub);
+    pair.converse();
+    assert_eq!(
+        pair.client_state.statements().count(),
+        1,
+        "sync reconciliation must deliver FreshnessStmt to client"
+    );
 }
 
 /// A record set for a property: for each of four nodes, no record or one of these sequence numbers.

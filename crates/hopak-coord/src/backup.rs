@@ -27,10 +27,12 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use hopak_proto::{MeshId, RosterHash, Serial, SignedKind, WallTime, wire};
+use hopak_proto::{CrlNumber, MeshId, RosterHash, Serial, SignedKind, WallTime, wire};
 use hopak_trust::{Anchor, Batch, BatchReport, Confirmation, TrustState, check_signature_key, roster_hash};
 use prost::Message as _;
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 
 use crate::error::{BackupError, RestoreError, StoreError, chain};
 use crate::sha256;
@@ -56,6 +58,70 @@ pub const CACHE_HEADER_LEN: usize = 48;
 
 /// Maximum cache file size accepted (16 MiB, matching `hopakd::cache::MAX_CACHE_LEN`).
 pub const MAX_CACHE_LEN: usize = 16 * 1024 * 1024;
+
+/// Maximum SQLite backup file size accepted before opening SQLite (256 MiB, CORE-04).
+/// Prevents an untrusted multi-gigabyte file from exhausting memory or I/O during verify/restore.
+pub const MAX_BACKUP_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum BLOB length permitted in any signed-object backup column (256 KiB, matching `MAX_FRAME_LEN`).
+const MAX_BACKUP_BLOB_BYTES: i64 = 256 * 1024;
+
+/// Maximum `key_id` BLOB length permitted in backup rows (8-byte `KeyId`, padded generously to 64 bytes).
+const MAX_BACKUP_KEY_ID_BYTES: i64 = 64;
+
+/// Maximum signature BLOB length permitted in backup rows (64-byte Ed25519, capped at 512 bytes).
+const MAX_BACKUP_SIG_BYTES: i64 = 512;
+
+/// Maximum roster rows read from a single backup database before refusing as hostile/oversized.
+const MAX_BACKUP_ROSTER_ROWS: i64 = 16_384;
+
+/// Maximum node record rows read from a single backup database (mesh holds at most 65,534 nodes).
+const MAX_BACKUP_RECORD_ROWS: i64 = 65_536;
+
+/// Maximum witness freshness statement rows read from a single backup database.
+const MAX_BACKUP_FRESHNESS_ROWS: i64 = 4_096;
+
+/// Maximum CRL rows read from a single backup database.
+const MAX_BACKUP_CRL_ROWS: i64 = 64;
+
+/// Maximum pending redemption rows read from a single backup database.
+const MAX_BACKUP_REDEMPTION_ROWS: i64 = 16_384;
+
+/// Maximum `sqlite_schema` entries permitted in a single backup database.
+const MAX_BACKUP_SCHEMA_ROWS: i64 = 256;
+
+/// Safety overrides controlling anchor replacement and serial/CRL rollback checks when restoring
+/// over an existing coordinator database (CORE-04).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoreOptions {
+    /// Permit overwriting an existing target database belonging to a different mesh or anchor.
+    pub force_new_anchor: bool,
+    /// Permit restoring a backup with a lower roster serial or CRL number than the existing target.
+    pub allow_rollback: bool,
+}
+
+/// Summary returned by [`verify_backup`] after cryptographically verifying a backup file read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupVerification {
+    /// Verified mesh identifier.
+    pub mesh: MeshId,
+    /// Verified anchor.
+    pub anchor: Anchor,
+    /// Verified roster serial in force, if any.
+    pub serial: Option<Serial>,
+    /// Verified CRL number in force, if any.
+    pub crl_number: Option<CrlNumber>,
+    /// Count of verified rosters.
+    pub rosters: usize,
+    /// Count of verified node records.
+    pub records: usize,
+    /// Count of verified freshness statements.
+    pub freshness: usize,
+    /// Count of verified pending redemptions.
+    pub redemptions: usize,
+    /// Count of unverified rows omitted during verification.
+    pub rejected: Rejected,
+}
 
 /// Summary returned by a successful backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +359,26 @@ pub fn restore_from_cache(
     anchor: Option<Anchor>,
     now: WallTime,
 ) -> Result<RestoreReport, RestoreError> {
+    restore_from_cache_with_options(
+        cache_path,
+        target_db,
+        mesh,
+        anchor,
+        now,
+        RestoreOptions::default(),
+    )
+}
+
+/// Like [`restore_from_cache`], with explicit [`RestoreOptions`] controlling anchor-swap and
+/// rollback protection when `target_db` already exists.
+pub fn restore_from_cache_with_options(
+    cache_path: impl AsRef<Path>,
+    target_db: impl AsRef<Path>,
+    mesh: Option<MeshId>,
+    anchor: Option<Anchor>,
+    now: WallTime,
+    options: RestoreOptions,
+) -> Result<RestoreReport, RestoreError> {
     let cache_path = cache_path.as_ref();
     let target_db = target_db.as_ref();
     let (mesh, anchor) = resolve_cache_anchor(target_db, mesh, anchor)?;
@@ -317,6 +403,14 @@ pub fn restore_from_cache(
         });
     }
 
+    check_existing_target(
+        target_db,
+        mesh,
+        anchor,
+        state.serial(),
+        state.crl_number(),
+        options,
+    )?;
     let rosters = verified_rosters(&report, &objects.rosters, &state);
     install_restored_db(target_db, anchor, &state, &rosters, &[], now)?;
 
@@ -333,13 +427,36 @@ pub fn restore_from_cache(
     })
 }
 
+/// Cryptographically verifies a SQLite coordinator backup read-only without modifying any target
+/// database (CORE-04).
+pub fn verify_backup(
+    backup_path: impl AsRef<Path>,
+    expected_mesh: Option<MeshId>,
+    expected_anchor: Option<Anchor>,
+) -> Result<BackupVerification, RestoreError> {
+    let backup_path = backup_path.as_ref();
+    let loaded = load_and_verify_backup(backup_path, expected_mesh, expected_anchor)?;
+    Ok(BackupVerification {
+        mesh: loaded.mesh,
+        anchor: loaded.anchor,
+        serial: loaded.state.serial(),
+        crl_number: loaded.state.crl_number(),
+        rosters: loaded.rosters.len(),
+        records: loaded.state.records().count(),
+        freshness: loaded.state.statements().count(),
+        redemptions: loaded.redemptions.len(),
+        rejected: loaded.rejected,
+    })
+}
+
 /// Restores the coordinator database at `target_db` from a SQLite backup at `backup_path` (DESIGN.md
 /// sections 4.5 and 15.2).
 ///
-/// The backup is opened read-only and every stored roster, node record, freshness statement, and
-/// redemption is re-verified via [`TrustState::restore`] and invite credentials. Unverified rows are logged,
-/// counted in [`RestoreReport::rejected`], and omitted from the rebuilt database. Verified roster history
-/// is preserved.
+/// The backup is opened read-only under SQLite defensive mode with `trusted_schema = OFF`, verified
+/// against schema/size/row/BLOB caps, and every stored roster, node record, freshness statement,
+/// CRL, and redemption is re-verified via [`TrustState::restore`] and invite credentials. If
+/// `target_db` already exists, anchor swaps and serial/CRL rollbacks are refused unless explicitly
+/// allowed via [`restore_from_backup_with_options`].
 pub fn restore_from_backup(
     backup_path: impl AsRef<Path>,
     target_db: impl AsRef<Path>,
@@ -347,14 +464,83 @@ pub fn restore_from_backup(
     expected_anchor: Option<Anchor>,
     now: WallTime,
 ) -> Result<RestoreReport, RestoreError> {
+    restore_from_backup_with_options(
+        backup_path,
+        target_db,
+        expected_mesh,
+        expected_anchor,
+        now,
+        RestoreOptions::default(),
+    )
+}
+
+/// Like [`restore_from_backup`], with explicit [`RestoreOptions`] controlling anchor-swap and
+/// rollback protection when `target_db` already exists.
+pub fn restore_from_backup_with_options(
+    backup_path: impl AsRef<Path>,
+    target_db: impl AsRef<Path>,
+    expected_mesh: Option<MeshId>,
+    expected_anchor: Option<Anchor>,
+    now: WallTime,
+    options: RestoreOptions,
+) -> Result<RestoreReport, RestoreError> {
     let backup_path = backup_path.as_ref();
     let target_db = target_db.as_ref();
+    let loaded = load_and_verify_backup(backup_path, expected_mesh, expected_anchor)?;
+
+    check_existing_target(
+        target_db,
+        loaded.mesh,
+        loaded.anchor,
+        loaded.state.serial(),
+        loaded.state.crl_number(),
+        options,
+    )?;
+
+    install_restored_db(
+        target_db,
+        loaded.anchor,
+        &loaded.state,
+        &loaded.rosters,
+        &loaded.redemptions,
+        now,
+    )?;
+
+    Ok(RestoreReport {
+        target: target_db.to_owned(),
+        mesh: loaded.mesh,
+        serial: loaded.state.serial(),
+        issued_at: loaded.state.roster().map(|roster| roster.object().issued_at()),
+        rosters: loaded.rosters.len(),
+        records: loaded.state.records().count(),
+        freshness: loaded.state.statements().count(),
+        redemptions: loaded.redemptions.len(),
+        rejected: loaded.rejected,
+    })
+}
+
+/// Verified contents extracted from a read-only SQLite backup.
+struct VerifiedBackup {
+    mesh: MeshId,
+    anchor: Anchor,
+    state: TrustState,
+    rosters: Vec<Listed>,
+    redemptions: Vec<HeldRedemption>,
+    rejected: Rejected,
+}
+
+/// Opens, hardens, bounds-checks, and cryptographically verifies a SQLite backup file.
+fn load_and_verify_backup(
+    backup_path: &Path,
+    expected_mesh: Option<MeshId>,
+    expected_anchor: Option<Anchor>,
+) -> Result<VerifiedBackup, RestoreError> {
     let (conn, row) = open_backup_for_restore(backup_path, expected_mesh, expected_anchor)?;
 
     let mesh_bytes = row.mesh.as_bytes().as_slice();
     let has_crl_table: bool = conn
         .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'crl'",
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'crl'",
             [],
             |_| Ok(()),
         )
@@ -368,9 +554,11 @@ pub fn restore_from_backup(
         read_raw_objects(
             &conn,
             backup_path,
-            "SELECT key_id, alg, sig, payload FROM crl WHERE mesh_id = ?1 ORDER BY crl_number",
+            "crl",
+            "SELECT key_id, alg, sig, payload FROM crl WHERE mesh_id = ?1 ORDER BY crl_number LIMIT ?2",
             mesh_bytes,
             SignedKind::Crl,
+            MAX_BACKUP_CRL_ROWS,
         )?
     } else {
         Vec::new()
@@ -379,23 +567,29 @@ pub fn restore_from_backup(
         rosters: read_raw_objects(
             &conn,
             backup_path,
-            "SELECT key_id, alg, sig, payload FROM roster WHERE mesh_id = ?1 ORDER BY serial, rowid",
+            "roster",
+            "SELECT key_id, alg, sig, payload FROM roster WHERE mesh_id = ?1 ORDER BY serial, rowid LIMIT ?2",
             mesh_bytes,
             SignedKind::Roster,
+            MAX_BACKUP_ROSTER_ROWS,
         )?,
         records: read_raw_objects(
             &conn,
             backup_path,
-            "SELECT key_id, alg, sig, payload FROM record WHERE mesh_id = ?1 ORDER BY node_id",
+            "record",
+            "SELECT key_id, alg, sig, payload FROM record WHERE mesh_id = ?1 ORDER BY node_id LIMIT ?2",
             mesh_bytes,
             SignedKind::NodeRecord,
+            MAX_BACKUP_RECORD_ROWS,
         )?,
         freshness: read_raw_objects(
             &conn,
             backup_path,
-            "SELECT key_id, alg, sig, payload FROM freshness WHERE mesh_id = ?1 ORDER BY key_id",
+            "freshness",
+            "SELECT key_id, alg, sig, payload FROM freshness WHERE mesh_id = ?1 ORDER BY key_id LIMIT ?2",
             mesh_bytes,
             SignedKind::Freshness,
+            MAX_BACKUP_FRESHNESS_ROWS,
         )?,
         crls,
     };
@@ -415,31 +609,290 @@ pub fn restore_from_backup(
     let (redemptions, bad_redemptions) = read_verified_redemptions(&conn, backup_path, &state, &credentials)?;
     rejected.enrolments = rejected.enrolments.saturating_add(bad_redemptions);
 
-    install_restored_db(target_db, row.anchor, &state, &rosters, &redemptions, now)?;
-
-    Ok(RestoreReport {
-        target: target_db.to_owned(),
+    Ok(VerifiedBackup {
         mesh: row.mesh,
-        serial: state.serial(),
-        issued_at: state.roster().map(|roster| roster.object().issued_at()),
-        rosters: rosters.len(),
-        records: state.records().count(),
-        freshness: state.statements().count(),
-        redemptions: redemptions.len(),
+        anchor: row.anchor,
+        state,
+        rosters,
+        redemptions,
         rejected,
     })
 }
 
-/// Opens a backup SQLite database read-only, validates its schema version, and verifies its `mesh` row
+/// Applies SQLite defensive hardening (`DEFENSIVE = true`, `TRUSTED_SCHEMA = false`, and SQLite
+/// engine BLOB/attach/trigger/compound-select limits) and verifies that every `sqlite_schema`
+/// object is a real `table` or `index` (zero views, triggers, or virtual tables, including DDL
+/// obfuscated with newlines or SQL comments).
+fn harden_readonly_backup_conn(conn: &Connection, path: &Path) -> Result<(), RestoreError> {
+    let open_err = |source| StoreError::Open {
+        path: path.to_owned(),
+        source,
+    };
+    let read_err = |source| StoreError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(open_err)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .map_err(open_err)?;
+    // Enforce SQLite engine limits so hostile backups cannot allocate huge strings/BLOBs in `mesh`
+    // or `sqlite_schema`, attach auxiliary databases, fire triggers, or execute deep compounds.
+    let blob_limit = i32::try_from(MAX_BACKUP_BLOB_BYTES).unwrap_or(i32::MAX);
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, blob_limit)
+        .map_err(open_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(open_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 0)
+        .map_err(open_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT, 4)
+        .map_err(open_err)?;
+
+    let mut stmt = conn
+        .prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_schema LIMIT ?1")
+        .map_err(read_err)?;
+    let rows = stmt
+        .query_map([MAX_BACKUP_SCHEMA_ROWS.saturating_add(1)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(read_err)?;
+    let mut seen: i64 = 0;
+    for entry in rows {
+        let (kind, name, sql) = entry.map_err(read_err)?;
+        seen = seen.saturating_add(1);
+        if seen > MAX_BACKUP_SCHEMA_ROWS {
+            return Err(RestoreError::BackupRowLimitExceeded {
+                path: path.to_owned(),
+                table: "sqlite_schema",
+                max: MAX_BACKUP_SCHEMA_ROWS,
+            });
+        }
+        if kind != "table" && kind != "index" {
+            return Err(RestoreError::DisallowedSchemaObject {
+                path: path.to_owned(),
+                kind,
+                name,
+            });
+        }
+        if kind == "table" && is_virtual_table_ddl(&sql) {
+            return Err(RestoreError::DisallowedSchemaObject {
+                path: path.to_owned(),
+                kind: "virtual table".to_owned(),
+                name,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when a `sqlite_schema.sql` table DDL declares a `VIRTUAL TABLE`, resilient to
+/// arbitrary ASCII whitespace, newlines, `--` line comments, and `/* ... */` block comments.
+fn is_virtual_table_ddl(sql: &str) -> bool {
+    let mut cleaned = String::with_capacity(sql.len());
+    let mut rest = sql.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == b'(' || b == b';' {
+            break;
+        }
+        if b == b'-' && tail.first() == Some(&b'-') {
+            rest = tail
+                .iter()
+                .position(|&c| c == b'\n')
+                .and_then(|pos| tail.get(pos.saturating_add(1)..))
+                .unwrap_or(&[]);
+            cleaned.push(' ');
+            continue;
+        }
+        if b == b'/' && tail.first() == Some(&b'*') {
+            let after_open = tail.get(1..).unwrap_or(&[]);
+            rest = after_open
+                .windows(2)
+                .position(|w| w == b"*/")
+                .and_then(|pos| after_open.get(pos.saturating_add(2)..))
+                .unwrap_or(&[]);
+            cleaned.push(' ');
+            continue;
+        }
+        cleaned.push(char::from(b));
+        rest = tail;
+    }
+    let mut saw_create = false;
+    let mut saw_virtual = false;
+    for token in cleaned.split_ascii_whitespace() {
+        if !saw_create && token.eq_ignore_ascii_case("CREATE") {
+            saw_create = true;
+            continue;
+        }
+        if saw_create && token.eq_ignore_ascii_case("VIRTUAL") {
+            saw_virtual = true;
+            continue;
+        }
+        if saw_virtual && token.eq_ignore_ascii_case("TABLE") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks an existing `target_db` (if present) before overwriting it, refusing anchor/mesh swaps
+/// and roster-serial or CRL-number rollbacks unless explicitly permitted in `options`.
+fn check_existing_target(
+    target_db: &Path,
+    restored_mesh: MeshId,
+    restored_anchor: Anchor,
+    restored_serial: Option<Serial>,
+    restored_crl: Option<CrlNumber>,
+    options: RestoreOptions,
+) -> Result<(), RestoreError> {
+    let meta = match fs::symlink_metadata(target_db) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(RestoreError::Read {
+                path: target_db.to_owned(),
+                source,
+            });
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(RestoreError::InvalidTarget {
+            path: target_db.to_owned(),
+        });
+    }
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(
+        target_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|source| StoreError::Open {
+        path: target_db.to_owned(),
+        source,
+    })?;
+    harden_readonly_backup_conn(&conn, target_db)?;
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|source| StoreError::Read {
+            path: target_db.to_owned(),
+            source,
+        })?;
+    if version == 0 {
+        return Ok(());
+    }
+    let Some(existing) = mesh_row(&conn, target_db)? else {
+        return Ok(());
+    };
+    if !options.force_new_anchor {
+        if existing.mesh != restored_mesh {
+            return Err(RestoreError::MeshMismatch {
+                path: target_db.to_owned(),
+                found: restored_mesh,
+                expected: existing.mesh,
+            });
+        }
+        if existing.anchor != restored_anchor {
+            return Err(RestoreError::AnchorMismatch {
+                path: target_db.to_owned(),
+            });
+        }
+    }
+    if !options.allow_rollback {
+        let existing_serial = read_summary(&conn, target_db, version)?.1;
+        if let Some(cur) = existing_serial
+            && restored_serial.is_none_or(|next| next < cur)
+        {
+            return Err(RestoreError::RosterRollback {
+                path: target_db.to_owned(),
+                existing: cur,
+                backup: restored_serial,
+            });
+        }
+        let existing_crl = read_max_crl_number(&conn, target_db, existing.mesh)?;
+        if let Some(cur) = existing_crl
+            && restored_crl.is_none_or(|next| next < cur)
+        {
+            return Err(RestoreError::CrlRollback {
+                path: target_db.to_owned(),
+                existing: cur,
+                backup: restored_crl,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reads the highest stored `crl_number` for `mesh` if the `crl` table exists.
+fn read_max_crl_number(
+    conn: &Connection,
+    path: &Path,
+    mesh: MeshId,
+) -> Result<Option<CrlNumber>, StoreError> {
+    let read_err = |source| StoreError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let has_crl: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'crl'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(read_err)?
+        .is_some();
+    if !has_crl {
+        return Ok(None);
+    }
+    let max_blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT MAX(crl_number) FROM crl WHERE mesh_id = ?1",
+            [mesh.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(read_err)?
+        .flatten();
+    Ok(max_blob
+        .as_deref()
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map(|bytes| CrlNumber::from(u64::from_be_bytes(bytes))))
+}
+
+/// Opens a backup SQLite database read-only, enforces `symlink_metadata` file type & 256 MiB size
+/// cap, applies defensive SQLite configuration + schema validation, and verifies its `mesh` row
 /// against any caller-supplied expectations.
 fn open_backup_for_restore(
     backup_path: &Path,
     expected_mesh: Option<MeshId>,
     expected_anchor: Option<Anchor>,
 ) -> Result<(Connection, store::MeshRow), RestoreError> {
-    if !backup_path.exists() {
-        return Err(RestoreError::MissingBackup {
+    let meta = fs::symlink_metadata(backup_path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            RestoreError::MissingBackup {
+                path: backup_path.to_owned(),
+            }
+        } else {
+            RestoreError::Read {
+                path: backup_path.to_owned(),
+                source,
+            }
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(RestoreError::InvalidBackupFile {
             path: backup_path.to_owned(),
+        });
+    }
+    if meta.len() > MAX_BACKUP_FILE_BYTES {
+        return Err(RestoreError::BackupTooLong {
+            path: backup_path.to_owned(),
+            len: meta.len(),
+            max: MAX_BACKUP_FILE_BYTES,
         });
     }
     if let Some(Anchor::AuthorityKey { key } | Anchor::PinnedRoster { signer: key, .. }) = expected_anchor {
@@ -453,6 +906,7 @@ fn open_backup_for_restore(
         path: backup_path.to_owned(),
         source,
     })?;
+    harden_readonly_backup_conn(&conn, backup_path)?;
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|source| StoreError::Read {
@@ -738,21 +1192,52 @@ fn merge_verified_rosters(mut history: Vec<Listed>, state: &TrustState) -> Vec<L
     history
 }
 
-/// Reads signed envelopes from a backup table without trusting them.
+/// Reads signed envelopes from a backup table without trusting them, enforcing row-count and
+/// BLOB-size SQL bounds before buffering rows into memory.
 fn read_raw_objects(
     conn: &Connection,
     path: &Path,
+    table: &'static str,
     sql: &str,
     mesh: &[u8],
     kind: SignedKind,
-) -> Result<Vec<wire::Signed>, StoreError> {
-    let read_failed = |source| StoreError::Read {
-        path: path.to_owned(),
-        source,
+    row_limit: i64,
+) -> Result<Vec<wire::Signed>, RestoreError> {
+    let read_failed = |source| {
+        RestoreError::Store(StoreError::Read {
+            path: path.to_owned(),
+            source,
+        })
     };
+    let blob_check_sql = format!(
+        "SELECT 1 FROM {table} WHERE mesh_id = ?1 \
+         AND (octet_length(payload) > ?2 OR octet_length(key_id) > ?3 OR octet_length(sig) > ?4) LIMIT 1"
+    );
+    let oversized_blob = conn
+        .query_row(
+            &blob_check_sql,
+            params![
+                mesh,
+                MAX_BACKUP_BLOB_BYTES,
+                MAX_BACKUP_KEY_ID_BYTES,
+                MAX_BACKUP_SIG_BYTES
+            ],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(read_failed)?
+        .is_some();
+    if oversized_blob {
+        return Err(RestoreError::BackupBlobTooLarge {
+            path: path.to_owned(),
+            table,
+            max: MAX_BACKUP_BLOB_BYTES,
+        });
+    }
+    let probe_limit = row_limit.saturating_add(1);
     let mut stmt = conn.prepare(sql).map_err(read_failed)?;
     let rows = stmt
-        .query_map([mesh], |row| {
+        .query_map(params![mesh, probe_limit], |row| {
             Ok(wire::Signed {
                 kind: u32::from(kind),
                 key_id: row.get(0)?,
@@ -762,7 +1247,15 @@ fn read_raw_objects(
             })
         })
         .map_err(read_failed)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(read_failed)
+    let collected = rows.collect::<Result<Vec<_>, _>>().map_err(read_failed)?;
+    if i64::try_from(collected.len()).unwrap_or(i64::MAX) > row_limit {
+        return Err(RestoreError::BackupRowLimitExceeded {
+            path: path.to_owned(),
+            table,
+            max: row_limit,
+        });
+    }
+    Ok(collected)
 }
 
 /// Reads and re-verifies `redemption` rows from a backup against the verified rosters' invite credentials.
@@ -771,26 +1264,53 @@ fn read_verified_redemptions(
     path: &Path,
     state: &TrustState,
     credentials: &store::Credentials,
-) -> Result<(Vec<HeldRedemption>, u64), StoreError> {
-    let read_failed = |source| StoreError::Read {
-        path: path.to_owned(),
-        source,
+) -> Result<(Vec<HeldRedemption>, u64), RestoreError> {
+    let read_failed = |source| {
+        RestoreError::Store(StoreError::Read {
+            path: path.to_owned(),
+            source,
+        })
     };
     let mesh = state.mesh_id();
+    let oversized_blob = conn
+        .query_row(
+            "SELECT 1 FROM redemption WHERE mesh_id = ?1 \
+             AND (octet_length(redemption) > ?2 OR octet_length(record) > ?2) LIMIT 1",
+            params![mesh.as_bytes().as_slice(), MAX_BACKUP_BLOB_BYTES],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(read_failed)?
+        .is_some();
+    if oversized_blob {
+        return Err(RestoreError::BackupBlobTooLarge {
+            path: path.to_owned(),
+            table: "redemption",
+            max: MAX_BACKUP_BLOB_BYTES,
+        });
+    }
+    let probe_limit = MAX_BACKUP_REDEMPTION_ROWS.saturating_add(1);
     let rows: Vec<(i64, Vec<u8>, Vec<u8>, i64)> = {
         let mut stmt = conn
             .prepare(
                 "SELECT node_id, redemption, record, stored_at FROM redemption WHERE mesh_id = ?1 \
-                 ORDER BY node_id",
+                 ORDER BY node_id LIMIT ?2",
             )
             .map_err(read_failed)?;
         let mapped = stmt
-            .query_map([mesh.as_bytes().as_slice()], |row| {
+            .query_map(params![mesh.as_bytes().as_slice(), probe_limit], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .map_err(read_failed)?;
         mapped.collect::<Result<_, _>>().map_err(read_failed)?
     };
+    if i64::try_from(rows.len()).unwrap_or(i64::MAX) > MAX_BACKUP_REDEMPTION_ROWS {
+        return Err(RestoreError::BackupRowLimitExceeded {
+            path: path.to_owned(),
+            table: "redemption",
+            max: MAX_BACKUP_REDEMPTION_ROWS,
+        });
+    }
     let mut verified = Vec::new();
     let mut rejected = 0_u64;
     for (node_id, redemption, record, stored_at) in rows {

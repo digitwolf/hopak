@@ -128,9 +128,17 @@ fn run_backup(cfg: &BackupConfig) -> ExitCode {
 /// `hopak-coord restore (--from-cache | --from-backup)`: verifies signed objects and rebuilds the database.
 fn run_restore(cfg: &RestoreConfig) -> ExitCode {
     let now = system_clock();
+    let options = backup::RestoreOptions {
+        force_new_anchor: cfg.force_new_anchor,
+        allow_rollback: cfg.allow_rollback,
+    };
     let result = match &cfg.source {
-        RestoreSource::Cache(path) => backup::restore_from_cache(path, &cfg.db, cfg.mesh, cfg.anchor, now),
-        RestoreSource::Backup(path) => backup::restore_from_backup(path, &cfg.db, cfg.mesh, cfg.anchor, now),
+        RestoreSource::Cache(path) => {
+            backup::restore_from_cache_with_options(path, &cfg.db, cfg.mesh, cfg.anchor, now, options)
+        }
+        RestoreSource::Backup(path) => {
+            backup::restore_from_backup_with_options(path, &cfg.db, cfg.mesh, cfg.anchor, now, options)
+        }
     };
     match result {
         Ok(report) => {

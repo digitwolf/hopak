@@ -485,12 +485,12 @@ fn probe_candidates_unban_roaming_peer_without_granting_ip_immunity() {
         }]
     );
 
-    // PeerAuthenticated on a banned IP also unbans BEFORE upserting known peer.
+    // PeerAuthenticated on an auto-banned IP unbans BEFORE upserting known peer.
     defense.step(
         secs(5),
-        DefenseEvent::ManualBan {
+        DefenseEvent::KernelAutoban {
             key: BanKey::V4(v4("198.51.100.99")),
-            ttl: Duration::from_secs(120),
+            local_port: 51_821,
         },
     );
     let auth = defense.step(
@@ -523,6 +523,49 @@ fn probe_candidates_unban_roaming_peer_without_granting_ip_immunity() {
         ),
         []
     );
+}
+
+#[test]
+fn manual_ban_is_never_cleared_by_probe_candidates_or_peer_authenticated() {
+    let mut defense = UdpDefense::new(DefenseConfig::linux_server(), secs(0));
+    let banned_ep = ep("198.51.100.77:51821");
+    let key = BanKey::V4(v4("198.51.100.77"));
+
+    defense.step(
+        secs(1),
+        DefenseEvent::ManualBan {
+            key,
+            ttl: Duration::from_secs(300),
+        },
+    );
+    assert!(defense.is_banned(banned_ep.ip(), secs(1)));
+
+    // Compromised peer advertising the manually banned IP in PathOffer/PathAnswer must neither
+    // remove the ManualBan nor insert a probe-candidate bypass into `@known_peer_ep_*`.
+    let probe_actions = defense.step(
+        secs(2),
+        DefenseEvent::ProbeCandidates {
+            endpoints: vec![banned_ep],
+        },
+    );
+    assert_eq!(probe_actions, []);
+    assert!(defense.is_banned(banned_ep.ip(), secs(2)));
+
+    // Even PeerAuthenticated must preserve BanOrigin::Manual in the ban table (no RemoveBan).
+    let auth_actions = defense.step(
+        secs(3),
+        DefenseEvent::PeerAuthenticated {
+            endpoint: banned_ep,
+            local_port: 51_821,
+        },
+    );
+    assert!(
+        !auth_actions
+            .iter()
+            .any(|a| matches!(a, DefenseAction::RemoveBan { key: k } if *k == key)),
+        "BanOrigin::Manual must never be cleared by unban_host_for_peer: {auth_actions:?}"
+    );
+    assert_eq!(defense.snapshot(secs(3)).active_bans_v4, 1);
 }
 
 #[test]
@@ -591,17 +634,9 @@ fn hundred_thousand_random_ip_spray_stays_strictly_bounded_and_preserves_high_sc
 }
 
 #[test]
-fn ipv6_slash128_bans_escalate_to_slash64_while_exempting_known_peer() {
+fn ipv6_slash128_bans_escalate_to_slash64_when_no_peer_and_skip_when_peer_in_prefix() {
     let mut defense = UdpDefense::new(DefenseConfig::linux_server(), secs(0));
-    let known_peer = ep("[2001:db8:cafe:1::99]:51822");
     let innocent_neighbor = ip("2001:db8:cafe:1::50");
-    defense.step(
-        secs(0),
-        DefenseEvent::PeerAuthenticated {
-            endpoint: known_peer,
-            local_port: 51_822,
-        },
-    );
 
     // First 3 distinct /128 offenders get individual /128 bans; neighbor stays unbanned.
     for iid in 1_u16..=3 {
@@ -627,7 +662,7 @@ fn ipv6_slash128_bans_escalate_to_slash64_while_exempting_known_peer() {
         assert!(!defense.is_banned(innocent_neighbor, secs(u64::from(iid))));
     }
 
-    // 4th distinct /128 inside the same /64 within 30s escalates to /64 and folds the 3 /128 bans.
+    // 4th distinct /128 inside the same /64 (no active peer in /64) escalates to /64 and folds.
     let fourth = Ipv6Addr::new(0x2001, 0x0db8, 0xcafe, 0x0001, 0, 0, 0, 4);
     let prefix = ipv6_net64(fourth);
     let actions = defense.step(
@@ -659,13 +694,81 @@ fn ipv6_slash128_bans_escalate_to_slash64_while_exempting_known_peer() {
             },
         ]
     );
-
     let snap = defense.snapshot(secs(10));
     assert_eq!(snap.active_bans_v6, 0);
     assert_eq!(snap.active_bans_v6_net, 1);
     assert!(defense.is_banned(innocent_neighbor, secs(10)));
-    // Co-resident known peer inside the banned /64 remains 100% exempt.
-    assert!(!defense.is_banned(known_peer.ip(), secs(10)));
+
+    // An authenticated peer handshake inside that /64 clears the automatic V6Net ban.
+    let known_peer = ep("[2001:db8:cafe:1::99]:51822");
+    let auth_actions = defense.step(
+        secs(11),
+        DefenseEvent::PeerAuthenticated {
+            endpoint: known_peer,
+            local_port: 51_822,
+        },
+    );
+    assert!(
+        auth_actions.contains(&DefenseAction::RemoveBan {
+            key: BanKey::V6Net(prefix),
+        }),
+        "authenticated peer handshake must clear auto V6Net ban: {auth_actions:?}"
+    );
+    assert_eq!(defense.snapshot(secs(11)).active_bans_v6_net, 0);
+
+    // Now that an active peer resides in that /64, 4 more distinct /128 offenders must NOT escalate to /64.
+    for iid in 11_u16..=14 {
+        let addr = Ipv6Addr::new(0x2001, 0x0db8, 0xcafe, 0x0001, 0, 0, 0, iid);
+        let res = defense.step(
+            secs(12 + u64::from(iid - 11)),
+            DefenseEvent::Reject {
+                src_ip: IpAddr::V6(addr),
+                src_port: 6000 + iid,
+                local_port: 51_822,
+                reason: RejectReason::UnknownPeer,
+                count: 3,
+            },
+        );
+        assert_eq!(
+            res,
+            [DefenseAction::InstallBan {
+                key: BanKey::V6(addr),
+                ttl: Duration::from_secs(60),
+                origin: BanOrigin::QuinnCrypto,
+            }]
+        );
+    }
+    assert_eq!(defense.snapshot(secs(16)).active_bans_v6_net, 0);
+    assert!(!defense.is_banned(innocent_neighbor, secs(16)));
+    assert!(!defense.is_banned(known_peer.ip(), secs(16)));
+}
+
+#[test]
+fn allow_lan_protects_fc00_slash7_and_allowlist_pins_front_entries_before_truncation() {
+    let mut cfg = DefenseConfig::linux_server();
+    cfg.allow_lan = true;
+    let mut defense = UdpDefense::new(cfg, secs(0));
+    assert!(defense.is_allowlisted(ip("fc00::1")));
+    assert!(defense.is_allowlisted(ip("fd12:3456:789a::1")));
+
+    // When allow_lan is false, ULA is not built-in allowlisted.
+    let mut no_lan_cfg = DefenseConfig::linux_server();
+    no_lan_cfg.allow_lan = false;
+    let no_lan_defense = UdpDefense::new(no_lan_cfg, secs(0));
+    assert!(!no_lan_defense.is_allowlisted(ip("fd12:3456:789a::1")));
+
+    // Pin mesh4 and ULA at the front ahead of 150 IPv4 operator CIDRs (which sort before IPv6):
+    // neither mesh4 nor ULA may be evicted by MAX_ALLOWLIST_ENTRIES (128) truncation.
+    let mesh4 = net("100.80.7.0/24");
+    let ula = net("fd5e:1c2b:3a49::/48");
+    let mut prefixes = vec![mesh4, ula];
+    for octet in 0_u8..150 {
+        prefixes.push(IpNet::new(IpAddr::V4(Ipv4Addr::new(10, 0, octet, 0)), 24).unwrap());
+    }
+    defense.step(secs(1), DefenseEvent::UpdateAllowlist(prefixes));
+    assert_eq!(defense.config().allowlist.len(), 128);
+    assert!(defense.config().allowlist.contains(&mesh4));
+    assert!(defense.config().allowlist.contains(&ula));
 }
 
 #[test]

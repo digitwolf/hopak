@@ -29,6 +29,7 @@ LimitCORE=0
 # Root with two capabilities: CAP_NET_ADMIN for netlink and nft, CAP_NET_BIND_SERVICE for port 53 (M2).
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=
+SupplementaryGroups=hopak-coord
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 StateDirectory=hopak
@@ -51,6 +52,7 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+ProtectProc=invisible
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -61,7 +63,7 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 # Not set, because the agent needs them: ProtectKernelTunables (the forwarding sysctls from M2 and the
 # IPv6 switch of hpk0) and PrivateNetwork (the host's network is what it configures). The coordinator's
-# agent socket under /run/hopak-coord is reached through its mode, 0666, and its SO_PEERCRED check.
+# agent socket under /run/hopak-coord is reached via SupplementaryGroups=hopak-coord (mode 0660) and SO_PEERCRED.
 
 [Install]
 WantedBy=multi-user.target

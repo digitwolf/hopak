@@ -7,7 +7,7 @@ use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
 pub use hopak_proto::chain;
-use hopak_proto::{FrameError, MeshId, NodeId, ObjectError, ValueError, WallTime};
+use hopak_proto::{CrlNumber, FrameError, MeshId, NodeId, ObjectError, Serial, ValueError, WallTime};
 
 /// Why the store could not be opened, read or written (DESIGN.md section 4.5).
 ///
@@ -344,6 +344,9 @@ pub enum ListenerRefusal {
         /// The address it is bound to.
         found: Ipv6Addr,
     },
+    /// The socket is bound to an unspecified wildcard address (`[::]` or `0.0.0.0`).
+    #[error("control listener must not bind to an unspecified wildcard address")]
+    Unspecified,
     /// The coordinator holds a listener already; it keeps the first for its lifetime.
     #[error("the coordinator holds a control listener already")]
     Held,
@@ -604,6 +607,72 @@ pub enum RestoreError {
     MissingBackup {
         /// The backup file.
         path: PathBuf,
+    },
+    /// The backup path is a symlink, directory, or non-regular file.
+    #[error("backup path {path} is not a regular file")]
+    InvalidBackupFile {
+        /// The backup path.
+        path: PathBuf,
+    },
+    /// The backup database file exceeds the maximum allowed size.
+    #[error("backup database {path} is {len} bytes, over the {max}-byte limit")]
+    BackupTooLong {
+        /// The backup file.
+        path: PathBuf,
+        /// Observed byte length.
+        len: u64,
+        /// Maximum permitted byte length.
+        max: u64,
+    },
+    /// The backup database contains a disallowed SQLite schema object (view, trigger, or virtual table).
+    #[error("backup database {path} contains disallowed schema {kind} '{name}'")]
+    DisallowedSchemaObject {
+        /// The backup file.
+        path: PathBuf,
+        /// The `sqlite_schema.type` or object kind.
+        kind: String,
+        /// The object name.
+        name: String,
+    },
+    /// A backup table exceeded the maximum allowed number of rows.
+    #[error("backup database {path} table '{table}' exceeds {max}-row limit")]
+    BackupRowLimitExceeded {
+        /// The backup file.
+        path: PathBuf,
+        /// The table name.
+        table: &'static str,
+        /// Maximum permitted rows.
+        max: i64,
+    },
+    /// A backup table contains a BLOB exceeding the maximum allowed byte length.
+    #[error("backup database {path} table '{table}' contains a BLOB exceeding {max} bytes")]
+    BackupBlobTooLarge {
+        /// The backup file.
+        path: PathBuf,
+        /// The table name.
+        table: &'static str,
+        /// Maximum permitted BLOB byte length.
+        max: i64,
+    },
+    /// Restoring would roll back the target database's roster serial without `--allow-rollback`.
+    #[error("refusing to roll back {path} roster serial from {existing} without --allow-rollback")]
+    RosterRollback {
+        /// The existing target database.
+        path: PathBuf,
+        /// Existing target roster serial.
+        existing: Serial,
+        /// Restored backup roster serial.
+        backup: Option<Serial>,
+    },
+    /// Restoring would roll back the target database's CRL number without `--allow-rollback`.
+    #[error("refusing to roll back {path} CRL number from {existing} without --allow-rollback")]
+    CrlRollback {
+        /// The existing target database.
+        path: PathBuf,
+        /// Existing target CRL number.
+        existing: CrlNumber,
+        /// Restored backup CRL number.
+        backup: Option<CrlNumber>,
     },
     /// The backup database has schema 0 (not a Hopak coordinator database).
     #[error("backup database {path} has schema 0 and holds no coordinator tables")]

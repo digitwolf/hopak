@@ -197,6 +197,34 @@ fn the_roster_that_confirms_a_redemption_stores_its_first_record_and_removes_it(
 }
 
 #[test]
+fn confirming_roster_via_apply_update_writes_redemption_confirmed_audit_row() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut store = store(dir.path());
+    enrol(&mut store, node(NEWBOX), newcomer_identity(), now());
+    assert_eq!(store.state().unwrap().record(node(NEWBOX)), None);
+
+    let outcome = store.apply_update(
+        hopak_proto::wire::Update {
+            roster_path: vec![join_roster(2, Join::Confirmed)],
+            ..Default::default()
+        },
+        Origin::AdminSocket,
+        None,
+        now(),
+    )?;
+    assert!(outcome.refusals.is_empty(), "{outcome:?}");
+    let record = store
+        .state()
+        .unwrap()
+        .record(node(NEWBOX))
+        .expect("the first record is stored on confirmation");
+    assert_eq!(record.to_wire(), first_record(newcomer_identity()));
+    assert_eq!(store.redemption(node(NEWBOX)), None);
+    assert_eq!(audit_rows(dir.path(), "redemption confirmed"), 1);
+    Ok(())
+}
+
+#[test]
 fn a_redemption_still_unconfirmed_after_24_hours_is_dropped() -> TestResult {
     let dir = tempfile::tempdir()?;
     let mut store = store(dir.path());

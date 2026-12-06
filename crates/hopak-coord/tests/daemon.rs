@@ -126,7 +126,7 @@ async fn the_daemon_reports_ready_serves_both_sockets_and_stops_cleanly() -> Tes
     assert_eq!(line, "READY=1");
 
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!((mode(&admin_path), mode(&agent_path)), (0o660, 0o666));
+    assert_eq!((mode(&admin_path), mode(&agent_path)), (0o660, 0o660));
 
     let mut agent = UnixStream::connect(&agent_path).await?;
     let mut agent_frames = FrameDecoder::new();

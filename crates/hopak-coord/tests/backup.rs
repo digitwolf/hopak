@@ -596,3 +596,168 @@ fn cli_backup_and_restore_subcommands_work_end_to_end() -> TestResult {
     assert_eq!(reopened.state().unwrap().records().count(), 1);
     Ok(())
 }
+
+#[test]
+fn hostile_backup_view_trigger_symlink_and_oversized_blob_are_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let target_db = dir.path().join("target.db");
+
+    {
+        let mut store = Store::open(&target_db, now())?;
+        store.init_mesh(mesh(), anchor(), now())?;
+        store.submit_roster(signed_roster(1), Origin::AdminSocket, now())?;
+        store.submit_roster(sign(&roster_message(2)), Origin::AdminSocket, now())?;
+    }
+
+    // 1. Symlink backup is rejected before SQLite opens it.
+    let valid_bak = dir.path().join("valid.db");
+    backup::backup_file(&target_db, &valid_bak)?;
+    let link_bak = dir.path().join("link.db");
+    std::os::unix::fs::symlink(&valid_bak, &link_bak)?;
+    let err = backup::verify_backup(&link_bak, None, None).unwrap_err();
+    assert!(matches!(err, RestoreError::InvalidBackupFile { .. }), "{err:?}");
+
+    // 2. Crafted backup containing a recursive-CTE VIEW is refused before executing any query.
+    let view_bak = dir.path().join("view.db");
+    std::fs::copy(&valid_bak, &view_bak)?;
+    {
+        let conn = Connection::open(&view_bak)?;
+        conn.execute("DROP TABLE roster", [])?;
+        conn.execute(
+            "CREATE VIEW roster AS WITH RECURSIVE boom(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM boom) \
+             SELECT x'00' AS mesh_id, x'00' AS serial, x'00' AS roster_hash, x'00' AS key_id, 1 AS alg, \
+             x'00' AS sig, x'00' AS payload, 0 AS stored_at, NULL AS audited_hash FROM boom",
+            [],
+        )?;
+    }
+    let err = backup::verify_backup(&view_bak, None, None).unwrap_err();
+    assert!(
+        matches!(err, RestoreError::DisallowedSchemaObject { ref kind, .. } if kind == "view"),
+        "{err:?}"
+    );
+
+    // 3. Crafted backup containing a TRIGGER is refused.
+    let trig_bak = dir.path().join("trigger.db");
+    std::fs::copy(&valid_bak, &trig_bak)?;
+    {
+        let conn = Connection::open(&trig_bak)?;
+        conn.execute(
+            "CREATE TRIGGER evil AFTER INSERT ON roster BEGIN SELECT 1; END",
+            [],
+        )?;
+    }
+    let err = backup::verify_backup(&trig_bak, None, None).unwrap_err();
+    assert!(
+        matches!(err, RestoreError::DisallowedSchemaObject { ref kind, .. } if kind == "trigger"),
+        "{err:?}"
+    );
+
+    // 4. Crafted backup containing a whitespace/comment-obfuscated VIRTUAL TABLE is refused.
+    let vtab_bak = dir.path().join("vtab.db");
+    std::fs::copy(&valid_bak, &vtab_bak)?;
+    {
+        let conn = Connection::open(&vtab_bak)?;
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON; \
+             INSERT INTO sqlite_schema(type, name, tbl_name, rootpage, sql) \
+             VALUES ('table', 'evil_vt', 'evil_vt', 0, \
+             'CREATE\n/* sneaky */\tVIRTUAL -- bypass\nTABLE evil_vt USING fts5(x)'); \
+             PRAGMA writable_schema = OFF;",
+        )?;
+    }
+    let err = backup::verify_backup(&vtab_bak, None, None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RestoreError::DisallowedSchemaObject { ref kind, ref name, .. }
+                if kind == "virtual table" && name == "evil_vt"
+        ),
+        "{err:?}"
+    );
+
+    // 5. Oversized BLOB (> 256 KiB) in roster is refused before buffering.
+    let big_bak = dir.path().join("bigblob.db");
+    std::fs::copy(&valid_bak, &big_bak)?;
+    {
+        let conn = Connection::open(&big_bak)?;
+        let huge = vec![0xAA_u8; 300 * 1024];
+        conn.execute("UPDATE roster SET payload = ?1", [huge])?;
+    }
+    let err = backup::verify_backup(&big_bak, None, None).unwrap_err();
+    assert!(matches!(err, RestoreError::BackupBlobTooLarge { .. }), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn restore_refuses_roster_rollback_and_anchor_swap_without_explicit_flags() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let target_db = dir.path().join("target.db");
+
+    {
+        let mut store = Store::open(&target_db, now())?;
+        store.init_mesh(mesh(), anchor(), now())?;
+        store.submit_roster(signed_roster(1), Origin::AdminSocket, now())?;
+        store.submit_roster(sign(&roster_message(2)), Origin::AdminSocket, now())?;
+    }
+
+    // 1. Restoring an older backup (serial 1) over target_db (serial 2) is refused without allow_rollback.
+    let old_src = dir.path().join("old-src.db");
+    let old_bak = dir.path().join("old.db");
+    {
+        let mut store = Store::open(&old_src, now())?;
+        store.init_mesh(mesh(), anchor(), now())?;
+        store.submit_roster(signed_roster(1), Origin::AdminSocket, now())?;
+    }
+    backup::backup_file(&old_src, &old_bak)?;
+    let err = backup::restore_from_backup(&old_bak, &target_db, None, None, now()).unwrap_err();
+    assert!(matches!(err, RestoreError::RosterRollback { .. }), "{err:?}");
+
+    // Explicit allow_rollback permits the rollback cleanly.
+    let report = backup::restore_from_backup_with_options(
+        &old_bak,
+        &target_db,
+        None,
+        None,
+        now(),
+        backup::RestoreOptions {
+            force_new_anchor: false,
+            allow_rollback: true,
+        },
+    )?;
+    assert_eq!(report.serial, Some(Serial::from(1)));
+
+    // 2. Restoring a backup with a DIFFERENT anchor over target_db is refused without force_new_anchor.
+    let alt_key = hopak_trust::AuthoritySecretKey::from_bytes(&[0x99; 32]);
+    let alt_anchor = hopak_trust::Anchor::AuthorityKey {
+        key: alt_key.public_key(),
+    };
+    let alt_src = dir.path().join("alt-src.db");
+    let alt_bak = dir.path().join("alt.db");
+    {
+        let mut store = Store::open(&alt_src, now())?;
+        store.init_mesh(mesh(), alt_anchor, now())?;
+        let mut msg = roster_message(1);
+        msg.authorities = vec![alt_key.public_key().to_wire()];
+        let payload = encode_payload(&msg)?;
+        let validated = hopak_proto::Roster::from_payload(payload)?;
+        store.submit_roster(alt_key.sign(&validated).into_wire(), Origin::AdminSocket, now())?;
+    }
+    backup::backup_file(&alt_src, &alt_bak)?;
+    let err = backup::restore_from_backup(&alt_bak, &target_db, None, None, now()).unwrap_err();
+    assert!(matches!(err, RestoreError::AnchorMismatch { .. }), "{err:?}");
+
+    // Explicit force_new_anchor allows anchor replacement.
+    let replaced = backup::restore_from_backup_with_options(
+        &alt_bak,
+        &target_db,
+        None,
+        None,
+        now(),
+        backup::RestoreOptions {
+            force_new_anchor: true,
+            allow_rollback: false,
+        },
+    )?;
+    assert_eq!(replaced.serial, Some(Serial::from(1)));
+    Ok(())
+}

@@ -25,13 +25,18 @@ use hopak_proto::{Candidate, CandidateClass, InBand};
 
 use super::dynamic::{DynPath, Mode};
 use super::peer::{Base, PeerPath};
-use super::plan::{Step, plan};
+use super::plan::{Step, plan_with_classes};
 use super::{
     ATTEMPTS, Ctx, HOLD_MAX, HOLD_MIN, HOLD_POLL, MAX_DIRECT_MOBILE, OFFER_PAUSE, OFFER_TIMEOUT, OFFER_TRIES,
     PIN_SETTLE, Reflexive, STEP_LEN,
 };
 use crate::candidate::sanitise;
 use crate::time::Mono;
+
+/// The most distinct probe txids retained per responder commitment during a single `T_PIN` window.
+/// A legitimate peer sends at most 4 attempts per step; 16 allows retries while capping heap growth and
+/// `Commit` reflection from a hostile peer flooding stepped probes.
+const MAX_COMMIT_TXIDS: usize = 16;
 
 /// One round.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +45,8 @@ pub(super) struct Round {
     pub(super) id: u64,
     pub(super) start: Mono,
     pub(super) steps: Vec<Step>,
+    /// The [`CandidateClass`] corresponding to each step's `to_peer` candidate.
+    step_classes: Vec<Option<CandidateClass>>,
     /// The steps that are skipped for the rest of the round, by bit (step 1 is bit 0).
     skipped: u8,
     /// Whether this side attempts: false for a direct side that answers without leaving `Direct`.
@@ -135,11 +142,19 @@ impl Pending {
 }
 
 impl Round {
-    fn new(id: u64, start: Mono, steps: Vec<Step>, attempting: bool, t_pin: Duration) -> Self {
+    fn new(
+        id: u64,
+        start: Mono,
+        planned: Vec<(Step, Option<CandidateClass>)>,
+        attempting: bool,
+        t_pin: Duration,
+    ) -> Self {
+        let (steps, step_classes) = planned.into_iter().unzip();
         Self {
             id,
             start,
             steps,
+            step_classes,
             skipped: 0,
             attempting,
             next: 0,
@@ -181,6 +196,13 @@ impl Round {
 
     fn step(&self, step: u32) -> Option<&Step> {
         self.steps.get(usize::try_from(step).ok()?.checked_sub(1)?)
+    }
+
+    fn peer_candidate(&self, step: u32) -> Option<Candidate> {
+        let idx = usize::try_from(step).ok()?.checked_sub(1)?;
+        let addr = self.steps.get(idx)?.to_peer?;
+        let class = self.step_classes.get(idx).copied().flatten()?;
+        Some(Candidate { class, addr })
     }
 
     fn skipped(&self, step: u32) -> bool {
@@ -350,14 +372,12 @@ impl DynPath {
         if busy || self.mode != Mode::Probing || round.skipped(step) {
             return;
         }
-        let Some(candidate) = round.step(step).and_then(|s| s.to_peer) else {
+        let Some(cand) = round.peer_candidate(step) else {
             return;
         };
-        let usable = sanitise(ctx.plan, CandidateClass::Local, candidate).is_ok()
-            && !ctx.local.is_some_and(|net| net.is_own(candidate.ip()));
-        if !usable {
+        let Some(candidate) = usable_candidate(ctx, cand) else {
             return;
-        }
+        };
         base.pin(ctx);
         base.pin.hold = true;
         self.attempt = Some(Attempt::Settle {
@@ -371,7 +391,12 @@ impl DynPath {
     /// `CommitAck` answered (section 6.4 and row 101).
     fn pin_tick(&mut self, base: &mut Base, ctx: &mut Ctx<'_>) {
         let now = ctx.now;
-        if !base.pin.on || base.pin.hold || base.pin.until.is_none_or(|until| until > now) {
+        if !base.pin.on {
+            // Maintain `pin.until.is_some() ==> pin.on` so probing can never wedge on a stale deadline.
+            base.pin.until = None;
+            return;
+        }
+        if base.pin.hold || base.pin.until.is_none_or(|until| until > now) {
             return;
         }
         // Without a `Commit` that waits for its `CommitAck`, the pin protected a commit of this side's own
@@ -555,7 +580,12 @@ impl DynPath {
             // A later `Probe` of a step already answered: answered again while the first pin runs, and the
             // pin is not renewed (row 101).
             if commit.until > now && base.pin.on {
-                commit.txids.push(txid);
+                if !commit.txids.contains(&txid) {
+                    if commit.txids.len() >= MAX_COMMIT_TXIDS {
+                        return;
+                    }
+                    commit.txids.push(txid);
+                }
                 base.send(ctx, InBand::Commit { txid });
             }
             return;
@@ -585,9 +615,15 @@ impl DynPath {
         let Some(round) = self.round.as_mut() else {
             return;
         };
-        let to_peer = round.step(step).and_then(|s| s.to_peer);
+        let to_peer = round.peer_candidate(step);
         match (to_peer, handle) {
-            (Some(candidate), Some(handle)) => {
+            (Some(cand), Some(handle)) => {
+                let Some(candidate) = usable_candidate(ctx, cand) else {
+                    if !base.pin.hold && base.pin.until.is_none() {
+                        base.unpin(ctx);
+                    }
+                    return;
+                };
                 base.set_endpoint_if(ctx, handle, candidate);
             }
             (None, _) if ctx.is_real(base.seen.endpoint) => {}
@@ -604,7 +640,9 @@ impl DynPath {
             txids: vec![txid],
             until,
         });
-        base.pin.until = Some(base.pin.until.map(|known| known.max(until)).unwrap_or(until));
+        if base.pin.on {
+            base.pin.until = Some(base.pin.until.map(|known| known.max(until)).unwrap_or(until));
+        }
         // An attempt in progress stops: this side keeps its endpoint until its pin ends.
         if let Some(Attempt::Settle { .. } | Attempt::Hold { .. }) = self.attempt.take() {
             base.pin.hold = false;
@@ -642,12 +680,22 @@ impl DynPath {
         let Some(round) = self.round.as_ref() else {
             return;
         };
-        let (candidate, t_pin) = (round.step(step).and_then(|s| s.to_peer), round.t_pin);
-        if let (Some(candidate), Some(handle)) = (candidate, handle) {
-            base.set_endpoint_if(ctx, handle, candidate);
+        let (peer_cand, t_pin) = (round.peer_candidate(step), round.t_pin);
+        if let Some(cand) = peer_cand {
+            let Some(candidate) = usable_candidate(ctx, cand) else {
+                if !base.pin.hold && base.pin.until.is_none() {
+                    base.unpin(ctx);
+                }
+                return;
+            };
+            if let Some(handle) = handle {
+                base.set_endpoint_if(ctx, handle, candidate);
+            }
         }
         let until = ctx.now.saturating_add(t_pin);
-        base.pin.until = Some(base.pin.until.map(|known| known.max(until)).unwrap_or(until));
+        if base.pin.on {
+            base.pin.until = Some(base.pin.until.map(|known| known.max(until)).unwrap_or(until));
+        }
         self.direct(base, ctx);
         base.send(ctx, InBand::CommitAck { txid });
     }
@@ -692,7 +740,8 @@ impl DynPath {
         }
         self.offer = None;
         self.accepted_at = Some(now);
-        self.learn(epoch, theirs);
+        let theirs = sanitise_candidates(ctx, theirs);
+        self.learn(epoch, &theirs);
         let declined = ctx.first_relay().is_none()
             || (ctx.own.mobile
                 && (!base.seen.active(now)
@@ -722,7 +771,7 @@ impl DynPath {
                 self.relayed(base, ctx, relay, false);
             }
         }
-        self.start_round(base, ctx, offer_id, (mine, theirs.to_vec()), !direct);
+        self.start_round(base, ctx, offer_id, (mine, theirs), !direct);
     }
 
     /// A `PathAnswer` to this side's offer.
@@ -740,13 +789,14 @@ impl DynPath {
             return;
         };
         base.relay_rtt = Some(now.since(offer.sent));
-        self.learn(epoch, theirs);
+        let theirs = sanitise_candidates(ctx, theirs);
+        self.learn(epoch, &theirs);
         if declined || self.mode != Mode::Relayed {
             // The offerer waits for the other side to offer (section 6.5).
             self.round_failed(now);
             return;
         }
-        self.start_round(base, ctx, offer_id, (offer.candidates, theirs.to_vec()), true);
+        self.start_round(base, ctx, offer_id, (offer.candidates, theirs), true);
     }
 
     /// Takes the peer's candidates; new ones shorten the back-off by one step, once per step.
@@ -770,7 +820,7 @@ impl DynPath {
         attempting: bool,
     ) {
         let t_pin = PeerPath::t_pin(base);
-        let steps = plan(ctx.me, base.cfg.node, &mine, &theirs);
+        let planned = plan_with_classes(ctx.me, base.cfg.node, &mine, &theirs);
         self.last_lists = Some((mine, theirs));
         if attempting {
             if self.via.is_none() {
@@ -779,7 +829,31 @@ impl DynPath {
             self.mode = Mode::Probing;
             self.suspect = None;
         }
-        self.round = Some(Round::new(id, ctx.now, steps, attempting, t_pin));
+        self.round = Some(Round::new(id, ctx.now, planned, attempting, t_pin));
         self.next_attempt(base, ctx);
     }
+}
+
+/// Validates a peer candidate under its declared [`CandidateClass`] and rejects addresses belonging to
+/// this node's own local interfaces.
+fn usable_candidate(ctx: &Ctx<'_>, cand: Candidate) -> Option<SocketAddr> {
+    let addr = sanitise(ctx.plan, cand.class, cand.addr).ok()?;
+    if ctx.local.is_some_and(|net| net.is_own(addr.ip())) {
+        return None;
+    }
+    Some(addr)
+}
+
+/// Filters incoming peer candidates on ingestion using each candidate's declared class plus `!is_own()`.
+fn sanitise_candidates(ctx: &Ctx<'_>, theirs: &[Candidate]) -> Vec<Candidate> {
+    theirs
+        .iter()
+        .filter_map(|&cand| {
+            let addr = usable_candidate(ctx, cand)?;
+            Some(Candidate {
+                class: cand.class,
+                addr,
+            })
+        })
+        .collect()
 }

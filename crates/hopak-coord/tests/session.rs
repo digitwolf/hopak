@@ -619,3 +619,40 @@ async fn a_store_that_cannot_be_written_is_told_and_the_local_session_goes_on() 
     owner.await??;
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn admin_socket_disconnects_silent_client_after_first_message_timeout() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(db(dir.path()), now())?;
+    let (service, owner) = StoreService::new(store, clock, WAIT);
+    let owner = tokio::spawn(owner.run());
+    let (stop, _) = watch::channel(false);
+    let (_client, server) = UnixStream::pair()?;
+    let limits = SessionLimits {
+        idle: Duration::from_secs(165),
+        write: WAIT,
+    };
+    let mut session = tokio::spawn(session::serve(
+        server,
+        Socket::Admin,
+        service.clone(),
+        stop.subscribe(),
+        limits,
+    ));
+
+    // Advance 9 s: still open (under FIRST_MESSAGE_TIMEOUT = 10 s).
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    assert!(!session.is_finished(), "must not time out before 10 s");
+
+    // Advance 2 more seconds (11 s total, well below idle=165 s): disconnected as Idle.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let (end, stats) = (&mut session).await??;
+    assert_eq!(end, SessionEnd::Idle);
+    assert_eq!(stats.frames, 0);
+
+    stop.send_replace(true);
+    drop(service);
+    owner.await??;
+    Ok(())
+}

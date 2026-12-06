@@ -376,9 +376,7 @@ impl DefenseConfig {
         self.known_peer_ep_ttl = self.known_peer_ep_ttl.max(MIN_TIMER_DURATION);
         self.known_peer_ip_ttl = self.known_peer_ip_ttl.max(self.known_peer_ep_ttl);
         self.probe_candidate_ttl = self.probe_candidate_ttl.max(MIN_TIMER_DURATION);
-        self.allowlist.sort_unstable();
-        self.allowlist.dedup();
-        self.allowlist.truncate(MAX_ALLOWLIST_ENTRIES);
+        self.allowlist = super::handlers::dedup_and_cap_allowlist(self.allowlist);
         self
     }
 }

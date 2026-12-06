@@ -52,11 +52,13 @@ pub enum StoreOp {
     Sweep,
     /// `submit_crl`.
     Crl,
+    /// Batched `apply_update` transaction.
+    Update,
 }
 
 impl StoreOp {
     /// Every store operation kind, in stable exposition order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Roster,
         Self::Record,
         Self::Freshness,
@@ -64,6 +66,7 @@ impl StoreOp {
         Self::Enrol,
         Self::Sweep,
         Self::Crl,
+        Self::Update,
     ];
 
     /// Prometheus `op` label value.
@@ -76,6 +79,7 @@ impl StoreOp {
             Self::Enrol => "enrol",
             Self::Sweep => "sweep",
             Self::Crl => "crl",
+            Self::Update => "update",
         }
     }
 
@@ -88,6 +92,7 @@ impl StoreOp {
             Self::Enrol => 4,
             Self::Sweep => 5,
             Self::Crl => 6,
+            Self::Update => 7,
         }
     }
 }

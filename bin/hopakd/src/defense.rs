@@ -7,7 +7,7 @@
 //! (`NflogReader` group 88), synchronizes the pre-GMAC `FastDropCache`, and computes monotonic
 //! deltas from named `nf_tables` drop counters to drive per-port Flood Mode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -852,16 +852,26 @@ impl<B: DefenseBackend> DefenseRuntime<B> {
         total_took
     }
 
-    /// Replaces the dynamic allowlist if it changed, returning any actions applied.
-    pub async fn update_allowlist(&mut self, now: Mono, mut prefixes: Vec<IpNet>) -> Option<Duration> {
-        prefixes.sort_unstable();
-        prefixes.dedup();
-        prefixes.truncate(MAX_ALLOWLIST_ENTRIES);
-        if prefixes == self.allowlist {
+    /// Replaces the dynamic allowlist if it changed, preserving caller priority order (so pinned
+    /// entries such as `mesh4` and ULA `/48` at the front are never dropped by truncation) before
+    /// canonical sorting.
+    pub async fn update_allowlist(&mut self, now: Mono, prefixes: Vec<IpNet>) -> Option<Duration> {
+        let mut seen = BTreeSet::new();
+        let mut kept = Vec::with_capacity(prefixes.len().min(MAX_ALLOWLIST_ENTRIES));
+        for prefix in prefixes {
+            if seen.insert(prefix) {
+                kept.push(prefix);
+                if kept.len() >= MAX_ALLOWLIST_ENTRIES {
+                    break;
+                }
+            }
+        }
+        kept.sort_unstable();
+        if kept == self.allowlist {
             return None;
         }
-        self.allowlist.clone_from(&prefixes);
-        self.step_and_apply(now, DefenseEvent::UpdateAllowlist(prefixes))
+        self.allowlist.clone_from(&kept);
+        self.step_and_apply(now, DefenseEvent::UpdateAllowlist(kept))
             .await
             .1
     }
@@ -964,21 +974,44 @@ impl<B: DefenseBackend> DefenseRuntime<B> {
         total_took
     }
 
-    /// Records candidate endpoints from a `PathOffer` or `PathAnswer` message and exempts them via
-    /// [`DefenseEvent::ProbeCandidates`].
+    /// Records sanitised candidate endpoints accepted by `PathManager` for `peer`, evicting any
+    /// superseded candidates from a prior round before installing the new probe grace window.
     pub async fn note_probe_candidates(
         &mut self,
         now: Mono,
         peer: NodeId,
         endpoints: Vec<SocketAddr>,
     ) -> Option<Duration> {
-        if self.settings.mode == DefenseMode::Off || endpoints.is_empty() {
+        if self.settings.mode == DefenseMode::Off {
             return None;
         }
-        self.probing_candidates.insert(peer, endpoints.clone());
-        self.step_and_apply(now, DefenseEvent::ProbeCandidates { endpoints })
-            .await
-            .1
+        let mut total_took = None;
+        let prev = if endpoints.is_empty() {
+            self.probing_candidates.remove(&peer)
+        } else {
+            self.probing_candidates.insert(peer, endpoints.clone())
+        };
+        if let Some(prev) = prev {
+            let superseded: Vec<SocketAddr> = prev.into_iter().filter(|ep| !endpoints.contains(ep)).collect();
+            if !superseded.is_empty() {
+                let (_, took) = self
+                    .step_and_apply(
+                        now,
+                        DefenseEvent::ProbeCandidatesFailed {
+                            endpoints: superseded,
+                        },
+                    )
+                    .await;
+                total_took = combine_duration(total_took, took);
+            }
+        }
+        if endpoints.is_empty() {
+            return total_took;
+        }
+        let (_, took) = self
+            .step_and_apply(now, DefenseEvent::ProbeCandidates { endpoints })
+            .await;
+        combine_duration(total_took, took)
     }
 
     /// Evicts unconfirmed probe candidates for `peer` when a probe round fails without commit.
@@ -1546,5 +1579,53 @@ mod tests {
             !cache.contains(attacker),
             "expired ban must be purged from FastDropCache"
         );
+    }
+
+    #[tokio::test]
+    async fn note_probe_candidates_evicts_superseded_endpoints_and_update_allowlist_pins_front() {
+        let mut runtime = DefenseRuntime::new(
+            DefenseSettings::default(),
+            SpyBackend::default(),
+            Mono::ZERO,
+            Instant::now(),
+            true,
+        );
+        let peer_node = NodeId::new(7).expect("node id");
+        let ep1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 51_821);
+        let ep2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)), 51_821);
+        let ep3 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12)), 51_821);
+
+        runtime
+            .note_probe_candidates(Mono::from_millis(1_000), peer_node, vec![ep1, ep2])
+            .await;
+        runtime.backend.actions.clear();
+
+        // Overwriting probe candidates for the same peer must evict superseded `ep1` while installing `ep3`.
+        runtime
+            .note_probe_candidates(Mono::from_millis(2_000), peer_node, vec![ep2, ep3])
+            .await;
+        assert!(
+            runtime
+                .backend()
+                .actions
+                .contains(&DefenseAction::RemoveKnownPeer {
+                    endpoint: ep1,
+                    remove_ip: false,
+                }),
+            "superseded candidate ep1 must be evicted: {:?}",
+            runtime.backend().actions
+        );
+
+        // Pin mesh4 and ULA at front ahead of > 128 IPv4 prefixes: neither may be truncated.
+        let mesh4 = IpNet::new(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 0)), 24).expect("mesh4");
+        let ula = IpNet::new(IpAddr::V6("fd5e:1c2b:3a49::".parse().expect("ula")), 48).expect("ula");
+        let mut prefixes = vec![mesh4, ula];
+        for octet in 0_u8..150 {
+            prefixes.push(IpNet::new(IpAddr::V4(Ipv4Addr::new(10, 1, octet, 0)), 24).expect("net"));
+        }
+        runtime.update_allowlist(Mono::from_millis(3_000), prefixes).await;
+        assert_eq!(runtime.allowlist.len(), MAX_ALLOWLIST_ENTRIES);
+        assert!(runtime.allowlist.contains(&mesh4));
+        assert!(runtime.allowlist.contains(&ula));
     }
 }

@@ -17,10 +17,11 @@ use common::{BOX, HUB, NAS, PHONE, Scene, T0, mesh, node, validated};
 use hopak_core::Mono;
 use hopak_core::gossip::{
     ANSWER_PAUSE, Gossip, GossipIn, GossipOut, HEAD_INTERVAL, MAX_SYNC_PAUSE, MAX_UNOPENED_PAUSE, PeerGossip,
-    PeerView, RosterHead, SYNC_PAUSE, head, reached,
+    PeerView, RosterHead, SYNC_PAUSE, head, reached, rival_heads,
 };
 use hopak_proto::inband::InBand;
-use hopak_proto::{NodeId, RosterHash, Serial, WallTime};
+use hopak_proto::signed::encode_payload;
+use hopak_proto::{NodeId, RevocationList, RosterHash, Serial, WallTime, wire};
 use hopak_trust::{TrustState, roster_hash};
 use proptest::prelude::*;
 
@@ -835,4 +836,109 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn equivocation_rival_rosters_and_standalone_crl_propagate_via_gossip() {
+    let mut state_a = state_at(1);
+    let mut state_b = state_at(1);
+    // Sign two rival rosters at serial 2 with the same authority key (equivocation).
+    let mut scene_r1 = scene_at(2);
+    scene_r1.member_mut(BOX).tags = vec!["branch-a".to_owned()];
+    let r1 = validated(&scene_r1.roster);
+    let mut scene_r2 = scene_at(2);
+    scene_r2.member_mut(BOX).tags = vec!["branch-b".to_owned()];
+    let r2 = validated(&scene_r2.roster);
+
+    let (r_low, r_high) = if roster_hash(&r1) < roster_hash(&r2) {
+        (r1, r2)
+    } else {
+        (r2, r1)
+    };
+    let h_low = roster_hash(&r_low);
+    let h_high = roster_hash(&r_high);
+
+    state_a
+        .apply_roster(common::authority().sign(&r_low))
+        .expect("low roster");
+    state_b
+        .apply_roster(common::authority().sign(&r_low))
+        .expect("low roster on B");
+
+    let mut gossip_a = Gossip::new();
+    let mut gossip_b = Gossip::new();
+    let _ = gossip_a.step(s(0), GossipIn::Peers(&views(&[BOX], true)), &state_a);
+    let _ = gossip_b.step(s(0), GossipIn::Peers(&views(&[HUB], true)), &state_b);
+
+    // Now node A learns the rival roster r_high -> equivocation active on A.
+    state_a
+        .apply_roster(common::authority().sign(&r_high))
+        .expect("rival roster");
+    assert!(state_a.equivocation().is_some());
+    assert_eq!(rival_heads(&state_a).len(), 1);
+
+    let out_a = gossip_a.step(s(5), GossipIn::StateChanged, &state_a);
+    let sent_hashes: Vec<RosterHash> = out_a
+        .iter()
+        .filter_map(|o| match o {
+            GossipOut::SendInBand {
+                msg: InBand::Head { roster_hash, .. },
+                ..
+            } => Some(*roster_hash),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        sent_hashes.contains(&h_low) && sent_hashes.contains(&h_high),
+        "StateChanged must announce both primary and rival roster heads: {sent_hashes:?}"
+    );
+
+    // Feeding A's rival Head to B (which only holds r_low) must trigger Sync on B!
+    let mut b_syncs = Vec::new();
+    for out in &out_a {
+        if let GossipOut::SendInBand { msg, .. } = out {
+            let res = gossip_b.step(s(6), GossipIn::InBand { from: node(HUB), msg }, &state_b);
+            b_syncs.extend(syncs(&res));
+        }
+    }
+    assert_eq!(
+        b_syncs,
+        [node(HUB)],
+        "peer holding only r_low must open Sync to pull r_high"
+    );
+
+    // Now apply a standalone emergency CRL on node A (without advancing roster serial):
+    // GossipIn::StateChanged must trigger a two-way Sync with live peers to push the CRL.
+    let raw_crl = wire::RevocationList {
+        format: RevocationList::FORMAT,
+        mesh_id: mesh().into(),
+        crl_number: 1,
+        issued_at: T0 + 10,
+        next_update: T0 + 30 * 86_400,
+        entries: Vec::new(),
+    };
+    let crl = RevocationList::from_payload(encode_payload(&raw_crl).expect("encode crl")).expect("valid crl");
+    state_a
+        .apply_crl(common::authority().sign_crl(&crl))
+        .expect("apply standalone crl");
+    let crl_out = gossip_a.step(s(20), GossipIn::StateChanged, &state_a);
+    assert_eq!(
+        syncs(&crl_out),
+        [node(BOX)],
+        "standalone emergency CRL must trigger a sync with live peers"
+    );
+    // Once the sync stream opens and completes, no duplicate sync is scheduled for the same CRL.
+    let _ = gossip_a.step(
+        s(21),
+        GossipIn::SyncEnded {
+            peer: node(BOX),
+            opened: true,
+        },
+        &state_a,
+    );
+    assert_eq!(
+        syncs(&gossip_a.step(s(35), GossipIn::Tick, &state_a)),
+        [],
+        "completed CRL push must not loop"
+    );
 }

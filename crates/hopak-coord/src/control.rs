@@ -109,7 +109,7 @@ use crate::metrics::SessionKind;
 use crate::service::StoreService;
 use crate::session::{self, notice, service_notice};
 use crate::snapshot::{Held, Snapshot};
-use crate::store::{EnrolVerdict, FreshnessVerdict, Origin, RecordVerdict, RosterVerdict};
+use crate::store::{EnrolVerdict, Origin, RecordVerdict, RosterVerdict};
 
 /// How many established control streams the coordinator serves at once, one per node. It is above the 64
 /// peers of the iOS engine (DESIGN.md section 11.2), so every member of a mesh that size holds a stream,
@@ -1078,62 +1078,19 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         Ok(Step::Go)
     }
 
-    /// Judges and stores every object of a member's `Update`, rosters first (section 4.3). The client is told
-    /// nothing but at the end of its budget of refusals and at a request the store did not answer: the
-    /// objects after either are not judged.
+    /// Judges and stores every object of a member's `Update` inside a single SQLite transaction
+    /// (section 4.3, CORE-07). The client is told nothing but at the end of its budget of refusals
+    /// and at a request the store did not answer: the objects after either are not judged.
     async fn update(&mut self, node: NodeId, update: wire::Update) -> Result<Step, SessionError> {
         let origin = Origin::ControlStream { node };
-        for signed in update.roster_path {
-            let spent = match self.store.submit_roster(signed, origin).await {
-                Ok(RosterVerdict::Refused(rejection)) => {
-                    self.count_refusal(node, "roster", &chain(&rejection))
-                }
-                Ok(
-                    RosterVerdict::Stored { .. }
-                    | RosterVerdict::Held { .. }
-                    | RosterVerdict::Conflict { .. },
-                ) => false,
-                Err(error) => return self.unanswered(node, &error, false).await,
-            };
-            if spent {
-                return self.close_refused(node).await;
-            }
-        }
-        for signed in update.records {
-            let spent = match self.store.publish_record(signed, origin).await {
-                Ok(RecordVerdict::Refused(rejection)) => {
-                    self.count_refusal(node, "record", &chain(&rejection))
-                }
-                Ok(RecordVerdict::Stored { .. } | RecordVerdict::Held { .. } | RecordVerdict::OutOfForce) => {
-                    false
-                }
-                Err(error) => return self.unanswered(node, &error, false).await,
-            };
-            if spent {
-                return self.close_refused(node).await;
-            }
-        }
-        for signed in update.freshness {
-            let spent = match self.store.publish_freshness(signed, origin).await {
-                Ok(FreshnessVerdict::Refused(rejection)) => {
-                    self.count_refusal(node, "statement", &chain(&rejection))
-                }
-                Ok(FreshnessVerdict::Stored | FreshnessVerdict::Held) => false,
-                Err(error) => return self.unanswered(node, &error, false).await,
-            };
-            if spent {
-                return self.close_refused(node).await;
-            }
-        }
-        for signed in update.crls {
-            let spent = match self.store.submit_crl(signed, origin).await {
-                Ok(crate::store::CrlVerdict::Refused(rejection)) => {
-                    self.count_refusal(node, "crl", &chain(&rejection))
-                }
-                Ok(crate::store::CrlVerdict::Stored { .. } | crate::store::CrlVerdict::Held { .. }) => false,
-                Err(error) => return self.unanswered(node, &error, false).await,
-            };
-            if spent {
+        let remaining = u64::from(self.limits.refusals).saturating_sub(self.stats.refused);
+        let max_refusals = Some(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let outcome = match self.store.apply_update(update, origin, max_refusals).await {
+            Ok(outcome) => outcome,
+            Err(error) => return self.unanswered(node, &error, false).await,
+        };
+        for (what, reason) in outcome.refusals {
+            if self.count_refusal(node, what, &reason) {
                 return self.close_refused(node).await;
             }
         }

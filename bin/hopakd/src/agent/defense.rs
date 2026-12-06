@@ -13,9 +13,8 @@ use hopak_core::defense::{BanKey, DefenseEvent, DefenseMode, MAX_MANUAL_BAN_TTL,
 use hopak_core::path::PathState;
 use hopak_core::{DeviceId, IpNet, Netmap, PeerKind, PeerStats};
 use hopak_host::{DefenseFilterConfig, FilterParams, LinuxHost};
-use hopak_proto::inband::InBand;
 use hopak_proto::wire::{self, MAX_DEFENSE_BANS_PAGE, local_reply::Reply};
-use hopak_proto::{Endpoint, NodeId, WgPublicKey, chain};
+use hopak_proto::{Endpoint, NodeId, Roles, WgPublicKey, chain};
 use tokio::time::Instant;
 
 use super::Agent;
@@ -91,7 +90,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             LinuxHost::detect_notrack_ports(self.defense.settings().notrack, &active_ports).await;
         self.defense.set_ports(active_ports, notrack_ports.clone());
 
-        let (allow_v4, allow_v6) = self.split_extra_allowlist();
+        let (allow_v4, allow_v6) = self.split_extra_allowlist(netmap);
         let nflog_available = self
             .devices
             .as_ref()
@@ -108,17 +107,28 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         })
     }
 
-    /// Synchronizes dynamic allowlists (`mesh4`, ULA `/48`, own interface IPs, operator CIDRs) and
-    /// revokes peers removed by a newly built `netmap`.
+    /// Synchronizes dynamic allowlists (`mesh4`, ULA `/48`, verified Roster static peer IPs,
+    /// operator CIDRs, own interface IPs) and revokes peers removed by a newly built `netmap`.
     pub(super) async fn defense_on_netmap(&mut self, netmap: &Netmap) {
         if self.defense.mode() == DefenseMode::Off {
             return;
         }
         let now = mono(self.origin, Instant::now());
         let plan = netmap.address_plan();
-        let mut prefixes = Vec::with_capacity(self.defense.settings().allow.len().saturating_add(8));
+        let (infra_static_ips, member_static_ips) = self.collect_roster_static_ips(netmap);
+        let mut prefixes = Vec::with_capacity(
+            self.defense
+                .settings()
+                .allow
+                .len()
+                .saturating_add(infra_static_ips.len())
+                .saturating_add(member_static_ips.len())
+                .saturating_add(8),
+        );
+        // Pin `mesh4` and ULA `/48` first so truncation to `MAX_ALLOWLIST_ENTRIES` never drops them.
         prefixes.push(IpNet::from(plan.mesh4()));
         prefixes.push(IpNet::from(plan.ula().prefix()));
+        prefixes.extend(infra_static_ips.into_iter().map(IpNet::host));
         prefixes.extend(self.defense.settings().allow.iter().copied());
         if let Some(given) = &self.given_interfaces {
             prefixes.extend(given.iter().copied().map(IpNet::host));
@@ -126,6 +136,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if let Some(seen) = &self.seen {
             prefixes.extend(seen.endpoints.iter().map(|ep| IpNet::host(ep.ip())));
         }
+        prefixes.extend(member_static_ips.into_iter().map(IpNet::host));
         if let Some(took) = self.defense.update_allowlist(now, prefixes).await {
             self.metrics.record(Step::DefenseApply, took);
         }
@@ -173,22 +184,15 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         }
     }
 
-    /// Extracts candidate endpoints from incoming `PathOffer`/`PathAnswer` in-band datagrams so
-    /// `UdpDefense` unbans and grants a short probe grace window before `PathManager` probes them.
-    pub(super) async fn defense_on_path_in_band(&mut self, peer: NodeId, msg: &InBand) {
+    /// Feeds sanitised candidate endpoints accepted by [`PathManager`](hopak_core::path::PathManager)
+    /// for a new probe round into `UdpDefense`, granting a short probe grace window while preserving
+    /// manual bans and evicting superseded candidates from prior rounds.
+    pub(super) async fn defense_on_accepted_probe_candidates(
+        &mut self,
+        peer: NodeId,
+        endpoints: Vec<SocketAddr>,
+    ) {
         if self.defense.mode() == DefenseMode::Off {
-            return;
-        }
-        let candidates = match msg {
-            InBand::PathOffer { candidates, .. } | InBand::PathAnswer { candidates, .. } => candidates,
-            InBand::Head { .. }
-            | InBand::Probe { .. }
-            | InBand::ProbeAck { .. }
-            | InBand::Commit { .. }
-            | InBand::CommitAck { .. } => return,
-        };
-        let endpoints: Vec<SocketAddr> = candidates.iter().map(|c| c.addr).collect();
-        if endpoints.is_empty() {
             return;
         }
         let now = mono(self.origin, Instant::now());
@@ -340,15 +344,62 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         }
     }
 
-    /// Splits extra operator CIDRs and own local interface addresses into IPv4 and IPv6 slices for
-    /// [`DefenseFilterConfig`].
-    fn split_extra_allowlist(&self) -> (Vec<IpNet>, Vec<IpNet>) {
+    /// Collects verified static IP addresses from the signed `Roster` (and `netmap` mesh peers),
+    /// returning `(infra_ips, member_ips)` where `infra_ips` holds Coordinator and Relay static IPs
+    /// prioritized ahead of general static members.
+    fn collect_roster_static_ips(&self, netmap: &Netmap) -> (Vec<IpAddr>, Vec<IpAddr>) {
+        let plan = netmap.address_plan();
+        let mut infra = Vec::new();
+        let mut members = Vec::new();
+        let valid_ip = |ep: &Endpoint| -> Option<IpAddr> {
+            let ip = ep.socket_addr()?.ip().to_canonical();
+            if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || plan.contains(ip) {
+                return None;
+            }
+            Some(ip)
+        };
+        if let Some(roster) = self.state.as_ref().and_then(|s| s.roster()) {
+            for member in roster.object().members() {
+                let is_infra =
+                    member.roles().contains(Roles::COORDINATOR) || member.roles().contains(Roles::RELAY);
+                let target = if is_infra { &mut infra } else { &mut members };
+                for ep in member.static_endpoints() {
+                    if let Some(ip) = valid_ip(ep) {
+                        target.push(ip);
+                    }
+                }
+            }
+        }
+        for peer in netmap.mesh().peers() {
+            let is_relay = netmap.relays().iter().any(|r| r.node() == peer.node());
+            let target = if is_relay { &mut infra } else { &mut members };
+            for ep in peer.static_endpoints() {
+                if let Some(ip) = valid_ip(ep) {
+                    target.push(ip);
+                }
+            }
+        }
+        infra.sort_unstable();
+        infra.dedup();
+        members.sort_unstable();
+        members.dedup();
+        members.retain(|ip| !infra.contains(ip));
+        (infra, members)
+    }
+
+    /// Splits extra operator CIDRs, verified Roster static peer IPs, and own local interface
+    /// addresses into IPv4 and IPv6 slices for [`DefenseFilterConfig`].
+    fn split_extra_allowlist(&self, netmap: &Netmap) -> (Vec<IpNet>, Vec<IpNet>) {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         let mut push = |net: IpNet| match net.addr() {
             IpAddr::V4(_) => v4.push(net),
             IpAddr::V6(_) => v6.push(net),
         };
+        let (infra_static_ips, member_static_ips) = self.collect_roster_static_ips(netmap);
+        for ip in infra_static_ips.into_iter().chain(member_static_ips) {
+            push(IpNet::host(ip));
+        }
         for &net in &self.defense.settings().allow {
             push(net);
         }

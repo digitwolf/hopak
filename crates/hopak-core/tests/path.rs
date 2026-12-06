@@ -1618,3 +1618,107 @@ proptest::proptest! {
         proptest::prop_assert!(!h.pinned || !pinned_at_end, "a pin stayed for 10 s");
     }
 }
+
+#[test]
+fn malicious_mesh_and_private_global_candidates_are_sanitised_and_never_wedge_probing() {
+    let mut h = Harness::active_through(&[RELAY]);
+    let mark = h.mark();
+    let round_id = 0xBEEF;
+    // Peer advertises a mesh IP (100.80.7.3:51821), a private IP mislabelled as Global, and our own LAN IP.
+    h.peer_says(InBand::PathOffer {
+        offer_id: round_id,
+        epoch: 1,
+        candidates: vec![
+            Candidate {
+                class: CandidateClass::Reflexive,
+                addr: addr("100.80.7.3:51821"),
+            },
+            Candidate {
+                class: CandidateClass::Global,
+                addr: addr("192.168.1.99:51821"),
+            },
+            Candidate {
+                class: CandidateClass::Local,
+                addr: addr("192.168.10.2:51821"),
+            },
+        ],
+    });
+    // Every hostile candidate was dropped on ingestion; peer_probe_candidates must be empty.
+    assert_eq!(h.pm.peer_probe_candidates(id(PEER)), Some((round_id, &[][..])));
+
+    // Even if the peer sends a stepped Probe for step 1, no mesh or private-as-Global endpoint is written.
+    h.peer_says(InBand::Probe {
+        txid: 77,
+        round: round_id,
+        step: 1,
+    });
+    h.run_for(PIN_SETTLE);
+    let actions = h.since(mark);
+    for action in &actions {
+        if let Action::SetEndpoint { endpoint, .. } | Action::SetEndpointIf { endpoint, .. } = action {
+            assert_ne!(*endpoint, addr("100.80.7.3:51821"), "mesh IP written as endpoint");
+            assert_ne!(*endpoint, addr("192.168.1.99:51821"), "private-as-Global written");
+            assert_ne!(*endpoint, addr("192.168.10.2:51821"), "own IP written");
+        }
+    }
+    assert!(!h.pinned, "pin must not remain wedged after rejected probe");
+
+    // Advance past OFFER_PAUSE and verify a legitimate offer still succeeds (no permanent pin.until wedge).
+    h.run_for(secs(11));
+    let good_round = h.peer_offers();
+    h.run_for(PIN_SETTLE);
+    assert!(
+        !h.stepped().is_empty(),
+        "probing must not be wedged after a hostile offer"
+    );
+    let (_, txid, _) = *h.stepped().last().expect("stepped probe emitted");
+    assert_eq!(
+        h.state(),
+        PathState::Probing {
+            via: id(RELAY),
+            round: good_round
+        }
+    );
+    h.peer_says(InBand::Commit { txid });
+    h.run_for(PIN_SETTLE);
+    assert_eq!(h.state(), PathState::Direct);
+}
+
+#[test]
+fn responder_caps_commit_txids_at_16_during_t_pin() {
+    let mut h = Harness::active_through(&[RELAY]);
+    let round_id = h.peer_offers();
+    h.run_for(ms(25));
+    let mark = h.mark();
+    // First stepped probe creates the commitment (1 Commit).
+    h.peer_says(InBand::Probe {
+        txid: 1,
+        round: round_id,
+        step: 1,
+    });
+    h.run_for(PIN_SETTLE);
+    // Flood 25 more distinct stepped probes during T_PIN: only 15 more Commits should be sent (16 total).
+    for txid in 2..=26 {
+        h.peer_says(InBand::Probe {
+            txid,
+            round: round_id,
+            step: 1,
+        });
+    }
+    let commits: Vec<u64> = h
+        .since(mark)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SendInBand {
+                msg: InBand::Commit { txid },
+                ..
+            } => Some(txid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        commits.len(),
+        16,
+        "Commit responses must be capped at MAX_COMMIT_TXIDS=16: {commits:?}"
+    );
+}

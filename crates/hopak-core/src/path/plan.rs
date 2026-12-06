@@ -111,18 +111,37 @@ pub(crate) fn is_private(ip: IpAddr) -> bool {
 /// the two node ids and not by who offered, so both sides compute the same steps; each side then reads a
 /// step from its own end ([`Step`]).
 pub fn plan(me: NodeId, peer: NodeId, mine: &[Candidate], theirs: &[Candidate]) -> Vec<Step> {
+    plan_with_classes(me, peer, mine, theirs)
+        .into_iter()
+        .map(|(step, _)| step)
+        .collect()
+}
+
+/// Same as [`plan`], paired with the [`CandidateClass`] of `Step::to_peer` when present so the round
+/// state machine can re-validate each peer candidate under its own class.
+pub(super) fn plan_with_classes(
+    me: NodeId,
+    peer: NodeId,
+    mine: &[Candidate],
+    theirs: &[Candidate],
+) -> Vec<(Step, Option<CandidateClass>)> {
     let me_low = me < peer;
     let (low, high) = if me_low { (mine, theirs) } else { (theirs, mine) };
-    let mut pairs: Vec<(Option<SocketAddr>, Option<SocketAddr>)> = Vec::new();
-    let mut push = |pair: (Option<SocketAddr>, Option<SocketAddr>)| {
-        if (pair.0.is_some() || pair.1.is_some()) && !pairs.contains(&pair) {
+    let mut pairs: Vec<(Option<Candidate>, Option<Candidate>)> = Vec::new();
+    let mut push = |pair: (Option<Candidate>, Option<Candidate>)| {
+        let addrs = (pair.0.map(|c| c.addr), pair.1.map(|c| c.addr));
+        if (addrs.0.is_some() || addrs.1.is_some())
+            && !pairs
+                .iter()
+                .any(|p| (p.0.map(|c| c.addr), p.1.map(|c| c.addr)) == addrs)
+        {
             pairs.push(pair);
         }
     };
     for l in low.iter().filter(|c| c.class == CandidateClass::Local) {
         for h in high.iter().filter(|c| c.class == CandidateClass::Local) {
             if same_lan(l.addr.ip(), h.addr.ip()) {
-                push((Some(l.addr), Some(h.addr)));
+                push((Some(*l), Some(*h)));
             }
         }
     }
@@ -139,24 +158,21 @@ pub fn plan(me: NodeId, peer: NodeId, mine: &[Candidate], theirs: &[Candidate]) 
     pairs
         .into_iter()
         .map(|(low, high)| {
-            if me_low {
+            let (to_peer, to_me) = if me_low { (high, low) } else { (low, high) };
+            (
                 Step {
-                    to_peer: high,
-                    to_me: low,
-                }
-            } else {
-                Step {
-                    to_peer: low,
-                    to_me: high,
-                }
-            }
+                    to_peer: to_peer.map(|c| c.addr),
+                    to_me: to_me.map(|c| c.addr),
+                },
+                to_peer.map(|c| c.class),
+            )
         })
         .collect()
 }
 
 /// A side's candidate of step 2 for one family: its first static, port-mapped or global address, or else
 /// its first reflexive one.
-fn reachable(list: &[Candidate], v6: bool) -> Option<SocketAddr> {
+fn reachable(list: &[Candidate], v6: bool) -> Option<Candidate> {
     first(
         list,
         v6,
@@ -170,10 +186,10 @@ fn reachable(list: &[Candidate], v6: bool) -> Option<SocketAddr> {
 }
 
 /// The first candidate of `list` in one of `classes` whose address is of the family.
-fn first(list: &[Candidate], v6: bool, classes: &[CandidateClass]) -> Option<SocketAddr> {
+fn first(list: &[Candidate], v6: bool, classes: &[CandidateClass]) -> Option<Candidate> {
     list.iter()
         .find(|c| classes.contains(&c.class) && c.addr.is_ipv6() == v6)
-        .map(|c| c.addr)
+        .copied()
 }
 
 /// Whether two local candidates are paired in step 1: one family, and one /24 or /64.
