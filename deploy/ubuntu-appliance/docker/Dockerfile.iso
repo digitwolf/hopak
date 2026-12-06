@@ -1,4 +1,4 @@
-# Builds the custom bootable Ubuntu 26.04 Autoinstall ISO with xorriso + PyYAML + GnuPG.
+# Builds the custom bootable Ubuntu 26.04 Autoinstall ISO with xorriso + PyYAML + GnuPG + offline APT bundler.
 FROM ubuntu:26.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -6,10 +6,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    dpkg-dev \
     gnupg \
+    gzip \
     openssl \
     python3 \
     python3-yaml \
+    squashfs-tools \
     xorriso \
     && rm -rf /var/lib/apt/lists/*
 

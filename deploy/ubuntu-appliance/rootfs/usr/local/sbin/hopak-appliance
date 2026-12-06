@@ -6,6 +6,8 @@ set -euo pipefail
 STATE_DIR="/etc/hopak-box"
 MODE_FILE="${STATE_DIR}/mode"
 APT_ENV_FILE="${STATE_DIR}/apt-repo.env"
+LUKS_ENV_FILE="${STATE_DIR}/luks.env"
+LUKS_NO_REBOOT_CONF="/etc/apt/apt.conf.d/53-hopak-luks-no-auto-reboot"
 PROFILES_DIR="${STATE_DIR}/profiles"
 MEDIA_COMPOSE="/opt/media/compose.yaml"
 DEFAULT_APT_REPO_URL="https://digitwolf.github.io/hopak/apt"
@@ -445,6 +447,20 @@ cmd_status() {
   else
     echo "APT repo:  pending bootstrap ($(load_apt_repo_url))"
   fi
+  local luks_mode tpm2_enrolled
+  luks_mode="$(read_env_value "${LUKS_ENV_FILE}" "LUKS_UNLOCK_MODE")"
+  tpm2_enrolled="$(read_env_value "${LUKS_ENV_FILE}" "TPM2_ENROLLED")"
+  if [[ -f /etc/crypttab ]] && grep -qE '^[^#[:space:]]' /etc/crypttab; then
+    if [[ "${tpm2_enrolled}" == "true" ]]; then
+      echo "LUKS:      encrypted (TPM2 auto-unlock + passphrase recovery)"
+    elif [[ "${luks_mode}" == "tpm2" ]]; then
+      echo "LUKS:      encrypted (TPM2 enrollment pending — run: sudo hopak-appliance luks enroll-tpm2)"
+    else
+      echo "LUKS:      encrypted (console passphrase at boot; auto-reboot held off)"
+    fi
+  else
+    echo "LUKS:      not detected in /etc/crypttab"
+  fi
   echo ""
   echo "=== Network Interfaces ==="
   ip -br addr show
@@ -496,14 +512,202 @@ cmd_media() {
   esac
 }
 
+detect_luks_device() {
+  [[ -f /etc/crypttab ]] || return 1
+  local spec dev
+  spec="$(awk '!/^[[:space:]]*(#|$)/ {print $2; exit}' /etc/crypttab)"
+  [[ -n "${spec}" ]] || return 1
+  case "${spec}" in
+    UUID=*)
+      dev="/dev/disk/by-uuid/${spec#UUID=}"
+      readlink -f "${dev}" 2>/dev/null || blkid -t "${spec}" -o device 2>/dev/null | head -n 1
+      ;;
+    PARTUUID=*)
+      dev="/dev/disk/by-partuuid/${spec#PARTUUID=}"
+      readlink -f "${dev}" 2>/dev/null || blkid -t "${spec}" -o device 2>/dev/null | head -n 1
+      ;;
+    /dev/*)
+      readlink -f "${spec}" 2>/dev/null || printf '%s\n' "${spec}"
+      ;;
+    *)
+      blkid -t "${spec}" -o device 2>/dev/null | head -n 1
+      ;;
+  esac
+}
+
+update_crypttab_tpm2_opt() {
+  local action="$1"
+  python3 - /etc/crypttab "${action}" <<'PY'
+import os, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+action = sys.argv[2]
+lines = path.read_text(encoding="utf-8").splitlines()
+out = []
+updated = False
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or updated:
+        out.append(line)
+        continue
+    parts = stripped.split()
+    if len(parts) < 3:
+        out.append(line)
+        continue
+    while len(parts) < 4:
+        parts.append("luks")
+    opts = [o for o in parts[3].split(",") if o]
+    if action == "add":
+        if not any(o.startswith("tpm2-device=") for o in opts):
+            opts.append("tpm2-device=auto")
+    elif action == "remove":
+        opts = [o for o in opts if not o.startswith("tpm2-device=")]
+        if not opts:
+            opts = ["luks"]
+    parts[3] = ",".join(opts)
+    out.append(" ".join(parts))
+    updated = True
+if not updated:
+    raise SystemExit("error: no active entry found in /etc/crypttab")
+tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+}
+
+rebuild_initramfs() {
+  if command -v dracut >/dev/null 2>&1; then
+    dracut --regenerate-all --force
+  elif command -v update-initramfs >/dev/null 2>&1; then
+    update-initramfs -u -k all
+  else
+    echo "warning: neither dracut nor update-initramfs found; regenerate initramfs manually." >&2
+  fi
+}
+
+write_luks_no_auto_reboot() {
+  cat > "${LUKS_NO_REBOOT_CONF}" <<'EOF'
+// Held off while LUKS requires a console passphrase at boot.
+// Removed automatically by `sudo hopak-appliance luks enroll-tpm2`.
+Unattended-Upgrade::Automatic-Reboot "false";
+EOF
+  chmod 0644 "${LUKS_NO_REBOOT_CONF}"
+}
+
+cmd_luks() {
+  local action="${1:-status}"
+  shift || true
+  case "${action}" in
+    status)
+      local luks_mode tpm2_enrolled luks_dev
+      luks_mode="$(read_env_value "${LUKS_ENV_FILE}" "LUKS_UNLOCK_MODE")"
+      tpm2_enrolled="$(read_env_value "${LUKS_ENV_FILE}" "TPM2_ENROLLED")"
+      luks_dev="$(detect_luks_device 2>/dev/null || true)"
+      echo "=== LUKS Full-Disk Encryption ==="
+      echo "Policy:        ${luks_mode:-passphrase}"
+      echo "TPM2 enrolled: ${tpm2_enrolled:-false}"
+      echo "LUKS device:   ${luks_dev:-none detected}"
+      if [[ -e /dev/tpmrm0 ]]; then
+        echo "TPM2 hardware: present (/dev/tpmrm0)"
+      else
+        echo "TPM2 hardware: not detected"
+      fi
+      if [[ -f "${LUKS_NO_REBOOT_CONF}" ]]; then
+        echo "Auto-reboot:   disabled (${LUKS_NO_REBOOT_CONF})"
+      else
+        echo "Auto-reboot:   enabled (04:00 via 51-hopak-unattended)"
+      fi
+      if [[ -f /etc/crypttab ]]; then
+        echo ""
+        echo "=== /etc/crypttab ==="
+        grep -vE '^[[:space:]]*(#|$)' /etc/crypttab || echo "(empty)"
+      fi
+      if [[ "${EUID}" -eq 0 && -n "${luks_dev}" ]] && command -v cryptsetup >/dev/null 2>&1; then
+        echo ""
+        echo "=== LUKS Tokens ==="
+        cryptsetup luksDump "${luks_dev}" 2>/dev/null | sed -n '/^Tokens:/,$p' || true
+      fi
+      ;;
+    enroll-tpm2)
+      require_root "luks enroll-tpm2 $*"
+      local pcrs="7"
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --pcrs) pcrs="$2"; shift 2 ;;
+          *) echo "usage: sudo hopak-appliance luks enroll-tpm2 [--pcrs 7]" >&2; exit 2 ;;
+        esac
+      done
+      if [[ ! "${pcrs}" =~ ^[0-9+]+$ ]]; then
+        echo "error: invalid --pcrs value: ${pcrs}" >&2
+        exit 2
+      fi
+      if [[ ! -e /dev/tpmrm0 ]]; then
+        echo "error: /dev/tpmrm0 not found; enable TPM 2.0 in UEFI/BIOS first." >&2
+        exit 1
+      fi
+      if ! command -v systemd-cryptenroll >/dev/null 2>&1; then
+        echo "error: systemd-cryptenroll not installed. Run: sudo apt-get update && sudo apt-get install -y systemd-cryptsetup tpm2-tools" >&2
+        exit 1
+      fi
+      local luks_dev
+      luks_dev="$(detect_luks_device || true)"
+      if [[ -z "${luks_dev}" || ! -b "${luks_dev}" ]]; then
+        echo "error: could not detect LUKS block device from /etc/crypttab" >&2
+        exit 1
+      fi
+      echo "==> Enrolling TPM2 (PCR ${pcrs}) into ${luks_dev} (enter your existing LUKS passphrase)..."
+      systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs="${pcrs}" "${luks_dev}"
+      update_crypttab_tpm2_opt add
+      if command -v dracut >/dev/null 2>&1; then
+        mkdir -p /etc/dracut.conf.d
+        printf 'hostonly="yes"\nadd_dracutmodules+=" tpm2-tss "\n' > /etc/dracut.conf.d/90-hopak-tpm2.conf
+      fi
+      echo "==> Rebuilding initramfs..."
+      rebuild_initramfs
+      write_env_atomic "${LUKS_ENV_FILE}" "LUKS_UNLOCK_MODE=tpm2" "TPM2_ENROLLED=true"
+      rm -f "${LUKS_NO_REBOOT_CONF}"
+      echo "==> TPM2 auto-unlock enrolled on ${luks_dev}; unattended kernel auto-reboot is now enabled."
+      echo "    Keep your original LUKS passphrase stored safely as recovery fallback."
+      ;;
+    remove-tpm2)
+      require_root "luks remove-tpm2"
+      if ! command -v systemd-cryptenroll >/dev/null 2>&1; then
+        echo "error: systemd-cryptenroll not installed." >&2
+        exit 1
+      fi
+      local luks_dev
+      luks_dev="$(detect_luks_device || true)"
+      if [[ -z "${luks_dev}" || ! -b "${luks_dev}" ]]; then
+        echo "error: could not detect LUKS block device from /etc/crypttab" >&2
+        exit 1
+      fi
+      echo "==> Removing TPM2 keyslot from ${luks_dev}..."
+      systemd-cryptenroll --wipe-slot=tpm2 "${luks_dev}"
+      update_crypttab_tpm2_opt remove
+      rm -f /etc/dracut.conf.d/90-hopak-tpm2.conf
+      echo "==> Rebuilding initramfs..."
+      rebuild_initramfs
+      write_env_atomic "${LUKS_ENV_FILE}" "LUKS_UNLOCK_MODE=passphrase" "TPM2_ENROLLED=false"
+      write_luks_no_auto_reboot
+      echo "==> TPM2 auto-unlock removed; console LUKS passphrase is required at boot and auto-reboot is held off."
+      ;;
+    *)
+      echo "usage: hopak-appliance luks {status|enroll-tpm2 [--pcrs 7]|remove-tpm2}" >&2
+      exit 2
+      ;;
+  esac
+}
+
 usage() {
   cat <<'EOF'
 Usage: hopak-appliance <command> [args]
 
 Commands:
-  status                         Show mode, Hopak version, APT status, NICs, services, and media stack
+  status                         Show mode, Hopak version, APT/LUKS status, NICs, services, and media stack
   gpu-check                      Verify /dev/dri and VA-API hardware transcoding (Radeon 660M)
   apt {setup|check|upgrade}      Configure, verify, or trigger Hopak updates from the signed APT repo
+  luks {status|enroll-tpm2|remove-tpm2}
+                                 Inspect LUKS encryption or manage TPM2 auto-unlock & auto-reboot policy
   mode lan                       Apply LAN mode (default behind Eero; disables dnsmasq)
   mode inline-router --wan <if> --lan <if> [--lan-cidr 192.168.50.1/24]
                                  Switch to inline router mode (Xfinity Bridge -> M6 -> Eero Bridge)
@@ -518,6 +722,10 @@ case "${1:-}" in
   apt)
     shift
     cmd_apt "$@"
+    ;;
+  luks)
+    shift
+    cmd_luks "$@"
     ;;
   mode)
     sub="${2:-}"

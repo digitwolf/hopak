@@ -72,6 +72,7 @@ jobs:
             tools/dashboard.py \
             tools/review_dashboard.py \
             tools/ddns/namecom-ddns.py \
+            deploy/ubuntu-appliance/scripts/configure.py \
             deploy/ubuntu-appliance/scripts/render-autoinstall.py
           for f in \
             deploy/ubuntu-appliance/docker/Dockerfile.deb \

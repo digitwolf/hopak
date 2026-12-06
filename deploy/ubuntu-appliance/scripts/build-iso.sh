@@ -70,12 +70,31 @@ verify_keyring_fpr() {
 }
 
 WORK="$(mktemp -d)"
+chmod 0755 "${WORK}"
 trap 'rm -rf "${WORK}"' EXIT
 
 mkdir -p "${WORK}/nocloud" "${WORK}/hopak/apt" "${WORK}/grub"
 
 echo "==> Rendering Subiquity autoinstall seed..."
 python3 "${RENDER_SCRIPT}" "${ENV_FILE}" "${WORK}/nocloud"
+
+echo "==> Validating autoinstall source.id against base ISO /casper/install-sources.yaml..."
+xorriso -osirrox on -indev "${BASE_ISO}" \
+  -extract /casper/install-sources.yaml "${WORK}/install-sources.yaml" >/dev/null
+python3 - "${WORK}/install-sources.yaml" "${WORK}/nocloud/user-data" <<'PYEOF'
+import sys, yaml
+from pathlib import Path
+
+sources_doc = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
+valid_ids = [s["id"] for s in sources_doc.get("sources", []) if "id" in s]
+ud = yaml.safe_load(Path(sys.argv[2]).read_text(encoding="utf-8"))
+src_id = ud.get("autoinstall", {}).get("source", {}).get("id")
+if src_id not in valid_ids:
+    raise SystemExit(
+        f"error: autoinstall source.id {src_id!r} not in base ISO install-sources.yaml ({valid_ids})"
+    )
+print(f"    Verified source.id={src_id!r} against base ISO catalog {valid_ids}.")
+PYEOF
 
 echo "==> Staging Hopak APT repository metadata (${HOPAK_APT_REPO_URL})..."
 if [[ -n "${APT_KEYRING_OVERRIDE}" && -f "${APT_KEYRING_OVERRIDE}" ]]; then
@@ -140,9 +159,68 @@ patched = patched[:idx] + autoinstall_entry + "\n" + patched[idx:]
 out_path.write_text(patched, encoding="utf-8")
 PYEOF
 
-echo "==> Staging Hopak .deb and appliance rootfs..."
+echo "==> Staging Hopak .deb, offline Ubuntu APT bundle, and appliance rootfs..."
 cp -f "${DEB_FILE}" "${WORK}/hopak/hopak-latest_amd64.deb"
 cp -a "${ROOTFS_DIR}" "${WORK}/hopak/rootfs"
+
+# Build a self-contained offline APT repository on the ISO (/hopak/offline-apt/) solved against
+# the base ISO's ACTUAL ubuntu-server-minimal dpkg status so installation succeeds 100% offline
+# with zero missing dependencies or systemd lockstep conflicts.
+OFFLINE_CACHE="/cache/offline-apt"
+OFFLINE_STAGE="${WORK}/hopak/offline-apt"
+mkdir -p "${OFFLINE_CACHE}/partial" "${OFFLINE_STAGE}" "${WORK}/target-dpkg"
+
+echo "    Extracting target dpkg/status from base ISO /casper/ubuntu-server-minimal.squashfs..."
+xorriso -osirrox on -indev "${BASE_ISO}" \
+  -extract /casper/ubuntu-server-minimal.squashfs "${WORK}/minimal.squashfs" >/dev/null
+unsquashfs -no-xattrs -d "${WORK}/target-dpkg" "${WORK}/minimal.squashfs" var/lib/dpkg/status >/dev/null
+rm -f "${WORK}/minimal.squashfs"
+TARGET_STATUS="${WORK}/target-dpkg/var/lib/dpkg/status"
+
+read -r -a OFFLINE_PKGS <<< "$(python3 "${RENDER_SCRIPT}" --print-packages)"
+echo "    Downloading offline dependency closure against target dpkg/status (${#OFFLINE_PKGS[@]} root packages)..."
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y --download-only --no-install-recommends \
+  -o Dir::State::status="${TARGET_STATUS}" \
+  -o Dir::Cache::archives="${OFFLINE_CACHE}" \
+  "${OFFLINE_PKGS[@]}" >/dev/null
+
+# Copy ONLY the exact .deb files needed by the target closure + hopak .deb into the ISO.
+# Field 2 of `apt-get --print-uris` is the exact archive filename written into OFFLINE_CACHE.
+mapfile -t RESOLVED_DEBS < <(
+  apt-get install -y --print-uris --no-install-recommends \
+    -o Dir::State::status="${TARGET_STATUS}" \
+    "${OFFLINE_PKGS[@]}" | awk '/^'\''http/ {print $2}'
+)
+for deb_name in "${RESOLVED_DEBS[@]}"; do
+  if [[ ! -f "${OFFLINE_CACHE}/${deb_name}" ]]; then
+    echo "error: offline package missing from cache: ${deb_name}" >&2
+    exit 1
+  fi
+  cp -f "${OFFLINE_CACHE}/${deb_name}" "${OFFLINE_STAGE}/${deb_name}"
+done
+cp -f "${DEB_FILE}" "${OFFLINE_STAGE}/hopak-latest_amd64.deb"
+
+(
+  cd "${OFFLINE_STAGE}"
+  LC_ALL=C dpkg-scanpackages --multiversion . /dev/null > Packages
+  gzip -9 -n -k -f Packages
+)
+OFFLINE_COUNT="$(find "${OFFLINE_STAGE}" -maxdepth 1 -name '*.deb' | wc -l)"
+OFFLINE_SIZE="$(du -sh "${OFFLINE_STAGE}" | awk '{print $1}')"
+echo "    Bundled ${OFFLINE_COUNT} .deb packages (${OFFLINE_SIZE}) into /hopak/offline-apt/."
+
+# Build-time verification gate: prove offline apt-get install resolves cleanly against target dpkg/status.
+printf 'deb [trusted=yes] file:%s ./\n' "${OFFLINE_STAGE}" > "${WORK}/verify-offline.list"
+apt-get -o Dir::State::status="${TARGET_STATUS}" \
+  -o Dir::Etc::sourcelist="${WORK}/verify-offline.list" \
+  -o Dir::Etc::sourceparts=- \
+  -o APT::Get::List-Cleanup=0 update >/dev/null
+apt-get -s -o Dir::State::status="${TARGET_STATUS}" \
+  -o Dir::Etc::sourcelist="${WORK}/verify-offline.list" \
+  -o Dir::Etc::sourceparts=- \
+  install --no-install-recommends "${OFFLINE_PKGS[@]}" hopak >/dev/null
+echo "    Verified offline APT closure resolves with 0 dependency errors against target dpkg/status."
 
 echo "==> Building hybrid UEFI/BIOS ISO: ${OUT_ISO}..."
 rm -f "${OUT_ISO}" "${OUT_ISO}.sha256"
