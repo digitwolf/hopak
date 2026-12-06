@@ -79,6 +79,7 @@ pub mod quic_ca;
 pub mod rekey;
 pub mod roster;
 pub mod runner;
+pub mod secret_file;
 pub mod status;
 pub mod stock;
 pub mod untrusted;

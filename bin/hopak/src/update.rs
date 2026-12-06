@@ -1,8 +1,6 @@
 //! Thin CLI adapter for `hopak update` backed by [`hopak_update`] (Ring 3).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -23,6 +21,7 @@ use crate::args::{
     Paths, UpdateApplyArgs, UpdateCheckArgs, UpdateCommand, UpdateKeygenArgs, UpdateMethodArg,
     UpdateRollbackArgs, UpdateSignArgs, UpdateStatusArgs, UpdateTimerAction, UpdateVerifyArgs,
 };
+use crate::secret_file::write_atomic_0600;
 use crate::untrusted::printable;
 
 /// Dispatches `hopak update <subcommand>`.
@@ -87,6 +86,15 @@ async fn run_status(args: &UpdateStatusArgs, out: &mut impl std::io::Write) -> a
     if let Some(tls) = &report.pqc_tls_posture {
         writeln!(out, "last tls transport: {}", printable(tls))?;
     }
+    if let Some(highest) = &report.highest_seen_version {
+        writeln!(out, "highest seen version: {}", printable(highest))?;
+    }
+    if report.manifest_stale {
+        writeln!(
+            out,
+            "warning: signed release manifest is older than 30 days (possible freeze/stale release)"
+        )?;
+    }
     if let Some(rb) = &report.rollback_version {
         writeln!(out, "rollback snapshot: {} available", printable(rb))?;
     }
@@ -134,6 +142,12 @@ async fn run_check(args: &UpdateCheckArgs, out: &mut impl std::io::Write) -> any
             "missing"
         }
     )?;
+    if outcome.manifest_stale {
+        writeln!(
+            out,
+            "warning:         signed release manifest is older than 30 days"
+        )?;
+    }
     if outcome.update_available {
         writeln!(
             out,
@@ -272,7 +286,7 @@ fn run_keygen(args: &UpdateKeygenArgs, out: &mut impl std::io::Write) -> anyhow:
         .with_context(|| format!("creating key directory {}", args.out_dir.display()))?;
     let seed_path = args.out_dir.join("release.seed");
     let pub_path = args.out_dir.join("release.pub");
-    if !args.force && (seed_path.exists() || pub_path.exists()) {
+    if !args.force && (fs::symlink_metadata(&seed_path).is_ok() || fs::symlink_metadata(&pub_path).is_ok()) {
         bail!(
             "refusing to overwrite existing key files in {} (pass --force to overwrite)",
             args.out_dir.display()
@@ -368,18 +382,8 @@ fn run_verify(args: &UpdateVerifyArgs, out: &mut impl std::io::Write) -> anyhow:
 }
 
 fn write_secret_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating secret file {}", path.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("writing secret file {}", path.display()))?;
-    file.write_all(b"\n")
-        .with_context(|| format!("writing newline to {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing secret file {}", path.display()))?;
-    Ok(())
+    let mut with_newline = Zeroizing::new(Vec::with_capacity(bytes.len().saturating_add(1)));
+    with_newline.extend_from_slice(bytes);
+    with_newline.push(b'\n');
+    write_atomic_0600(path, &with_newline)
 }

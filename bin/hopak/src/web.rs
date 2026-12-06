@@ -1,23 +1,24 @@
 //! `hopak web`: CLI commands for initializing, serving, and managing the router-style HTTPS web
 //! interface and iOS mTLS admin certificates.
 
-use std::fs::OpenOptions;
 use std::io::Write;
-use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::str::FromStr as _;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use hopak_proto::{AddressPlan, Mesh4, MeshId, NodeId};
 use hopak_web::api::{AppState, build_router};
 use hopak_web::perms::PermissionSet;
 use hopak_web::pki::{DEFAULT_CRL_VALIDITY_SECS, unix_now};
-use hopak_web::session::{LoginRateLimiter, SessionManager};
+use hopak_web::session::{LoginRateLimiter, SessionManager, VaultUnlockRateLimiter};
 use hopak_web::store::WebStore;
-use hopak_web::tls::{build_tls_acceptor_with_crl, serve_https};
+use hopak_web::tls::{build_tls_acceptor_live, run_maintenance_loop, serve_https_listeners};
 use qrcode::QrCode;
 use qrcode::render::unicode;
+use serde_json::Value;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
@@ -27,6 +28,7 @@ use crate::args::{
     WebUserCommand, WebUserPasswdArgs, WebUserRmArgs,
 };
 use crate::authority::read_terminal;
+use crate::secret_file::write_atomic_0600;
 use crate::status;
 use crate::web_backend::HopakAdminBackend;
 
@@ -76,21 +78,37 @@ async fn init(paths: &Paths, args: &WebInitArgs, out: &mut impl Write) -> anyhow
     )?;
     writeln!(
         out,
-        "\nStart the web console with:\n  sudo hopak web serve --web-dir {} --listen 0.0.0.0:8443",
+        "\nStart the web console with:\n  hopak web serve --web-dir {} --listen 127.0.0.1:8443 --listen-mesh",
         args.web_dir.display()
     )?;
     Ok(())
 }
 
+/// Validates `--listen` policy before binding (WEB-01): refuses unspecified wildcard addresses
+/// unless `--unsafe-expose-wan` is explicitly passed.
+fn validate_listen_addr(listen: SocketAddr, unsafe_expose_wan: bool) -> anyhow::Result<()> {
+    if listen.ip().is_unspecified() && !unsafe_expose_wan {
+        bail!(
+            "refusing to bind hopak-web on unspecified address {listen} without --unsafe-expose-wan; \
+             use --listen 127.0.0.1:{} (optionally with --listen-mesh) or pass --unsafe-expose-wan",
+            listen.port()
+        );
+    }
+    Ok(())
+}
+
 /// Runs the HTTPS + mTLS router web UI and iOS admin API server until SIGINT/SIGTERM.
 async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyhow::Result<()> {
+    validate_listen_addr(args.listen, args.unsafe_expose_wan)?;
+
     let _subscriber = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_target(false)
         .try_init();
 
     let store = Arc::new(WebStore::open_dir(&args.web_dir).context("opening hopak-web store")?);
-    let sans = collect_server_sans(paths, &args.sans).await;
+    let agent_doc = status::fetch(&paths.agent_socket).await.ok();
+    let sans = collect_server_sans_from_doc(agent_doc.as_ref(), &args.sans);
     let (ca, server) = store
         .ensure_pki(&sans)
         .context("loading or initializing Hub Admin PKI")?;
@@ -99,67 +117,119 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
         .ensure_crl(&ca)
         .context("initializing Hub Admin CA RFC 5280 CRL")?;
     let live_crl = Arc::new(RwLock::new(Some(initial_crl.crl_der)));
-    let acceptor = build_tls_acceptor_with_crl(&ca, &server, Arc::clone(&live_crl))
+    let (acceptor, live_cert) = build_tls_acceptor_live(&ca, &server, Arc::clone(&live_crl))
         .context("building HTTPS/mTLS TLS acceptor")?;
 
     let default_hub_url = match &args.hub_url {
         Some(url) => url.clone(),
-        None => infer_hub_url(paths, args.listen).await,
+        None => infer_hub_url_from_doc(agent_doc.as_ref(), args.listen),
     };
 
     let vault_idle = Duration::from_secs(args.vault_timeout_mins.saturating_mul(60));
     let backend = Arc::new(HopakAdminBackend::new(paths.clone(), vault_idle));
     let state = Arc::new(AppState {
-        store,
+        store: Arc::clone(&store),
         ca: Arc::clone(&ca),
         sessions: Arc::new(SessionManager::default()),
         rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<HopakAdminBackend>::default_argon2_semaphore(),
         backend,
         default_hub_url: default_hub_url.clone(),
-        live_crl,
+        live_crl: Arc::clone(&live_crl),
     });
     let router = build_router(state);
-    let listener = TcpListener::bind(args.listen)
-        .await
-        .with_context(|| format!("binding HTTPS listener on {}", args.listen))?;
 
+    let (listeners, bound_addrs) = bind_web_listeners(args, agent_doc.as_ref()).await?;
+    let bound_list: Vec<String> = bound_addrs.iter().map(|addr| format!("https://{addr}")).collect();
     writeln!(
         out,
-        "hopak-web listening on https://{} (hub URL: {default_hub_url}, CA: {})",
-        listener.local_addr()?,
+        "hopak-web listening on {} (hub URL: {default_hub_url}, CA: {})",
+        bound_list.join(", "),
         ca.fingerprint()
     )?;
     out.flush()?;
 
-    let shutdown = async {
-        #[cfg(unix)]
-        {
-            let ctrl_c = tokio::signal::ctrl_c();
-            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            match sigterm.as_mut() {
-                Some(term) => {
-                    // CANCELLATION SAFETY: both signal futures are stateless wait handles; dropping
-                    // whichever signal did not fire loses no data and proceeds directly to shutdown.
-                    tokio::select! {
-                        _ = ctrl_c => {}
-                        _ = term.recv() => {}
-                    }
-                }
-                None => {
-                    let _res = ctrl_c.await;
-                }
+    // WEB-05: background task reloads revocations from web.db every 60s, re-signs the CRL every
+    // 24h, and auto-renews the server TLS certificate 30 days before expiry without restarts.
+    let (maint_stop_tx, maint_stop_rx) = tokio::sync::watch::channel(false);
+    let maint_handle = tokio::spawn(run_maintenance_loop(
+        store,
+        ca,
+        sans,
+        live_crl,
+        live_cert,
+        maint_stop_rx,
+    ));
+
+    let serve_res = serve_https_listeners(listeners, acceptor, router, shutdown_signal())
+        .await
+        .context("running HTTPS/mTLS server");
+    let _sent = maint_stop_tx.send(true);
+    let _joined = maint_handle.await;
+    serve_res?;
+    Ok(())
+}
+
+/// Binds the primary `--listen` socket plus the optional `--listen-mesh` IPv4 socket.
+async fn bind_web_listeners(
+    args: &WebServeArgs,
+    agent_doc: Option<&Value>,
+) -> anyhow::Result<(Vec<TcpListener>, Vec<SocketAddr>)> {
+    let mut listeners = Vec::with_capacity(2);
+    let primary_listener = TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("binding HTTPS listener on {}", args.listen))?;
+    let mut bound_addrs = vec![primary_listener.local_addr()?];
+    listeners.push(primary_listener);
+
+    if args.listen_mesh
+        && !args.listen.ip().is_unspecified()
+        && let Some(doc) = agent_doc
+        && let (Some(app4), _) = extract_node_mesh_ips(doc)
+        && IpAddr::V4(app4) != args.listen.ip()
+    {
+        let mesh_addr = SocketAddr::new(IpAddr::V4(app4), args.listen.port());
+        match TcpListener::bind(mesh_addr).await {
+            Ok(mesh_listener) => {
+                bound_addrs.push(mesh_listener.local_addr()?);
+                listeners.push(mesh_listener);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %mesh_addr,
+                    error = %err,
+                    "hopak-web could not bind optional --listen-mesh address; continuing on primary listener"
+                );
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _res = tokio::signal::ctrl_c().await;
-        }
-    };
+    }
+    Ok((listeners, bound_addrs))
+}
 
-    serve_https(listener, acceptor, router, shutdown)
-        .await
-        .context("running HTTPS/mTLS server")?;
-    Ok(())
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = tokio::signal::ctrl_c();
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        match sigterm.as_mut() {
+            Some(term) => {
+                // CANCELLATION SAFETY: both signal futures are stateless wait handles; dropping
+                // whichever signal did not fire loses no data and proceeds directly to shutdown.
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            None => {
+                let _res = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _res = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn user_cmd(cmd: WebUserCommand, out: &mut impl Write) -> anyhow::Result<()> {
@@ -320,11 +390,15 @@ async fn cert_issue(paths: &Paths, args: WebCertIssueArgs, out: &mut impl Write)
     writeln!(out, "  expires at:  {} (unix)", rec.not_after)?;
 
     if let Some(file_path) = &args.out_file {
-        write_secret_file(file_path, issued.ios_bundle.as_bytes())?;
+        write_atomic_0600(file_path, issued.ios_bundle.as_bytes())?;
         writeln!(out, "  bundle file: {} (mode 0600)", file_path.display())?;
     }
     if args.qr {
-        let code = QrCode::new(issued.ios_bundle.as_bytes()).context("rendering iOS admin bundle QR code")?;
+        let code = QrCode::new(issued.ios_bundle.as_bytes())
+            .or_else(|_err| {
+                QrCode::with_error_correction_level(issued.ios_bundle.as_bytes(), qrcode::EcLevel::L)
+            })
+            .context("rendering iOS admin bundle QR code")?;
         let rendered = code
             .render::<unicode::Dense1x2>()
             .dark_color(unicode::Dense1x2::Light)
@@ -387,11 +461,15 @@ async fn cert_rotate(paths: &Paths, args: WebCertRotateArgs, out: &mut impl Writ
         old.cert_id, rec.cert_id, old.cert_id, crl.crl_number
     )?;
     if let Some(file_path) = &args.out_file {
-        write_secret_file(file_path, issued.ios_bundle.as_bytes())?;
+        write_atomic_0600(file_path, issued.ios_bundle.as_bytes())?;
         writeln!(out, "  bundle file: {} (mode 0600)", file_path.display())?;
     }
     if args.qr {
-        let code = QrCode::new(issued.ios_bundle.as_bytes()).context("rendering iOS admin bundle QR code")?;
+        let code = QrCode::new(issued.ios_bundle.as_bytes())
+            .or_else(|_err| {
+                QrCode::with_error_correction_level(issued.ios_bundle.as_bytes(), qrcode::EcLevel::L)
+            })
+            .context("rendering iOS admin bundle QR code")?;
         let rendered = code
             .render::<unicode::Dense1x2>()
             .dark_color(unicode::Dense1x2::Light)
@@ -462,7 +540,40 @@ fn crl_cmd(args: &WebCrlArgs, out: &mut impl Write) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Extracts the node's Hopak mesh application IPv4 and IPv6 addresses from a `hopakd` status
+/// document by deriving `AddressPlan::new(mesh4, &mesh_id).app(node_id)` (CORE-11), falling back
+/// to `/node/app4` and `/node/app6` if a future agent exposes them directly.
+fn extract_node_mesh_ips(doc: &Value) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let derived = (|| -> Option<(Ipv4Addr, Ipv6Addr)> {
+        let mesh4_str = doc.pointer("/roster/mesh4").and_then(Value::as_str)?;
+        let mesh4 = Mesh4::from_str(mesh4_str).ok()?;
+        let mesh_id_hex = doc.pointer("/node/mesh_id").and_then(Value::as_str)?;
+        let mesh_id_bytes = hopakd::text::parse_hex(mesh_id_hex)?;
+        let mesh_id = MeshId::try_from(mesh_id_bytes.as_slice()).ok()?;
+        let raw_node_id = doc.pointer("/node/node_id").and_then(Value::as_u64)?;
+        let node_id = NodeId::new(u16::try_from(raw_node_id).ok()?)?;
+        AddressPlan::new(mesh4, &mesh_id).app(node_id).ok()
+    })();
+    if let Some((v4, v6)) = derived {
+        return (Some(v4), Some(v6));
+    }
+    let app4 = doc
+        .pointer("/node/app4")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+    let app6 = doc
+        .pointer("/node/app6")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Ipv6Addr>().ok());
+    (app4, app6)
+}
+
 async fn collect_server_sans(paths: &Paths, extra: &[String]) -> Vec<String> {
+    let doc = status::fetch(&paths.agent_socket).await.ok();
+    collect_server_sans_from_doc(doc.as_ref(), extra)
+}
+
+fn collect_server_sans_from_doc(doc: Option<&Value>, extra: &[String]) -> Vec<String> {
     let mut sans = vec!["localhost".to_owned(), "127.0.0.1".to_owned(), "::1".to_owned()];
     for s in extra {
         let t = s.trim();
@@ -470,21 +581,24 @@ async fn collect_server_sans(paths: &Paths, extra: &[String]) -> Vec<String> {
             sans.push(t.to_owned());
         }
     }
-    if let Ok(doc) = status::fetch(&paths.agent_socket).await {
-        if let Some(app4) = doc.pointer("/node/app4").and_then(serde_json::Value::as_str)
-            && !sans.iter().any(|x| x == app4)
-        {
-            sans.push(app4.to_owned());
+    if let Some(doc) = doc {
+        let (app4, app6) = extract_node_mesh_ips(doc);
+        if let Some(v4) = app4 {
+            let s = v4.to_string();
+            if !sans.iter().any(|x| x == &s) {
+                sans.push(s);
+            }
         }
-        if let Some(app6) = doc.pointer("/node/app6").and_then(serde_json::Value::as_str)
-            && !sans.iter().any(|x| x == app6)
-        {
-            sans.push(app6.to_owned());
+        if let Some(v6) = app6 {
+            let s = v6.to_string();
+            if !sans.iter().any(|x| x == &s) {
+                sans.push(s);
+            }
         }
-        if let Some(name) = doc.pointer("/node/name").and_then(serde_json::Value::as_str) {
+        if let Some(name) = doc.pointer("/node/name").and_then(Value::as_str) {
             let suffix = doc
                 .pointer("/roster/dns_suffix")
-                .and_then(serde_json::Value::as_str)
+                .and_then(Value::as_str)
                 .unwrap_or("mesh.internal");
             let fqdn = format!("{name}.{suffix}");
             if !sans.iter().any(|x| x == &fqdn) {
@@ -496,9 +610,14 @@ async fn collect_server_sans(paths: &Paths, extra: &[String]) -> Vec<String> {
 }
 
 async fn infer_hub_url(paths: &Paths, listen: SocketAddr) -> String {
+    let doc = status::fetch(&paths.agent_socket).await.ok();
+    infer_hub_url_from_doc(doc.as_ref(), listen)
+}
+
+fn infer_hub_url_from_doc(doc: Option<&Value>, listen: SocketAddr) -> String {
     let port = listen.port();
-    if let Ok(doc) = status::fetch(&paths.agent_socket).await
-        && let Some(app4) = doc.pointer("/node/app4").and_then(serde_json::Value::as_str)
+    if let Some(doc) = doc
+        && let (Some(app4), _) = extract_node_mesh_ips(doc)
     {
         return format!("https://{app4}:{port}");
     }
@@ -533,15 +652,55 @@ fn read_password(file: Option<&Path>, prompt: &str, confirm: bool) -> anyhow::Re
     Ok(Zeroizing::new(text))
 }
 
-fn write_secret_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sans_and_hub_url_derive_mesh_ips_via_address_plan() {
+        let mesh_id = MeshId::try_from([0x24_u8; 32].as_slice()).unwrap();
+        let mesh4 = Mesh4::from_str("100.80.7.0/24").unwrap();
+        let node_id = NodeId::new(1).unwrap();
+        let (expected_v4, expected_v6) = AddressPlan::new(mesh4, &mesh_id).app(node_id).unwrap();
+
+        let status_doc = serde_json::json!({
+            "node": {
+                "name": "hub",
+                "node_id": 1,
+                "mesh_id": hopakd::text::hex(mesh_id.as_bytes()),
+            },
+            "roster": {
+                "mesh4": "100.80.7.0/24",
+                "dns_suffix": "mesh.internal",
+            }
+        });
+
+        let sans = collect_server_sans_from_doc(Some(&status_doc), &["hub.example.test".to_owned()]);
+        assert!(
+            sans.contains(&expected_v4.to_string()),
+            "missing v4 SAN: {sans:?}"
+        );
+        assert!(
+            sans.contains(&expected_v6.to_string()),
+            "missing v6 SAN: {sans:?}"
+        );
+        assert!(
+            sans.contains(&"hub.mesh.internal".to_owned()),
+            "missing fqdn SAN: {sans:?}"
+        );
+        assert!(
+            sans.contains(&"hub.example.test".to_owned()),
+            "missing extra SAN: {sans:?}"
+        );
+
+        let hub_url = infer_hub_url_from_doc(Some(&status_doc), SocketAddr::from(([127, 0, 0, 1], 8443)));
+        assert_eq!(hub_url, format!("https://{expected_v4}:8443"));
+    }
+
+    #[test]
+    fn validate_listen_addr_refuses_wildcard_without_explicit_opt_in() {
+        validate_listen_addr(SocketAddr::from(([127, 0, 0, 1], 8443)), false).unwrap();
+        let _err = validate_listen_addr(SocketAddr::from(([0, 0, 0, 0], 8443)), false).unwrap_err();
+        validate_listen_addr(SocketAddr::from(([0, 0, 0, 0], 8443)), true).unwrap();
+    }
 }

@@ -2133,16 +2133,22 @@ fn validate_node_set_args(args: &NodeSetArgs) -> anyhow::Result<()> {
         || !args.add_tags.is_empty()
         || !args.rm_tags.is_empty()
         || !args.static_endpoints.is_empty()
-        || args.clear_static_endpoints;
+        || args.clear_static_endpoints
+        || !args.allow_exits.is_empty()
+        || args.clear_allowed_exits;
     if !has_change {
         bail!(
             "nothing to change for {:?}: give at least one of --device-endpoint, --add-role, --rm-role, \
-             --add-tag, --rm-tag, --static-endpoint, or --clear-static-endpoints",
+             --add-tag, --rm-tag, --static-endpoint, --clear-static-endpoints, --allow-exit, or \
+             --clear-allowed-exits",
             args.name
         );
     }
     if args.clear_static_endpoints && !args.static_endpoints.is_empty() {
         bail!("--clear-static-endpoints cannot be combined with --static-endpoint");
+    }
+    if args.clear_allowed_exits && !args.allow_exits.is_empty() {
+        bail!("--clear-allowed-exits cannot be combined with --allow-exit");
     }
     let add_roles = args.add_roles.iter().fold(Roles::NONE, |acc, role| acc | role.0);
     let rm_roles = args.rm_roles.iter().fold(Roles::NONE, |acc, role| acc | role.0);
@@ -2806,5 +2812,46 @@ mod tests {
         let quiet = PeerHeads::from_status(&gossip(&[(2, false, None)]));
         assert!(!quiet.announces(node, &base));
         assert_eq!(quiet.live().count(), 0);
+    }
+
+    /// CORE-01: `validate_node_set_args` must accept standalone `--allow-exit` and
+    /// `--clear-allowed-exits`, and reject their combination.
+    #[test]
+    fn node_set_validation_accepts_allowed_exit_flags_and_enforces_mutual_exclusion() {
+        let base_args = || NodeSetArgs {
+            name: "edge-gw".to_owned(),
+            spoke_endpoint: None,
+            add_roles: Vec::new(),
+            rm_roles: Vec::new(),
+            add_tags: Vec::new(),
+            rm_tags: Vec::new(),
+            static_endpoints: Vec::new(),
+            clear_static_endpoints: false,
+            allow_exits: Vec::new(),
+            clear_allowed_exits: false,
+            sign: SignArgs {
+                force: false,
+                passphrase_file: None,
+            },
+        };
+
+        let _err = validate_node_set_args(&base_args()).unwrap_err();
+
+        let mut allow_only = base_args();
+        allow_only.allow_exits = vec!["exit-de".to_owned()];
+        validate_node_set_args(&allow_only).unwrap();
+
+        let mut clear_only = base_args();
+        clear_only.clear_allowed_exits = true;
+        validate_node_set_args(&clear_only).unwrap();
+
+        let mut conflict = base_args();
+        conflict.allow_exits = vec!["exit-de".to_owned()];
+        conflict.clear_allowed_exits = true;
+        let err = format!("{:#}", validate_node_set_args(&conflict).unwrap_err());
+        assert!(
+            err.contains("--clear-allowed-exits") && err.contains("--allow-exit"),
+            "{err}"
+        );
     }
 }

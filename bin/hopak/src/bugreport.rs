@@ -94,19 +94,28 @@ fn redact_line(line: &str) -> String {
     printable(&redacted).into_owned()
 }
 
-/// Replaces every `hpk1.<base64url>` join token in `text` with `hpk1.[REDACTED]`.
-fn redact_tokens(text: &str) -> String {
+/// Armored secret token prefixes redacted everywhere in bugreport output (CORE-12).
+const REDACTED_TOKEN_PREFIXES: &[&str] = &["hpk1.", "hpkadm1.", "hopak-mldsa87-seed-v1:"];
+
+/// Replaces every occurrence of `prefix<token>` in `text` with `prefix[REDACTED]` (idempotent).
+fn redact_prefixed_token(text: &str, prefix: &str) -> String {
+    const REDACTED: &str = "[REDACTED]";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.find("hpk1.") {
+    while let Some(pos) = rest.find(prefix) {
         if let Some(before) = rest.get(..pos) {
             out.push_str(before);
         }
-        out.push_str("hpk1.[REDACTED]");
-        let after_prefix = rest.get(pos + 5..).unwrap_or("");
+        out.push_str(prefix);
+        out.push_str(REDACTED);
+        let after_prefix = rest.get(pos + prefix.len()..).unwrap_or("");
+        if let Some(after_redacted) = after_prefix.strip_prefix(REDACTED) {
+            rest = after_redacted;
+            continue;
+        }
         let token_len = after_prefix
             .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || *b == b'=')
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'=' | b'+' | b'/'))
             .count();
         rest = after_prefix.get(token_len..).unwrap_or("");
     }
@@ -114,30 +123,129 @@ fn redact_tokens(text: &str) -> String {
     out
 }
 
-/// Redacts inline `passphrase=<val>`, `secret=<val>`, `token=<val>`, `presharedkey=<val>` occurrences.
+/// Replaces armored Hopak join tokens (`hpk1.`), iOS admin mTLS bundles (`hpkadm1.`), and
+/// `ML-DSA-87` signing seeds (`hopak-mldsa87-seed-v1:`) anywhere in `text`.
+fn redact_tokens(text: &str) -> String {
+    let mut current = text.to_owned();
+    for prefix in REDACTED_TOKEN_PREFIXES {
+        current = redact_prefixed_token(&current, prefix);
+    }
+    current
+}
+
+/// Consumes a single- or double-quoted value (handling escaped quotes), an already-redacted
+/// `[REDACTED]` marker, or an unquoted non-whitespace value from the front of `text`, returning
+/// the remaining tail.
+fn skip_secret_value(text: &str) -> &str {
+    if let Some(after_redacted) = text.strip_prefix("[REDACTED]") {
+        return after_redacted;
+    }
+    let mut chars = text.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return "";
+    };
+    if first == '"' || first == '\'' {
+        let mut escaped = false;
+        for (idx, ch) in chars {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == first {
+                return text.get(idx + ch.len_utf8()..).unwrap_or("");
+            }
+        }
+        return "";
+    }
+    let end = text
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    text.get(end..).unwrap_or("")
+}
+
+/// Redacts inline `passphrase=<val>`, `secret="multi word"`, `token\t=\t...`, and
+/// `passphrase:<val>` occurrences while preserving exact whitespace (spaces and tabs).
 fn redact_inline_kv(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut first = true;
-    for word in text.split(' ') {
-        if !first {
-            out.push(' ');
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ws_len = rest
+            .char_indices()
+            .find(|(_, ch)| !ch.is_whitespace())
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        if ws_len > 0 {
+            if let Some(ws) = rest.get(..ws_len) {
+                out.push_str(ws);
+            }
+            rest = rest.get(ws_len..).unwrap_or("");
+            if rest.is_empty() {
+                break;
+            }
         }
-        first = false;
-        let lower = word.to_ascii_lowercase();
-        if let Some((key, _val)) = word.split_once('=')
+
+        let word_len = rest
+            .char_indices()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        let word = rest.get(..word_len).unwrap_or("");
+
+        // Case 1: `key=value` or `key="multi word value"` (single or double quotes).
+        if let Some((key, _)) = word.split_once('=')
             && is_secret_key(key)
         {
             out.push_str(key);
             out.push_str("=[REDACTED]");
+            let after_eq = rest.get(key.len() + 1..).unwrap_or("");
+            rest = skip_secret_value(after_eq);
             continue;
         }
-        if let Some(pos) = lower.find("passphrase:") {
-            let prefix = word.get(..pos + "passphrase:".len()).unwrap_or("passphrase:");
+
+        // Case 2: `passphrase:value` or `passphrase:"multi word value"`.
+        let lower_word = word.to_ascii_lowercase();
+        if let Some(pos) = lower_word.find("passphrase:") {
+            let prefix_end = pos + "passphrase:".len();
+            let prefix = rest.get(..prefix_end).unwrap_or("passphrase:");
             out.push_str(prefix);
             out.push_str("[REDACTED]");
+            let after_colon = rest.get(prefix_end..).unwrap_or("");
+            rest = skip_secret_value(after_colon);
             continue;
         }
+
+        // Case 3: `key <spaces/tabs> = <spaces/tabs> <value>` (e.g. tabbed or spaced assignment).
+        let after_word = rest.get(word_len..).unwrap_or("");
+        if is_secret_key(word) {
+            let eq_ws = after_word
+                .char_indices()
+                .find(|(_, ch)| !matches!(*ch, ' ' | '\t'))
+                .map(|(idx, _)| idx)
+                .unwrap_or(after_word.len());
+            if let Some(after_eq_ws) = after_word.get(eq_ws..)
+                && let Some(after_eq) = after_eq_ws.strip_prefix('=')
+            {
+                let val_ws = after_eq
+                    .char_indices()
+                    .find(|(_, ch)| !matches!(*ch, ' ' | '\t'))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(after_eq.len());
+                let val_start = after_eq.get(val_ws..).unwrap_or("");
+                out.push_str(word);
+                out.push_str("=[REDACTED]");
+                rest = skip_secret_value(val_start);
+                continue;
+            }
+        }
+
         out.push_str(word);
+        rest = after_word;
     }
     out
 }
@@ -291,7 +399,58 @@ pub fn redact_external_ips(text: &str, salt: &[u8; 32]) -> String {
     out
 }
 
-/// Redacts a single whitespace/delimiter-bounded token if it represents an external IP, CIDR, or endpoint.
+/// Parses an IPv6 address with an optional `%<zone_id>` suffix (e.g. `2001:db8::1%eth0`).
+fn parse_ipv6_with_zone(text: &str) -> Option<(Ipv6Addr, Option<&str>)> {
+    if let Some((addr_str, zone)) = text.split_once('%') {
+        if !zone.is_empty()
+            && zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && let Ok(v6) = addr_str.parse::<Ipv6Addr>()
+        {
+            return Some((v6, Some(zone)));
+        }
+        return None;
+    }
+    text.parse::<Ipv6Addr>().ok().map(|v6| (v6, None))
+}
+
+/// Redacts external IPs inside a `scheme://[userinfo@]host[:port][/path...]` URL token.
+fn redact_url_token(scheme: &str, after_scheme: &str, trailing: &str, salt: &[u8; 32]) -> String {
+    let (authority, path_rest) = match after_scheme.find('/') {
+        Some(slash) => (
+            after_scheme.get(..slash).unwrap_or(""),
+            after_scheme.get(slash..).unwrap_or(""),
+        ),
+        None => (after_scheme, ""),
+    };
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((ui, hp)) => (Some(ui), hp),
+        None => (None, authority),
+    };
+    let redacted_host = redact_ip_token(hostport, salt);
+    let redacted_path = if path_rest.is_empty() {
+        String::new()
+    } else {
+        let mut out_path = String::with_capacity(path_rest.len());
+        for (idx, seg) in path_rest.split('/').enumerate() {
+            if idx > 0 {
+                out_path.push('/');
+            }
+            if !seg.is_empty() {
+                out_path.push_str(&redact_ip_token(seg, salt));
+            }
+        }
+        out_path
+    };
+    match userinfo {
+        Some(ui) => format!("{scheme}://{ui}@{redacted_host}{redacted_path}{trailing}"),
+        None => format!("{scheme}://{redacted_host}{redacted_path}{trailing}"),
+    }
+}
+
+/// Redacts a single whitespace/delimiter-bounded token if it represents an external IP, CIDR,
+/// URL authority, bracketed list item, IPv6 zone-ID address, or `ip:port` endpoint.
 fn redact_ip_token(token: &str, salt: &[u8; 32]) -> String {
     // Strip trailing sentence punctuation (`.` or `:`) while preserving it in the output.
     let trimmed = token.trim_end_matches(['.', ':']);
@@ -302,16 +461,47 @@ fn redact_ip_token(token: &str, salt: &[u8; 32]) -> String {
         return token.to_owned();
     }
 
-    // 1. Bracketed IPv6 (`[2001:db8:cafe:1::99]` or `[2001:db8:cafe:1::99]:51821`).
+    // 0. URLs (`https://198.51.100.42:8443/path`, `https://[2001:db8:cafe:1::99]:8443/api`).
+    if let Some((scheme, after_scheme)) = trimmed.split_once("://")
+        && !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return redact_url_token(scheme, after_scheme, trailing, salt);
+    }
+
+    // 0b. Unmatched list brackets (e.g. `[198.51.100.42` or `203.0.113.5]` in `[a, b]`).
+    if let Some(inner) = trimmed.strip_prefix('[')
+        && !inner.contains(']')
+    {
+        return format!("[{}{trailing}", redact_ip_token(inner, salt));
+    }
+    if let Some(inner) = trimmed.strip_suffix(']')
+        && !inner.contains('[')
+    {
+        return format!("{}]{trailing}", redact_ip_token(inner, salt));
+    }
+
+    // 1. Bracketed IPv6 (including zone IDs: `[2001:db8:cafe:1::99%eth0]:51821`) or single-item
+    //    bracketed IPv4 (`[198.51.100.42]`).
     if let Some(after_open) = trimmed.strip_prefix('[')
         && let Some((inner, after_close)) = after_open.split_once(']')
-        && let Ok(v6) = inner.parse::<Ipv6Addr>()
     {
-        if is_external_ip(IpAddr::V6(v6)) {
-            let redacted = redact_ip_for_bugreport(IpAddr::V6(v6), salt);
-            return format!("[{redacted}]{after_close}{trailing}");
+        if let Some((v6, zone)) = parse_ipv6_with_zone(inner) {
+            if is_external_ip(IpAddr::V6(v6)) {
+                let redacted = redact_ip_for_bugreport(IpAddr::V6(v6), salt);
+                let zone_suffix = zone.map_or_else(String::new, |z| format!("%{z}"));
+                return format!("[{redacted}{zone_suffix}]{after_close}{trailing}");
+            }
+            return token.to_owned();
         }
-        return token.to_owned();
+        if after_close.is_empty() {
+            let redacted_inner = redact_ip_token(inner, salt);
+            if redacted_inner != inner {
+                return format!("[{redacted_inner}]{trailing}");
+            }
+        }
     }
 
     // 2. CIDR notation (`198.51.100.42/32`, `2001:db8:cafe:1::/64`, `2001:db8:cafe:1::99/128`).
@@ -352,10 +542,20 @@ fn redact_ip_token(token: &str, salt: &[u8; 32]) -> String {
         }
     }
 
-    // 4. Bare IPv4 or IPv6 address.
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if is_external_ip(ip) {
-            let redacted = redact_ip_for_bugreport(ip, salt);
+    // 4. Bare IPv6 with optional zone ID (`2001:db8:cafe:1::99%eth0`).
+    if let Some((v6, zone)) = parse_ipv6_with_zone(trimmed) {
+        if is_external_ip(IpAddr::V6(v6)) {
+            let redacted = redact_ip_for_bugreport(IpAddr::V6(v6), salt);
+            let zone_suffix = zone.map_or_else(String::new, |z| format!("%{z}"));
+            return format!("{redacted}{zone_suffix}{trailing}");
+        }
+        return token.to_owned();
+    }
+
+    // 5. Bare IPv4 address.
+    if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+        if is_external_ip(IpAddr::V4(v4)) {
+            let redacted = redact_ip_for_bugreport(IpAddr::V4(v4), salt);
             return format!("{redacted}{trailing}");
         }
         return token.to_owned();
@@ -778,5 +978,50 @@ mod tests {
 
         // Idempotent when run a second time on already-redacted text.
         assert_eq!(redact_external_ips(&redacted_a, &salt_a), redacted_a);
+    }
+
+    #[test]
+    fn core12_redacts_admin_bundles_mldsa_seeds_quoted_tabbed_secrets_and_url_zone_bracket_ips() {
+        let salt = [0x33; 32];
+        let sample = concat!(
+            "ios bundle: hpkadm1.eyJjZXJ0Ijoic2VjcmV0LW10bHMta2V5In0_abc done\n",
+            "seed: hopak-mldsa87-seed-v1:0123456789abcdefABCDEF+/= end\n",
+            "cmd\tpassphrase=\"correct horse battery staple\"\tsecret='alpha beta'\ttoken\t=\tmy-secret-tok ok\n",
+            "hub https://198.51.100.42:8443/api/v1 and https://[2001:db8:cafe:1234::99]:8443/health\n",
+            "peers [198.51.100.42, 203.0.113.5] single [203.0.113.9]\n",
+            "zone 2001:db8:cafe:1234::99%eth0 and [2001:db8:cafe:1234::99%eth0]:51821\n",
+            "safe https://127.0.0.1:8443/health and [100.80.7.1, 192.168.1.5] and fe80::1%eth0\n",
+        );
+
+        let cleaned = redact_text_with_salt(sample, &salt);
+        for leaked in [
+            "eyJjZXJ0Ijoic2VjcmV0LW10bHMta2V5In0_abc",
+            "0123456789abcdefABCDEF+/=",
+            "correct",
+            "horse",
+            "battery",
+            "staple",
+            "alpha",
+            "beta",
+            "my-secret-tok",
+            "198.51.100.42",
+            "203.0.113.5",
+            "203.0.113.9",
+            "2001:db8:cafe:1234::99",
+        ] {
+            assert!(!cleaned.contains(leaked), "leaked {leaked:?} in:\n{cleaned}");
+        }
+
+        assert!(cleaned.contains("hpkadm1.[REDACTED]"), "{cleaned}");
+        assert!(cleaned.contains("hopak-mldsa87-seed-v1:[REDACTED]"), "{cleaned}");
+        assert!(cleaned.contains("passphrase=[REDACTED]"), "{cleaned}");
+        assert!(cleaned.contains("secret=[REDACTED]"), "{cleaned}");
+        assert!(cleaned.contains("ok"), "{cleaned}");
+        assert!(cleaned.contains("https://127.0.0.1:8443/health"), "{cleaned}");
+        assert!(cleaned.contains("[100.80.7.1, 192.168.1.5]"), "{cleaned}");
+        assert!(cleaned.contains("fe80::1%eth0"), "{cleaned}");
+
+        // Idempotent on second pass.
+        assert_eq!(redact_text_with_salt(&cleaned, &salt), cleaned);
     }
 }

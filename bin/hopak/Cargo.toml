@@ -28,8 +28,8 @@ getrandom.workspace = true
 prost.workspace = true
 qrcode.workspace = true
 ratatui.workspace = true
-# `process`: keeping the commands that hold a secret out of core dumps (`runner::no_core_dumps`).
-rustix = { workspace = true, features = ["process"] }
+# `fs`: O_NOFOLLOW for atomic secret file creation; `process`: no core dumps & geteuid checks.
+rustix = { workspace = true, features = ["fs", "process"] }
 serde_json.workspace = true
 # The plan hash of `admin policy` (DESIGN.md section 8.2).
 sha2.workspace = true
@@ -42,8 +42,10 @@ tokio = { workspace = true, features = [
     "rt",
     "rt-multi-thread",
     "signal",
+    "sync",
     "time",
 ] }
+hopak-coord.workspace = true
 hopak-core.workspace = true
 hopak-host.workspace = true
 hopak-policy.workspace = true
@@ -65,7 +67,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "test-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-hopak-coord.workspace = true
 
 [lints]
 workspace = true

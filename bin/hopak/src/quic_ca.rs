@@ -1,9 +1,8 @@
 //! Offline Owner Root CA tooling (`hopak admin quic-ca`) for `CertMode::OwnerCa` CNSA 2.0
 //! post-quantum QUIC participant certificates (`ML-DSA-87` / `ML-DSA-65`).
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use std::str::FromStr;
@@ -19,25 +18,7 @@ use hopakd::{NodeKeys, Random, StateDir};
 use zeroize::Zeroizing;
 
 use crate::args::{DAY, QuicCaCrlArgs, QuicCaExportArgs, QuicCaInitArgs, QuicCaIssueArgs};
-
-/// Writes a secret file with `0600` permissions.
-fn write_secret_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating secret file {}", path.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", path.display()))?;
-    Ok(())
-}
+use crate::secret_file::write_atomic_0600;
 
 /// Writes a public DER file (`0644`).
 fn write_public_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -66,7 +47,7 @@ pub fn init(args: &QuicCaInitArgs, out: &mut impl Write) -> anyhow::Result<()> {
         .root_ca_cert_der()
         .context("generating Owner Root CA certificate")?;
 
-    write_secret_file(&args.ca_seed, raw_seed.as_slice())?;
+    write_atomic_0600(&args.ca_seed, raw_seed.as_slice())?;
     write_public_file(&args.ca_cert, ca_cert.as_ref())?;
     writeln!(
         out,

@@ -175,6 +175,26 @@ impl PermissionSet {
         Self(self.0 | perm.bit())
     }
 
+    /// Returns `true` when every permission in `self` is also present in `other`.
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (self.0 & !other.0) == 0
+    }
+
+    /// Returns the permissions present in `self` that are absent from `other`.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Returns `true` when this permission set includes at least one roster-signing capability
+    /// (`devices`, `invites`, `nodes`, or `policy`).
+    pub const fn can_sign_authority(self) -> bool {
+        self.contains(Permission::Devices)
+            || self.contains(Permission::Invites)
+            || self.contains(Permission::Nodes)
+            || self.contains(Permission::Policy)
+    }
+
     /// Returns the permissions in canonical order.
     pub fn list(self) -> Vec<Permission> {
         Permission::ALL
@@ -240,11 +260,23 @@ impl<'de> Deserialize<'de> for PermissionSet {
     }
 }
 
+/// Unique principal scope binding an unlocked authority vault key to the exact browser login
+/// session or mTLS client certificate that unlocked it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VaultScope {
+    /// Specific browser login session (opaque non-cookie session identifier).
+    Session(String),
+    /// Specific mTLS client certificate (`cert_id`).
+    ClientCert(String),
+}
+
 /// Authenticated caller of the web or mTLS admin API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
     /// Browser user authenticated via username/password session cookie.
     WebUser {
+        /// Opaque non-cookie session identifier binding per-session authority vault state.
+        session_id: String,
         /// Login username.
         username: String,
         /// Granted permissions.
@@ -268,6 +300,13 @@ pub enum Principal {
 }
 
 impl Principal {
+    /// Returns the principal-scoped vault key owner for this authenticated caller.
+    pub fn vault_scope(&self) -> VaultScope {
+        match self {
+            Self::WebUser { session_id, .. } => VaultScope::Session(session_id.clone()),
+            Self::ClientCert { cert_id, .. } => VaultScope::ClientCert(cert_id.clone()),
+        }
+    }
     /// Permissions granted to this principal.
     pub const fn permissions(&self) -> PermissionSet {
         match self {

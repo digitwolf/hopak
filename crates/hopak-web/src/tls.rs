@@ -9,6 +9,10 @@
 //! Each accepted connection extracts the verified leaf client certificate's SHA-256 fingerprint
 //! from the TLS session and attaches [`PeerTlsInfo`] as a request extension before dispatching to
 //! `axum`.
+//!
+//! Protocol policy: **TLS 1.3 only** (`rustls::version::TLS13`), zero session resumption tickets
+//! (`send_tls13_tickets = 0`, `NoServerSessionStorage`), hot-reloadable RFC 5280 CRL
+//! ([`LiveCrlHandle`]), and hot-reloadable server TLS leaf certificate ([`LiveServerCertHandle`]).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -20,8 +24,10 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::client::danger::HandshakeSignatureValid;
-use rustls::server::WebPkiClientVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
 };
@@ -35,11 +41,23 @@ use tracing::{debug, info, warn};
 
 use crate::error::WebError;
 use crate::pki::{
-    AdminCa, ServerCertBundle, cert_fingerprint, server_rustls_credentials, verify_leaf_cert_webpki,
+    AdminCa, DEFAULT_CRL_VALIDITY_SECS, ServerCertBundle, cert_fingerprint, server_rustls_credentials,
+    unix_now, verify_leaf_cert_webpki,
 };
+use crate::store::WebStore;
 
 /// Shared live DER-encoded RFC 5280 CRL handle consulted by the mTLS verifier on every handshake.
 pub type LiveCrlHandle = Arc<RwLock<Option<Vec<u8>>>>;
+
+/// Shared live server [`CertifiedKey`] handle consulted on every TLS handshake so automatic
+/// server certificate renewal takes effect without restarting `hopak-web`.
+pub type LiveServerCertHandle = Arc<RwLock<Arc<CertifiedKey>>>;
+
+/// Background polling interval for reloading CLI revocations from `web.db` (60 seconds).
+pub const REVOCATION_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Periodic RFC 5280 CRL re-signing cadence (24 hours, well ahead of the 7-day `nextUpdate`).
+pub const CRL_RESIGN_INTERVAL_SECS: u64 = 24 * 3_600;
 
 /// Maximum simultaneous HTTPS connections accepted by the admin server.
 const MAX_CONCURRENT_CONNS: usize = 128;
@@ -60,6 +78,17 @@ pub struct PeerTlsInfo {
     pub client_cert_fingerprint: Option<String>,
 }
 
+/// Summary of actions taken during one background PKI/CRL maintenance tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MaintenanceOutcome {
+    /// Whether `live_crl` was updated from `web.db` or freshly re-signed.
+    pub crl_updated: bool,
+    /// Whether the CRL was re-signed with a new `cRLNumber` and `nextUpdate`.
+    pub crl_resigned: bool,
+    /// Whether the server TLS leaf certificate was renewed and hot-swapped.
+    pub server_cert_renewed: bool,
+}
+
 /// Builds a `tokio_rustls::TlsAcceptor` supporting both browser HTTPS and Hub-CA mTLS client certs.
 pub fn build_tls_acceptor(ca: &AdminCa, server: &ServerCertBundle) -> Result<TlsAcceptor, WebError> {
     build_tls_acceptor_with_crl(ca, server, Arc::new(RwLock::new(None)))
@@ -72,6 +101,17 @@ pub fn build_tls_acceptor_with_crl(
     server: &ServerCertBundle,
     live_crl: LiveCrlHandle,
 ) -> Result<TlsAcceptor, WebError> {
+    let (acceptor, _live_cert) = build_tls_acceptor_live(ca, server, live_crl)?;
+    Ok(acceptor)
+}
+
+/// Builds a TLS 1.3-only `tokio_rustls::TlsAcceptor` with both a hot-reloadable RFC 5280 CRL
+/// (`live_crl`) and a hot-reloadable server certificate handle ([`LiveServerCertHandle`]).
+pub fn build_tls_acceptor_live(
+    ca: &AdminCa,
+    server: &ServerCertBundle,
+    live_crl: LiveCrlHandle,
+) -> Result<(TlsAcceptor, LiveServerCertHandle), WebError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     roots
@@ -92,25 +132,194 @@ pub fn build_tls_acceptor_with_crl(
         ca_cert_der: ca.cert_der.clone(),
         live_crl,
     });
-    let (chain, key) = server_rustls_credentials(&server.cert_der, &ca.cert_der, &server.key_pkcs8);
+    let initial_cert = build_certified_key(&provider, ca, server)?;
+    let live_cert: LiveServerCertHandle = Arc::new(RwLock::new(Arc::new(initial_cert)));
+    let cert_resolver = Arc::new(LiveServerCertResolver {
+        live_cert: Arc::clone(&live_cert),
+    });
+
+    // Pin strictly to TLS 1.3 (never negotiate TLS 1.2).
     let mut config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| WebError::Tls {
-            what: "configuring TLS protocol versions",
+            what: "configuring TLS 1.3 protocol version",
             source: Box::new(err),
         })?
         .with_client_cert_verifier(client_verifier)
-        .with_single_cert(chain, key)
-        .map_err(|err| WebError::Tls {
-            what: "configuring server certificate chain",
-            source: Box::new(err),
-        })?;
+        .with_cert_resolver(cert_resolver);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     // Disable TLS session resumption so every new connection re-validates client certificates
     // against the live RFC 5280 CRL (revocation takes effect at the TLS layer immediately).
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok((TlsAcceptor::from(Arc::new(config)), live_cert))
+}
+
+/// Builds a `rustls::sign::CertifiedKey` for `server` chained to `ca`.
+pub fn build_certified_key(
+    provider: &CryptoProvider,
+    ca: &AdminCa,
+    server: &ServerCertBundle,
+) -> Result<CertifiedKey, WebError> {
+    let (chain, key_der) = server_rustls_credentials(&server.cert_der, &ca.cert_der, &server.key_pkcs8);
+    let signing_key = provider
+        .key_provider
+        .load_private_key(key_der)
+        .map_err(|err| WebError::Tls {
+            what: "loading server TLS private key",
+            source: Box::new(err),
+        })?;
+    Ok(CertifiedKey::new(chain, signing_key))
+}
+
+/// Executes one deterministic PKI & CRL maintenance pass at wall-clock timestamp `now`:
+///
+/// 1. Reloads the persisted RFC 5280 CRL from `web.db` so CLI-issued revocations take effect
+///    within 60 seconds without restarting `hopak-web`.
+/// 2. Re-signs the CRL whenever none exists, `now >= next_update`, `now - this_update >= 24h`,
+///    or the count of revoked serials in `web.db` differs from `entries_count` (preventing the
+///    7-day `CrlExpired` lockout).
+/// 3. Renews the server TLS leaf certificate when SANs change, at 90-day soft rotation, or within
+///    30 days of expiry, and hot-swaps it into `live_cert`.
+pub fn refresh_pki_and_crl_at(
+    store: &WebStore,
+    ca: &AdminCa,
+    desired_sans: &[String],
+    live_crl: &LiveCrlHandle,
+    live_cert: Option<&LiveServerCertHandle>,
+    now: u64,
+) -> Result<MaintenanceOutcome, WebError> {
+    let mut outcome = MaintenanceOutcome::default();
+
+    let revoked_count = store.revoked_serial_count()?;
+    let existing_crl = store.load_crl()?;
+    let needs_resign = match &existing_crl {
+        None => true,
+        Some(crl) => {
+            now >= crl.next_update
+                || now.saturating_sub(crl.this_update) >= CRL_RESIGN_INTERVAL_SECS
+                || crl.entries_count != revoked_count
+        }
+    };
+    let latest_crl = if needs_resign {
+        let crl = store.rebuild_crl_at(ca, DEFAULT_CRL_VALIDITY_SECS, now)?;
+        outcome.crl_resigned = true;
+        crl
+    } else {
+        match existing_crl {
+            Some(crl) => crl,
+            None => store.rebuild_crl_at(ca, DEFAULT_CRL_VALIDITY_SECS, now)?,
+        }
+    };
+    {
+        let mut guard = live_crl
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = guard.as_deref() != Some(latest_crl.crl_der.as_slice());
+        if changed {
+            *guard = Some(latest_crl.crl_der);
+            outcome.crl_updated = true;
+        }
+    }
+
+    if let Some(cert_handle) = live_cert {
+        let (refreshed_ca, server) = store.ensure_pki_at(desired_sans, now)?;
+        let current_leaf_der = {
+            let guard = cert_handle
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.cert.first().map(|c| c.as_ref().to_vec())
+        };
+        if current_leaf_der.as_deref() != Some(server.cert_der.as_slice()) {
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            let new_key = build_certified_key(&provider, &refreshed_ca, &server)?;
+            let mut guard = cert_handle
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Arc::new(new_key);
+            outcome.server_cert_renewed = true;
+        }
+    }
+
+    Ok(outcome)
+}
+
+/// Runs the periodic background PKI & CRL refresh loop every [`REVOCATION_RELOAD_INTERVAL`] (60s)
+/// until `shutdown` resolves.
+pub async fn run_maintenance_loop(
+    store: Arc<WebStore>,
+    ca: Arc<AdminCa>,
+    desired_sans: Vec<String>,
+    live_crl: LiveCrlHandle,
+    live_cert: LiveServerCertHandle,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(REVOCATION_RELOAD_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // First tick fires immediately; skip it because startup already ran ensure_pki + ensure_crl.
+    ticker.tick().await;
+
+    loop {
+        // CANCELLATION SAFETY: `ticker.tick()` and `shutdown.changed()` are cancel-safe.
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                let store_bg = Arc::clone(&store);
+                let ca_bg = Arc::clone(&ca);
+                let sans_bg = desired_sans.clone();
+                let crl_bg = Arc::clone(&live_crl);
+                let cert_bg = Arc::clone(&live_cert);
+                let res = tokio::task::spawn_blocking(move || {
+                    refresh_pki_and_crl_at(
+                        &store_bg,
+                        &ca_bg,
+                        &sans_bg,
+                        &crl_bg,
+                        Some(&cert_bg),
+                        unix_now(),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(outcome)) => {
+                        if outcome.crl_resigned || outcome.crl_updated || outcome.server_cert_renewed {
+                            info!(
+                                crl_updated = outcome.crl_updated,
+                                crl_resigned = outcome.crl_resigned,
+                                server_cert_renewed = outcome.server_cert_renewed,
+                                "hopak-web background PKI/CRL refresh applied updates"
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        warn!(error = %crate::error::ErrorChain(&err), "hopak-web background PKI/CRL refresh failed");
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "hopak-web background PKI/CRL refresh task panicked");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LiveServerCertResolver {
+    live_cert: LiveServerCertHandle,
+}
+
+impl ResolvesServerCert for LiveServerCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let guard = self
+            .live_cert
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Arc::clone(&guard))
+    }
 }
 
 #[derive(Debug)]
@@ -198,24 +407,70 @@ pub async fn serve_https(
     router: Router,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), WebError> {
-    let local_addr = listener.local_addr().map_err(|err| WebError::Tls {
-        what: "reading local listener address",
-        source: Box::new(err),
-    })?;
-    info!(%local_addr, "hopak-web HTTPS/mTLS admin server listening");
+    serve_https_listeners(vec![listener], acceptor, router, shutdown).await
+}
+
+/// Serves `router` over HTTPS/mTLS on one or more bound TCP `listeners` (e.g., `127.0.0.1:8443`
+/// plus the node's Hopak mesh IP) until `shutdown` resolves.
+pub async fn serve_https_listeners(
+    listeners: Vec<TcpListener>,
+    acceptor: TlsAcceptor,
+    router: Router,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), WebError> {
+    if listeners.is_empty() {
+        return Err(WebError::InvalidInput {
+            message: "at least one TCP listener is required".to_owned(),
+        });
+    }
+    let mut bound_addrs = Vec::with_capacity(listeners.len());
+    for listener in &listeners {
+        let local_addr = listener.local_addr().map_err(|err| WebError::Tls {
+            what: "reading local listener address",
+            source: Box::new(err),
+        })?;
+        info!(%local_addr, "hopak-web HTTPS/mTLS admin server listening");
+        bound_addrs.push(local_addr);
+    }
 
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
-    let mut tasks = JoinSet::new();
-    tokio::pin!(shutdown);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut accept_tasks = JoinSet::new();
+    for listener in listeners {
+        let acceptor = acceptor.clone();
+        let router = router.clone();
+        let permits = Arc::clone(&permits);
+        let rx = stop_rx.clone();
+        accept_tasks.spawn(async move {
+            accept_loop(listener, acceptor, router, permits, rx).await;
+        });
+    }
 
+    shutdown.await;
+    info!(addrs = ?bound_addrs, "hopak-web shutting down");
+    let _sent = stop_tx.send(true);
+    let drain = async { while accept_tasks.join_next().await.is_some() {} };
+    let _timeout = tokio::time::timeout(Duration::from_secs(4), drain).await;
+    accept_tasks.abort_all();
+    Ok(())
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    router: Router,
+    permits: Arc<Semaphore>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut tasks = JoinSet::new();
     loop {
-        // CANCELLATION SAFETY: `shutdown` is pinned across iterations; `JoinSet::join_next` and
-        // `TcpListener::accept` are both documented cancel-safe in Tokio and drop no accepted
-        // socket or completed task when another branch wins.
+        // CANCELLATION SAFETY: `stop_rx.changed()`, `JoinSet::join_next`, and
+        // `TcpListener::accept` are all cancel-safe in Tokio.
         tokio::select! {
-            () = &mut shutdown => {
-                info!(%local_addr, "hopak-web shutting down");
-                break;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
             }
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(err) = done {
@@ -245,12 +500,9 @@ pub async fn serve_https(
             }
         }
     }
-
-    // Give active in-flight HTTP requests a brief window to finish cleanly.
     let drain = async { while tasks.join_next().await.is_some() {} };
     let _timeout = tokio::time::timeout(Duration::from_secs(3), drain).await;
     tasks.abort_all();
-    Ok(())
 }
 
 async fn handle_connection(

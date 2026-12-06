@@ -62,7 +62,10 @@ const CA_LIFETIME_SECS: u64 = 10 * 365 * 86_400;
 pub const SERVER_ROTATION_SECS: u64 = 90 * 86_400;
 
 /// Server TLS certificate mandatory hard expiration lifetime (360 days in seconds).
-const SERVER_LIFETIME_SECS: u64 = 360 * 86_400;
+pub const SERVER_LIFETIME_SECS: u64 = 360 * 86_400;
+
+/// Auto-renewal lead window before server TLS certificate expiry (30 days in seconds).
+pub const SERVER_RENEW_BEFORE_EXPIRY_SECS: u64 = 30 * 86_400;
 
 /// Minimum client admin certificate lifetime (1 day).
 pub const MIN_CLIENT_CERT_DAYS: u32 = 1;
@@ -697,9 +700,11 @@ pub fn encode_pem(label: &str, der: &[u8]) -> String {
 pub fn render_qr_svg(text: &str) -> Result<String, WebError> {
     use std::fmt::Write as _;
 
-    let code = QrCode::new(text.as_bytes()).map_err(|_err| WebError::InvalidInput {
-        message: "payload is too large for a QR code".to_owned(),
-    })?;
+    let code = QrCode::new(text.as_bytes())
+        .or_else(|_err| QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::L))
+        .map_err(|_err| WebError::InvalidInput {
+            message: "payload is too large for a QR code".to_owned(),
+        })?;
     let width = code.width();
     let quiet = 4_usize;
     let total = width.saturating_add(quiet.saturating_mul(2));

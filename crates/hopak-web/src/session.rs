@@ -1,10 +1,13 @@
-//! In-memory web sessions, CSRF protection, login brute-force rate limiting, and the zeroized
-//! [`AuthorityVault`] for session-cached authority key unlocking.
+//! In-memory web sessions, CSRF protection, login and authority-unlock brute-force rate limiting,
+//! and the zeroized principal-scoped [`AuthorityVault`] for session-cached authority key unlocking.
 //!
 //! All locks are `std::sync::Mutex` guarding plain in-memory state and are never held across
 //! `.await` points.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -15,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::backend::AuthorityStatus;
 use crate::error::{BackendError, WebError};
-use crate::perms::PermissionSet;
+use crate::perms::{PermissionSet, VaultScope};
 
 /// Default web login session idle timeout (30 minutes).
 pub const DEFAULT_SESSION_IDLE: Duration = Duration::from_mins(30);
@@ -23,13 +26,21 @@ pub const DEFAULT_SESSION_IDLE: Duration = Duration::from_mins(30);
 /// Maximum lifetime of a single web login session regardless of activity (8 hours).
 pub const DEFAULT_SESSION_MAX_AGE: Duration = Duration::from_hours(8);
 
-/// Default idle timeout before the cached authority key is wiped from memory (15 minutes).
+/// Default idle timeout before a cached authority key is wiped from memory (15 minutes).
 pub const DEFAULT_AUTHORITY_IDLE: Duration = Duration::from_mins(15);
+
+/// Maximum concurrent Argon2id derivations allowed across `/auth/login` and `/authority/unlock`
+/// (2 permits prevents OOM under `2 GiB` RFC 9106 authority unseal or `64 MiB` login bursts).
+pub const MAX_CONCURRENT_ARGON2: usize = 2;
 
 /// Maximum concurrent active web sessions held in memory (prevents memory exhaustion).
 const MAX_SESSIONS: usize = 64;
 
-/// Maximum tracked rate-limit buckets (prevents memory exhaustion under source-IP spraying).
+/// Maximum concurrent principal-scoped unlocked authority keys held in memory.
+const MAX_VAULT_ENTRIES: usize = 16;
+
+/// Maximum tracked rate-limit buckets per dimension (prevents memory exhaustion under IP/user
+/// spraying while keeping eviction O(N) over a tiny map).
 const MAX_RATE_BUCKETS: usize = 512;
 
 /// Maximum failed login attempts within [`RATE_WINDOW`] before lockout.
@@ -38,9 +49,22 @@ const MAX_LOGIN_FAILURES: u32 = 5;
 /// Sliding window for login failure counting and lockout duration (60 seconds).
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
+/// Base exponential backoff for failed `/authority/unlock` attempts (2 seconds, doubling up to
+/// [`VAULT_BACKOFF_MAX`]).
+const VAULT_BACKOFF_BASE_SECS: u64 = 2;
+
+/// Maximum exponential backoff delay for repeated failed `/authority/unlock` attempts (5 minutes).
+const VAULT_BACKOFF_MAX_SECS: u64 = 300;
+
+/// Quiet window after which failed `/authority/unlock` streak resets (15 minutes).
+const VAULT_BACKOFF_RESET_WINDOW: Duration = Duration::from_mins(15);
+
 /// Active browser session record.
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
+    /// Non-secret opaque session identifier (distinct from the bearer cookie) used to scope
+    /// per-session [`AuthorityVault`] entries.
+    pub session_id: String,
     /// Authenticated username.
     pub username: String,
     /// Permissions granted to this user.
@@ -69,14 +93,16 @@ impl SessionManager {
         }
     }
 
-    /// Issues a fresh random session ID and CSRF token for `username`.
+    /// Issues a fresh random session cookie token, opaque session ID, and CSRF token for
+    /// `username`.
     pub fn create(
         &self,
         username: String,
         permissions: PermissionSet,
         now: Instant,
-    ) -> Result<(Zeroizing<String>, String), WebError> {
-        let session_id = random_token()?;
+    ) -> Result<(Zeroizing<String>, SessionInfo), WebError> {
+        let cookie_token = random_token()?;
+        let session_id = random_session_id()?;
         let csrf_token = random_token()?.to_string();
         let mut guard = self.sessions.lock().map_err(|_err| WebError::Crypto {
             what: "locking session store",
@@ -90,17 +116,16 @@ impl SessionManager {
         {
             guard.remove(&oldest_key);
         }
-        guard.insert(
-            session_id.to_string(),
-            SessionInfo {
-                username,
-                permissions,
-                csrf_token: csrf_token.clone(),
-                created_at: now,
-                last_seen: now,
-            },
-        );
-        Ok((session_id, csrf_token))
+        let info = SessionInfo {
+            session_id,
+            username,
+            permissions,
+            csrf_token,
+            created_at: now,
+            last_seen: now,
+        };
+        guard.insert(cookie_token.to_string(), info.clone());
+        Ok((cookie_token, info))
     }
 
     /// Validates a session cookie token, refreshes `last_seen`, and returns the session info.
@@ -116,18 +141,25 @@ impl SessionManager {
         Some(session.clone())
     }
 
-    /// Updates cached permissions or revokes sessions for a user after admin modification.
-    pub fn invalidate_user(&self, username: &str) {
-        if let Ok(mut guard) = self.sessions.lock() {
-            guard.retain(|_, info| info.username != username);
-        }
+    /// Revokes all sessions for `username` after admin modification and returns their opaque
+    /// `session_id`s so callers can lock any associated [`AuthorityVault`] entries.
+    pub fn invalidate_user(&self, username: &str) -> Vec<String> {
+        let Ok(mut guard) = self.sessions.lock() else {
+            return Vec::new();
+        };
+        let removed_ids: Vec<String> = guard
+            .values()
+            .filter(|info| info.username == username)
+            .map(|info| info.session_id.clone())
+            .collect();
+        guard.retain(|_, info| info.username != username);
+        removed_ids
     }
 
-    /// Removes one session on logout.
-    pub fn revoke(&self, token: &str) {
-        if let Ok(mut guard) = self.sessions.lock() {
-            guard.remove(token);
-        }
+    /// Removes one session on logout and returns its opaque `session_id` if present.
+    pub fn revoke(&self, token: &str) -> Option<String> {
+        let mut guard = self.sessions.lock().ok()?;
+        guard.remove(token).map(|info| info.session_id)
     }
 
     fn is_expired(&self, info: &SessionInfo, now: Instant) -> bool {
@@ -146,83 +178,312 @@ impl Default for SessionManager {
     }
 }
 
+/// Normalized source-IP bucket key: exact `/32` for IPv4 (including IPv4-mapped IPv6) and `/64`
+/// prefix for IPv6 so attackers cannot rotate interface IDs within a single `/64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpRateKey {
+    /// IPv4 `/32` address.
+    V4(Ipv4Addr),
+    /// IPv6 `/64` network prefix (lower 64 bits masked to zero).
+    V6Prefix64([u16; 4]),
+    /// Fallback when no TCP peer address is present (e.g., direct router unit tests).
+    Local,
+}
+
+impl IpRateKey {
+    /// Canonicalizes an optional peer [`IpAddr`] into a rate-limit bucket key.
+    pub const fn from_ip(ip: Option<IpAddr>) -> Self {
+        match ip {
+            None => Self::Local,
+            Some(IpAddr::V4(v4)) => Self::V4(v4),
+            Some(IpAddr::V6(v6)) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    Self::V4(mapped)
+                } else {
+                    let segs = v6.segments();
+                    Self::V6Prefix64([segs[0], segs[1], segs[2], segs[3]])
+                }
+            }
+        }
+    }
+
+    /// Reconstructs the masked [`Ipv6Addr`] for display/diagnostics when needed.
+    #[cfg(test)]
+    pub const fn as_v6_prefix(self) -> Option<Ipv6Addr> {
+        match self {
+            Self::V6Prefix64([a, b, c, d]) => Some(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0)),
+            Self::V4(_) | Self::Local => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FailureBucket {
     failures: u32,
     window_start: Instant,
+    last_failure: Instant,
     locked_until: Option<Instant>,
 }
 
 /// Sliding-window rate limiter protecting `/api/v1/auth/login` against password brute-forcing.
+///
+/// Tracks two independent bounded maps:
+/// 1. Source IP (`/32` IPv4, `/64` IPv6) — prevents spraying usernames from one host.
+/// 2. Per-username — prevents distributed brute-forcing against a single account.
+///
+/// Both maps evict the oldest/LRU unlocked entry when full (never lexicographic `keys().next()`),
+/// so an attacker cannot purge an actively locked bucket by sending lexicographically larger keys.
 #[derive(Debug, Default)]
 pub struct LoginRateLimiter {
-    buckets: Mutex<BTreeMap<String, FailureBucket>>,
+    state: Mutex<LoginRateState>,
+}
+
+#[derive(Debug, Default)]
+struct LoginRateState {
+    ip_buckets: BTreeMap<IpRateKey, FailureBucket>,
+    user_buckets: BTreeMap<String, FailureBucket>,
 }
 
 impl LoginRateLimiter {
-    /// Creates an empty rate limiter.
+    /// Creates an empty login rate limiter.
     pub const fn new() -> Self {
         Self {
-            buckets: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(LoginRateState {
+                ip_buckets: BTreeMap::new(),
+                user_buckets: BTreeMap::new(),
+            }),
         }
     }
 
-    /// Checks whether `key` is currently locked out.
-    pub fn check(&self, key: &str, now: Instant) -> Result<(), WebError> {
-        let Ok(mut guard) = self.buckets.lock() else {
+    /// Checks whether either the normalized source IP or the target username is currently locked
+    /// out.
+    pub fn check_login(
+        &self,
+        remote_ip: Option<IpAddr>,
+        username: &str,
+        now: Instant,
+    ) -> Result<(), WebError> {
+        let Ok(mut guard) = self.state.lock() else {
             return Ok(());
         };
-        if let Some(bucket) = guard.get(key)
-            && let Some(until) = bucket.locked_until
-        {
-            if until > now {
-                let remaining = until.saturating_duration_since(now).as_secs().max(1);
-                return Err(WebError::RateLimited {
-                    retry_after_secs: remaining,
-                });
-            }
-            guard.remove(key);
+        let ip_key = IpRateKey::from_ip(remote_ip);
+        check_bucket(&mut guard.ip_buckets, &ip_key, now)?;
+        let user_key = normalize_user_key(username);
+        if !user_key.is_empty() {
+            check_bucket(&mut guard.user_buckets, &user_key, now)?;
         }
         Ok(())
     }
 
-    /// Records a failed login attempt for `key`.
-    pub fn record_failure(&self, key: &str, now: Instant) {
-        let Ok(mut guard) = self.buckets.lock() else {
+    /// Records a failed login attempt for both the source IP bucket and the per-username bucket.
+    pub fn record_login_failure(&self, remote_ip: Option<IpAddr>, username: &str, now: Instant) {
+        let Ok(mut guard) = self.state.lock() else {
             return;
         };
-        if guard.len() >= MAX_RATE_BUCKETS {
-            guard.retain(|_, b| {
-                b.locked_until.is_some_and(|u| u > now)
-                    || now.saturating_duration_since(b.window_start) < RATE_WINDOW
-            });
-            if guard.len() >= MAX_RATE_BUCKETS
-                && let Some(first) = guard.keys().next().cloned()
-            {
-                guard.remove(&first);
-            }
-        }
-        let entry = guard.entry(key.to_owned()).or_insert(FailureBucket {
-            failures: 0,
-            window_start: now,
-            locked_until: None,
-        });
-        if now.saturating_duration_since(entry.window_start) >= RATE_WINDOW {
-            entry.failures = 0;
-            entry.window_start = now;
-            entry.locked_until = None;
-        }
-        entry.failures = entry.failures.saturating_add(1);
-        if entry.failures >= MAX_LOGIN_FAILURES {
-            entry.locked_until = Some(now + RATE_WINDOW);
+        let ip_key = IpRateKey::from_ip(remote_ip);
+        record_bucket_failure(&mut guard.ip_buckets, ip_key, now);
+        let user_key = normalize_user_key(username);
+        if !user_key.is_empty() {
+            record_bucket_failure(&mut guard.user_buckets, user_key, now);
         }
     }
 
-    /// Clears failure history after a successful login.
-    pub fn record_success(&self, key: &str) {
-        if let Ok(mut guard) = self.buckets.lock() {
-            guard.remove(key);
+    /// Clears failure history for the source IP and username after a successful authentication.
+    pub fn record_login_success(&self, remote_ip: Option<IpAddr>, username: &str) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        let ip_key = IpRateKey::from_ip(remote_ip);
+        guard.ip_buckets.remove(&ip_key);
+        let user_key = normalize_user_key(username);
+        if !user_key.is_empty() {
+            guard.user_buckets.remove(&user_key);
         }
+    }
+}
+
+fn normalize_user_key(username: &str) -> String {
+    username.trim().to_ascii_lowercase()
+}
+
+fn check_bucket<K: Ord>(map: &mut BTreeMap<K, FailureBucket>, key: &K, now: Instant) -> Result<(), WebError> {
+    if let Some(bucket) = map.get(key)
+        && let Some(until) = bucket.locked_until
+    {
+        if until > now {
+            let remaining = until.saturating_duration_since(now).as_secs().max(1);
+            return Err(WebError::RateLimited {
+                retry_after_secs: remaining,
+            });
+        }
+        map.remove(key);
+    }
+    Ok(())
+}
+
+fn record_bucket_failure<K: Ord + Clone>(map: &mut BTreeMap<K, FailureBucket>, key: K, now: Instant) {
+    if !map.contains_key(&key) && map.len() >= MAX_RATE_BUCKETS {
+        evict_lru_bucket(map, now);
+    }
+    let entry = map.entry(key).or_insert(FailureBucket {
+        failures: 0,
+        window_start: now,
+        last_failure: now,
+        locked_until: None,
+    });
+    if now.saturating_duration_since(entry.window_start) >= RATE_WINDOW {
+        entry.failures = 0;
+        entry.window_start = now;
+        entry.locked_until = None;
+    }
+    entry.last_failure = now;
+    entry.failures = entry.failures.saturating_add(1);
+    if entry.failures >= MAX_LOGIN_FAILURES {
+        entry.locked_until = Some(now + RATE_WINDOW);
+    }
+}
+
+/// Evicts expired buckets first, then the oldest-used unlocked bucket, and only if every bucket is
+/// actively locked, the bucket whose lockout expires soonest. Never evicts lexicographically.
+fn evict_lru_bucket<K: Ord + Clone>(map: &mut BTreeMap<K, FailureBucket>, now: Instant) {
+    map.retain(|_, b| {
+        b.locked_until.is_some_and(|u| u > now) || now.saturating_duration_since(b.window_start) < RATE_WINDOW
+    });
+    if map.len() < MAX_RATE_BUCKETS {
+        return;
+    }
+    // Prefer evicting the oldest-used unlocked bucket so an attacker cannot clear active lockouts.
+    let victim = map
+        .iter()
+        .filter(|(_, b)| b.locked_until.is_none_or(|u| u <= now))
+        .min_by_key(|(_, b)| (b.last_failure, b.window_start))
+        .map(|(k, _)| k.clone())
+        .or_else(|| {
+            map.iter()
+                .min_by_key(|(_, b)| (b.locked_until, b.last_failure))
+                .map(|(k, _)| k.clone())
+        });
+    if let Some(k) = victim {
+        map.remove(&k);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BackoffBucket {
+    consecutive_failures: u32,
+    last_failure: Instant,
+    blocked_until: Instant,
+}
+
+/// Exponential-backoff rate limiter guarding `/api/v1/authority/unlock` both per-principal and
+/// globally against online authority passphrase guessing.
+#[derive(Debug, Default)]
+pub struct VaultUnlockRateLimiter {
+    state: Mutex<VaultRateState>,
+}
+
+#[derive(Debug, Default)]
+struct VaultRateState {
+    per_principal: BTreeMap<String, BackoffBucket>,
+    global: Option<BackoffBucket>,
+}
+
+impl VaultUnlockRateLimiter {
+    /// Creates an empty authority-unlock rate limiter.
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(VaultRateState {
+                per_principal: BTreeMap::new(),
+                global: None,
+            }),
+        }
+    }
+
+    /// Checks whether `actor` (or global unlock backoff) must wait before attempting Argon2id unseal.
+    pub fn check(&self, actor: &str, now: Instant) -> Result<(), WebError> {
+        let Ok(mut guard) = self.state.lock() else {
+            return Ok(());
+        };
+        if let Some(global) = guard.global
+            && global.blocked_until > now
+        {
+            let remaining = global
+                .blocked_until
+                .saturating_duration_since(now)
+                .as_secs()
+                .max(1);
+            return Err(WebError::RateLimited {
+                retry_after_secs: remaining,
+            });
+        }
+        if let Some(bucket) = guard.per_principal.get(actor) {
+            if bucket.blocked_until > now {
+                let remaining = bucket
+                    .blocked_until
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .max(1);
+                return Err(WebError::RateLimited {
+                    retry_after_secs: remaining,
+                });
+            }
+            if now.saturating_duration_since(bucket.last_failure) >= VAULT_BACKOFF_RESET_WINDOW {
+                guard.per_principal.remove(actor);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a failed authority passphrase attempt, applying exponential backoff to both `actor`
+    /// and the global bucket.
+    pub fn record_failure(&self, actor: &str, now: Instant) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if !guard.per_principal.contains_key(actor) && guard.per_principal.len() >= MAX_RATE_BUCKETS {
+            guard
+                .per_principal
+                .retain(|_, b| now.saturating_duration_since(b.last_failure) < VAULT_BACKOFF_RESET_WINDOW);
+            if guard.per_principal.len() >= MAX_RATE_BUCKETS
+                && let Some(oldest) = guard
+                    .per_principal
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_failure)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.per_principal.remove(&oldest);
+            }
+        }
+        let next_actor = advance_backoff(guard.per_principal.get(actor).copied(), now);
+        guard.per_principal.insert(actor.to_owned(), next_actor);
+        let next_global = advance_backoff(guard.global, now);
+        guard.global = Some(next_global);
+    }
+
+    /// Clears backoff state after a valid authority passphrase succeeds.
+    pub fn record_success(&self, actor: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.per_principal.remove(actor);
+            guard.global = None;
+        }
+    }
+}
+
+fn advance_backoff(prev: Option<BackoffBucket>, now: Instant) -> BackoffBucket {
+    let failures = match prev {
+        Some(b) if now.saturating_duration_since(b.last_failure) < VAULT_BACKOFF_RESET_WINDOW => {
+            b.consecutive_failures.saturating_add(1)
+        }
+        _ => 1,
+    };
+    let shift = failures.saturating_sub(1).min(16);
+    let delay_secs = VAULT_BACKOFF_BASE_SECS
+        .saturating_mul(1_u64.checked_shl(shift).unwrap_or(u64::MAX))
+        .min(VAULT_BACKOFF_MAX_SECS);
+    BackoffBucket {
+        consecutive_failures: failures,
+        last_failure: now,
+        blocked_until: now + Duration::from_secs(delay_secs),
     }
 }
 
@@ -231,14 +492,16 @@ struct UnlockedAuthority {
     last_used: Instant,
 }
 
-/// Zeroized in-memory cache for the unsealed Hopak authority signing key.
+/// Zeroized in-memory cache for unsealed Hopak authority signing keys, strictly scoped to the
+/// unlocking [`VaultScope`] (browser session or mTLS client certificate).
 ///
-/// The authority key is loaded only when an authenticated administrator unlocks it with its
-/// passphrase and is automatically wiped from memory after `idle_timeout` of inactivity or on
-/// explicit lock / server drop (`AuthoritySecretKey` implements `ZeroizeOnDrop`).
+/// An authority key unlocked by one session or mTLS certificate is never shared with any other
+/// session or certificate, and is automatically wiped from memory after `idle_timeout` of
+/// inactivity or on explicit lock / logout / revocation / server drop (`AuthoritySecretKey`
+/// implements `ZeroizeOnDrop`).
 pub struct AuthorityVault {
     idle_timeout: Duration,
-    state: Mutex<Option<UnlockedAuthority>>,
+    entries: Mutex<BTreeMap<VaultScope, UnlockedAuthority>>,
 }
 
 impl std::fmt::Debug for AuthorityVault {
@@ -254,15 +517,25 @@ impl AuthorityVault {
     pub const fn new(idle_timeout: Duration) -> Self {
         Self {
             idle_timeout,
-            state: Mutex::new(None),
+            entries: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Installs an unsealed authority key into the vault, refreshing the idle timer.
-    pub fn unlock(&self, key: AuthoritySecretKey, now: Instant) -> AuthorityStatus {
+    /// Installs an unsealed authority key bound exclusively to `scope`, refreshing its idle timer.
+    pub fn unlock(&self, scope: &VaultScope, key: AuthoritySecretKey, now: Instant) -> AuthorityStatus {
         let fingerprint = short_key_id(&key);
-        if let Ok(mut guard) = self.state.lock() {
-            *guard = Some(UnlockedAuthority { key, last_used: now });
+        if let Ok(mut guard) = self.entries.lock() {
+            self.prune_expired_locked(&mut guard, now);
+            if !guard.contains_key(scope)
+                && guard.len() >= MAX_VAULT_ENTRIES
+                && let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+            guard.insert(scope.clone(), UnlockedAuthority { key, last_used: now });
         }
         AuthorityStatus {
             unlocked: true,
@@ -272,10 +545,11 @@ impl AuthorityVault {
         }
     }
 
-    /// Immediately locks the vault, dropping and zeroizing any cached authority key.
-    pub fn lock(&self, pub_fingerprint: Option<String>) -> AuthorityStatus {
-        if let Ok(mut guard) = self.state.lock() {
-            *guard = None;
+    /// Immediately locks `scope`'s entry, dropping and zeroizing its cached authority key without
+    /// affecting unrelated principals.
+    pub fn lock(&self, scope: &VaultScope, pub_fingerprint: Option<String>) -> AuthorityStatus {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(scope);
         }
         AuthorityStatus {
             unlocked: false,
@@ -285,9 +559,14 @@ impl AuthorityVault {
         }
     }
 
-    /// Reports current lock status, automatically wiping an expired key.
-    pub fn status(&self, pub_fingerprint: Option<String>, now: Instant) -> AuthorityStatus {
-        let Ok(mut guard) = self.state.lock() else {
+    /// Reports current lock status for `scope`, automatically wiping any expired entry.
+    pub fn status(
+        &self,
+        scope: &VaultScope,
+        pub_fingerprint: Option<String>,
+        now: Instant,
+    ) -> AuthorityStatus {
+        let Ok(mut guard) = self.entries.lock() else {
             return AuthorityStatus {
                 unlocked: false,
                 remaining_secs: 0,
@@ -295,10 +574,10 @@ impl AuthorityVault {
                 key_fingerprint: pub_fingerprint,
             };
         };
-        if let Some(entry) = guard.as_ref() {
+        if let Some(entry) = guard.get(scope) {
             let elapsed = now.saturating_duration_since(entry.last_used);
             if elapsed >= self.idle_timeout {
-                *guard = None;
+                guard.remove(scope);
             } else {
                 let remaining = self.idle_timeout.saturating_sub(elapsed).as_secs();
                 let fp = short_key_id(&entry.key);
@@ -318,25 +597,31 @@ impl AuthorityVault {
         }
     }
 
-    /// Borrows the cached authority key synchronously for a signing operation, refreshing the idle
-    /// timer. Returns [`BackendError::AuthorityLocked`] if locked or expired.
+    /// Borrows `scope`'s cached authority key synchronously for a signing operation, refreshing
+    /// its idle timer. Returns [`BackendError::AuthorityLocked`] if locked, expired, or unlocked
+    /// only by a different principal.
     pub fn with_key<R>(
         &self,
+        scope: &VaultScope,
         now: Instant,
         op: impl FnOnce(&AuthoritySecretKey) -> R,
     ) -> Result<R, BackendError> {
-        let mut guard = self.state.lock().map_err(|_err| BackendError::Internal {
+        let mut guard = self.entries.lock().map_err(|_err| BackendError::Internal {
             message: "authority vault lock poisoned".to_owned(),
         })?;
-        let Some(entry) = guard.as_mut() else {
+        let Some(entry) = guard.get_mut(scope) else {
             return Err(BackendError::AuthorityLocked);
         };
         if now.saturating_duration_since(entry.last_used) >= self.idle_timeout {
-            *guard = None;
+            guard.remove(scope);
             return Err(BackendError::AuthorityLocked);
         }
         entry.last_used = now;
         Ok(op(&entry.key))
+    }
+
+    fn prune_expired_locked(&self, map: &mut BTreeMap<VaultScope, UnlockedAuthority>, now: Instant) {
+        map.retain(|_, entry| now.saturating_duration_since(entry.last_used) < self.idle_timeout);
     }
 }
 
@@ -358,6 +643,19 @@ fn random_token() -> Result<Zeroizing<String>, WebError> {
     Ok(Zeroizing::new(B64_URL.encode(bytes.as_slice())))
 }
 
+fn random_session_id() -> Result<String, WebError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_err| WebError::Crypto {
+        what: "generating opaque session identifier",
+    })?;
+    let mut out = String::from("sess-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _infallible = write!(out, "{byte:02X}");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,59 +664,148 @@ mod tests {
     fn session_expires_after_idle_or_logout() {
         let mgr = SessionManager::new(Duration::from_secs(60), Duration::from_secs(300));
         let t0 = Instant::now();
-        let (sid, csrf) = mgr.create("admin".to_owned(), PermissionSet::FULL, t0).unwrap();
-        assert_ne!(csrf, "");
+        let (cookie, info) = mgr.create("admin".to_owned(), PermissionSet::FULL, t0).unwrap();
+        assert_ne!(info.csrf_token, "");
+        assert!(info.session_id.starts_with("sess-"));
+        assert_ne!(info.session_id, cookie.as_str());
 
-        let valid = mgr.validate(&sid, t0 + Duration::from_secs(30)).unwrap();
+        let valid = mgr.validate(&cookie, t0 + Duration::from_secs(30)).unwrap();
         assert_eq!(valid.username, "admin");
+        assert_eq!(valid.session_id, info.session_id);
 
         // Expired after idle window past last_seen (t0 + 30 + 60 = t0 + 90).
-        assert!(mgr.validate(&sid, t0 + Duration::from_secs(91)).is_none());
+        assert!(mgr.validate(&cookie, t0 + Duration::from_secs(91)).is_none());
     }
 
     #[test]
-    fn rate_limiter_locks_after_five_failures() {
+    fn rate_limiter_locks_by_ip_and_ipv6_slash64_and_resists_lexicographic_eviction() {
         let rl = LoginRateLimiter::new();
         let t0 = Instant::now();
+        let victim_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+
+        // 5 failures for admin lock both the IP and the username.
         for _ in 0..4 {
-            rl.record_failure("192.0.2.5:admin", t0);
-            rl.check("192.0.2.5:admin", t0).unwrap();
+            rl.record_login_failure(Some(victim_ip), "admin", t0);
+            rl.check_login(Some(victim_ip), "admin", t0).unwrap();
         }
-        rl.record_failure("192.0.2.5:admin", t0);
+        rl.record_login_failure(Some(victim_ip), "admin", t0);
         assert!(matches!(
-            rl.check("192.0.2.5:admin", t0),
+            rl.check_login(Some(victim_ip), "admin", t0),
             Err(WebError::RateLimited { .. })
         ));
+        // Switching username from the same IP is still locked by source IP.
+        assert!(matches!(
+            rl.check_login(Some(victim_ip), "other-user", t0),
+            Err(WebError::RateLimited { .. })
+        ));
+
+        // Spraying 600 lexicographically larger usernames from other IPs MUST NOT evict the
+        // actively locked `"admin"` username bucket!
+        for i in 0..600_u32 {
+            let spray_ip = IpAddr::V4(Ipv4Addr::new(198, 51, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8));
+            let uname = format!("zzzz{i:04}");
+            rl.record_login_failure(Some(spray_ip), &uname, t0 + Duration::from_millis(1));
+        }
+        let fresh_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77));
+        assert!(
+            matches!(
+                rl.check_login(Some(fresh_ip), "admin", t0 + Duration::from_secs(1)),
+                Err(WebError::RateLimited { .. })
+            ),
+            "spraying 600 usernames must not evict locked admin bucket"
+        );
+
+        // IPv6 /64 normalization: two hosts in the same /64 share one IP bucket.
+        let v6_a = IpAddr::V6("2001:db8:abcd:1::1".parse::<Ipv6Addr>().unwrap());
+        let v6_b = IpAddr::V6("2001:db8:abcd:1::beef".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(IpRateKey::from_ip(Some(v6_a)), IpRateKey::from_ip(Some(v6_b)));
+        assert_eq!(
+            IpRateKey::from_ip(Some(v6_a)).as_v6_prefix(),
+            Some("2001:db8:abcd:1::".parse::<Ipv6Addr>().unwrap())
+        );
+        for i in 0..5_u32 {
+            rl.record_login_failure(Some(v6_a), &format!("u{i}"), t0);
+        }
+        assert!(matches!(
+            rl.check_login(Some(v6_b), "completely-new", t0),
+            Err(WebError::RateLimited { .. })
+        ));
+
         // Unlocks after RATE_WINDOW.
-        rl.check("192.0.2.5:admin", t0 + RATE_WINDOW + Duration::from_secs(1))
-            .unwrap();
+        rl.check_login(
+            Some(victim_ip),
+            "admin",
+            t0 + RATE_WINDOW + Duration::from_secs(1),
+        )
+        .unwrap();
     }
 
     #[test]
-    fn authority_vault_auto_locks_after_idle_timeout() {
+    fn authority_vault_isolates_principals_and_auto_locks_after_idle_timeout() {
         let vault = AuthorityVault::new(Duration::from_secs(120));
         let t0 = Instant::now();
-        assert!(!vault.status(None, t0).unlocked);
+        let owner = VaultScope::Session("sess-OWNER".to_owned());
+        let delegated = VaultScope::ClientCert("adm-DELEGATED".to_owned());
+
+        assert!(!vault.status(&owner, None, t0).unlocked);
         assert!(matches!(
-            vault.with_key(t0, |_| ()),
+            vault.with_key(&owner, t0, |_| ()),
             Err(BackendError::AuthorityLocked)
         ));
 
         let key = AuthoritySecretKey::from_bytes(&[7_u8; 32]);
-        let st = vault.unlock(key, t0);
+        let st = vault.unlock(&owner, key, t0);
         assert!(st.unlocked);
         assert_eq!(st.remaining_secs, 120);
 
+        // A different principal MUST NOT see or borrow the owner's unlocked key!
+        assert!(!vault.status(&delegated, None, t0).unlocked);
+        assert!(matches!(
+            vault.with_key(&delegated, t0, |_| ()),
+            Err(BackendError::AuthorityLocked)
+        ));
+        // Locking delegated scope MUST NOT lock owner's key.
+        let _ = vault.lock(&delegated, None);
         let id = vault
-            .with_key(t0 + Duration::from_secs(60), |k| k.public_key().key_id())
+            .with_key(&owner, t0 + Duration::from_secs(60), |k| k.public_key().key_id())
             .unwrap();
         assert_ne!(id.to_string(), "");
 
         // 121s after last_used (t0 + 60) -> auto-locked and wiped.
-        assert!(!vault.status(None, t0 + Duration::from_secs(181)).unlocked);
+        assert!(!vault.status(&owner, None, t0 + Duration::from_secs(181)).unlocked);
         assert!(matches!(
-            vault.with_key(t0 + Duration::from_secs(181), |_| ()),
+            vault.with_key(&owner, t0 + Duration::from_secs(181), |_| ()),
             Err(BackendError::AuthorityLocked)
         ));
+    }
+
+    #[test]
+    fn vault_unlock_rate_limiter_applies_exponential_backoff() {
+        let rl = VaultUnlockRateLimiter::new();
+        let t0 = Instant::now();
+
+        rl.check("web:admin", t0).unwrap();
+        rl.record_failure("web:admin", t0);
+        // 1st failure -> 2s backoff.
+        assert!(matches!(
+            rl.check("web:admin", t0 + Duration::from_secs(1)),
+            Err(WebError::RateLimited { .. })
+        ));
+        rl.check("web:admin", t0 + Duration::from_secs(2)).unwrap();
+
+        // 2nd failure -> 4s backoff.
+        rl.record_failure("web:admin", t0 + Duration::from_secs(2));
+        assert!(matches!(
+            rl.check("web:admin", t0 + Duration::from_secs(5)),
+            Err(WebError::RateLimited { .. })
+        ));
+        // Global backoff also blocks a second actor during the backoff window.
+        assert!(matches!(
+            rl.check("cert:other", t0 + Duration::from_secs(5)),
+            Err(WebError::RateLimited { .. })
+        ));
+
+        rl.record_success("web:admin");
+        rl.check("web:admin", t0 + Duration::from_secs(5)).unwrap();
     }
 }

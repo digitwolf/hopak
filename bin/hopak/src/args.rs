@@ -1582,9 +1582,15 @@ pub struct WebServeArgs {
     /// Directory storing `web.db` (mode `0700`).
     #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
     pub web_dir: PathBuf,
-    /// Address and port to bind the HTTPS/mTLS server on.
-    #[arg(long, value_name = "ADDR:PORT", default_value = "0.0.0.0:8443")]
+    /// Address and port to bind the HTTPS/mTLS server on (defaults to loopback `127.0.0.1:8443`).
+    #[arg(long, value_name = "ADDR:PORT", default_value = "127.0.0.1:8443")]
     pub listen: SocketAddr,
+    /// Also bind the node's Hopak mesh IPv4 address (on the same port) when discovered from `hopakd`.
+    #[arg(long)]
+    pub listen_mesh: bool,
+    /// Explicitly allow binding an unspecified address (`0.0.0.0` / `::`) exposed on all interfaces.
+    #[arg(long)]
+    pub unsafe_expose_wan: bool,
     /// Explicit Hub Admin URL embedded into newly issued iOS admin bundles (`https://...`).
     #[arg(long, value_name = "URL")]
     pub hub_url: Option<String>,
@@ -2748,5 +2754,32 @@ mod tests {
             cli.command,
             Command::Update(UpdateCommand::Keygen(UpdateKeygenArgs { .. }))
         ));
+    }
+
+    #[test]
+    fn web_serve_defaults_to_loopback_and_supports_mesh_and_wan_opt_in() {
+        let cli = parse(&["web", "serve"]).unwrap();
+        let Command::Web(WebCommand::Serve(serve)) = cli.command else {
+            panic!("web serve");
+        };
+        assert_eq!(serve.listen, SocketAddr::from(([127, 0, 0, 1], 8443)));
+        assert!(!serve.listen_mesh);
+        assert!(!serve.unsafe_expose_wan);
+
+        let cli = parse(&[
+            "web",
+            "serve",
+            "--listen",
+            "0.0.0.0:8443",
+            "--listen-mesh",
+            "--unsafe-expose-wan",
+        ])
+        .unwrap();
+        let Command::Web(WebCommand::Serve(serve)) = cli.command else {
+            panic!("web serve flags");
+        };
+        assert!(serve.listen.ip().is_unspecified());
+        assert!(serve.listen_mesh);
+        assert!(serve.unsafe_expose_wan);
     }
 }

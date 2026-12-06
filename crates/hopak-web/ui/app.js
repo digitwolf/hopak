@@ -47,8 +47,11 @@
     if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
-    if (method !== "GET" && method !== "HEAD" && state.csrf) {
-      headers["X-Hopak-Csrf"] = state.csrf;
+    if (method !== "GET" && method !== "HEAD") {
+      headers["X-Hopak-Request"] = "1";
+      if (state.csrf) {
+        headers["X-Hopak-Csrf"] = state.csrf;
+      }
     }
     const resp = await fetch(path, {
       method,
@@ -326,10 +329,14 @@
                 <tr>
                   <td><strong>${esc(name)}</strong></td>
                   <td><span class="pill ${red ? "warn" : "neutral"}">${red ? "Redemption Ready" : "Waiting for Join"}</span></td>
-                  <td class="mono">${esc(red ? red.fingerprint : "-")}</td>
+                  <td class="mono">
+                    ${red && hasPerm("invites")
+                      ? `<input type="text" class="input xs mono" data-inv-fp-input="${esc(name)}" placeholder="ABCD EFGH ... (26 chars from joining host)" autocomplete="off" spellcheck="false">`
+                      : `<span class="muted">${red ? "Verify out-of-band on joining host" : "-"}</span>`}
+                  </td>
                   <td class="mono">${esc(fmtTime((inv && inv.not_after) || (red && red.not_after)))}</td>
                   <td class="actions-cell">
-                    ${red && hasPerm("invites") ? `<button class="btn primary xs" data-inv-confirm="${esc(name)}" data-fp="${esc(red.fingerprint)}">Confirm</button>` : ""}
+                    ${red && hasPerm("invites") ? `<button class="btn primary xs" data-inv-confirm="${esc(name)}" disabled>Confirm</button>` : ""}
                     ${hasPerm("nodes") ? `<button class="btn danger xs" data-revoke-name="${esc(name)}">Withdraw</button>` : ""}
                   </td>
                 </tr>
@@ -763,17 +770,40 @@
     }
   });
 
+  function normalizeEnrolFingerprint(raw) {
+    const groups = String(raw || "").trim().toUpperCase().split(/[\s-]+/).filter(Boolean);
+    const compact = groups.join("");
+    const valid = compact.length === 26 && /^[A-Z2-7]{26}$/.test(compact);
+    return { valid, formatted: groups.join(" ") };
+  }
+
+  $("invites-table").addEventListener("input", (e) => {
+    const fpInput = e.target.closest("[data-inv-fp-input]");
+    if (!fpInput) return;
+    const row = fpInput.closest("tr");
+    const confirmBtn = row ? row.querySelector("[data-inv-confirm]") : null;
+    if (confirmBtn) {
+      confirmBtn.disabled = !normalizeEnrolFingerprint(fpInput.value).valid;
+    }
+  });
+
   $("invites-table").addEventListener("click", async (e) => {
     const confirmBtn = e.target.closest("[data-inv-confirm]");
     const revokeBtn = e.target.closest("[data-revoke-name]");
     try {
       if (confirmBtn) {
         const name = confirmBtn.dataset.invConfirm;
-        const fp = confirmBtn.dataset.fp;
-        if (!confirm(`Confirm member "${name}" with fingerprint:\n${fp}?`)) return;
+        const row = confirmBtn.closest("tr");
+        const fpInput = row ? row.querySelector("[data-inv-fp-input]") : null;
+        const parsed = normalizeEnrolFingerprint(fpInput ? fpInput.value : "");
+        if (!parsed.valid) {
+          toast("Enter the 26-character out-of-band enrolment fingerprint displayed on the joining device first.", true);
+          return;
+        }
+        if (!confirm(`Confirm member "${name}" with out-of-band fingerprint:\n${parsed.formatted}?`)) return;
         const res = await api(`/api/v1/invites/${encodeURIComponent(name)}/confirm`, {
           method: "POST",
-          body: { fingerprint: fp },
+          body: { fingerprint: parsed.formatted },
         });
         toast(res.message);
         await renderMembers();

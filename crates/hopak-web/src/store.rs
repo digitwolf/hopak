@@ -5,10 +5,11 @@
 //! permissions. Web passwords are stored strictly as Argon2id PHC hashes (never plaintext), and
 //! issued client certificate private keys are never written to this database.
 
-use std::fs::{self, Permissions};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
@@ -21,8 +22,15 @@ use crate::error::WebError;
 use crate::perms::PermissionSet;
 use crate::pki::{
     AdminCa, DEFAULT_CRL_VALIDITY_SECS, IssuedClientCert, ROTATION_CLIENT_CERT_DAYS, RevokedCertEntry,
-    SERVER_ROTATION_SECS, ServerCertBundle, SignedWebCrl, encode_serial_hex, unix_now, verify_leaf_cert,
+    SERVER_LIFETIME_SECS, SERVER_RENEW_BEFORE_EXPIRY_SECS, SERVER_ROTATION_SECS, ServerCertBundle,
+    SignedWebCrl, encode_serial_hex, unix_now, verify_leaf_cert,
 };
+
+/// Filename of the separate `0600` Hub Admin CA private key stored outside `web.db`.
+pub const ADMIN_CA_KEY_FILENAME: &str = "admin-ca.key";
+
+/// Maximum accepted byte length for `<web_dir>/admin-ca.key` (ECDSA P-256 PKCS#8 DER is ~138 B).
+const MAX_CA_KEY_BYTES: u64 = 4_096;
 
 /// Maximum number of audit entries retained in SQLite so disk usage remains bounded.
 const MAX_AUDIT_ROWS: i64 = 2_000;
@@ -132,6 +140,7 @@ impl WebStore {
                 path: dir.to_path_buf(),
                 source,
             })?;
+        let _ignore = fs::set_permissions(dir, Permissions::from_mode(0o700));
         let db_path = dir.join("web.db");
         let conn = Connection::open(&db_path).map_err(|source| WebError::Store {
             op: "opening web.db",
@@ -141,6 +150,7 @@ impl WebStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
+             PRAGMA secure_delete = ON;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS pki_state (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -223,6 +233,8 @@ impl WebStore {
             want.sort();
             have.sort();
             let rotation_due = now.saturating_sub(server.issued_at) >= SERVER_ROTATION_SECS;
+            let expires_at = server.issued_at.saturating_add(SERVER_LIFETIME_SECS);
+            let within_renew_window = expires_at.saturating_sub(now) <= SERVER_RENEW_BEFORE_EXPIRY_SECS;
             let still_valid = verify_leaf_cert(
                 &server.cert_der,
                 &ca.cert_der,
@@ -230,7 +242,7 @@ impl WebStore {
                 now,
             )
             .is_ok();
-            if want == have && !rotation_due && still_valid {
+            if want == have && !rotation_due && !within_renew_window && still_valid {
                 return Ok((ca, server));
             }
             let refreshed = ca.issue_server_cert(desired_sans, now)?;
@@ -243,39 +255,81 @@ impl WebStore {
         Ok((ca, server))
     }
 
+    /// Path to the separate `0600` Hub Admin CA private key file alongside `web.db`.
+    pub fn ca_key_path(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(ADMIN_CA_KEY_FILENAME)
+    }
+
     /// Loads the persisted Hub Admin CA and server certificate, if initialized.
+    ///
+    /// Reads the `AdminCa` private key from `<web_dir>/admin-ca.key` (`0600`, `O_NOFOLLOW`),
+    /// transparently migrating any legacy key still stored in `web.db` into the separate key file
+    /// and zeroing out the SQLite column.
     pub fn load_pki(&self) -> Result<Option<(AdminCa, ServerCertBundle)>, WebError> {
-        let guard = self.lock_conn()?;
-        let row = guard
-            .query_row(
-                "SELECT ca_cert_der, ca_key_pkcs8, server_cert_der, server_key_pkcs8,
-                        server_sans_json, updated_at
-                 FROM pki_state WHERE id = 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|source| WebError::Store {
-                op: "loading PKI state",
-                source,
-            })?;
-        let Some((ca_cert, ca_key, srv_cert, srv_key, sans_json, updated_at)) = row else {
+        let row = {
+            let guard = self.lock_conn()?;
+            guard
+                .query_row(
+                    "SELECT ca_cert_der, ca_key_pkcs8, server_cert_der, server_key_pkcs8,
+                            server_sans_json, updated_at
+                     FROM pki_state WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, Vec<u8>>(0)?,
+                            Zeroizing::new(row.get::<_, Vec<u8>>(1)?),
+                            row.get::<_, Vec<u8>>(2)?,
+                            Zeroizing::new(row.get::<_, Vec<u8>>(3)?),
+                            row.get::<_, String>(4)?,
+                            row.get::<_, i64>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|source| WebError::Store {
+                    op: "loading PKI state",
+                    source,
+                })?
+        };
+        let Some((ca_cert, legacy_ca_key, srv_cert, srv_key, sans_json, updated_at)) = row else {
             return Ok(None);
         };
-        let ca = AdminCa::from_der(ca_cert, ca_key)?;
+        let ca_key_path = self.ca_key_path();
+        let ca_key = if let Some(file_key) = read_secret_key_file(&ca_key_path)? {
+            if !legacy_ca_key.is_empty() {
+                let guard = self.lock_conn()?;
+                let _cleared = guard.execute("UPDATE pki_state SET ca_key_pkcs8 = X'' WHERE id = 1", []);
+            }
+            file_key
+        } else if !legacy_ca_key.is_empty() {
+            // Migrate legacy SQLite-stored AdminCa private key out to dedicated 0600 key file
+            // and scrub the SQLite column (with secure_delete=ON).
+            write_secret_key_file_atomic(&ca_key_path, &legacy_ca_key)?;
+            let guard = self.lock_conn()?;
+            guard
+                .execute("UPDATE pki_state SET ca_key_pkcs8 = X'' WHERE id = 1", [])
+                .map_err(|source| WebError::Store {
+                    op: "scrubbing migrated AdminCa key from web.db",
+                    source,
+                })?;
+            legacy_ca_key
+        } else {
+            return Err(WebError::Io {
+                path: ca_key_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "AdminCa private key file is missing",
+                ),
+            });
+        };
+        let ca = AdminCa::from_der(ca_cert, ca_key.to_vec())?;
         let sans: Vec<String> = serde_json::from_str(&sans_json).unwrap_or_default();
         let server = ServerCertBundle {
             cert_der: srv_cert,
-            key_pkcs8: Zeroizing::new(srv_key),
+            key_pkcs8: srv_key,
             sans,
             issued_at: i64_to_u64(updated_at),
         };
@@ -283,23 +337,25 @@ impl WebStore {
     }
 
     fn save_pki(&self, ca: &AdminCa, server: &ServerCertBundle, now: u64) -> Result<(), WebError> {
+        // Persist AdminCa private key in a dedicated 0600 file outside web.db so database
+        // snapshots, WAL files, and audit exports never contain the root AdminCa private key.
+        write_secret_key_file_atomic(&self.ca_key_path(), ca.key_pkcs8.as_slice())?;
         let sans_json = serde_json::to_string(&server.sans).unwrap_or_else(|_| "[]".to_owned());
         let guard = self.lock_conn()?;
         guard
             .execute(
                 "INSERT INTO pki_state (id, ca_cert_der, ca_key_pkcs8, server_cert_der, server_key_pkcs8,
                                         server_sans_json, updated_at)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+                 VALUES (1, ?1, X'', ?2, ?3, ?4, ?5)
                  ON CONFLICT(id) DO UPDATE SET
                    ca_cert_der = excluded.ca_cert_der,
-                   ca_key_pkcs8 = excluded.ca_key_pkcs8,
+                   ca_key_pkcs8 = X'',
                    server_cert_der = excluded.server_cert_der,
                    server_key_pkcs8 = excluded.server_key_pkcs8,
                    server_sans_json = excluded.server_sans_json,
                    updated_at = excluded.updated_at",
                 params![
                     ca.cert_der.as_slice(),
-                    ca.key_pkcs8.as_slice(),
                     server.cert_der.as_slice(),
                     server.key_pkcs8.as_slice(),
                     sans_json,
@@ -483,6 +539,43 @@ impl WebStore {
         Ok(())
     }
 
+    /// Looks up a single web login account by `username`.
+    pub fn get_user(&self, username: &str) -> Result<Option<WebUserRecord>, WebError> {
+        let trimmed = username.trim();
+        let guard = self.lock_conn()?;
+        let row = guard
+            .query_row(
+                "SELECT username, permissions, disabled, created_at, updated_at
+                 FROM web_users WHERE username = ?1",
+                params![trimmed],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|source| WebError::Store {
+                op: "looking up user",
+                source,
+            })?;
+        row.map(|(uname, bits, disabled, created_at, updated_at)| {
+            let permissions = PermissionSet::from_bits(u16::try_from(bits).unwrap_or(0))?;
+            Ok(WebUserRecord {
+                username: uname,
+                permissions,
+                disabled: disabled != 0,
+                created_at: i64_to_u64(created_at),
+                updated_at: i64_to_u64(updated_at),
+            })
+        })
+        .transpose()
+    }
+
     /// Lists all web login accounts in deterministic username order.
     pub fn list_users(&self) -> Result<Vec<WebUserRecord>, WebError> {
         let guard = self.lock_conn()?;
@@ -563,16 +656,16 @@ impl WebStore {
                 })?
         };
         let Some((uname, phc, bits, disabled, created_at, updated_at)) = row else {
+            // Equalize response latency for unknown usernames by running the exact same Argon2id
+            // work factor against a dummy PHC digest before rejecting.
+            let _dummy = verify_password(password, dummy_password_phc());
             return Err(WebError::Unauthorized {
                 reason: "invalid username or password",
             });
         };
-        if disabled != 0 {
-            return Err(WebError::Unauthorized {
-                reason: "account is disabled",
-            });
-        }
-        if !verify_password(password, &phc) {
+        let phc = Zeroizing::new(phc);
+        let password_ok = verify_password(password, &phc);
+        if disabled != 0 || !password_ok {
             return Err(WebError::Unauthorized {
                 reason: "invalid username or password",
             });
@@ -837,7 +930,16 @@ impl WebStore {
     /// Re-signs and persists a fresh RFC 5280 X.509 v2 CRL containing every revoked client
     /// certificate with a stored X.509 serial number, incrementing `cRLNumber` monotonically.
     pub fn rebuild_crl(&self, ca: &AdminCa, validity_secs: u64) -> Result<SignedWebCrl, WebError> {
-        let now = unix_now();
+        self.rebuild_crl_at(ca, validity_secs, unix_now())
+    }
+
+    /// Like [`Self::rebuild_crl`], evaluated at an explicit Unix timestamp `now`.
+    pub fn rebuild_crl_at(
+        &self,
+        ca: &AdminCa,
+        validity_secs: u64,
+        now: u64,
+    ) -> Result<SignedWebCrl, WebError> {
         let (next_num, entries) = {
             let guard = self.lock_conn()?;
             let current_num = guard
@@ -912,6 +1014,23 @@ impl WebStore {
                 source,
             })?;
         Ok(crl)
+    }
+
+    /// Returns the number of revoked client certificates with stored X.509 serial numbers.
+    pub fn revoked_serial_count(&self) -> Result<usize, WebError> {
+        let guard = self.lock_conn()?;
+        let count: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM client_certs
+                 WHERE revoked_at IS NOT NULL AND cert_serial IS NOT NULL AND length(cert_serial) > 0",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|source| WebError::Store {
+                op: "counting revoked client certificates",
+                source,
+            })?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     /// Lists all registered client certificates (active first, newest first).
@@ -1244,6 +1363,131 @@ fn verify_password(password: &str, phc: &str) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+/// Precomputed valid Argon2id PHC hash used to equalize latency on unknown usernames.
+fn dummy_password_phc() -> &'static str {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY.get_or_init(|| {
+        let (mem_kib, time_cost) = argon2_cost();
+        // 16 zero salt bytes (22 base64url/std chars) + 32 zero hash bytes (43 chars).
+        format!(
+            "$argon2id$v=19$m={mem_kib},t={time_cost},p=1$\
+             AAAAAAAAAAAAAAAAAAAAAA$\
+             AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        )
+    })
+}
+
+/// Atomically writes a secret key file with `O_CREAT | O_EXCL | O_NOFOLLOW`, CSPRNG temp suffix,
+/// explicit `fchmod(0o600)`, `sync_all()`, and `rename`.
+fn write_secret_key_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), WebError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce).map_err(|_err| WebError::Crypto {
+        what: "generating temp file nonce",
+    })?;
+    let mut hex_nonce = String::with_capacity(16);
+    for b in nonce {
+        use std::fmt::Write as _;
+        let _infallible = write!(hex_nonce, "{b:02x}");
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(WebError::InvalidInput {
+            message: format!("refusing to write secret key over symlink {}", path.display()),
+        });
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("key");
+    let tmp_path = parent.join(format!(".{name}.tmp.{hex_nonce}"));
+    // POSIX O_CREAT | O_EXCL (`create_new(true)`) guarantees symlinks are never followed.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|source| WebError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(source) = write_res {
+        let _ignore = fs::remove_file(&tmp_path);
+        return Err(WebError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ignore = fs::remove_file(&tmp_path);
+        return Err(WebError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Reads a bounded secret key file into a [`Zeroizing`] buffer, rejecting symlinks, TOCTOU
+/// swaps, oversized files, and non-regular files. Returns `Ok(None)` if the file does not exist.
+fn read_secret_key_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, WebError> {
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(WebError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(WebError::InvalidInput {
+            message: format!("{} is not a regular file", path.display()),
+        });
+    }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(WebError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|source| WebError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() || meta.dev() != lmeta.dev() || meta.ino() != lmeta.ino() {
+        return Err(WebError::InvalidInput {
+            message: format!("{} changed or is not a regular file", path.display()),
+        });
+    }
+    if !meta.is_file() || meta.len() > MAX_CA_KEY_BYTES {
+        return Err(WebError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "AdminCa key file must be a regular file <= 4 KiB",
+            ),
+        });
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(256)));
+    let mut handle: File = file;
+    handle.read_to_end(&mut buf).map_err(|source| WebError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(Some(buf))
 }
 
 fn u64_to_i64(value: u64) -> i64 {
