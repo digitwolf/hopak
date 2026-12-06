@@ -652,7 +652,30 @@ fn hostile_backup_view_trigger_symlink_and_oversized_blob_are_refused() -> TestR
         "{err:?}"
     );
 
-    // 4. Oversized BLOB (> 256 KiB) in roster is refused before buffering.
+    // 4. Crafted backup containing a whitespace/comment-obfuscated VIRTUAL TABLE is refused.
+    let vtab_bak = dir.path().join("vtab.db");
+    std::fs::copy(&valid_bak, &vtab_bak)?;
+    {
+        let conn = Connection::open(&vtab_bak)?;
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON; \
+             INSERT INTO sqlite_schema(type, name, tbl_name, rootpage, sql) \
+             VALUES ('table', 'evil_vt', 'evil_vt', 0, \
+             'CREATE\n/* sneaky */\tVIRTUAL -- bypass\nTABLE evil_vt USING fts5(x)'); \
+             PRAGMA writable_schema = OFF;",
+        )?;
+    }
+    let err = backup::verify_backup(&vtab_bak, None, None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RestoreError::DisallowedSchemaObject { ref kind, ref name, .. }
+                if kind == "virtual table" && name == "evil_vt"
+        ),
+        "{err:?}"
+    );
+
+    // 5. Oversized BLOB (> 256 KiB) in roster is refused before buffering.
     let big_bak = dir.path().join("bigblob.db");
     std::fs::copy(&valid_bak, &big_bak)?;
     {

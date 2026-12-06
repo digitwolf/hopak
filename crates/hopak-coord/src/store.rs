@@ -1597,16 +1597,10 @@ impl UpdateBatch<'_, '_> {
                         })
                         .transpose()?;
                     if let Some(listed) = listed {
+                        let before = self.redemptions.clone();
                         let settled = enrol::settle(&mut candidate, &mut self.redemptions, self.now);
                         let mesh_id = candidate.mesh_id();
-                        enrol::write_settled(
-                            self.tx,
-                            self.path,
-                            mesh_id,
-                            &self.redemptions,
-                            &settled,
-                            self.now,
-                        )?;
+                        enrol::write_settled(self.tx, self.path, mesh_id, &before, &settled, self.now)?;
                         self.history.push(listed);
                         enrol::trim(&mut self.history, &candidate, self.now);
                         self.next = candidate;

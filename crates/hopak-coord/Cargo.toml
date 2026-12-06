@@ -16,7 +16,7 @@ path = "src/main.rs"
 # The server's nonce of each control session (DESIGN.md section 4.2).
 getrandom.workspace = true
 prost.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["limits"] }
 rustix.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }

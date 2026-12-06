@@ -31,6 +31,7 @@ use hopak_proto::{CrlNumber, MeshId, RosterHash, Serial, SignedKind, WallTime, w
 use hopak_trust::{Anchor, Batch, BatchReport, Confirmation, TrustState, check_signature_key, roster_hash};
 use prost::Message as _;
 use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 
 use crate::error::{BackupError, RestoreError, StoreError, chain};
@@ -85,6 +86,9 @@ const MAX_BACKUP_CRL_ROWS: i64 = 64;
 
 /// Maximum pending redemption rows read from a single backup database.
 const MAX_BACKUP_REDEMPTION_ROWS: i64 = 16_384;
+
+/// Maximum `sqlite_schema` entries permitted in a single backup database.
+const MAX_BACKUP_SCHEMA_ROWS: i64 = 256;
 
 /// Safety overrides controlling anchor replacement and serial/CRL rollback checks when restoring
 /// over an existing coordinator database (CORE-04).
@@ -615,9 +619,10 @@ fn load_and_verify_backup(
     })
 }
 
-/// Applies SQLite defensive hardening (`DEFENSIVE = true`, `TRUSTED_SCHEMA = false`, BLOB length
-/// limit) and verifies that every `sqlite_schema` object is a real `table` or `index` (zero views,
-/// triggers, or virtual tables).
+/// Applies SQLite defensive hardening (`DEFENSIVE = true`, `TRUSTED_SCHEMA = false`, and SQLite
+/// engine BLOB/attach/trigger/compound-select limits) and verifies that every `sqlite_schema`
+/// object is a real `table` or `index` (zero views, triggers, or virtual tables, including DDL
+/// obfuscated with newlines or SQL comments).
 fn harden_readonly_backup_conn(conn: &Connection, path: &Path) -> Result<(), RestoreError> {
     let open_err = |source| StoreError::Open {
         path: path.to_owned(),
@@ -631,38 +636,106 @@ fn harden_readonly_backup_conn(conn: &Connection, path: &Path) -> Result<(), Res
         .map_err(open_err)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
         .map_err(open_err)?;
-    let disallowed: Option<(String, String)> = conn
-        .query_row(
-            "SELECT type, name FROM sqlite_schema WHERE type NOT IN ('table', 'index') LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
+    // Enforce SQLite engine limits so hostile backups cannot allocate huge strings/BLOBs in `mesh`
+    // or `sqlite_schema`, attach auxiliary databases, fire triggers, or execute deep compounds.
+    let blob_limit = i32::try_from(MAX_BACKUP_BLOB_BYTES).unwrap_or(i32::MAX);
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, blob_limit)
+        .map_err(open_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(open_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 0)
+        .map_err(open_err)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT, 4)
+        .map_err(open_err)?;
+
+    let mut stmt = conn
+        .prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_schema LIMIT ?1")
         .map_err(read_err)?;
-    if let Some((kind, name)) = disallowed {
-        return Err(RestoreError::DisallowedSchemaObject {
-            path: path.to_owned(),
-            kind,
-            name,
-        });
-    }
-    let virtual_table: Option<String> = conn
-        .query_row(
-            "SELECT name FROM sqlite_schema \
-             WHERE type = 'table' AND UPPER(COALESCE(sql, '')) LIKE 'CREATE VIRTUAL TABLE%' LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
+    let rows = stmt
+        .query_map([MAX_BACKUP_SCHEMA_ROWS.saturating_add(1)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
         .map_err(read_err)?;
-    if let Some(name) = virtual_table {
-        return Err(RestoreError::DisallowedSchemaObject {
-            path: path.to_owned(),
-            kind: "virtual table".to_owned(),
-            name,
-        });
+    let mut seen: i64 = 0;
+    for entry in rows {
+        let (kind, name, sql) = entry.map_err(read_err)?;
+        seen = seen.saturating_add(1);
+        if seen > MAX_BACKUP_SCHEMA_ROWS {
+            return Err(RestoreError::BackupRowLimitExceeded {
+                path: path.to_owned(),
+                table: "sqlite_schema",
+                max: MAX_BACKUP_SCHEMA_ROWS,
+            });
+        }
+        if kind != "table" && kind != "index" {
+            return Err(RestoreError::DisallowedSchemaObject {
+                path: path.to_owned(),
+                kind,
+                name,
+            });
+        }
+        if kind == "table" && is_virtual_table_ddl(&sql) {
+            return Err(RestoreError::DisallowedSchemaObject {
+                path: path.to_owned(),
+                kind: "virtual table".to_owned(),
+                name,
+            });
+        }
     }
     Ok(())
+}
+
+/// Returns `true` when a `sqlite_schema.sql` table DDL declares a `VIRTUAL TABLE`, resilient to
+/// arbitrary ASCII whitespace, newlines, `--` line comments, and `/* ... */` block comments.
+fn is_virtual_table_ddl(sql: &str) -> bool {
+    let mut cleaned = String::with_capacity(sql.len());
+    let mut rest = sql.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == b'(' || b == b';' {
+            break;
+        }
+        if b == b'-' && tail.first() == Some(&b'-') {
+            rest = tail
+                .iter()
+                .position(|&c| c == b'\n')
+                .and_then(|pos| tail.get(pos.saturating_add(1)..))
+                .unwrap_or(&[]);
+            cleaned.push(' ');
+            continue;
+        }
+        if b == b'/' && tail.first() == Some(&b'*') {
+            let after_open = tail.get(1..).unwrap_or(&[]);
+            rest = after_open
+                .windows(2)
+                .position(|w| w == b"*/")
+                .and_then(|pos| after_open.get(pos.saturating_add(2)..))
+                .unwrap_or(&[]);
+            cleaned.push(' ');
+            continue;
+        }
+        cleaned.push(char::from(b));
+        rest = tail;
+    }
+    let mut saw_create = false;
+    let mut saw_virtual = false;
+    for token in cleaned.split_ascii_whitespace() {
+        if !saw_create && token.eq_ignore_ascii_case("CREATE") {
+            saw_create = true;
+            continue;
+        }
+        if saw_create && token.eq_ignore_ascii_case("VIRTUAL") {
+            saw_virtual = true;
+            continue;
+        }
+        if saw_virtual && token.eq_ignore_ascii_case("TABLE") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Checks an existing `target_db` (if present) before overwriting it, refusing anchor/mesh swaps
