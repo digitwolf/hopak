@@ -1,0 +1,20 @@
+[Unit]
+Description=Hopak HTTPS Web Admin Console & iOS mTLS Admin API
+After=network-online.target hopakd.service hopak-coord.service
+Wants=hopakd.service hopak-coord.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hopak web serve --web-dir /var/lib/hopak-web --listen 0.0.0.0:8443
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/hopak-web /var/lib/hopak-admin /run/hopak /run/hopak-coord
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -233,6 +233,44 @@ fn build_entry(verified: &Verified<Roster>, sources: Vec<&'static str>) -> LogEn
     }
 }
 
+/// Collects verified roster history entries without prompting for a passphrase (used by `hopak web`).
+pub(crate) async fn collect_entries_for_web(paths: &Paths, limit: usize) -> anyhow::Result<Vec<LogEntry>> {
+    let admin_dir = AdminDir::new(&paths.admin_dir);
+    let Some(anchor) = admin_dir.public_key()? else {
+        return Ok(Vec::new());
+    };
+    let mut mesh: Option<MeshId> = None;
+    let mut collected: Vec<(&'static str, wire::Signed)> = Vec::new();
+    if let Ok((coord_mesh, rosters)) = fetch_from_coordinator(&paths.coord_socket).await {
+        if mesh.is_none() {
+            mesh = coord_mesh;
+        }
+        for roster in rosters {
+            collected.push(("coordinator", roster));
+        }
+    }
+    if let Ok(mut agent) = LocalClient::connect(&paths.agent_socket).await
+        && let Ok((agent_mesh, update)) = admin::fetch(&mut agent).await
+    {
+        if mesh.is_none() {
+            mesh = agent_mesh.map(|(m, _)| m);
+        }
+        for roster in update.roster_path {
+            collected.push(("agent", roster));
+        }
+    }
+    if let Ok(Some(signed)) = admin_dir.signed_roster() {
+        collected.push(("admin-dir", signed));
+    }
+    let Some(mesh) = mesh else {
+        return Ok(Vec::new());
+    };
+    let (mut entries, _unverified) = verify_collected(mesh, anchor, collected);
+    entries.sort_by_key(|a| std::cmp::Reverse(a.serial));
+    entries.truncate(limit);
+    Ok(entries)
+}
+
 /// `hopak admin log` (DESIGN.md section 4.6).
 pub async fn run(paths: &Paths, args: &LogArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let admin_dir = AdminDir::new(&paths.admin_dir);

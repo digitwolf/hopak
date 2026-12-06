@@ -8,11 +8,13 @@ import SwiftUI
 @main
 struct HopakApp: App {
     @StateObject private var model = TunnelModel(launch: LaunchFacts.capture())
+    @StateObject private var admin = AdminModel()
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(model)
+                .environmentObject(admin)
                 .tint(Color.wgAccent)
         }
     }

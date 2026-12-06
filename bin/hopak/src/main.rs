@@ -14,7 +14,7 @@ use clap::Parser;
 use hopak::args::QuicCaCommand;
 use hopak::args::{
     AdminArgs, AdminCommand, AuthorityCommand, BackupCommand, Cli, Command, DashArgs, DeviceCommand,
-    NodeCommand, Paths, PolicyCommand, SpokeCommand,
+    NodeCommand, Paths, PolicyCommand, SpokeCommand, WebCommand,
 };
 #[cfg(feature = "backend-quinn")]
 use hopak::quic_ca;
@@ -22,12 +22,18 @@ use hopak::runner::{self, Clock, Random, Runner, SystemConsole};
 use hopak::untrusted::printable;
 use hopak::{
     admin, authority_ops, backup, bugreport, dash, defense, device, doctor, enrol, join, log, metrics,
-    netcheck, policy, status,
+    netcheck, policy, status, web,
 };
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let use_multi_thread = matches!(cli.command, Command::Web(WebCommand::Serve(_)));
+    let runtime = if use_multi_thread {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build()
+    } else {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()
+    };
+    let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(error) => {
             let _best_effort = writeln!(std::io::stderr(), "hopak: no runtime: {error}");
@@ -68,7 +74,7 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
     // private and preshared keys.
     if matches!(
         cli.command,
-        Command::Join(_) | Command::Admin(_) | Command::Device(_)
+        Command::Join(_) | Command::Admin(_) | Command::Device(_) | Command::Web(_)
     ) {
         runner::no_core_dumps()?;
     }
@@ -144,6 +150,7 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
         Command::Admin(AdminArgs {
             command: Some(command),
         }) => admin_command(paths, command, &mut runner, out).await?,
+        Command::Web(command) => web::run(paths, command, out).await?,
     }
     Ok(ExitCode::SUCCESS)
 }

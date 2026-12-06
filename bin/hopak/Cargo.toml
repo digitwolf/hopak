@@ -34,14 +34,26 @@ serde_json.workspace = true
 # The plan hash of `admin policy` (DESIGN.md section 8.2).
 sha2.workspace = true
 # `signal`: `dash` keeps the interrupt that ends a command it runs from ending the dashboard too.
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "time",
+] }
 hopak-core.workspace = true
 hopak-host.workspace = true
 hopak-policy.workspace = true
 hopak-proto.workspace = true
 hopak-quinn = { workspace = true, optional = true }
 hopak-trust.workspace = true
+hopak-web.workspace = true
 hopakd.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

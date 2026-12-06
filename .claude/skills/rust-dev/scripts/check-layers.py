@@ -34,8 +34,8 @@ RING = {
     "hopak-core": 1,
     # 2 adapters that own a platform or a framework: netlink, the Linux host, the userspace engines.
     "hopak-kernel": 2, "hopak-host": 2, "hopak-engine": 2, "hopak-quinn": 2,
-    # 3 composition and delivery: the coordinator, the C ABI, the simulator and the binaries.
-    "hopak-coord": 3, "hopak-ffi": 3, "hopak-sim": 3, "hopakd": 3, "hopak": 3,
+    # 3 composition and delivery: the coordinator, the C ABI, the simulator, the web admin server and the binaries.
+    "hopak-coord": 3, "hopak-ffi": 3, "hopak-sim": 3, "hopak-web": 3, "hopakd": 3, "hopak": 3,
 }
 NAMES = {0: "pure kernel", 1: "sans-IO core", 2: "adapter", 3: "composition/delivery"}
 
@@ -51,8 +51,8 @@ FRAMEWORKS = {
     "netlink-packet-wireguard": 2, "nl-wireguard": 2, "rtnetlink": 2, "gotatun": 2, "smoltcp": 2, "tun-rs": 2,
     "portmapper": 2, "quinn": 2, "quinn-proto": 2, "rustls": 2, "rustls-pki-types": 2, "rustls-webpki": 2,
     "aws-lc-rs": 2, "bytes": 2,
-    # The coordinator's store.
-    "rusqlite": 3,
+    # The coordinator's store and the web admin server stack.
+    "rusqlite": 3, "axum": 3, "hyper": 3, "hyper-util": 3, "tokio-rustls": 3, "tower": 3,
 }
 # (crate, feature) -> lowest ring allowed to enable it; None = never.
 FEATURES = {

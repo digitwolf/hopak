@@ -186,7 +186,7 @@ fn report_coordinator(out: &mut impl Write, verdict: &CoordVerdict, serial: Seri
 
 /// An open admin change: the agent's connection, the unsealed authority key and the verified base.
 pub(crate) struct Session {
-    agent: LocalClient,
+    pub(crate) agent: LocalClient,
     admin: AdminDir,
     /// The anchor authority key used to verify the local agent's roster path.
     anchor: SigPublicKey,
@@ -226,6 +226,39 @@ impl Session {
     ) -> anyhow::Result<Self> {
         let (mut agent, admin, anchor, authority, mesh, me) =
             connect_and_unseal(paths, sign.passphrase_file.clone(), key_file).await?;
+        let base = load_base(&mut agent, paths, &admin, anchor, &authority, mesh, out).await?;
+        let heads = PeerHeads::read_for(paths, base.roster(), me).await;
+        Ok(Self {
+            agent,
+            admin,
+            anchor,
+            authority,
+            mesh,
+            me,
+            base,
+            heads,
+            clock,
+            go_on: false,
+        })
+    }
+
+    /// Step 1 using an already-unsealed authority key held in memory (used by `hopak web`).
+    pub(crate) async fn open_with_unsealed(
+        paths: &Paths,
+        authority: AuthoritySecretKey,
+        out: &mut impl Write,
+        clock: Clock,
+    ) -> anyhow::Result<Self> {
+        let mut agent = LocalClient::connect(&paths.agent_socket)
+            .await
+            .context("the local agent is not reachable")?;
+        let (mesh, _) = fetch(&mut agent).await?;
+        let Some((mesh, me)) = mesh else {
+            bail!("the local agent belongs to no mesh yet: run hopak admin init");
+        };
+        let admin = AdminDir::new(&paths.admin_dir);
+        let anchor = authority.public_key();
+        let _kept = admin.keep_public_key(anchor);
         let base = load_base(&mut agent, paths, &admin, anchor, &authority, mesh, out).await?;
         let heads = PeerHeads::read_for(paths, base.roster(), me).await;
         Ok(Self {
@@ -1380,7 +1413,11 @@ pub(crate) async fn preflight_base(paths: &Paths) -> anyhow::Result<Option<(Base
 /// This computer, `me`, as the gateway of a device added here (DESIGN.md section 9.1, shape 1): its name and
 /// its address for devices. A `--gateway` that names another member is refused, pointing to `device
 /// prepare` on that member, as is a computer without the gateway role or an address for devices.
-fn this_gateway(base: &Roster, me: NodeId, args: &SpokeAddArgs) -> anyhow::Result<(String, Endpoint)> {
+pub(crate) fn this_gateway(
+    base: &Roster,
+    me: NodeId,
+    args: &SpokeAddArgs,
+) -> anyhow::Result<(String, Endpoint)> {
     if let Some(named) = args.gateway.as_deref()
         && base
             .member(me)
@@ -1524,7 +1561,7 @@ fn member_label(roster: &Roster, node: NodeId) -> String {
 /// `cap` of [`EXIT_CAP`] or more (DESIGN.md sections 9.1 and 13.2, decision-log row 138). Only the gateway
 /// acts on the grant, so only its record is asked, not the lowest `cap` of the mesh; a gateway whose record
 /// the base does not hold is refused too, since nothing shows what it runs.
-fn gateway_knows_the_exit(base: &Base, gateway: NodeId) -> anyhow::Result<()> {
+pub(crate) fn gateway_knows_the_exit(base: &Base, gateway: NodeId) -> anyhow::Result<()> {
     let name = member_label(base.roster(), gateway);
     let Some(record) = base.state().record(gateway) else {
         bail!(
@@ -1550,7 +1587,7 @@ fn gateway_knows_the_exit(base: &Base, gateway: NodeId) -> anyhow::Result<()> {
 /// under the authority's public key kept beside the sealed key (row 121). In an admin directory that keeps
 /// none yet, or for a name the agent's roster does not list, the gateway is judged once the key is unsealed,
 /// on the base the change is signed on, as it is always judged again there.
-async fn exit_preflight(paths: &Paths, device: Option<&str>) -> anyhow::Result<()> {
+pub(crate) async fn exit_preflight(paths: &Paths, device: Option<&str>) -> anyhow::Result<()> {
     let status = crate::status::fetch(&paths.agent_socket)
         .await
         .context("asking the local agent whether it knows the internet exit")?;
@@ -1645,7 +1682,7 @@ pub(crate) fn print_next_steps(
 
 /// Hands a spoke's preshared key to the local agent (DESIGN.md section 9.1, step 3) and wipes the copy in
 /// the request.
-async fn hand_psk(agent: &mut LocalClient, node: NodeId, psk: &Psk) -> anyhow::Result<()> {
+pub(crate) async fn hand_psk(agent: &mut LocalClient, node: NodeId, psk: &Psk) -> anyhow::Result<()> {
     let mut request = wire::LocalRequest::from(Req::SpokePsk(wire::SpokePsk {
         node_id: node.into(),
         psk: psk.expose_bytes().to_vec(),
@@ -1703,7 +1740,7 @@ pub(crate) fn print_config(
 }
 
 /// A new WireGuard key from the operating system's random source.
-fn new_wg_key() -> anyhow::Result<WgSecretKey> {
+pub(crate) fn new_wg_key() -> anyhow::Result<WgSecretKey> {
     let mut bytes = [0_u8; 32];
     random(&mut bytes, "the device's key")?;
     let key = WgSecretKey::from_bytes(&bytes);
@@ -1712,7 +1749,7 @@ fn new_wg_key() -> anyhow::Result<WgSecretKey> {
 }
 
 /// A new preshared key from the operating system's random source.
-fn new_psk() -> anyhow::Result<Psk> {
+pub(crate) fn new_psk() -> anyhow::Result<Psk> {
     let mut bytes = [0_u8; 32];
     random(&mut bytes, "the device's preshared key")?;
     let psk = Psk::from_bytes(&bytes);
@@ -1748,10 +1785,10 @@ pub async fn spoke_renew(paths: &Paths, args: &SpokeRenewArgs, out: &mut impl Wr
 }
 
 /// Result of building and policy-checking a candidate removal roster (`device rm` or `revoke`).
-struct PreparedRemoval {
-    candidate: Roster,
-    removed: Vec<(String, NodeId, Removed)>,
-    pruned: bool,
+pub(crate) struct PreparedRemoval {
+    pub(crate) candidate: Roster,
+    pub(crate) removed: Vec<(String, NodeId, Removed)>,
+    pub(crate) pruned: bool,
 }
 
 /// `hopak admin spoke rm`.
@@ -1791,7 +1828,7 @@ pub async fn spoke_rm(paths: &Paths, args: &SpokeRmArgs, out: &mut impl Write) -
 }
 
 /// Builds and policy-checks the candidate roster for `device rm` (ISSUES #11).
-fn prepare_spoke_rm(
+pub(crate) fn prepare_spoke_rm(
     base: &Base,
     me: NodeId,
     args: &SpokeRmArgs,
@@ -1951,6 +1988,23 @@ fn print_exit_lines(
         )?;
     }
     Ok(())
+}
+
+/// Signs `node set` using an already-opened [`Session`], returning the new serial if anything changed.
+pub(crate) async fn node_set_with_session(
+    paths: &Paths,
+    args: &NodeSetArgs,
+    session: &mut Session,
+    out: &mut impl Write,
+) -> anyhow::Result<Option<Serial>> {
+    validate_node_set_args(args)?;
+    let prepared = prepare_node_set(&session.base, session.me, args, session.clock.now())?;
+    let Some(candidate) = prepared.candidate else {
+        return Ok(None);
+    };
+    let signed = session.sign_roster(&candidate, out).await?;
+    session.finish(paths, &signed, candidate.serial(), out).await?;
+    Ok(Some(candidate.serial()))
 }
 
 /// `hopak admin node set` (DESIGN.md sections 4.6, 9.1 and 13.2): changes one member's entry (roles, tags,
@@ -2293,7 +2347,7 @@ pub async fn revoke(
 }
 
 /// Builds and policy-checks the candidate roster for `revoke` (ISSUES #11).
-fn prepare_revoke(
+pub(crate) fn prepare_revoke(
     base: &Base,
     me: NodeId,
     args: &RevokeArgs,

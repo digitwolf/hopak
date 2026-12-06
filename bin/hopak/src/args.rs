@@ -4,7 +4,7 @@
 //! the passphrase of the authority key is read from the terminal without echo, or, for tests only, from a
 //! file that `--passphrase-file` names.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -129,6 +129,9 @@ pub enum Command {
     /// makes a device's keys here and shows its QR code once the other computer has signed it.
     #[command(subcommand, name = "device", alias = "spoke")]
     Device(DeviceCommand),
+    /// Router-style HTTPS web administration UI and iOS mTLS admin certificate management.
+    #[command(subcommand)]
+    Web(WebCommand),
 }
 
 /// `device` (`spoke` in DESIGN.md): what a gateway does for its devices without the authority key
@@ -1101,6 +1104,209 @@ impl FromStr for Expiry {
             .ok_or_else(|| format!("{text:?} is outside one hour to ten years"))?;
         Ok(Self::After(secs))
     }
+}
+
+/// `hopak web`: router-style HTTPS web administration server and iOS mTLS admin certificates.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebCommand {
+    /// Initialize the Hub Admin CA, server TLS certificate, and initial router login account.
+    Init(WebInitArgs),
+    /// Serve the HTTPS web interface and mTLS iOS admin API.
+    Serve(WebServeArgs),
+    /// Manage web login accounts (`add`, `passwd`, `rm`, `ls`).
+    #[command(subcommand)]
+    User(WebUserCommand),
+    /// Issue, edit, list, and revoke iOS spoke admin mTLS certificates.
+    #[command(subcommand)]
+    Cert(WebCertCommand),
+    /// Inspect the Hub Admin CA certificate and fingerprint.
+    #[command(subcommand)]
+    Ca(WebCaCommand),
+}
+
+/// `hopak web init`.
+#[derive(Debug, Clone, Args)]
+pub struct WebInitArgs {
+    /// Directory storing `web.db` (mode `0700`).
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Initial web administrator username.
+    #[arg(long, value_name = "USER", default_value = "admin")]
+    pub username: String,
+    /// Permissions granted to the initial user (`full`, `operator`, `viewer`, or comma list).
+    #[arg(long, value_name = "PERMS", default_value = "full")]
+    pub perms: String,
+    /// Additional IP addresses or DNS names included in the HTTPS server certificate SANs.
+    #[arg(long = "san", value_name = "HOST_OR_IP")]
+    pub sans: Vec<String>,
+    /// Read the password from this file instead of the terminal (for automated setups/tests).
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub password_file: Option<PathBuf>,
+}
+
+/// `hopak web serve`.
+#[derive(Debug, Clone, Args)]
+pub struct WebServeArgs {
+    /// Directory storing `web.db` (mode `0700`).
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Address and port to bind the HTTPS/mTLS server on.
+    #[arg(long, value_name = "ADDR:PORT", default_value = "0.0.0.0:8443")]
+    pub listen: SocketAddr,
+    /// Explicit Hub Admin URL embedded into newly issued iOS admin bundles (`https://...`).
+    #[arg(long, value_name = "URL")]
+    pub hub_url: Option<String>,
+    /// Additional IP addresses or DNS names included in the HTTPS server certificate SANs.
+    #[arg(long = "san", value_name = "HOST_OR_IP")]
+    pub sans: Vec<String>,
+    /// Idle timeout in minutes before an unlocked authority key is automatically wiped from memory.
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        default_value_t = 15,
+        value_parser = clap::value_parser!(u64).range(1..=60)
+    )]
+    pub vault_timeout_mins: u64,
+}
+
+/// `hopak web user`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebUserCommand {
+    /// Create a new web login account.
+    Add(WebUserAddArgs),
+    /// Rotate a web user's password.
+    Passwd(WebUserPasswdArgs),
+    /// Delete a web login account.
+    Rm(WebUserRmArgs),
+    /// List configured web login accounts.
+    Ls {
+        /// Directory storing `web.db`.
+        #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+        web_dir: PathBuf,
+    },
+}
+
+/// `hopak web user add`.
+#[derive(Debug, Clone, Args)]
+pub struct WebUserAddArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Username to create.
+    pub username: String,
+    /// Permissions (`viewer`, `operator`, `full`, or comma list: `read,devices,invites,nodes,policy,defense,certs`).
+    #[arg(long, value_name = "PERMS", default_value = "operator")]
+    pub perms: String,
+    /// Read password from this file instead of the terminal.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub password_file: Option<PathBuf>,
+}
+
+/// `hopak web user passwd`.
+#[derive(Debug, Clone, Args)]
+pub struct WebUserPasswdArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Username whose password is updated.
+    pub username: String,
+    /// Read new password from this file instead of the terminal.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub password_file: Option<PathBuf>,
+}
+
+/// `hopak web user rm`.
+#[derive(Debug, Clone, Args)]
+pub struct WebUserRmArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Username to delete.
+    pub username: String,
+}
+
+/// `hopak web cert`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebCertCommand {
+    /// Issue a scoped ECDSA P-256 mTLS client certificate and `hpkadm1` iOS admin bundle.
+    Issue(WebCertIssueArgs),
+    /// Update an active client certificate's granted permissions live.
+    Perms(WebCertPermsArgs),
+    /// Immediately revoke an issued client certificate by ID or device name.
+    Revoke(WebCertRevokeArgs),
+    /// List issued client admin certificates and their permissions.
+    Ls {
+        /// Directory storing `web.db`.
+        #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+        web_dir: PathBuf,
+    },
+}
+
+/// `hopak web cert issue`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCertIssueArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Human-readable label for the admin device (e.g. `owner-iphone`).
+    pub name: String,
+    /// Optional mesh spoke name this iOS device connects as.
+    #[arg(long, value_name = "SPOKE")]
+    pub spoke: Option<String>,
+    /// Scoped permissions (`viewer`, `operator`, `full`, or comma list e.g. `read,devices,defense`).
+    #[arg(long, value_name = "PERMS", default_value = "operator")]
+    pub perms: String,
+    /// Certificate validity in days (1 to 365).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u32).range(1..=365)
+    )]
+    pub days: u32,
+    /// Hub HTTPS URL reachable by the iOS spoke (defaults to hub mesh IPv4 on port 8443).
+    #[arg(long, value_name = "URL")]
+    pub hub_url: Option<String>,
+    /// Print the `hpkadm1` bundle as a terminal QR code for scanning in the iOS Hopak app.
+    #[arg(long)]
+    pub qr: bool,
+    /// Optional output file path for the `hpkadm1` bundle (written with mode `0600`).
+    #[arg(long = "out", value_name = "FILE")]
+    pub out_file: Option<PathBuf>,
+}
+
+/// `hopak web cert perms`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCertPermsArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Certificate ID (`adm-...`) or device name.
+    pub id: String,
+    /// Replacement permissions (`viewer`, `operator`, `full`, or comma list).
+    #[arg(long, value_name = "PERMS")]
+    pub perms: String,
+}
+
+/// `hopak web cert revoke`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCertRevokeArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Certificate ID (`adm-...`) or device name to revoke immediately.
+    pub id: String,
+}
+
+/// `hopak web ca`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebCaCommand {
+    /// Show the Hub Admin CA fingerprint, server SANs, and PEM certificate.
+    Show {
+        /// Directory storing `web.db`.
+        #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+        web_dir: PathBuf,
+    },
 }
 
 #[cfg(test)]
