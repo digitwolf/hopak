@@ -777,6 +777,8 @@ async fn open_virtio_backend(seed: u8) -> (QuinnBackend, UnixDatagram, hopak_pro
 async fn virtio_net_v1_end_to_end_over_tun_fd_segments_and_delivers() {
     let (mut back_a, a_app, pk_a) = open_virtio_backend(0xA1).await;
     let (mut back_b, b_app, pk_b) = open_virtio_backend(0xB2).await;
+    back_a.pin_peer_spki(pk_b, back_b.local_spki_commit().expect("B spki"));
+    back_b.pin_peer_spki(pk_a, back_a.local_spki_commit().expect("A spki"));
 
     let addr_b = back_b.local_udp_addr().expect("addr B");
     let ip_a = Ipv4Addr::new(192, 0, 2, 10);

@@ -35,6 +35,9 @@ pub enum QuinnError {
     /// `CertMode::OwnerCa` was selected without providing [`crate::OwnerCaMaterial`].
     #[error("owner-CA mode requires root CA and participant certificate material")]
     MissingOwnerCaMaterial,
+    /// `CertMode::OwnerCa` was selected without providing an independent [`crate::QuicIdentitySeed`].
+    #[error("owner-CA mode requires an independent QuicIdentitySeed")]
+    MissingIdentitySeed,
     /// Cryptographic key derivation or `ML-DSA` keypair construction failed.
     #[error("deriving or encoding {what}")]
     Crypto {
@@ -114,6 +117,7 @@ impl From<QuinnError> for WgError {
             | QuinnError::WrongDevice { .. }
             | QuinnError::Mtu { .. }
             | QuinnError::MissingOwnerCaMaterial
+            | QuinnError::MissingIdentitySeed
             | QuinnError::Crypto { .. }
             | QuinnError::Certificate { .. }
             | QuinnError::Tls { .. }

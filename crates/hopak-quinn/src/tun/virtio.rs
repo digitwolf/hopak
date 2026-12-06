@@ -128,8 +128,9 @@ pub(crate) fn ipv4_header_checksum(ip_hdr: &[u8]) -> u16 {
     checksum_fold(checksum_add(before).wrapping_add(checksum_add(after)))
 }
 
-/// Walks standard RFC 8200 IPv6 extension headers (Hop-by-Hop `0`, Routing `43`, Destination
-/// Options `60`) to locate `target_proto`, rejecting fragmented (`44`) or malformed chains and
+/// Walks standard RFC 8200 IPv6 extension headers (Hop-by-Hop `0` and Destination Options `60`)
+/// to locate `target_proto`, excluding Routing Header (`43`, whose RFC 8200 §8.1 final destination
+/// alters the upper-layer pseudo-header, `CRYPTO-08`), Fragment (`44`), and malformed chains, and
 /// bounding traversal to at most 8 extension headers.
 pub(crate) fn find_ipv6_proto_offset(payload: &[u8], pkt_len: usize, target_proto: u8) -> Option<usize> {
     const MAX_IPV6_EXT_HEADERS: usize = 8;
@@ -140,7 +141,7 @@ pub(crate) fn find_ipv6_proto_offset(payload: &[u8], pkt_len: usize, target_prot
             return Some(offset);
         }
         match next_hdr {
-            0 | 43 | 60 => {
+            0 | 60 => {
                 let nh = *payload.get(offset)?;
                 let ext_len = (usize::from(*payload.get(offset.checked_add(1)?)?) + 1) * 8;
                 offset = offset.checked_add(ext_len)?;

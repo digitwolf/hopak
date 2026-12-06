@@ -1,15 +1,19 @@
-//! Static-DH outer stealth header (`masked_seq[8] || auth_tag[16]`) and sliding anti-replay window.
+//! Static-DH outer stealth header (`masked_seq[8] || auth_tag[16]`), nonce-misuse-resistant
+//! `HMAC-SHA256-128` full-payload authentication, per-carrier epoch-aware 2048-bit sliding
+//! anti-replay window, and AES-256 sequence masking (`CRYPTO-03`, `CRYPTO-06`).
 //!
-//! Uses hardware-accelerated CNSA 2.0 `AES-256-GCM` GMAC (`aws-lc-rs`, AES-NI + PCLMULQDQ) with
-//! directional keys derived via HKDF-SHA256 from `X25519(local_secret, peer_public)` so scanners,
-//! forged packets, reflections, and replays are silently dropped before reaching `quinn` while keeping
-//! per-packet CPU overhead minimal.
+//! Replaces static-key `AES-256-GMAC` with `HMAC-SHA256-128` (`aws_lc_rs::hmac::HMAC_SHA256`)
+//! over `seq_be || full_quic_payload` with independent directional keys for UDP and TCP carriers
+//! derived via HKDF-SHA256 from `X25519(local_secret, peer_public)`. Repeating a sequence number
+//! across an RTC-less boot, clock rollback, or VM snapshot restore reveals zero key material.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::cipher::{AES_256, EncryptingKey, EncryptionContext, UnboundCipherKey};
+use aws_lc_rs::hmac::{Context as HmacContext, HMAC_SHA256, Key as HmacKey};
 use hkdf::Hkdf;
 use hopak_proto::WgPublicKey;
 use hopak_trust::WgSecretKey;
@@ -24,20 +28,110 @@ use crate::settings::SECRET_LEN;
 pub const WIRE_HEADER_LEN: usize = 24;
 
 /// HKDF salt for deriving directional outer stealth keys from a static X25519 shared secret.
-const STEALTH_HKDF_SALT: &[u8] = b"hopak/v1/quic-dh-stealth";
-/// Domain-separation label for the 32-byte AES-256-GMAC packet authentication key.
-const PKT_MAC_LABEL: &[u8] = b"hopak/v1/quic-pkt-gmac";
-/// Domain-separation label for the 32-byte AES-256 sequence-masking key.
-const SEQ_MASK_LABEL: &[u8] = b"hopak/v1/quic-seq-mask";
-/// Fixed 4-byte domain prefix for the 96-bit AES-256-GMAC nonce (`"HPK\x01" || seq_be[8]`).
-const GMAC_NONCE_PREFIX: [u8; 4] = *b"HPK\x01";
-/// Width of the sliding anti-replay bitmap in packets (RFC 6479).
-const REPLAY_WINDOW_BITS: u64 = 128;
+const STEALTH_HKDF_SALT: &[u8] = b"hopak/v2/quic-dh-stealth";
+/// Domain-separation label for the 32-byte UDP `HMAC-SHA256-128` packet authentication key.
+const PKT_MAC_UDP_LABEL: &[u8] = b"hopak/v2/quic-pkt-hmac-udp";
+/// Domain-separation label for the 32-byte UDP `AES-256` sequence-masking key.
+const SEQ_MASK_UDP_LABEL: &[u8] = b"hopak/v2/quic-seq-mask-udp";
+/// Domain-separation label for the 32-byte TCP `HMAC-SHA256-128` packet authentication key.
+const PKT_MAC_TCP_LABEL: &[u8] = b"hopak/v2/quic-pkt-hmac-tcp";
+/// Domain-separation label for the 32-byte TCP `AES-256` sequence-masking key.
+const SEQ_MASK_TCP_LABEL: &[u8] = b"hopak/v2/quic-seq-mask-tcp";
 
-/// Pre-expanded hardware AES-256-GMAC + single-block AES-256 sequence-mask cipher pair for one
-/// direction of a peer link.
+/// Number of 64-bit words in [`ReplayWindow`] (`32 * 64 = 2048` packets, absorbing multi-batch
+/// GSO/GRO bursts and carrier reordering without false replay drops, `CRYPTO-03`).
+const REPLAY_WINDOW_WORDS: usize = 32;
+/// Width of the sliding anti-replay bitmap in packets (RFC 6479).
+pub(crate) const REPLAY_WINDOW_BITS: u64 = 2048;
+
+/// Bit shift placing the 24-bit CSPRNG boot epoch in the upper 24 bits of a wire `u64` sequence.
+const EPOCH_SHIFT: u32 = 40;
+/// Bit mask extracting the 24-bit boot epoch (`1..=0x00FF_FFFF` for CSPRNG epochs).
+const EPOCH_MASK: u32 = 0x00FF_FFFF;
+/// Bit mask extracting the 40-bit per-epoch monotonic packet counter (`1..=0xFF_FFFF_FFFF`).
+const COUNTER_MASK: u64 = (1_u64 << EPOCH_SHIFT) - 1;
+/// Bounded ring of retired boot epochs kept per carrier to block cross-epoch Long-Header replay.
+const MAX_RETIRED_EPOCHS: usize = 16;
+
+/// Fallback atomic epoch counter used only if OS CSPRNG fails.
+static FALLBACK_EPOCH: AtomicU32 = AtomicU32::new(1);
+
+/// Packs a 24-bit `epoch` and 40-bit `counter` into one 64-bit wire sequence number.
+#[inline]
+pub(crate) fn pack_epoch_seq(epoch: u32, counter: u64) -> u64 {
+    ((u64::from(epoch & EPOCH_MASK)) << EPOCH_SHIFT) | (counter & COUNTER_MASK)
+}
+
+/// Unpacks a 64-bit wire sequence number into `(epoch_24bit, counter_40bit)`.
+#[inline]
+pub(crate) const fn unpack_epoch_seq(seq: u64) -> (u32, u64) {
+    let epoch = ((seq >> EPOCH_SHIFT) as u32) & EPOCH_MASK;
+    let counter = seq & COUNTER_MASK;
+    (epoch, counter)
+}
+
+/// Draws a non-zero random 24-bit boot epoch from the OS CSPRNG, completely independent of wall
+/// clock so RTC-less boots and NTP rollbacks always start a fresh sequence epoch (`CRYPTO-03`).
+fn random_boot_epoch(avoid: Option<u32>) -> u32 {
+    let mut raw = [0_u8; 4];
+    for _ in 0..4 {
+        let candidate = if aws_lc_rs::rand::fill(&mut raw).is_ok() {
+            u32::from_be_bytes(raw) & EPOCH_MASK
+        } else {
+            FALLBACK_EPOCH.fetch_add(1, Ordering::Relaxed) & EPOCH_MASK
+        };
+        let nonzero = if candidate == 0 { 1 } else { candidate };
+        if Some(nonzero) != avoid {
+            return nonzero;
+        }
+    }
+    let next = avoid.map(|prev| prev.wrapping_add(1) & EPOCH_MASK).unwrap_or(1);
+    if next == 0 { 1 } else { next }
+}
+
+/// Per-carrier monotonic sequence generator carrying a CSPRNG 24-bit boot epoch (`CRYPTO-03`).
+#[derive(Debug, Clone)]
+pub(crate) struct EpochSeq {
+    epoch: u32,
+    counter: u64,
+}
+
+impl EpochSeq {
+    /// Initializes a new sequence space with a fresh CSPRNG 24-bit boot epoch and counter `0`.
+    pub(crate) fn new_random() -> Self {
+        Self {
+            epoch: random_boot_epoch(None),
+            counter: 0,
+        }
+    }
+
+    /// Initializes a sequence space with an explicit epoch (for deterministic unit tests).
+    #[cfg(test)]
+    pub(crate) const fn with_epoch(epoch: u32) -> Self {
+        Self {
+            epoch: epoch & EPOCH_MASK,
+            counter: 0,
+        }
+    }
+
+    /// Reserves `count` (`>= 1`) consecutive sequence numbers within the same boot epoch, rolling
+    /// to a fresh CSPRNG epoch if the 40-bit counter would wrap.
+    pub(crate) fn reserve(&mut self, count: u64) -> u64 {
+        let step = count.max(1);
+        if self.counter.saturating_add(step) > COUNTER_MASK {
+            self.epoch = random_boot_epoch(Some(self.epoch));
+            self.counter = 0;
+        }
+        let first = self.counter + 1;
+        self.counter += step;
+        pack_epoch_seq(self.epoch, first)
+    }
+}
+
+/// Pre-expanded `HMAC-SHA256-128` + single-block `AES-256` sequence-mask cipher pair for one
+/// direction and carrier of a peer link (`CRYPTO-03`, `CRYPTO-06`).
 pub(crate) struct PeerStealthCipher {
-    mac_key: LessSafeKey,
+    mac_key: HmacKey,
     mask_key: EncryptingKey,
 }
 
@@ -47,74 +141,30 @@ impl fmt::Debug for PeerStealthCipher {
     }
 }
 
-/// Leading bytes of a 1-RTT Short-Header QUIC packet bound into the fast outer GMAC commitment
-/// (QUIC flags, DCID, packet number, and start of ciphertext).
-const SHORT_HDR_HEAD_LEN: usize = 32;
-/// Trailing 16-byte QUIC `AES-256-GCM` authentication tag cryptographically committing to every byte
-/// of a 1-RTT packet.
-const SHORT_HDR_TAG_LEN: usize = 16;
-/// Compact commitment buffer length for Short-Header 1-RTT outer GMAC (`len[2] || head[32] || tag[16]`).
-const SHORT_HDR_COMMIT_LEN: usize = 2 + SHORT_HDR_HEAD_LEN + SHORT_HDR_TAG_LEN;
-
 impl PeerStealthCipher {
     fn new(mac_bytes: &[u8; SECRET_LEN], mask_bytes: &[u8; SECRET_LEN]) -> Option<Self> {
-        let mac_unbound = UnboundKey::new(&AES_256_GCM, mac_bytes).ok()?;
+        let mac_key = HmacKey::new(HMAC_SHA256, mac_bytes);
         let mask_unbound = UnboundCipherKey::new(&AES_256, mask_bytes).ok()?;
         let mask_key = EncryptingKey::ecb(mask_unbound).ok()?;
-        Some(Self {
-            mac_key: LessSafeKey::new(mac_unbound),
-            mask_key,
-        })
+        Some(Self { mac_key, mask_key })
     }
 
+    /// Computes `Trunc_128(HMAC-SHA256(mac_key, seq_be || full_quic_payload))` (`CRYPTO-03`,
+    /// `CRYPTO-06`). Nonce-misuse-resistant and authenticates every single byte of `quic_payload`.
     fn compute_pkt_tag(&self, seq: u64, quic_payload: &[u8]) -> [u8; 16] {
-        let mut nonce_bytes = [0_u8; 12];
-        if let Some((prefix, tail)) = nonce_bytes.split_at_mut_checked(4) {
-            prefix.copy_from_slice(&GMAC_NONCE_PREFIX);
-            tail.copy_from_slice(&seq.to_be_bytes());
+        let mut ctx = HmacContext::with_key(&self.mac_key);
+        ctx.update(&seq.to_be_bytes());
+        ctx.update(quic_payload);
+        let tag = ctx.sign();
+        let mut out = [0_u8; 16];
+        if let Some(prefix) = tag.as_ref().get(..16) {
+            out.copy_from_slice(prefix);
         }
-        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-        let mut empty = [];
-
-        // Long-Header (`Initial`/`Handshake`/`0-RTT`) packets authenticate every byte of `quic_payload`.
-        // Short-Header 1-RTT packets (`(first & 0x80) == 0`) already carry QUIC's full-packet 128-bit
-        // AES-256-GCM tag in their last 16 bytes; authenticating `len || head[..32] || tail[len-16..]`
-        // binds the entire packet to the outer stealth tag in 4 GHASH blocks (~20x faster).
-        let is_short_hdr = quic_payload.first().is_some_and(|b| (b & 0x80) == 0);
-        let result = if is_short_hdr
-            && quic_payload.len() >= SHORT_HDR_HEAD_LEN + SHORT_HDR_TAG_LEN
-            && let Ok(pkt_len) = u16::try_from(quic_payload.len())
-            && let Some(head) = quic_payload.get(..SHORT_HDR_HEAD_LEN)
-            && let Some(tail) = quic_payload.get(quic_payload.len() - SHORT_HDR_TAG_LEN..)
-        {
-            let mut commit = [0_u8; SHORT_HDR_COMMIT_LEN];
-            if let Some((len_dst, rest)) = commit.split_at_mut_checked(2)
-                && let Some((head_dst, tail_dst)) = rest.split_at_mut_checked(SHORT_HDR_HEAD_LEN)
-            {
-                len_dst.copy_from_slice(&pkt_len.to_be_bytes());
-                head_dst.copy_from_slice(head);
-                tail_dst.copy_from_slice(tail);
-            }
-            self.mac_key
-                .seal_in_place_separate_tag(nonce, Aad::from(&commit), &mut empty)
-        } else {
-            self.mac_key
-                .seal_in_place_separate_tag(nonce, Aad::from(quic_payload), &mut empty)
-        };
-
-        match result {
-            Ok(tag) => {
-                let mut out = [0_u8; 16];
-                out.copy_from_slice(tag.as_ref());
-                out
-            }
-            Err(_) => [0_u8; 16],
-        }
+        out
     }
 
-    /// Derives the 8-byte sequence mask by encrypting the 16-byte GMAC tag with a single pre-expanded
-    /// hardware AES-256 block (RFC 9001 §5.4.3 style header-protection PRF, avoiding full AEAD/GHASH
-    /// overhead while preserving zero-fingerprint stealth).
+    /// Derives the 8-byte sequence mask by encrypting the 16-byte HMAC tag with a single
+    /// pre-expanded hardware AES-256 block (RFC 9001 §5.4.3 style header-protection PRF).
     fn compute_seq_mask(&self, tag: &[u8; 16]) -> [u8; 8] {
         let mut block = *tag;
         let mut mask = [0_u8; 8];
@@ -145,7 +195,7 @@ impl PeerStealthCipher {
         header
     }
 
-    /// Unmasks the sequence number from `header` without yet verifying the full-payload GMAC.
+    /// Unmasks the sequence number from `header` without yet verifying the full-payload HMAC.
     pub(crate) fn unmask_seq(&self, header: &[u8; WIRE_HEADER_LEN]) -> Option<(u64, [u8; 16])> {
         let masked_seq = header.get(..8)?;
         let got_tag: [u8; 16] = header.get(8..WIRE_HEADER_LEN)?.try_into().ok()?;
@@ -157,7 +207,7 @@ impl PeerStealthCipher {
         Some((u64::from_be_bytes(raw_seq), got_tag))
     }
 
-    /// Verifies `got_tag` against `seq` and `quic_payload` in constant time.
+    /// Verifies `got_tag` against `seq` and the full `quic_payload` in constant time.
     pub(crate) fn verify_tag(&self, seq: u64, got_tag: &[u8; 16], quic_payload: &[u8]) -> bool {
         let expected_tag = self.compute_pkt_tag(seq, quic_payload);
         ct_eq(got_tag, &expected_tag)
@@ -171,11 +221,13 @@ impl PeerStealthCipher {
     }
 }
 
-/// Directional outer stealth ciphers derived from `X25519(local_secret, peer_public)`.
+/// Directional, carrier-separated outer stealth ciphers derived from `X25519(local_secret, peer_public)`.
 #[derive(Clone)]
 pub(crate) struct PeerStealthKeys {
-    pub(crate) tx: Arc<PeerStealthCipher>,
-    pub(crate) rx: Arc<PeerStealthCipher>,
+    pub(crate) udp_tx: Arc<PeerStealthCipher>,
+    pub(crate) udp_rx: Arc<PeerStealthCipher>,
+    pub(crate) tcp_tx: Arc<PeerStealthCipher>,
+    pub(crate) tcp_rx: Arc<PeerStealthCipher>,
 }
 
 impl fmt::Debug for PeerStealthKeys {
@@ -194,8 +246,8 @@ const _: () = {
 };
 
 impl PeerStealthKeys {
-    /// Derives directional `tx` and `rx` hardware AES-256-GMAC ciphers from static X25519 DH,
-    /// returning `None` if `peer_key` is a low-order point (RFC 7748 section 6.1).
+    /// Derives directional, UDP/TCP domain-separated `HMAC-SHA256-128` + `AES-256` mask ciphers
+    /// from static X25519 DH, returning `None` if `peer_key` is a low-order point (RFC 7748 §6.1).
     pub(crate) fn derive(local_secret: &WgSecretKey, peer_key: WgPublicKey) -> Option<Self> {
         let shared = Zeroizing::new(x25519(*local_secret.expose_bytes(), *peer_key.as_bytes()));
         let mut nonzero = 0_u8;
@@ -206,15 +258,44 @@ impl PeerStealthKeys {
             return None;
         }
         let local_pub = local_secret.public_key();
-        let tx_mac = derive_key(&shared, PKT_MAC_LABEL, local_pub, peer_key);
-        let tx_mask = derive_key(&shared, SEQ_MASK_LABEL, local_pub, peer_key);
-        let rx_mac = derive_key(&shared, PKT_MAC_LABEL, peer_key, local_pub);
-        let rx_mask = derive_key(&shared, SEQ_MASK_LABEL, peer_key, local_pub);
+        let (udp_tx, udp_rx) = derive_carrier_ciphers(
+            &shared,
+            PKT_MAC_UDP_LABEL,
+            SEQ_MASK_UDP_LABEL,
+            local_pub,
+            peer_key,
+        )?;
+        let (tcp_tx, tcp_rx) = derive_carrier_ciphers(
+            &shared,
+            PKT_MAC_TCP_LABEL,
+            SEQ_MASK_TCP_LABEL,
+            local_pub,
+            peer_key,
+        )?;
         Some(Self {
-            tx: Arc::new(PeerStealthCipher::new(&tx_mac, &tx_mask)?),
-            rx: Arc::new(PeerStealthCipher::new(&rx_mac, &rx_mask)?),
+            udp_tx,
+            udp_rx,
+            tcp_tx,
+            tcp_rx,
         })
     }
+}
+
+fn derive_carrier_ciphers(
+    shared: &[u8; SECRET_LEN],
+    mac_label: &[u8],
+    mask_label: &[u8],
+    local_pub: WgPublicKey,
+    peer_key: WgPublicKey,
+) -> Option<(Arc<PeerStealthCipher>, Arc<PeerStealthCipher>)> {
+    let out_mac = derive_key(shared, mac_label, local_pub, peer_key);
+    let out_mask = derive_key(shared, mask_label, local_pub, peer_key);
+    let in_mac = derive_key(shared, mac_label, peer_key, local_pub);
+    let in_mask = derive_key(shared, mask_label, peer_key, local_pub);
+    Some((
+        Arc::new(PeerStealthCipher::new(&out_mac, &out_mask)?),
+        Arc::new(PeerStealthCipher::new(&in_mac, &in_mask)?),
+    ))
 }
 
 fn derive_key(
@@ -233,48 +314,191 @@ fn derive_key(
     out
 }
 
-/// 128-packet sliding anti-replay window (RFC 6479) for outer stealth sequence numbers.
+/// 2048-packet sliding anti-replay window (RFC 6479) for outer stealth sequence counters (`CRYPTO-03`).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ReplayWindow {
     highest: u64,
-    bitmap: u128,
+    bitmap: [u64; REPLAY_WINDOW_WORDS],
 }
 
 impl ReplayWindow {
-    /// Returns `true` if `seq` is non-zero, within the window, and has not been seen yet.
-    pub(crate) const fn accepts(&self, seq: u64) -> bool {
-        if seq == 0 {
+    /// Returns `true` if `counter` is non-zero, within the 2048-packet window, and unseen.
+    pub(crate) fn accepts(&self, counter: u64) -> bool {
+        if counter == 0 {
             return false;
         }
-        if seq > self.highest {
+        if counter > self.highest {
             return true;
         }
-        let diff = self.highest - seq;
+        let diff = self.highest - counter;
         if diff >= REPLAY_WINDOW_BITS {
             return false;
         }
-        let mask = 1_u128 << diff;
-        (self.bitmap & mask) == 0
+        let Ok(word_idx) = usize::try_from(diff / 64) else {
+            return false;
+        };
+        let bit = diff % 64;
+        self.bitmap
+            .get(word_idx)
+            .is_some_and(|word| (word & (1_u64 << bit)) == 0)
     }
 
-    /// Records `seq` as seen after authentication succeeds (returns `true` iff fresh).
-    pub(crate) fn record(&mut self, seq: u64) -> bool {
-        if !self.accepts(seq) {
+    /// Records `counter` as seen after HMAC verification succeeds (returns `true` iff fresh).
+    pub(crate) fn record(&mut self, counter: u64) -> bool {
+        if !self.accepts(counter) {
             return false;
         }
-        if seq > self.highest {
-            let shift = seq - self.highest;
+        if counter > self.highest {
+            let shift = counter - self.highest;
             if shift >= REPLAY_WINDOW_BITS {
-                self.bitmap = 1;
+                self.bitmap = [0_u64; REPLAY_WINDOW_WORDS];
+                if let Some(first) = self.bitmap.first_mut() {
+                    *first = 1;
+                }
             } else {
-                self.bitmap = (self.bitmap << shift) | 1;
+                let word_shift = usize::try_from(shift / 64).unwrap_or(REPLAY_WINDOW_WORDS);
+                let bit_shift = u32::try_from(shift % 64).unwrap_or(0);
+                for dst in (0..REPLAY_WINDOW_WORDS).rev() {
+                    let next_word = if dst < word_shift {
+                        0
+                    } else {
+                        let src = dst - word_shift;
+                        let mut val = self.bitmap.get(src).copied().unwrap_or(0) << bit_shift;
+                        if bit_shift > 0 && src > 0 {
+                            val |= self.bitmap.get(src - 1).copied().unwrap_or(0) >> (64 - bit_shift);
+                        }
+                        val
+                    };
+                    if let Some(slot) = self.bitmap.get_mut(dst) {
+                        *slot = next_word;
+                    }
+                }
+                if let Some(first) = self.bitmap.first_mut() {
+                    *first |= 1;
+                }
             }
-            self.highest = seq;
+            self.highest = counter;
         } else {
-            let diff = self.highest - seq;
-            self.bitmap |= 1_u128 << diff;
+            let diff = self.highest - counter;
+            let Ok(word_idx) = usize::try_from(diff / 64) else {
+                return false;
+            };
+            let bit = diff % 64;
+            if let Some(word) = self.bitmap.get_mut(word_idx) {
+                *word |= 1_u64 << bit;
+            }
         }
         true
+    }
+}
+
+/// Epoch-aware per-carrier anti-replay state (`CRYPTO-03`).
+///
+/// Tracks an active `(boot_epoch, 2048-bit ReplayWindow)`, an optional pending boot epoch opened
+/// strictly by an authenticated Long-Header handshake (so an incomplete reconnect never disturbs
+/// the active 1-RTT session), and a bounded ring of retired epochs to prevent epoch-rollback
+/// replay across reboots or RTC-less boots.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CarrierReplayState {
+    active_epoch: Option<u32>,
+    active_window: ReplayWindow,
+    pending_epoch: Option<(u32, ReplayWindow)>,
+    retired_epochs: VecDeque<u32>,
+}
+
+impl CarrierReplayState {
+    /// Returns `true` if `seq` is eligible for acceptance (before computing the full-payload HMAC).
+    ///
+    /// `allow_new_epoch` should be `true` ONLY for QUIC Long-Header packets or TCP/443 Upgrade
+    /// handshakes; Short-Header 1-RTT packets may never open a brand-new unseen epoch.
+    pub(crate) fn accepts(&self, seq: u64, allow_new_epoch: bool) -> bool {
+        let (epoch, counter) = unpack_epoch_seq(seq);
+        if counter == 0 {
+            return false;
+        }
+        match self.active_epoch {
+            None => true,
+            Some(active) if active == epoch => self.active_window.accepts(counter),
+            Some(_) => {
+                if self.retired_epochs.contains(&epoch) {
+                    return false;
+                }
+                if let Some((pend, pend_win)) = &self.pending_epoch
+                    && *pend == epoch
+                {
+                    return pend_win.accepts(counter);
+                }
+                allow_new_epoch
+            }
+        }
+    }
+
+    /// Records `seq` after full-payload HMAC verification succeeds.
+    ///
+    /// When `promote_immediately` is `true` (used by authenticated TCP/443 Upgrades), a fresh
+    /// unseen epoch immediately retires the previous active epoch. When `false` (UDP Long-Header
+    /// handshakes), the fresh epoch is staged in `pending_epoch` until [`Self::promote_pending`]
+    /// is called upon mTLS handshake completion.
+    pub(crate) fn record(&mut self, seq: u64, allow_new_epoch: bool, promote_immediately: bool) -> bool {
+        let (epoch, counter) = unpack_epoch_seq(seq);
+        if counter == 0 {
+            return false;
+        }
+        match self.active_epoch {
+            None => {
+                self.active_epoch = Some(epoch);
+                self.active_window.record(counter)
+            }
+            Some(active) if active == epoch => self.active_window.record(counter),
+            Some(_) => {
+                if self.retired_epochs.contains(&epoch) {
+                    return false;
+                }
+                if let Some((pend, pend_win)) = self.pending_epoch.as_mut()
+                    && *pend == epoch
+                {
+                    let ok = pend_win.record(counter);
+                    if ok && promote_immediately {
+                        self.promote_pending();
+                    }
+                    return ok;
+                }
+                if !allow_new_epoch {
+                    return false;
+                }
+                let mut fresh_win = ReplayWindow::default();
+                if !fresh_win.record(counter) {
+                    return false;
+                }
+                if promote_immediately {
+                    self.retire_active_and_install(epoch, fresh_win);
+                } else {
+                    self.pending_epoch = Some((epoch, fresh_win));
+                }
+                true
+            }
+        }
+    }
+
+    /// Promotes any staged `pending_epoch` to active upon mTLS handshake completion, retiring the
+    /// previous boot epoch into the bounded ring.
+    pub(crate) fn promote_pending(&mut self) {
+        if let Some((new_epoch, new_win)) = self.pending_epoch.take() {
+            self.retire_active_and_install(new_epoch, new_win);
+        }
+    }
+
+    fn retire_active_and_install(&mut self, new_epoch: u32, new_win: ReplayWindow) {
+        if let Some(old_epoch) = self.active_epoch.replace(new_epoch)
+            && old_epoch != new_epoch
+            && !self.retired_epochs.contains(&old_epoch)
+        {
+            if self.retired_epochs.len() >= MAX_RETIRED_EPOCHS {
+                let _ = self.retired_epochs.pop_front();
+            }
+            self.retired_epochs.push_back(old_epoch);
+        }
+        self.active_window = new_win;
     }
 }
 
@@ -295,42 +519,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn static_dh_aes_gmac_envelope_roundtrips_resists_reflection_and_hides_seq() {
+    fn static_dh_hmac_envelope_roundtrips_separates_carriers_and_authenticates_full_payload() {
         let sk_a = WgSecretKey::from_bytes(&[0x11; 32]);
         let sk_b = WgSecretKey::from_bytes(&[0x22; 32]);
         let keys_a = PeerStealthKeys::derive(&sk_a, sk_b.public_key()).expect("valid DH");
         let keys_b = PeerStealthKeys::derive(&sk_b, sk_a.public_key()).expect("valid DH");
 
         let payload = b"encrypted quic datagram payload";
-        let h1 = keys_a.tx.seal_header(42, payload);
-        let h2 = keys_a.tx.seal_header(43, payload);
+        let h1 = keys_a.udp_tx.seal_header(42, payload);
+        let h2 = keys_a.udp_tx.seal_header(43, payload);
         assert_ne!(h1[..8], 42_u64.to_be_bytes(), "seq must be masked on wire");
         assert_ne!(h1[..8], h2[..8], "consecutive masked seqs must look random");
 
-        assert_eq!(keys_b.rx.open_header(&h1, payload), Some(42));
-        assert_eq!(keys_b.rx.open_header(&h2, payload), Some(43));
+        assert_eq!(keys_b.udp_rx.open_header(&h1, payload), Some(42));
+        assert_eq!(keys_b.udp_rx.open_header(&h2, payload), Some(43));
         // Reflection back to sender must fail (directional keys).
-        assert_eq!(keys_a.rx.open_header(&h1, payload), None);
-        // Any bit flip in payload or header must fail (Long-Header full-payload authentication).
-        let mut long_hdr = vec![0xC0_u8; 120];
-        let lh = keys_a.tx.seal_header(44, &long_hdr);
-        assert_eq!(keys_b.rx.open_header(&lh, &long_hdr), Some(44));
-        long_hdr[60] ^= 0x01;
-        assert_eq!(keys_b.rx.open_header(&lh, &long_hdr), None);
+        assert_eq!(keys_a.udp_rx.open_header(&h1, payload), None);
+        // Cross-carrier replay (UDP -> TCP) must fail (carrier domain separation).
+        assert_eq!(keys_b.tcp_rx.open_header(&h1, payload), None);
 
-        // Short-Header 1-RTT authentication binds header, length, and trailing 16-byte QUIC AEAD tag.
+        // CRYPTO-06: Short-Header 1-RTT MUST authenticate EVERY byte, including middle bytes
+        // between offset 32 and len - 16.
         let mut short_hdr = vec![0x40_u8; 1280];
-        let sh = keys_a.tx.seal_header(45, &short_hdr);
-        assert_eq!(keys_b.rx.open_header(&sh, &short_hdr), Some(45));
-        let mut short_tag_flip = short_hdr.clone();
-        short_tag_flip[1279] ^= 0x80;
-        assert_eq!(keys_b.rx.open_header(&sh, &short_tag_flip), None);
+        let sh = keys_a.udp_tx.seal_header(45, &short_hdr);
+        assert_eq!(keys_b.udp_rx.open_header(&sh, &short_hdr), Some(45));
+
+        let mut mid_flip = short_hdr.clone();
+        mid_flip[500] ^= 0x01;
+        assert_eq!(
+            keys_b.udp_rx.open_header(&sh, &mid_flip),
+            None,
+            "middle-byte tampering in Short-Header payload must be rejected"
+        );
+
+        let mut tail_flip = short_hdr.clone();
+        tail_flip[1279] ^= 0x80;
+        assert_eq!(keys_b.udp_rx.open_header(&sh, &tail_flip), None);
         short_hdr.push(0x00);
-        assert_eq!(keys_b.rx.open_header(&sh, &short_hdr), None);
+        assert_eq!(keys_b.udp_rx.open_header(&sh, &short_hdr), None);
     }
 
     #[test]
-    fn replay_window_accepts_reordered_and_rejects_duplicates_and_stale() {
+    fn replay_window_2048_accepts_wide_reordering_and_rejects_duplicates_and_stale() {
         let mut win = ReplayWindow::default();
         assert!(!win.record(0));
         assert!(win.record(100));
@@ -338,9 +568,63 @@ mod tests {
         assert!(win.record(99));
         assert!(win.record(1));
         assert!(!win.record(99));
-        assert!(win.record(300));
-        assert!(!win.record(172));
-        assert!(win.record(173));
-        assert!(!win.record(173));
+
+        // Advance past 2048 window edge.
+        assert!(win.record(3000));
+        // 3000 - 2048 = 952 is outside the 2048-bit window -> rejected.
+        assert!(!win.record(952));
+        // 3000 - 2047 = 953 is inside the 2048-bit window -> accepted once.
+        assert!(win.record(953));
+        assert!(!win.record(953));
+        // Boundary around word transitions (63, 64, 65, 128, 1024).
+        for delta in [1_u64, 63, 64, 65, 127, 128, 512, 1024, 2046] {
+            let seq = 3000 - delta;
+            assert!(win.record(seq), "delta {delta} must be accepted once");
+            assert!(!win.record(seq), "delta {delta} duplicate must be rejected");
+        }
+    }
+
+    #[test]
+    fn carrier_replay_handles_rtc_less_reboot_epoch_switch_and_blocks_retired_epoch_replay() {
+        let mut state = CarrierReplayState::default();
+        let mut boot1 = EpochSeq::with_epoch(0xAB_CDEF);
+        let s1 = boot1.reserve(1);
+        let s2 = boot1.reserve(1);
+        assert!(state.record(s1, true, false));
+        assert!(state.record(s2, false, false));
+        assert!(
+            !state.record(s2, false, false),
+            "duplicate in active epoch rejected"
+        );
+
+        // Peer reboots with a numerically SMALLER random epoch (e.g. clock rollback / RTC-less boot).
+        let mut boot2 = EpochSeq::with_epoch(0x00_0042);
+        let r1 = boot2.reserve(1);
+        let r2 = boot2.reserve(1);
+
+        // Short-Header packet cannot open an unseen epoch.
+        assert!(!state.accepts(r1, false));
+        assert!(!state.record(r1, false, false));
+
+        // Long-Header Initial opens pending_epoch without clobbering active boot1 window.
+        assert!(state.accepts(r1, true));
+        assert!(state.record(r1, true, false));
+        assert!(
+            !state.record(r1, true, false),
+            "replay of pending Initial rejected"
+        );
+
+        // Active boot1 session still works until handshake completes!
+        let s3 = boot1.reserve(1);
+        assert!(state.record(s3, false, false));
+
+        // Handshake completes -> promote pending boot2 epoch, retiring boot1.
+        state.promote_pending();
+        assert!(state.record(r2, false, false));
+
+        // Replaying old boot1 epoch (even with higher counter or Long-Header) is rejected!
+        let s4 = boot1.reserve(1);
+        assert!(!state.accepts(s4, true));
+        assert!(!state.record(s4, true, false));
     }
 }

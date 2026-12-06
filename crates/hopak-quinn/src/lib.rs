@@ -34,7 +34,8 @@ mod verify;
 pub use backend::QuinnBackend;
 pub use certs::{
     CERT_MAX_LIFETIME_SECS, CERT_ROTATION_SECS, MIN_CERT_LIFETIME_SECS, NodeCertBundle, OwnerCaSigner,
-    RevokedCertEntry, SignedQuicCrl, build_node_cert, derive_participant_spki, extract_cert_serial, peer_uri,
+    RevokedCertEntry, SignedQuicCrl, build_node_cert, build_node_cert_with_seed, derive_participant_spki,
+    derive_participant_spki_from_seed, extract_cert_serial, extract_cert_validity, peer_uri,
     verify_owner_ca_chain_with_crls,
 };
 pub use congestion::UnconstrainedTunnelConfig;
@@ -47,7 +48,7 @@ pub use mux::WIRE_HEADER_LEN;
 pub use settings::{
     BackendKind, CaSecretSeed, CertMode, CongestionKind, DEFAULT_QUIC_PORT, DEFAULT_TCP_FAILOVER_TIMEOUT,
     DEFAULT_TCP_FALLBACK_PORT, DEFAULT_TCP_FALLBACK_SNI, DEFAULT_UDP_RECOVERY_PROBE_INTERVAL,
-    OwnerCaMaterial, PeerCarrier, PqKem, PqSig, QuicSpkiCommit, QuinnSettings, SECRET_LEN,
+    OwnerCaMaterial, PeerCarrier, PqKem, PqSig, QuicIdentitySeed, QuicSpkiCommit, QuinnSettings, SECRET_LEN,
     SupportedProtocols, TcpFallbackMode, TcpFallbackSettings, TcpFallbackStats,
 };
 pub use tun::{

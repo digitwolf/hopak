@@ -303,6 +303,8 @@ async fn immediate_peer_authenticated_on_handshake_and_roam_without_snapshot() {
 
     let addr_a_1 = configure_loopback(&mut a, sk_a).await;
     let addr_b = configure_loopback(&mut b, sk_b).await;
+    a.pin_peer_spki(pk_b, b.local_spki_commit().expect("B spki"));
+    b.pin_peer_spki(pk_a, a.local_spki_commit().expect("A spki"));
 
     b.apply(&[PeerOp::Upsert {
         key: pk_a,

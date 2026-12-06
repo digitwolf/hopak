@@ -9,14 +9,15 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use hopak_core::{DeviceId, DeviceSpec, IpNet, PeerOp, PeerStats, WgBackend};
 use hopak_proto::WgPublicKey;
 use hopak_quinn::{
-    BackendKind, CaSecretSeed, CertMode, CongestionKind, OwnerCaMaterial, OwnerCaSigner, PacketTap, PqKem,
-    PqSig, QuicSpkiCommit, QuinnBackend, QuinnSettings, build_node_cert, derive_participant_spki, peer_uri,
+    BackendKind, CERT_ROTATION_SECS, CaSecretSeed, CertMode, CongestionKind, OwnerCaMaterial, OwnerCaSigner,
+    PacketTap, PqKem, PqSig, QuicIdentitySeed, QuicSpkiCommit, QuinnBackend, QuinnSettings,
+    build_node_cert_with_seed, derive_participant_spki_from_seed, peer_uri,
 };
 use hopak_trust::WgSecretKey;
 use sha2::{Digest as _, Sha256};
@@ -29,6 +30,17 @@ const IPV6_SPOOF: Ipv6Addr = Ipv6Addr::new(0xFD00, 0x4850, 0, 0, 0, 0, 0, 99);
 
 fn secret_key(seed_byte: u8) -> WgSecretKey {
     WgSecretKey::from_bytes(&[seed_byte; 32])
+}
+
+fn identity_seed(seed_byte: u8) -> QuicIdentitySeed {
+    QuicIdentitySeed::from_bytes(&[seed_byte.wrapping_add(0x80); 32])
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after unix epoch")
+        .as_secs()
 }
 
 fn host_net(addr: Ipv6Addr) -> IpNet {
@@ -72,6 +84,7 @@ async fn find_peer(backend: &mut QuinnBackend, key: WgPublicKey) -> PeerStats {
 fn deterministic_spki_keys_owner_ca_cross_check_and_secret_debug() {
     let sk = secret_key(0x11);
     let pk = sk.public_key();
+    let id_seed = identity_seed(0x11);
 
     for sig in [PqSig::MlDsa87, PqSig::MlDsa65] {
         let s = loopback_settings(
@@ -80,14 +93,17 @@ fn deterministic_spki_keys_owner_ca_cross_check_and_secret_debug() {
             sig,
             CongestionKind::Unconstrained,
         );
-        let b1 = build_node_cert(&sk, &s).expect("first build succeeds");
-        let b2 = build_node_cert(&sk, &s).expect("second build succeeds");
+        let b1 = build_node_cert_with_seed(pk, &id_seed, &s).expect("first build succeeds");
+        let b2 = build_node_cert_with_seed(pk, &id_seed, &s).expect("second build succeeds");
         // Key derivation (SPKI, QuicSpkiCommit, PKCS#8 seed) is 100% deterministic across invocations,
         // while FIPS 204 ML-DSA signatures are hedged against fault injection.
         assert_eq!(b1.spki_der, b2.spki_der);
         assert_eq!(b1.spki_commit, b2.spki_commit);
         assert_eq!(b1.pkcs8_der.secret_pkcs8_der(), b2.pkcs8_der.secret_pkcs8_der());
-        assert_eq!(derive_participant_spki(&sk, sig).expect("spki"), b1.spki_der);
+        assert_eq!(
+            derive_participant_spki_from_seed(&id_seed, pk, sig).expect("spki"),
+            b1.spki_der
+        );
     }
 
     let ca_seed_bytes = [0xAB_u8; 32];
@@ -99,8 +115,10 @@ fn deterministic_spki_keys_owner_ca_cross_check_and_secret_debug() {
     let signer1 = OwnerCaSigner::new(CaSecretSeed::from_bytes(&ca_seed_bytes), PqSig::MlDsa87);
     let signer2 = OwnerCaSigner::new(CaSecretSeed::from_bytes(&ca_seed_bytes), PqSig::MlDsa87);
     let root2 = signer2.root_ca_cert_der().expect("root2");
-    let spki = derive_participant_spki(&sk, PqSig::MlDsa87).expect("participant spki");
-    let leaf1 = signer1.issue_participant_cert(pk, &spki).expect("issue leaf1");
+    let spki = derive_participant_spki_from_seed(&id_seed, pk, PqSig::MlDsa87).expect("participant spki");
+    let leaf1 = signer1
+        .issue_participant_cert_at(pk, &spki, unix_now().saturating_sub(60), CERT_ROTATION_SECS)
+        .expect("issue leaf1");
 
     // Verify `leaf1` issued by `signer1` validates against `root2` from `signer2` (proving deterministic
     // Root CA keypair & Subject DN derivation).
@@ -114,7 +132,8 @@ fn deterministic_spki_keys_owner_ca_cross_check_and_secret_debug() {
         root_ca_cert_der: root2.to_vec(),
         participant_cert_der: leaf1.to_vec(),
     });
-    let bundle = build_node_cert(&sk, &ca_settings).expect("cross-verified OwnerCa bundle");
+    let bundle =
+        build_node_cert_with_seed(pk, &id_seed, &ca_settings).expect("cross-verified OwnerCa bundle");
     assert_eq!(bundle.spki_der, spki);
     assert!(peer_uri(pk).starts_with("urn:hopak:peer:"));
 
@@ -148,7 +167,10 @@ async fn self_issued_hybrid_and_cnsa2_lazy_handshake_and_stats() {
         let pk_a = sk_a.public_key();
         let pk_b = sk_b.public_key();
 
-        let settings = loopback_settings(CertMode::SelfIssued, kem, sig, CongestionKind::Unconstrained);
+        let mut settings = loopback_settings(CertMode::SelfIssued, kem, sig, CongestionKind::Unconstrained);
+        // Unpinned TOFU fails closed by default (CRYPTO-02); opt in explicitly only for the
+        // `pin = false` legacy compatibility sub-case.
+        settings.allow_unpinned_self_issued_tofu = !pin;
         let (mut back_a, mut tap_a) =
             QuinnBackend::open_in_memory(DeviceId::Mesh, settings.clone()).expect("open A");
         let (mut back_b, mut tap_b) = QuinnBackend::open_in_memory(DeviceId::Mesh, settings).expect("open B");
@@ -242,11 +264,17 @@ fn build_owner_ca_node_settings(
     signer: &OwnerCaSigner,
     root_der: &[u8],
     sk: &WgSecretKey,
+    id_seed: &QuicIdentitySeed,
     cc: CongestionKind,
 ) -> QuinnSettings {
-    let spki = derive_participant_spki(sk, PqSig::MlDsa87).expect("spki");
+    let spki = derive_participant_spki_from_seed(id_seed, sk.public_key(), PqSig::MlDsa87).expect("spki");
     let cert = signer
-        .issue_participant_cert(sk.public_key(), &spki)
+        .issue_participant_cert_at(
+            sk.public_key(),
+            &spki,
+            unix_now().saturating_sub(60),
+            CERT_ROTATION_SECS,
+        )
         .expect("issue cert")
         .to_vec();
     let mut set = loopback_settings(CertMode::OwnerCa, PqKem::MlKem1024, PqSig::MlDsa87, cc);
@@ -264,14 +292,18 @@ async fn owner_ca_mode_mutual_auth_bbr_and_revocation() {
 
     let sk_a = secret_key(0x31);
     let sk_b = secret_key(0x32);
+    let id_a = identity_seed(0x31);
+    let id_b = identity_seed(0x32);
     let pk_a = sk_a.public_key();
     let pk_b = sk_b.public_key();
 
-    let set_a = build_owner_ca_node_settings(&ca_signer, &root_der, &sk_a, CongestionKind::Bbr);
-    let set_b = build_owner_ca_node_settings(&ca_signer, &root_der, &sk_b, CongestionKind::Bbr);
+    let set_a = build_owner_ca_node_settings(&ca_signer, &root_der, &sk_a, &id_a, CongestionKind::Bbr);
+    let set_b = build_owner_ca_node_settings(&ca_signer, &root_der, &sk_b, &id_b, CongestionKind::Bbr);
 
     let (mut back_a, mut tap_a) = QuinnBackend::open_in_memory(DeviceId::Mesh, set_a).expect("open A");
     let (mut back_b, mut tap_b) = QuinnBackend::open_in_memory(DeviceId::Mesh, set_b).expect("open B");
+    back_a = back_a.with_identity_seed(id_a);
+    back_b = back_b.with_identity_seed(id_b);
 
     back_a
         .configure(&DeviceSpec {
@@ -464,14 +496,25 @@ async fn rogue_owner_ca_and_spoofed_inner_source_ip_are_rejected() {
 
     let sk_a = secret_key(0x45);
     let sk_b = secret_key(0x46);
+    let id_a = identity_seed(0x45);
+    let id_b = identity_seed(0x46);
     let pk_a = sk_a.public_key();
     let pk_b = sk_b.public_key();
 
-    let set_a = build_owner_ca_node_settings(&ca_good, &root_good, &sk_a, CongestionKind::Unconstrained);
-    let set_b = build_owner_ca_node_settings(&ca_rogue, &root_rogue, &sk_b, CongestionKind::Unconstrained);
+    let set_a =
+        build_owner_ca_node_settings(&ca_good, &root_good, &sk_a, &id_a, CongestionKind::Unconstrained);
+    let set_b = build_owner_ca_node_settings(
+        &ca_rogue,
+        &root_rogue,
+        &sk_b,
+        &id_b,
+        CongestionKind::Unconstrained,
+    );
 
     let (mut back_a, mut tap_a) = QuinnBackend::open_in_memory(DeviceId::Mesh, set_a).expect("A");
     let (mut back_b, tap_b) = QuinnBackend::open_in_memory(DeviceId::Mesh, set_b).expect("B");
+    back_a = back_a.with_identity_seed(id_a);
+    back_b = back_b.with_identity_seed(id_b);
     back_a
         .configure(&DeviceSpec {
             device: DeviceId::Mesh,
@@ -581,6 +624,8 @@ async fn setup_live_pair(
         .expect("cfg B");
     let addr_a = back_a.local_udp_addr().expect("addr A");
     let addr_b = back_b.local_udp_addr().expect("addr B");
+    back_a.pin_peer_spki(pk_b, back_b.local_spki_commit().expect("B spki"));
+    back_b.pin_peer_spki(pk_a, back_a.local_spki_commit().expect("A spki"));
     back_a
         .apply(&[PeerOp::Upsert {
             key: pk_b,
@@ -890,6 +935,8 @@ async fn simultaneous_open_and_key_rotation_preserve_peers() {
 
     let addr_a1 = back_a.local_udp_addr().expect("addr A1");
     let addr_b = back_b.local_udp_addr().expect("addr B");
+    back_a.pin_peer_spki(pk_b, back_b.local_spki_commit().expect("B spki"));
+    back_b.pin_peer_spki(pk_a1, back_a.local_spki_commit().expect("A spki"));
 
     back_a
         .apply(&[PeerOp::Upsert {

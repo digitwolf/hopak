@@ -26,6 +26,7 @@ pub(crate) struct BytesSlabPool {
     slab_bytes: usize,
     max_slabs: usize,
     alloc_count: u64,
+    fallback_count: u64,
 }
 
 impl BytesSlabPool {
@@ -41,6 +42,7 @@ impl BytesSlabPool {
             slab_bytes,
             max_slabs,
             alloc_count: 1,
+            fallback_count: 0,
         }
     }
 
@@ -50,12 +52,19 @@ impl BytesSlabPool {
     }
 
     /// Copies `data` into the active reusable slab and returns an immutable [`Bytes`] slice.
+    ///
+    /// Falls back to an exact-sized [`Bytes::copy_from_slice`] when all `max_slabs` slabs are
+    /// pinned (`CRYPTO-15`), avoiding `256 KiB` slab-per-packet heap blowup.
     pub(crate) fn copy_slice(&mut self, data: &[u8]) -> Bytes {
         if data.is_empty() {
             return Bytes::new();
         }
-        let idx = self.acquire_slab_index(data.len());
+        let Some(idx) = self.acquire_slab_index(data.len()) else {
+            self.fallback_count = self.fallback_count.saturating_add(1);
+            return Bytes::copy_from_slice(data);
+        };
         let Some(slab) = self.slabs.get_mut(idx) else {
+            self.fallback_count = self.fallback_count.saturating_add(1);
             return Bytes::copy_from_slice(data);
         };
         slab.clear();
@@ -65,29 +74,34 @@ impl BytesSlabPool {
 
     /// Reserves at least `needed` bytes in a reusable slab, invokes `build` to populate and patch
     /// the packet in-place without an intermediate `Vec`, and returns the frozen [`Bytes`].
+    ///
+    /// Falls back to an exact-sized [`BytesMut::with_capacity`] when all `max_slabs` slabs are
+    /// pinned (`CRYPTO-15`).
     pub(crate) fn alloc_and_patch(&mut self, needed: usize, build: impl FnOnce(&mut BytesMut)) -> Bytes {
         if needed == 0 {
             return Bytes::new();
         }
-        let idx = self.acquire_slab_index(needed);
-        if let Some(slab) = self.slabs.get_mut(idx) {
+        if let Some(idx) = self.acquire_slab_index(needed)
+            && let Some(slab) = self.slabs.get_mut(idx)
+        {
             slab.clear();
             build(slab);
             return slab.split().freeze();
         }
+        self.fallback_count = self.fallback_count.saturating_add(1);
         let mut fallback = BytesMut::with_capacity(needed);
         build(&mut fallback);
         fallback.freeze()
     }
 
-    fn acquire_slab_index(&mut self, needed: usize) -> usize {
+    fn acquire_slab_index(&mut self, needed: usize) -> Option<usize> {
         let reclaim_target = self.slab_bytes.max(needed);
         if let Some(active_slab) = self.slabs.get_mut(self.active) {
             if active_slab.capacity() >= needed {
-                return self.active;
+                return Some(self.active);
             }
             if active_slab.is_empty() && active_slab.try_reclaim(reclaim_target) {
-                return self.active;
+                return Some(self.active);
             }
         }
 
@@ -98,7 +112,7 @@ impl BytesSlabPool {
                 && (slab.capacity() >= needed || (slab.is_empty() && slab.try_reclaim(reclaim_target)))
             {
                 self.active = idx;
-                return idx;
+                return Some(idx);
             }
         }
 
@@ -106,27 +120,23 @@ impl BytesSlabPool {
             self.slabs.push(BytesMut::with_capacity(reclaim_target));
             self.alloc_count = self.alloc_count.saturating_add(1);
             self.active = len;
-            return self.active;
+            return Some(self.active);
         }
 
-        if len > 0 {
-            self.active = (self.active + 1) % len;
-            if let Some(slot) = self.slabs.get_mut(self.active) {
-                *slot = BytesMut::with_capacity(reclaim_target);
-                self.alloc_count = self.alloc_count.saturating_add(1);
-            }
-            return self.active;
-        }
-
-        self.slabs.push(BytesMut::with_capacity(reclaim_target));
-        self.alloc_count = self.alloc_count.saturating_add(1);
-        self.active = 0;
-        0
+        // All `max_slabs` slabs are saturated with pinned downstream slices; return `None` so
+        // callers fall back to an exact-sized per-packet allocation instead of allocating fresh
+        // full-sized slabs (CRYPTO-15).
+        None
     }
 
     #[cfg(test)]
     fn alloc_count(&self) -> u64 {
         self.alloc_count
+    }
+
+    #[cfg(test)]
+    fn fallback_count(&self) -> u64 {
+        self.fallback_count
     }
 
     #[cfg(test)]
@@ -158,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn slab_pool_respects_max_slabs_bound_under_pinned_pressure() {
+    fn slab_pool_falls_back_to_exact_bytes_on_saturation_without_replacing_slabs() {
         let mut pool = BytesSlabPool::new(2048, 3);
         let payload = [0xAB_u8; 1024];
         let mut pinned = Vec::new();
@@ -166,16 +176,27 @@ mod tests {
             pinned.push(pool.copy_slice(&payload));
         }
         assert_eq!(pool.slab_count(), 3, "pool must never retain more than max_slabs");
-        assert!(pool.alloc_count() >= 4);
+        assert_eq!(
+            pool.alloc_count(),
+            3,
+            "saturated pool must not allocate replacement slabs"
+        );
+        assert_eq!(
+            pool.fallback_count(),
+            6,
+            "packets beyond 3 slabs x 2 packets must use exact-sized Bytes fallback"
+        );
 
-        // Once pinned packets drop, subsequent steady-state writes recycle existing slabs.
+        // Once pinned packets drop, subsequent steady-state writes recycle existing slabs cleanly.
         pinned.clear();
         let allocs_before = pool.alloc_count();
+        let fallbacks_before = pool.fallback_count();
         for _ in 0..100 {
             let pkt = pool.copy_slice(&payload);
             assert_eq!(pkt.len(), payload.len());
         }
         assert_eq!(pool.alloc_count(), allocs_before);
+        assert_eq!(pool.fallback_count(), fallbacks_before);
     }
 
     #[test]

@@ -7,9 +7,9 @@
 //! Unauthenticated scanners, browsers, or active probers reaching the TCP/443 listener receive a
 //! plain `HTTP/1.1 404 Not Found` decoy response and a clean close.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
@@ -48,12 +48,15 @@ use crate::mux::stealth::WIRE_HEADER_LEN;
 use crate::mux::{MAX_UDP_DATAGRAM, normalize_addr};
 use crate::settings::{DEFAULT_TCP_FALLBACK_SNI, TcpFallbackSettings, TcpFallbackStats};
 
-/// Maximum concurrent unauthenticated TLS + HTTP/1.1 Upgrade handshakes in flight.
+/// Maximum concurrent unauthenticated TLS + HTTP/1.1 Upgrade handshakes in flight globally.
 const MAX_CONCURRENT_TCP_HANDSHAKES: usize = 32;
+/// Maximum concurrent unauthenticated TLS + HTTP/1.1 Upgrade handshakes from a single source IP
+/// (`/32` IPv4 or `/64` IPv6 prefix, `CRYPTO-10`), preventing single-host slowloris starvation.
+const MAX_PER_SOURCE_TCP_HANDSHAKES: usize = 2;
 /// Maximum simultaneous authenticated TCP fallback peer sessions accepted on this node.
 const MAX_ACTIVE_TCP_SESSIONS: usize = 128;
-/// Maximum time allowed for TCP connect + TLS 1.3 handshake + HTTP/1.1 Upgrade exchange.
-const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time allowed for TCP connect + TLS 1.3 handshake + HTTP/1.1 Upgrade exchange (`CRYPTO-10`).
+const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Hard byte bound on the HTTP/1.1 Upgrade request or response header block.
 const MAX_HTTP_UPGRADE_BYTES: usize = 4096;
 /// Bounded per-peer outbound frame queue capacity (drop-tail prevents TCP-over-TCP bufferbloat).
@@ -91,9 +94,11 @@ pub(crate) const DECOY_404_RESPONSE: &[u8] = concat!(
 /// authentication in [`super::PeerMuxSocket::poll_recv`].
 #[derive(Debug, Clone)]
 pub(crate) struct TcpRxFrame {
+    /// Upgrade-authenticated peer identity bound to this TCP session (`CRYPTO-02`).
+    pub(crate) peer_key: WgPublicKey,
     /// Physical remote TCP socket address (for telemetry attribution only; never overwrites UDP endpoint).
     pub(crate) src_addr: SocketAddr,
-    /// Outer 24-byte static-DH AES-256-GMAC stealth header.
+    /// Outer 24-byte static-DH `HMAC-SHA256-128` stealth header.
     pub(crate) header: [u8; WIRE_HEADER_LEN],
     /// Inner QUIC datagram payload bytes.
     pub(crate) payload: Bytes,
@@ -479,6 +484,8 @@ pub(crate) fn build_tcp_server_config(sni: &str) -> Result<Arc<rustls::ServerCon
             source: Box::new(source),
         })?;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    cfg.send_tls13_tickets = 0;
     Ok(Arc::new(cfg))
 }
 
@@ -502,6 +509,7 @@ pub(crate) fn build_tcp_client_config() -> Result<Arc<rustls::ClientConfig>, Qui
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(cfg))
 }
 
@@ -550,6 +558,77 @@ pub(crate) struct TcpFallbackRuntime {
     pub(crate) local_tcp_port: u16,
 }
 
+/// Canonical per-source bucket (`/32` IPv4 or `/64` IPv6 prefix) for bounding concurrent
+/// unauthenticated TCP/443 handshakes (`CRYPTO-10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HandshakeSourceKey {
+    V4(Ipv4Addr),
+    V6Net(u64),
+}
+
+impl HandshakeSourceKey {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    Self::V4(mapped)
+                } else {
+                    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = v6.octets();
+                    Self::V6Net(u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+                }
+            }
+        }
+    }
+}
+
+/// Bounded per-source-IP concurrent TCP/443 handshake limiter (`CRYPTO-10`).
+#[derive(Debug, Default)]
+struct SourceHandshakeLimiter {
+    counts: Mutex<BTreeMap<HandshakeSourceKey, usize>>,
+}
+
+struct SourceHandshakeGuard {
+    limiter: Arc<SourceHandshakeLimiter>,
+    key: HandshakeSourceKey,
+}
+
+impl Drop for SourceHandshakeGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.key) {
+            if *count <= 1 {
+                map.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl SourceHandshakeLimiter {
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr, max_per_source: usize) -> Option<SourceHandshakeGuard> {
+        let key = HandshakeSourceKey::from_ip(ip);
+        let mut map = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(key).or_insert(0);
+        if *entry >= max_per_source {
+            return None;
+        }
+        *entry += 1;
+        Some(SourceHandshakeGuard {
+            limiter: Arc::clone(self),
+            key,
+        })
+    }
+}
+
 /// Spawns the inbound TLS 1.3 + HTTP/1.1 Upgrade TCP/443 listener task.
 pub(crate) fn spawn_tcp_listener(
     ctx: TcpFallbackRuntime,
@@ -558,6 +637,7 @@ pub(crate) fn spawn_tcp_listener(
 ) -> JoinHandle<()> {
     let acceptor = TlsAcceptor::from(server_tls);
     let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_HANDSHAKES));
+    let source_limiter = Arc::new(SourceHandshakeLimiter::default());
     let active_sessions = Arc::new(AtomicUsize::new(0));
     let handle = ctx.runtime.clone();
     ctx.rx_queue.increment_active();
@@ -579,8 +659,25 @@ pub(crate) fn spawn_tcp_listener(
                 drop(stream);
                 continue;
             }
+            let Some(source_guard) =
+                source_limiter.try_acquire(peer_addr.ip(), MAX_PER_SOURCE_TCP_HANDSHAKES)
+            else {
+                ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
+                if let Some(telemetry) = &ctx.telemetry {
+                    telemetry.emit_reject(
+                        peer_addr.ip(),
+                        peer_addr.port(),
+                        ctx.local_tcp_port,
+                        RejectReason::MalformedInitial,
+                        1,
+                    );
+                }
+                drop(stream);
+                continue;
+            };
             let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
                 ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
+                drop(source_guard);
                 drop(stream);
                 continue;
             };
@@ -589,7 +686,16 @@ pub(crate) fn spawn_tcp_listener(
             let conn_ctx = ctx.clone();
             let active_ref = Arc::clone(&active_sessions);
             ctx.runtime.spawn(async move {
-                handle_inbound_tcp(conn_ctx, acceptor, stream, peer_addr, permit, active_ref).await;
+                handle_inbound_tcp(
+                    conn_ctx,
+                    acceptor,
+                    stream,
+                    peer_addr,
+                    permit,
+                    source_guard,
+                    active_ref,
+                )
+                .await;
             });
         }
     })
@@ -609,19 +715,25 @@ async fn reject_with_decoy<S: AsyncWrite + Unpin>(
     let _best_effort = tokio::time::timeout(Duration::from_secs(1), write_decoy_404(tls_stream)).await;
 }
 
-async fn handle_inbound_tcp(
-    ctx: TcpFallbackRuntime,
+async fn accept_and_authenticate_upgrade(
+    ctx: &TcpFallbackRuntime,
     acceptor: TlsAcceptor,
     stream: TcpStream,
     peer_addr: SocketAddr,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    active_sessions: Arc<AtomicUsize>,
-) {
+) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, WgPublicKey, Vec<u8>)> {
     let Ok(Ok(mut tls_stream)) = tokio::time::timeout(TCP_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
     else {
         ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
-        drop(permit);
-        return;
+        if let Some(telemetry) = &ctx.telemetry {
+            telemetry.emit_reject(
+                peer_addr.ip(),
+                peer_addr.port(),
+                ctx.local_tcp_port,
+                RejectReason::MalformedInitial,
+                1,
+            );
+        }
+        return None;
     };
 
     let mut buf = Vec::with_capacity(512);
@@ -631,15 +743,17 @@ async fn handle_inbound_tcp(
     )
     .await
     else {
-        reject_with_decoy(&ctx, &mut tls_stream, peer_addr, None).await;
-        drop(permit);
-        return;
+        reject_with_decoy(
+            ctx,
+            &mut tls_stream,
+            peer_addr,
+            Some(RejectReason::MalformedInitial),
+        )
+        .await;
+        return None;
     };
 
-    let Some(header_bytes) = buf.get(..header_end) else {
-        drop(permit);
-        return;
-    };
+    let header_bytes = buf.get(..header_end)?;
     let auth_result = parse_upgrade_request(header_bytes).map(|req| {
         let mut guard = ctx.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
@@ -650,20 +764,12 @@ async fn handle_inbound_tcp(
     let (peer_key, ws_key_b64) = match auth_result {
         Some(Ok(ok)) => ok,
         Some(Err(reason)) => {
-            reject_with_decoy(&ctx, &mut tls_stream, peer_addr, Some(reason)).await;
-            drop(permit);
-            return;
+            reject_with_decoy(ctx, &mut tls_stream, peer_addr, Some(reason)).await;
+            return None;
         }
         None => {
-            reject_with_decoy(
-                &ctx,
-                &mut tls_stream,
-                peer_addr,
-                Some(RejectReason::BadStealthTag),
-            )
-            .await;
-            drop(permit);
-            return;
+            reject_with_decoy(ctx, &mut tls_stream, peer_addr, Some(RejectReason::BadStealthTag)).await;
+            return None;
         }
     };
 
@@ -675,13 +781,29 @@ async fn handle_inbound_tcp(
             .await
             .is_err()
     {
-        drop(permit);
-        return;
+        return None;
     }
 
-    // Handshake complete: release handshake semaphore before entering long-lived frame pump.
-    drop(permit);
     let leftover = buf.get(header_end + 4..).unwrap_or(&[]).to_vec();
+    Some((tls_stream, peer_key, leftover))
+}
+
+async fn handle_inbound_tcp(
+    ctx: TcpFallbackRuntime,
+    acceptor: TlsAcceptor,
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    source_guard: SourceHandshakeGuard,
+    active_sessions: Arc<AtomicUsize>,
+) {
+    let upgrade = accept_and_authenticate_upgrade(&ctx, acceptor, stream, peer_addr).await;
+    // Handshake complete or rejected: release per-source and global handshake permits immediately.
+    drop(source_guard);
+    drop(permit);
+    let Some((tls_stream, peer_key, leftover)) = upgrade else {
+        return;
+    };
 
     let (tx, rx) = mpsc::channel(TCP_FRAME_TX_QUEUE);
     let session = {
@@ -880,7 +1002,7 @@ async fn run_tcp_session<S>(
     let mut idle_deadline = tokio::time::Instant::now() + TCP_IDLE_READ_TIMEOUT;
 
     // Drain any complete frames already buffered right after the HTTP/1.1 headers.
-    if !drain_buffered_frames(&mut read_buf, &mut read_pos, remote_addr, &ctx.rx_queue) {
+    if !drain_buffered_frames(&mut read_buf, &mut read_pos, peer_key, remote_addr, &ctx.rx_queue) {
         cleanup_session(&ctx, peer_key, session.id);
         return;
     }
@@ -922,7 +1044,13 @@ async fn run_tcp_session<S>(
                         if let Some(slice) = tmp.get(..n) {
                             read_buf.extend_from_slice(slice);
                         }
-                        if !drain_buffered_frames(&mut read_buf, &mut read_pos, remote_addr, &ctx.rx_queue) {
+                        if !drain_buffered_frames(
+                            &mut read_buf,
+                            &mut read_pos,
+                            peer_key,
+                            remote_addr,
+                            &ctx.rx_queue,
+                        ) {
                             break;
                         }
                     }
@@ -953,6 +1081,7 @@ fn cleanup_session(ctx: &TcpFallbackRuntime, peer_key: WgPublicKey, session_id: 
 fn drain_buffered_frames(
     buf: &mut Vec<u8>,
     pos: &mut usize,
+    peer_key: WgPublicKey,
     src_addr: SocketAddr,
     rx_queue: &TcpRxQueue,
 ) -> bool {
@@ -988,6 +1117,7 @@ fn drain_buffered_frames(
             return false;
         };
         rx_queue.push(TcpRxFrame {
+            peer_key,
             src_addr,
             header,
             payload: Bytes::copy_from_slice(payload_slice),
@@ -1076,7 +1206,7 @@ pub(crate) fn test_loopback_v4() -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv6Addr;
 
     use hopak_trust::WgSecretKey;
 
@@ -1092,7 +1222,7 @@ mod tests {
 
         let ws_key = [0xAB_u8; 16];
         let payload = upgrade_auth_payload(&ws_key);
-        let hdr = keys_a.tx.seal_header(77, &payload);
+        let hdr = keys_a.tcp_tx.seal_header(77, &payload);
         let (req_bytes, ws_key_b64) = format_upgrade_request("edge.example.com", &ws_key, &hdr);
 
         let end = find_header_end(&req_bytes).expect("crlf crlf");
@@ -1103,16 +1233,16 @@ mod tests {
 
         let verify_payload = upgrade_auth_payload(&parsed.ws_key_raw);
         assert_eq!(
-            keys_b.rx.open_header(&parsed.stealth_hdr, &verify_payload),
+            keys_b.tcp_rx.open_header(&parsed.stealth_hdr, &verify_payload),
             Some(77)
         );
 
-        // Tampering with Sec-WebSocket-Key invalidates the static-DH GMAC binding.
+        // Tampering with Sec-WebSocket-Key invalidates the static-DH HMAC binding.
         let mut tampered_ws = parsed.ws_key_raw;
         tampered_ws[0] ^= 0x01;
         assert_eq!(
             keys_b
-                .rx
+                .tcp_rx
                 .open_header(&parsed.stealth_hdr, &upgrade_auth_payload(&tampered_ws)),
             None
         );
@@ -1134,6 +1264,7 @@ mod tests {
     #[test]
     fn tcp_frame_drain_handles_partial_coalesced_heartbeats_and_oversized_rejection() {
         let queue = TcpRxQueue::new();
+        let peer_key = WgPublicKey::from_bytes([0x12; 32]);
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
         let hdr = [0x5A_u8; WIRE_HEADER_LEN];
         let p1 = b"quic-packet-one-1234567890";
@@ -1146,18 +1277,20 @@ mod tests {
         buf.extend_from_slice(&f1);
         buf.extend_from_slice(&f2[..10]); // partial f2
         let mut pos = 0;
-        assert!(drain_buffered_frames(&mut buf, &mut pos, src, &queue));
+        assert!(drain_buffered_frames(&mut buf, &mut pos, peer_key, src, &queue));
         let mut out = Vec::new();
         queue.drain_into(8, &mut out);
         assert_eq!(out.len(), 1);
+        assert_eq!(out[0].peer_key, peer_key);
         assert_eq!(out[0].payload.as_ref(), p1);
 
         // Complete f2.
         buf.extend_from_slice(&f2[10..]);
-        assert!(drain_buffered_frames(&mut buf, &mut pos, src, &queue));
+        assert!(drain_buffered_frames(&mut buf, &mut pos, peer_key, src, &queue));
         out.clear();
         queue.drain_into(8, &mut out);
         assert_eq!(out.len(), 1);
+        assert_eq!(out[0].peer_key, peer_key);
         assert_eq!(out[0].payload.as_ref(), p2);
         assert!(buf.is_empty(), "{buf:?}");
 
@@ -1166,7 +1299,44 @@ mod tests {
             .to_be_bytes()
             .to_vec();
         let mut bad_pos = 0;
-        assert!(!drain_buffered_frames(&mut bad, &mut bad_pos, src, &queue));
+        assert!(!drain_buffered_frames(
+            &mut bad,
+            &mut bad_pos,
+            peer_key,
+            src,
+            &queue
+        ));
+    }
+
+    #[test]
+    fn per_source_handshake_limiter_caps_v4_and_v6_slash64_and_releases_on_drop() {
+        let limiter = Arc::new(SourceHandshakeLimiter::default());
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
+
+        let g1 = limiter.try_acquire(ip_a, MAX_PER_SOURCE_TCP_HANDSHAKES);
+        let g2 = limiter.try_acquire(ip_a, MAX_PER_SOURCE_TCP_HANDSHAKES);
+        assert!(g1.is_some());
+        assert!(g2.is_some());
+        assert!(
+            limiter.try_acquire(ip_a, MAX_PER_SOURCE_TCP_HANDSHAKES).is_none(),
+            "3rd concurrent handshake from same IPv4 must be rejected"
+        );
+        let gb = limiter.try_acquire(ip_b, MAX_PER_SOURCE_TCP_HANDSHAKES);
+        assert!(gb.is_some());
+        drop(g1);
+        assert!(limiter.try_acquire(ip_a, MAX_PER_SOURCE_TCP_HANDSHAKES).is_some());
+        drop(g2);
+        drop(gb);
+
+        let v6_1 = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 1, 0, 0, 0, 1));
+        let v6_2 = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 1, 0, 0, 0, 2));
+        let v6_3 = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0DB8, 0xCAFE, 1, 0, 0, 0, 3));
+        let gv1 = limiter.try_acquire(v6_1, MAX_PER_SOURCE_TCP_HANDSHAKES);
+        let gv2 = limiter.try_acquire(v6_2, MAX_PER_SOURCE_TCP_HANDSHAKES);
+        assert!(gv1.is_some());
+        assert!(gv2.is_some());
+        assert!(limiter.try_acquire(v6_3, MAX_PER_SOURCE_TCP_HANDSHAKES).is_none());
     }
 
     #[test]

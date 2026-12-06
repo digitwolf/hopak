@@ -4,12 +4,16 @@ use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use hkdf::Hkdf;
 pub use hopak_core::{
     BackendKind, CertMode, CongestionKind, DEFAULT_QUIC_PORT, DEFAULT_TCP_FALLBACK_PORT,
     DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
 };
-use sha2::{Digest as _, Sha256};
+use hopak_trust::WgSecretKey;
+use sha2::{Digest as _, Sha256, Sha384};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::error::QuinnError;
 
 /// The length of a secret seed or SPKI commitment in bytes.
 pub const SECRET_LEN: usize = 32;
@@ -18,6 +22,16 @@ pub const SECRET_LEN: usize = 32;
 const SPKI_COMMIT_LABEL: &[u8] = b"hopak/v1/quic-spki";
 /// Domain-separation label for `CaSecretSeed` log fingerprints.
 const FP_LABEL: &[u8] = b"hopak/v1/quic-ca-fp";
+/// Domain-separation label for `QuicIdentitySeed` log fingerprints.
+const IDENTITY_FP_LABEL: &[u8] = b"hopak/v2/quic-identity-fp";
+/// HKDF-SHA384 salt deriving the X25519 WireGuard key from a never-exposed v2 master seed.
+const MASTER_WG_SALT: &[u8] = b"hopak/v2/x25519-wg";
+/// HKDF-SHA384 info deriving the X25519 WireGuard key from a v2 master seed.
+const MASTER_WG_INFO: &[u8] = b"wg-secret";
+/// HKDF-SHA384 salt deriving the independent post-quantum QUIC identity seed from a v2 master seed.
+const MASTER_QUIC_SALT: &[u8] = b"hopak/v2/mldsa-quic";
+/// HKDF-SHA384 info deriving the independent post-quantum QUIC identity seed from a v2 master seed.
+const MASTER_QUIC_INFO: &[u8] = b"quic-identity-seed";
 
 /// A 32-byte SHA-256 commitment over a participant's DER-encoded X.509 `SubjectPublicKeyInfo`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -96,6 +110,97 @@ const _: () = {
     assert!(
         std::mem::needs_drop::<CaSecretSeed>(),
         "CaSecretSeed must wipe itself on drop"
+    );
+};
+
+/// Independent 32-byte post-quantum signing identity seed for a node's `ML-DSA` QUIC certificate
+/// (`CRYPTO-01`).
+///
+/// Never exposes a classical elliptic-curve public point derived from its bytes, ensuring that a
+/// quantum adversary breaking a node's public `X25519` [`WgSecretKey`] learns zero information
+/// about the node's `ML-DSA-87`/`ML-DSA-65` private key. Wipes itself on drop and redacts `Debug`
+/// output to a 4-byte domain-separated fingerprint.
+pub struct QuicIdentitySeed(Zeroizing<[u8; SECRET_LEN]>);
+
+impl QuicIdentitySeed {
+    /// Wraps a 32-byte independent CSPRNG seed.
+    pub fn from_bytes(bytes: &[u8; SECRET_LEN]) -> Self {
+        Self(Zeroizing::new(*bytes))
+    }
+
+    /// Generates a fresh 32-byte seed from the OS cryptographic RNG (`aws-lc-rs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::Crypto`] if OS randomness generation fails.
+    pub fn generate() -> Result<Self, QuinnError> {
+        let mut raw = Zeroizing::new([0_u8; SECRET_LEN]);
+        aws_lc_rs::rand::fill(raw.as_mut_slice()).map_err(|_err| QuinnError::Crypto {
+            what: "QUIC ML-DSA identity seed",
+        })?;
+        Ok(Self(raw))
+    }
+
+    /// One-way splits a never-exposed 32-byte master seed via `HKDF-SHA384` into an independent
+    /// classical [`WgSecretKey`] and post-quantum [`QuicIdentitySeed`].
+    ///
+    /// Because `HKDF-SHA384` provides 192-bit quantum preimage resistance against Grover's
+    /// algorithm, recovering the `X25519` [`WgSecretKey`] via Shor's algorithm reveals zero
+    /// information about `master_seed` or the returned [`QuicIdentitySeed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::Crypto`] if `HKDF-SHA384` expansion fails.
+    pub fn derive_from_master(master_seed: &[u8; SECRET_LEN]) -> Result<(WgSecretKey, Self), QuinnError> {
+        let mut wg_bytes = Zeroizing::new([0_u8; SECRET_LEN]);
+        Hkdf::<Sha384>::new(Some(MASTER_WG_SALT), master_seed)
+            .expand(MASTER_WG_INFO, wg_bytes.as_mut_slice())
+            .map_err(|_err| QuinnError::Crypto {
+                what: "master-seed X25519 key derivation",
+            })?;
+
+        let mut quic_bytes = Zeroizing::new([0_u8; SECRET_LEN]);
+        Hkdf::<Sha384>::new(Some(MASTER_QUIC_SALT), master_seed)
+            .expand(MASTER_QUIC_INFO, quic_bytes.as_mut_slice())
+            .map_err(|_err| QuinnError::Crypto {
+                what: "master-seed ML-DSA identity seed derivation",
+            })?;
+
+        Ok((WgSecretKey::from_bytes(&wg_bytes), Self(quic_bytes)))
+    }
+
+    /// Clones the secret seed explicitly without implementing `Copy` or silent `Clone`.
+    #[must_use]
+    pub fn clone_secret(&self) -> Self {
+        Self(Zeroizing::new(*self.0))
+    }
+
+    /// Exposes the raw seed bytes exclusively for `ML-DSA` keypair derivation.
+    pub(crate) fn expose_bytes(&self) -> &[u8; SECRET_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for QuicIdentitySeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut hasher = Sha256::new();
+        hasher.update(IDENTITY_FP_LABEL);
+        hasher.update(self.0.as_slice());
+        let digest = hasher.finalize();
+        write!(f, "QuicIdentitySeed(#")?;
+        for byte in digest.iter().take(4) {
+            write!(f, "{byte:02X}")?;
+        }
+        write!(f, ")")
+    }
+}
+
+const _: () = {
+    const fn wipes<T: ZeroizeOnDrop>() {}
+    wipes::<Zeroizing<[u8; SECRET_LEN]>>();
+    assert!(
+        std::mem::needs_drop::<QuicIdentitySeed>(),
+        "QuicIdentitySeed must wipe itself on drop"
     );
 };
 
@@ -216,6 +321,10 @@ pub struct QuinnSettings {
     pub bind_ip: IpAddr,
     /// Automatic UDP-to-TCP/443 TLS 1.3 fallback carrier settings.
     pub tcp_fallback: TcpFallbackSettings,
+    /// Legacy opt-in allowing unpinned [`CertMode::SelfIssued`] peers to bind their SPKI on first
+    /// session (`TOFU`). Defaults to `false` (fail-closed, `CRYPTO-02`); MUST remain `false` in
+    /// production so every `SelfIssued` peer requires an explicit [`QuicSpkiCommit`] pin.
+    pub allow_unpinned_self_issued_tofu: bool,
 }
 
 impl Default for QuinnSettings {
@@ -229,6 +338,7 @@ impl Default for QuinnSettings {
             owner_ca_crls: Vec::new(),
             bind_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             tcp_fallback: TcpFallbackSettings::default(),
+            allow_unpinned_self_issued_tofu: false,
         }
     }
 }
