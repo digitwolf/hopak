@@ -20,10 +20,54 @@ for req in "${BASE_ISO}" "${ENV_FILE}" "${DEB_FILE}"; do
   fi
 done
 
-# shellcheck disable=SC1090
-source "${ENV_FILE}"
+read_env_value() {
+  local file="$1" want_key="$2" line key val
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+    [[ "${line}" == *"="* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "${key}" == "${want_key}" ]] || continue
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ "${#val}" -ge 2 ]]; then
+      if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+        val="${val:1:${#val}-2}"
+      elif [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    printf '%s' "${val}"
+    return 0
+  done < "${file}"
+}
+
+DEFAULT_APT_KEY_FPR="D78787E4FDA3D63EF66DF1A65FFFAD8D9C1DE323"
+HOPAK_APT_REPO_URL="$(read_env_value "${ENV_FILE}" "HOPAK_APT_REPO_URL")"
 HOPAK_APT_REPO_URL="${HOPAK_APT_REPO_URL:-https://digitwolf.github.io/hopak/apt}"
 HOPAK_APT_REPO_URL="${HOPAK_APT_REPO_URL%/}"
+HOPAK_APT_KEY_FPR="$(read_env_value "${ENV_FILE}" "HOPAK_APT_KEY_FPR")"
+HOPAK_APT_KEY_FPR="${HOPAK_APT_KEY_FPR:-${DEFAULT_APT_KEY_FPR}}"
+HOPAK_APT_KEY_FPR="${HOPAK_APT_KEY_FPR^^}"
+HOPAK_APT_KEY_FPR="${HOPAK_APT_KEY_FPR// /}"
+
+if [[ ! "${HOPAK_APT_REPO_URL}" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; then
+  echo "error: invalid HOPAK_APT_REPO_URL: ${HOPAK_APT_REPO_URL}" >&2
+  exit 1
+fi
+if [[ ! "${HOPAK_APT_KEY_FPR}" =~ ^[0-9A-F]{40}$ ]]; then
+  echo "error: invalid HOPAK_APT_KEY_FPR: ${HOPAK_APT_KEY_FPR}" >&2
+  exit 1
+fi
+
+verify_keyring_fpr() {
+  local keyring="$1" actual
+  actual="$(gpg --batch --show-keys --with-colons "${keyring}" 2>/dev/null | awk -F: '$1=="fpr"{print toupper($10); exit}')"
+  [[ -n "${actual}" && "${actual}" == "${HOPAK_APT_KEY_FPR}" ]]
+}
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
@@ -35,8 +79,8 @@ python3 "${RENDER_SCRIPT}" "${ENV_FILE}" "${WORK}/nocloud"
 
 echo "==> Staging Hopak APT repository metadata (${HOPAK_APT_REPO_URL})..."
 if [[ -n "${APT_KEYRING_OVERRIDE}" && -f "${APT_KEYRING_OVERRIDE}" ]]; then
-  if ! gpg --batch --show-keys --with-colons "${APT_KEYRING_OVERRIDE}" 2>/dev/null | grep -q '^pub:'; then
-    echo "error: HOPAK_APT_KEYRING (${APT_KEYRING_OVERRIDE}) is not a valid OpenPGP keyring" >&2
+  if ! verify_keyring_fpr "${APT_KEYRING_OVERRIDE}"; then
+    echo "error: HOPAK_APT_KEYRING (${APT_KEYRING_OVERRIDE}) fingerprint does not match ${HOPAK_APT_KEY_FPR}" >&2
     exit 1
   fi
   install -m 0644 "${APT_KEYRING_OVERRIDE}" "${WORK}/hopak/apt/hopak-archive-keyring.gpg"
@@ -48,15 +92,20 @@ Components: main
 Signed-By: /usr/share/keyrings/hopak-archive-keyring.gpg
 EOF
   echo "    Embedded local APT keyring + hopak.sources for ${HOPAK_APT_REPO_URL}."
-elif curl -fsSL --connect-timeout 10 --max-time 30 \
+elif curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 \
     "${HOPAK_APT_REPO_URL}/hopak-archive-keyring.gpg" -o "${WORK}/hopak/apt/hopak-archive-keyring.gpg" \
-  && curl -fsSL --connect-timeout 10 --max-time 30 \
-    "${HOPAK_APT_REPO_URL}/hopak.sources" -o "${WORK}/hopak/apt/hopak.sources" \
-  && gpg --batch --show-keys --with-colons "${WORK}/hopak/apt/hopak-archive-keyring.gpg" 2>/dev/null | grep -q '^pub:'; then
-  echo "    Fetched and verified live APT keyring + hopak.sources from ${HOPAK_APT_REPO_URL}."
+  && verify_keyring_fpr "${WORK}/hopak/apt/hopak-archive-keyring.gpg"; then
+  cat > "${WORK}/hopak/apt/hopak.sources" <<EOF
+Types: deb
+URIs: ${HOPAK_APT_REPO_URL}
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/hopak-archive-keyring.gpg
+EOF
+  echo "    Fetched and verified live APT keyring (${HOPAK_APT_KEY_FPR}) + generated hopak.sources."
 else
   rm -f "${WORK}/hopak/apt/hopak-archive-keyring.gpg" "${WORK}/hopak/apt/hopak.sources"
-  echo "    Note: ${HOPAK_APT_REPO_URL} is not yet published; appliance will enable hopak-apt-bootstrap.timer"
+  echo "    Note: ${HOPAK_APT_REPO_URL} is not yet published or did not match pinned key; appliance will enable hopak-apt-bootstrap.timer"
   echo "          to auto-enroll once the first signed vX.Y.Z release goes live."
 fi
 

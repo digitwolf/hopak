@@ -1,0 +1,88 @@
+name: CI Quality Gate
+
+on:
+  pull_request:
+  push:
+    branches: ["master"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  gate:
+    name: Workspace Gate (fmt, clippy, tests, MSRV, Miri, cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install MSRV 1.95 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.95"
+
+      - name: Install nightly toolchain with Miri
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+          components: miri
+
+      - name: Install cargo-deny
+        run: |
+          cargo install --locked cargo-deny
+
+      - name: Run full Hopak quality gate (workspace, MSRV 1.95, Miri, ios/spoke-engine cargo-deny)
+        shell: bash
+        run: |
+          set -euo pipefail
+          .claude/skills/rust-dev/scripts/gate.sh --workspace --msrv --miri
+
+      - name: Verify shell scripts, Python tooling, and appliance gitignore tracking
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n \
+            .claude/skills/rust-dev/scripts/gate.sh \
+            tools/build-apt-repo.sh \
+            interim-star/add-peer.sh \
+            interim-star/setup-wg.sh \
+            deploy/ubuntu-appliance/build.sh \
+            deploy/ubuntu-appliance/scripts/build-iso.sh \
+            deploy/ubuntu-appliance/scripts/package-deb.sh \
+            deploy/ubuntu-appliance/rootfs/usr/local/sbin/hopak-appliance \
+            deploy/ubuntu-appliance/rootfs/usr/local/sbin/hopak-docker-forward
+          python3 -m py_compile \
+            tools/dashboard.py \
+            tools/review_dashboard.py \
+            tools/ddns/namecom-ddns.py \
+            deploy/ubuntu-appliance/scripts/render-autoinstall.py
+          for f in \
+            deploy/ubuntu-appliance/docker/Dockerfile.deb \
+            deploy/ubuntu-appliance/docker/Dockerfile.iso \
+            deploy/ubuntu-appliance/rootfs/etc/hopak-box/profiles/inline-router/99-hopak-inline-forwarding.conf \
+            deploy/ubuntu-appliance/rootfs/etc/hopak-box/profiles/lan/nftables.conf \
+            deploy/ubuntu-appliance/rootfs/etc/ssh/sshd_config.d/90-hopak-hardening.conf \
+            deploy/ubuntu-appliance/rootfs/etc/sysctl.d/90-hopak-appliance.conf \
+            deploy/ubuntu-appliance/rootfs/etc/systemd/system.conf.d/90-hopak-watchdog.conf; do
+            if git check-ignore -q "$f"; then
+              echo "::error::Appliance baseline file is ignored by .gitignore: $f" >&2
+              exit 1
+            fi
+          done

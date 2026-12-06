@@ -858,6 +858,21 @@ impl Draft {
     }
 }
 
+/// Parses the wg-quick text of a spoke from a mutable UTF-8 byte buffer and unconditionally wipes
+/// `buf` before returning (both on `Ok` and on `Err`), so raw `PrivateKey` / `PresharedKey` base64 text
+/// never lingers in caller memory.
+pub fn parse_and_zeroize(buf: &mut [u8]) -> Result<SpokeConfig, ConfigError> {
+    struct WipeOnDrop<'a>(&'a mut [u8]);
+    impl Drop for WipeOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.zeroize();
+        }
+    }
+    let guard = WipeOnDrop(buf);
+    let text = std::str::from_utf8(guard.0).map_err(|_| ConfigError::Syntax { line: 1 })?;
+    parse(text)
+}
+
 /// Parses the wg-quick text of a spoke.
 pub fn parse(text: &str) -> Result<SpokeConfig, ConfigError> {
     if text.len() > MAX_CONFIG_LEN {
@@ -1700,5 +1715,18 @@ PersistentKeepalive = 25
             full > 1000 && mesh_only > 1000,
             "full {full}, mesh only {mesh_only}"
         );
+    }
+
+    #[test]
+    fn parse_and_zeroize_wipes_buffer_on_ok_and_err() {
+        let mut ok_buf = STOCK.as_bytes().to_vec();
+        let cfg = parse_and_zeroize(&mut ok_buf).expect("valid stock config");
+        assert!(cfg.private_key().is_some());
+        assert!(ok_buf.iter().all(|&b| b == 0), "ok buffer must be zeroized");
+
+        let mut err_buf =
+            b"[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n".to_vec();
+        assert!(parse_and_zeroize(&mut err_buf).is_err());
+        assert!(err_buf.iter().all(|&b| b == 0), "err buffer must be zeroized");
     }
 }

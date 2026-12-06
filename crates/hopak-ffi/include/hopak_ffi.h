@@ -54,9 +54,12 @@ typedef struct HpkMember HpkMember;
  *    { "mesh_id": "<64-hex>", "node_id": 3, "authority_pub": "<66-hex>",
  *      "wg_port": 51821, "mobile": true }
  *
- * Optional deterministic overrides (primarily for testing):
- *   "wall_time_s" (uint64), "seed_hex" (64 hex chars),
+ * Optional key overrides:
  *   "identity_key_hex" (64 hex chars), "wg_key_hex" (64 hex chars).
+ *
+ * Deterministic test-only overrides (rejected with HPK_ERR_INVALID_CONFIG unless compiled with
+ * Cargo feature `deterministic-test-hooks`):
+ *   "wall_time_s" (uint64), "seed_hex" (64 hex chars).
  *
  * On success writes a non-NULL handle into `*out_member` and returns HPK_OK.
  * On failure sets `*out_member = NULL` (if `out_member` is non-NULL) and returns a negative code.

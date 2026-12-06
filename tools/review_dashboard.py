@@ -316,8 +316,8 @@ def inline_md(text: str) -> str:
     escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
     escaped = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", escaped)
     escaped = re.sub(
-        r"\[([^\]]+)\]\((https?://[^)\s]+|#[a-zA-Z0-9_-]+)\)",
-        r'<a href="\2">\1</a>',
+        r"\[([^\]]+)\]\((https?://[^)\s\"'<>]+|#[a-zA-Z0-9_-]+)\)",
+        r'<a href="\2" rel="noopener noreferrer">\1</a>',
         escaped,
     )
     return escaped
@@ -1145,14 +1145,20 @@ def render_review(base_css: str, gate_info: dict) -> str:
   });
 })();
 </script>
-<script type='module'>
-try {
-  const mermaid = (await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs')).default;
-  mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'strict' });
-  await mermaid.run({ querySelector: '.mermaid' });
-} catch (_) {
-  // Offline fallback: <pre class="mermaid"> source stays cleanly readable.
-}
+<script src='https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js'
+        integrity='sha384-rbtjAdnIQE/aQJGEgXrVUlMibdfTSa4PQju4HDhN3sR2PmaKFzhEafuePsl9H/9I'
+        crossorigin='anonymous' referrerpolicy='no-referrer'></script>
+<script>
+(async () => {
+  try {
+    if (typeof window.mermaid !== 'undefined') {
+      window.mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'strict' });
+      await window.mermaid.run({ querySelector: '.mermaid' });
+    }
+  } catch (_) {
+    // Offline fallback: <pre class="mermaid"> source stays cleanly readable.
+  }
+})();
 </script>
 </main></body></html>""")
     return "".join(out)

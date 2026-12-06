@@ -94,15 +94,31 @@ pub(crate) fn parse_member_config(raw: &str) -> Result<MemberConfig, HpkCode> {
         None => true,
         Some(v) => v.as_bool().ok_or(HpkCode::InvalidConfig)?,
     };
+    #[cfg(any(test, feature = "deterministic-test-hooks"))]
     let wall_time = match obj.get("wall_time_s") {
         Some(v) => WallTime::from(v.as_u64().ok_or(HpkCode::InvalidConfig)?),
         None => current_wall_time(),
     };
+    #[cfg(not(any(test, feature = "deterministic-test-hooks")))]
+    let wall_time = {
+        if obj.contains_key("wall_time_s") {
+            return Err(HpkCode::InvalidConfig);
+        }
+        current_wall_time()
+    };
     let start_epoch = u64::from(wall_time).max(1);
 
+    #[cfg(any(test, feature = "deterministic-test-hooks"))]
     let seed_bytes = match obj.get("seed_hex") {
         Some(v) => decode_hex_32(v.as_str().ok_or(HpkCode::InvalidConfig)?)?,
         None => random_bytes_32()?,
+    };
+    #[cfg(not(any(test, feature = "deterministic-test-hooks")))]
+    let seed_bytes = {
+        if obj.contains_key("seed_hex") {
+            return Err(HpkCode::InvalidConfig);
+        }
+        random_bytes_32()?
     };
     let seed = Seed::from_bytes(*seed_bytes);
 

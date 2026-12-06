@@ -34,6 +34,7 @@
 #define HPK_ERR_BUSY                 -12  /* the engine's command queue is full */
 #define HPK_ERR_INVALID_OPTIONS      -13  /* options_json failed to parse or violated constraints */
 #define HPK_ERR_BACKEND_UNAVAILABLE  -14  /* requested backend is not compiled into this binary */
+#define HPK_ERR_INTERNAL_PANIC       -15  /* defensive FFI boundary caught an unexpected Rust panic */
 
 /* Log levels passed to hpk_log_fn. HPK_LOG_FATAL is an event, not a severity: the engine stopped carrying
    traffic on its own (a TUN or UDP failure), and the extension should end the tunnel with

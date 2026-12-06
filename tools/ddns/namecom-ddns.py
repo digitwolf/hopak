@@ -25,12 +25,32 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import stat
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+DOMAIN_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+)
+HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so Basic Auth credentials and IP lookups never follow redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refusing HTTP redirect ({code})", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 API = "https://api.name.com/core/v1"
 # Two independent services must report the same address before the record changes, so that one
@@ -59,15 +79,28 @@ def default_state() -> Path:
 
 
 def load_config(path: Path) -> dict[str, str]:
-    """Reads `key = value` lines; refuses a file that others can read, as ssh does with keys."""
+    """Reads `key = value` lines; refuses symlinks and files others can read, as ssh does with keys."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = path.stat()
+        fd = os.open(path, flags)
     except FileNotFoundError:
         raise ConfigError(f"{path} does not exist (see the header of this script)") from None
-    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise ConfigError(f"{path} is readable by others; run: chmod 600 {path}")
+    except OSError as e:
+        raise ConfigError(f"cannot safely open {path} (symlinks refused): {e}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"{path} is not a regular file")
+        if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise ConfigError(f"{path} is readable by others; run: chmod 600 {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            raw_text = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
     cfg: dict[str, str] = {}
-    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for n, raw in enumerate(raw_text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -80,6 +113,10 @@ def load_config(path: Path) -> dict[str, str]:
             raise ConfigError(f"{path}: {key} is missing")
     if cfg["host"] in ("@", ""):
         raise ConfigError(f"{path}: refusing to manage the zone apex; name a host such as home")
+    if len(cfg["domain"]) > 253 or not DOMAIN_RE.fullmatch(cfg["domain"]):
+        raise ConfigError(f"{path}: invalid domain name {cfg['domain']!r}")
+    if len(cfg["host"]) > 253 or not HOST_RE.fullmatch(cfg["host"]):
+        raise ConfigError(f"{path}: invalid host label {cfg['host']!r}")
     try:
         ttl = int(cfg.get("ttl", "300"))
     except ValueError:
@@ -100,7 +137,7 @@ def fetch(url: str, *, method: str = "GET", body: dict | None = None,
         headers["Authorization"] = "Basic " + base64.b64encode(pair).decode()
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+        with _OPENER.open(req, timeout=TIMEOUT_S) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -223,7 +260,13 @@ def update(cfg: dict[str, str], name: str, ip: str, args: argparse.Namespace) ->
         print(f"dry run: {name} points at {current}; would set {ip}")
         return 0
     elif records:
-        api(cfg, "PUT", f"/domains/{cfg['domain']}/records/{records[0]['id']}", body)
+        try:
+            record_id = int(records[0]["id"])
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError(f"name.com returned non-integer record id: {records[0].get('id')!r}") from None
+        if record_id <= 0:
+            raise RuntimeError(f"name.com returned invalid record id: {record_id}")
+        api(cfg, "PUT", f"/domains/{cfg['domain']}/records/{record_id}", body)
         print(f"{name}: {records[0].get('answer')} -> {ip}")
     else:
         api(cfg, "POST", f"/domains/{cfg['domain']}/records", body)

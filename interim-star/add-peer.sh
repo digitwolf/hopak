@@ -17,8 +17,39 @@ if grep -qx "# $NAME" wg0.conf; then
 fi
 
 PORT=$(awk -F' *= *' '/^ListenPort/ {print $2}' wg0.conf)
-ENDPOINT="${2:-$(curl -s -4 --max-time 5 https://ifconfig.me)}"
-[[ -n "$ENDPOINT" ]] || { echo "Could not detect public IP; pass it as the second argument." >&2; exit 1; }
+if [[ ! "${PORT}" =~ ^[0-9]{1,5}$ ]] || (( 10#${PORT} < 1 || 10#${PORT} > 65535 )); then
+  echo "Invalid ListenPort in /etc/wireguard/wg0.conf." >&2; exit 1
+fi
+
+valid_ipv4() {
+  local ip="$1"
+  [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS='.'
+  local -a octets
+  read -r -a octets <<<"${ip}"
+  local o
+  for o in "${octets[@]}"; do
+    (( 10#${o} <= 255 )) || return 1
+  done
+  return 0
+}
+
+if [[ -n "${2:-}" ]]; then
+  ENDPOINT="$2"
+else
+  ENDPOINT="$(curl -fsS -4 --proto '=https' --tlsv1.2 --max-time 5 https://ifconfig.me | tr -d '\r\n')"
+  if ! valid_ipv4 "${ENDPOINT}"; then
+    echo "Could not detect valid public IPv4 address; pass endpoint host/IP as the second argument." >&2
+    exit 1
+  fi
+fi
+
+# Strictly validate $ENDPOINT (single-line IPv4, bracketed IPv6, or RFC 1123 hostname; rejects newlines/PostUp injection).
+if [[ "${ENDPOINT}" == *$'\n'* || "${ENDPOINT}" == *$'\r'* ]] \
+   || [[ ! "${ENDPOINT}" =~ ^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$ ]]; then
+  echo "Invalid endpoint host or IP: must be an IPv4 address, [IPv6], or DNS hostname." >&2
+  exit 1
+fi
 
 # Next free address after the highest one in use (server is .1).
 LAST=$(grep -oP '^AllowedIPs = 10\.8\.0\.\K[0-9]+' wg0.conf | sort -n | tail -1)

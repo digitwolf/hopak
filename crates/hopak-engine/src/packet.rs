@@ -15,6 +15,17 @@ const UDP_HEADER_LEN: usize = 8;
 const TCP_MIN_HEADER_LEN: usize = 20;
 /// Minimum ICMP / `ICMPv6` header length needed for type, code, checksum, identifier, and sequence.
 const ICMP_MIN_HEADER_LEN: usize = 8;
+/// IPv4 Flags+Fragment-Offset mask covering the More Fragments bit (`0x2000`) and 13-bit offset (`0x1FFF`).
+/// Any non-zero masked value is a fragmented packet (initial or non-initial) and is rejected fail-closed.
+const IPV4_FRAG_MASK: u16 = 0x3FFF;
+/// IPv6 Hop-by-Hop Options extension header number (RFC 8200 section 4.3).
+const IPV6_EXT_HOP_BY_HOP: u8 = 0;
+/// IPv6 Fragment extension header number (RFC 8200 section 4.5); always rejected fail-closed.
+const IPV6_EXT_FRAGMENT: u8 = 44;
+/// IPv6 Destination Options extension header number (RFC 8200 section 4.6).
+const IPV6_EXT_DEST_OPTS: u8 = 60;
+/// Maximum number of IPv6 extension headers walked before failing closed (caps parser work on hostile input).
+const MAX_IPV6_EXT_HEADERS: usize = 4;
 
 /// IP protocol number for `ICMPv4` (RFC 792).
 pub(crate) const PROTO_ICMP: u8 = 1;
@@ -60,8 +71,9 @@ pub(crate) struct ParsedPacket<'a> {
 
 /// Parses an IPv4 or IPv6 packet into its source/destination addresses and L4 header summary.
 ///
-/// Returns `None` for empty, truncated, malformed, or IPv4-fragmented packets (non-zero fragment offset
-/// packets have no complete L4 header).
+/// Returns `None` for empty, truncated, malformed, or fragmented packets (both IPv4 `MF != 0` /
+/// `frag_offset != 0` and IPv6 Fragment extension header 44), or packets exceeding [`MAX_IPV6_EXT_HEADERS`]
+/// chained IPv6 extension headers.
 pub(crate) fn parse_ip_packet(packet: &[u8]) -> Option<ParsedPacket<'_>> {
     let &first = packet.first()?;
     let version = first >> 4;
@@ -83,9 +95,10 @@ fn parse_ipv4(packet: &[u8]) -> Option<ParsedPacket<'_>> {
     if total_len < hdr_len || total_len > packet.len() {
         return None;
     }
-    // Reject non-initial IPv4 fragments: fragment offset is the lower 13 bits of bytes 6..8.
+    // Reject ALL IPv4 fragments (both initial MF=1 and non-initial frag_offset!=0): Hopak enforces
+    // MTU 1280 + PMTU/MSS clamping inside the mesh so fragmented packets cannot split L4 headers.
     let frag_field = u16::from_be_bytes([hdr[6], hdr[7]]);
-    if frag_field & 0x1FFF != 0 {
+    if frag_field & IPV4_FRAG_MASK != 0 {
         return None;
     }
     let proto = hdr[9];
@@ -99,12 +112,34 @@ fn parse_ipv4(packet: &[u8]) -> Option<ParsedPacket<'_>> {
 fn parse_ipv6(packet: &[u8]) -> Option<ParsedPacket<'_>> {
     let (hdr, rest) = packet.split_first_chunk::<IPV6_HEADER_LEN>()?;
     let payload_len = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
-    let payload = rest.get(..payload_len)?;
-    let next_hdr = hdr[6];
+    let mut payload = rest.get(..payload_len)?;
+    let mut next_hdr = hdr[6];
     let src_bytes: [u8; 16] = hdr.get(8..24)?.try_into().ok()?;
     let dst_bytes: [u8; 16] = hdr.get(24..40)?.try_into().ok()?;
     let src = IpAddr::V6(Ipv6Addr::from(src_bytes));
     let dst = IpAddr::V6(Ipv6Addr::from(dst_bytes));
+
+    // Walk bounded Hop-by-Hop (0) and Destination Options (60) headers so an unprivileged sender
+    // cannot hide a TCP/UDP L4 header behind extension headers; reject Fragment (44) fail-closed.
+    let mut ext_hops = 0_usize;
+    loop {
+        match next_hdr {
+            IPV6_EXT_FRAGMENT => return None,
+            IPV6_EXT_HOP_BY_HOP | IPV6_EXT_DEST_OPTS => {
+                if ext_hops >= MAX_IPV6_EXT_HEADERS {
+                    return None;
+                }
+                let (ext_hdr, _) = payload.split_first_chunk::<2>()?;
+                let next = ext_hdr[0];
+                let ext_len = usize::from(ext_hdr[1]).checked_add(1)?.checked_mul(8)?;
+                payload = payload.get(ext_len..)?;
+                next_hdr = next;
+                ext_hops = ext_hops.saturating_add(1);
+            }
+            _ => break,
+        }
+    }
+
     let l4 = parse_l4(next_hdr, payload, true)?;
     Some(ParsedPacket { src, dst, l4 })
 }
@@ -344,5 +379,132 @@ mod tests {
         assert!(parse_ip_packet(&[0x45, 0x00, 0x00]).is_none());
         assert!(parse_ip_packet(&[0x60, 0x00, 0x00]).is_none());
         assert!(parse_ip_packet(&[0x30; 40]).is_none());
+    }
+
+    #[test]
+    fn rejects_all_ipv4_fragments_but_accepts_df_flag() {
+        let mut v4 = build_udp_ip_packet(
+            IpAddr::V4(Ipv4Addr::new(100, 80, 7, 2)),
+            5353,
+            IpAddr::V4(Ipv4Addr::new(100, 80, 7, 1)),
+            53,
+            b"ok",
+        )
+        .expect("valid v4");
+
+        // DF=1, MF=0, offset=0 must pass.
+        v4[6] = 0x40;
+        v4[7] = 0x00;
+        assert!(parse_ip_packet(&v4).is_some());
+
+        // Initial fragment (MF=1, offset=0) must be rejected.
+        v4[6] = 0x20;
+        v4[7] = 0x00;
+        assert!(parse_ip_packet(&v4).is_none());
+
+        // Non-initial fragment (MF=0, offset=1) must be rejected.
+        v4[6] = 0x00;
+        v4[7] = 0x01;
+        assert!(parse_ip_packet(&v4).is_none());
+
+        // Middle fragment (MF=1, offset=8) must be rejected.
+        v4[6] = 0x20;
+        v4[7] = 0x08;
+        assert!(parse_ip_packet(&v4).is_none());
+    }
+
+    #[test]
+    fn walks_bounded_ipv6_ext_headers_and_rejects_fragments() {
+        let s6: Ipv6Addr = "fd5e:1c2b:3a49::2".parse().expect("v6");
+        let d6: Ipv6Addr = "fd5e:1c2b:3a49::1".parse().expect("v6");
+
+        let build_v6_with_exts = |exts: &[(u8, u8)], final_next: u8, l4: &[u8]| -> Vec<u8> {
+            let mut body = Vec::new();
+            for (idx, &(_, hdr_ext_len)) in exts.iter().enumerate() {
+                let next = exts.get(idx + 1).map(|&(nh, _)| nh).unwrap_or(final_next);
+                let len = (usize::from(hdr_ext_len) + 1) * 8;
+                body.push(next);
+                body.push(hdr_ext_len);
+                body.resize(body.len() + len - 2, 0);
+            }
+            body.extend_from_slice(l4);
+
+            let first_next = exts.first().map(|&(nh, _)| nh).unwrap_or(final_next);
+            let mut pkt = vec![0_u8; IPV6_HEADER_LEN];
+            pkt[0] = 0x60;
+            let plen = u16::try_from(body.len()).expect("fits u16");
+            pkt[4..6].copy_from_slice(&plen.to_be_bytes());
+            pkt[6] = first_next;
+            pkt[7] = 64;
+            pkt[8..24].copy_from_slice(&s6.octets());
+            pkt[24..40].copy_from_slice(&d6.octets());
+            pkt.extend_from_slice(&body);
+            pkt
+        };
+
+        // 20-byte TCP segment targeting control port 8765.
+        let mut tcp = [0_u8; 20];
+        tcp[0..2].copy_from_slice(&44000_u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&8765_u16.to_be_bytes());
+        tcp[12] = 0x50; // data offset = 5 words
+        tcp[13] = 0x02; // SYN
+
+        // Destination Options (60) -> TCP is walked so L4 TCP dst_port=8765 is exposed.
+        let pkt_dest_opt = build_v6_with_exts(&[(IPV6_EXT_DEST_OPTS, 0)], PROTO_TCP, &tcp);
+        let parsed = parse_ip_packet(&pkt_dest_opt).expect("walk 1 ext header");
+        assert_eq!(
+            parsed.l4,
+            L4Info::Tcp {
+                src_port: 44000,
+                dst_port: 8765,
+                flags: 0x02,
+            }
+        );
+
+        // Chaining 4 Hop-by-Hop / DestOpts headers succeeds (at MAX_IPV6_EXT_HEADERS).
+        let pkt_4 = build_v6_with_exts(
+            &[
+                (IPV6_EXT_HOP_BY_HOP, 0),
+                (IPV6_EXT_DEST_OPTS, 1),
+                (IPV6_EXT_DEST_OPTS, 0),
+                (IPV6_EXT_DEST_OPTS, 0),
+            ],
+            PROTO_TCP,
+            &tcp,
+        );
+        assert!(matches!(
+            parse_ip_packet(&pkt_4).map(|p| p.l4),
+            Some(L4Info::Tcp { dst_port: 8765, .. })
+        ));
+
+        // 5 chained extension headers exceed MAX_IPV6_EXT_HEADERS and fail closed.
+        let pkt_5 = build_v6_with_exts(
+            &[
+                (IPV6_EXT_HOP_BY_HOP, 0),
+                (IPV6_EXT_DEST_OPTS, 0),
+                (IPV6_EXT_DEST_OPTS, 0),
+                (IPV6_EXT_DEST_OPTS, 0),
+                (IPV6_EXT_DEST_OPTS, 0),
+            ],
+            PROTO_TCP,
+            &tcp,
+        );
+        assert!(parse_ip_packet(&pkt_5).is_none());
+
+        // IPv6 Fragment header (44) directly or after Hop-by-Hop is rejected.
+        let pkt_frag_direct = build_v6_with_exts(&[(IPV6_EXT_FRAGMENT, 0)], PROTO_TCP, &tcp);
+        assert!(parse_ip_packet(&pkt_frag_direct).is_none());
+
+        let pkt_frag_nested = build_v6_with_exts(
+            &[(IPV6_EXT_HOP_BY_HOP, 0), (IPV6_EXT_FRAGMENT, 0)],
+            PROTO_TCP,
+            &tcp,
+        );
+        assert!(parse_ip_packet(&pkt_frag_nested).is_none());
+
+        // Truncated extension header length fails closed without panicking.
+        let mut truncated = build_v6_with_exts(&[(IPV6_EXT_DEST_OPTS, 0)], PROTO_TCP, &tcp);
+        truncated[IPV6_HEADER_LEN + 1] = 20; // claims 168 bytes of ext header
+        assert!(parse_ip_packet(&truncated).is_none());
     }
 }

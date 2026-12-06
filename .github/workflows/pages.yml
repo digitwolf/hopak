@@ -25,12 +25,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - name: Assemble GitHub Pages site (docs + signed /apt repository)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_APT_KEY_FPR: "D78787E4FDA3D63EF66DF1A65FFFAD8D9C1DE323"
         shell: bash
         run: |
           set -euo pipefail
@@ -48,15 +49,41 @@ jobs:
           mkdir -p _apt_meta _site/apt
           git archive FETCH_HEAD | tar -x -C _apt_meta
 
+          # Verify the APT keyring matches the pinned production OpenPGP fingerprint and verify
+          # _apt_meta/dists/stable/InRelease with gpgv before copying or trusting metadata.
+          ACTUAL_FPR="$(gpg --batch --show-keys --with-colons _apt_meta/hopak-archive-keyring.gpg 2>/dev/null \
+            | awk -F: '$1=="fpr"{print toupper($10); exit}')"
+          if [[ -z "${ACTUAL_FPR}" || "${ACTUAL_FPR}" != "${EXPECTED_APT_KEY_FPR}" ]]; then
+            echo "::error::APT keyring fingerprint mismatch: expected ${EXPECTED_APT_KEY_FPR}, got ${ACTUAL_FPR:-none}" >&2
+            exit 1
+          fi
+          gpgv --keyring "$(pwd)/_apt_meta/hopak-archive-keyring.gpg" _apt_meta/dists/stable/InRelease
+
           cp -a _apt_meta/dists _site/apt/
           cp -a _apt_meta/hopak-archive-keyring.gpg _site/apt/
           cp -a _apt_meta/hopak-archive-keyring.asc _site/apt/
           cp -a _apt_meta/hopak.sources _site/apt/
           cp -a _apt_meta/index.html _site/apt/
 
-          # Rehydrate pool/*.deb from official GitHub Releases and verify SHA-256 against pool-manifest.tsv.
+          # Rehydrate pool/*.deb from official GitHub Releases and verify relpath + SHA-256 against pool-manifest.tsv.
           while IFS=$'\t' read -r expected_sha rel_tag fname relpath; do
             [[ -z "${expected_sha}" || "${expected_sha}" == \#* ]] && continue
+            if [[ ! "${expected_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid SHA-256 entry in pool-manifest.tsv: ${expected_sha}" >&2
+              exit 1
+            fi
+            if [[ ! "${rel_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid release tag in pool-manifest.tsv: ${rel_tag}" >&2
+              exit 1
+            fi
+            if [[ ! "${relpath}" =~ ^pool/main/h/hopak/[A-Za-z0-9._+-]+\.deb$ ]]; then
+              echo "::error::Invalid relpath in pool-manifest.tsv (path traversal blocked): ${relpath}" >&2
+              exit 1
+            fi
+            if [[ "${relpath}" != "pool/main/h/hopak/${fname}" ]]; then
+              echo "::error::Filename/relpath mismatch in pool-manifest.tsv: ${fname} vs ${relpath}" >&2
+              exit 1
+            fi
             dest="_site/apt/${relpath}"
             mkdir -p "$(dirname "${dest}")"
             gh release download "${rel_tag}" --pattern "${fname}" --output "${dest}"
@@ -70,9 +97,11 @@ jobs:
           # Cross-check every Filename/SHA256 entry in signed Packages indexes before deploying.
           python3 - <<'PY'
           import hashlib
+          import re
           from pathlib import Path
 
-          apt_root = Path("_site/apt")
+          apt_root = Path("_site/apt").resolve()
+          relpath_re = re.compile(r"^pool/main/h/hopak/[A-Za-z0-9._+-]+\.deb$")
           checked = 0
           for pkg_file in sorted(apt_root.glob("dists/*/main/binary-*/Packages")):
               filename = None
@@ -83,8 +112,10 @@ jobs:
                   elif raw.startswith("SHA256: "):
                       sha256 = raw.split("SHA256: ", 1)[1].strip()
                   elif raw == "" and filename:
-                      deb_path = apt_root / filename
-                      if not deb_path.is_file():
+                      if not relpath_re.fullmatch(filename):
+                          raise SystemExit(f"Invalid Filename in {pkg_file}: {filename}")
+                      deb_path = (apt_root / filename).resolve()
+                      if not deb_path.is_relative_to(apt_root) or not deb_path.is_file():
                           raise SystemExit(f"Missing deb referenced by {pkg_file}: {filename}")
                       actual = hashlib.sha256(deb_path.read_bytes()).hexdigest()
                       if actual != sha256:
@@ -98,9 +129,9 @@ jobs:
           PY
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: "./_site"
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
