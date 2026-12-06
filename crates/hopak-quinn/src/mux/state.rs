@@ -215,15 +215,20 @@ struct MuxPeer {
     /// `(src_addr, frames_at_arrival)` of the latest inbound outer UDP packet that passed per-peer
     /// static-DH MAC + anti-replay from a new address; promoted once `quinn`'s AEAD `frame_rx` advances.
     pending_roam: Option<(SocketAddr, RxBaseline)>,
-    /// `frames_at_arrival` baseline recorded when an inbound UDP packet passed outer HMAC; clears
-    /// `udp_unanswered_since` only once `quinn`'s inner AEAD `frame_rx` advances (`CRYPTO-06`).
-    pending_udp_confirm: Option<RxBaseline>,
+    /// Set on inbound outer-authenticated UDP arrival while on `PeerCarrier::Udp`; cleared on the
+    /// periodic TCP fallback supervisor tick once inner QUIC AEAD `frame_rx` advances past
+    /// `last_confirmed_udp_rx_frames` (`CRYPTO-06`), avoiding per-burst `conn.stats()` / mutex
+    /// ping-pong on steady-state UDP traffic.
+    saw_udp_rx_since_poll: bool,
+    /// Last inner AEAD `authenticated_rx_frames` count confirmed over UDP (`CRYPTO-06`).
+    last_confirmed_udp_rx_frames: u64,
     /// `(src_addr, frames_at_arrival)` recorded when an inbound UDP packet arrives while on TCP;
     /// promotes `Tcp -> Udp` carrier recovery only once `quinn`'s inner AEAD `frame_rx` advances
     /// (`CRYPTO-06`).
     pending_udp_recovery: Option<(SocketAddr, RxBaseline)>,
-    /// Lock-free fast-path indicator mirroring whether any pending roam/UDP confirmation awaits
-    /// `confirm_authenticated_rx`, so steady-state datagram reads avoid locking `PeerMuxState`.
+    /// Lock-free fast-path indicator mirroring whether any pending roam or `Tcp -> Udp` recovery
+    /// awaits `confirm_authenticated_rx`, so steady-state UDP datagram reads avoid locking
+    /// `PeerMuxState`.
     has_pending_roam: Arc<AtomicBool>,
     /// Source address of an in-flight inbound QUIC `Initial`/`Handshake` flight that passed the
     /// static-DH tag check, allowing the responder to return `ServerHello` before mTLS completes.
@@ -248,14 +253,14 @@ struct MuxPeer {
 
 impl MuxPeer {
     const fn has_pending_confirm(&self) -> bool {
-        self.pending_roam.is_some()
-            || self.pending_udp_confirm.is_some()
-            || self.pending_udp_recovery.is_some()
+        self.pending_roam.is_some() || self.pending_udp_recovery.is_some()
     }
 
     fn sync_pending_flag(&self) {
-        self.has_pending_roam
-            .store(self.has_pending_confirm(), Ordering::Release);
+        let want = self.has_pending_confirm();
+        if self.has_pending_roam.load(Ordering::Relaxed) != want {
+            self.has_pending_roam.store(want, Ordering::Release);
+        }
     }
 }
 
@@ -371,7 +376,8 @@ impl PeerMuxState {
                 endpoint: initial_endpoint,
                 conn: None,
                 pending_roam: None,
-                pending_udp_confirm: None,
+                saw_udp_rx_since_poll: false,
+                last_confirmed_udp_rx_frames: 0,
                 pending_udp_recovery: None,
                 has_pending_roam: Arc::clone(&has_pending_roam),
                 pending_handshake: None,
@@ -659,6 +665,7 @@ impl PeerMuxState {
         peer.tcp_backoff_exp = 0;
         peer.tcp_next_dial_at = None;
         peer.udp_unanswered_since = None;
+        peer.saw_udp_rx_since_poll = false;
         peer.pending_udp_recovery = None;
         peer.sync_pending_flag();
         Some(TcpSessionHandle { id })
@@ -711,13 +718,18 @@ impl PeerMuxState {
         peer.tcp_next_dial_at = Some(now + delay);
     }
 
-    /// Returns live connections for peers that currently have a pending UDP confirmation or
-    /// `Tcp -> Udp` recovery awaiting an inner AEAD `frame_rx` check, so callers can sample
+    /// Returns live connections for peers that currently have a pending UDP liveness check or
+    /// `Tcp -> Udp` recovery awaiting an inner AEAD `frame_rx` sample, so callers can sample
     /// `conn.stats()` outside the `PeerMuxState` lock.
     pub(crate) fn peers_needing_udp_confirm(&self) -> Vec<(WgPublicKey, Connection)> {
         self.by_key
             .values()
-            .filter(|peer| peer.pending_udp_confirm.is_some() || peer.pending_udp_recovery.is_some())
+            .filter(|peer| {
+                (peer.carrier == PeerCarrier::Udp
+                    && peer.udp_unanswered_since.is_some()
+                    && peer.saw_udp_rx_since_poll)
+                    || peer.pending_udp_recovery.is_some()
+            })
             .filter_map(|peer| Some((peer.key, peer.conn.clone()?)))
             .collect()
     }
@@ -736,7 +748,6 @@ impl PeerMuxState {
             .values()
             .filter(|peer| {
                 matches!(peer.pending_roam, Some((_, RxBaseline::Unsampled)))
-                    || matches!(peer.pending_udp_confirm, Some(RxBaseline::Unsampled))
                     || matches!(peer.pending_udp_recovery, Some((_, RxBaseline::Unsampled)))
             })
             .filter_map(|peer| Some((peer.key, peer.conn.clone()?)))
@@ -750,9 +761,6 @@ impl PeerMuxState {
                 continue;
             };
             if let Some((_, b @ RxBaseline::Unsampled)) = peer.pending_roam.as_mut() {
-                *b = RxBaseline::Sampled(baseline);
-            }
-            if let Some(b @ RxBaseline::Unsampled) = peer.pending_udp_confirm.as_mut() {
                 *b = RxBaseline::Sampled(baseline);
             }
             if let Some((_, b @ RxBaseline::Unsampled)) = peer.pending_udp_recovery.as_mut() {
@@ -1160,12 +1168,13 @@ impl PeerMuxState {
             let roam_src = peer.pending_roam.take().map(|(addr, _)| addr);
             if peer.carrier == PeerCarrier::Udp {
                 peer.udp_unanswered_since = None;
-                peer.pending_udp_confirm = None;
+                peer.saw_udp_rx_since_poll = false;
+                peer.last_confirmed_udp_rx_frames = rx_frames;
             } else if let Some((recovery_addr, _)) = peer.pending_udp_recovery.take()
                 && tcp_mode != TcpFallbackMode::Force
                 && rx_frames > 0
             {
-                promote_tcp_to_udp(peer, recovery_addr, &self.counters);
+                promote_tcp_to_udp(peer, recovery_addr, rx_frames, &self.counters);
             }
             peer.sync_pending_flag();
             let chosen = if initiated_by_peer {
@@ -1188,9 +1197,15 @@ impl PeerMuxState {
 
 /// Switches a peer hitlessly from `PeerCarrier::Tcp` back to `PeerCarrier::Udp` once inner QUIC
 /// AEAD authentication confirms live UDP delivery (`CRYPTO-06`).
-fn promote_tcp_to_udp(peer: &mut MuxPeer, src_addr: SocketAddr, counters: &TcpFallbackCounters) {
+fn promote_tcp_to_udp(
+    peer: &mut MuxPeer,
+    src_addr: SocketAddr,
+    confirmed_rx_frames: u64,
+    counters: &TcpFallbackCounters,
+) {
     peer.udp_unanswered_since = None;
-    peer.pending_udp_confirm = None;
+    peer.saw_udp_rx_since_poll = false;
+    peer.last_confirmed_udp_rx_frames = confirmed_rx_frames;
     peer.pending_udp_recovery = None;
     if peer.carrier != PeerCarrier::Tcp {
         return;
@@ -1214,7 +1229,8 @@ fn promote_tcp_to_udp(peer: &mut MuxPeer, src_addr: SocketAddr, counters: &TcpFa
 }
 
 /// Checks whether `peer.conn`'s inner AEAD `frame_rx` (`frames`, sampled outside the `PeerMuxState`
-/// lock) has advanced past any pending UDP confirmation or `Tcp -> Udp` recovery baseline (`CRYPTO-06`).
+/// lock) has advanced past the last confirmed UDP count or any pending `Tcp -> Udp` recovery
+/// baseline (`CRYPTO-06`).
 fn confirm_peer_udp_state(
     peer: &mut MuxPeer,
     frames: u64,
@@ -1224,17 +1240,18 @@ fn confirm_peer_udp_state(
     if peer.conn.is_none() {
         return;
     }
-    if let Some(baseline) = peer.pending_udp_confirm
-        && baseline.advanced_past(frames)
-    {
-        peer.udp_unanswered_since = None;
-        peer.pending_udp_confirm = None;
+    if peer.carrier == PeerCarrier::Udp && peer.saw_udp_rx_since_poll {
+        peer.saw_udp_rx_since_poll = false;
+        if frames > peer.last_confirmed_udp_rx_frames {
+            peer.last_confirmed_udp_rx_frames = frames;
+            peer.udp_unanswered_since = None;
+        }
     }
     if let Some((src_addr, baseline)) = peer.pending_udp_recovery
         && baseline.advanced_past(frames)
     {
         if peer.carrier == PeerCarrier::Tcp && tcp_mode != TcpFallbackMode::Force {
-            promote_tcp_to_udp(peer, src_addr, counters);
+            promote_tcp_to_udp(peer, src_addr, frames, counters);
         } else {
             peer.pending_udp_recovery = None;
         }
@@ -1330,17 +1347,13 @@ fn record_accepted_udp_state(
     needs_sample: &mut bool,
 ) {
     if peer.conn.is_some() {
-        // Gate `udp_unanswered_since` reset and `Tcp -> Udp` carrier recovery on inner
-        // QUIC AEAD confirmation (`confirm_authenticated_rx`, `CRYPTO-06`), sampling the
-        // arrival baseline outside the `PeerMuxState` lock to avoid AB-BA lock inversion.
-        if peer.udp_unanswered_since.is_some() && peer.pending_udp_confirm.is_none() {
-            peer.pending_udp_confirm = Some(RxBaseline::Unsampled);
-            *needs_sample = true;
-        }
-        if peer.carrier == PeerCarrier::Tcp
-            && tcp_mode != TcpFallbackMode::Force
-            && peer.pending_udp_recovery.is_none()
-        {
+        // Record outer-authenticated UDP arrival on the hot path without sampling `conn.stats()`;
+        // `poll_tcp_actions` confirms inner QUIC AEAD `frame_rx` advancement every supervisor tick
+        // before clearing `udp_unanswered_since` (`CRYPTO-06`), eliminating per-burst lock/alloc
+        // ping-pong when `tcp_fallback = auto`.
+        if peer.carrier == PeerCarrier::Udp {
+            peer.saw_udp_rx_since_poll = true;
+        } else if tcp_mode != TcpFallbackMode::Force && peer.pending_udp_recovery.is_none() {
             peer.pending_udp_recovery = Some((src_addr, RxBaseline::Unsampled));
             *needs_sample = true;
         }
