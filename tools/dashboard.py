@@ -687,17 +687,38 @@ article blockquote{border-left:3px solid var(--s1);margin:10px 0;padding:2px 12p
 drawn in the browser with Mermaid and marked from a CDN, so this page needs internet access.</p>
 <article id='doc'><p class='muted'>Loading…</p></article>
 <script id='src' type='text/markdown'>%(markdown)s</script>
-<script type='module'>
-import { marked } from 'https://cdn.jsdelivr.net/npm/marked@15/lib/marked.esm.js';
-import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-const md = document.getElementById('src').textContent;
-const renderer = new marked.Renderer();
-const code = renderer.code.bind(renderer);
-renderer.code = (tok) => tok.lang === 'mermaid'
-  ? `<pre class="mermaid">${tok.text.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</pre>` : code(tok);
-document.getElementById('doc').innerHTML = marked.parse(md, { renderer });
-mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'strict' });
-await mermaid.run({ querySelector: '.mermaid' });
+<script src='https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js'
+        integrity='sha384-H+hy9ULve6xfxRkWIh/YOtvDdpXgV2fmAGQkIDTxIgZwNoaoBal14Di2YTMR6MzR'
+        crossorigin='anonymous' referrerpolicy='no-referrer'></script>
+<script src='https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js'
+        integrity='sha384-eEu5CTj3qGvu9PdJuS+YlkNi7d2XxQROAFYOr59zgObtlcux1ae1Il3u7jvdCSWu'
+        crossorigin='anonymous' referrerpolicy='no-referrer'></script>
+<script src='https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js'
+        integrity='sha384-rbtjAdnIQE/aQJGEgXrVUlMibdfTSa4PQju4HDhN3sR2PmaKFzhEafuePsl9H/9I'
+        crossorigin='anonymous' referrerpolicy='no-referrer'></script>
+<script>
+(async () => {
+  const md = document.getElementById('src').textContent;
+  const docEl = document.getElementById('doc');
+  if (typeof window.marked === 'undefined' || typeof window.DOMPurify === 'undefined') {
+    const pre = document.createElement('pre');
+    pre.textContent = md;
+    docEl.replaceChildren(pre);
+    return;
+  }
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const renderer = new window.marked.Renderer();
+  const code = renderer.code.bind(renderer);
+  renderer.html = (tok) => esc(typeof tok === 'string' ? tok : (tok && tok.text) || '');
+  renderer.code = (tok) => tok.lang === 'mermaid'
+    ? `<pre class="mermaid">${esc(tok.text)}</pre>` : code(tok);
+  const rawHtml = window.marked.parse(md, { renderer });
+  docEl.innerHTML = window.DOMPurify.sanitize(rawHtml, { USE_PROFILES: { html: true } });
+  if (typeof window.mermaid !== 'undefined') {
+    window.mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'strict' });
+    await window.mermaid.run({ querySelector: '.mermaid' });
+  }
+})();
 </script></main></body></html>"""
 
 
@@ -742,11 +763,38 @@ def main() -> int:
     (OUT / "review.html").write_text(render_review(CSS, data["gate"]), encoding="utf-8")
     print(page)
     if args.serve:
+        allowed_hosts = {
+            f"127.0.0.1:{args.port}",
+            f"localhost:{args.port}",
+            f"[::1]:{args.port}",
+        }
+        if args.port == 80:
+            allowed_hosts.update({"127.0.0.1", "localhost", "[::1]"})
+
         class Handler(http.server.SimpleHTTPRequestHandler):
             def __init__(self, *a, **k):
                 super().__init__(*a, directory=str(OUT), **k)
 
+            def _check_host(self) -> bool:
+                host = (self.headers.get("Host") or "").strip().lower()
+                if host not in allowed_hosts:
+                    self.send_error(403, "Forbidden Host header")
+                    return False
+                return True
+
+            def end_headers(self):
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                super().end_headers()
+
+            def do_HEAD(self):  # noqa: N802
+                if not self._check_host():
+                    return
+                super().do_HEAD()
+
             def do_GET(self):  # noqa: N802
+                if not self._check_host():
+                    return
                 # Rebuild on every load of the page, so a refresh shows the current state.
                 clean_path = self.path.split("?", 1)[0]
                 if clean_path in ("/", "/index.html"):

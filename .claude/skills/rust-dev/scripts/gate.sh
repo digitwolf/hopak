@@ -137,8 +137,40 @@ fi
 # Licences and advisories are workspace-wide and quick, so a new dependency cannot slip by a per-crate run.
 if command -v cargo-deny >/dev/null 2>&1; then
     run "cargo-deny (licences, advisories, bans, sources)" cargo deny "${offline[@]}" check
+    if [[ -f ios/spoke-engine/Cargo.toml ]]; then
+        run "cargo-deny (ios/spoke-engine)" \
+            cargo deny "${offline[@]}" --config "$root/deny.toml" --manifest-path "$root/ios/spoke-engine/Cargo.toml" check
+    fi
 else
     skip "cargo-deny (licences, advisories, bans, sources)" "not installed: cargo install cargo-deny --locked"
+fi
+
+# C ABI header parity check for crates/hopak-ffi and ios/spoke-engine (plus cbindgen --verify when configured).
+run "C ABI header parity (hopak-ffi, ios/spoke-engine)" python3 -c '
+import pathlib, re, sys
+pairs = [
+    ("crates/hopak-ffi/src/ffi.rs", "crates/hopak-ffi/include/hopak_ffi.h", r"\bhpk_member_[a-z_]+\b"),
+    ("ios/spoke-engine/src/ffi.rs", "ios/spoke-engine/include/hpk_spoke.h", r"\bhpk_[a-z_]+\b"),
+]
+ok = True
+for rs_path, h_path, pat in pairs:
+    rs_src = pathlib.Path(rs_path).read_text(encoding="utf-8")
+    h_src = pathlib.Path(h_path).read_text(encoding="utf-8")
+    exported = sorted(set(re.findall(r"pub\s+(?:unsafe\s+)?extern\s+\"C\"\s+fn\s+(" + pat + r")\s*\(", rs_src)))
+    declared = sorted(set(re.findall(r"(?:int32_t|void|char\s*\*)\s*(" + pat + r")\s*\(", h_src)))
+    if exported != declared:
+        print(f"mismatch between {rs_path} ({exported}) and {h_path} ({declared})", file=sys.stderr)
+        ok = False
+sys.exit(0 if ok else 1)
+'
+if [[ -f crates/hopak-ffi/cbindgen.toml ]]; then
+    if command -v cbindgen >/dev/null 2>&1; then
+        run "cbindgen --verify (hopak-ffi)" \
+            cbindgen --config "$root/crates/hopak-ffi/cbindgen.toml" --crate hopak-ffi \
+            --verify --output "$root/crates/hopak-ffi/include/hopak_ffi.h"
+    else
+        skip "cbindgen --verify (hopak-ffi)" "not installed: cargo install cbindgen --locked"
+    fi
 fi
 
 if [[ $msrv == 1 ]]; then

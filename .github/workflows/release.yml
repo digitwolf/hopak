@@ -22,8 +22,67 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Validate Tag & Run Full Quality Gate
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Validate release tag format
+        id: meta
+        env:
+          TAG_RAW: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG_RAW}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: must match vX.Y.Z[-prerelease]" >&2
+            exit 1
+          fi
+          VERSION="${TAG_RAW#v}"
+          printf 'tag=%s\n' "${TAG_RAW}" >> "${GITHUB_OUTPUT}"
+          printf 'version=%s\n' "${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install verification dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install MSRV 1.95 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.95"
+
+      - name: Install nightly toolchain with Miri
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+          components: miri
+
+      - name: Install cargo-deny
+        run: |
+          cargo install --locked cargo-deny
+
+      - name: Run full workspace gate before building release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          .claude/skills/rust-dev/scripts/gate.sh --workspace --msrv --miri
+
   build:
     name: Build Linux (${{ matrix.target }})
+    needs: verify
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
@@ -36,18 +95,10 @@ jobs:
             deb_arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Resolve release version and tag
-        id: meta
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+      - name: Checkout exact release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
 
       - name: Install build dependencies (protoc, cmake, pkg-config)
         run: |
@@ -55,21 +106,30 @@ jobs:
           sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config dpkg-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Build release binaries (hopak, hopakd, hopak-coord)
-        run: |
-          cargo build --release --locked --target "${{ matrix.target }}" \
-            -p hopak -p hopakd -p hopak-coord --bins
-
-      - name: Package cross-distro .tar.gz bundle
+        env:
+          TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.meta.outputs.version }}"
-          TARGET="${{ matrix.target }}"
+          cargo build --release --locked --target "${TARGET}" \
+            -p hopak -p hopakd -p hopak-coord --bins
+
+      - name: Package cross-distro .tar.gz bundle
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version" >&2
+            exit 1
+          fi
           BIN_DIR="target/${TARGET}/release"
           STAGE="$(mktemp -d)"
           trap 'rm -rf "${STAGE}"' EXIT
@@ -87,12 +147,18 @@ jobs:
           tar -C "${STAGE}" -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
 
       - name: Package Debian/Ubuntu .deb
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          ARCH: ${{ matrix.deb_arch }}
+          TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${{ steps.meta.outputs.version }}"
-          ARCH="${{ matrix.deb_arch }}"
-          BIN_DIR="target/${{ matrix.target }}/release"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version" >&2
+            exit 1
+          fi
+          BIN_DIR="target/${TARGET}/release"
           STAGE="$(mktemp -d)"
           trap 'rm -rf "${STAGE}"' EXIT
 
@@ -191,7 +257,7 @@ jobs:
           dpkg-deb --root-owner-group --build "${PKG_ROOT}" "dist/hopak_${VERSION}_${ARCH}.deb"
 
       - name: Upload target packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hopak-dist-${{ matrix.target }}
           path: dist/*
@@ -199,7 +265,7 @@ jobs:
 
       - name: Upload x86_64 hopak CLI for manifest signing
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hopak-signer-x86_64
           path: target/x86_64-unknown-linux-gnu/release/hopak
@@ -207,24 +273,29 @@ jobs:
 
   sign-and-publish:
     name: PQC Sign (ML-DSA-87 + SHA-384) & Publish Release
-    needs: build
+    needs: [verify, build]
+    environment: release-signing
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
       - name: Assemble release assets, compute SHA384SUMS, and sign with ML-DSA-87
         env:
+          TAG: ${{ needs.verify.outputs.tag }}
           HOPAK_RELEASE_MLDSA87_SEED: ${{ secrets.HOPAK_RELEASE_MLDSA87_SEED }}
           HOPAK_RELEASE_MLDSA87_PUB: ${{ vars.HOPAK_RELEASE_MLDSA87_PUB }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format" >&2
+            exit 1
+          fi
           mkdir -p release-assets
           cp artifacts/hopak-dist-*/* release-assets/
           HOPAK_BIN="artifacts/hopak-signer-x86_64/hopak"
@@ -259,11 +330,15 @@ jobs:
 
       - name: Publish official GitHub Release
         env:
+          TAG: ${{ needs.verify.outputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format" >&2
+            exit 1
+          fi
           gh release create "${TAG}" release-assets/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Hopak ${TAG}" \
@@ -273,14 +348,17 @@ jobs:
 
   publish-apt:
     name: Sign & Publish Ubuntu/Debian APT Metadata (GitHub Pages)
-    needs: sign-and-publish
+    needs: [verify, sign-and-publish]
+    environment: release-signing
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout exact release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
 
       - name: Install APT repository tooling
         run: |
@@ -289,11 +367,15 @@ jobs:
 
       - name: Collect .deb packages from recent stable GitHub Releases
         env:
+          CURRENT_TAG: ${{ needs.verify.outputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          CURRENT_TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ ! "${CURRENT_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format" >&2
+            exit 1
+          fi
           MAX_RELEASES=5
           mkdir -p apt-input
           : > source-manifest.tsv
@@ -400,15 +482,21 @@ jobs:
             "${BUILD_EXTRA_ARGS[@]}"
 
       - name: Publish lightweight signed APT metadata to orphan apt-repo branch
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format" >&2
+            exit 1
+          fi
           if [[ ! -d apt-out/dists ]]; then
             echo "No APT metadata generated; skipping apt-repo branch update."
             exit 0
           fi
 
-          TAG="${{ inputs.tag || github.ref_name }}"
           STAGE="$(mktemp -d)"
           trap 'rm -rf "${STAGE}"' EXIT
 
@@ -431,8 +519,6 @@ jobs:
             git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
             git push --force origin apt-repo
           )
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Trigger GitHub Pages deployment to serve docs + /apt
         env:

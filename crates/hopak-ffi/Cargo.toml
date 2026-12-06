@@ -10,6 +10,12 @@ description = "hopak: safe C ABI static library for the iOS full mesh member eng
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+# Enables deterministic `wall_time_s` and `seed_hex` JSON config overrides for tests and simulation.
+# Must never be enabled in production/iOS release builds.
+deterministic-test-hooks = []
+
 [dependencies]
 getrandom.workspace = true
 hopak-core.workspace = true

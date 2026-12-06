@@ -66,6 +66,18 @@ if [[ -z "${INPUT_DIR}" || -z "${OUTPUT_DIR}" ]]; then
   usage
 fi
 
+if [[ ! "${REPO_URL}" =~ ^https://[A-Za-z0-9._:/-]+$ ]]; then
+  echo "error: invalid --repo-url (must be strict https:// URL without special characters): ${REPO_URL}" >&2
+  exit 2
+fi
+
+case "${OUTPUT_DIR}" in
+  ""|"/"|"."|".."|"${HOME:-}"|"${HOME:-}/")
+    echo "error: refusing unsafe --output-dir: '${OUTPUT_DIR}'" >&2
+    exit 2
+    ;;
+esac
+
 for cmd in dpkg-scanpackages apt-ftparchive gpg gzip sha256sum; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
     echo "error: required tool '${cmd}' not found in PATH" >&2
@@ -117,7 +129,7 @@ if [[ -n "${SOURCE_MANIFEST}" ]]; then
   done < "${SOURCE_MANIFEST}"
 fi
 
-rm -rf "${OUTPUT_DIR}"
+rm -rf -- "${OUTPUT_DIR:?}"
 mkdir -p "${OUTPUT_DIR}/pool/${COMPONENT}/h/hopak"
 for arch in "${ARCHES[@]}"; do
   mkdir -p "${OUTPUT_DIR}/dists/${SUITE}/${COMPONENT}/binary-${arch}"

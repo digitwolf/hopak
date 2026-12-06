@@ -337,6 +337,7 @@ final class AdminClient: @unchecked Sendable {
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.tlsMinimumSupportedProtocolVersion = .TLSv13
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
@@ -392,18 +393,18 @@ final class AdminClient: @unchecked Sendable {
 
     func renewDevice(name: String, days: Int = 180) async throws -> AdminActionOutcome {
         struct Body: Encodable { let days: Int }
-        let escaped = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let escaped = try encodePathSegment(name)
         return try await requestJSON("POST", "/api/v1/devices/\(escaped)/renew", body: Body(days: days))
     }
 
     func setDeviceExit(name: String, enabled: Bool) async throws -> AdminActionOutcome {
         struct Body: Encodable { let enabled: Bool }
-        let escaped = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let escaped = try encodePathSegment(name)
         return try await requestJSON("POST", "/api/v1/devices/\(escaped)/exit", body: Body(enabled: enabled))
     }
 
     func removeDevice(name: String) async throws -> AdminActionOutcome {
-        let escaped = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let escaped = try encodePathSegment(name)
         return try await requestJSON("DELETE", "/api/v1/devices/\(escaped)")
     }
 
@@ -432,7 +433,7 @@ final class AdminClient: @unchecked Sendable {
 
     func confirmInvite(name: String, fingerprint: String) async throws -> AdminActionOutcome {
         struct Body: Encodable { let fingerprint: String }
-        let escaped = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let escaped = try encodePathSegment(name)
         return try await requestJSON(
             "POST",
             "/api/v1/invites/\(escaped)/confirm",
@@ -516,11 +517,36 @@ final class AdminClient: @unchecked Sendable {
     }
 
     func revokeCert(certID: String) async throws -> AdminClientCertRecord {
-        let escaped = certID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? certID
+        let escaped = try encodePathSegment(certID)
         return try await requestJSON("POST", "/api/v1/admin/certs/\(escaped)/revoke")
     }
 
     // MARK: - Transport Helpers
+
+    /// Strict single URL path segment character set: excludes `/`, `?`, `#`, `%` so an untrusted
+    /// identifier can never traverse across REST routes on `hopak-web`.
+    private static let urlPathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/?#%")
+        return set
+    }()
+
+    /// Strict identifier allow-list (`^[A-Za-z0-9._-]+$`) rejecting empty segments and `.` / `..`.
+    private static let validIdentifierCharacters = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+    )
+
+    private func encodePathSegment(_ raw: String) throws -> String {
+        guard !raw.isEmpty,
+              raw != ".",
+              raw != "..",
+              raw.unicodeScalars.allSatisfy({ Self.validIdentifierCharacters.contains($0) }),
+              let escaped = raw.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed),
+              !escaped.isEmpty else {
+            throw AdminAPIError.network("Invalid identifier in request path.")
+        }
+        return escaped
+    }
 
     private func requestJSON<Resp: Decodable>(_ method: String, _ path: String) async throws -> Resp {
         let data = try await requestRaw(method, path, bodyData: nil)
@@ -551,6 +577,9 @@ final class AdminClient: @unchecked Sendable {
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+            req.setValue("1", forHTTPHeaderField: "X-Hopak-Request")
+        }
         if let bodyData {
             req.httpBody = bodyData
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")

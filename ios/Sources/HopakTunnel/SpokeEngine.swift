@@ -117,6 +117,7 @@ enum SpokeEngine {
         case HPK_ERR_BUSY: "it is busy"
         case HPK_ERR_INVALID_OPTIONS: "the tunnel protocol options are invalid (check Owner CA certificates in Settings)"
         case HPK_ERR_BACKEND_UNAVAILABLE: "the selected tunnel backend was not compiled into this build"
+        case HPK_ERR_INTERNAL_PANIC: "an internal engine error occurred"
         default: "error \(code)"
         }
     }

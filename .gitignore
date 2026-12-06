@@ -26,8 +26,9 @@
 .env
 .env.*
 /secrets/
-# WireGuard profiles carry a PrivateKey. A config file that belongs here is added with `git add -f`.
+# WireGuard profiles carry a PrivateKey. Keep appliance rootfs baseline configs tracked.
 *.conf
+!deploy/ubuntu-appliance/rootfs/**/*.conf
 # Run-time state: the coordinator's store and the agent's state directory.
 *.db
 *.db-journal
@@ -59,9 +60,12 @@ __pycache__/
 spikes/*/results/**/logs/
 spikes/s2-nested/results/c/sink.json
 
-# Ubuntu appliance build outputs and local host overrides (SSH keys, password hashes)
+# Ubuntu appliance build outputs and local host overrides (SSH keys, password hashes).
+# Keep Dockerfiles (`Dockerfile.deb`, `Dockerfile.iso`) tracked in git.
 *.iso
 *.deb
+!deploy/ubuntu-appliance/docker/Dockerfile.deb
+!deploy/ubuntu-appliance/docker/Dockerfile.iso
 deploy/ubuntu-appliance/out/
 deploy/ubuntu-appliance/cache/
 deploy/ubuntu-appliance/local.env

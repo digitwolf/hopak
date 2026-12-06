@@ -170,8 +170,6 @@ fn full_member_lifecycle_via_join_token_passes_under_miri() {
         "join_token": tok,
         "wg_port": 51_821,
         "mobile": true,
-        "wall_time_s": 1_800_000_010_u64,
-        "seed_hex": hex_encode(&[0x11; 32]),
         "identity_key_hex": hex_encode(&[0x22; 32]),
         "wg_key_hex": hex_encode(&[0x33; 32]),
     })
@@ -263,8 +261,6 @@ fn anchored_member_lifecycle_and_expired_token_error_code() {
     let expired_cfg = CString::new(
         serde_json::json!({
             "join_token": expired_tok,
-            "wall_time_s": 1_800_000_000_u64,
-            "seed_hex": hex_encode(&[0x12; 32]),
             "identity_key_hex": hex_encode(&[0x23; 32]),
             "wg_key_hex": hex_encode(&[0x34; 32]),
         })
@@ -285,8 +281,6 @@ fn anchored_member_lifecycle_and_expired_token_error_code() {
             "authority_pub": hex_encode(&authority.public_key().to_wire()),
             "wg_port": 51_821,
             "mobile": false,
-            "wall_time_s": 1_800_000_000_u64,
-            "seed_hex": hex_encode(&[0x13; 32]),
             "identity_key_hex": hex_encode(&[0x24; 32]),
             "wg_key_hex": hex_encode(&[0x35; 32]),
         })
@@ -313,6 +307,63 @@ fn anchored_member_lifecycle_and_expired_token_error_code() {
     assert_eq!(status["node_id"], 4);
     assert_eq!(status["network_changes"], 1);
 
+    // SAFETY: `handle` was created by `hpk_member_create` and is destroyed once here.
+    unsafe { hpk_member_destroy(handle) };
+}
+
+#[cfg(not(feature = "deterministic-test-hooks"))]
+#[test]
+fn production_build_rejects_wall_time_and_seed_overrides() {
+    let tok = sample_join_token(0xEF, 1_900_000_000);
+    let mut handle: *mut HpkMember = ptr::null_mut();
+
+    let with_wall_time = CString::new(
+        serde_json::json!({
+            "join_token": tok,
+            "wall_time_s": 1_600_000_000_u64,
+        })
+        .to_string(),
+    )
+    .expect("cstring");
+    // SAFETY: valid C string and stack output slot.
+    let rc = unsafe { hpk_member_create(with_wall_time.as_ptr(), &raw mut handle) };
+    assert_eq!(rc, HpkCode::InvalidConfig as i32);
+    assert!(handle.is_null());
+
+    let with_seed = CString::new(
+        serde_json::json!({
+            "join_token": tok,
+            "seed_hex": hex_encode(&[0x42; 32]),
+        })
+        .to_string(),
+    )
+    .expect("cstring");
+    // SAFETY: valid C string and stack output slot.
+    let rc = unsafe { hpk_member_create(with_seed.as_ptr(), &raw mut handle) };
+    assert_eq!(rc, HpkCode::InvalidConfig as i32);
+    assert!(handle.is_null());
+}
+
+#[cfg(feature = "deterministic-test-hooks")]
+#[test]
+fn deterministic_test_hooks_feature_accepts_wall_time_and_seed_overrides() {
+    let tok = sample_join_token(0xEF, 1_700_000_000);
+    let mut handle: *mut HpkMember = ptr::null_mut();
+
+    // With wall_time_s before not_after, the otherwise-expired token succeeds.
+    let cfg = CString::new(
+        serde_json::json!({
+            "join_token": tok,
+            "wall_time_s": 1_600_000_000_u64,
+            "seed_hex": hex_encode(&[0x42; 32]),
+        })
+        .to_string(),
+    )
+    .expect("cstring");
+    // SAFETY: valid C string and stack output slot.
+    let rc = unsafe { hpk_member_create(cfg.as_ptr(), &raw mut handle) };
+    assert_eq!(rc, HpkCode::Ok as i32);
+    assert!(!handle.is_null());
     // SAFETY: `handle` was created by `hpk_member_create` and is destroyed once here.
     unsafe { hpk_member_destroy(handle) };
 }

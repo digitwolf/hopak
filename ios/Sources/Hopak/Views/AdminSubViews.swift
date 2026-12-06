@@ -149,9 +149,16 @@ struct AdminSecretSheetView: View {
                 }
                 Section {
                     Button {
-                        UIPasteboard.general.string = secret.payload
+                        // Local-only + 60s expiry prevents Universal Clipboard sync of raw keys/tokens.
+                        UIPasteboard.general.setItems(
+                            [[UIPasteboard.typeAutomatic: secret.payload]],
+                            options: [
+                                .localOnly: true,
+                                .expirationDate: Date().addingTimeInterval(60),
+                            ]
+                        )
                     } label: {
-                        Label("Copy to Clipboard", systemImage: "doc.on.doc")
+                        Label("Copy to Clipboard (Local, 60s)", systemImage: "doc.on.doc")
                     }
                     ShareLink(item: secret.payload) {
                         Label("Share", systemImage: "square.and.arrow.up")
@@ -295,6 +302,32 @@ private final class InviteFormState: ObservableObject {
     @Published var roles = ""
     @Published var expires = "15m"
     @Published var busy = false
+    /// Out-of-band fingerprint confirmation inputs keyed by `AdminPendingRedemption.id`.
+    @Published var confirmInputs: [String: String] = [:]
+
+    /// Returns true only when the operator entered either the full fingerprint or its final 2
+    /// groups matching the out-of-band device display (DESIGN.md sections 3.4 and 13.1;
+    /// `EnrolFingerprint` formats as space-separated base32 groups, and hyphen-separated input
+    /// is also accepted).
+    static func matchesFingerprint(input: String, expected: String) -> Bool {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-"))
+        let inputGroups = input
+            .lowercased()
+            .components(separatedBy: separators)
+            .filter { !$0.isEmpty }
+        let expectedGroups = expected
+            .lowercased()
+            .components(separatedBy: separators)
+            .filter { !$0.isEmpty }
+        guard !inputGroups.isEmpty, !expectedGroups.isEmpty else { return false }
+        if inputGroups == expectedGroups {
+            return true
+        }
+        if expectedGroups.count >= 2 && inputGroups.count == 2 {
+            return Array(expectedGroups.suffix(2)) == inputGroups
+        }
+        return false
+    }
 }
 
 struct AdminMembersView: View {
@@ -341,18 +374,37 @@ struct AdminMembersView: View {
             if !admin.pendingInvites.isEmpty {
                 Section("Pending Enrolments") {
                     ForEach(admin.pendingInvites) { red in
+                        let entered = form.confirmInputs[red.id] ?? ""
+                        let matched = InviteFormState.matchesFingerprint(
+                            input: entered,
+                            expected: red.fingerprint
+                        )
                         VStack(alignment: .leading, spacing: 6) {
                             Text(red.name).font(.headline)
-                            Text("Fingerprint: \(red.fingerprint)")
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
+                            Text("Verify the fingerprint shown on the enrolling device out-of-band before confirming.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             if admin.has(.invites) {
+                                TextField(
+                                    "Enter last 2 groups or full fingerprint from device",
+                                    text: Binding(
+                                        get: { form.confirmInputs[red.id] ?? "" },
+                                        set: { form.confirmInputs[red.id] = $0 }
+                                    )
+                                )
+                                .font(.system(.caption, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
                                 Button("Confirm Fingerprint") {
-                                    Task { await admin.confirmInvite(name: red.name, fingerprint: red.fingerprint) }
+                                    Task {
+                                        await admin.confirmInvite(name: red.name, fingerprint: red.fingerprint)
+                                        form.confirmInputs.removeValue(forKey: red.id)
+                                    }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(Color.wgAccentFill)
                                 .controlSize(.small)
+                                .disabled(!matched)
                             }
                         }
                         .padding(.vertical, 4)

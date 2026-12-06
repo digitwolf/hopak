@@ -89,6 +89,8 @@ pub enum Code {
     InvalidOptions = -13,
     /// The requested tunnel backend was not compiled into this binary.
     BackendUnavailable = -14,
+    /// A defensive FFI boundary caught an unexpected Rust panic instead of unwinding across C ABI.
+    InternalPanic = -15,
 }
 
 impl Code {
@@ -186,6 +188,22 @@ fn to_c_string(text: String) -> *mut c_char {
     CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
+fn guard_code<F: FnOnce() -> i32>(f: F) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Code::InternalPanic as i32)
+}
+
+fn guard_fd<F: FnOnce() -> i32>(f: F) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(-1)
+}
+
+fn guard_ptr<F: FnOnce() -> *mut c_char>(f: F) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(std::ptr::null_mut())
+}
+
+fn guard_void<F: FnOnce()>(f: F) {
+    drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+}
+
 /// Starts the engine with default options.
 ///
 /// - `config`: the wg-quick text of the spoke, at most 4096 bytes, with `PrivateKey`.
@@ -213,8 +231,10 @@ pub unsafe extern "C" fn hpk_spoke_start(
     log: Option<LogFn>,
     ctx: *mut c_void,
 ) -> i32 {
-    // SAFETY: identical preconditions as `hpk_spoke_start_with_options` with NULL `options_json`.
-    unsafe { hpk_spoke_start_with_options(config, endpoint, tun_fd, std::ptr::null(), log, ctx) }
+    guard_code(|| {
+        // SAFETY: identical preconditions as `hpk_spoke_start_with_options` with NULL `options_json`.
+        unsafe { hpk_spoke_start_with_options(config, endpoint, tun_fd, std::ptr::null(), log, ctx) }
+    })
 }
 
 /// Starts the engine with optional JSON tunnel options selecting between GotaTun WireGuard and
@@ -240,78 +260,87 @@ pub unsafe extern "C" fn hpk_spoke_start_with_options(
     log: Option<LogFn>,
     ctx: *mut c_void,
 ) -> i32 {
-    let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
-    if current().is_some() {
-        return Code::AlreadyRunning as i32;
-    }
-    // SAFETY: the caller's contract for `config`.
-    let text = match unsafe { borrow_str(config, MAX_CONFIG_LEN) } {
-        Ok(text) => text,
-        Err(code) => return code as i32,
-    };
-    let endpoint = if endpoint.is_null() {
-        None
-    } else {
-        // SAFETY: the caller's contract for `endpoint`.
-        match unsafe { borrow_str(endpoint, MAX_ENDPOINT_LEN) }.and_then(parse_endpoint) {
-            Ok(endpoint) => Some(endpoint),
-            Err(Code::InvalidString) => return Code::InvalidEndpoint as i32,
-            Err(code) => return code as i32,
+    guard_code(|| {
+        let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
+        if current().is_some() {
+            return Code::AlreadyRunning as i32;
         }
-    };
-    let options = if options_json.is_null() {
-        TunnelOptions::default()
-    } else {
-        // SAFETY: the caller's contract for `options_json`.
-        let raw_opts = match unsafe { borrow_str(options_json, MAX_OPTIONS_JSON_LEN) } {
-            Ok(raw) => raw,
-            Err(Code::InvalidString) => return Code::InvalidOptions as i32,
+        // SAFETY: the caller's contract for `config`.
+        let text = match unsafe { borrow_str(config, MAX_CONFIG_LEN) } {
+            Ok(text) => text,
             Err(code) => return code as i32,
         };
-        match TunnelOptions::from_json(raw_opts) {
-            Ok(opts) => opts,
-            Err(OptionsError::BackendUnavailable { .. }) => return Code::BackendUnavailable as i32,
-            Err(_) => return Code::InvalidOptions as i32,
+        let endpoint = if endpoint.is_null() {
+            None
+        } else {
+            // SAFETY: the caller's contract for `endpoint`.
+            match unsafe { borrow_str(endpoint, MAX_ENDPOINT_LEN) }.and_then(parse_endpoint) {
+                Ok(endpoint) => Some(endpoint),
+                Err(Code::InvalidString) => return Code::InvalidEndpoint as i32,
+                Err(code) => return code as i32,
+            }
+        };
+        let options = if options_json.is_null() {
+            TunnelOptions::default()
+        } else {
+            // SAFETY: the caller's contract for `options_json`.
+            let raw_opts = match unsafe { borrow_str(options_json, MAX_OPTIONS_JSON_LEN) } {
+                Ok(raw) => raw,
+                Err(Code::InvalidString) => return Code::InvalidOptions as i32,
+                Err(code) => return code as i32,
+            };
+            match TunnelOptions::from_json(raw_opts) {
+                Ok(opts) => opts,
+                Err(OptionsError::BackendUnavailable { .. }) => {
+                    return Code::BackendUnavailable as i32;
+                }
+                Err(_) => return Code::InvalidOptions as i32,
+            }
+        };
+        // Copy config into a wiping buffer before parsing so any transient slice handling stays isolated
+        // and unconditionally zeroized on both Ok and Err paths.
+        let mut config_buf = zeroize::Zeroizing::new(text.as_bytes().to_vec());
+        let Ok(parsed) = config::parse_and_zeroize(&mut config_buf) else {
+            return Code::InvalidConfig as i32;
+        };
+        drop(config_buf);
+        if tun_fd < 0 {
+            return Code::InvalidFd as i32;
         }
-    };
-    let Ok(parsed) = config::parse(text) else {
-        return Code::InvalidConfig as i32;
-    };
-    if tun_fd < 0 {
-        return Code::InvalidFd as i32;
-    }
-    // SAFETY: the caller keeps `tun_fd` open for the call; the borrow ends before the call returns.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(tun_fd) };
-    let Ok(owned) = borrowed.try_clone_to_owned() else {
-        return Code::InvalidFd as i32;
-    };
-    if let Some(log) = log {
-        let swift = SwiftLog { log, ctx };
-        // Under the lifecycle lock no other engine runs, so the previous sink (none) has nothing to drain.
-        logging::set_sink(Some(Box::new(move |level, line| swift.call(level, line))));
-    }
-    STARTING.store(true, Ordering::Relaxed);
-    let started = Engine::start_with_options(
-        &parsed,
-        endpoint,
-        owned,
-        Framing::native(),
-        NetChange::SwapSocket,
-        options,
-    );
-    let code = match started {
-        Ok(started) => {
-            *ENGINE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(started));
-            Code::Ok
+        // SAFETY: the caller keeps `tun_fd` open for the call; the borrow ends before the call returns.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(tun_fd) };
+        let Ok(owned) = borrowed.try_clone_to_owned() else {
+            return Code::InvalidFd as i32;
+        };
+        if let Some(log) = log {
+            let swift = SwiftLog { log, ctx };
+            // Under the lifecycle lock no other engine runs, so the previous sink (none) has nothing
+            // to drain.
+            logging::set_sink(Some(Box::new(move |level, line| swift.call(level, line))));
         }
-        Err(err) => {
-            // The engine is gone; no call into `log` may start after this return.
-            logging::set_sink(None);
-            Code::of(&err)
-        }
-    };
-    STARTING.store(false, Ordering::Relaxed);
-    code as i32
+        STARTING.store(true, Ordering::Relaxed);
+        let started = Engine::start_with_options(
+            &parsed,
+            endpoint,
+            owned,
+            Framing::native(),
+            NetChange::SwapSocket,
+            options,
+        );
+        let code = match started {
+            Ok(started) => {
+                *ENGINE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(started));
+                Code::Ok
+            }
+            Err(err) => {
+                // The engine is gone; no call into `log` may start after this return.
+                logging::set_sink(None);
+                Code::of(&err)
+            }
+        };
+        STARTING.store(false, Ordering::Relaxed);
+        code as i32
+    })
 }
 
 /// Points the engine at a new resolved gateway address, keeping the session: `a.b.c.d:port` or `[v6]:port`.
@@ -322,47 +351,55 @@ pub unsafe extern "C" fn hpk_spoke_start_with_options(
 /// `endpoint` is NULL or a NUL-terminated string valid for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hpk_spoke_set_endpoint(endpoint: *const c_char) -> i32 {
-    // SAFETY: the caller's contract for `endpoint`.
-    let parsed = match unsafe { borrow_str(endpoint, MAX_ENDPOINT_LEN) }.and_then(parse_endpoint) {
-        Ok(endpoint) => endpoint,
-        Err(Code::InvalidString) => return Code::InvalidEndpoint as i32,
-        Err(code) => return code as i32,
-    };
-    let Some(engine) = current() else {
-        return Code::NotRunning as i32;
-    };
-    match engine.set_endpoint(parsed) {
-        Ok(()) => Code::Ok as i32,
-        Err(err) => Code::of(&err) as i32,
-    }
+    guard_code(|| {
+        // SAFETY: the caller's contract for `endpoint`.
+        let parsed = match unsafe { borrow_str(endpoint, MAX_ENDPOINT_LEN) }.and_then(parse_endpoint) {
+            Ok(endpoint) => endpoint,
+            Err(Code::InvalidString) => return Code::InvalidEndpoint as i32,
+            Err(code) => return code as i32,
+        };
+        let Some(engine) = current() else {
+            return Code::NotRunning as i32;
+        };
+        match engine.set_endpoint(parsed) {
+            Ok(()) => Code::Ok as i32,
+            Err(err) => Code::of(&err) as i32,
+        }
+    })
 }
 
 /// The device's network path changed (`NWPathMonitor`): the engine re-binds its UDP socket and gets a
 /// keepalive out so the hub roams. Returns at once; does nothing when no engine runs or it is suspended.
 #[unsafe(no_mangle)]
 pub extern "C" fn hpk_spoke_net_changed() {
-    if let Some(engine) = current() {
-        // A full queue drops this change; the next path update brings another.
-        let _ = engine.net_changed();
-    }
+    guard_void(|| {
+        if let Some(engine) = current() {
+            // A full queue drops this change; the next path update brings another.
+            let _ = engine.net_changed();
+        }
+    });
 }
 
 /// Suspends the engine (`sleepWithCompletionHandler`); returns once suspended, within 2 s. Call the
 /// system's completion handler after it returns.
 #[unsafe(no_mangle)]
 pub extern "C" fn hpk_spoke_sleep() {
-    if let Some(engine) = current() {
-        // A timeout leaves the engine to finish on its own; the system may freeze the process now.
-        let _ = engine.sleep();
-    }
+    guard_void(|| {
+        if let Some(engine) = current() {
+            // A timeout leaves the engine to finish on its own; the system may freeze the process now.
+            let _ = engine.sleep();
+        }
+    });
 }
 
 /// Resumes after `hpk_spoke_sleep` (`wake`): fresh socket, fresh handshake. Returns at once.
 #[unsafe(no_mangle)]
 pub extern "C" fn hpk_spoke_wake() {
-    if let Some(engine) = current() {
-        let _ = engine.wake();
-    }
+    guard_void(|| {
+        if let Some(engine) = current() {
+            let _ = engine.wake();
+        }
+    });
 }
 
 /// The status as JSON: `{"state", "handshake_age_s", "rx_bytes", "tx_bytes", "endpoint", "last_error",
@@ -370,12 +407,14 @@ pub extern "C" fn hpk_spoke_wake() {
 /// `hpk_free`. NULL only if allocation failed.
 #[unsafe(no_mangle)]
 pub extern "C" fn hpk_spoke_status() -> *mut c_char {
-    let json = match current() {
-        Some(engine) => engine.status().to_json(),
-        None if STARTING.load(Ordering::Relaxed) => Status::idle_json(State::Starting),
-        None => Status::idle_json(State::Stopped),
-    };
-    to_c_string(json)
+    guard_ptr(|| {
+        let json = match current() {
+            Some(engine) => engine.status().to_json(),
+            None if STARTING.load(Ordering::Relaxed) => Status::idle_json(State::Starting),
+            None => Status::idle_json(State::Stopped),
+        };
+        to_c_string(json)
+    })
 }
 
 /// The public part of a configuration text as JSON, for `NEPacketTunnelNetworkSettings` and the endpoint
@@ -389,16 +428,18 @@ pub extern "C" fn hpk_spoke_status() -> *mut c_char {
 /// `config` is NULL or a NUL-terminated string valid for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hpk_spoke_summary(config: *const c_char) -> *mut c_char {
-    // SAFETY: the caller's contract for `config`.
-    let json = match unsafe { borrow_str(config, MAX_CONFIG_LEN) } {
-        Err(Code::NullArgument) => return std::ptr::null_mut(),
-        Err(code) => error_json("the configuration is not UTF-8 or longer than 4096 bytes", code),
-        Ok(text) => match summary::summary(text) {
-            Ok(json) => json,
-            Err(err) => error_json(&err.to_string(), Code::InvalidConfig),
-        },
-    };
-    to_c_string(json)
+    guard_ptr(|| {
+        // SAFETY: the caller's contract for `config`.
+        let json = match unsafe { borrow_str(config, MAX_CONFIG_LEN) } {
+            Err(Code::NullArgument) => return std::ptr::null_mut(),
+            Err(code) => error_json("the configuration is not UTF-8 or longer than 4096 bytes", code),
+            Ok(text) => match summary::summary(text) {
+                Ok(json) => json,
+                Err(err) => error_json(&err.to_string(), Code::InvalidConfig),
+            },
+        };
+        to_c_string(json)
+    })
 }
 
 fn error_json(message: &str, code: Code) -> String {
@@ -410,14 +451,16 @@ fn error_json(message: &str, code: Code) -> String {
 /// documentation for a call that is still running). Does nothing when no engine runs.
 #[unsafe(no_mangle)]
 pub extern "C" fn hpk_spoke_stop() {
-    let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
-    let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(engine) = engine {
-        engine.stop();
-        // Delivers the engine's last lines ("engine stopped"); a callback blocked past the drain timeout
-        // is abandoned rather than waited for.
-        logging::set_sink(None);
-    }
+    guard_void(|| {
+        let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
+        let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(engine) = engine {
+            engine.stop();
+            // Delivers the engine's last lines ("engine stopped"); a callback blocked past the drain timeout
+            // is abandoned rather than waited for.
+            logging::set_sink(None);
+        }
+    });
 }
 
 /// The packet-tunnel extension's utun descriptor, found by scanning for the utun kernel control as
@@ -425,14 +468,16 @@ pub extern "C" fn hpk_spoke_stop() {
 /// `setTunnelNetworkSettings` has completed.
 #[unsafe(no_mangle)]
 pub extern "C" fn hpk_spoke_utun_fd() -> i32 {
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
-    {
-        crate::tun::find_utun_fd().unwrap_or(-1)
-    }
-    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-    {
-        -1
-    }
+    guard_fd(|| {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            crate::tun::find_utun_fd().unwrap_or(-1)
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        {
+            -1
+        }
+    })
 }
 
 /// Frees a string returned by this library. NULL does nothing.
@@ -442,10 +487,12 @@ pub extern "C" fn hpk_spoke_utun_fd() -> i32 {
 /// `ptr` is NULL or a pointer returned by `hpk_spoke_status` or `hpk_spoke_summary` and not freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hpk_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        // SAFETY: the caller's contract: `ptr` came from `CString::into_raw` in this library, once.
-        drop(unsafe { CString::from_raw(ptr) });
-    }
+    guard_void(|| {
+        if !ptr.is_null() {
+            // SAFETY: the caller's contract: `ptr` came from `CString::into_raw` in this library, once.
+            drop(unsafe { CString::from_raw(ptr) });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -567,5 +614,27 @@ mod tests {
         // SAFETY: a string with a terminator.
         let value = take(unsafe { hpk_spoke_summary(long.as_ptr()) });
         assert_eq!(value["code"], Code::InvalidString as i32);
+    }
+
+    #[test]
+    fn catch_unwind_guards_contain_panics() {
+        let rc = guard_code(|| -> i32 {
+            panic!("synthetic panic inside spoke guard_code");
+        });
+        assert_eq!(rc, Code::InternalPanic as i32);
+
+        let fd = guard_fd(|| -> i32 {
+            panic!("synthetic panic inside spoke guard_fd");
+        });
+        assert_eq!(fd, -1);
+
+        let ptr = guard_ptr(|| -> *mut c_char {
+            panic!("synthetic panic inside spoke guard_ptr");
+        });
+        assert!(ptr.is_null());
+
+        guard_void(|| {
+            panic!("synthetic panic inside spoke guard_void");
+        });
     }
 }

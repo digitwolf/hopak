@@ -1,5 +1,8 @@
 import Foundation
 import Security
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Scoped administrative permissions granted to an iOS mTLS admin certificate by the Hopak hub.
 enum AdminPermission: String, Codable, CaseIterable, Sendable, Hashable, Identifiable {
@@ -96,7 +99,7 @@ enum AdminIdentityStore {
     /// Parses either an `hpkadm1.<base64url>` string or raw bundle JSON.
     static func parseBundle(_ rawText: String) throws -> AdminBundlePayload {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let jsonData: Data
+        var jsonData: Data
         if trimmed.hasPrefix(bundlePrefix) {
             let encoded = String(trimmed.dropFirst(bundlePrefix.count))
             guard let decoded = decodeBase64URL(encoded) else {
@@ -110,6 +113,7 @@ enum AdminIdentityStore {
                 "Expected an \(bundlePrefix)... bundle or .hopak-admin JSON file."
             )
         }
+        defer { jsonData.resetBytes(in: 0..<jsonData.count) }
 
         let payload: AdminBundlePayload
         do {
@@ -141,13 +145,14 @@ enum AdminIdentityStore {
             throw AdminIdentityError.invalidFormat("Bundle contains an invalid client certificate.")
         }
 
-        guard let keyRaw = Data(base64Encoded: payload.client_key_sec),
+        guard var keyRaw = Data(base64Encoded: payload.client_key_sec),
               keyRaw.count == 97,
               keyRaw.first == 0x04 else {
             throw AdminIdentityError.invalidFormat(
                 "Bundle contains an invalid ECDSA P-256 private key (expected 97-byte Apple SecKey format)."
             )
         }
+        defer { keyRaw.resetBytes(in: 0..<keyRaw.count) }
 
         let keyAttrs: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
@@ -162,13 +167,13 @@ enum AdminIdentityStore {
 
         removeAll()
 
-        // 1. Store P-256 private key in Keychain.
+        // 1. Store P-256 private key in Keychain (accessible only while unlocked on this device).
         let addKeyQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecValueRef as String: secKey,
             kSecAttrApplicationTag as String: keyTag,
             kSecAttrLabel as String: certLabel,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
         let keyStatus = SecItemAdd(addKeyQuery as CFDictionary, nil)
         guard keyStatus == errSecSuccess else {
@@ -180,7 +185,7 @@ enum AdminIdentityStore {
             kSecClass as String: kSecClassCertificate,
             kSecValueRef as String: clientCert,
             kSecAttrLabel as String: certLabel,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
         let certStatus = SecItemAdd(addCertQuery as CFDictionary, nil)
         guard certStatus == errSecSuccess else {
@@ -194,7 +199,7 @@ enum AdminIdentityStore {
             kSecAttrService as String: caService,
             kSecAttrAccount as String: caAccount,
             kSecValueData as String: caDer,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
         let caStatus = SecItemAdd(addCAQuery as CFDictionary, nil)
         guard caStatus == errSecSuccess else {
@@ -299,6 +304,15 @@ enum AdminIdentityStore {
 
         UserDefaults.standard.removeObject(forKey: metaKey)
     }
+
+    /// Clears `UIPasteboard.general` locally (never broadcasting via Universal Clipboard) after
+    /// importing a sensitive `hpkadm1.` bundle so the private key does not linger on the clipboard.
+    #if canImport(UIKit)
+    @MainActor
+    static func clearSensitivePasteboard() {
+        UIPasteboard.general.setItems([], options: [.localOnly: true])
+    }
+    #endif
 
     private static func decodeBase64URL(_ input: String) -> Data? {
         var b64 = input

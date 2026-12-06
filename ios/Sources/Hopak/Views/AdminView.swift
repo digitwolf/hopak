@@ -309,6 +309,7 @@ struct AdminView: View {
                             do {
                                 try await admin.importBundle(ui.pasteText)
                                 ui.pasteText = ""
+                                AdminIdentityStore.clearSensitivePasteboard()
                                 ui.showPasteSheet = false
                             } catch {
                                 ui.importError = error.localizedDescription

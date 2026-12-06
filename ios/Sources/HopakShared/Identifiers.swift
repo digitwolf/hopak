@@ -83,13 +83,20 @@ public enum GroupProbe {
         forExtension ? "s3-tunnel.txt" : "s3-app.txt"
     }
 
-    /// Writes this bundle's marker file; returns a one-line result for the status text and the log.
+    /// Writes this bundle's non-secret marker file with `completeFileProtectionUntilFirstUserAuthentication`;
+    /// returns a one-line result for the status text and the log.
+    ///
+    /// Secret tunnel profiles are NEVER stored in the shared App Group container — they remain strictly
+    /// inside the Keychain (`ProfileStore`).
     public static func writeOwnMarker() -> String {
         guard let dir = Identifiers.groupContainer else { return "group container: unavailable (not entitled?)" }
         let url = dir.appendingPathComponent(fileName(forExtension: Identifiers.isExtension))
         let line = "\(Identifiers.bundleID) wrote at \(ISO8601DateFormatter().string(from: Date()))\n"
         do {
-            try Data(line.utf8).write(to: url, options: .atomic)
+            try Data(line.utf8).write(
+                to: url,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
             return "group write: ok (\(url.lastPathComponent))"
         } catch {
             return "group write: failed: \(error.localizedDescription)"

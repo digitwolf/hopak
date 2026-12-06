@@ -9,6 +9,8 @@ APT_ENV_FILE="${STATE_DIR}/apt-repo.env"
 PROFILES_DIR="${STATE_DIR}/profiles"
 MEDIA_COMPOSE="/opt/media/compose.yaml"
 DEFAULT_APT_REPO_URL="https://digitwolf.github.io/hopak/apt"
+# Pinned primary OpenPGP fingerprint for the official Hopak APT signing key (docs/release.md).
+DEFAULT_APT_KEY_FPR="D78787E4FDA3D63EF66DF1A65FFFAD8D9C1DE323"
 APT_KEYRING_PATH="/usr/share/keyrings/hopak-archive-keyring.gpg"
 APT_SOURCES_PATH="/etc/apt/sources.list.d/hopak.sources"
 
@@ -23,29 +25,150 @@ valid_ifname() {
   [[ "$1" =~ ^[a-zA-Z0-9._-]{1,15}$ ]]
 }
 
+valid_ipv4() {
+  local ip="$1"
+  [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS='.'
+  local -a octets
+  read -r -a octets <<<"${ip}"
+  local o
+  for o in "${octets[@]}"; do
+    (( 10#${o} <= 255 )) || return 1
+  done
+  return 0
+}
+
+valid_ipv4_cidr() {
+  local cidr="$1"
+  [[ "${cidr}" == */* ]] || return 1
+  local ip="${cidr%/*}"
+  local prefix="${cidr#*/}"
+  valid_ipv4 "${ip}" || return 1
+  [[ "${prefix}" =~ ^[0-9]{1,2}$ ]] && (( 10#${prefix} >= 1 && 10#${prefix} <= 32 ))
+}
+
+valid_apt_url() {
+  [[ "$1" =~ ^https://[A-Za-z0-9._:/-]+$ ]]
+}
+
+valid_gpg_fpr() {
+  [[ "$1" =~ ^[0-9A-F]{40}$ ]]
+}
+
+# Safely read a single KEY=VALUE entry from an env file without sourcing/executing it as shell code.
+read_env_value() {
+  local file="$1"
+  local want_key="$2"
+  [[ -f "${file}" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+    [[ "${line}" == *"="* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "${key}" == "${want_key}" ]] || continue
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ "${#val}" -ge 2 ]]; then
+      if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+        val="${val:1:${#val}-2}"
+      elif [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    printf '%s' "${val}"
+    return 0
+  done < "${file}"
+}
+
+# Safely render a template with literal placeholder replacement (never invoking sed on user strings)
+# and atomically install the rendered output to dst.
+render_template_atomic() {
+  local src="$1"
+  local dst="$2"
+  local mode="$3"
+  shift 3
+  local tmp
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+  chmod "${mode}" "${tmp}"
+  python3 - "${src}" "${tmp}" "$@" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+dst = pathlib.Path(sys.argv[2])
+for pair in sys.argv[3:]:
+    k, v = pair.split("=", 1)
+    src = src.replace(k, v)
+dst.write_text(src, encoding="utf-8")
+PY
+  mv -f "${tmp}" "${dst}"
+}
+
+# Atomically write a KEY=VALUE env file (0644) without in-place sed mutations.
+write_env_atomic() {
+  local dst="$1"
+  shift
+  local dir
+  dir="$(dirname "${dst}")"
+  mkdir -p "${dir}"
+  local tmp
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+  chmod 0644 "${tmp}"
+  : > "${tmp}"
+  local kv
+  for kv in "$@"; do
+    printf '%s\n' "${kv}" >> "${tmp}"
+  done
+  mv -f "${tmp}" "${dst}"
+}
+
 load_apt_repo_url() {
-  local url="${DEFAULT_APT_REPO_URL}"
-  if [[ -f "${APT_ENV_FILE}" ]]; then
-    # shellcheck disable=SC1090
-    source "${APT_ENV_FILE}"
-    url="${HOPAK_APT_REPO_URL:-${DEFAULT_APT_REPO_URL}}"
+  local url
+  url="$(read_env_value "${APT_ENV_FILE}" "HOPAK_APT_REPO_URL")"
+  if [[ -z "${url}" ]]; then
+    url="${DEFAULT_APT_REPO_URL}"
   fi
   printf '%s' "${url%/}"
 }
 
+load_apt_key_fpr() {
+  local fpr
+  fpr="$(read_env_value "${APT_ENV_FILE}" "HOPAK_APT_KEY_FPR")"
+  if [[ -z "${fpr}" ]]; then
+    fpr="${DEFAULT_APT_KEY_FPR}"
+  fi
+  printf '%s' "${fpr^^}"
+}
+
+detect_lan_ipv4() {
+  ip -4 -o addr show scope global 2>/dev/null \
+    | awk '{split($4, a, "/"); ip=a[1]; if (ip ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/) {print ip; exit}}' \
+    || true
+}
+
 sync_media_env() {
-  local render_gid video_gid tz
+  local explicit_bind_ip="${1:-}"
+  local render_gid video_gid tz media_bind_ip
   render_gid="$(getent group render | cut -d: -f3 || echo 992)"
   video_gid="$(getent group video | cut -d: -f3 || echo 44)"
   tz="$(cat /etc/timezone 2>/dev/null || echo UTC)"
+  if [[ -n "${explicit_bind_ip}" ]] && valid_ipv4 "${explicit_bind_ip}"; then
+    media_bind_ip="${explicit_bind_ip}"
+  else
+    media_bind_ip="$(detect_lan_ipv4)"
+    if ! valid_ipv4 "${media_bind_ip:-}"; then
+      media_bind_ip="127.0.0.1"
+    fi
+  fi
   mkdir -p /opt/media /var/lib/jellyfin/config /var/lib/jellyfin/cache \
     /srv/media/movies /srv/media/tv /srv/media/music
-  cat > /opt/media/.env <<EOF
-RENDER_GID=${render_gid}
-VIDEO_GID=${video_gid}
-TZ=${tz}
-EOF
-  chmod 0644 /opt/media/.env
+  write_env_atomic /opt/media/.env \
+    "RENDER_GID=${render_gid}" \
+    "VIDEO_GID=${video_gid}" \
+    "TZ=${tz}" \
+    "MEDIA_BIND_IP=${media_bind_ip}"
 }
 
 apply_lan_mode() {
@@ -104,6 +227,14 @@ apply_inline_router_mode() {
     echo "error: invalid interface name" >&2
     exit 2
   fi
+  if ! valid_ipv4_cidr "${lan_cidr}"; then
+    echo "error: invalid --lan-cidr '${lan_cidr}'" >&2
+    exit 2
+  fi
+  if ! valid_ipv4 "${dhcp_start}" || ! valid_ipv4 "${dhcp_end}"; then
+    echo "error: invalid --dhcp-start or --dhcp-end IPv4 address" >&2
+    exit 2
+  fi
   if [[ -d /sys/class/net ]]; then
     [[ -d "/sys/class/net/${wan_if}" ]] || { echo "error: interface '${wan_if}' does not exist" >&2; exit 1; }
     [[ -d "/sys/class/net/${lan_if}" ]] || { echo "error: interface '${lan_if}' does not exist" >&2; exit 1; }
@@ -120,34 +251,38 @@ apply_inline_router_mode() {
     done
   fi
 
-  sed -e "s|__WAN_IF__|${wan_if}|g" \
+  render_template_atomic \
     "${PROFILES_DIR}/inline-router/10-hopak-wan.network.tmpl" \
-    > /etc/systemd/network/10-hopak-wan.network
+    /etc/systemd/network/10-hopak-wan.network 0644 \
+    "__WAN_IF__=${wan_if}"
 
-  sed -e "s|__WAN_IF__|${wan_if}|g" \
-      -e "s|__LAN_IF__|${lan_if}|g" \
-      -e "s|__LAN_CIDR__|${lan_cidr}|g" \
+  render_template_atomic \
     "${PROFILES_DIR}/inline-router/20-hopak-lan.network.tmpl" \
-    > /etc/systemd/network/20-hopak-lan.network
+    /etc/systemd/network/20-hopak-lan.network 0644 \
+    "__WAN_IF__=${wan_if}" \
+    "__LAN_IF__=${lan_if}" \
+    "__LAN_CIDR__=${lan_cidr}"
 
-  sed -e "s|__LAN_IF__|${lan_if}|g" \
-      -e "s|__LAN_IP__|${lan_ip}|g" \
-      -e "s|__DHCP_START__|${dhcp_start}|g" \
-      -e "s|__DHCP_END__|${dhcp_end}|g" \
+  render_template_atomic \
     "${PROFILES_DIR}/inline-router/dnsmasq.conf.tmpl" \
-    > /etc/dnsmasq.d/90-hopak-inline-router.conf
+    /etc/dnsmasq.d/90-hopak-inline-router.conf 0644 \
+    "__LAN_IF__=${lan_if}" \
+    "__LAN_IP__=${lan_ip}" \
+    "__DHCP_START__=${dhcp_start}" \
+    "__DHCP_END__=${dhcp_end}"
 
-  sed -e "s|__WAN_IF__|${wan_if}|g" \
-      -e "s|__LAN_IF__|${lan_if}|g" \
+  render_template_atomic \
     "${PROFILES_DIR}/inline-router/nftables.conf.tmpl" \
-    > /etc/nftables.conf
+    /etc/nftables.conf 0644 \
+    "__WAN_IF__=${wan_if}" \
+    "__LAN_IF__=${lan_if}"
 
   install -m 0644 \
     "${PROFILES_DIR}/inline-router/99-hopak-inline-forwarding.conf" \
     /etc/sysctl.d/99-hopak-inline-forwarding.conf
 
   echo "inline-router (wan=${wan_if} lan=${lan_if})" > "${MODE_FILE}"
-  sync_media_env
+  sync_media_env "${lan_ip}"
 
   if [[ -d /run/systemd/system ]]; then
     sysctl --system >/dev/null
@@ -163,26 +298,36 @@ apply_inline_router_mode() {
 apt_setup_internal() {
   local mode="$1"
   shift
-  local repo_url
+  local repo_url expected_fpr
   repo_url="$(load_apt_repo_url)"
+  expected_fpr="$(load_apt_key_fpr)"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --repo-url) repo_url="${2%/}"; shift 2 ;;
+      --key-fpr) expected_fpr="${2^^}"; expected_fpr="${expected_fpr// /}"; shift 2 ;;
       *) echo "error: unknown flag: $1" >&2; exit 2 ;;
     esac
   done
 
-  if [[ ! "${repo_url}" =~ ^(https?|file):// ]]; then
-    echo "error: invalid APT repository URL: ${repo_url}" >&2
+  if ! valid_apt_url "${repo_url}"; then
+    echo "error: invalid APT repository URL (must be https://...): ${repo_url}" >&2
     exit 2
+  fi
+  if ! valid_gpg_fpr "${expected_fpr}"; then
+    echo "error: invalid OpenPGP fingerprint (expected 40 uppercase hex chars): ${expected_fpr}" >&2
+    exit 2
+  fi
+  if ! command -v gpg >/dev/null 2>&1; then
+    echo "error: gpg is required to verify the pinned APT signing key fingerprint" >&2
+    return 1
   fi
 
   local tmp
   tmp="$(mktemp -d)"
   trap "rm -rf -- '${tmp}'; trap - RETURN" RETURN
 
-  if ! curl -fsSL --connect-timeout 10 --max-time 30 \
+  if ! curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 \
       "${repo_url}/hopak-archive-keyring.gpg" -o "${tmp}/hopak-archive-keyring.gpg"; then
     if [[ "${mode}" == "bootstrap" ]]; then
       echo "Hopak APT repository at ${repo_url} is not yet reachable; will retry on next timer tick."
@@ -192,40 +337,30 @@ apt_setup_internal() {
     return 1
   fi
 
-  if ! curl -fsSL --connect-timeout 10 --max-time 30 \
-      "${repo_url}/hopak.sources" -o "${tmp}/hopak.sources"; then
-    if [[ "${mode}" == "bootstrap" ]]; then
-      echo "Hopak APT sources file at ${repo_url}/hopak.sources is not yet reachable; will retry."
-      return 0
-    fi
-    echo "error: failed to fetch ${repo_url}/hopak.sources" >&2
+  # Pin the primary OpenPGP fingerprint (fail-closed; eliminates TOFU trust on HTTPS/CDN).
+  local actual_fpr
+  actual_fpr="$(gpg --batch --show-keys --with-colons "${tmp}/hopak-archive-keyring.gpg" 2>/dev/null \
+    | awk -F: '$1=="fpr"{print toupper($10); exit}')"
+  if [[ -z "${actual_fpr}" || "${actual_fpr}" != "${expected_fpr}" ]]; then
+    echo "error: APT keyring OpenPGP fingerprint mismatch! expected=${expected_fpr} got=${actual_fpr:-none}" >&2
     return 1
   fi
 
-  # Verify the downloaded keyring is a valid OpenPGP key before trusting it.
-  if command -v gpg >/dev/null 2>&1; then
-    if ! gpg --batch --show-keys --with-colons "${tmp}/hopak-archive-keyring.gpg" 2>/dev/null | grep -q '^pub:'; then
-      echo "error: downloaded file from ${repo_url}/hopak-archive-keyring.gpg is not a valid OpenPGP keyring" >&2
-      return 1
-    fi
-  fi
-
-  # Sanity-check the DEB822 .sources file points to Signed-By our keyring.
-  if ! grep -q "^Signed-By: ${APT_KEYRING_PATH}$" "${tmp}/hopak.sources"; then
-    cat > "${tmp}/hopak.sources" <<EOF
+  # Always generate a clean, pinned DEB822 .sources file locally instead of trusting remote text.
+  cat > "${tmp}/hopak.sources" <<EOF
 Types: deb
 URIs: ${repo_url}
 Suites: stable
 Components: main
 Signed-By: ${APT_KEYRING_PATH}
 EOF
-  fi
 
   install -d -m 0755 /usr/share/keyrings /etc/apt/sources.list.d "${STATE_DIR}"
   install -m 0644 "${tmp}/hopak-archive-keyring.gpg" "${APT_KEYRING_PATH}"
   install -m 0644 "${tmp}/hopak.sources" "${APT_SOURCES_PATH}"
-  printf 'HOPAK_APT_REPO_URL="%s"\n' "${repo_url}" > "${APT_ENV_FILE}"
-  chmod 0644 "${APT_ENV_FILE}"
+  write_env_atomic "${APT_ENV_FILE}" \
+    "HOPAK_APT_REPO_URL=${repo_url}" \
+    "HOPAK_APT_KEY_FPR=${expected_fpr}"
 
   apt-get update -o Dir::Etc::sourcelist="sources.list.d/hopak.sources" \
     -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"
