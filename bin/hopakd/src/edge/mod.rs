@@ -286,7 +286,6 @@ impl EdgeRuntime {
 
     /// Reconciles `table inet hopak-edge`, `table 87` policy routes, sentinel sets, and `hpk-ext0`
     /// against the current [`EdgeRouter`] state and latest verified [`Netmap`].
-    #[tracing::instrument(skip_all, fields(mode = %self.settings.mode, topology = %self.settings.lan_topology))]
     pub async fn sync_host_plane(&mut self, host: &LinuxHost, netmap: &Netmap, outer_ports: &[u16]) {
         if self.settings.mode == EdgeMode::Off {
             if self.last_filter_script.take().is_some() {
@@ -733,7 +732,6 @@ impl EdgeRuntime {
         match req.action.as_str() {
             "stats" => {
                 let stats = self.monitor.dns_stats();
-                let [info, low, medium, high, critical] = sev;
                 let pause_rem_s = match self.pause_until {
                     Some(until) if until > wall_inst => until.saturating_duration_since(wall_inst).as_secs(),
                     _ => 0,

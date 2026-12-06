@@ -36,7 +36,6 @@ const EXT_WG_KEEPALIVE_S: u16 = 25;
 /// Returns a human-readable error message (never containing key bytes) on key load, DNS resolution,
 /// WireGuard netlink, or `rtnetlink` addressing failure.
 #[cfg(feature = "backend-kernel")]
-#[tracing::instrument(skip_all, fields(profile = %profile.name, iface = EXT_EXIT_INTERFACE))]
 pub async fn bring_up_external_exit(
     state_dir: &Path,
     host: &LinuxHost,
