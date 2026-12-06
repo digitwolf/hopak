@@ -1,7 +1,7 @@
 import NetworkExtension
 import SwiftUI
 
-enum AppTab: Hashable { case status, diagnostics, settings }
+enum AppTab: Hashable { case status, admin, diagnostics, settings }
 
 /// The profile sheet: the welcome at first launch, or straight to the ways of adding a profile.
 enum ProfileSheet: String, Identifiable {
@@ -46,6 +46,9 @@ struct RootView: View {
             NavigationStack { StatusView() }
                 .tabItem { Label("Status", systemImage: "point.3.filled.connected.trianglepath.dotted") }
                 .tag(AppTab.status)
+            NavigationStack { AdminView() }
+                .tabItem { Label("Admin", systemImage: "lock.shield") }
+                .tag(AppTab.admin)
             NavigationStack { DiagnosticsView() }
                 .tabItem { Label("Diagnostics", systemImage: "stethoscope") }
                 .tag(AppTab.diagnostics)
