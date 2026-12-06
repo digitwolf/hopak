@@ -13,7 +13,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"              # Prefer 1.100.1+ over 1.100.0 (fixes Iterator inference regression)
 
 [workspace.lints.rust]
 unsafe_code = "forbid"                # Override to "deny" ONLY in isolated unsafe leaf crates
@@ -25,7 +25,7 @@ trivial_numeric_casts = "warn"
 unused_lifetimes = "warn"
 
 [workspace.lints.cargo]
-unused_dependencies = "warn"          # Native in Rust 1.100+ (non-dev deps; all targets must build)
+unused_dependencies = "warn"          # Native in Rust 1.100+ (warn by default for non-dev deps; set "deny" in strict CI)
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -110,15 +110,18 @@ Known Clippy caveats to handle cleanly without weakening workspace lints:
 - **Clippy Issue #13981:** `allow-*-in-tests` may still miss helper files under `crates/*/tests/` in workspace members. Use a narrow file-level `#![expect(..., reason = "workspace member integration test")]` there.
 - **Clippy Issue #14145:** `unwrap_err` edge cases under `allow-unwrap-in-tests` may require a targeted `#[expect(clippy::unwrap_used, reason = "test assertion")]`.
 - **Clippy Issue #15885:** `clippy::unused_async` can fire falsely when the sole `.await` sits behind a non-default `#[cfg(feature = "...")]`.
-- **Pinned CI toolchains:** Always pin `rust-toolchain.toml` when denying warnings (`-D warnings` or `CARGO_BUILD_WARNINGS=deny` with `--keep-going`) so newly added Clippy lints do not break unrelated PRs.
+- **Pinned CI toolchains:** Always pin `rust-toolchain.toml` (for example `1.100.1`, avoiding `1.100.0` due to its `Iterator` inference regression) when denying warnings (`-D warnings`, `CARGO_BUILD_WARNINGS=deny`, or `[build] warnings = "deny"` with `--keep-going`) so newly added Clippy lints do not break unrelated PRs.
 
 ```toml
 # .cargo/config.toml
+[build]
+# warnings = "deny"  # Enable in CI or set CARGO_BUILD_WARNINGS=deny (Rust 1.97+; avoids cache invalidation from RUSTFLAGS=-Dwarnings)
+
 [registry]
 global-min-publish-age = "3 days"
 ```
 
-Note: `global-min-publish-age` (Rust 1.100+) does not hold back versions lacking registry `pubtime` timestamps and is ignored by `cargo install`. Override urgently with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update <crate> --precise <version>`.
+Note: `global-min-publish-age` (Rust 1.100+) does not hold back versions lacking registry `pubtime` timestamps and is ignored by `cargo install` (note that `cargo install` defaults to `--locked` in Rust 1.100+). Override urgently with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update <crate> --precise <version>`.
 
 ```toml
 # rust-toolchain.toml
@@ -127,9 +130,9 @@ channel = "1.100.1"
 components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]
 ```
 
-## 3. Deterministic Lifecycle Hooks (Claude Code and Gemini CLI)
+## 3. Deterministic Lifecycle Hooks (Antigravity, Claude Code, and Gemini CLI)
 
-Move formatting and compaction reminders out of prompts into deterministic lifecycle hooks. Ready-to-merge JSON templates are provided in `templates/claude-settings.json` and `templates/gemini-settings.json`, backed by `scripts/post-edit-rust.sh` and `scripts/gemini-post-edit-rust.sh`.
+Move formatting and compaction reminders out of prompts into deterministic lifecycle hooks using the bundled scripts in `scripts/`: `scripts/agy-post-edit-rust.sh` and `scripts/agy-session-start.sh` for Antigravity, `scripts/post-edit-rust.sh` for Claude Code, and `scripts/gemini-post-edit-rust.sh` for Gemini CLI.
 
 ## 4. Live `rust-analyzer` LSP and Feature-Aware Docs MCP Wiring
 

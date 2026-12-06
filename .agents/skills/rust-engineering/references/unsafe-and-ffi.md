@@ -9,12 +9,12 @@ Use this reference whenever code contains `unsafe`, raw pointers, custom allocat
 - **Mandatory `// SAFETY:` comments:** Every `unsafe` block must explain why every precondition of the called unsafe operation holds at that exact point in the program (not just restating what the code does).
 - **Complete `# Safety` contracts on `unsafe fn`:** Document every invariant the caller must uphold (alignment, validity, aliasing, lifetime, thread-safety, drop order) so any caller following the docs cannot trigger UB.
 
-## 2. Modern Pointer and Layout Hygiene (Rust 1.96-1.100)
+## 2. Modern Pointer and Layout Hygiene (Rust 1.96-1.100.1)
 
-- Use `Layout::for_value_raw`, `mem::size_of_val_raw`, and `mem::align_of_val_raw` (Rust 1.99+) for raw-pointer layout queries, and use stabilized `extern "C"` variadic definitions (Rust 1.99+) when exporting C variadic APIs.
+- Use `Layout::for_value_raw`, `mem::size_of_val_raw`, `mem::align_of_val_raw`, and `Vec::into_parts`/`Vec::from_parts` (`NonNull<T>`, Rust 1.99+) for raw-pointer layout queries and vector decomposition, and use stabilized `extern "C"` variadic definitions (Rust 1.99+) or `extern "custom"` (Rust 1.100+) when exporting C variadic or custom-ABI APIs.
 - Never round-trip un-leak pointers created with `Box::leak` back into `Box::from_raw`; use `Box::into_non_null` or `Box::into_raw` when ownership will later be reclaimed.
-- Moving a dropped `ManuallyDrop<Box<T>>` is guaranteed safe (Rust 1.98+), and `core::mem::DropGuard` with `DropGuard::dismiss(guard)` (Rust 1.100+) should replace ad-hoc rollback drop structs.
-- Use Edition 2024 `unsafe extern` blocks and `#[unsafe(no_mangle)]` / `#[unsafe(link_section = ...)]` attributes.
+- Moving a dropped `ManuallyDrop<Box<T>>` is guaranteed safe (Rust 1.98+), `core::mem::DropGuard` with `DropGuard::dismiss(guard)` (Rust 1.100+) should replace ad-hoc rollback drop structs, and `core::mem::conjure_zst` (Rust 1.100+) should be used instead of `transmute_copy`/`zeroed` for inhabited ZSTs.
+- Use Edition 2024 `unsafe extern` blocks and `#[unsafe(no_mangle)]` / `#[unsafe(link_section = ...)]` attributes, and heed Rust 1.100 layout/drop safety lints (`aligned_fields_in_packed` deny-by-default for `repr(C, align)` inside `repr(C, packed)`, `repeated_reprs`, and `drop_in_place` diagnostics in `dropping_copy_types`/`dropping_references`/`undropped_manually_drops`).
 
 ## 3. Dual-Pass Unsafe Audit Protocol
 

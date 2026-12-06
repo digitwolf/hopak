@@ -1,17 +1,17 @@
 ---
 name: rust-engineering
-description: Write, refactor, review, and audit production Rust code (Edition 2024, Rust 1.100+) optimized for AI coding agents and human reviewers. Use when creating or editing .rs files, Cargo.toml, or clippy.toml; designing vertical slices, types, or error handling; adding tracing logs or metrics; writing async Tokio code; fixing borrow-checker or lifetime issues; auditing unsafe or FFI code; or running clippy, nextest, Miri, cargo-mutants, and cargo-deny.
+description: Write, refactor, review, and audit production Rust code (Edition 2024, Rust 1.100.1+) optimized for AI coding agents and human reviewers. Use when creating or editing .rs files, Cargo.toml, or clippy.toml; designing vertical slices, types, or error handling; adding tracing logs or metrics; writing async Tokio code; fixing borrow-checker or lifetime issues; auditing unsafe or FFI code; or running clippy, nextest, Miri, cargo-mutants, and cargo-deny.
 license: MIT
-compatibility: Requires Rust toolchain (Edition 2024 / rustc 1.85+, optimized for 1.100+), clippy, and rustfmt. Optional tools include rust-analyzer LSP/MCP, rust-docs-mcp, cargo-nextest, cargo-mutants, cargo-deny, miri, and kani.
+compatibility: Requires Rust toolchain (Edition 2024 / rustc 1.85+, optimized for 1.100.1+), clippy, and rustfmt. Optional tools include rust-analyzer LSP/MCP, rust-docs-mcp, cargo-nextest, cargo-mutants, cargo-deny, miri, and kani.
 metadata:
   standard: agentskills-v1
-  rust-baseline: "1.100"
+  rust-baseline: "1.100.1"
   edition: "2024"
 ---
 
 # Rust Engineering
 
-A modular, machine-first engineering workflow for writing, reviewing, and auditing production Rust (Edition 2024, Rust 1.100+). It shifts enforceable guardrails into the compiler, hooks, and verification tools while focusing agent reasoning on architecture, ownership, observability, concurrency, and soundness.
+A modular, machine-first engineering workflow for writing, reviewing, and auditing production Rust (Edition 2024, Rust 1.100.1+). It shifts enforceable guardrails into the compiler, hooks, and verification tools while focusing agent reasoning on architecture, ownership, observability, concurrency, and soundness.
 
 ## When to Use
 
@@ -32,7 +32,7 @@ A modular, machine-first engineering workflow for writing, reviewing, and auditi
 6. **Document Magic Constants and `unsafe`:** Every hardcoded production magic number needs a comment stating why it was chosen and what breaks if it changes. Every `unsafe` block needs a `// SAFETY:` comment proving all preconditions (one unsafe op per block), and every `unsafe fn` needs a complete `# Safety` doc section.
 7. **No Tautological Tests or Test Weakening:** Never assert a constant against its own literal, mirror implementation internals, delete assertions, relax tolerances, or add `#[ignore]` to make CI pass.
 8. **Safe Telemetry and Bounded Metrics:** Never use `println!` in production code (outside CLI stdout contracts). Default to `#[instrument(skip_all, fields(...))]` so secrets and large payloads never leak, emit at least one event inside every span, never hold `.enter()` or `.entered()` across `.await`, log critical errors once at their boundary with structured fields, and never put unbounded IDs (`user_id`, `request_id`, raw URLs) into metric labels.
-9. **Gatekeep Dependencies:** Never add a crate to `Cargo.toml` without explicit human approval, and check whether Rust 1.85-1.100 `std`/`core` already provides the feature.
+9. **Gatekeep Dependencies:** Never add a crate to `Cargo.toml` without explicit human approval, and check whether Rust 1.85-1.100.1 `std`/`core` already provides the feature.
 
 ## 2. Three-Phase Vertical-Slice Workflow
 
@@ -73,15 +73,15 @@ Run checks in escalating order (prefer `scripts/verify-rust.sh <crate-name> [--m
 4. **Tier 4 (Any `unsafe`, FFI, or `Cargo.toml` Change):**
    `cargo +nightly miri nextest run -p <crate>` (or `cargo +nightly miri test -p <crate>` when testing cross-test shared state), `MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly miri test -p <crate>`, and `cargo deny check`.
 
-## 4. Modern Rust Idioms (Edition 2024 and Rust 1.85-1.100)
+## 4. Modern Rust Idioms (Edition 2024 and Rust 1.85-1.100.1)
 
 Prefer stabilized language and standard-library features over legacy patterns and micro-crates when MSRV permits:
 
-- **Edition 2024 Baseline:** Default new crates to `edition = "2024"` and virtual workspaces to `resolver = "3"`. Use `unsafe extern` blocks, `#[unsafe(...)]` attributes, and `+ use<..>` for precise `impl Trait` lifetime capture.
+- **Edition 2024 Baseline:** Default new crates to `edition = "2024"` and virtual workspaces to `resolver = "3"`. Use `unsafe extern` blocks, `#[unsafe(...)]` attributes, and `+ use<..>` for precise `impl Trait` lifetime capture. Pin `1.100.1` (not `1.100.0`, which had an `Iterator` type-inference regression fixed in `1.100.1`).
 - **Control Flow and `cfg`:** Flatten nested conditionals with `let` chains (1.88) and `if let` match guards (1.95; note guards do not count toward match exhaustiveness). Replace `cfg-if` with `std::cfg_select!` (1.95) and use `cfg(true)` / `cfg(false)` (1.88).
-- **Stdlib Over Micro-Crates:** Use `<int>::format_into(&mut NumBuffer)` (1.98) instead of `itoa` on hot paths; `assert_matches!` and `core::range::*` (1.96); `core::mem::DropGuard` with `DropGuard::dismiss(guard)` (1.100) instead of `scopeguard`; `!` directly (1.100; `Infallible` is an alias); `std::alloc::Allocator` (1.100); `std::sync::OnceLock`/`LazyLock` instead of `once_cell`/`lazy_static`; and `algebraic_*` float methods (1.98) only where reassociation is acceptable.
-- **Unsafe Pointer Hygiene:** Use `Layout::for_value_raw`, `mem::size_of_val_raw`, and `mem::align_of_val_raw` (1.99). Never round-trip un-leak pointers from `Box::leak`; use `Box::into_non_null` or `Box::into_raw`.
-- **Cargo Hygiene:** Rely on native `cargo::unused_dependencies` (1.100) for non-dev deps, `CARGO_BUILD_WARNINGS=deny` with `--keep-going` (1.97) on pinned CI toolchains, and `global-min-publish-age = "3 days"` in `.cargo/config.toml` (1.100).
+- **Stdlib Over Micro-Crates:** Use `<int>::format_into(&mut NumBuffer)` (1.98) instead of `itoa` on hot paths; `assert_matches!` and `core::range::*` (1.96); `core::mem::DropGuard` with `DropGuard::dismiss(guard)` (1.100) instead of `scopeguard`; `!` directly (1.100; `Infallible` is an alias); `std::alloc::Allocator` with `Vec::new_in`/`Box::new_in` (1.100); `std::sync::OnceLock`/`LazyLock` instead of `once_cell`/`lazy_static`; and `algebraic_*` float methods (1.98) only where reassociation is acceptable.
+- **Unsafe Pointer and FFI Hygiene:** Use `Layout::for_value_raw`, `mem::size_of_val_raw`, `mem::align_of_val_raw`, and `Vec::into_parts`/`Vec::from_parts` (1.99); use `core::mem::conjure_zst` (1.100) for inhabited ZSTs and `extern "custom"` (1.100) for custom calling conventions. Never round-trip un-leak pointers from `Box::leak`; use `Box::into_non_null` or `Box::into_raw`.
+- **Cargo Hygiene:** Rely on native `cargo::unused_dependencies` (1.100; warn by default for unused non-dev deps), `CARGO_BUILD_WARNINGS=deny` or `[build] warnings = "deny"` with `--keep-going` (1.97; preserves caches unlike `RUSTFLAGS=-Dwarnings`) on pinned CI toolchains, `global-min-publish-age = "3 days"` in `.cargo/config.toml` (1.100), and note `cargo install` now defaults to `--locked` (1.100).
 
 ## 5. Library vs. Application Branching
 

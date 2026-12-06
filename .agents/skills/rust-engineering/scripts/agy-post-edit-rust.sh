@@ -48,7 +48,7 @@ if [[ -n "$FILE_PATH" && "$FILE_PATH" != *.rs && "$(basename "$FILE_PATH")" != "
 fi
 
 if [[ -n "$FILE_PATH" && "$FILE_PATH" == *.rs && -f "$FILE_PATH" ]] && command -v rustfmt >/dev/null 2>&1; then
-  rustfmt "$FILE_PATH" >&2 || true
+  rustfmt --edition 2024 "$FILE_PATH" >&2 || true
 fi
 
 if command -v cargo >/dev/null 2>&1; then
