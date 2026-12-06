@@ -116,6 +116,7 @@ pub(crate) fn freshness_message(mesh: MeshId) -> wire::FreshnessStmt {
         serial: 12,
         roster_hash: vec![0x33; 32],
         time: 1_800_003_600,
+        crl_number: 0,
     }
 }
 
@@ -217,6 +218,7 @@ pub(crate) fn any_freshness() -> impl Strategy<Value = (MeshId, FreshnessStmt)> 
             serial,
             roster_hash: hash.to_vec(),
             time,
+            crl_number: 0,
         };
         let payload = encode_payload(&message).expect("a statement is short");
         let statement = FreshnessStmt::from_payload(payload).expect("every such statement is valid");
@@ -377,6 +379,7 @@ pub(crate) fn signed_statement(
         serial,
         roster_hash: hash.into(),
         time,
+        crl_number: 0,
     };
     let payload = encode_payload(&message).expect("a statement is short");
     key.sign(&FreshnessStmt::from_payload(payload).expect("the fixture statement is valid"))

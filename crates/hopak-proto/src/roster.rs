@@ -29,7 +29,7 @@ use crate::check::{At, Kept, lapsed};
 use crate::codes::{FreshnessMode, SignedKind};
 use crate::endpoint::Endpoint;
 use crate::error::{Entry, Rule, SyntaxError, ValidationError, ValueError};
-use crate::ids::{KeyId, MeshId, NodeId, PskCommit, RecordSeq, Serial, WallTime};
+use crate::ids::{KeyId, MeshId, NodeId, PskCommit, QuicSpkiCommit, RecordSeq, Serial, WallTime};
 use crate::keys::{SigPublicKey, WgPublicKey};
 use crate::names::{DnsName, NodeName, Tag};
 use crate::roles::Roles;
@@ -310,6 +310,7 @@ pub struct Spoke {
     not_after: Option<WallTime>,
     renewals: u32,
     exit: bool,
+    quic_spki_commit: Option<QuicSpkiCommit>,
 }
 
 impl Spoke {
@@ -379,6 +380,12 @@ impl Spoke {
         self.exit
     }
 
+    /// Optional 32-byte commitment to the spoke's QUIC TLS SPKI (DESIGN.md section 10.4).
+    #[inline]
+    pub fn quic_spki_commit(&self) -> Option<QuicSpkiCommit> {
+        self.quic_spki_commit
+    }
+
     /// Checks the fields of one spoke. That its gateway is one is checked by the caller, which knows the
     /// members.
     fn validate(at: At, plan: AddressPlan, wire: wire::Spoke) -> Result<Self, ValidationError> {
@@ -390,6 +397,11 @@ impl Spoke {
         let psk_commit = at.value("psk_commit", wire.psk_commit.as_slice())?;
         // DESIGN.md section 13.1: 0 means "never", for a spoke only.
         let not_after = (wire.not_after != 0).then(|| WallTime::from(wire.not_after));
+        let quic_spki_commit = if wire.quic_spki_commit.is_empty() {
+            None
+        } else {
+            Some(at.value("quic_spki_commit", wire.quic_spki_commit.as_slice())?)
+        };
         Ok(Self {
             node_id,
             name,
@@ -400,6 +412,7 @@ impl Spoke {
             not_after,
             renewals: wire.renewals,
             exit: wire.exit,
+            quic_spki_commit,
         })
     }
 }

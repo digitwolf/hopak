@@ -185,6 +185,7 @@ fn crl_revokes_identity_key_and_spoke_key_and_survives_save_restore() {
         not_after: T0 + 180 * DAY,
         renewals: 0,
         exit: false,
+        quic_spki_commit: Vec::new(),
     });
     let mut state = TrustState::new(
         mesh(),
@@ -316,4 +317,369 @@ fn periodic_key_rotation_90d_alarm_and_360d_mandatory_expiration() {
         state.key_rotation_due(at(key_born + KEY_ROTATION_SECS)).count(),
         1
     );
+}
+
+#[test]
+fn crl_number_step_is_bounded_and_evicted_when_signer_removed() {
+    use common::authorities;
+
+    let mut r1 = mesh_roster(1);
+    r1.authorities = authorities(&[0, 1]);
+    let mut state = TrustState::new(
+        mesh(),
+        Anchor::AuthorityKey {
+            key: authority(0).public_key(),
+        },
+    );
+    let _ok = state.apply_roster(signed_roster(authority(0), &r1)).unwrap();
+
+    // CRYPTO-05: initial jump beyond CrlNumber::MAX_STEP is rejected.
+    let too_high = sign_crl(1, CrlNumber::MAX_STEP + 1, T0, vec![]);
+    assert!(matches!(
+        state.apply_crl(too_high),
+        Err(CrlRejection::NumberJump { held, got })
+            if held == CrlNumber::from(0) && got == CrlNumber::from(CrlNumber::MAX_STEP + 1)
+    ));
+
+    // Exact MAX_STEP is accepted.
+    let at_bound = sign_crl(1, CrlNumber::MAX_STEP, T0, vec![]);
+    assert!(state.apply_crl(at_bound).unwrap().is_changed());
+
+    // Successor jump beyond MAX_STEP is rejected.
+    let bad_next = sign_crl(1, 2 * CrlNumber::MAX_STEP + 1, T0 + 1, vec![]);
+    assert!(matches!(
+        state.apply_crl(bad_next),
+        Err(CrlRejection::NumberJump { .. })
+    ));
+
+    // Removing authority 1 in roster 2 evicts its held CRL so save()/restore() has zero refusals.
+    let r2 = mesh_roster(2);
+    let _ok = state.apply_roster(signed_roster(authority(0), &r2)).unwrap();
+    assert!(state.crl().is_none());
+
+    let (restored, report) = TrustState::restore(mesh(), state.anchor(), state.save());
+    assert_eq!(report.refused(), 0, "{report:?}");
+    assert_eq!(restored, state);
+}
+
+#[test]
+fn rank_zero_crl_overrides_rank_one_and_equal_rank_converges() {
+    use common::authorities;
+
+    let mut r1 = mesh_roster(1);
+    r1.authorities = authorities(&[0, 1]);
+    let make_state = || {
+        let mut s = TrustState::new(
+            mesh(),
+            Anchor::AuthorityKey {
+                key: authority(0).public_key(),
+            },
+        );
+        let _ok = s.apply_roster(signed_roster(authority(0), &r1)).unwrap();
+        s
+    };
+
+    // Rank 1 installs CRL #500; rank 0 can override it with CRL #1 (resetting floor) and rank 1
+    // cannot override rank 0 at equal number.
+    let mut state = make_state();
+    assert!(
+        state
+            .apply_crl(sign_crl(1, 500, T0, vec![]))
+            .unwrap()
+            .is_changed()
+    );
+    let Applied::Changed(change) = state.apply_crl(sign_crl(0, 1, T0 + 10, vec![])).unwrap() else {
+        panic!("rank 0 should override rank 1 CRL");
+    };
+    assert_eq!(change.number, CrlNumber::from(1));
+    assert_eq!(change.replaced, Some(CrlNumber::from(500)));
+
+    let outranked = state.apply_crl(sign_crl(1, 1, T0 + 20, vec![])).unwrap_err();
+    assert!(
+        matches!(
+            outranked,
+            CrlRejection::Outranked {
+                rank: 1,
+                held_rank: 0,
+                ..
+            }
+        ),
+        "{outranked:?}"
+    );
+
+    // Equal-rank equal-number distinct payloads converge deterministically in both arrival orders.
+    let mut ab = make_state();
+    assert!(ab.apply_crl(sign_crl(0, 5, T0, vec![])).unwrap().is_changed());
+    let ab_second = ab.apply_crl(sign_crl(0, 5, T0 + 1, vec![]));
+
+    let mut ba = make_state();
+    assert!(ba.apply_crl(sign_crl(0, 5, T0 + 1, vec![])).unwrap().is_changed());
+    let ba_second = ba.apply_crl(sign_crl(0, 5, T0, vec![]));
+
+    // Regardless of order, both nodes hold the exact same CRL payload, and the losing order raises
+    // `CrlConflict`.
+    assert_eq!(ab, ba);
+    assert_eq!(
+        ab.crl().unwrap().object().payload(),
+        ba.crl().unwrap().object().payload()
+    );
+    let one_changed =
+        matches!(ab_second, Ok(Applied::Changed(_))) || matches!(ba_second, Ok(Applied::Changed(_)));
+    let one_conflicted = matches!(ab_second, Err(CrlRejection::NumberConflict { .. }))
+        || matches!(ba_second, Err(CrlRejection::NumberConflict { .. }));
+    assert!(one_changed && one_conflicted, "ab={ab_second:?} ba={ba_second:?}");
+}
+
+#[test]
+fn apply_record_rejects_key_age_laundering_on_unchanged_wg_key() {
+    let mut state = started_state();
+    let mut first = record_message(BOX, T0);
+    first.key_issued_at = T0 - 10 * DAY;
+    assert!(
+        state
+            .apply_record(signed_record(identity(BOX), &first))
+            .unwrap()
+            .is_changed()
+    );
+
+    // Keeping the same wg_pub and same key_issued_at is allowed.
+    let mut keep = record_message(BOX, T0 + DAY);
+    keep.issued_at = T0 + DAY;
+    keep.not_after = T0 + DAY + 90 * DAY;
+    keep.wg_pub.clone_from(&first.wg_pub);
+    keep.key_issued_at = first.key_issued_at;
+    assert!(
+        state
+            .apply_record(signed_record(identity(BOX), &keep))
+            .unwrap()
+            .is_changed()
+    );
+
+    // Advancing key_issued_at while keeping the same wg_pub is rejected as KeyAgeLaundered.
+    let mut launder = record_message(BOX, T0 + 2 * DAY);
+    launder.issued_at = T0 + 2 * DAY;
+    launder.not_after = T0 + 2 * DAY + 90 * DAY;
+    launder.wg_pub.clone_from(&first.wg_pub);
+    launder.key_issued_at = T0 + 2 * DAY;
+    assert!(matches!(
+        state.apply_record(signed_record(identity(BOX), &launder)),
+        Err(RecordRejection::KeyAgeLaundered { .. })
+    ));
+
+    // Downgrading to cap=1 and stripping key_issued_at on the same wg_pub is also rejected.
+    let mut stripped = record_message(BOX, T0 + 3 * DAY);
+    stripped.issued_at = T0 + 3 * DAY;
+    stripped.not_after = T0 + 3 * DAY + 90 * DAY;
+    stripped.wg_pub.clone_from(&first.wg_pub);
+    stripped.cap = 1;
+    stripped.key_issued_at = 0;
+    assert!(matches!(
+        state.apply_record(signed_record(identity(BOX), &stripped)),
+        Err(RecordRejection::KeyAgeLaundered { .. })
+    ));
+
+    // Rotating to a fresh wg_pub with a new key_issued_at succeeds.
+    let mut rotated = record_message(BOX, T0 + 4 * DAY);
+    rotated.issued_at = T0 + 4 * DAY;
+    rotated.not_after = T0 + 4 * DAY + 90 * DAY;
+    rotated.wg_pub = vec![0x77; 32];
+    rotated.key_issued_at = T0 + 4 * DAY;
+    assert!(
+        state
+            .apply_record(signed_record(identity(BOX), &rotated))
+            .unwrap()
+            .is_changed()
+    );
+}
+
+#[test]
+fn crl_blocks_revoked_invites_gateway_wg_and_non_root_rosters() {
+    use common::authorities;
+    use hopak_proto::{Redemption, Roles};
+    use hopak_trust::{EnrolRejection, InviteSeed, RosterRejection};
+
+    let new_id = node(9);
+    let seed = InviteSeed::from_bytes(&[0x79; 32]);
+    let cred = seed.credential_key(mesh(), new_id).unwrap();
+    let inv_wg = seed.wg_key(mesh(), new_id).unwrap();
+    let mut r1 = mesh_roster(1);
+    r1.authorities = authorities(&[0, 1]);
+    r1.invites = vec![wire::Invite {
+        node_id: u32::from(new_id),
+        name: "newbox".into(),
+        cred_pub: cred.public_key().to_wire(),
+        invite_wg_pub: inv_wg.public_key().into(),
+        tags: vec!["server".into()],
+        roles: Roles::NONE.bits(),
+        not_after: T0 + 900,
+        ..Default::default()
+    }];
+    let mut state = TrustState::new(
+        mesh(),
+        Anchor::AuthorityKey {
+            key: authority(0).public_key(),
+        },
+    );
+    let _ok = state.apply_roster(signed_roster(authority(0), &r1)).unwrap();
+
+    // Install HUB's record with a gateway key (gw_pub + gw_port).
+    let gw_key = [0x66; 32];
+    let mut hub_rec = record_message(HUB, T0);
+    hub_rec.gw_pub = gw_key.to_vec();
+    hub_rec.gw_port = 51821;
+    let _ok = state
+        .apply_record(signed_record(identity(HUB), &hub_rec))
+        .unwrap();
+    assert_eq!(
+        state.peer_standing(node(BOX), node(HUB), at(T0)),
+        PeerStanding::Full
+    );
+
+    let red_msg = wire::Redemption {
+        mesh_id: mesh().into(),
+        node_id: u32::from(new_id),
+        identity_pub: identity(9).public_key().to_wire(),
+        time: T0 + 60,
+    };
+    let red = cred.sign(&Redemption::from_payload(encode_payload(&red_msg).unwrap()).unwrap());
+    assert_eq!(state.open_invites(at(T0 + 60)).count(), 1);
+
+    let entry = |kind: RevocationTargetKind, target: Vec<u8>, id: u32| wire::RevocationEntry {
+        target_kind: u32::from(kind),
+        target,
+        revoked_at: T0,
+        reason: u32::from(RevocationReason::KeyCompromise),
+        node_id: id,
+    };
+    let crl1 = sign_crl(
+        0,
+        1,
+        T0,
+        vec![
+            entry(
+                RevocationTargetKind::SigKeyId,
+                cred.public_key().key_id().as_bytes().to_vec(),
+                u32::from(new_id),
+            ),
+            entry(RevocationTargetKind::WgKey, gw_key.to_vec(), u32::from(HUB)),
+            entry(
+                RevocationTargetKind::SigKeyId,
+                authority(1).public_key().key_id().as_bytes().to_vec(),
+                0,
+            ),
+            // Even if rank 0's own key id appears in a CRL, rank 0 must NEVER be blocked (recovery).
+            entry(
+                RevocationTargetKind::SigKeyId,
+                authority(0).public_key().key_id().as_bytes().to_vec(),
+                0,
+            ),
+        ],
+    );
+    assert!(state.apply_crl(crl1).unwrap().is_changed());
+
+    assert_eq!(state.open_invites(at(T0 + 60)).count(), 0);
+    assert!(matches!(
+        state.verify_redemption(red, at(T0 + 60)),
+        Err(EnrolRejection::InviteRevoked { .. })
+    ));
+    assert_eq!(
+        state.peer_standing(node(BOX), node(HUB), at(T0)),
+        PeerStanding::Dropped(PeerDrop::KeyRevoked)
+    );
+
+    // Revoked rank-1 authority cannot sign live roster 2, while rank-0 still can.
+    let mut r2 = mesh_roster(2);
+    r2.authorities = authorities(&[0, 1]);
+    assert!(matches!(
+        state.apply_roster(signed_roster(authority(1), &r2)),
+        Err(RosterRejection::UnknownSigner { .. } | RosterRejection::NotAnAuthority { .. })
+    ));
+    assert!(
+        state
+            .apply_roster(signed_roster(authority(0), &r2))
+            .unwrap()
+            .is_changed()
+    );
+}
+
+#[test]
+fn crl_blocks_revoked_newcomer_identity_and_wg_keys_during_enrolment() {
+    use hopak_proto::{Redemption, Roles};
+    use hopak_trust::{EnrolRejection, InviteSeed, KeyError};
+
+    let new_id = node(9);
+    let seed = InviteSeed::from_bytes(&[0x79; 32]);
+    let cred = seed.credential_key(mesh(), new_id).unwrap();
+    let inv_wg = seed.wg_key(mesh(), new_id).unwrap();
+    let mut r1 = mesh_roster(1);
+    r1.invites = vec![wire::Invite {
+        node_id: u32::from(new_id),
+        name: "newbox".into(),
+        cred_pub: cred.public_key().to_wire(),
+        invite_wg_pub: inv_wg.public_key().into(),
+        tags: vec!["server".into()],
+        roles: Roles::NONE.bits(),
+        not_after: T0 + 900,
+        ..Default::default()
+    }];
+    let mut state = TrustState::new(
+        mesh(),
+        Anchor::AuthorityKey {
+            key: authority(0).public_key(),
+        },
+    );
+    let _ok = state.apply_roster(signed_roster(authority(0), &r1)).unwrap();
+
+    let red_msg = wire::Redemption {
+        mesh_id: mesh().into(),
+        node_id: u32::from(new_id),
+        identity_pub: identity(9).public_key().to_wire(),
+        time: T0 + 60,
+    };
+    let newcomer_rec = own_record(9, T0 + 60);
+    let newcomer_wg =
+        WgPublicKey::from_bytes(record_message(9, T0 + 60).wg_pub.as_slice().try_into().unwrap());
+
+    // CRL #1 revokes newcomer's wg_pub -> verify_enrolment fails with KeyRevoked.
+    let crl1 = sign_crl(
+        0,
+        1,
+        T0 + 1,
+        vec![wire::RevocationEntry {
+            target_kind: u32::from(RevocationTargetKind::WgKey),
+            target: newcomer_wg.as_bytes().to_vec(),
+            revoked_at: T0 + 1,
+            reason: u32::from(RevocationReason::KeyCompromise),
+            node_id: u32::from(new_id),
+        }],
+    );
+    assert!(state.apply_crl(crl1).unwrap().is_changed());
+    let red1 = cred.sign(&Redemption::from_payload(encode_payload(&red_msg).unwrap()).unwrap());
+    assert!(matches!(
+        state.verify_enrolment(red1, newcomer_rec, at(T0 + 60)),
+        Err(EnrolRejection::KeyRevoked { .. })
+    ));
+
+    // CRL #2 revokes newcomer's identity key -> verify_redemption fails with KeyError::Revoked.
+    let crl2 = sign_crl(
+        0,
+        2,
+        T0 + 2,
+        vec![wire::RevocationEntry {
+            target_kind: u32::from(RevocationTargetKind::SigKeyId),
+            target: identity(9).public_key().key_id().as_bytes().to_vec(),
+            revoked_at: T0 + 2,
+            reason: u32::from(RevocationReason::KeyCompromise),
+            node_id: u32::from(new_id),
+        }],
+    );
+    assert!(state.apply_crl(crl2).unwrap().is_changed());
+    let red2 = cred.sign(&Redemption::from_payload(encode_payload(&red_msg).unwrap()).unwrap());
+    assert!(matches!(
+        state.verify_redemption(red2, at(T0 + 60)),
+        Err(EnrolRejection::IdentityKey {
+            source: KeyError::Revoked { .. },
+            ..
+        })
+    ));
 }

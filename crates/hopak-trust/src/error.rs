@@ -44,6 +44,12 @@ pub enum KeyError {
     /// so no caller has seen this; the variant exists because this crate holds no panicking call.
     #[error("the key derivation produced no key")]
     Derivation,
+    /// The signing key has been revoked by the active mesh CRL.
+    #[error("signature key {key_id} is revoked by the mesh CRL")]
+    Revoked {
+        /// The key id of the revoked key.
+        key_id: KeyId,
+    },
 }
 
 /// Why a signed object was refused (DESIGN.md sections 3.2 and 13.1).
@@ -392,6 +398,19 @@ pub enum RecordRejection {
         /// The revoked signing key id.
         key_id: KeyId,
     },
+    /// A successor record kept the same WireGuard mesh key (`wg_pub`) while advancing or stripping
+    /// `key_issued_at`, which would bypass the mandatory 360-day key lifetime (DESIGN.md section 3.6).
+    #[error(
+        "record of node {node} keeps the same WireGuard key while advancing key_issued_at from {held} to {got}"
+    )]
+    KeyAgeLaundered {
+        /// The node.
+        node: NodeId,
+        /// Effective `key_issued_at` of the held record for this key.
+        held: WallTime,
+        /// Effective `key_issued_at` claimed by the successor record.
+        got: WallTime,
+    },
 }
 
 impl RecordRejection {
@@ -411,7 +430,8 @@ impl RecordRejection {
             | Self::BelowMinSeq { .. }
             | Self::LowerSeq { .. }
             | Self::KeyRevoked { .. }
-            | Self::SignerRevoked { .. } => None,
+            | Self::SignerRevoked { .. }
+            | Self::KeyAgeLaundered { .. } => None,
         }
     }
 }
@@ -448,6 +468,24 @@ pub enum CrlRejection {
         /// The conflicting CRL number.
         number: CrlNumber,
     },
+    /// The CRL number jumps further ahead of the held CRL than [`CrlNumber::MAX_STEP`].
+    #[error("CRL #{got} is more than {max} numbers ahead of CRL #{held}", max = CrlNumber::MAX_STEP)]
+    NumberJump {
+        /// The CRL number held (0 if none is held yet).
+        held: CrlNumber,
+        /// The CRL number offered.
+        got: CrlNumber,
+    },
+    /// A different CRL with the same number signed by a lower-ranked authority than the held CRL.
+    #[error("CRL #{number} is signed at rank {rank} and this node holds one signed at rank {held_rank}")]
+    Outranked {
+        /// The CRL number both CRLs share.
+        number: CrlNumber,
+        /// The rank of the offered CRL's signer.
+        rank: usize,
+        /// The rank of the held CRL's signer.
+        held_rank: usize,
+    },
 }
 
 impl CrlRejection {
@@ -458,7 +496,9 @@ impl CrlRejection {
             Self::NoRoster
             | Self::NotVerified { .. }
             | Self::UnknownSigner { .. }
-            | Self::LowerNumber { .. } => None,
+            | Self::LowerNumber { .. }
+            | Self::NumberJump { .. }
+            | Self::Outranked { .. } => None,
         }
     }
 }
@@ -522,6 +562,17 @@ pub enum FreshnessRejection {
         /// The time of the statement held.
         held: WallTime,
         /// The time of the statement offered.
+        got: WallTime,
+    },
+    /// The statement's timestamp lies further ahead of the local clock than
+    /// [`MAX_FRESHNESS_FUTURE_SKEW_SECS`](crate::MAX_FRESHNESS_FUTURE_SKEW_SECS).
+    #[error("the statement of witness {witness} is future-dated at {got} relative to local clock {now}")]
+    FutureTime {
+        /// The witness.
+        witness: NodeId,
+        /// The local wall clock when the statement was judged.
+        now: WallTime,
+        /// The timestamp claimed by the statement.
         got: WallTime,
     },
 }
@@ -605,6 +656,20 @@ pub enum EnrolRejection {
         key: WgPublicKey,
         /// What holds it.
         holder: KeyHolder,
+    },
+    /// The invite's credential key or WireGuard key has been revoked by the active mesh CRL.
+    #[error("invite {node} has been revoked by the mesh CRL")]
+    InviteRevoked {
+        /// The node id of the revoked invite.
+        node: NodeId,
+    },
+    /// The node record sent with the redemption claims a WireGuard key revoked by the active mesh CRL.
+    #[error("the first record of node {node} claims WireGuard key {key}, which is revoked by the mesh CRL")]
+    KeyRevoked {
+        /// The node id of the invite.
+        node: NodeId,
+        /// The revoked WireGuard key.
+        key: WgPublicKey,
     },
 }
 

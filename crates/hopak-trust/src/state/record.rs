@@ -24,7 +24,7 @@ use crate::signed::{Signed, Verified};
 
 /// The WireGuard keys a record claims for its node: the mesh key, the gateway key and the announced next
 /// key (DESIGN.md sections 3.6 and 9.2).
-fn claims(record: &NodeRecord) -> impl Iterator<Item = WgPublicKey> {
+pub(super) fn claims(record: &NodeRecord) -> impl Iterator<Item = WgPublicKey> {
     let gateway = record.gateway().map(|gateway| gateway.key());
     [Some(record.wg_key()), gateway, record.next_wg_key()]
         .into_iter()
@@ -198,6 +198,7 @@ impl TrustState {
                         Err(RecordRejection::SeqConflict { node, seq })
                     };
                 }
+                check_key_age_continuity(node, last.object(), object)?;
                 Some(last_seq)
             }
         };
@@ -297,9 +298,14 @@ impl TrustState {
             return PeerStanding::Dropped(PeerDrop::NoRecord);
         };
         // A key revoked by the authority-signed mesh CRL is dropped immediately regardless of role:
-        // a compromised identity key or WireGuard key must never remain an active peer.
+        // a compromised identity key, mesh WireGuard key, or gateway WireGuard key must never remain an
+        // active peer.
         if self.is_sig_key_revoked(record.signer().key_id())
             || self.is_wg_key_revoked(record.object().wg_key())
+            || record
+                .object()
+                .gateway()
+                .is_some_and(|gw| self.is_wg_key_revoked(gw.key()))
         {
             return PeerStanding::Dropped(PeerDrop::KeyRevoked);
         }
@@ -325,4 +331,27 @@ impl TrustState {
             (true, false, false) => PeerStanding::Dropped(PeerDrop::RecordExpired),
         }
     }
+}
+
+/// Key-age continuity (DESIGN.md section 3.6): when a successor keeps the same `wg_pub`, it must not advance
+/// `key_issued_at` (nor strip a previously stated `key_issued_at`) to launder the mandatory 360-day key
+/// lifetime.
+fn check_key_age_continuity(
+    node: NodeId,
+    held: &NodeRecord,
+    next: &NodeRecord,
+) -> Result<(), RecordRejection> {
+    if next.wg_key() == held.wg_key() {
+        let prev_age = held.effective_key_issued_at();
+        let next_age = next.effective_key_issued_at();
+        let stripped = held.key_issued_at().is_some() && next.key_issued_at().is_none();
+        if next_age > prev_age || stripped {
+            return Err(RecordRejection::KeyAgeLaundered {
+                node,
+                held: prev_age,
+                got: next_age,
+            });
+        }
+    }
+    Ok(())
 }

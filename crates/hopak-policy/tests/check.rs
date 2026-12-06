@@ -117,25 +117,39 @@ fn an_allow_entry_asks_for_every_port_it_names() {
 
 #[test]
 fn the_star_in_an_allow_entry_holds_only_when_everything_is_allowed() {
-    let tests = "\n[[test]]\nsrc = \"laptop\"\nallow = [\"nas:*\"]\n";
-    assert_eq!(failures(&with_tests(&[(&["laptop"], &["nas"], ALL)], tests)), []);
+    // A spoke destination has no node input DNS-53 drop, so `*` holds iff every port is allowed.
+    let tests = "\n[[test]]\nsrc = \"laptop\"\nallow = [\"tablet-stock:*\"]\n";
+    assert_eq!(
+        failures(&with_tests(&[(&["laptop"], &["tablet-stock"], ALL)], tests)),
+        []
+    );
     let parts: &[&str] = &["icmp", "tcp/1-65535", "udp/1-65535"];
     assert_eq!(
-        failures(&with_tests(&[(&["laptop"], &["nas"], parts)], tests)),
+        failures(&with_tests(&[(&["laptop"], &["tablet-stock"], parts)], tests)),
         []
     );
     // Two rules that add up to everything are everything.
     let split: &[(&[&str], &[&str], &[&str])] = &[
-        (&["laptop"], &["nas"], &["icmp", "tcp/1-65535"]),
-        (&["kind:node"], &["tag:server"], &["udp/1-65535"]),
+        (&["laptop"], &["tablet-stock"], &["icmp", "tcp/1-65535"]),
+        (&["kind:node"], &["kind:spoke"], &["udp/1-65535"]),
     ];
     assert_eq!(failures(&with_tests(split, tests)), []);
     let short: &[&str] = &["icmp", "tcp/1-65535", "udp/1-65534"];
     assert_eq!(
-        report(&with_tests(&[(&["laptop"], &["nas"], short)], tests)),
+        report(&with_tests(&[(&["laptop"], &["tablet-stock"], short)], tests)),
         [
-            "test[0] line 10: laptop -> nas * must be allowed, but no rule allows udp/65535: laptop reaches \
-          nas on icmp, tcp/1-65535, udp/1-65534 only"
+            "test[0] line 10: laptop -> tablet-stock * must be allowed, but no rule allows udp/65535: \
+             laptop reaches tablet-stock on icmp, tcp/1-65535, udp/1-65534 only"
+        ]
+    );
+    // On a member destination, mesh-wide DNS port 53 is always closed by the implicit input rule (CRYPTO-15).
+    let node_star = "\n[[test]]\nsrc = \"laptop\"\nallow = [\"nas:*\"]\n";
+    assert_eq!(
+        report(&with_tests(&[(&["laptop"], &["nas"], ALL)], node_star)),
+        [
+            "test[0] line 10: laptop -> nas * must be allowed, but the implicit rule that closes tcp/53, \
+             udp/53 on every node to mesh peers before any allow rule closes tcp/53, udp/53 on nas \
+             (DESIGN.md section 8.3)"
         ]
     );
 }
@@ -295,16 +309,20 @@ fn a_spoke_never_reaches_the_dns_or_agent_ports_of_a_node_and_the_failure_names_
          tcp/53, tcp/8765-8767, udp/53, udp/8765-8767 of every node to spokes before any allow rule closes \
          tcp/8767 on hub (DESIGN.md section 8.1)"
     );
-    // From a node the rules still decide, and a deny entry from a spoke is judged past the closed ports.
+    // From a node, agent ports remain open to rules while DNS port 53 is implicitly closed mesh-wide
+    // (CRYPTO-15), and a deny entry is judged past the closed ports.
     let tests = concat!(
-        "\n[[test]]\nsrc = \"laptop\"\nallow = [\"hub:tcp/8767\", \"box2:udp/53\"]\n",
+        "\n[[test]]\nsrc = \"laptop\"\nallow = [\"hub:tcp/8767\", \"box2:udp/53\"]\ndeny = [\"box2:tcp/53\"]\n",
         "\n[[test]]\nsrc = \"phone-stock\"\ndeny = [\"box2:udp/50-60\"]\n",
     );
     assert_eq!(
         report(&format!("{}{tests}", Policy::INIT)),
         [
-            "test[1] line 19: phone-stock -> box2 udp/50-60 must be denied, but allow[1] on line 8 allows \
-             udp/50-52, udp/54-60"
+            "test[0] line 15: laptop -> box2 udp/53 must be allowed, but the implicit rule that closes \
+             tcp/53, udp/53 on every node to mesh peers before any allow rule closes udp/53 on box2 \
+             (DESIGN.md section 8.3)",
+            "test[1] line 20: phone-stock -> box2 udp/50-60 must be denied, but allow[1] on line 8 allows \
+             udp/50-52, udp/54-60",
         ]
     );
 }
@@ -317,8 +335,8 @@ fn a_test_judges_the_infra_tag_and_the_spokes_as_the_compiler_does() {
         "deny = [\"box2:*\", \"tablet-stock:*\"]\n",
         "\n[[test]]\n",
         "src = \"laptop\"\n",
-        "deny = [\"vps:*\"]\n",
-        "allow = [\"tablet-stock:*\", \"hub:*\"]\n",
+        "deny = [\"vps:*\", \"hub:tcp/53\", \"hub:udp/53\"]\n",
+        "allow = [\"tablet-stock:*\", \"hub:tcp/22\", \"hub:icmp\"]\n",
         "\n[[test]]\n",
         "src = \"tablet-stock\"\n",
         "allow = [\"phone-stock:tcp/1-65535\", \"nas:icmp\"]\n",

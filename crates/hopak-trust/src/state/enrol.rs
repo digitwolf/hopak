@@ -16,7 +16,8 @@
 use hopak_proto::{Invite, Member, NodeRecord, Redemption, WallTime};
 
 use super::TrustState;
-use crate::error::EnrolRejection;
+use super::record::claims;
+use crate::error::{EnrolRejection, KeyError};
 use crate::sig::check_signature_key;
 use crate::signed::{Signed, Verified};
 
@@ -66,10 +67,15 @@ pub enum Confirmation {
 
 impl TrustState {
     /// The invites of the roster in force that are open at `now`: the wall clock is before their
-    /// `not_after`. The introducer and the coordinator host hold an invite peer for these and for no
-    /// others (DESIGN.md section 3.4).
+    /// `not_after`, and neither their credential key nor their WireGuard key is revoked by the active CRL.
+    /// The introducer and the coordinator host hold an invite peer for these and for no others (DESIGN.md
+    /// section 3.4).
     pub fn open_invites(&self, now: WallTime) -> impl Iterator<Item = &Invite> {
-        self.invites().filter(move |invite| !invite.is_expired(now))
+        self.invites().filter(move |invite| {
+            !invite.is_expired(now)
+                && !self.is_sig_key_revoked(invite.cred_key().key_id())
+                && !self.is_wg_key_revoked(invite.wg_key())
+        })
     }
 
     /// Verifies a redemption against the invite it redeems, at `now`.
@@ -95,11 +101,14 @@ impl TrustState {
         let Some(invite) = head.invite_by_key_id(key_id) else {
             return Err(EnrolRejection::UnknownInvite { key_id });
         };
+        let node = invite.node_id();
+        if self.is_sig_key_revoked(invite.cred_key().key_id()) || self.is_wg_key_revoked(invite.wg_key()) {
+            return Err(EnrolRejection::InviteRevoked { node });
+        }
         let redemption = redemption
             .verify(self.mesh, invite.cred_key())
             .map_err(|source| EnrolRejection::NotVerified { source })?;
         let object = redemption.object();
-        let node = invite.node_id();
         if object.node_id() != node {
             let got = object.node_id();
             return Err(EnrolRejection::WrongNode { invite: node, got });
@@ -110,6 +119,14 @@ impl TrustState {
         }
         let identity = object.identity_key();
         check_signature_key(identity).map_err(|source| EnrolRejection::IdentityKey { node, source })?;
+        if self.is_sig_key_revoked(identity.key_id()) {
+            return Err(EnrolRejection::IdentityKey {
+                node,
+                source: KeyError::Revoked {
+                    key_id: identity.key_id(),
+                },
+            });
+        }
         // Every member of every roster held at the serial counts here, also one that those rosters disagree
         // about: the roster that confirms the newcomer may not list one identity key twice (section 13.2),
         // and it may follow any of them.
@@ -151,6 +168,9 @@ impl TrustState {
         let got = record.object().node_id();
         if got != node {
             return Err(EnrolRejection::RecordNode { node, got });
+        }
+        if let Some(key) = claims(record.object()).find(|claimed| self.is_wg_key_revoked(*claimed)) {
+            return Err(EnrolRejection::KeyRevoked { node, key });
         }
         if let Some((key, holder)) = self.key_holder(head, node, record.object()) {
             return Err(EnrolRejection::KeyHeld { node, key, holder });

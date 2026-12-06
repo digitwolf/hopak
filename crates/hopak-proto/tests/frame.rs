@@ -975,3 +975,51 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn crypto_14_spoke_psk_needs_drop_and_frame_decoder_zeroizes_consumed_bytes() {
+    // wire::SpokePsk must run its Drop zeroizer (CRYPTO-14).
+    assert!(std::mem::needs_drop::<wire::SpokePsk>());
+    let psk = wire::SpokePsk {
+        node_id: 20,
+        psk: vec![0xE5; 32],
+    };
+    let debug = format!("{psk:?}");
+    assert!(debug.contains("<secret>") && !debug.contains("229"), "{debug}");
+
+    // FrameDecoder::next_frame_mut wipes every consumed byte in the caller's mutable buffer while leaving
+    // trailing unconsumed bytes intact.
+    let body_a = [0xAA_u8; 12];
+    let body_b = [0xBB_u8; 8];
+    let mut wire_buf = Vec::new();
+    wire_buf.extend_from_slice(&(12_u32).to_be_bytes());
+    wire_buf.extend_from_slice(&body_a);
+    wire_buf.extend_from_slice(&(8_u32).to_be_bytes());
+    wire_buf.extend_from_slice(&body_b);
+
+    let mut decoder = FrameDecoder::new();
+    let mut slice: &mut [u8] = &mut wire_buf;
+    let first = decoder.next_frame_mut(&mut slice).unwrap().unwrap();
+    assert_eq!(&first[..], &body_a);
+    assert_eq!(slice.len(), FRAME_HEADER_LEN + body_b.len());
+    // The second frame's bytes remain intact until consumed.
+    let second = decoder.next_frame_mut(&mut slice).unwrap().unwrap();
+    assert_eq!(&second[..], &body_b);
+    assert_eq!(slice, []);
+    // Every consumed byte in the original backing buffer is now wiped to zero.
+    assert!(
+        wire_buf.iter().all(|&b| b == 0),
+        "consumed bytes must be zeroized: {wire_buf:?}"
+    );
+
+    // Debug output of a partially buffered FrameDecoder never leaks buffered secret bytes, and clear()
+    // resets it to idle.
+    let mut partial = [0, 0, 0, 10, 0xDE, 0xAD, 0xBE, 0xEF];
+    let mut cursor: &mut [u8] = &mut partial;
+    assert!(decoder.next_frame_mut(&mut cursor).unwrap().is_none());
+    assert!(!decoder.is_idle());
+    let dbg = format!("{decoder:?}");
+    assert!(!dbg.contains("222") && !dbg.contains("173"), "{dbg}");
+    decoder.clear();
+    assert!(decoder.is_idle());
+}

@@ -352,7 +352,13 @@ proptest! {
                         prop_assert_eq!(lets_through(closed, service), shut, "{:?}", service);
                         let reserved_port = match service {
                             Service::Icmp => false,
-                            Service::Tcp(port) | Service::Udp(port) => common::RESERVED.contains(&port),
+                            Service::Tcp(port) | Service::Udp(port) => {
+                                if mesh.spoke(*src).is_some() {
+                                    common::RESERVED.contains(&port)
+                                } else {
+                                    port == 53
+                                }
+                            }
                         };
                         prop_assert_eq!(lets_through(reserved, service), reserved_port, "{:?}", service);
                     }

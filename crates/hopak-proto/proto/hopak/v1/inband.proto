@@ -80,4 +80,6 @@ message Head {
   bytes roster_hash = 2;
   // The time of the newest freshness statement the sender holds for that roster; 0 when it has none.
   uint64 fresh_time = 3;
+  // The sequence number of the newest mesh CRL the sender holds; 0 when it has none.
+  uint64 crl_number = 4;
 }

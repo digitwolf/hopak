@@ -21,6 +21,15 @@ use crate::resolve::{Bound, BoundTarget, BoundTest, Named, Who};
 /// The DNS port, which a node answers on its loopback interface alone (DESIGN.md section 8.3).
 const DNS_PORT: u16 = 53;
 
+/// The DNS port alone (TCP and UDP 53), which every node's input chain drops for all remote mesh peers —
+/// members and spokes alike — because nodes answer DNS only on loopback/sentinel (DESIGN.md section 8.3).
+fn dns_ports() -> Ports {
+    PortRange::single(DNS_PORT)
+        .into_iter()
+        .flat_map(|range| [PortSpec::Tcp(range), PortSpec::Udp(range)])
+        .collect()
+}
+
 /// The ports of a node that the implicit rules of DESIGN.md section 8.1 close to spokes before the
 /// compiled rules run: TCP and UDP to the DNS port, the control port, the in-band port and the sync port
 /// (the outline of section 8.3: "drop anything else to 8765, 8766, 8767 or port 53"). No `[[allow]]` rule
@@ -55,13 +64,14 @@ fn reserved(roster: &Roster) -> Ports {
 /// the list, never an error.
 pub fn check(roster: &Roster) -> Result<Vec<TestFailure>, PolicyError> {
     let bound = Bound::new(roster)?;
-    let reserved = reserved(roster);
+    let spoke_reserved = reserved(roster);
+    let mesh_dns = dns_ports();
     let mut failures = Vec::new();
     for (test, case) in bound.tests()?.iter().enumerate() {
         let wanted = [(Expectation::Allow, &case.allow), (Expectation::Deny, &case.deny)];
         for (expected, targets) in wanted {
             for target in targets {
-                if let Some(cause) = judge(&bound, &reserved, case, target, expected) {
+                if let Some(cause) = judge(&bound, &spoke_reserved, &mesh_dns, case, target, expected)? {
                     failures.push(TestFailure {
                         test,
                         line: target.line,
@@ -81,25 +91,34 @@ pub fn check(roster: &Roster) -> Result<Vec<TestFailure>, PolicyError> {
 /// Why one entry of a test does not hold, or `None` if it does.
 fn judge(
     bound: &Bound<'_>,
-    reserved: &Ports,
+    spoke_reserved: &Ports,
+    mesh_dns: &Ports,
     case: &BoundTest<'_>,
     target: &BoundTarget<'_>,
     expected: Expectation,
-) -> Option<Cause> {
+) -> Result<Option<Cause>, PolicyError> {
     let asked = Ports::from(target.ports);
     let ends = match (end(bound, case.src), end(bound, target.dst)) {
         (Some(src), Some(dst)) => Some((src, dst)),
         (None, _) | (_, None) => None,
     };
-    // What the implicit rule closes on the destination, ahead of the rules: the reserved ports, from a
-    // spoke to a node. It stands in the input chain of a node; a packet to a spoke passes its gateway's
-    // forward chain, which has no such rule.
-    let closed = |src: &Who<'_>, dst: &Who<'_>| {
-        if src.is_spoke() && !dst.is_spoke() {
-            asked.common(reserved)
+    // What the implicit rules close on the destination, ahead of the compiled rules:
+    // - from a spoke to a node: DNS port 53 plus the agent ports (control, in-band, sync);
+    // - from a member to a node: DNS port 53 (dropped mesh-wide on every node's input chain, DESIGN.md §8.3);
+    // - to a spoke: none (passes its gateway's forward chain, which has no node input rule).
+    let implicit_set = |src: &Who<'_>, dst: &Who<'_>| -> Option<&Ports> {
+        if dst.is_spoke() {
+            None
+        } else if src.is_spoke() {
+            Some(spoke_reserved)
         } else {
-            Ports::none()
+            Some(mesh_dns)
         }
+    };
+    let closed = |src: &Who<'_>, dst: &Who<'_>| {
+        implicit_set(src, dst)
+            .map(|set| (asked.common(set), set))
+            .unwrap_or((Ports::none(), mesh_dns))
     };
     match expected {
         Expectation::Allow => {
@@ -109,32 +128,35 @@ fn judge(
                 } else {
                     target.name
                 };
-                return Some(Cause::OpenInvite { name: name.clone() });
+                return Ok(Some(Cause::OpenInvite { name: name.clone() }));
             };
-            let closed = closed(src, dst);
+            let (closed, reserved_set) = closed(src, dst);
             if !closed.is_empty() {
-                return Some(Cause::Implicit {
+                return Ok(Some(Cause::Implicit {
                     closed,
-                    reserved: reserved.clone(),
-                });
+                    reserved: reserved_set.clone(),
+                }));
             }
-            let allowed = bound.ports(src, dst);
+            let allowed = bound.ports(src, dst)?;
             let missing = asked.minus(&allowed);
-            (!missing.is_empty()).then_some(Cause::NoRule { missing, allowed })
+            Ok((!missing.is_empty()).then_some(Cause::NoRule { missing, allowed }))
         }
         Expectation::Deny => {
             // An invite reaches nothing and nothing reaches it, so what must be denied is; so are the ports
-            // the implicit rule closes.
-            let (src, dst) = ends?;
-            let open = asked.minus(&closed(src, dst));
-            bound.applying(src, dst).find_map(|(rule, bound_rule)| {
+            // the implicit rules close.
+            let Some((src, dst)) = ends else {
+                return Ok(None);
+            };
+            let (closed, _) = closed(src, dst);
+            let open = asked.minus(&closed);
+            Ok(bound.applying(src, dst).find_map(|(rule, bound_rule)| {
                 let ports = open.common(&bound_rule.ports);
                 (!ports.is_empty()).then_some(Cause::Rule {
                     rule,
                     line: bound_rule.line,
                     ports,
                 })
-            })
+            }))
         }
     }
 }
@@ -281,11 +303,21 @@ impl fmt::Display for TestFailure {
             }
             Cause::Rule { rule, line, ports } => write!(f, "allow[{rule}] on line {line} allows {ports}"),
             Cause::OpenInvite { name } => write!(f, "{name} is an open invite and no node yet"),
-            Cause::Implicit { closed, reserved } => write!(
-                f,
-                "the implicit rule that closes {reserved} of every node to spokes before any allow rule \
-                 closes {closed} on {dst} (DESIGN.md section 8.1)"
-            ),
+            Cause::Implicit { closed, reserved } => {
+                if *reserved == dns_ports() {
+                    write!(
+                        f,
+                        "the implicit rule that closes {reserved} on every node to mesh peers before any \
+                         allow rule closes {closed} on {dst} (DESIGN.md section 8.3)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the implicit rule that closes {reserved} of every node to spokes before any allow \
+                         rule closes {closed} on {dst} (DESIGN.md section 8.1)"
+                    )
+                }
+            }
         }
     }
 }

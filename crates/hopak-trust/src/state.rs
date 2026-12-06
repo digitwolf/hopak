@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
 use hopak_proto::{
-    FreshnessStmt, Invite, KeyId, Member, MeshId, NodeId, NodeRecord, RecordSeq, RevocationList, Roles,
-    Roster, RosterHash, Serial, SigPublicKey, Spoke, WallTime, WgPublicKey, wire,
+    FreshnessMode, FreshnessStmt, Invite, KeyId, Member, MeshId, NodeId, NodeRecord, RecordSeq,
+    RevocationList, Roles, Roster, RosterHash, Serial, SigPublicKey, Spoke, WallTime, WgPublicKey, wire,
 };
 
 use crate::anchor::Anchor;
@@ -34,7 +34,7 @@ mod roster;
 mod spoke;
 
 pub use enrol::{Confirmation, Enrolment};
-pub use fresh::{Freshness, FreshnessVerdict};
+pub use fresh::{Freshness, FreshnessVerdict, MAX_FRESHNESS_FUTURE_SKEW_SECS};
 pub use record::{PeerDrop, PeerStanding};
 pub use spoke::SpokeStanding;
 
@@ -516,6 +516,51 @@ impl TrustState {
         self.head.as_ref().and_then(Head::equivocation)
     }
 
+    /// Whether the current roster serial is contested (more than one distinct rival roster is held at the
+    /// current serial).
+    pub fn is_contested(&self) -> bool {
+        self.head.as_ref().is_some_and(|head| !head.rivals.is_empty())
+    }
+
+    /// Whether the current serial holds rival rosters whose `policy_toml` texts differ.
+    ///
+    /// When true, callers (such as the netmap builder in `hopak-core`) must fail closed rather than relying
+    /// on the lowest-hash rival's policy text, preventing a compromised authority from hash-grinding a
+    /// permissive policy.
+    pub fn has_contested_policy(&self) -> bool {
+        let Some(head) = self.head.as_ref() else {
+            return false;
+        };
+        let base_policy = head.base.roster.object().policy_toml();
+        head.rivals
+            .iter()
+            .any(|rival| rival.roster.object().policy_toml() != base_policy)
+    }
+
+    /// Whether the current serial holds rival rosters whose mesh `params` differ.
+    pub fn has_contested_params(&self) -> bool {
+        let Some(head) = self.head.as_ref() else {
+            return false;
+        };
+        let base_params = head.base.roster.object().params();
+        head.rivals
+            .iter()
+            .any(|rival| rival.roster.object().params() != base_params)
+    }
+
+    /// The strictest freshness mode across all rosters held at the current serial (`Enforce` dominates
+    /// `Warn`), or `None` before the first roster. Prevents a rival roster with a lower hash from weakening
+    /// `FreshnessMode::Enforce` to `Warn`.
+    pub fn strictest_freshness_mode(&self) -> Option<FreshnessMode> {
+        self.strictest_freshness_params().map(|(mode, _, _)| mode)
+    }
+
+    /// The strictest `(freshness_mode, freshness_ttl_s, freshness_quorum)` across all rosters held at the
+    /// current serial: `Enforce` dominates `Warn`, minimum `ttl_s`, and maximum `quorum`.
+    pub fn strictest_freshness_params(&self) -> Option<(FreshnessMode, u32, u32)> {
+        self.head.as_ref().map(Head::strictest_freshness_params)
+    }
+
     /// The member with this node id, if it is in force.
     pub fn member(&self, node: NodeId) -> Option<&Member> {
         self.head.as_ref()?.member(node)
@@ -721,6 +766,17 @@ impl TrustState {
             self.statements.remove(&witness);
             statements.push(witness);
         }
+        // Evict the active CRL whenever its signer is no longer an agreed authority in force: removing a
+        // compromised rank-1 authority in Roster S+1 atomically purges its CRL and preserves the
+        // `save()`/`restore()` zero-refusal invariant (DESIGN.md section 4.4).
+        if let Some(crl) = &self.crl
+            && !self
+                .head
+                .as_ref()
+                .is_some_and(|head| head.view.authorities.contains(&crl.signer()))
+        {
+            self.crl = None;
+        }
         (dropped, reinstated, statements)
     }
 
@@ -755,7 +811,7 @@ impl TrustState {
         let freshness = freshness.collect();
         let crls = batch.crls.into_iter().map(|wire| {
             let signed = Signed::from_wire(wire).map_err(|source| CrlRejection::NotVerified { source })?;
-            self.apply_crl(signed)
+            self.apply_crl_in(signed, mode)
         });
         let crls = crls.collect();
         BatchReport {

@@ -962,7 +962,11 @@ fn check_outcome(text: &str) -> Result<(), TestCaseError> {
             }
         }
         Err(PolicyError::TooLong { len }) => prop_assert!(len > Policy::MAX_LEN),
-        Err(error @ (PolicyError::NotAMember { .. } | PolicyError::Address(_))) => {
+        Err(
+            error @ (PolicyError::NotAMember { .. }
+            | PolicyError::Address(_)
+            | PolicyError::TooComplex { .. }),
+        ) => {
             prop_assert!(false, "a text alone cannot fail with {error:?}");
         }
     }

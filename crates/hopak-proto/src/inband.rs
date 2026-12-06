@@ -23,7 +23,7 @@ use prost::Message;
 
 use crate::codes::{CandidateClass, InBandType};
 use crate::error::InBandError;
-use crate::ids::{RosterHash, Serial, WallTime};
+use crate::ids::{CrlNumber, RosterHash, Serial, WallTime};
 use crate::wire;
 
 /// The UDP port of in-band datagrams, on both sides.
@@ -87,6 +87,8 @@ pub enum InBand {
         /// The time of the newest freshness statement the sender holds for that roster; the epoch itself
         /// when it holds none.
         fresh_time: WallTime,
+        /// The sequence number of the newest mesh CRL the sender holds; 0 when it holds none.
+        crl_number: CrlNumber,
     },
     /// The responder's half of an upgrade.
     Commit {
@@ -203,11 +205,16 @@ pub fn decode(datagram: &[u8]) -> Result<InBand, InBandError> {
                     got: head.roster_hash.len(),
                 }
             })?;
-            let (serial, fresh_time) = (Serial::from(head.serial), WallTime::from(head.fresh_time));
+            let (serial, fresh_time, crl_number) = (
+                Serial::from(head.serial),
+                WallTime::from(head.fresh_time),
+                CrlNumber::from(head.crl_number),
+            );
             Ok(InBand::Head {
                 serial,
                 roster_hash,
                 fresh_time,
+                crl_number,
             })
         }
         InBandType::Commit => {
@@ -295,13 +302,15 @@ fn write(message: &InBand, out: &mut Vec<u8>) -> Result<(), InBandError> {
             serial,
             roster_hash,
             fresh_time,
+            crl_number,
         } => {
-            let (serial, fresh_time) = (serial.get(), fresh_time.as_secs());
+            let (serial, fresh_time, crl_number) = (serial.get(), fresh_time.as_secs(), crl_number.get());
             append(
                 &wire::Head {
                     serial,
                     roster_hash: roster_hash.into(),
                     fresh_time,
+                    crl_number,
                 },
                 out,
             )

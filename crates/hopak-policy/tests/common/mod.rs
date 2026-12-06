@@ -162,6 +162,7 @@ impl Mesh {
                     not_after: spoke.not_after,
                     renewals: 0,
                     exit: false,
+                    quic_spki_commit: Vec::new(),
                 })
                 .collect(),
             invites: self
@@ -338,14 +339,23 @@ pub(crate) fn may_reach(mesh: &Mesh, rules: &[RuleText], src: u16, dst: u16, ser
 /// DNS, then the control, in-band and sync ports of the model roster.
 pub(crate) const RESERVED: [u16; 4] = [53, 8765, 8766, 8767];
 
-/// Whether the implicit rule closes a service from `src` to `dst` before any rule is asked: from a spoke,
-/// to a node, on one of [`RESERVED`].
+/// Whether the implicit rule closes a service from `src` to `dst` before any rule is asked:
+/// - from a spoke to a node: all [`RESERVED`] ports (53, 8765, 8766, 8767);
+/// - from a node to a node: DNS port 53 (dropped mesh-wide on every node's input chain).
 pub(crate) fn implicitly_closed(mesh: &Mesh, src: u16, dst: u16, service: Service) -> bool {
-    let reserved = match service {
+    if mesh.node(dst).is_none() {
+        return false;
+    }
+    match service {
         Service::Icmp => false,
-        Service::Tcp(port) | Service::Udp(port) => RESERVED.contains(&port),
-    };
-    reserved && mesh.spoke(src).is_some() && mesh.node(dst).is_some()
+        Service::Tcp(port) | Service::Udp(port) => {
+            if mesh.spoke(src).is_some() {
+                RESERVED.contains(&port)
+            } else {
+                port == 53
+            }
+        }
+    }
 }
 
 /// The reference for the test runner: what the destination's filter does with a flow, the implicit rule

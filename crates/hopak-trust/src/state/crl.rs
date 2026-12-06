@@ -1,18 +1,27 @@
 //! Mesh Certificate/Key Revocation List (CRL) acceptance and lookup rules (DESIGN.md section 3.6).
 //!
 //! - **Signer.** A CRL is signed by any authority listed in the roster in force. Verification happens before
-//!   the payload is decoded.
-//! - **Monotonicity.** A CRL with a lower `crl_number` than the one held is refused. An equal `crl_number`
-//!   with identical payload bytes is a no-op; an equal `crl_number` with different payload bytes is refused
-//!   and raises [`Alarm::CrlConflict`](crate::Alarm::CrlConflict).
+//!   the payload is decoded. A revoked non-rank-0 authority cannot sign new live CRLs.
+//! - **Step bound & rank override.** In live mode, a successor CRL may advance by at most
+//!   [`CrlNumber::MAX_STEP`], preventing a compromised rank-1 key from saturating `u64::MAX`. A strictly
+//!   higher-ranked authority (e.g. rank 0 overriding rank 1) may replace the held CRL even at an equal or
+//!   lower `crl_number`, resetting the sequence floor.
+//! - **Deterministic tie-breaking.** At equal rank and equal `crl_number` with different payloads, the CRL
+//!   with the lexicographically smaller SHA-256 payload digest wins regardless of arrival order; the losing
+//!   CRL is refused with [`CrlRejection::NumberConflict`] and raises
+//!   [`Alarm::CrlConflict`](crate::Alarm::CrlConflict).
 //! - **Enforcement.** Once applied, the active CRL immediately affects [`TrustState::peer_standing`],
-//!   [`TrustState::spoke_standing`], [`TrustState::admit_spoke`], and new records submitted via
-//!   [`TrustState::apply_record`].
+//!   [`TrustState::spoke_standing`], [`TrustState::admit_spoke`], [`TrustState::open_invites`],
+//!   [`TrustState::verify_redemption`], [`TrustState::verify_enrolment`], non-rank-0 rosters, and new
+//!   records submitted via [`TrustState::apply_record`].
+
+use std::cmp::Ordering;
 
 use hopak_proto::{CrlNumber, KeyId, RevocationList, WgPublicKey};
 
-use super::TrustState;
+use super::{Mode, TrustState};
 use crate::error::CrlRejection;
+use crate::hash;
 use crate::outcome::{Applied, CrlChange, CrlOutcome};
 use crate::signed::{Signed, Verified};
 
@@ -20,23 +29,36 @@ impl TrustState {
     /// Applies an authority-signed mesh CRL that arrived.
     ///
     /// The signer is looked up in [`Self::authorities`] and verified before the payload is decoded. A CRL
-    /// with a higher `crl_number` replaces the one held.
+    /// with a higher `crl_number` within [`CrlNumber::MAX_STEP`] (or signed by a strictly higher-ranked
+    /// authority) replaces the one held.
     ///
     /// # Errors
     ///
     /// Returns [`CrlRejection`], leaving the state unchanged.
     pub fn apply_crl(&mut self, crl: Signed<RevocationList>) -> CrlOutcome {
+        self.apply_crl_in(crl, Mode::Live)
+    }
+
+    /// [`Self::apply_crl`], in a mode. In [`Mode::Rebuild`] the [`CrlNumber::MAX_STEP`] bound is bypassed
+    /// because [`TrustState::save`] stores only the latest CRL rather than intermediate bridge CRLs.
+    pub(super) fn apply_crl_in(&mut self, crl: Signed<RevocationList>, mode: Mode) -> CrlOutcome {
         let Some(head) = self.head.as_ref() else {
             return Err(CrlRejection::NoRoster);
         };
         let key_id = crl.key_id();
-        let key = head
+        let (rank, key) = head
             .view
             .authorities
             .iter()
             .copied()
-            .find(|authority| authority.key_id() == key_id)
+            .enumerate()
+            .find(|(_, authority)| authority.key_id() == key_id)
             .ok_or(CrlRejection::UnknownSigner { key_id })?;
+        // A non-rank-0 authority whose signing key is already revoked in the active CRL cannot publish new
+        // live CRLs. Rank 0 (offline recovery root) is never blocked by a CRL.
+        if mode == Mode::Live && rank > 0 && self.is_sig_key_revoked(key_id) {
+            return Err(CrlRejection::UnknownSigner { key_id });
+        }
         let verified = crl
             .verify(self.mesh, key)
             .map_err(|source| CrlRejection::NotVerified { source })?;
@@ -44,23 +66,73 @@ impl TrustState {
         let number = object.crl_number();
 
         let replaced = match &self.crl {
-            None => None,
-            Some(current) => {
-                let held_number = current.object().crl_number();
-                if number < held_number {
-                    return Err(CrlRejection::LowerNumber {
-                        held: held_number,
+            None => {
+                if mode == Mode::Live && !CrlNumber::from(0).accepts_successor(number) {
+                    return Err(CrlRejection::NumberJump {
+                        held: CrlNumber::from(0),
                         got: number,
                     });
                 }
-                if number == held_number {
-                    return if current.object().payload() == object.payload() {
-                        Ok(Applied::Unchanged)
-                    } else {
-                        Err(CrlRejection::NumberConflict { number })
-                    };
+                None
+            }
+            Some(current) => {
+                let held_number = current.object().crl_number();
+                let held_rank = head
+                    .view
+                    .authorities
+                    .iter()
+                    .position(|authority| *authority == current.signer())
+                    .unwrap_or(usize::MAX);
+                if rank < held_rank {
+                    // Higher-ranked authority (e.g. rank 0 overriding rank 1): allowed even when
+                    // `number <= held_number` or `held_number == u64::MAX`, resetting the floor.
+                    if mode == Mode::Live && number > held_number && !held_number.accepts_successor(number) {
+                        return Err(CrlRejection::NumberJump {
+                            held: held_number,
+                            got: number,
+                        });
+                    }
+                    Some(held_number)
+                } else {
+                    match number.cmp(&held_number) {
+                        Ordering::Less => {
+                            return Err(CrlRejection::LowerNumber {
+                                held: held_number,
+                                got: number,
+                            });
+                        }
+                        Ordering::Equal => {
+                            if current.object().payload() == object.payload() {
+                                return Ok(Applied::Unchanged);
+                            }
+                            if rank > held_rank {
+                                return Err(CrlRejection::Outranked {
+                                    number,
+                                    rank,
+                                    held_rank,
+                                });
+                            }
+                            // Equal rank, equal number, distinct payloads: converge deterministically to the
+                            // lower SHA-256 payload digest so all nodes agree regardless of arrival order.
+                            let held_hash = hash::sha256(&[current.object().payload()]);
+                            let new_hash = hash::sha256(&[object.payload()]);
+                            if new_hash < held_hash {
+                                Some(held_number)
+                            } else {
+                                return Err(CrlRejection::NumberConflict { number });
+                            }
+                        }
+                        Ordering::Greater => {
+                            if mode == Mode::Live && !held_number.accepts_successor(number) {
+                                return Err(CrlRejection::NumberJump {
+                                    held: held_number,
+                                    got: number,
+                                });
+                            }
+                            Some(held_number)
+                        }
+                    }
                 }
-                Some(held_number)
             }
         };
 

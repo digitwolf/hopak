@@ -911,7 +911,10 @@ fn an_expired_record_is_taken_as_the_last_known_key_and_replaced_by_a_newer_one(
         state.record(node(VPS)).expect("held").object().wg_key(),
         mesh_key(VPS).public_key()
     );
-    take_record(&mut state, own_record(VPS, T0));
+    let fresh = record_with(VPS, T0, |message| {
+        message.wg_pub = spare_key().into();
+    });
+    take_record(&mut state, fresh);
     assert_eq!(
         state.peer_standing(node(BOX), node(VPS), at(T0)),
         PeerStanding::Full

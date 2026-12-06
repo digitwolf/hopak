@@ -178,6 +178,7 @@ fn node_record_key_lifecycle_90d_rotation_and_360d_mandatory_expiration() {
         not_after: T0 + 90 * 86_400,
         next_wg_pub: Vec::new(),
         key_issued_at: key_born,
+        quic_spki_commit: Vec::new(),
     };
     let rec = NodeRecord::from_payload(encode_payload(&wire_rec).unwrap()).unwrap();
     assert_eq!(rec.key_issued_at(), Some(WallTime::from(key_born)));
@@ -227,4 +228,302 @@ fn node_record_key_lifecycle_90d_rotation_and_360d_mandatory_expiration() {
         ),
         "{err:?}"
     );
+}
+
+#[test]
+fn crypto_02_node_record_quic_spki_commit_roundtrips_and_validates_length() {
+    use hopak_proto::{QuicSpkiCommit, ValueError};
+
+    let commit = QuicSpkiCommit::from_bytes([0x5A; 32]);
+    let mut rec_msg = wire::NodeRecord {
+        mesh_id: MESH.to_vec(),
+        node_id: 1,
+        seq: T0,
+        wg_pub: vec![0x51; 32],
+        gw_pub: Vec::new(),
+        wg_port: 51_821,
+        gw_port: 0,
+        cap: 4,
+        features: 0,
+        local_endpoints: Vec::new(),
+        issued_at: T0,
+        not_after: T0 + 90 * 86_400,
+        next_wg_pub: Vec::new(),
+        key_issued_at: T0,
+        quic_spki_commit: commit.as_bytes().to_vec(),
+    };
+    let rec = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap();
+    assert_eq!(rec.quic_spki_commit(), Some(commit));
+
+    rec_msg.quic_spki_commit = vec![0x5A; 31];
+    let err = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ValidationError::Invalid {
+                rule: Rule::Value {
+                    field: "quic_spki_commit",
+                    error: ValueError::Length {
+                        expected: 32,
+                        got: 31,
+                        ..
+                    },
+                },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn crypto_02_spoke_quic_spki_commit_roundtrips_and_validates_length() {
+    use hopak_proto::{QuicSpkiCommit, Roles, Roster, ValueError};
+
+    let commit = QuicSpkiCommit::from_bytes([0x5A; 32]);
+    let mut roster_msg = wire::Roster {
+        format: Roster::FORMAT,
+        mesh_id: MESH.to_vec(),
+        serial: 1,
+        issued_at: T0,
+        authorities: vec![[vec![1], vec![0xA1; 32]].concat()],
+        params: Some(wire::Params {
+            mesh4: "100.80.7.0/24".into(),
+            mtu: 1280,
+            dns_suffix: "mesh.internal".into(),
+            min_cap: 1,
+            freshness_mode: 1,
+            freshness_ttl_s: 14 * 86_400,
+            freshness_quorum: 1,
+            pq_mode: 0,
+            control_port: 8765,
+            sync_port: 8767,
+        }),
+        members: vec![wire::Member {
+            node_id: 1,
+            name: "hub".into(),
+            identity_pub: [vec![1], vec![0xB1; 32]].concat(),
+            roles: Roles::ALL.bits(),
+            ..Default::default()
+        }],
+        spokes: vec![wire::Spoke {
+            node_id: 20,
+            name: "phone".into(),
+            wg_pub: vec![0xC1; 32],
+            gateway: 1,
+            tags: Vec::new(),
+            psk_commit: vec![0xD1; 32],
+            not_after: 0,
+            renewals: 0,
+            exit: false,
+            quic_spki_commit: commit.as_bytes().to_vec(),
+        }],
+        ..Default::default()
+    };
+    let roster = Roster::from_payload(encode_payload(&roster_msg).unwrap()).unwrap();
+    assert_eq!(
+        roster.spoke(NodeId::new(20).unwrap()).unwrap().quic_spki_commit(),
+        Some(commit)
+    );
+
+    roster_msg.spokes[0].quic_spki_commit = vec![0x5A; 33];
+    let err = Roster::from_payload(encode_payload(&roster_msg).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ValidationError::Invalid {
+                rule: Rule::Value {
+                    field: "quic_spki_commit",
+                    error: ValueError::Length {
+                        expected: 32,
+                        got: 33,
+                        ..
+                    },
+                },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn crypto_07_legacy_cap_below_4_expires_from_issued_at_and_cap_4_requires_key_issued_at() {
+    let mut rec_msg = wire::NodeRecord {
+        mesh_id: MESH.to_vec(),
+        node_id: 1,
+        seq: T0,
+        wg_pub: vec![0x51; 32],
+        gw_pub: Vec::new(),
+        wg_port: 51_821,
+        gw_port: 0,
+        cap: 3,
+        features: 0,
+        local_endpoints: Vec::new(),
+        issued_at: T0,
+        not_after: T0 + 90 * 86_400,
+        next_wg_pub: Vec::new(),
+        key_issued_at: 0,
+        quic_spki_commit: Vec::new(),
+    };
+    let legacy = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap();
+    assert_eq!(legacy.key_issued_at(), None);
+    assert_eq!(legacy.effective_key_issued_at(), WallTime::from(T0));
+    assert_eq!(
+        legacy.key_lifecycle(WallTime::from(T0 + KEY_MAX_LIFETIME_SECS - 1)),
+        KeyLifecycle::RotationDue
+    );
+    assert_eq!(
+        legacy.key_lifecycle(WallTime::from(T0 + KEY_MAX_LIFETIME_SECS)),
+        KeyLifecycle::Expired
+    );
+    assert!(legacy.is_key_expired(WallTime::from(T0 + KEY_MAX_LIFETIME_SECS)));
+
+    rec_msg.cap = 4;
+    let err = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ValidationError::Invalid {
+                rule: Rule::Missing {
+                    field: "key_issued_at"
+                },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn crypto_11_freshness_stmt_and_inband_head_carry_backward_compatible_crl_number() {
+    use hopak_proto::{FreshnessStmt, InBand, RosterHash, Serial, inband};
+
+    let stmt_msg = wire::FreshnessStmt {
+        mesh_id: MESH.to_vec(),
+        serial: 7,
+        roster_hash: vec![0x33; 32],
+        time: T0,
+        crl_number: 42,
+    };
+    let stmt = FreshnessStmt::from_payload(encode_payload(&stmt_msg).unwrap()).unwrap();
+    assert_eq!(stmt.crl_number(), Some(CrlNumber::from(42)));
+
+    let legacy_stmt_msg = wire::FreshnessStmt {
+        crl_number: 0,
+        ..stmt_msg
+    };
+    let legacy_stmt = FreshnessStmt::from_payload(encode_payload(&legacy_stmt_msg).unwrap()).unwrap();
+    assert_eq!(legacy_stmt.crl_number(), None);
+
+    // InBand::Head with non-zero crl_number round-trips
+    let head = InBand::Head {
+        serial: Serial::from(9),
+        roster_hash: RosterHash::from_bytes([0xAB; 32]),
+        fresh_time: WallTime::from(T0),
+        crl_number: CrlNumber::from(17),
+    };
+    let mut buf = Vec::new();
+    inband::encode(&head, &mut buf).unwrap();
+    assert_eq!(inband::decode(&buf).unwrap(), head);
+
+    // Legacy 3-field Head (without field 4) decodes with crl_number = 0
+    let legacy_head = InBand::Head {
+        serial: Serial::from(9),
+        roster_hash: RosterHash::from_bytes([0xAB; 32]),
+        fresh_time: WallTime::from(T0),
+        crl_number: CrlNumber::from(0),
+    };
+    inband::encode(&legacy_head, &mut buf).unwrap();
+    assert_eq!(inband::decode(&buf).unwrap(), legacy_head);
+}
+
+#[test]
+fn crypto_15_crl_pre_decode_format_check_and_canonical_cert_serial_normalization() {
+    use hopak_proto::normalize_cert_serial;
+
+    // Pre-decode format field-1 check: format = 2 with incompatible wire type (varint instead of bytes) on
+    // field 2 MUST report UnknownFormat { got: 2 } rather than Decode(PayloadMalformed).
+    // Field 1 varint = 2: [0x08, 0x02]; Field 2 varint = 99 (incompatible with bytes mesh_id): [0x10, 99].
+    let future_crl = vec![0x08, 0x02, 0x10, 99];
+    let err = RevocationList::from_payload(future_crl).unwrap_err();
+    assert!(
+        matches!(err, ValidationError::UnknownFormat { got: 2 }),
+        "{err:?}"
+    );
+
+    // Missing format (format = 0) reports Rule::Missing { field: "format" }.
+    let mut no_format = base_crl();
+    no_format.format = 0;
+    let err = RevocationList::from_payload(encode_payload(&no_format).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ValidationError::Invalid {
+                rule: Rule::Missing { field: "format" },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // Canonical CertSerial normalization strips leading 0x00 octets and rejects empty/all-zero.
+    assert_eq!(
+        normalize_cert_serial(&[0x00, 0x80, 0x01]),
+        Some(&[0x80, 0x01][..])
+    );
+    assert_eq!(normalize_cert_serial(&[0x00, 0x00, 0x05]), Some(&[0x05][..]));
+    assert_eq!(normalize_cert_serial(&[0x00, 0x00]), None);
+    assert_eq!(normalize_cert_serial(&[]), None);
+
+    // Padded serial stored in CRL normalizes and matches unpadded & padded lookups identically.
+    let mut padded = base_crl();
+    padded.entries = vec![wire::RevocationEntry {
+        target_kind: u32::from(RevocationTargetKind::CertSerial),
+        target: vec![0x00, 0x80, 0x01],
+        revoked_at: T0,
+        reason: 0,
+        node_id: 0,
+    }];
+    let crl = RevocationList::from_payload(encode_payload(&padded).unwrap()).unwrap();
+    assert_eq!(
+        crl.entries()[0].target(),
+        &RevocationTarget::CertSerial(vec![0x80, 0x01])
+    );
+    assert!(crl.is_cert_serial_revoked(&[0x80, 0x01]));
+    assert!(crl.is_cert_serial_revoked(&[0x00, 0x80, 0x01]));
+    assert!(crl.is_cert_serial_revoked(&[0x00, 0x00, 0x80, 0x01]));
+
+    // Padded and unpadded copies of the same serial are rejected as DuplicateCrlTarget.
+    let mut dup_serial = padded;
+    dup_serial.entries.push(wire::RevocationEntry {
+        target_kind: u32::from(RevocationTargetKind::CertSerial),
+        target: vec![0x80, 0x01],
+        revoked_at: T0,
+        reason: 0,
+        node_id: 0,
+    });
+    let err = RevocationList::from_payload(encode_payload(&dup_serial).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ValidationError::Invalid {
+                rule: Rule::DuplicateCrlTarget { .. },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // All-zero CertSerial is rejected.
+    let mut zero_serial = base_crl();
+    zero_serial.entries = vec![wire::RevocationEntry {
+        target_kind: u32::from(RevocationTargetKind::CertSerial),
+        target: vec![0x00, 0x00],
+        revoked_at: T0,
+        reason: 0,
+        node_id: 0,
+    }];
+    let err = RevocationList::from_payload(encode_payload(&zero_serial).unwrap()).unwrap_err();
+    assert!(matches!(err, ValidationError::Invalid { .. }), "{err:?}");
 }

@@ -53,6 +53,15 @@ pub enum PolicyError {
     /// transport prefix.
     #[error(transparent)]
     Address(#[from] AddressError),
+    /// Compiling, checking, or computing reachability for the policy exceeded the worst-case port-merge
+    /// budget, protecting nodes (especially memory-constrained mobile extensions) from CPU/RAM amplification.
+    #[error("policy exceeds complexity budget: {steps} port-merge steps (limit {limit})")]
+    TooComplex {
+        /// Port-merge steps reached when compilation aborted.
+        steps: u64,
+        /// Hard budget ceiling.
+        limit: u64,
+    },
 }
 
 /// Why [`Compiled::without_rules`](crate::Compiled::without_rules) gives no value: the two faults of a

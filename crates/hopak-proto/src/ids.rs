@@ -171,14 +171,26 @@ byte_newtype! {
     PskCommit, 32, "PSK commitment", write_hex
 }
 
+byte_newtype! {
+    /// The commitment to a node's or spoke's QUIC TLS `SubjectPublicKeyInfo`: SHA-256 over the domain label
+    /// `hopak/v1/quic-spki` and the DER-encoded SPKI bytes (DESIGN.md section 10.4). Binds a peer's
+    /// self-issued post-quantum QUIC identity to its signed `NodeRecord` or `Spoke` entry without TOFU.
+    QuicSpkiCommit, 32, "QUIC SPKI commitment", write_hex
+}
+
 /// The serial number of a roster (DESIGN.md section 3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Serial(u64);
 
 impl Serial {
-    /// The largest step a successor roster may take. The bound keeps a roster signed at the highest serial
-    /// from freezing the mesh.
+    /// The largest step a rank-0 (recovery) successor roster may take. The bound keeps a roster signed at
+    /// the highest serial from freezing the mesh.
     pub const MAX_STEP: u64 = 1 << 32;
+
+    /// The largest step a working (`rank > 0`) authority's successor roster may take. Tightening the step
+    /// bound for working keys prevents a compromised rank-1 key from jumping by `2^32` repeatedly and
+    /// evicting sync bridges past `MAX_BRIDGES`.
+    pub const WORKING_MAX_STEP: u64 = 1_024;
 
     /// The number.
     #[inline]
@@ -189,9 +201,20 @@ impl Serial {
     /// Whether a roster with serial `next` may replace one with serial `self`: `next` is higher, by at most
     /// [`Self::MAX_STEP`]. An equal or lower serial is a replay or a rollback.
     pub fn accepts_successor(self, next: Self) -> bool {
+        self.accepts_successor_within(next, Self::MAX_STEP)
+    }
+
+    /// Whether a working (`rank > 0`) authority's roster with serial `next` may replace one with serial
+    /// `self`: `next` is higher, by at most [`Self::WORKING_MAX_STEP`].
+    pub fn accepts_working_successor(self, next: Self) -> bool {
+        self.accepts_successor_within(next, Self::WORKING_MAX_STEP)
+    }
+
+    /// Whether `next` is strictly higher than `self` by at most `max_step`.
+    pub fn accepts_successor_within(self, next: Self, max_step: u64) -> bool {
         next.0
             .checked_sub(self.0)
-            .is_some_and(|step| (1..=Self::MAX_STEP).contains(&step))
+            .is_some_and(|step| (1..=max_step).contains(&step))
     }
 
     /// The serial an admin tool signs on top of this one, or `None` at the highest serial.
@@ -253,10 +276,22 @@ impl fmt::Display for RecordSeq {
 pub struct CrlNumber(u64);
 
 impl CrlNumber {
+    /// The largest step a successor CRL may take in live operation (65 536). Prevents a compromised working
+    /// authority from jumping to `u64::MAX` and freezing CRL progression (DESIGN.md section 3.6).
+    pub const MAX_STEP: u64 = 1 << 16;
+
     /// The number.
     #[inline]
     pub const fn get(self) -> u64 {
         self.0
+    }
+
+    /// Whether a CRL with number `next` may succeed one with number `self` in live operation: strictly
+    /// higher by at most [`Self::MAX_STEP`].
+    pub fn accepts_successor(self, next: Self) -> bool {
+        next.0
+            .checked_sub(self.0)
+            .is_some_and(|step| (1..=Self::MAX_STEP).contains(&step))
     }
 
     /// The next CRL number (`self + 1`), or `None` on overflow.

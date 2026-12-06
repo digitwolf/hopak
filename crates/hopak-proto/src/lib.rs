@@ -139,14 +139,16 @@ pub use codes::{
 };
 pub use crl::{
     MAX_CERT_SERIAL_LEN, MAX_CRL_ENTRIES, MAX_CRL_VALIDITY_SECS, RevocationEntry, RevocationList,
-    RevocationTarget,
+    RevocationTarget, normalize_cert_serial,
 };
 pub use endpoint::{Endpoint, Host, MAX_ENDPOINTS};
 pub use error::{
     AddressError, Entry, FrameError, InBandError, KeyTextError, ObjectError, Rule, SyntaxError, TokenError,
     TokenField, TokenRule, ValidationError, ValueError,
 };
-pub use ids::{CrlNumber, KeyId, MeshId, NodeId, PskCommit, RecordSeq, RosterHash, Serial, WallTime};
+pub use ids::{
+    CrlNumber, KeyId, MeshId, NodeId, PskCommit, QuicSpkiCommit, RecordSeq, RosterHash, Serial, WallTime,
+};
 pub use inband::{Candidate, InBand};
 pub use keys::{SigPublicKey, WgPublicKey};
 pub use names::{DnsName, NodeName, Tag};

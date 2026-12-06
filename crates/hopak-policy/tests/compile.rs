@@ -1265,3 +1265,93 @@ proptest! {
         check_verdicts(&text)?;
     }
 }
+
+#[test]
+fn crypto_09_adversarial_bitplane_roster_aborts_cleanly_with_too_complex_and_interns_ports() {
+    use std::fmt::Write as _;
+
+    // Construct the CRYPTO-09 attack shape: a valid < 85 KiB roster with one 4 000-range rule plus 14 tag
+    // bit-plane rules across 160 nodes so (src, dst) pairs generate thousands of distinct rule-index
+    // combinations (> 4 096 cache entries and > MAX_MERGE_STEPS merge work).
+    let mut text = String::from("version = 1\n[[allow]]\nsrc = [\"*\"]\ndst = [\"*\"]\nports = [");
+    for step in 1..=4_000_u16 {
+        write!(text, "\"udp/{}\",", 2 * step).expect("string grows");
+    }
+    text.push_str("]\n");
+    for bit in 0..8_u8 {
+        writeln!(
+            text,
+            "[[allow]]\nsrc = [\"tag:b{bit}\"]\ndst = [\"*\"]\nports = [\"tcp/{}\"]",
+            100 + u16::from(bit)
+        )
+        .expect("string grows");
+        writeln!(
+            text,
+            "[[allow]]\nsrc = [\"*\"]\ndst = [\"tag:b{bit}\"]\nports = [\"tcp/{}\"]",
+            200 + u16::from(bit)
+        )
+        .expect("string grows");
+    }
+
+    let mut mesh = Mesh::default();
+    for id_num in 1..=160_u16 {
+        let mut tags = Vec::new();
+        for bit in 0..8_u8 {
+            if (id_num >> bit) & 1 == 1 {
+                tags.push(format!("b{bit}"));
+            }
+        }
+        mesh.nodes.push(common::Node {
+            id: id_num,
+            name: format!("n{id_num}"),
+            tags,
+            roles: if id_num == 1 {
+                COORDINATOR | RELAY | GATEWAY
+            } else {
+                0
+            },
+        });
+    }
+    let roster = mesh.roster(&text);
+    assert!(roster.payload().len() < 85 * 1024, "{}", roster.payload().len());
+
+    // Reachability across all 160 * 160 pairs hits the hard merge budget cleanly without OOM.
+    let err = Reachability::of(&roster).expect_err("adversarial bit-plane roster must abort");
+    assert!(
+        matches!(
+            err,
+            PolicyError::TooComplex { steps, limit }
+                if steps > limit && limit == hopak_policy::MAX_MERGE_STEPS
+        ),
+        "{err:?}"
+    );
+
+    // Interning deduplication: two distinct rule combinations producing identical port sets share the same
+    // underlying Arc<[PortRange]> allocation.
+    let dedup_policy = concat!(
+        "version = 1\n",
+        "[[allow]]\nsrc = [\"laptop\"]\ndst = [\"nas\"]\nports = [\"tcp/80\", \"tcp/443\"]\n",
+        "[[allow]]\nsrc = [\"laptop\"]\ndst = [\"nas\"]\nports = [\"tcp/443\"]\n",
+        "[[allow]]\nsrc = [\"box2\"]\ndst = [\"nas\"]\nports = [\"tcp/80\"]\n",
+        "[[allow]]\nsrc = [\"box2\"]\ndst = [\"nas\"]\nports = [\"tcp/443\"]\n",
+    );
+    let nas = compile(&Mesh::home().roster(dedup_policy), id(NAS)).expect("compiles");
+    let from_box2 = nas
+        .ingress()
+        .iter()
+        .find(|r| r.src().node() == id(BOX2))
+        .expect("box2 rule");
+    let from_laptop = nas
+        .ingress()
+        .iter()
+        .find(|r| r.src().node() == id(LAPTOP))
+        .expect("laptop rule");
+    assert_eq!(from_box2.ports(), from_laptop.ports());
+    assert!(
+        std::ptr::eq(
+            from_box2.ports().tcp().as_ptr(),
+            from_laptop.ports().tcp().as_ptr()
+        ),
+        "identical merged port unions must share one interned Arc<[PortRange]>"
+    );
+}

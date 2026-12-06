@@ -157,6 +157,7 @@ pub use check::{Cause, Expectation, TestFailure, check};
 pub use compile::{
     Compiled, ForwardDirection, ForwardRule, IngressRule, Party, RelayPair, compile, peers_with_everyone,
 };
+pub use cost::MAX_MERGE_STEPS;
 pub use error::{
     Fault, Place, PolicyError, PortError, Position, SelectorError, TargetError, TomlError, ValueKind,
     WithoutRulesError,

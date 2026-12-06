@@ -181,8 +181,7 @@ const _: fn() = || {
 };
 
 /// A spoke's preshared key is a secret: `Debug` shows the node id and nothing of the key, not even its
-/// length. The message is generated; its holder wipes `psk` once the key is taken into a `Psk` of
-/// `hopak-trust`.
+/// length. The key bytes are wiped on drop.
 impl fmt::Debug for SpokePsk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { node_id, psk: _ } = self;
@@ -190,6 +189,14 @@ impl fmt::Debug for SpokePsk {
             .field("node_id", node_id)
             .field("psk", &format_args!("<secret>"))
             .finish()
+    }
+}
+
+/// The preshared key is wiped when the message is dropped, on both ends of the socket and on every path,
+/// a refusal included. A holder borrows it to take it into a `Psk` of `hopak-trust`.
+impl Drop for SpokePsk {
+    fn drop(&mut self) {
+        self.psk.zeroize();
     }
 }
 
