@@ -2,8 +2,9 @@
 //!
 //! - `admin.sock`, mode 0660 with group `hopak-admin`. The kernel enforces it: `SO_PEERCRED` does not
 //!   show supplementary groups, so the mode is the check.
-//! - `agent.sock`, mode 0666, which accepts only uid 0 by `SO_PEERCRED`: the agent runs as root with two
-//!   capabilities and cannot override file modes, so the mode cannot be the check.
+//! - `agent.sock`, mode 0660 (group `hopak-coord`), which accepts only uid 0 by `SO_PEERCRED`:
+//!   restricting mode to 0660 prevents arbitrary unprivileged local users from opening connect loops
+//!   against `agent.sock`, while `hopakd.service` joins `SupplementaryGroups=hopak-coord` (CORE-13).
 //!
 //! A socket is bound under a temporary name in its directory, given its mode and group, and then renamed
 //! to its final name, so that it is never reachable with the mode it was created with. The coordinator
@@ -30,8 +31,8 @@ use crate::session::{self, SessionEnd, SessionLimits, SessionStats, Socket};
 
 /// The mode of `admin.sock`.
 pub const ADMIN_MODE: u32 = 0o660;
-/// The mode of `agent.sock`.
-pub const AGENT_MODE: u32 = 0o666;
+/// The mode of `agent.sock` (group `hopak-coord`, uid 0 verified via `SO_PEERCRED`, CORE-13).
+pub const AGENT_MODE: u32 = 0o660;
 
 /// How many sessions the daemon serves on each local socket at once.
 pub const MAX_LOCAL_SESSIONS: usize = 32;
@@ -40,6 +41,9 @@ pub const MAX_LOCAL_SESSIONS: usize = 32;
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// The pause after a failed `accept`, such as one for want of descriptors, so the loop does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Minimum interval between `SO_PEERCRED` refusal warning log lines on one socket, preventing
+/// local connect-loop log spam (CORE-13).
+const PEERCRED_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Who may use a socket once connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +147,7 @@ pub async fn serve(
     slot: Option<ListenerSlot>,
 ) {
     let mut sessions: JoinSet<Result<(SessionEnd, SessionStats), SessionError>> = JoinSet::new();
+    let mut refusal_log = RefusalLogLimiter::default();
     let socket = spec.socket;
     if !*stop.borrow_and_update() {
         loop {
@@ -159,7 +164,7 @@ pub async fn serve(
                             continue;
                         }
                     };
-                    if !admitted(&stream, spec.peer, socket) {
+                    if !admitted(&stream, spec.peer, socket, &mut refusal_log) {
                         continue;
                     }
                     if sessions.len() >= spec.max_sessions {
@@ -184,19 +189,53 @@ pub async fn serve(
     }
 }
 
-/// Whether the peer may use the socket. A refused peer is logged and its stream closed.
-fn admitted(stream: &UnixStream, peer: Peer, socket: Socket) -> bool {
+/// Rate-limiter for `SO_PEERCRED` refusal warning logs on one Unix listener.
+#[derive(Default)]
+struct RefusalLogLimiter {
+    last_logged: Option<tokio::time::Instant>,
+    suppressed: u64,
+}
+
+impl RefusalLogLimiter {
+    fn should_log(&mut self, now: tokio::time::Instant) -> Option<u64> {
+        let ready = self
+            .last_logged
+            .is_none_or(|last| now.saturating_duration_since(last) >= PEERCRED_WARN_INTERVAL);
+        if ready {
+            self.last_logged = Some(now);
+            let prior = std::mem::take(&mut self.suppressed);
+            Some(prior)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+/// Whether the peer may use the socket. A refused peer is rate-limit-logged and its stream closed.
+fn admitted(stream: &UnixStream, peer: Peer, socket: Socket, refusal_log: &mut RefusalLogLimiter) -> bool {
     let Peer::Uid(wanted) = peer else {
         return true;
     };
+    let now = tokio::time::Instant::now();
     match stream.peer_cred() {
         Ok(cred) if cred.uid() == wanted => true,
         Ok(cred) => {
-            tracing::warn!(?socket, uid = cred.uid(), wanted, "peer refused: wrong uid");
+            if let Some(suppressed) = refusal_log.should_log(now) {
+                tracing::warn!(
+                    ?socket,
+                    uid = cred.uid(),
+                    wanted,
+                    suppressed,
+                    "peer refused: wrong uid"
+                );
+            }
             false
         }
         Err(error) => {
-            tracing::warn!(?socket, error = %chain(&error), "peer refused: no credentials");
+            if let Some(suppressed) = refusal_log.should_log(now) {
+                tracing::warn!(?socket, error = %chain(&error), suppressed, "peer refused: no credentials");
+            }
             false
         }
     }
@@ -226,5 +265,21 @@ fn log_session(
         Ok(Ok((end, stats))) => tracing::debug!(?socket, ?end, ?stats, "session ended"),
         Ok(Err(error)) => tracing::info!(?socket, error = %chain(&error), "session failed"),
         Err(error) => tracing::error!(?socket, error = %chain(&error), "session task failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peercred_refusal_log_limiter_suppresses_bursts_and_reports_count() {
+        let mut limiter = RefusalLogLimiter::default();
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(limiter.should_log(t0), Some(0));
+        assert_eq!(limiter.should_log(t0 + Duration::from_secs(1)), None);
+        assert_eq!(limiter.should_log(t0 + Duration::from_secs(2)), None);
+        assert_eq!(limiter.should_log(t0 + Duration::from_secs(5)), Some(2));
+        assert_eq!(AGENT_MODE, 0o660);
     }
 }

@@ -124,13 +124,16 @@ impl UdpDefense {
                 endpoint,
                 local_port: _,
             } => {
-                self.unban_host_for_peer(endpoint.ip(), &mut actions);
+                self.unban_host_for_peer(endpoint.ip(), true, &mut actions);
                 self.peers
                     .record_authenticated(endpoint, now, &self.config, &mut actions);
             }
             DefenseEvent::ProbeCandidates { endpoints } => {
                 for endpoint in endpoints {
-                    self.unban_host_for_peer(endpoint.ip(), &mut actions);
+                    if self.bans.is_manually_banned(endpoint.ip(), now) {
+                        continue;
+                    }
+                    self.unban_host_for_peer(endpoint.ip(), false, &mut actions);
                     self.peers
                         .record_probe_candidate(endpoint, now, &self.config, &mut actions);
                 }

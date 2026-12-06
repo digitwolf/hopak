@@ -257,13 +257,21 @@ pub fn judge(facts: &ListenerFacts, expected: Expected) -> Result<(), ListenerRe
             found,
         });
     }
-    if let (Some(expected), Some(local)) = (expected.address, facts.local)
-        && *local.ip() != expected
-    {
-        return Err(ListenerRefusal::Address {
-            expected,
-            found: *local.ip(),
-        });
+    if let Some(local) = facts.local {
+        let ip = *local.ip();
+        if let Some(expected_ip) = expected.address {
+            if ip != expected_ip {
+                return Err(ListenerRefusal::Address {
+                    expected: expected_ip,
+                    found: ip,
+                });
+            }
+        } else if ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()) {
+            // Refuse pre-roster wildcard listeners (`[::]` or `[::ffff:0.0.0.0]`): the first
+            // handed-over listener is kept for the process lifetime and must never stay bound to
+            // all interfaces (CORE-13).
+            return Err(ListenerRefusal::Unspecified);
+        }
     }
     Ok(())
 }
@@ -491,5 +499,32 @@ mod tests {
             judge(&wildcard, expected),
             Err(ListenerRefusal::Address { .. })
         ));
+    }
+
+    #[test]
+    fn pre_roster_unspecified_wildcard_listeners_are_refused() {
+        let anywhere = Expected {
+            port: 8765,
+            address: None,
+        };
+        let wildcard_v6 = ListenerFacts {
+            local: Some(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 8765, 0, 0)),
+            ..facts()
+        };
+        assert_eq!(judge(&wildcard_v6, anywhere), Err(ListenerRefusal::Unspecified));
+
+        let wildcard_v4_mapped = ListenerFacts {
+            local: Some(SocketAddrV6::new(
+                std::net::Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(),
+                8765,
+                0,
+                0,
+            )),
+            ..facts()
+        };
+        assert_eq!(
+            judge(&wildcard_v4_mapped, anywhere),
+            Err(ListenerRefusal::Unspecified)
+        );
     }
 }

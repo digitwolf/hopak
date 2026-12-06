@@ -11,6 +11,7 @@
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::{Arc, Barrier};
 
 use common::{
@@ -698,15 +699,101 @@ fn a_schema_1_database_is_copied_with_vacuum_into_and_migrated_to_schema_2() -> 
     assert_eq!(audit_rows(dir.path()), 1);
     drop(store);
 
-    // Pre-migration VACUUM INTO backup exists at schema 1.
+    // Pre-migration VACUUM INTO backup exists at schema 1 and has explicit mode 0600 (CORE-13).
     let pre_mig = dir.path().join(format!("coord.db.schema1-{}.bak", now()));
     let copy = Connection::open(&pre_mig)?;
     let copy_ver: u32 = copy.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(copy_ver, 1);
+    assert_eq!(std::fs::metadata(&pre_mig)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
 
     // Reopening after migration does not duplicate the audit row.
     let reopened = Store::open(&path, now())?;
     assert_eq!(reopened.state().unwrap().serial(), Some(Serial::from(1)));
     assert_eq!(audit_rows(dir.path()), 1);
+    Ok(())
+}
+
+#[test]
+fn record_rate_limiter_and_single_tx_update_batching_prevent_write_amplification() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut store = initialised(dir.path());
+    submit(&mut store, signed_roster(1));
+
+    // Burst of RECORD_RATE_BURST (8) rising-seq records for one NodeId succeeds at T0.
+    for i in 0..u64::from(hopak_coord::RECORD_RATE_BURST) {
+        let verdict = store.publish_record(signed_record(T0_SEQ + i), Origin::AgentSocket, now())?;
+        assert!(
+            matches!(verdict, RecordVerdict::Stored { .. }),
+            "record #{i} within burst must be stored: {verdict:?}"
+        );
+    }
+    // Idempotent re-delivery of the already-held record does NOT get rate-limited.
+    let latest_seq = T0_SEQ + u64::from(hopak_coord::RECORD_RATE_BURST) - 1;
+    let held = store.publish_record(signed_record(latest_seq), Origin::AgentSocket, now())?;
+    assert!(matches!(held, RecordVerdict::Held { .. }), "{held:?}");
+
+    // 9th distinct rising-seq record at the same timestamp is rate-limited.
+    let limited = store.publish_record(signed_record(latest_seq + 1), Origin::AgentSocket, now())?;
+    assert!(
+        matches!(limited, RecordVerdict::RateLimited { retry_after_s, .. } if retry_after_s > 0),
+        "expected RateLimited after burst exhaustion: {limited:?}"
+    );
+
+    // Advancing wall clock by RECORD_RATE_REFILL_SECS refills 1 token.
+    let later = hopak_proto::WallTime::from(now().as_secs() + hopak_coord::RECORD_RATE_REFILL_SECS);
+    let ok = store.publish_record(signed_record(latest_seq + 1), Origin::AgentSocket, later)?;
+    assert!(matches!(ok, RecordVerdict::Stored { .. }), "{ok:?}");
+
+    // A wire::Update carrying 20 rising-seq records runs in ONE transaction (1 generation bump)
+    // and enforces the per-NodeId token bucket across the batch.
+    let later_full = hopak_proto::WallTime::from(later.as_secs() + hopak_coord::RECORD_RATE_REFILL_SECS * 10);
+    let conn = Connection::open(db(dir.path()))?;
+    let gen_before: i64 = conn.query_row("SELECT generation FROM mesh", [], |r| r.get(0))?;
+    let batch_start = latest_seq + 2;
+    let update = hopak_proto::wire::Update {
+        records: (0..20_u64).map(|i| signed_record(batch_start + i)).collect(),
+        ..hopak_proto::wire::Update::default()
+    };
+    let outcome = store.apply_update(update, Origin::AgentSocket, None, later_full)?;
+    let gen_after: i64 = conn.query_row("SELECT generation FROM mesh", [], |r| r.get(0))?;
+    assert_eq!(
+        gen_after - gen_before,
+        1,
+        "entire Update batch must commit in a single SQLite transaction (1 generation bump)"
+    );
+    assert_eq!(
+        outcome.rate_limited,
+        20 - hopak_coord::RECORD_RATE_BURST,
+        "records past burst must be rate-limited within the batch"
+    );
+    Ok(())
+}
+
+#[test]
+fn old_non_checkpoint_rosters_are_compacted_while_preserving_restore() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut store = initialised(dir.path());
+    let total = u64::try_from(hopak_coord::RECENT_ROSTER_TAIL).unwrap() + 20;
+    for serial in 1..=total {
+        submit(&mut store, signed_roster(serial));
+    }
+    drop(store);
+
+    let conn = Connection::open(db(dir.path()))?;
+    let rows: usize =
+        usize::try_from(conn.query_row::<i64, _, _>("SELECT count(*) FROM roster", [], |r| r.get(0))?)
+            .unwrap();
+    assert!(
+        rows <= hopak_coord::RECENT_ROSTER_TAIL + 2,
+        "roster table must compact old non-checkpoint rows (got {rows}, cap tail {})",
+        hopak_coord::RECENT_ROSTER_TAIL
+    );
+    drop(conn);
+
+    // Reopening the compacted database restores cleanly to the latest serial with zero forged rows.
+    let reopened = Store::open(db(dir.path()), now())?;
+    assert_eq!(reopened.state().unwrap().serial(), Some(Serial::from(total)));
+    assert_eq!(reopened.forged_rows(), 0);
     Ok(())
 }

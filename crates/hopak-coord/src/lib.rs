@@ -77,7 +77,7 @@ pub mod listen;
 pub mod metrics;
 pub mod session;
 
-pub use backup::{BackupReport, RestoreReport};
+pub use backup::{BackupReport, BackupVerification, RestoreOptions, RestoreReport};
 pub use error::{
     BackupError, ListenError, ListenerRefusal, NotifyError, Refusal, RestoreError, RunError, ServiceError,
     SessionError, StoreError, UsageError, chain,
@@ -87,6 +87,7 @@ pub use notify::{Notifier, READY, STOPPING};
 pub use service::{Clock, REQUEST_QUEUE, SWEEP_INTERVAL, StoreOwner, StoreService, system_clock};
 pub use snapshot::{Difference, Held, Snapshot};
 pub use store::{
-    CrlVerdict, EnrolVerdict, FreshnessVerdict, HeldRedemption, MAX_AUDIT_ROWS, Origin, REDEMPTION_HOLD,
-    RecordFate, RecordVerdict, Rejected, RosterVerdict, SCHEMA_VERSION, Settlement, Store,
+    CrlVerdict, EnrolVerdict, FreshnessVerdict, HeldRedemption, MAX_AUDIT_ROWS, Origin, RECENT_ROSTER_TAIL,
+    RECORD_RATE_BURST, RECORD_RATE_REFILL_SECS, REDEMPTION_HOLD, RecordFate, RecordVerdict, Rejected,
+    RosterVerdict, SCHEMA_VERSION, Settlement, Store, UpdateOutcome,
 };

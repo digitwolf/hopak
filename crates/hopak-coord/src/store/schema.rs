@@ -6,6 +6,8 @@
 //! migration runs on a database that holds anything, the database is copied with `VACUUM INTO`, because a
 //! plain copy of a WAL database can miss committed transactions.
 
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use hopak_proto::WallTime;
@@ -203,5 +205,13 @@ fn backup(conn: &Connection, path: &Path, found: u32, now: WallTime) -> Result<P
             backup: backup.clone(),
             source,
         })?;
+    // Enforce 0600 on pre-migration backups independent of process umask (CORE-13).
+    if let Err(err) = fs::set_permissions(&backup, Permissions::from_mode(0o600)) {
+        tracing::warn!(
+            path = %backup.display(),
+            error = %err,
+            "setting mode 0600 on migration backup failed"
+        );
+    }
     Ok(backup)
 }

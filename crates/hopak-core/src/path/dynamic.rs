@@ -417,19 +417,36 @@ impl DynPath {
         });
     }
 
+    pub(super) fn round_peer_candidates(&self) -> Option<(u64, &[Candidate])> {
+        self.round
+            .as_ref()
+            .map(|round| (round.id, self.peer_candidates.as_slice()))
+    }
+
     /// The candidates the no-relay rotation tries: the peer's static, global and on-link local ones, from
     /// its record and its last offer.
     fn cached(&self, base: &Base, ctx: &Ctx<'_>) -> Vec<SocketAddr> {
         let on_link = |addr: SocketAddr| ctx.local.is_some_and(|net| net.on_link(addr.ip()));
         let from_offer = self.peer_candidates.iter().filter_map(|c| match c.class {
-            CandidateClass::Static | CandidateClass::Global | CandidateClass::Portmapped => Some(c.addr),
-            CandidateClass::Local if on_link(c.addr) => Some(c.addr),
+            CandidateClass::Static | CandidateClass::Global | CandidateClass::Portmapped => {
+                Some((c.class, c.addr))
+            }
+            CandidateClass::Local if on_link(c.addr) => Some((c.class, c.addr)),
             CandidateClass::Local | CandidateClass::Reflexive => None,
         });
-        let from_record = base.cfg.locals.iter().copied().filter(|addr| on_link(*addr));
+        let from_record = base
+            .cfg
+            .locals
+            .iter()
+            .copied()
+            .filter(|addr| on_link(*addr))
+            .map(|addr| (CandidateClass::Local, addr));
         let mut out: Vec<SocketAddr> = Vec::new();
-        for addr in from_record.chain(from_offer) {
-            if sanitise(ctx.plan, CandidateClass::Local, addr).is_ok() && !out.contains(&addr) {
+        for (class, addr) in from_record.chain(from_offer) {
+            if let Ok(addr) = sanitise(ctx.plan, class, addr)
+                && !ctx.local.is_some_and(|net| net.is_own(addr.ip()))
+                && !out.contains(&addr)
+            {
                 out.push(addr);
             }
         }

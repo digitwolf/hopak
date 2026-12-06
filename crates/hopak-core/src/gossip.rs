@@ -73,7 +73,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hopak_proto::inband::InBand;
-use hopak_proto::{FreshnessStmt, NodeId, RosterHash, Serial, WallTime};
+use hopak_proto::{CrlNumber, FreshnessStmt, NodeId, RosterHash, Serial, WallTime};
 use hopak_trust::{TrustState, Verified, roster_hash};
 
 use crate::time::Mono;
@@ -157,6 +157,13 @@ pub enum GossipOut {
     },
 }
 
+/// Why a peer sync was initiated, so [`Gossip::sync_ended`] can judge completion accurately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncGoal {
+    claim: Option<RosterHead>,
+    crl: Option<CrlNumber>,
+}
+
 /// What the gossip knows of one peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerGossip {
@@ -164,15 +171,21 @@ pub struct PeerGossip {
     /// When the next periodic `Head` is due, while the session is live.
     next_head: Option<Mono>,
     sent: Option<(Mono, RosterHead)>,
+    /// Rival roster heads last sent to this peer while equivocation is active.
+    sent_rivals: Vec<RosterHead>,
     received: Option<(Mono, RosterHead, WallTime)>,
     answered: Option<Mono>,
     /// Whether a `Head` of the peer arrived since its session started here.
     greeted: bool,
     /// The head the peer last claimed that the node has not reached.
     claim: Option<RosterHead>,
-    /// The head the running sync was started for: the sync is judged by it when it ends, whatever the
+    /// Highest standalone CRL number already synced to this peer on an opened sync stream.
+    pushed_crl: Option<CrlNumber>,
+    /// Standalone CRL number awaiting a two-way sync stream with this peer.
+    crl_sync_wanted: Option<CrlNumber>,
+    /// The goal the running sync was started for: the sync is judged by it when it ends, whatever the
     /// peer's `Head`s said meanwhile.
-    syncing: Option<RosterHead>,
+    syncing: Option<SyncGoal>,
     /// Syncs in a row that did not reach the head they were started for.
     failures: u32,
     next_sync: Mono,
@@ -185,10 +198,13 @@ impl PeerGossip {
             live: false,
             next_head: None,
             sent: None,
+            sent_rivals: Vec::new(),
             received: None,
             answered: None,
             greeted: false,
             claim: None,
+            pushed_crl: None,
+            crl_sync_wanted: None,
             syncing: None,
             failures: 0,
             next_sync: Mono::ZERO,
@@ -274,7 +290,7 @@ impl Gossip {
         let syncs = self
             .peers
             .values()
-            .filter(|peer| peer.claim.is_some() && peer.syncing.is_none())
+            .filter(|peer| (peer.claim.is_some() || peer.crl_sync_wanted.is_some()) && peer.syncing.is_none())
             .map(|peer| peer.next_sync);
         heads.chain(syncs).min()
     }
@@ -284,21 +300,33 @@ impl Gossip {
     pub fn step(&mut self, now: Mono, input: GossipIn<'_>, state: &TrustState) -> Vec<GossipOut> {
         let mut out = Vec::new();
         let ours = head(state);
+        let rivals = rival_heads(state);
+        let crl = state.crl_number();
         match input {
-            GossipIn::Peers(views) => self.peers_seen(now, views, ours.as_ref(), &mut out),
-            GossipIn::InBand { from, msg } => self.in_band(now, from, msg, ours.as_ref(), state, &mut out),
-            GossipIn::StateChanged => self.changed(now, ours.as_ref(), state, &mut out),
+            GossipIn::Peers(views) => self.peers_seen(now, views, ours.as_ref(), &rivals, crl, &mut out),
+            GossipIn::InBand { from, msg } => {
+                self.in_band(now, from, msg, ours.as_ref(), &rivals, state, &mut out);
+            }
+            GossipIn::StateChanged => self.changed(now, ours.as_ref(), &rivals, crl, state, &mut out),
             GossipIn::SyncEnded { peer, opened } => self.sync_ended(now, peer, opened, state),
             GossipIn::Tick => {}
         }
         // Whatever the event, what is due now goes out: a periodic head, and a sync a claim waits for.
-        self.due(now, ours.as_ref(), &mut out);
+        self.due(now, ours.as_ref(), &rivals, &mut out);
         out
     }
 
     /// Takes the driver's list of peers: a session that starts is sent the head at once, and a peer that
     /// left the list is forgotten.
-    fn peers_seen(&mut self, now: Mono, views: &[PeerView], ours: Option<&InBand>, out: &mut Vec<GossipOut>) {
+    fn peers_seen(
+        &mut self,
+        now: Mono,
+        views: &[PeerView],
+        ours: Option<&InBand>,
+        rivals: &[InBand],
+        crl: Option<CrlNumber>,
+        out: &mut Vec<GossipOut>,
+    ) {
         let listed: BTreeMap<NodeId, bool> = views.iter().map(|view| (view.node, view.live)).collect();
         self.peers.retain(|node, _| listed.contains_key(node));
         for (node, live) in listed {
@@ -308,11 +336,17 @@ impl Gossip {
                     peer.live = true;
                     peer.greeted = false;
                     peer.next_head = Some(now.saturating_add(HEAD_INTERVAL));
-                    send_head(now, node, peer, ours, out);
+                    send_heads(now, node, peer, ours, rivals, out);
+                    if let Some(num) = crl
+                        && peer.pushed_crl.is_none_or(|pushed| num > pushed)
+                    {
+                        peer.crl_sync_wanted = Some(peer.crl_sync_wanted.map(|w| w.max(num)).unwrap_or(num));
+                    }
                 }
                 (true, false) => {
                     peer.live = false;
                     peer.next_head = None;
+                    peer.crl_sync_wanted = None;
                 }
                 (true, true) | (false, false) => {}
             }
@@ -320,12 +354,17 @@ impl Gossip {
     }
 
     /// Takes a datagram from a peer: a `Head` is kept, and judged.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal event dispatch carrying precomputed head, rival heads, and trust state"
+    )]
     fn in_band(
         &mut self,
         now: Mono,
         from: NodeId,
         msg: &InBand,
         ours: Option<&InBand>,
+        rivals: &[InBand],
         state: &TrustState,
         out: &mut Vec<GossipOut>,
     ) {
@@ -355,39 +394,54 @@ impl Gossip {
             return;
         }
         // The node is at the peer's head or past it: nothing to fetch. A sync that runs goes on, and is
-        // judged by the head it was started for. A head below its own, or another roster of its serial, is
-        // answered, so that the peer fetches what it lacks; so is the first head of the peer's session, so
-        // that a peer whose session-start head was lost, because it started first, has this node's at once.
+        // judged by the head it was started for. A head below its own, or another roster of its serial
+        // (including when this node holds rival equivocation rosters), is answered so the peer fetches
+        // what it lacks; so is the first head of the peer's session.
         peer.claim = None;
-        let behind = mine.is_some_and(|mine| mine != theirs);
+        let behind = mine.is_some_and(|mine| mine != theirs)
+            || rivals.iter().filter_map(roster_head).any(|r| r != theirs);
         let may_answer = peer
             .answered
             .is_none_or(|at| now >= at.saturating_add(ANSWER_PAUSE));
         if first || (behind && may_answer) {
             peer.answered = Some(now);
-            send_head(now, from, peer, ours, out);
+            send_heads(now, from, peer, ours, rivals, out);
         }
     }
 
-    /// The node's state changed: a new head goes to every live peer not yet sent it, and a claim the state
-    /// now reaches is dropped.
-    fn changed(&mut self, now: Mono, ours: Option<&InBand>, state: &TrustState, out: &mut Vec<GossipOut>) {
+    /// The node's state changed: a new head (or newly observed rival roster) goes to every live peer not
+    /// yet sent it, a standalone CRL update schedules a sync, and a claim the state now reaches is dropped.
+    fn changed(
+        &mut self,
+        now: Mono,
+        ours: Option<&InBand>,
+        rivals: &[InBand],
+        crl: Option<CrlNumber>,
+        state: &TrustState,
+        out: &mut Vec<GossipOut>,
+    ) {
         let mine = ours.and_then(roster_head);
+        let rival_list: Vec<RosterHead> = rivals.iter().filter_map(roster_head).collect();
         for (node, peer) in &mut self.peers {
             if peer.claim.is_some_and(|claim| reached(state, claim)) {
                 peer.claim = None;
             }
             let sent = peer.sent.map(|(_, head)| head);
-            if peer.live && mine.is_some() && sent != mine {
-                send_head(now, *node, peer, ours, out);
+            if peer.live && mine.is_some() && (sent != mine || peer.sent_rivals != rival_list) {
+                send_heads(now, *node, peer, ours, rivals, out);
+            }
+            if peer.live
+                && let Some(num) = crl
+                && peer.pushed_crl.is_none_or(|pushed| num > pushed)
+            {
+                peer.crl_sync_wanted = Some(peer.crl_sync_wanted.map(|w| w.max(num)).unwrap_or(num));
             }
         }
     }
 
     /// The sync with `peer` ended: the back-off is reset if the state reached the head the sync was started
-    /// for, and doubled if not, with the pause at most [`MAX_UNOPENED_PAUSE`] when the stream did not open.
-    /// A claim the state reached is dropped; one it did not, the same or a newer one, waits for the next
-    /// sync the pause allows.
+    /// for (and any CRL push stream opened), and doubled if not, with the pause at most
+    /// [`MAX_UNOPENED_PAUSE`] when the stream did not open.
     fn sync_ended(&mut self, now: Mono, peer: NodeId, opened: bool, state: &TrustState) {
         let Some(peer) = self.peers.get_mut(&peer) else {
             return;
@@ -395,7 +449,15 @@ impl Gossip {
         let Some(started) = peer.syncing.take() else {
             return;
         };
-        if reached(state, started) {
+        if opened && let Some(num) = started.crl {
+            peer.pushed_crl = Some(peer.pushed_crl.map(|pushed| pushed.max(num)).unwrap_or(num));
+            if peer.crl_sync_wanted.is_some_and(|wanted| wanted <= num) {
+                peer.crl_sync_wanted = None;
+            }
+        }
+        let claim_ok = started.claim.is_none_or(|claim| reached(state, claim));
+        let crl_ok = started.crl.is_none() || opened;
+        if claim_ok && crl_ok {
             peer.failures = 0;
             peer.next_sync = now.saturating_add(SYNC_PAUSE);
         } else {
@@ -413,8 +475,8 @@ impl Gossip {
         }
     }
 
-    /// Sends what is due at `now`: the periodic heads, and the syncs claims wait for.
-    fn due(&mut self, now: Mono, ours: Option<&InBand>, out: &mut Vec<GossipOut>) {
+    /// Sends what is due at `now`: the periodic heads, and the syncs claims or CRL pushes wait for.
+    fn due(&mut self, now: Mono, ours: Option<&InBand>, rivals: &[InBand], out: &mut Vec<GossipOut>) {
         for (node, peer) in &mut self.peers {
             if let Some(at) = peer.next_head
                 && now >= at
@@ -423,13 +485,16 @@ impl Gossip {
                 let missed = now.since(at).as_millis() / HEAD_INTERVAL.as_millis();
                 let intervals = u32::try_from(missed.saturating_add(1)).unwrap_or(u32::MAX);
                 peer.next_head = Some(at.saturating_add(HEAD_INTERVAL.saturating_mul(intervals)));
-                send_head(now, *node, peer, ours, out);
+                send_heads(now, *node, peer, ours, rivals, out);
             }
-            if let Some(claim) = peer.claim
+            if (peer.claim.is_some() || peer.crl_sync_wanted.is_some())
                 && peer.syncing.is_none()
                 && now >= peer.next_sync
             {
-                peer.syncing = Some(claim);
+                peer.syncing = Some(SyncGoal {
+                    claim: peer.claim,
+                    crl: peer.crl_sync_wanted,
+                });
                 peer.syncs = peer.syncs.saturating_add(1);
                 out.push(GossipOut::Sync { peer: *node });
             }
@@ -454,6 +519,42 @@ pub fn head(state: &TrustState) -> Option<InBand> {
         roster_hash: hash,
         fresh_time,
     })
+}
+
+/// Additional `Head` announcements for rival rosters held at the current serial during equivocation,
+/// excluding the primary [`head`].
+///
+/// Advertising rival hashes ensures peers holding only the lower-hash roster see an unreached hash
+/// and open a sync stream to pull the rival roster, propagating equivocation across the mesh.
+pub fn rival_heads(state: &TrustState) -> Vec<InBand> {
+    let Some(serial) = state.serial() else {
+        return Vec::new();
+    };
+    let Some(primary) = state.hash() else {
+        return Vec::new();
+    };
+    let fresh_time = state
+        .statements()
+        .map(Verified::object)
+        .filter(|statement| statement.serial() == serial)
+        .map(FreshnessStmt::time)
+        .max()
+        .unwrap_or(WallTime::from(0));
+    let mut out = Vec::new();
+    for roster in state.rosters_since(serial) {
+        if roster.object().serial() != serial {
+            continue;
+        }
+        let hash = roster_hash(roster.object());
+        if hash != primary {
+            out.push(InBand::Head {
+                serial,
+                roster_hash: hash,
+                fresh_time,
+            });
+        }
+    }
+    out
 }
 
 /// Whether `state` holds the roster `head` names, or a later serial.
@@ -486,12 +587,13 @@ fn roster_head(msg: &InBand) -> Option<RosterHead> {
     }
 }
 
-/// Sends the node's head to `node`, if it has one, and notes it.
-fn send_head(
+/// Sends the node's primary head (and any rival equivocation heads at the same serial) to `node`.
+fn send_heads(
     now: Mono,
     node: NodeId,
     peer: &mut PeerGossip,
     ours: Option<&InBand>,
+    rivals: &[InBand],
     out: &mut Vec<GossipOut>,
 ) {
     let Some(msg) = ours else {
@@ -504,6 +606,13 @@ fn send_head(
         to: node,
         msg: msg.clone(),
     });
+    peer.sent_rivals = rivals.iter().filter_map(roster_head).collect();
+    for rival in rivals {
+        out.push(GossipOut::SendInBand {
+            to: node,
+            msg: rival.clone(),
+        });
+    }
 }
 
 /// The pause before the next sync after `failures` syncs in a row that did not reach the head they were

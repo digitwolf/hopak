@@ -4,7 +4,7 @@
 # Before the first roster, record the mesh once, as the service user:
 #   runuser -u hopak-coord -- hopak-coord init --mesh-id <hex> --authority-key Ed25519:<hex>
 #
-# Sockets: /run/hopak-coord/admin.sock (0660, group hopak-admin) and agent.sock (0666, uid 0 only).
+# Sockets: /run/hopak-coord/admin.sock (0660, group hopak-admin) and agent.sock (0660, group hopak-coord, uid 0 only).
 # The coordinator opens no IP socket; in M2 the agent hands it the TCP control listener (section 4.2).
 
 [Unit]
@@ -46,6 +46,8 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

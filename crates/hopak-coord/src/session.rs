@@ -69,12 +69,16 @@ use crate::store::{Origin, RecordVerdict, RosterVerdict};
 /// The capability this version states in its `Hello`.
 pub const CAP: u32 = 1;
 
+/// Maximum time an `admin.sock` client has to send its initial frame (`Hello`, `Init`, etc.) before
+/// disconnection, preventing slow local clients from holding session slots for `limits.idle` (CORE-13).
+pub const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Which socket a session came in on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Socket {
     /// `admin.sock`: mode 0660, group `hopak-admin` (DESIGN.md section 11.1).
     Admin,
-    /// `agent.sock`: mode 0666, uid 0 only, by `SO_PEERCRED`.
+    /// `agent.sock`: mode 0660, group `hopak-coord`, uid 0 only by `SO_PEERCRED`.
     Agent,
 }
 
@@ -238,11 +242,17 @@ where
     // Descriptors that came with the end of a read inside a frame, kept for that frame.
     let mut pending: Option<Carried<OwnedFd>> = None;
     // The idle limit counts from the last byte the client sent; what the server pushes does not reset it.
-    let mut last_read = tokio::time::Instant::now();
+    let connected_at = tokio::time::Instant::now();
+    let mut last_read = connected_at;
     if *stop.borrow_and_update() {
         return Ok((SessionEnd::Stopped, session.stats));
     }
     loop {
+        let read_deadline = if socket == Socket::Admin && session.stats.frames == 0 {
+            connected_at + limits.idle.min(FIRST_MESSAGE_TIMEOUT)
+        } else {
+            last_read + limits.idle
+        };
         tokio::select! {
             biased;
             _ = stop.changed() => return Ok((SessionEnd::Stopped, session.stats)),
@@ -254,7 +264,7 @@ where
                 session.push(&snapshot, false).await?;
                 session.push_enrols(&snapshot).await?;
             }
-            read = tokio::time::timeout_at(last_read + limits.idle, reader.receive(&mut buffer)) => {
+            read = tokio::time::timeout_at(read_deadline, reader.receive(&mut buffer)) => {
                 let received = match read {
                     Err(_) => return Ok((SessionEnd::Idle, session.stats)),
                     Ok(read) => read.map_err(|source| SessionError::Read { source })?,
@@ -620,6 +630,11 @@ pub(crate) fn record_answer(verdict: RecordVerdict) -> Msg {
         }),
         RecordVerdict::OutOfForce => notice(None, 0, "the record is held out of force and served to nobody"),
         RecordVerdict::Refused(rejection) => notice(None, 0, &chain(&rejection).to_string()),
+        RecordVerdict::RateLimited { retry_after_s, .. } => notice(
+            Some(NoticeCode::Overload),
+            retry_after_s,
+            "node record publish rate limit exceeded",
+        ),
     }
 }
 
@@ -635,22 +650,10 @@ pub(crate) fn crl_answer(verdict: crate::store::CrlVerdict) -> Msg {
     }
 }
 
-/// Judges and stores every object of an `Update` a local client sent, rosters first (section 4.3). The
-/// store logs and audits what it refuses; the client is told nothing. Stops at the first request the store
-/// does not answer, and returns its error: the objects after it are not judged.
+/// Judges and stores every object of an `Update` a local client sent in a single SQLite transaction
+/// (section 4.3, CORE-07). The store logs and audits what it refuses; the client is told nothing.
 async fn take_update(store: &StoreService, update: wire::Update, origin: Origin) -> Result<(), ServiceError> {
-    for signed in update.roster_path {
-        store.submit_roster(signed, origin).await?;
-    }
-    for signed in update.records {
-        store.publish_record(signed, origin).await?;
-    }
-    for signed in update.freshness {
-        store.publish_freshness(signed, origin).await?;
-    }
-    for signed in update.crls {
-        store.submit_crl(signed, origin).await?;
-    }
+    let _outcome = store.apply_update(update, origin, None).await?;
     Ok(())
 }
 

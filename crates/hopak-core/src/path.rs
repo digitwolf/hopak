@@ -475,6 +475,12 @@ impl PathManager {
         (self.epoch, &self.candidates)
     }
 
+    /// The active probe round id and sanitised candidates accepted from `peer`, when a dynamic probe
+    /// round is running.
+    pub fn peer_probe_candidates(&self, peer: NodeId) -> Option<(u64, &[Candidate])> {
+        self.peers.get(&peer).and_then(PeerPath::round_peer_candidates)
+    }
+
     /// The endpoint a peer entry is created with (section 6.1, case a): the first static candidate of a
     /// static peer, and for a peer without one the relay handle through the relay a pair would use now,
     /// or through the first relay of the roster before any is live. `None` for a passive peer, whose

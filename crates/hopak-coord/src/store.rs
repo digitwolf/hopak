@@ -30,7 +30,9 @@
 mod enrol;
 mod schema;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -62,6 +64,21 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// mesh bounds worst-case audit storage to ~131 MiB even if a misbehaving local client repeatedly submits
 /// refused objects, while preserving ample forensic history.
 pub const MAX_AUDIT_ROWS: u64 = 1_000;
+
+/// Per-`NodeId` burst allowance for rising-`seq` `NodeRecord` publications (CORE-07).
+/// Allows legitimate rapid endpoint/interface transitions during startup or roaming while stopping a
+/// single compromised member from amplifying SQLite writes and snapshot broadcasts.
+pub const RECORD_RATE_BURST: u32 = 8;
+
+/// Token refill interval for per-`NodeId` `NodeRecord` rate limiting: 1 token per 10 s (CORE-07).
+pub const RECORD_RATE_REFILL_SECS: u64 = 10;
+
+/// Maximum number of recent non-checkpoint historical rosters retained in the `roster` table per mesh
+/// beyond the `TrustState` verification path, open-invite history, and active redemption rosters (CORE-10).
+pub const RECENT_ROSTER_TAIL: usize = 64;
+
+/// Owner-only permissions enforced on `coord.db` and its SQLite WAL/SHM sidecars (CORE-13).
+const DB_FILE_MODE: u32 = 0o600;
 
 /// The `anchor_kind` of a coordinator started from an authority key.
 const ANCHOR_AUTHORITY_KEY: i64 = 1;
@@ -164,6 +181,22 @@ pub enum RecordVerdict {
     OutOfForce,
     /// The record was refused. It was logged and counted, and audited unless it came over a control stream.
     Refused(RecordRejection),
+    /// The node exceeded its per-`NodeId` record publish rate limit (CORE-07).
+    RateLimited {
+        /// The node whose publish bucket was exhausted.
+        node: NodeId,
+        /// Suggested seconds to wait before retrying.
+        retry_after_s: u32,
+    },
+}
+
+/// Summary of a batched [`Store::apply_update`] transaction (CORE-07).
+#[derive(Debug, Default)]
+pub struct UpdateOutcome {
+    /// Cryptographic or rule refusals encountered in order: `(kind_label, reason)`.
+    pub refusals: Vec<(&'static str, String)>,
+    /// Number of rising-`seq` records skipped due to per-`NodeId` rate limiting.
+    pub rate_limited: u32,
 }
 
 /// What became of a freshness statement.
@@ -225,6 +258,67 @@ struct Mesh {
     unsettled: bool,
 }
 
+/// Per-`NodeId` token bucket state for `NodeRecord` rate limiting (CORE-07).
+#[derive(Debug, Clone, Copy)]
+struct TokenBucket {
+    tokens: u32,
+    last_refill: WallTime,
+}
+
+/// Bounded per-`NodeId` token-bucket rate limiter on rising-`seq` `NodeRecord` writes.
+#[derive(Debug, Default)]
+struct RecordRateLimiter {
+    buckets: BTreeMap<NodeId, TokenBucket>,
+}
+
+impl RecordRateLimiter {
+    /// Refills `bucket` up to `now` (resetting `last_refill` safely if wall clock stepped backwards).
+    fn refill(bucket: &mut TokenBucket, now: WallTime) {
+        if now.as_secs() < bucket.last_refill.as_secs() {
+            bucket.last_refill = now;
+            return;
+        }
+        let elapsed = now.as_secs().saturating_sub(bucket.last_refill.as_secs());
+        if elapsed >= RECORD_RATE_REFILL_SECS {
+            let gained = u32::try_from(elapsed / RECORD_RATE_REFILL_SECS).unwrap_or(u32::MAX);
+            bucket.tokens = bucket.tokens.saturating_add(gained).min(RECORD_RATE_BURST);
+            let consumed = u64::from(gained).saturating_mul(RECORD_RATE_REFILL_SECS);
+            bucket.last_refill = WallTime::from(bucket.last_refill.as_secs().saturating_add(consumed));
+        }
+    }
+
+    /// Returns `Ok(())` if `node` currently has a token available, or `Err(retry_after_s)` otherwise,
+    /// without consuming the token.
+    fn check(&mut self, node: NodeId, now: WallTime) -> Result<(), u32> {
+        let Some(bucket) = self.buckets.get_mut(&node) else {
+            return Ok(());
+        };
+        Self::refill(bucket, now);
+        if bucket.tokens > 0 {
+            Ok(())
+        } else {
+            let next = bucket
+                .last_refill
+                .as_secs()
+                .saturating_add(RECORD_RATE_REFILL_SECS);
+            let wait = next
+                .saturating_sub(now.as_secs())
+                .clamp(1, RECORD_RATE_REFILL_SECS);
+            Err(u32::try_from(wait).unwrap_or(u32::MAX))
+        }
+    }
+
+    /// Consumes one token from `node`'s bucket after a rising-`seq` record is accepted.
+    fn consume(&mut self, node: NodeId, now: WallTime) {
+        let bucket = self.buckets.entry(node).or_insert(TokenBucket {
+            tokens: RECORD_RATE_BURST,
+            last_refill: now,
+        });
+        Self::refill(bucket, now);
+        bucket.tokens = bucket.tokens.saturating_sub(1);
+    }
+}
+
 /// The coordinator's store. See the module documentation.
 #[derive(Debug)]
 pub struct Store {
@@ -236,6 +330,8 @@ pub struct Store {
     forged_rows: u64,
     /// Raised whenever the state held in memory changes, so that the owner knows to publish it.
     revision: u64,
+    /// Per-`NodeId` token-bucket rate limiter on `PublishRecord` and `Update.records` (CORE-07).
+    record_rates: RecordRateLimiter,
 }
 
 impl Store {
@@ -267,6 +363,7 @@ impl Store {
             let backup = backup.display();
             tracing::info!(path = %path.display(), %backup, "database copied before migration");
         }
+        enforce_db_permissions(&path);
         let mut store = Self {
             conn,
             path,
@@ -274,6 +371,7 @@ impl Store {
             rejected: Rejected::default(),
             forged_rows: 0,
             revision: 0,
+            record_rates: RecordRateLimiter::default(),
         };
         store.load(now)?;
         Ok(store)
@@ -415,6 +513,7 @@ impl Store {
             rejected,
             forged_rows,
             revision,
+            record_rates: _,
         } = self;
         let tx = begin(conn, path)?;
         let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
@@ -454,6 +553,7 @@ impl Store {
                     let mut history = current.history.clone();
                     history.push(listed);
                     enrol::trim(&mut history, &next, now);
+                    compact_rosters(&tx, path, &next, &history, &redemptions)?;
                     commit_state(tx, path, current, next, now)?;
                     current.redemptions = redemptions;
                     current.history = history;
@@ -517,18 +617,32 @@ impl Store {
             rejected,
             forged_rows,
             revision,
+            record_rates,
         } = self;
         let tx = begin(conn, path)?;
         let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
         let envelope = signed.clone();
-        let outcome = Signed::from_wire(signed)
-            .map_err(|source| RecordRejection::NotVerified { source })
-            .and_then(|offered| {
-                let mut next = current.state.clone();
-                next.apply_record(offered).map(|applied| (applied, next))
-            });
-        match outcome {
-            Ok((Applied::Changed(change), next)) => {
+        let offered = match Signed::from_wire(signed) {
+            Ok(offered) => offered,
+            Err(source) => {
+                let rejection = RecordRejection::NotVerified { source };
+                refuse(&tx, path, current, origin, &envelope, &rejection, now)?;
+                finish(tx, path)?;
+                rejected.records = rejected.records.saturating_add(1);
+                return Ok(RecordVerdict::Refused(rejection));
+            }
+        };
+        if let Some((node, retry_after_s)) =
+            check_record_rate_limit(&current.state, record_rates, &offered, &envelope, now)
+        {
+            finish(tx, path)?;
+            tracing::warn!(%origin, %node, retry_after_s, "node record publish rate limited");
+            return Ok(RecordVerdict::RateLimited { node, retry_after_s });
+        }
+        let mut next = current.state.clone();
+        match next.apply_record(offered) {
+            Ok(Applied::Changed(change)) => {
+                record_rates.consume(change.node, now);
                 commit_state(tx, path, current, next, now)?;
                 // The record may free a key that the first record of a confirmed redemption claims: the
                 // owner's next sweep tries it again (DESIGN.md section 3.4).
@@ -542,7 +656,7 @@ impl Store {
                     seq: change.seq,
                 })
             }
-            Ok((Applied::Unchanged, _)) => {
+            Ok(Applied::Unchanged) => {
                 let held = current
                     .state
                     .records()
@@ -563,6 +677,76 @@ impl Store {
         }
     }
 
+    /// Judges and stores an entire `wire::Update` batch inside a single SQLite `BEGIN IMMEDIATE`
+    /// transaction (`1` `fsync`, CORE-07), enforcing per-`NodeId` record rate limits and optional
+    /// per-session refusal budgets.
+    pub fn apply_update(
+        &mut self,
+        update: wire::Update,
+        origin: Origin,
+        max_refusals: Option<usize>,
+        now: WallTime,
+    ) -> Result<UpdateOutcome, StoreError> {
+        let Self {
+            conn,
+            path,
+            mesh,
+            rejected,
+            forged_rows,
+            revision,
+            record_rates,
+        } = self;
+        let tx = begin(conn, path)?;
+        let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
+        let mut batch = UpdateBatch {
+            tx: &tx,
+            path,
+            current,
+            rejected,
+            record_rates,
+            origin,
+            max_refusals,
+            now,
+            next: current.state.clone(),
+            history: current.history.clone(),
+            redemptions: current.redemptions.clone(),
+            changed: false,
+            roster_added: false,
+            record_changed: false,
+            outcome: UpdateOutcome::default(),
+        };
+        batch.apply_rosters(update.roster_path)?;
+        batch.apply_records(update.records)?;
+        batch.apply_freshness(update.freshness)?;
+        batch.apply_crls(update.crls)?;
+
+        let UpdateBatch {
+            next,
+            history,
+            redemptions,
+            changed,
+            roster_added,
+            record_changed,
+            outcome,
+            ..
+        } = batch;
+        if changed {
+            if roster_added {
+                compact_rosters(&tx, path, &next, &history, &redemptions)?;
+            }
+            commit_state(tx, path, current, next, now)?;
+            current.redemptions = redemptions;
+            current.history = history;
+            if record_changed && current.redemptions.values().any(HeldRedemption::is_confirmed) {
+                current.unsettled = true;
+            }
+            *revision = revision.wrapping_add(1);
+        } else {
+            finish(tx, path)?;
+        }
+        Ok(outcome)
+    }
+
     /// Judges a freshness statement that arrived from `origin` and stores it if the rules take it.
     pub fn publish_freshness(
         &mut self,
@@ -577,6 +761,7 @@ impl Store {
             rejected,
             forged_rows,
             revision,
+            record_rates: _,
         } = self;
         let tx = begin(conn, path)?;
         let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
@@ -623,6 +808,7 @@ impl Store {
             rejected,
             forged_rows,
             revision,
+            record_rates: _,
         } = self;
         let tx = begin(conn, path)?;
         let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
@@ -682,6 +868,7 @@ impl Store {
             rejected,
             forged_rows,
             revision,
+            record_rates: _,
         } = self;
         let tx = begin(conn, path)?;
         let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
@@ -744,6 +931,7 @@ impl Store {
             rejected,
             forged_rows,
             revision,
+            record_rates: _,
         } = self;
         let tx = begin(conn, path)?;
         let current = current(&tx, path, mesh, rejected, forged_rows, revision, now)?;
@@ -776,6 +964,7 @@ impl Store {
             rejected,
             forged_rows,
             revision,
+            record_rates: _,
         } = self;
         let tx = begin(conn, path)?;
         let Some(row) = mesh_row(&tx, path)? else {
@@ -1343,11 +1532,313 @@ fn insert_roster(
     .map_err(|source| write_failed(path, source))
 }
 
-/// Writes the records and statements of `next`, raises the generation, commits, and makes `next` the
-/// state in memory.
-///
-/// The record and freshness tables mirror the state: what it holds is written, what it no longer holds is
-/// deleted. The roster table is the history and only grows.
+/// Working state for applying a `wire::Update` batch inside a single SQLite transaction.
+struct UpdateBatch<'a, 'tx> {
+    tx: &'a Transaction<'tx>,
+    path: &'a Path,
+    current: &'a Mesh,
+    rejected: &'a mut Rejected,
+    record_rates: &'a mut RecordRateLimiter,
+    origin: Origin,
+    max_refusals: Option<usize>,
+    now: WallTime,
+    next: TrustState,
+    history: Vec<Listed>,
+    redemptions: BTreeMap<NodeId, HeldRedemption>,
+    changed: bool,
+    roster_added: bool,
+    record_changed: bool,
+    outcome: UpdateOutcome,
+}
+
+impl UpdateBatch<'_, '_> {
+    fn budget_hit(&self) -> bool {
+        self.max_refusals
+            .is_some_and(|cap| self.outcome.refusals.len() >= cap)
+    }
+
+    fn apply_rosters(&mut self, rosters: Vec<wire::Signed>) -> Result<(), StoreError> {
+        for signed in rosters {
+            if self.budget_hit() {
+                break;
+            }
+            let envelope = signed.clone();
+            let offered = match Signed::<Roster>::from_wire(signed) {
+                Ok(offered) => offered,
+                Err(source) => {
+                    let rejection = RosterRejection::NotVerified { source };
+                    refuse(
+                        self.tx,
+                        self.path,
+                        self.current,
+                        self.origin,
+                        &envelope,
+                        &rejection,
+                        self.now,
+                    )?;
+                    self.rejected.rosters = self.rejected.rosters.saturating_add(1);
+                    self.outcome
+                        .refusals
+                        .push(("roster", chain(&rejection).to_string()));
+                    continue;
+                }
+            };
+            let mut candidate = self.next.clone();
+            match candidate.apply_roster(offered) {
+                Ok(Applied::Changed(change))
+                    if matches!(change.step, RosterStep::First | RosterStep::Successor { .. }) =>
+                {
+                    let listed = candidate
+                        .rosters_since(change.serial)
+                        .find(|roster| roster_hash(roster.object()) == change.hash)
+                        .map(|applied| {
+                            insert_roster(self.tx, self.path, self.current, applied, self.now)
+                                .map(|()| Listed::of(applied.object(), applied.to_wire()))
+                        })
+                        .transpose()?;
+                    if let Some(listed) = listed {
+                        let settled = enrol::settle(&mut candidate, &mut self.redemptions, self.now);
+                        let mesh_id = candidate.mesh_id();
+                        enrol::write_settled(
+                            self.tx,
+                            self.path,
+                            mesh_id,
+                            &self.redemptions,
+                            &settled,
+                            self.now,
+                        )?;
+                        self.history.push(listed);
+                        enrol::trim(&mut self.history, &candidate, self.now);
+                        self.next = candidate;
+                        self.changed = true;
+                        self.roster_added = true;
+                        tracing::info!(
+                            origin = %self.origin,
+                            serial = %change.serial,
+                            hash = %change.hash,
+                            "roster stored"
+                        );
+                    }
+                }
+                Ok(Applied::Changed(_) | Applied::Unchanged)
+                | Err(
+                    RosterRejection::Rollback { .. }
+                    | RosterRejection::Outranked { .. }
+                    | RosterRejection::TooManyRivals { .. },
+                ) => {}
+                Err(
+                    rejection @ (RosterRejection::NotVerified { .. }
+                    | RosterRejection::UpgradeRequired { .. }
+                    | RosterRejection::UnknownSigner { .. }
+                    | RosterRejection::NotPinned { .. }
+                    | RosterRejection::SerialJump { .. }
+                    | RosterRejection::NotAnAuthority { .. }
+                    | RosterRejection::AuthorityChange { .. }),
+                ) => {
+                    refuse(
+                        self.tx,
+                        self.path,
+                        self.current,
+                        self.origin,
+                        &envelope,
+                        &rejection,
+                        self.now,
+                    )?;
+                    self.rejected.rosters = self.rejected.rosters.saturating_add(1);
+                    self.outcome
+                        .refusals
+                        .push(("roster", chain(&rejection).to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_records(&mut self, records: Vec<wire::Signed>) -> Result<(), StoreError> {
+        for signed in records {
+            if self.budget_hit() {
+                break;
+            }
+            let envelope = signed.clone();
+            let offered = match Signed::from_wire(signed) {
+                Ok(offered) => offered,
+                Err(source) => {
+                    let rejection = RecordRejection::NotVerified { source };
+                    refuse(
+                        self.tx,
+                        self.path,
+                        self.current,
+                        self.origin,
+                        &envelope,
+                        &rejection,
+                        self.now,
+                    )?;
+                    self.rejected.records = self.rejected.records.saturating_add(1);
+                    self.outcome
+                        .refusals
+                        .push(("record", chain(&rejection).to_string()));
+                    continue;
+                }
+            };
+            if let Some((node, retry_after_s)) =
+                check_record_rate_limit(&self.next, self.record_rates, &offered, &envelope, self.now)
+            {
+                self.outcome.rate_limited = self.outcome.rate_limited.saturating_add(1);
+                tracing::warn!(
+                    origin = %self.origin,
+                    %node,
+                    retry_after_s,
+                    "node record in Update rate limited"
+                );
+                continue;
+            }
+            match self.next.apply_record(offered) {
+                Ok(Applied::Changed(change)) => {
+                    self.record_rates.consume(change.node, self.now);
+                    self.changed = true;
+                    self.record_changed = true;
+                    tracing::info!(
+                        origin = %self.origin,
+                        node = %change.node,
+                        seq = %change.seq,
+                        "node record stored"
+                    );
+                }
+                Ok(Applied::Unchanged) => {}
+                Err(rejection) => {
+                    refuse(
+                        self.tx,
+                        self.path,
+                        self.current,
+                        self.origin,
+                        &envelope,
+                        &rejection,
+                        self.now,
+                    )?;
+                    self.rejected.records = self.rejected.records.saturating_add(1);
+                    self.outcome
+                        .refusals
+                        .push(("record", chain(&rejection).to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_freshness(&mut self, freshness: Vec<wire::Signed>) -> Result<(), StoreError> {
+        for signed in freshness {
+            if self.budget_hit() {
+                break;
+            }
+            let envelope = signed.clone();
+            let offered = match Signed::from_wire(signed) {
+                Ok(offered) => offered,
+                Err(source) => {
+                    let rejection = FreshnessRejection::NotVerified { source };
+                    refuse(
+                        self.tx,
+                        self.path,
+                        self.current,
+                        self.origin,
+                        &envelope,
+                        &rejection,
+                        self.now,
+                    )?;
+                    self.rejected.freshness = self.rejected.freshness.saturating_add(1);
+                    self.outcome
+                        .refusals
+                        .push(("statement", chain(&rejection).to_string()));
+                    continue;
+                }
+            };
+            match self.next.apply_freshness(offered) {
+                Ok(Applied::Changed(change)) => {
+                    self.changed = true;
+                    tracing::info!(
+                        origin = %self.origin,
+                        witness = %change.witness,
+                        time = %change.time,
+                        "freshness statement stored"
+                    );
+                }
+                Ok(Applied::Unchanged) => {}
+                Err(rejection) => {
+                    refuse(
+                        self.tx,
+                        self.path,
+                        self.current,
+                        self.origin,
+                        &envelope,
+                        &rejection,
+                        self.now,
+                    )?;
+                    self.rejected.freshness = self.rejected.freshness.saturating_add(1);
+                    self.outcome
+                        .refusals
+                        .push(("statement", chain(&rejection).to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_crls(&mut self, crls: Vec<wire::Signed>) -> Result<(), StoreError> {
+        for signed in crls {
+            if self.budget_hit() {
+                break;
+            }
+            let envelope = signed.clone();
+            let offered = match Signed::from_wire(signed) {
+                Ok(offered) => offered,
+                Err(source) => {
+                    let rejection = CrlRejection::NotVerified { source };
+                    refuse(
+                        self.tx,
+                        self.path,
+                        self.current,
+                        self.origin,
+                        &envelope,
+                        &rejection,
+                        self.now,
+                    )?;
+                    self.rejected.crls = self.rejected.crls.saturating_add(1);
+                    self.outcome.refusals.push(("crl", chain(&rejection).to_string()));
+                    continue;
+                }
+            };
+            match self.next.apply_crl(offered) {
+                Ok(Applied::Changed(change)) => {
+                    self.changed = true;
+                    tracing::info!(
+                        origin = %self.origin,
+                        crl_number = %change.number,
+                        entries = change.entries,
+                        "mesh CRL stored"
+                    );
+                }
+                Ok(Applied::Unchanged) => {}
+                Err(rejection) => {
+                    refuse(
+                        self.tx,
+                        self.path,
+                        self.current,
+                        self.origin,
+                        &envelope,
+                        &rejection,
+                        self.now,
+                    )?;
+                    self.rejected.crls = self.rejected.crls.saturating_add(1);
+                    self.outcome.refusals.push(("crl", chain(&rejection).to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes changed records, freshness statements, and CRLs of `next` using targeted upserts/deletes
+/// instead of full-table `DELETE` + `INSERT` rewrites (CORE-07), raises the generation, commits,
+/// and makes `next` the state in memory.
 fn commit_state(
     tx: Transaction<'_>,
     path: &Path,
@@ -1357,66 +1848,28 @@ fn commit_state(
 ) -> Result<(), StoreError> {
     let write = |source| write_failed(path, source);
     let mesh = next.mesh_id();
-    let mesh = mesh.as_bytes();
-    tx.execute("DELETE FROM record WHERE mesh_id = ?1", [mesh.as_slice()])
-        .map_err(write)?;
-    tx.execute("DELETE FROM freshness WHERE mesh_id = ?1", [mesh.as_slice()])
-        .map_err(write)?;
-    tx.execute("DELETE FROM crl WHERE mesh_id = ?1", [mesh.as_slice()])
-        .map_err(write)?;
-    let saved = next.save();
-    for signed in &saved.records {
-        let Some((node, seq)) = record_head(signed) else {
-            continue;
-        };
-        tx.execute(
-            "INSERT INTO record (mesh_id, node_id, seq, key_id, alg, sig, payload, stored_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                mesh.as_slice(),
-                u32::from(node),
-                seq.get().to_be_bytes(),
-                signed.key_id,
-                i64::from(signed.alg),
-                signed.sig,
-                signed.payload,
-                secs(now)
-            ],
-        )
-        .map_err(write)?;
-    }
-    for signed in &saved.freshness {
-        tx.execute(
-            "INSERT OR REPLACE INTO freshness (mesh_id, key_id, alg, sig, payload, stored_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                mesh.as_slice(),
-                signed.key_id,
-                i64::from(signed.alg),
-                signed.sig,
-                signed.payload,
-                secs(now)
-            ],
-        )
-        .map_err(write)?;
-    }
-    if let Some(crl) = next.crl() {
-        let signed = crl.to_wire();
-        tx.execute(
-            "INSERT OR REPLACE INTO crl (mesh_id, crl_number, key_id, alg, sig, payload, stored_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                mesh.as_slice(),
-                crl.object().crl_number().get().to_be_bytes(),
-                signed.key_id,
-                i64::from(signed.alg),
-                signed.sig,
-                signed.payload,
-                secs(now)
-            ],
-        )
-        .map_err(write)?;
-    }
+    let mesh_bytes = mesh.as_bytes();
+    let prev_saved = current.state.save();
+    let next_saved = next.save();
+
+    sync_record_rows(
+        &tx,
+        path,
+        mesh_bytes,
+        &prev_saved.records,
+        &next_saved.records,
+        now,
+    )?;
+    sync_freshness_rows(
+        &tx,
+        path,
+        mesh_bytes,
+        &prev_saved.freshness,
+        &next_saved.freshness,
+        now,
+    )?;
+    sync_crl_row(&tx, path, mesh_bytes, &current.state, &next, now)?;
+
     let generation = current.generation.wrapping_add(1);
     let head_serial = next.serial().map(|serial| serial.get().to_be_bytes());
     let head_hash = next.hash().map(|hash| hash.as_bytes().to_vec());
@@ -1428,7 +1881,7 @@ fn commit_state(
                 generation,
                 head_serial,
                 head_hash,
-                mesh.as_slice(),
+                mesh_bytes.as_slice(),
                 current.generation
             ],
         )
@@ -1442,6 +1895,300 @@ fn commit_state(
     current.state = next;
     current.generation = generation;
     Ok(())
+}
+
+/// Applies targeted upserts/deletes for `record` rows whose signed envelopes changed.
+fn sync_record_rows(
+    tx: &Transaction<'_>,
+    path: &Path,
+    mesh: &[u8; 32],
+    prev_records: &[wire::Signed],
+    next_records: &[wire::Signed],
+    now: WallTime,
+) -> Result<(), StoreError> {
+    let write = |source| write_failed(path, source);
+    let prev_map: BTreeMap<NodeId, &wire::Signed> = prev_records
+        .iter()
+        .filter_map(|signed| record_head(signed).map(|(node, _)| (node, signed)))
+        .collect();
+    let mut next_nodes = BTreeSet::new();
+    for signed in next_records {
+        let Some((node, seq)) = record_head(signed) else {
+            continue;
+        };
+        next_nodes.insert(node);
+        if prev_map.get(&node).copied() == Some(signed) {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO record (mesh_id, node_id, seq, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(mesh_id, node_id) DO UPDATE SET
+                 seq = excluded.seq,
+                 key_id = excluded.key_id,
+                 alg = excluded.alg,
+                 sig = excluded.sig,
+                 payload = excluded.payload,
+                 stored_at = excluded.stored_at,
+                 audited_hash = NULL",
+            params![
+                mesh.as_slice(),
+                u32::from(node),
+                seq.get().to_be_bytes(),
+                signed.key_id,
+                i64::from(signed.alg),
+                signed.sig,
+                signed.payload,
+                secs(now)
+            ],
+        )
+        .map_err(write)?;
+    }
+    for &node in prev_map.keys() {
+        if !next_nodes.contains(&node) {
+            tx.execute(
+                "DELETE FROM record WHERE mesh_id = ?1 AND node_id = ?2",
+                params![mesh.as_slice(), u32::from(node)],
+            )
+            .map_err(write)?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies targeted upserts/deletes for `freshness` rows whose signed envelopes changed.
+fn sync_freshness_rows(
+    tx: &Transaction<'_>,
+    path: &Path,
+    mesh: &[u8; 32],
+    prev_freshness: &[wire::Signed],
+    next_freshness: &[wire::Signed],
+    now: WallTime,
+) -> Result<(), StoreError> {
+    let write = |source| write_failed(path, source);
+    let prev_map: BTreeMap<&[u8], &wire::Signed> = prev_freshness
+        .iter()
+        .map(|signed| (signed.key_id.as_slice(), signed))
+        .collect();
+    let mut next_keys = BTreeSet::new();
+    for signed in next_freshness {
+        next_keys.insert(signed.key_id.as_slice());
+        if prev_map.get(signed.key_id.as_slice()).copied() == Some(signed) {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO freshness (mesh_id, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(mesh_id, key_id) DO UPDATE SET
+                 alg = excluded.alg,
+                 sig = excluded.sig,
+                 payload = excluded.payload,
+                 stored_at = excluded.stored_at,
+                 audited_hash = NULL",
+            params![
+                mesh.as_slice(),
+                signed.key_id,
+                i64::from(signed.alg),
+                signed.sig,
+                signed.payload,
+                secs(now)
+            ],
+        )
+        .map_err(write)?;
+    }
+    for &key_id in prev_map.keys() {
+        if !next_keys.contains(key_id) {
+            tx.execute(
+                "DELETE FROM freshness WHERE mesh_id = ?1 AND key_id = ?2",
+                params![mesh.as_slice(), key_id],
+            )
+            .map_err(write)?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies a targeted upsert or delete for the `crl` row when the CRL changed.
+fn sync_crl_row(
+    tx: &Transaction<'_>,
+    path: &Path,
+    mesh: &[u8; 32],
+    prev: &TrustState,
+    next: &TrustState,
+    now: WallTime,
+) -> Result<(), StoreError> {
+    let write = |source| write_failed(path, source);
+    let prev_crl = prev.crl().map(Verified::to_wire);
+    let next_crl = next.crl().map(Verified::to_wire);
+    if prev_crl == next_crl {
+        return Ok(());
+    }
+    if let (Some(crl), Some(signed)) = (next.crl(), next_crl) {
+        tx.execute(
+            "INSERT INTO crl (mesh_id, crl_number, key_id, alg, sig, payload, stored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(mesh_id) DO UPDATE SET
+                 crl_number = excluded.crl_number,
+                 key_id = excluded.key_id,
+                 alg = excluded.alg,
+                 sig = excluded.sig,
+                 payload = excluded.payload,
+                 stored_at = excluded.stored_at,
+                 audited_hash = NULL",
+            params![
+                mesh.as_slice(),
+                crl.object().crl_number().get().to_be_bytes(),
+                signed.key_id,
+                i64::from(signed.alg),
+                signed.sig,
+                signed.payload,
+                secs(now)
+            ],
+        )
+        .map_err(write)?;
+    } else {
+        tx.execute("DELETE FROM crl WHERE mesh_id = ?1", [mesh.as_slice()])
+            .map_err(write)?;
+    }
+    Ok(())
+}
+
+/// Checks whether a verified rising-`seq` `NodeRecord` would exceed its `NodeId`'s token bucket,
+/// without decoding untrusted bytes before signature verification (CORE-07).
+fn check_record_rate_limit(
+    state: &TrustState,
+    limiter: &mut RecordRateLimiter,
+    offered: &Signed<hopak_proto::NodeRecord>,
+    envelope: &wire::Signed,
+    now: WallTime,
+) -> Option<(NodeId, u32)> {
+    let roster = state.roster()?.object();
+    let member = roster.member_by_key_id(offered.key_id())?;
+    let node = member.node_id();
+    // Idempotent re-delivery of the already-held record costs zero tokens.
+    if state
+        .record(node)
+        .is_some_and(|held| held.object().payload() == envelope.payload.as_slice())
+    {
+        return None;
+    }
+    let Err(retry_after_s) = limiter.check(node, now) else {
+        return None;
+    };
+    // Verify signature before treating the submission as a genuine rate-limited record; forged
+    // submissions fall through to `apply_record` so they count toward refusal budgets.
+    let verified = Signed::<hopak_proto::NodeRecord>::from_wire(envelope.clone())
+        .ok()?
+        .verify(state.mesh_id(), member.identity_key())
+        .ok()?;
+    if verified.object().node_id() != node {
+        return None;
+    }
+    if state
+        .record(node)
+        .is_some_and(|held| held.object().seq() >= verified.object().seq())
+    {
+        return None;
+    }
+    Some((node, retry_after_s))
+}
+
+struct RosterCompactRow {
+    rowid: i64,
+    hash_bytes: Vec<u8>,
+    payload: Vec<u8>,
+    audited_hash: Option<Vec<u8>>,
+}
+
+/// Compacts old non-checkpoint rows from the `roster` table for `next.mesh_id()` so coordinator
+/// restart memory stays bounded over long lifetimes (CORE-10).
+///
+/// Retains every roster needed by `TrustState::restore` (`rosters_since(0)` checkpoints/bridges/head),
+/// every roster in open-invite enrolment `history`, any roster carrying an invite for an active held
+/// redemption, any already-audited forged row, and the newest [`RECENT_ROSTER_TAIL`] rows.
+fn compact_rosters(
+    tx: &Transaction<'_>,
+    path: &Path,
+    next: &TrustState,
+    history: &[Listed],
+    redemptions: &BTreeMap<NodeId, HeldRedemption>,
+) -> Result<(), StoreError> {
+    let write = |source| write_failed(path, source);
+    let mesh = next.mesh_id();
+    let mut keep_hashes: BTreeSet<RosterHash> = next
+        .rosters_since(Serial::from(0))
+        .map(|roster| roster_hash(roster.object()))
+        .collect();
+    for entry in history {
+        keep_hashes.insert(entry.hash);
+    }
+
+    let rows: Vec<RosterCompactRow> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT rowid, hash, payload, audited_hash FROM roster WHERE mesh_id = ?1 \
+                 ORDER BY serial DESC, rowid DESC",
+            )
+            .map_err(write)?;
+        let mapped = stmt
+            .query_map([mesh.as_bytes().as_slice()], |row| {
+                Ok(RosterCompactRow {
+                    rowid: row.get(0)?,
+                    hash_bytes: row.get(1)?,
+                    payload: row.get(2)?,
+                    audited_hash: row.get(3)?,
+                })
+            })
+            .map_err(write)?;
+        mapped.collect::<Result<_, _>>().map_err(write)?
+    };
+    if rows.len() <= RECENT_ROSTER_TAIL {
+        return Ok(());
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if index < RECENT_ROSTER_TAIL || row.audited_hash.is_some() {
+            continue;
+        }
+        if let Ok(hash) = RosterHash::try_from(row.hash_bytes.as_slice())
+            && keep_hashes.contains(&hash)
+        {
+            continue;
+        }
+        if !redemptions.is_empty()
+            && let Ok(roster) = Roster::from_payload(row.payload)
+            && roster
+                .invites()
+                .iter()
+                .any(|inv| redemptions.contains_key(&inv.node_id()))
+        {
+            continue;
+        }
+        tx.execute("DELETE FROM roster WHERE rowid = ?1", [row.rowid])
+            .map_err(write)?;
+    }
+    Ok(())
+}
+
+/// Enforces explicit mode `0600` on the SQLite database file and any existing `-wal`/`-shm`
+/// sidecars independent of process `umask` (CORE-13).
+fn enforce_db_permissions(path: &Path) {
+    let apply = |target: &Path| {
+        if let Err(err) = fs::set_permissions(target, Permissions::from_mode(DB_FILE_MODE))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %target.display(),
+                error = %err,
+                "setting mode 0600 on database file failed"
+            );
+        }
+    };
+    apply(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut os = path.as_os_str().to_owned();
+        os.push(suffix);
+        apply(Path::new(&os));
+    }
 }
 
 /// Writes a freshly rebuilt coordinator database at `path` from verified objects only (DESIGN.md sections

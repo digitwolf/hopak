@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::ops::Bound;
 use std::time::Duration;
 
 use super::types::BanKey;
@@ -58,10 +59,17 @@ struct SourceEntry {
     hits: u64,
 }
 
+/// Number of entries sampled per eviction when `SourceTable` is at capacity.
+/// Bounded `k = 8` rotating sampling eliminates double `O(N)` full-table scans on every spoofed
+/// source packet while still reliably preserving high-score attackers against low-score sprays.
+const EVICTION_SAMPLE_SIZE: usize = 8;
+
 /// Fixed-capacity deterministic table of tracked offending source IPs.
 #[derive(Debug, Default)]
 pub(crate) struct SourceTable {
     entries: BTreeMap<IpAddr, SourceEntry>,
+    /// Rotating cursor for bounded `k = 8` eviction sampling.
+    evict_cursor: Option<IpAddr>,
 }
 
 impl SourceTable {
@@ -98,18 +106,40 @@ impl SourceTable {
 
         let mut evicted = 0_u64;
         if self.entries.len() >= cap {
-            self.sweep_expired(now, halflife);
-        }
-        if self.entries.len() >= cap {
-            let victim = self
-                .entries
-                .iter()
-                .map(|(&addr, entry)| {
-                    let (decayed, _) = decay_score(entry.score, entry.last_seen, now, halflife);
-                    ((decayed, entry.last_seen, addr), decayed)
-                })
-                .min_by_key(|(order, _)| *order);
-            if let Some(((_, _, victim_ip), victim_score)) = victim {
+            let mut expired = [None; EVICTION_SAMPLE_SIZE];
+            let mut expired_len = 0_usize;
+            let mut best_victim: Option<((u32, Mono, IpAddr), u32)> = None;
+            let mut last_sampled: Option<IpAddr> = None;
+
+            let tail = match self.evict_cursor {
+                Some(cursor) => self.entries.range((Bound::Excluded(cursor), Bound::Unbounded)),
+                None => self.entries.range(..),
+            };
+            let head = self.entries.range(..);
+            let sample_limit = EVICTION_SAMPLE_SIZE.min(self.entries.len());
+            for (&addr, entry) in tail.chain(head).take(sample_limit) {
+                last_sampled = Some(addr);
+                let (decayed, _) = decay_score(entry.score, entry.last_seen, now, halflife);
+                if decayed == 0 {
+                    if let Some(slot) = expired.get_mut(expired_len) {
+                        *slot = Some(addr);
+                        expired_len += 1;
+                    }
+                } else {
+                    let order = (decayed, entry.last_seen, addr);
+                    if best_victim.is_none_or(|(best_order, _)| order < best_order) {
+                        best_victim = Some((order, decayed));
+                    }
+                }
+            }
+            self.evict_cursor = last_sampled;
+
+            for addr in expired.into_iter().take(expired_len).flatten() {
+                self.entries.remove(&addr);
+            }
+            if self.entries.len() >= cap
+                && let Some(((_, _, victim_ip), victim_score)) = best_victim
+            {
                 if delta < victim_score {
                     return (delta, u64::from(count), 0);
                 }

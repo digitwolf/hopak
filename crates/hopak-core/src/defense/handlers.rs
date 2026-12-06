@@ -1,6 +1,7 @@
 //! Internal event handlers for [`UdpDefense`]: rejection scoring, kernel `nflog` auto-ban
 //! escalation, IPv6 `/64` prefix folding, allowlist updates, and operator manual ban/unban.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -11,11 +12,22 @@ use super::types::{BanKey, BanOrigin, DefenseAction, RejectReason};
 use crate::{IpNet, Mono};
 
 impl UdpDefense {
-    pub(super) fn unban_host_for_peer(&mut self, ip: IpAddr, actions: &mut Vec<DefenseAction>) {
+    pub(super) fn unban_host_for_peer(
+        &mut self,
+        ip: IpAddr,
+        clear_v6_net: bool,
+        actions: &mut Vec<DefenseAction>,
+    ) {
         self.tracked.remove(ip);
         let host_key = BanKey::from_ip(ip);
-        if self.bans.remove(&host_key) {
+        if self.bans.remove_if_auto(&host_key) {
             actions.push(DefenseAction::RemoveBan { key: host_key });
+        }
+        if clear_v6_net && let IpAddr::V6(v6) = ip {
+            let net_key = BanKey::v6_net(v6);
+            if self.bans.remove_if_auto(&net_key) {
+                actions.push(DefenseAction::RemoveBan { key: net_key });
+            }
         }
     }
 
@@ -124,6 +136,11 @@ impl UdpDefense {
                 self.apply_kernel_host_autoban(IpAddr::V6(v6), local_port, hits, now, actions);
             }
             BanKey::V6Net(prefix) => {
+                if self.peers.has_known_ip_in_v6_net(prefix, now) {
+                    self.counters.known_peer_reject_ignored =
+                        self.counters.known_peer_reject_ignored.saturating_add(1);
+                    return;
+                }
                 if self.bans.bump_active_hits(key, hits, now) {
                     return;
                 }
@@ -180,7 +197,9 @@ impl UdpDefense {
             )
         {
             let net_key = BanKey::V6Net(prefix);
-            if !is_ban_key_allowlisted(net_key, &self.config) {
+            if !is_ban_key_allowlisted(net_key, &self.config)
+                && !self.peers.has_known_ip_in_v6_net(prefix, now)
+            {
                 let folded = self.bans.take_v6_hosts(prefix);
                 self.install_escalated_ban(net_key, hits, origin, now, actions);
                 for host_key in folded {
@@ -224,15 +243,8 @@ impl UdpDefense {
         );
     }
 
-    pub(super) fn handle_update_allowlist(
-        &mut self,
-        mut prefixes: Vec<IpNet>,
-        actions: &mut Vec<DefenseAction>,
-    ) {
-        prefixes.sort_unstable();
-        prefixes.dedup();
-        prefixes.truncate(MAX_ALLOWLIST_ENTRIES);
-        self.config.allowlist = prefixes;
+    pub(super) fn handle_update_allowlist(&mut self, prefixes: Vec<IpNet>, actions: &mut Vec<DefenseAction>) {
+        self.config.allowlist = dedup_and_cap_allowlist(prefixes);
         self.bans.remove_allowlisted(&self.config, actions);
     }
 
@@ -293,4 +305,22 @@ impl UdpDefense {
             actions.push(DefenseAction::RemoveBan { key });
         }
     }
+}
+
+/// Deduplicates `prefixes` preserving caller priority order (so pinned entries such as `mesh4` and
+/// ULA `/48` placed at the front are never dropped by truncation), caps at [`MAX_ALLOWLIST_ENTRIES`],
+/// and sorts the retained entries canonically.
+pub(super) fn dedup_and_cap_allowlist(prefixes: Vec<IpNet>) -> Vec<IpNet> {
+    let mut seen = BTreeSet::new();
+    let mut kept = Vec::with_capacity(prefixes.len().min(MAX_ALLOWLIST_ENTRIES));
+    for prefix in prefixes {
+        if seen.insert(prefix) {
+            kept.push(prefix);
+            if kept.len() >= MAX_ALLOWLIST_ENTRIES {
+                break;
+            }
+        }
+    }
+    kept.sort_unstable();
+    kept
 }

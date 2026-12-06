@@ -67,6 +67,44 @@ impl BanTable {
         self.entries.remove(key).is_some()
     }
 
+    /// Removes `key` only if it is an automatic ban (never clears [`BanOrigin::Manual`]).
+    pub(crate) fn remove_if_auto(&mut self, key: &BanKey) -> bool {
+        let is_auto = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.origin != BanOrigin::Manual);
+        if is_auto {
+            self.entries.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `ip` (or its IPv6 `/64`) is currently subject to an active operator
+    /// [`BanOrigin::Manual`] ban at `now`.
+    pub(crate) fn is_manually_banned(&self, ip: IpAddr, now: Mono) -> bool {
+        let host_key = BanKey::from_ip(ip);
+        if self
+            .entries
+            .get(&host_key)
+            .is_some_and(|b| b.origin == BanOrigin::Manual && now < b.expires_at)
+        {
+            return true;
+        }
+        if let IpAddr::V6(v6) = ip {
+            let net_key = BanKey::v6_net(v6);
+            if self
+                .entries
+                .get(&net_key)
+                .is_some_and(|b| b.origin == BanOrigin::Manual && now < b.expires_at)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn sweep_expired(&mut self, now: Mono, counters: &mut DefenseCounters) {
         let before = self.entries.len();
         self.entries.retain(|_, entry| now < entry.expires_at);

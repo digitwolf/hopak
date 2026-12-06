@@ -25,7 +25,9 @@ use crate::error::{ServiceError, chain};
 use crate::listen::MAX_LOCAL_SESSIONS;
 use crate::metrics::{CoordMetrics, StoreOp};
 use crate::snapshot::Snapshot;
-use crate::store::{CrlVerdict, EnrolVerdict, FreshnessVerdict, Origin, RecordVerdict, RosterVerdict, Store};
+use crate::store::{
+    CrlVerdict, EnrolVerdict, FreshnessVerdict, Origin, RecordVerdict, RosterVerdict, Store, UpdateOutcome,
+};
 
 /// The longest the owner goes without looking at the clock for redemptions to drop.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -147,6 +149,12 @@ enum Request {
         origin: Origin,
         reply: oneshot::Sender<Result<CrlVerdict, ServiceError>>,
     },
+    Update {
+        update: wire::Update,
+        origin: Origin,
+        max_refusals: Option<usize>,
+        reply: oneshot::Sender<Result<UpdateOutcome, ServiceError>>,
+    },
 }
 
 impl Request {
@@ -159,6 +167,7 @@ impl Request {
             Self::Init { .. } => StoreOp::Init,
             Self::Enrol { .. } => StoreOp::Enrol,
             Self::Crl { .. } => StoreOp::Crl,
+            Self::Update { .. } => StoreOp::Update,
         }
     }
 
@@ -219,6 +228,16 @@ impl Request {
                 let failed = verdict.is_err();
                 (Answer::Crl(reply, verdict.map_err(ServiceError::from)), failed)
             }
+            Self::Update {
+                update,
+                origin,
+                max_refusals,
+                reply,
+            } => {
+                let verdict = store.apply_update(update, origin, max_refusals, now);
+                let failed = verdict.is_err();
+                (Answer::Update(reply, verdict.map_err(ServiceError::from)), failed)
+            }
         }
     }
 }
@@ -250,6 +269,10 @@ enum Answer {
         oneshot::Sender<Result<CrlVerdict, ServiceError>>,
         Result<CrlVerdict, ServiceError>,
     ),
+    Update(
+        oneshot::Sender<Result<UpdateOutcome, ServiceError>>,
+        Result<UpdateOutcome, ServiceError>,
+    ),
 }
 
 impl Answer {
@@ -262,6 +285,7 @@ impl Answer {
             Self::Init(reply, done) => drop(reply.send(done)),
             Self::Enrol(reply, verdict) => drop(reply.send(verdict)),
             Self::Crl(reply, verdict) => drop(reply.send(verdict)),
+            Self::Update(reply, verdict) => drop(reply.send(verdict)),
         }
     }
 }
@@ -403,6 +427,26 @@ impl StoreService {
             Request::Crl {
                 signed,
                 origin,
+                reply,
+            },
+            verdict,
+        )
+        .await
+    }
+
+    /// Applies an entire `wire::Update` batch inside a single SQLite transaction (`1` `fsync`, CORE-07).
+    pub async fn apply_update(
+        &self,
+        update: wire::Update,
+        origin: Origin,
+        max_refusals: Option<usize>,
+    ) -> Result<UpdateOutcome, ServiceError> {
+        let (reply, verdict) = oneshot::channel();
+        self.ask(
+            Request::Update {
+                update,
+                origin,
+                max_refusals,
                 reply,
             },
             verdict,

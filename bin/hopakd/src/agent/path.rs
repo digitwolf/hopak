@@ -84,10 +84,26 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// `CommitAck`) by feeding it into the path manager and executing the returned actions in order.
     pub(super) async fn path_on_in_band(&mut self, from: NodeId, msg: InBand) {
         self.path.active = true;
-        self.defense_on_path_in_band(from, &msg).await;
+        let offer_id = match &msg {
+            InBand::PathOffer { offer_id, .. } | InBand::PathAnswer { offer_id, .. } => Some(*offer_id),
+            InBand::Head { .. }
+            | InBand::Probe { .. }
+            | InBand::ProbeAck { .. }
+            | InBand::Commit { .. }
+            | InBand::CommitAck { .. } => None,
+        };
+        let prev_round = self.path.manager.peer_probe_candidates(from).map(|(id, _)| id);
         let prev_states: Vec<(NodeId, PathState)> = self.path.manager.states().collect();
         let now = mono(self.origin, Instant::now());
         let actions = self.path.manager.step(now, Event::InBand { from, msg });
+        if let Some(offer_id) = offer_id
+            && prev_round != Some(offer_id)
+            && let Some((round_id, candidates)) = self.path.manager.peer_probe_candidates(from)
+            && round_id == offer_id
+        {
+            let endpoints: Vec<SocketAddr> = candidates.iter().map(|c| c.addr).collect();
+            self.defense_on_accepted_probe_candidates(from, endpoints).await;
+        }
         self.path_execute(actions).await;
         self.defense_reconcile_probe_states(&prev_states).await;
     }

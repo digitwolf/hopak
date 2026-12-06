@@ -366,6 +366,14 @@ impl PeerPath {
         }
     }
 
+    /// The active probe round id and sanitised peer candidates for a dynamic peer, if a round is running.
+    pub(super) fn round_peer_candidates(&self) -> Option<(u64, &[hopak_proto::Candidate])> {
+        match &self.kind {
+            Kind::Dynamic(path) => path.round_peer_candidates(),
+            Kind::Fixed(_) | Kind::Passive => None,
+        }
+    }
+
     /// The earliest deadline of the peer.
     pub(super) fn deadline(&self, now: Mono) -> Option<Mono> {
         let own = match &self.kind {

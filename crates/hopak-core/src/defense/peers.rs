@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use super::config::DefenseConfig;
+use super::score::ipv6_net64;
 use super::types::{BanKey, DefenseAction};
 use crate::{IpNet, Mono};
 
@@ -33,6 +34,24 @@ impl KnownPeers {
         self.ip_refs.get(&ip).is_some_and(|eps| {
             eps.iter()
                 .any(|ep| self.endpoints.get(ep).is_some_and(|&exp| now < exp))
+        })
+    }
+
+    /// Returns `true` if any active authenticated peer IP resides inside the IPv6 `/64` `prefix`.
+    pub(crate) fn has_known_ip_in_v6_net(&self, prefix: Ipv6Addr, now: Mono) -> bool {
+        let target = ipv6_net64(prefix);
+        if self
+            .ips
+            .iter()
+            .any(|(&ip, &exp)| now < exp && matches!(ip, IpAddr::V6(v6) if ipv6_net64(v6) == target))
+        {
+            return true;
+        }
+        self.ip_refs.iter().any(|(&ip, eps)| {
+            matches!(ip, IpAddr::V6(v6) if ipv6_net64(v6) == target)
+                && eps
+                    .iter()
+                    .any(|ep| self.endpoints.get(ep).is_some_and(|&exp| now < exp))
         })
     }
 
@@ -222,7 +241,12 @@ pub(crate) const fn is_ip_builtin_allowlisted(ip: IpAddr, allow_lan: bool) -> bo
         IpAddr::V4(v4) => {
             v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || (allow_lan && v4.is_private())
         }
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || is_v6_link_local(v6),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || is_v6_link_local(v6)
+                || (allow_lan && v6.is_unique_local())
+        }
     }
 }
 
@@ -238,7 +262,10 @@ pub(crate) fn is_ban_key_allowlisted(key: BanKey, cfg: &DefenseConfig) -> bool {
         BanKey::V4(v4) => is_ip_allowlisted(IpAddr::V4(v4), cfg),
         BanKey::V6(v6) => is_ip_allowlisted(IpAddr::V6(v6), cfg),
         BanKey::V6Net(prefix) => {
-            if prefix == Ipv6Addr::UNSPECIFIED || is_v6_link_local(prefix) {
+            if prefix == Ipv6Addr::UNSPECIFIED
+                || is_v6_link_local(prefix)
+                || (cfg.allow_lan && prefix.is_unique_local())
+            {
                 return true;
             }
             let Ok(net64) = IpNet::new(IpAddr::V6(prefix), 64) else {
