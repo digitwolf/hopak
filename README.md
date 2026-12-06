@@ -20,6 +20,7 @@ computers and phones in one private network, wherever they are.
 | `DESIGN.md` | The design to build from (about 35,000 words), and the specification of the wire formats. |
 | `designs/udp-port-defense-firewall.md` | Design specification and measured E2E/load results for the adaptive UDP port defense firewall (`DESIGN.md` §5.9). |
 | `docs/defense-report.html` | Self-contained interactive HTML report generated from real `s8-defense-load`, `netns`, Docker E2E, and workspace gate runs (`tools/defense_report.py`). |
+| `docs/release.md` | Release runbook: version bumps, PQC + GPG signing, GitHub Releases, signed GitHub Pages APT publishing, recovery, and key rotation. |
 | `research/` | Five research reports, each fact-checked against primary sources on 2026-11-26. |
 | `designs/` | The four competing proposals and three judge critiques the design was merged from. |
 | `interim-star/` | Shell scripts for a plain kernel-WireGuard star (hub plus stock-app spokes) that carries the phone until the milestone 1 cutover. They need sudo. |
@@ -238,7 +239,9 @@ sudo unattended-upgrade --dry-run --debug
    - `APT_GPG_PRIVATE_KEY`: armored (or base64-encoded) output of `gpg --armor --export-secret-keys <KEY_ID>`
    - `APT_GPG_PASSPHRASE`: passphrase for the key (omit if the dedicated CI key has no passphrase)
    - `HOPAK_RELEASE_MLDSA87_SEED`: PQC release signing seed from `hopak update keygen --out ./keys`
-3. Tag and push a release (`git tag v0.2.0 && git push origin v0.2.0`) to publish the GitHub Release, update `apt-repo`, and deploy `https://digitwolf.github.io/hopak/apt`.
+3. Tag and push a release (`git tag -a v0.2.0 -m "Hopak v0.2.0" && git push origin v0.2.0`) to publish the GitHub Release, update `apt-repo`, and deploy `https://digitwolf.github.io/hopak/apt`.
+
+See [`docs/release.md`](docs/release.md) for the complete release runbook (pre-release gate, version bump, post-release verification, recovery, Ubuntu Appliance ISO builds, and ML-DSA-87 / GPG key rotation).
 
 ## Building and checking
 
