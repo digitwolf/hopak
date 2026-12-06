@@ -473,7 +473,7 @@
               </div>
               <div class="wire-fact">
                 <span class="wire-fact-k">Outer Stealth MAC</span>
-                <span class="wire-fact-v">AES-256-GMAC <small>+ 128-pkt replay</small></span>
+                <span class="wire-fact-v">AES-256-GCM-SIV <small>NMR + 128-pkt replay</small></span>
               </div>
             </div>
           </div>
@@ -485,10 +485,10 @@
             <div>
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
                 <h3>Adaptive UDP Port Defense Firewall (<code>DESIGN.md §5.9</code>)</h3>
-                <span class="badge badge-emerald">All 4 Layers Verified · 78/78</span>
+                <span class="badge badge-emerald">All 4 Layers Verified · 83/83</span>
               </div>
               <p class="bench-sub">
-                Pre-conntrack <code>raw_prerouting</code>/<code>raw_output</code> filtering, two-tier CGNAT-safe peer immunity, per-port Flood Mode, pre-GMAC <code>FastDropCache</code>, and iOS <code>ShedMemory</code> across UDP <code>51820–51823</code>.
+                Pre-conntrack <code>raw_prerouting</code>/<code>raw_output</code> filtering, two-tier CGNAT-safe peer immunity, per-port Flood Mode, pre-crypto <code>FastDropCache</code>, and iOS <code>ShedMemory</code> across UDP <code>51820–51823</code>.
               </p>
             </div>
             <a class="btn btn-primary btn-sm" href="./defense-report.html">
@@ -501,20 +501,20 @@
 
           <div class="defense-callout-facts">
             <div class="wire-fact">
-              <span class="wire-fact-k">Pre-GMAC FastDropCache</span>
-              <span class="wire-fact-v">58.05 Mpps <small>17.23 ns/pkt IPv4 · 43.30 Mpps IPv6</small></span>
+              <span class="wire-fact-k">Pre-Crypto FastDropCache</span>
+              <span class="wire-fact-v">52.37 Mpps <small>19.10 ns/pkt IPv4 · 39.20 Mpps IPv6</small></span>
             </div>
             <div class="wire-fact">
               <span class="wire-fact-k">Docker Attack Lab (19/19)</span>
-              <span class="wire-fact-v">99.4% <small>PQC QUIC · 93.9% WG under flood</small></span>
+              <span class="wire-fact-v">96.8% <small>PQC QUIC · 100.9% WG under flood</small></span>
             </div>
             <div class="wire-fact">
               <span class="wire-fact-k">100k Spray &amp; Flood Mode</span>
-              <span class="wire-fact-v">87 µs <small>armed @ #128 · 4,096 O(1) cap</small></span>
+              <span class="wire-fact-v">338.8k ops/s <small>22.8&times; faster · armed @ #128 · 4,096 cap</small></span>
             </div>
             <div class="wire-fact">
               <span class="wire-fact-k">iOS Mobile Heap Budget</span>
-              <span class="wire-fact-v">39.02 KiB <small>peak &rarr; 23.34 KiB shed (&lt; 128 KiB)</small></span>
+              <span class="wire-fact-v">39.22 KiB <small>peak &rarr; 24.42 KiB shed (&lt; 128 KiB)</small></span>
             </div>
           </div>
         </div>
@@ -814,9 +814,9 @@
             <div class="rigor-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"></path><path d="M2 17l10 5 10-5"></path><path d="M2 12l10 5 10-5"></path></svg>
             </div>
-            <h3>Namespaces, Docker &amp; Load Verification</h3>
+            <h3>Namespaces, Docker, Fuzzing &amp; Security Audit</h3>
             <p>
-              Unprivileged Linux network namespaces (<code>hopak-host/netns-test.sh</code> 41/41, <code>m1-netns.sh</code>), rootless Docker attack labs (<code>tests/docker/defense.sh</code> 19/19, <code>quic-s9.sh</code>), <code>spikes/s8-defense-load</code>, and 10,000-seed <code>hopak-sim</code> verify real kernel WireGuard, nftables, QUIC, and flood defense.
+              Principal security review (<a href="https://github.com/digitwolf/hopak/blob/master/review/README.md" target="_blank" rel="noopener noreferrer">56 findings remediated</a>), <code>gate.sh --workspace --msrv --miri</code> (16/16), 19 libFuzzer targets (~14.95M execs, 0 crashes), <code>hopak-host/netns-test.sh</code> (43/43), Docker labs (<code>defense.sh</code> 19/19, <code>perf.sh</code>), and 10,000-seed <code>hopak-sim</code>.
             </p>
           </article>
         </div>
@@ -827,7 +827,7 @@
     <section class="section section-alt" id="roadmap">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">Project Status · Snapshot 2026-12-05</span>
+          <span class="section-kicker">Project Status · Snapshot 2026-12-06</span>
           <h2>Transparent milestones &amp; verification spikes.</h2>
           <p class="section-sub">
             Tracked directly in <code>tools/status.toml</code>. Unproven assumptions are explicitly flagged as spikes <code>S1–S10</code> with pass criteria before shipping.
@@ -889,7 +889,7 @@
                   <strong>Hardening &amp; operations</strong>
                   <span class="status-pill status-progress">In Progress</span>
                 </div>
-                <p>Adaptive UDP port defense firewall (§5.9, <a href="./defense-report.html">defense report</a>), coordinator backup/restore, bounded audit, Prometheus metrics, witness freshness, secret &amp; firewall hardening built. Open: fuzz runs &amp; real-hardware soak drill.</p>
+                <p>Principal security review &amp; 56-finding remediation (<a href="https://github.com/digitwolf/hopak/blob/master/review/README.md" target="_blank" rel="noopener noreferrer">review</a>), post-security dataplane optimization (<a href="./perf-report.html">perf report</a>), adaptive UDP port defense firewall (§5.9, <a href="./defense-report.html">defense report</a>), 19/19 libFuzzer targets, coordinator backup/restore, bounded audit, Prometheus metrics, and witness freshness built. Open: real-hardware soak drill.</p>
               </li>
             </ol>
           </div>
@@ -1013,6 +1013,7 @@
           <li><a href="https://github.com/digitwolf/hopak/blob/master/designs/udp-port-defense-firewall.md" target="_blank" rel="noopener noreferrer">designs/udp-port-defense-firewall.md</a></li>
           <li><a href="./defense-report.html">UDP Defense Benchmark Report</a></li>
           <li><a href="./perf-report.html">Performance &amp; Flamegraph Report</a></li>
+          <li><a href="https://github.com/digitwolf/hopak/blob/master/review/README.md" target="_blank" rel="noopener noreferrer">Principal Security Review (56 Findings)</a></li>
           <li><a href="https://github.com/digitwolf/hopak/blob/master/spikes/s7-quinn-vs-wg/RESULTS.md" target="_blank" rel="noopener noreferrer">Spike S7 Benchmark Results</a></li>
         </ul>
       </div>

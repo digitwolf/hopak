@@ -1,7 +1,7 @@
 # Hand-kept project status for tools/dashboard.py. Everything else on the dashboard is read from the repository.
 # Status values: done, in_progress, not_started, blocked, waiting_owner.
 
-updated = "2026-12-05"
+updated = "2026-12-06"
 
 [[milestone]]
 id = "M0"
@@ -43,7 +43,7 @@ id = "M5"
 title = "Hardening and operations"
 weeks = "22-23"
 status = "in_progress"
-note = "Built: adaptive UDP port defense firewall across Rings 0–3 (`hopak-core::defense`, `hopak-host` raw hooks/netlink/NFLOG, `hopak-quinn` FastDropCache, `hopak-engine` mobile ShedMemory, `hopakd` runtime, `hopak defense` CLI; verified in `netns-test.sh` 41/41, `tests/docker/defense.sh` 19/19, and `spikes/s8-defense-load`, see `docs/defense-report.html`), hopak-coord backup/restore + bounded deduplicated audit (#28) + Prometheus metrics (#80), hopakd core-dump disable (#50) + zeroized local frame decoder (#34) + gateway teardown (#55) + listener re-handover (#78) + witness freshness, hopak-kernel zero-secret dump parser (#39), hopak-host exit/LAN firewall hardening (#82, #83), and hopak admin backup/restore/log/authority/node set/bugreport + pre-sign policy safety (#11). Open: fuzz runs (ISSUES #4) and real-hardware soak/drill."
+note = "Built: full-repository principal security review & 56-finding remediation (review/README.md: 9 Critical, 22 High, 19 Medium, 6 Low fixed across CRYPTO/CORE/WEB/HOST/KERN/UPD/ENGINE/IOS/CI/DEPLOY), post-security dataplane optimization (AES-256-GCM-SIV NMR outer stealth, QUIC SPKI pinning, lock-free RX mux, periodic tcp_fallback UDP confirmation, -53.6% S9 peak heap, 22.8x faster Ring-1 UdpDefense; see docs/perf-report.html), adaptive UDP port defense firewall across Rings 0–3 (verified in netns-test.sh 43/43, tests/docker/defense.sh, and spikes/s8-defense-load; see docs/defense-report.html), hopak-coord backup/restore + bounded deduplicated audit (#28) + Prometheus metrics (#80), hopakd core-dump disable (#50) + zeroized local frame decoder (#34) + gateway teardown (#55) + listener re-handover (#78) + witness freshness, hopak-kernel zero-secret dump parser (#39), hopak-host exit/LAN firewall hardening (#82, #83), hopak admin backup/restore/log/authority/node set/bugreport + pre-sign policy safety (#11), and all 19 libFuzzer targets across 7 fuzz packages passing (ISSUES #4 closed; 16/16 gate.sh --workspace --msrv --miri passing). Open: real-hardware soak/drill."
 
 [[spike]]
 id = "S1"
@@ -158,35 +158,40 @@ what = "M3/M4/M5 core completion: hopak-engine + hopak-ffi (Miri clean), hopak-h
 status = "done"
 
 [[work]]
-what = "Adaptive UDP port defense firewall (DESIGN.md §5.9, designs/udp-port-defense-firewall.md): Ring-1 UdpDefense, Ring-2 raw_prerouting/raw_output + BanHandle + NflogReader + FastDropCache + mobile ShedMemory, hopakd runtime & hopak defense CLI; verified in hopak-host netns (41/41), Docker attack lab (tests/docker/defense.sh, 19/19), and spikes/s8-defense-load (58.05 Mpps FastDropCache, 39.02 KiB mobile peak) — report at docs/defense-report.html"
+what = "Adaptive UDP port defense firewall (DESIGN.md §5.9, designs/udp-port-defense-firewall.md): Ring-1 UdpDefense, Ring-2 raw_prerouting/raw_output + BanHandle + NflogReader + FastDropCache + mobile ShedMemory, hopakd runtime & hopak defense CLI; verified in hopak-host netns (43/43), Docker attack lab (tests/docker/defense.sh), and spikes/s8-defense-load (338.8k ops/s spray, 52.37 Mpps FastDropCache, 39.22 KiB mobile peak) — report at docs/defense-report.html"
+status = "done"
+
+[[work]]
+what = "Principal security engineering review & 56-finding remediation (review/README.md): all 9 Critical, 22 High, 19 Medium, and 6 Low findings resolved across CRYPTO-01..15, CORE-01..13, WEB-01..06, HOST-01..04, KERN-01, UPD-01..04, ENGINE-01..04, IOS-01..02, CI-01..04, and DEPLOY-01..03 with 16/16 gate.sh --workspace --msrv --miri passing"
+status = "done"
+
+[[work]]
+what = "Post-security dataplane optimization & profiling (0502a45 / 6b43ca9): full-payload RFC 8452 AES-256-GCM-SIV NMR outer stealth MAC, QUIC SPKI pinning, lock-free RX mux, periodic tcp_fallback=auto UDP confirmation, verified RFC 1071 TCP/IPv4 GRO, -53.6% S9 peak heap (6.17 -> 2.86 MiB), and 22.8x faster Ring-1 UdpDefense (338.8k ops/s) — report at docs/perf-report.html"
 status = "done"
 
 [[decision]]
-question = "Confirm the 23-week schedule (first draft said 18; estimate 20 to 26)."
+question = "Keep the disk passphrase at boot (hub does not come back unattended, §10.2) or use TPM unlock?"
 
 [[decision]]
-question = "Keep the disk passphrase at boot (hub does not come back unattended) or use TPM unlock?"
+question = "Decide whether hopak-quinn (CNSA 2.0 QUIC) replaces kernel WireGuard on hpk0 and which §10.4 post-quantum branch is adopted, once iOS spike S10 reports (S7–S9 passed)."
 
 [[decision]]
-question = "Install nightly and cargo-fuzz so the fuzz targets and Miri can run (ISSUES #4)?"
+question = "Remove unused spokes (hopak admin device ls, then device rm), and rotate the name.com API token that went through the chat."
 
 [[decision]]
-question = "Remove spokes the phone no longer uses (hopak admin spoke ls, then spoke rm), and rotate the name.com API token that went through the chat."
+question = "Plug the iPhone in again to install the redesigned app and run on-device spikes S6 and S10 (Personal Hotspot off, or NetworkManager told to ignore the iPhone's USB network)."
 
 [[decision]]
-question = "Plug the iPhone in again to install the redesigned app (Personal Hotspot off, or NetworkManager told to ignore the iPhone's USB network)."
-
-[[decision]]
-question = "Review the detail decisions agents made (DESIGN.md decision-log rows 32 onward)."
+question = "Review the agent-made detail decisions in DESIGN.md section 18 (rows 32–170, including earlier M1–M3 choices and post-M1 additions in rows 164–170)."
 
 [[not_verified]]
 item = "M1 criteria 2 (reboot with disk unlock) and 5 (cutover from the interim star) have not been run on the hub."
 
 [[not_verified]]
-item = "No fuzz target run yet (cargo-fuzz not installed); Miri is installed and passes on hopak-host and hopak-ffi (-Zmiri-tree-borrows -Zmiri-strict-provenance)."
+item = "Only initial 10 s/target libFuzzer runs (~14.95M total executions across all 19 targets, 0 crashes) have completed; long continuous fuzzing soaks remain."
 
 [[not_verified]]
-item = "Cryptographic code has had no external review."
+item = "Cryptographic code has completed an internal principal security review (review/README.md, 56 findings remediated) but has not yet had an independent third-party external audit."
 
 [[not_verified]]
 item = "On the iPhone only the spike extension has run (no engine, no traffic); everything of S6 (first unlock, on-demand restart, sleep, path changes, jetsam) is unmeasured."

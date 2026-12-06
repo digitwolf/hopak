@@ -518,7 +518,6 @@
         <a href="#traps">Security Traps</a>
         <a href="#matrix">Verification Matrix</a>
         <a href="#memory">Memory Budget</a>
-        <a href="./perf-report.html">Perf Report</a>
       </nav>
       <div class="header-actions">
         <a class="btn-back" href="index.html">&larr; Back to Hopak</a>
@@ -539,13 +538,13 @@
     <section class="hero" id="overview">
       <div class="hero-backdrop" aria-hidden="true"></div>
       <div class="container hero-content">
-        <div class="verdict-pill verdict-pass">ALL 4 LAYERS VERIFIED · 78/78 CHECKS PASSED</div>
+        <div class="verdict-pill verdict-pass">ALL 4 LAYERS VERIFIED · 83/83 CHECKS PASSED</div>
         <h1>Adaptive UDP Port Defense <span class="accent-text">Verification Report</span></h1>
         <p class="hero-lead">
           Pre-conntrack Linux <code>raw</code> filtering (priority <code>-300</code>), cryptographic
           <code>hopak-quinn</code> telemetry + pre-GMAC <code>FastDropCache</code>, sans-IO Ring-1
           <code>UdpDefense</code> state machine, and mobile <code>ShedMemory</code> footprint proofs
-          (<code>designs/udp-port-defense-firewall.md</code>). Generated 2026-12-05 08:44 UTC.
+          (<code>designs/udp-port-defense-firewall.md</code>). Generated 2026-12-06 09:23 UTC.
         </p>
 
         <div class="layer-strip">
@@ -558,23 +557,23 @@
         <div class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-label">FastDropCache Pre-GMAC</div>
-            <div class="kpi-value">58.05 <span style="font-size:0.9rem;color:var(--text-secondary)">Mpps</span></div>
-            <div class="kpi-sub">IPv4 /32 drop · 17.23 ns/pkt at 1,024 bans</div>
+            <div class="kpi-value">52.37 <span style="font-size:0.9rem;color:var(--text-secondary)">Mpps</span></div>
+            <div class="kpi-sub">IPv4 /32 drop · 19.10 ns/pkt at 1,024 bans</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Flood Mode Arm Latency</div>
-            <div class="kpi-value">87 <span style="font-size:0.9rem;color:var(--text-secondary)">&micro;s</span></div>
-            <div class="kpi-sub">Ring-1 spray · 14,852 steps/s (full)</div>
+            <div class="kpi-value">100 <span style="font-size:0.9rem;color:var(--text-secondary)">&micro;s</span></div>
+            <div class="kpi-sub">Ring-1 spray · 338,818 steps/s (full)</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">CNSA 2.0 Under Flood</div>
-            <div class="kpi-value">969.2 <span style="font-size:0.9rem;color:var(--text-secondary)">Mbps</span></div>
-            <div class="kpi-sub">4/4 banned in 1 ms · 2,211,161 drops</div>
+            <div class="kpi-value">1,874.4 <span style="font-size:0.9rem;color:var(--text-secondary)">Mbps</span></div>
+            <div class="kpi-sub">4/4 banned in 1 ms · 159,444 drops</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Mobile ShedMemory</div>
-            <div class="kpi-value">23.34 <span style="font-size:0.9rem;color:var(--text-secondary)">KiB</span></div>
-            <div class="kpi-sub">Flood 36.14 KiB &rarr; shed (gate &lt; 128 KiB)</div>
+            <div class="kpi-value">24.42 <span style="font-size:0.9rem;color:var(--text-secondary)">KiB</span></div>
+            <div class="kpi-sub">Flood 35.60 KiB &rarr; shed (gate &lt; 128 KiB)</div>
           </div>
         </div>
       </div>
@@ -609,12 +608,12 @@
             <p>Deterministic RFC 2544 (<code>198.18.0.0/15</code>) + RFC 3849 (<code>2001:db8::/32</code>) random-source flood with hard 4,096 caps.</p>
             <ul class="spec-list">
               <li><span class="spec-k">Distinct sources sprayed</span><span class="spec-v">100,000</span></li>
-              <li><span class="spec-k">Sustained step throughput</span><span class="spec-v">14,852 ops/s</span></li>
-              <li><span class="spec-k">Step latency (p50 / p95 / p99)</span><span class="spec-v">69,637 / 73,838 / 86,306 ns</span></li>
+              <li><span class="spec-k">Sustained step throughput</span><span class="spec-v">338,818 ops/s</span></li>
+              <li><span class="spec-k">Step latency (p50 / p95 / p99)</span><span class="spec-v">2,927 / 3,177 / 4,752 ns</span></li>
               <li><span class="spec-k">Peak tracked / active bans</span><span class="spec-v">4,096 / 0 (cap 4,096)</span></li>
-              <li><span class="spec-k">Flood Mode arm &rarr; clean disarm</span><span class="spec-v">#128 (87 &micro;s) &rarr; True</span></li>
+              <li><span class="spec-k">Flood Mode arm &rarr; clean disarm</span><span class="spec-v">#128 (100 &micro;s) &rarr; True</span></li>
               <li><span class="spec-k">IPv6 /64 escalation + peer exempt</span><span class="spec-v">True</span></li>
-              <li><span class="spec-k">Heap delta / peak (zero OOM)</span><span class="spec-v">348.41 / 404.84 KiB</span></li>
+              <li><span class="spec-k">Heap delta / peak (zero OOM)</span><span class="spec-v">338.41 / 393.60 KiB</span></li>
             </ul>
           </div>
         </div>
@@ -639,19 +638,19 @@
               <tbody>
                 <tr>
                   <td><strong>Baseline</strong> (zero attack)</td>
-                  <td class="num">1,934.7 Mbps</td>
-                  <td class="num">188.9 kpps</td>
-                  <td class="num">35 / 317 &micro;s</td>
+                  <td class="num">1,520.9 Mbps</td>
+                  <td class="num">148.5 kpps</td>
+                  <td class="num">40 / 421 &micro;s</td>
                   <td class="num">6,000 / 6,000</td>
                   <td>Clean CNSA 2.0 tunnel</td>
                 </tr>
                 <tr>
                   <td><strong>Under 4-Socket Flood</strong> (defense active)</td>
-                  <td class="num">969.2 Mbps (50.1%)</td>
-                  <td class="num">94.6 kpps</td>
-                  <td class="num">1,553 / 1,671 &micro;s</td>
+                  <td class="num">1,874.4 Mbps (123.2%)</td>
+                  <td class="num">183.1 kpps</td>
+                  <td class="num">101 / 381 &micro;s</td>
                   <td class="num">6,000 / 6,000</td>
-                  <td>4/4 banned in 1 ms · 2,211,161 pre-GMAC drops</td>
+                  <td>4/4 banned in 1 ms · 159,444 pre-GMAC drops</td>
                 </tr>
               </tbody>
             </table>
@@ -677,17 +676,17 @@
               <tbody>
                 <tr>
                   <td><strong>UDP 51821</strong> · Kernel WireGuard</td>
-                  <td class="num">2,645.3 Mbps</td>
-                  <td class="num">2,484.7 Mbps</td>
-                  <td class="num">0.69 / 0.61 ms</td>
+                  <td class="num">2,392.5 Mbps</td>
+                  <td class="num">2,414.0 Mbps</td>
+                  <td class="num">0.47 / 0.33 ms</td>
                   <td class="num">+23,987 pkts</td>
                 </tr>
                 <tr>
                   <td><strong>UDP 51822</strong> · PQC QUIC CNSA 2.0</td>
-                  <td class="num">2,188.0 Mbps</td>
-                  <td class="num">2,175.1 Mbps</td>
-                  <td class="num">0.46 / 0.30 ms</td>
-                  <td class="num">+12,266 pkts</td>
+                  <td class="num">2,404.2 Mbps</td>
+                  <td class="num">2,328.2 Mbps</td>
+                  <td class="num">0.55 / 0.27 ms</td>
+                  <td class="num">+12,623 pkts</td>
                 </tr>
               </tbody>
             </table>
@@ -713,10 +712,10 @@
             </div>
             <p>An attacker forging an authenticated peer's source IP must never trigger a hard ban or drop the live tunnel.</p>
             <ul class="spec-list">
-              <li><span class="spec-k">Spoofed UDP packets blasted</span><span class="spec-v">84,192</span></li>
-              <li><span class="spec-k">Known-peer reject batches ignored</span><span class="spec-v">25,665</span></li>
+              <li><span class="spec-k">Spoofed UDP packets blasted</span><span class="spec-v">47,456</span></li>
+              <li><span class="spec-k">Known-peer reject batches ignored</span><span class="spec-v">38,370</span></li>
               <li><span class="spec-k">Bans installed on peer IP</span><span class="spec-v">0 (zero self-DoS)</span></li>
-              <li><span class="spec-k">Live peer probes delivered</span><span class="spec-v">200 / 200 (p50 29 &micro;s)</span></li>
+              <li><span class="spec-k">Live peer probes delivered</span><span class="spec-v">200 / 200 (p50 28 &micro;s)</span></li>
             </ul>
           </div>
 
@@ -727,7 +726,7 @@
             </div>
             <p>Two-tier <code>@known_peer_ep_*</code> exact bypass + <code>@known_peer_*</code> per-port soft cap isolates hostile CGNAT neighbors without locking out the owner.</p>
             <ul class="spec-list">
-              <li><span class="spec-k">Docker CGNAT neighbor soft-drops</span><span class="spec-v">509 pkts</span></li>
+              <li><span class="spec-k">Docker CGNAT neighbor soft-drops</span><span class="spec-v">511 pkts</span></li>
               <li><span class="spec-k">Co-resident peer ping loss</span><span class="spec-v">0.0%</span></li>
               <li><span class="spec-k">Peer IP hard-banned</span><span class="spec-v">False</span></li>
             </ul>
@@ -742,7 +741,7 @@
             <ul class="spec-list">
               <li><span class="spec-k">Ring-1 peak tracked / cap</span><span class="spec-v">4,096 / 4,096</span></li>
               <li><span class="spec-k">Flood Mode arm &amp; clean disarm</span><span class="spec-v">True</span></li>
-              <li><span class="spec-k">Docker spray flood-drops</span><span class="spec-v">109,740 pkts (240 sources)</span></li>
+              <li><span class="spec-k">Docker spray flood-drops</span><span class="spec-v">111,660 pkts (240 sources)</span></li>
             </ul>
           </div>
 
@@ -773,8 +772,8 @@
         <div class="card">
           <div class="card-head">
             <div class="chip-group">
-              <button type="button" class="chip is-active" data-matrix-filter="all">All (78)</button>
-              <button type="button" class="chip" data-matrix-filter="pass">Passed (78)</button>
+              <button type="button" class="chip is-active" data-matrix-filter="all">All (83)</button>
+              <button type="button" class="chip" data-matrix-filter="pass">Passed (83)</button>
               <button type="button" class="chip" data-matrix-filter="fail">Failed (0)</button>
               <button type="button" class="chip" data-matrix-filter="skip">Skipped (0)</button>
             </div>
@@ -790,11 +789,11 @@
                 </tr>
               </thead>
               <tbody>
-                <tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>core_random_ip_spray</code></td><td><span class="badge badge-emerald">PASS</span></td><td>100,000 sources @ 14,852 ops/s · peak tracked 4096/4096 · Flood armed @ #128 (87 µs)</td></tr>
-<tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>fast_drop_cache</code></td><td><span class="badge badge-emerald">PASS</span></td><td>1024 entries · peak 58.05 Mpps (17.23 ns/pkt on banned_v4_32)</td></tr>
-<tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>quinn_cnsa_live_flood</code></td><td><span class="badge badge-emerald">PASS</span></td><td>4/4 attackers banned in 1 ms · 2,211,161 pre-GMAC drops · peer 969.2 Mbps</td></tr>
-<tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>spoof_peer_ip_resilience</code></td><td><span class="badge badge-emerald">PASS</span></td><td>84,192 spoofed pkts · 0 bans · 200/200 peer probes (p50 29 µs)</td></tr>
-<tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>mobile_shed_memory_budget</code></td><td><span class="badge badge-emerald">PASS</span></td><td>flood 36.14 KiB -&gt; post-shed 23.34 KiB (gate &lt; 128 KiB) · tracked 256 -&gt; 64</td></tr>
+                <tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>core_random_ip_spray</code></td><td><span class="badge badge-emerald">PASS</span></td><td>100,000 sources @ 338,818 ops/s · peak tracked 4096/4096 · Flood armed @ #128 (100 µs)</td></tr>
+<tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>fast_drop_cache</code></td><td><span class="badge badge-emerald">PASS</span></td><td>1024 entries · peak 52.37 Mpps (19.10 ns/pkt on banned_v4_32)</td></tr>
+<tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>quinn_cnsa_live_flood</code></td><td><span class="badge badge-emerald">PASS</span></td><td>4/4 attackers banned in 1 ms · 159,444 pre-GMAC drops · peer 1,874.4 Mbps</td></tr>
+<tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>spoof_peer_ip_resilience</code></td><td><span class="badge badge-emerald">PASS</span></td><td>47,456 spoofed pkts · 0 bans · 200/200 peer probes (p50 28 µs)</td></tr>
+<tr data-status="pass" data-layer="Load (S8)"><td><span class="mono-pill">Load (S8)</span></td><td><code>mobile_shed_memory_budget</code></td><td><span class="badge badge-emerald">PASS</span></td><td>flood 35.60 KiB -&gt; post-shed 24.42 KiB (gate &lt; 128 KiB) · tracked 256 -&gt; 64</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>a_changed_mesh_mtu_replaces_the_app_routes_in_place</code></td><td><span class="badge badge-emerald">PASS</span></td><td>a_changed_mesh_mtu_replaces_the_app_routes_in_place</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>a_failed_join_leaves_nothing_of_the_agents_and_a_later_apply_writes_its_table</code></td><td><span class="badge badge-emerald">PASS</span></td><td>a_failed_join_leaves_nothing_of_the_agents_and_a_later_apply_writes_its_table</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>a_flush_is_seen_before_a_missing_interface_or_a_new_text_stops_the_apply</code></td><td><span class="badge badge-emerald">PASS</span></td><td>a_flush_is_seen_before_a_missing_interface_or_a_new_text_stops_the_apply</td></tr>
@@ -816,9 +815,11 @@
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>defense_reload_preserves_dynamic_sets_and_off_tears_down_cleanly</code></td><td><span class="badge badge-emerald">PASS</span></td><td>defense_reload_preserves_dynamic_sets_and_off_tears_down_cleanly</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>defense_ruleset_loads_ban_handle_concat_keys_and_counter_getobj</code></td><td><span class="badge badge-emerald">PASS</span></td><td>defense_ruleset_loads_ban_handle_concat_keys_and_counter_getobj</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>defense_wg_garbage_auto_bans_and_nflog_reader_delivers_event</code></td><td><span class="badge badge-emerald">PASS</span></td><td>defense_wg_garbage_auto_bans_and_nflog_reader_delivers_event</td></tr>
+<tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>edge_shield_table_dynamic_sets_counters_and_policy_routes_work_in_kernel</code></td><td><span class="badge badge-emerald">PASS</span></td><td>edge_shield_table_dynamic_sets_counters_and_policy_routes_work_in_kernel</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>exit_spoke_cannot_reach_hub_connected_public_prefix_or_router_public_ip</code></td><td><span class="badge badge-emerald">PASS</span></td><td>exit_spoke_cannot_reach_hub_connected_public_prefix_or_router_public_ip</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>forwarding_gateway_without_exit_drops_mesh_source_spoofing_from_lan</code></td><td><span class="badge badge-emerald">PASS</span></td><td>forwarding_gateway_without_exit_drops_mesh_source_spoofing_from_lan</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>link_monitor_yields_deduplicated_local_net_and_ignores_hopak_and_own_routes</code></td><td><span class="badge badge-emerald">PASS</span></td><td>link_monitor_yields_deduplicated_local_net_and_ignores_hopak_and_own_routes</td></tr>
+<tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>linux_tun_vnet_hdr_offload_and_multi_queue</code></td><td><span class="badge badge-emerald">PASS</span></td><td>linux_tun_vnet_hdr_offload_and_multi_queue</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>nft_accepts_the_bootstrap_text_and_reads_it_back_rule_for_rule</code></td><td><span class="badge badge-emerald">PASS</span></td><td>nft_accepts_the_bootstrap_text_and_reads_it_back_rule_for_rule</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>nft_accepts_the_text_of_every_fixture_netmap</code></td><td><span class="badge badge-emerald">PASS</span></td><td>nft_accepts_the_text_of_every_fixture_netmap</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>no_uplink_flag_is_written_on_a_kernel_that_refuses_the_gateways_flags</code></td><td><span class="badge badge-emerald">PASS</span></td><td>no_uplink_flag_is_written_on_a_kernel_that_refuses_the_gateways_flags</td></tr>
@@ -836,16 +837,16 @@
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>while_the_uplinks_are_not_known_an_owned_flag_stays_under_its_exit_table</code></td><td><span class="badge badge-emerald">PASS</span></td><td>while_the_uplinks_are_not_known_an_owned_flag_stays_under_its_exit_table</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>withdrawing_without_the_devices_takes_away_the_routes_and_the_table</code></td><td><span class="badge badge-emerald">PASS</span></td><td>withdrawing_without_the_devices_takes_away_the_routes_and_the_table</td></tr>
 <tr data-status="pass" data-layer="Kernel (netns)"><td><span class="mono-pill">Kernel (netns)</span></td><td><code>without_the_interfaces_or_a_table_an_owned_uplink_flag_goes_off</code></td><td><span class="badge badge-emerald">PASS</span></td><td>without_the_interfaces_or_a_table_an_owned_uplink_flag_goes_off</td></tr>
-<tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>setup-wg</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hub (100.78.124.1 / fd98:7333:b194::1) and box2 connected over Kernel WireGuard (UDP 51821)</td></tr>
+<tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>setup-wg</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hub (100.66.252.1 / fd0c:6c90:64f8::1) and box2 connected over Kernel WireGuard (UDP 51821)</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>s1-wg-autoban</code></td><td><span class="badge badge-emerald">PASS</span></td><td>phone (192.0.2.30) auto-banned in kernel @udp_ban_v4 on UDP 51821</td></tr>
-<tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>s1-wg-resilience</code></td><td><span class="badge badge-emerald">PASS</span></td><td>kernel defense_ban_drop_v4 +23987 pkts while box2 WG stayed healthy (2484.7 vs 2645.3 Mbps)</td></tr>
+<tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>s1-wg-resilience</code></td><td><span class="badge badge-emerald">PASS</span></td><td>kernel defense_ban_drop_v4 +23987 pkts while box2 WG stayed healthy (2414.0 vs 2392.5 Mbps)</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>setup-quic</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hub and box2 connected over PQC QUIC CNSA 2.0 (UDP 51822)</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>s1-quic-autoban</code></td><td><span class="badge badge-emerald">PASS</span></td><td>phone (192.0.2.30) auto-banned in kernel @udp_ban_v4 on PQC QUIC 51822</td></tr>
-<tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>s1-quic-resilience</code></td><td><span class="badge badge-emerald">PASS</span></td><td>PQC QUIC flood dropped in kernel (+12266 pkts) while box2 stayed healthy (2175.1 vs 2188.0 Mbps)</td></tr>
-<tr data-status="pass" data-layer="Docker E2E (S2)"><td><span class="mono-pill">Docker E2E (S2)</span></td><td><code>s2-cgnat-spoof</code></td><td><span class="badge badge-emerald">PASS</span></td><td>spoofed/CGNAT flood from 192.0.2.20:55001 never banned box2 (0% ping loss, soft_drop +509)</td></tr>
+<tr data-status="pass" data-layer="Docker E2E (S1)"><td><span class="mono-pill">Docker E2E (S1)</span></td><td><code>s1-quic-resilience</code></td><td><span class="badge badge-emerald">PASS</span></td><td>PQC QUIC flood dropped in kernel (+12623 pkts) while box2 stayed healthy (2328.2 vs 2404.2 Mbps)</td></tr>
+<tr data-status="pass" data-layer="Docker E2E (S2)"><td><span class="mono-pill">Docker E2E (S2)</span></td><td><code>s2-cgnat-spoof</code></td><td><span class="badge badge-emerald">PASS</span></td><td>spoofed/CGNAT flood from 192.0.2.20:55001 never banned box2 (0% ping loss, soft_drop +511)</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S3)"><td><span class="mono-pill">Docker E2E (S3)</span></td><td><code>s3-flood-arm</code></td><td><span class="badge badge-emerald">PASS</span></td><td>random-source RFC 5737 spray armed Flood Mode on UDP 51822 (@flood_ports)</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S3)"><td><span class="mono-pill">Docker E2E (S3)</span></td><td><code>s3-flood-peer-alive</code></td><td><span class="badge badge-emerald">PASS</span></td><td>box2 tunnel stayed reachable with 0 drops while Flood Mode was armed</td></tr>
-<tr data-status="pass" data-layer="Docker E2E (S3)"><td><span class="mono-pill">Docker E2E (S3)</span></td><td><code>s3-flood-disarm</code></td><td><span class="badge badge-emerald">PASS</span></td><td>Flood Mode on UDP 51822 disarmed cleanly after flood stopped (flood_drop +109740 pkts)</td></tr>
+<tr data-status="pass" data-layer="Docker E2E (S3)"><td><span class="mono-pill">Docker E2E (S3)</span></td><td><code>s3-flood-disarm</code></td><td><span class="badge badge-emerald">PASS</span></td><td>Flood Mode on UDP 51822 disarmed cleanly after flood stopped (flood_drop +111660 pkts)</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S4)"><td><span class="mono-pill">Docker E2E (S4)</span></td><td><code>s4-cli-status</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hopak defense status reported enforce mode</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S4)"><td><span class="mono-pill">Docker E2E (S4)</span></td><td><code>s4-cli-ban-bans</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hopak defense ban 203.0.113.99 --ttl installed ban in userspace + kernel @udp_ban_v4</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S4)"><td><span class="mono-pill">Docker E2E (S4)</span></td><td><code>s4-cli-ban-refuses-peer</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hopak defense ban refused active known peer IP 192.0.2.20</td></tr>
@@ -855,19 +856,22 @@
 <tr data-status="pass" data-layer="Docker E2E (S4)"><td><span class="mono-pill">Docker E2E (S4)</span></td><td><code>s4-cli-unban</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hopak defense unban 203.0.113.99 cleared userspace + kernel @udp_ban_v4</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S5)"><td><span class="mono-pill">Docker E2E (S5)</span></td><td><code>s5-reload-preserves-bans</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hopak admin device add/rm nft reloads preserved @udp_ban_v4 (203.0.113.77) and live tunnel</td></tr>
 <tr data-status="pass" data-layer="Docker E2E (S5)"><td><span class="mono-pill">Docker E2E (S5)</span></td><td><code>no-daemon-panics</code></td><td><span class="badge badge-emerald">PASS</span></td><td>zero daemon panics across hub and box2</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>check-targets</code></td><td><span class="badge badge-emerald">PASS</span></td><td>check-targets.py: all declared Cargo targets have sources</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>check-layers</code></td><td><span class="badge badge-emerald">PASS</span></td><td>check-layers.py: 4-ring sans-IO crate boundaries verified (Rings 0–3)</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>rustfmt</code></td><td><span class="badge badge-emerald">PASS</span></td><td>cargo fmt --check: workspace + ios/spoke-engine clean</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>clippy-workspace</code></td><td><span class="badge badge-emerald">PASS</span></td><td>cargo clippy --workspace --all-targets -- -D warnings + ios/spoke-engine clean</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>tests-workspace</code></td><td><span class="badge badge-emerald">PASS</span></td><td>workspace unit/integration tests + doctests + hopak-host lib (68/68) passed</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>rustdoc-workspace</code></td><td><span class="badge badge-emerald">PASS</span></td><td>RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps passed</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>cargo-deny</code></td><td><span class="badge badge-emerald">PASS</span></td><td>cargo deny check: advisories ok, bans ok, licenses ok, sources ok</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>msrv-1.95</code></td><td><span class="badge badge-emerald">PASS</span></td><td>cargo +1.95 check --workspace --all-targets passed</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>hopakd-feature-matrix</code></td><td><span class="badge badge-emerald">PASS</span></td><td>hopakd backend-kernel &amp; backend-quinn single-backend clippy -D warnings + MSRV 1.95 check passed</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>ios-spoke-engine-matrix</code></td><td><span class="badge badge-emerald">PASS</span></td><td>ios/spoke-engine tests: default (56), backend-gotatun (51), backend-quinn (48) — 155/155 passed</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>miri-hopak-ffi</code></td><td><span class="badge badge-emerald">PASS</span></td><td>cargo +nightly miri test -p hopak-ffi (-Zmiri-tree-borrows -Zmiri-strict-provenance): 6/6 passed (118s)</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>netns-hopak-kernel</code></td><td><span class="badge badge-emerald">PASS</span></td><td>crates/hopak-kernel/tests/run-netns.sh: 13/13 real-kernel WireGuard netns tests passed (23.0s)</td></tr>
-<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>netns-m1</code></td><td><span class="badge badge-emerald">PASS</span></td><td>tests/m1-netns.sh: 9/9 Milestone 1 real-kernel netns E2E checks passed (92s)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>declared targets have sources</code></td><td><span class="badge badge-emerald">PASS</span></td><td>declared targets have sources</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>crate rings</code></td><td><span class="badge badge-emerald">PASS</span></td><td>crate rings</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>rustfmt (workspace)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>rustfmt (workspace)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>clippy (workspace, all targets, -D warnings)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>clippy (workspace, all targets, -D warnings)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>tests (workspace)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>tests (workspace)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>doctests (workspace)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>doctests (workspace)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>rustdoc (workspace, -D warnings)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>rustdoc (workspace, -D warnings)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>rustfmt (ios/spoke-engine)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>rustfmt (ios/spoke-engine)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>clippy (ios/spoke-engine, all targets, -D warnings)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>clippy (ios/spoke-engine, all targets, -D warnings)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>tests (ios/spoke-engine)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>tests (ios/spoke-engine)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>cargo-deny (licences, advisories, bans, sources)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>cargo-deny (licences, advisories, bans, sources)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>cargo-deny (ios/spoke-engine)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>cargo-deny (ios/spoke-engine)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>C ABI header parity (hopak-ffi, ios/spoke-engine)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>C ABI header parity (hopak-ffi, ios/spoke-engine)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>MSRV 1.95 (cargo +1.95 check: workspace, all targets)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>MSRV 1.95 (cargo +1.95 check: workspace, all targets)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>miri (hopak-host)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>miri (hopak-host)</td></tr>
+<tr data-status="pass" data-layer="Workspace Gate"><td><span class="mono-pill">Workspace Gate</span></td><td><code>miri (hopak-ffi)</code></td><td><span class="badge badge-emerald">PASS</span></td><td>miri (hopak-ffi)</td></tr>
               </tbody>
             </table>
           </div>
@@ -900,16 +904,16 @@
               <div class="bar-row">
                 <div class="bar-meta">
                   <span class="bar-name">Under 10,000-IP Flood</span>
-                  <span class="bar-val">36.14 KiB <small>(peak 39.02 KiB)</small></span>
+                  <span class="bar-val">35.60 KiB <small>(peak 39.22 KiB)</small></span>
                 </div>
-                <div class="bar-track"><div class="bar-fill bar-amber" style="width: 28.2%"></div></div>
+                <div class="bar-track"><div class="bar-fill bar-amber" style="width: 27.8%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta">
                   <span class="bar-name">After <code>ShedMemory</code> (&lt; 8 MiB headroom)</span>
-                  <span class="bar-val">23.34 KiB</span>
+                  <span class="bar-val">24.42 KiB</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill bar-blue" style="width: 18.2%"></div></div>
+                <div class="bar-track"><div class="bar-fill bar-blue" style="width: 19.1%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-meta">
@@ -930,8 +934,8 @@
               <li><span class="spec-k">Tracked sources before shed (cap 256)</span><span class="spec-v">256</span></li>
               <li><span class="spec-k">Tracked sources after shed (cap 64)</span><span class="spec-v">64</span></li>
               <li><span class="spec-k">Active bans preserved across shed</span><span class="spec-v">32 &rarr; 32</span></li>
-              <li><span class="spec-k">Peak mobile heap delta</span><span class="spec-v">39.02 KiB</span></li>
-              <li><span class="spec-k">Benchmark process VmRSS</span><span class="spec-v">8,628 KiB</span></li>
+              <li><span class="spec-k">Peak mobile heap delta</span><span class="spec-v">39.22 KiB</span></li>
+              <li><span class="spec-k">Benchmark process VmRSS</span><span class="spec-v">9,352 KiB</span></li>
             </ul>
           </div>
         </div>
@@ -966,7 +970,7 @@
         });
       }
 
-      var fdData = {"mpps": [{"name": "Banned IPv4 /32 drop", "sub": "2,000,000 / 2,000,000 drops", "val": "58.05 Mpps", "note": "17.23 ns/pkt", "pct": 100.0, "cls": "bar-emerald"}, {"name": "Banned IPv6 /128 drop", "sub": "2,000,000 / 2,000,000 drops", "val": "43.30 Mpps", "note": "23.10 ns/pkt", "pct": 74.6, "cls": "bar-blue"}, {"name": "Banned IPv6 /64 IID-rotation drop", "sub": "2,000,000 / 2,000,000 drops", "val": "24.59 Mpps", "note": "40.67 ns/pkt", "pct": 42.4, "cls": "bar-violet"}, {"name": "Clean IPv4 pass-through", "sub": "0 / 2,000,000 drops", "val": "36.21 Mpps", "note": "27.62 ns/pkt", "pct": 62.4, "cls": "bar-amber"}, {"name": "Clean IPv6 pass-through", "sub": "0 / 2,000,000 drops", "val": "22.69 Mpps", "note": "44.07 ns/pkt", "pct": 39.1, "cls": "bar-gold"}], "ns": [{"name": "Banned IPv4 /32 drop", "sub": "2,000,000 / 2,000,000 drops", "val": "17.23 ns/pkt", "note": "58.05 Mpps", "pct": 39.1, "cls": "bar-emerald"}, {"name": "Banned IPv6 /128 drop", "sub": "2,000,000 / 2,000,000 drops", "val": "23.10 ns/pkt", "note": "43.30 Mpps", "pct": 52.4, "cls": "bar-blue"}, {"name": "Banned IPv6 /64 IID-rotation drop", "sub": "2,000,000 / 2,000,000 drops", "val": "40.67 ns/pkt", "note": "24.59 Mpps", "pct": 92.3, "cls": "bar-violet"}, {"name": "Clean IPv4 pass-through", "sub": "0 / 2,000,000 drops", "val": "27.62 ns/pkt", "note": "36.21 Mpps", "pct": 62.7, "cls": "bar-amber"}, {"name": "Clean IPv6 pass-through", "sub": "0 / 2,000,000 drops", "val": "44.07 ns/pkt", "note": "22.69 Mpps", "pct": 100.0, "cls": "bar-gold"}]};
+      var fdData = {"mpps": [{"name": "Banned IPv4 /32 drop", "sub": "2,000,000 / 2,000,000 drops", "val": "52.37 Mpps", "note": "19.10 ns/pkt", "pct": 100.0, "cls": "bar-emerald"}, {"name": "Banned IPv6 /128 drop", "sub": "2,000,000 / 2,000,000 drops", "val": "39.20 Mpps", "note": "25.51 ns/pkt", "pct": 74.9, "cls": "bar-blue"}, {"name": "Banned IPv6 /64 IID-rotation drop", "sub": "2,000,000 / 2,000,000 drops", "val": "20.57 Mpps", "note": "48.60 ns/pkt", "pct": 39.3, "cls": "bar-violet"}, {"name": "Clean IPv4 pass-through", "sub": "0 / 2,000,000 drops", "val": "35.68 Mpps", "note": "28.02 ns/pkt", "pct": 68.1, "cls": "bar-amber"}, {"name": "Clean IPv6 pass-through", "sub": "0 / 2,000,000 drops", "val": "20.70 Mpps", "note": "48.31 ns/pkt", "pct": 39.5, "cls": "bar-gold"}], "ns": [{"name": "Banned IPv4 /32 drop", "sub": "2,000,000 / 2,000,000 drops", "val": "19.10 ns/pkt", "note": "52.37 Mpps", "pct": 39.3, "cls": "bar-emerald"}, {"name": "Banned IPv6 /128 drop", "sub": "2,000,000 / 2,000,000 drops", "val": "25.51 ns/pkt", "note": "39.20 Mpps", "pct": 52.5, "cls": "bar-blue"}, {"name": "Banned IPv6 /64 IID-rotation drop", "sub": "2,000,000 / 2,000,000 drops", "val": "48.60 ns/pkt", "note": "20.57 Mpps", "pct": 100.0, "cls": "bar-violet"}, {"name": "Clean IPv4 pass-through", "sub": "0 / 2,000,000 drops", "val": "28.02 ns/pkt", "note": "35.68 Mpps", "pct": 57.7, "cls": "bar-amber"}, {"name": "Clean IPv6 pass-through", "sub": "0 / 2,000,000 drops", "val": "48.31 ns/pkt", "note": "20.70 Mpps", "pct": 99.4, "cls": "bar-gold"}]};
       var fdBars = document.getElementById('fd-bars');
       var fdBtns = document.querySelectorAll('[data-fd-metric]');
       function renderFd(metric) {
