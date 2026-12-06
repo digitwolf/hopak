@@ -190,13 +190,19 @@ jobs:
 
           dpkg-deb --root-owner-group --build "${PKG_ROOT}" "dist/hopak_${VERSION}_${ARCH}.deb"
 
-      - name: Upload target artifacts
+      - name: Upload target packages
         uses: actions/upload-artifact@v4
         with:
           name: hopak-dist-${{ matrix.target }}
-          path: |
-            dist/*
-            target/x86_64-unknown-linux-gnu/release/hopak
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Upload x86_64 hopak CLI for manifest signing
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hopak-signer-x86_64
+          path: target/x86_64-unknown-linux-gnu/release/hopak
           if-no-files-found: error
 
   sign-and-publish:
@@ -220,8 +226,8 @@ jobs:
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           mkdir -p release-assets
-          cp artifacts/hopak-dist-*/dist/* release-assets/
-          HOPAK_BIN="artifacts/hopak-dist-x86_64-unknown-linux-gnu/target/x86_64-unknown-linux-gnu/release/hopak"
+          cp artifacts/hopak-dist-*/* release-assets/
+          HOPAK_BIN="artifacts/hopak-signer-x86_64/hopak"
           chmod +x "${HOPAK_BIN}"
 
           (

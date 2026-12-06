@@ -5,7 +5,7 @@ resolver = "3"
 members = ["crates/*", "bin/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -14,20 +14,20 @@ publish = false
 [workspace.dependencies]
 # Internal crates, in ring order (DESIGN.md section 12.1). A crate is added here in the change that creates
 # it. Cargo warns that an entry is unused until a member inherits it; the entry stays.
-hopak-proto = { path = "crates/hopak-proto", version = "0.1.0" }
-hopak-trust = { path = "crates/hopak-trust", version = "0.1.0" }
-hopak-policy = { path = "crates/hopak-policy", version = "0.1.0" }
-hopak-core = { path = "crates/hopak-core", version = "0.1.0" }
-hopak-kernel = { path = "crates/hopak-kernel", version = "0.1.0" }
-hopak-host = { path = "crates/hopak-host", version = "0.1.0" }
-hopak-quinn = { path = "crates/hopak-quinn", version = "0.1.0" }
-hopak-engine = { path = "crates/hopak-engine", version = "0.1.0" }
-hopak-coord = { path = "crates/hopak-coord", version = "0.1.0" }
-hopak-ffi = { path = "crates/hopak-ffi", version = "0.1.0" }
-hopak-sim = { path = "crates/hopak-sim", version = "0.1.0" }
-hopak-update = { path = "crates/hopak-update", version = "0.1.0" }
-hopak-web = { path = "crates/hopak-web", version = "0.1.0" }
-hopakd = { path = "bin/hopakd", version = "0.1.0", default-features = false }
+hopak-proto = { path = "crates/hopak-proto", version = "0.2.0" }
+hopak-trust = { path = "crates/hopak-trust", version = "0.2.0" }
+hopak-policy = { path = "crates/hopak-policy", version = "0.2.0" }
+hopak-core = { path = "crates/hopak-core", version = "0.2.0" }
+hopak-kernel = { path = "crates/hopak-kernel", version = "0.2.0" }
+hopak-host = { path = "crates/hopak-host", version = "0.2.0" }
+hopak-quinn = { path = "crates/hopak-quinn", version = "0.2.0" }
+hopak-engine = { path = "crates/hopak-engine", version = "0.2.0" }
+hopak-coord = { path = "crates/hopak-coord", version = "0.2.0" }
+hopak-ffi = { path = "crates/hopak-ffi", version = "0.2.0" }
+hopak-sim = { path = "crates/hopak-sim", version = "0.2.0" }
+hopak-update = { path = "crates/hopak-update", version = "0.2.0" }
+hopak-web = { path = "crates/hopak-web", version = "0.2.0" }
+hopakd = { path = "bin/hopakd", version = "0.2.0", default-features = false }
 
 # External crates are added one at a time, by the change that first needs them: a minimum version,
 # `default-features = false` where the crate allows it, and a comment giving its licence and what it is for

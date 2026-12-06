@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "hopak"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-coord"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "hopak-core",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hopak-policy",
  "hopak-proto",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hopak-core",
  "hopak-policy",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "hopak-core",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "hopak-core",
@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hopak-core",
  "hopak-proto",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hopak-proto",
  "proptest",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "prost",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-quinn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hopak-core",
  "hopak-proto",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-trust"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-update"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "hopakd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "getrandom 0.4.3",
