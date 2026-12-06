@@ -402,13 +402,13 @@ async fn lapsed_invite(rig: &Rig, name: &str) -> (anyhow::Error, String, String)
     let mut args = invite_args(rig, name);
     args.sign.force = true;
     let mut writer = out.clone();
-    let invited = enrol::invite(&rig.paths, &args, &mut runner, &mut writer);
+    let invited = Box::pin(enrol::invite(&rig.paths, &args, &mut runner, &mut writer));
     let lapse = async {
         let text = out.token().await;
         offset.store(3600, Ordering::Relaxed);
         text
     };
-    let (invited, text) = tokio::time::timeout(WAIT, async { tokio::join!(invited, lapse) })
+    let (invited, text) = Box::pin(tokio::time::timeout(WAIT, async { tokio::join!(invited, lapse) }))
         .await
         .expect("the wait ends at the lapse");
     (invited.unwrap_err(), out.text(), text)
@@ -733,7 +733,7 @@ async fn invite_on_a_terminal_signs_the_member_on_a_yes_and_an_unredeemed_invite
         text
     };
     // A wait that should end at the lapse and does not fails the test instead of hanging it.
-    let (invited, text) = tokio::time::timeout(WAIT, async { tokio::join!(invited, lapse) })
+    let (invited, text) = Box::pin(tokio::time::timeout(WAIT, async { tokio::join!(invited, lapse) }))
         .await
         .expect("the wait ends at the lapse");
     let err = invited.unwrap_err();

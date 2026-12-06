@@ -285,7 +285,7 @@ pub(crate) fn heads(state: &TrustState) -> wire::Heads {
                 seq: record.object().seq().get(),
             })
             .collect(),
-        crl_number: state.crl_number().map(|n| n.get()).unwrap_or(0),
+        crl_number: state.crl_number().map(hopak_proto::CrlNumber::get).unwrap_or(0),
     }
 }
 

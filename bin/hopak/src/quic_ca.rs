@@ -155,7 +155,7 @@ pub fn crl(args: &QuicCaCrlArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let reason = match &args.reason {
         Some(text) => {
             let parsed = RevocationReason::from_str(text)
-                .map_err(|_| anyhow::anyhow!("unknown revocation reason {text:?}"))?;
+                .map_err(|_err| anyhow::anyhow!("unknown revocation reason {text:?}"))?;
             Some(u8::try_from(u32::from(parsed)).unwrap_or(0))
         }
         None => None,
@@ -184,19 +184,19 @@ pub fn crl(args: &QuicCaCrlArgs, out: &mut impl Write) -> anyhow::Result<()> {
 
     let signer = OwnerCaSigner::new(seed, args.sig);
     let next_update = now.saturating_add(args.validity_days.saturating_mul(DAY));
-    let signed = signer
+    let issued = signer
         .issue_crl(args.crl_number, now, next_update, &entries)
         .context("signing Owner-CA X.509 v2 CRL")?;
     if args.pem {
-        write_public_file(&args.out, signed.crl_pem.as_bytes())?;
+        write_public_file(&args.out, issued.crl_pem.as_bytes())?;
     } else {
-        write_public_file(&args.out, &signed.crl_der)?;
+        write_public_file(&args.out, &issued.crl_der)?;
     }
     writeln!(
         out,
         "issued {} X.509 v2 CRL #{} ({} revoked entries, valid {} days, {}) to {}",
         args.sig,
-        signed.crl_number,
+        issued.crl_number,
         entries.len(),
         args.validity_days,
         if args.pem { "PEM" } else { "DER" },

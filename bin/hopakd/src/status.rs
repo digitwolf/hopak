@@ -516,34 +516,8 @@ pub(crate) fn render(view: &View<'_>) -> Value {
             "mesh_port": view.ports.mesh_port(view.tunnel.backend),
             "spoke_endpoint": member.and_then(|member| member.spoke_endpoint()).map(ToString::to_string),
         },
-        "roster": roster.map(|roster| json!({
-            "serial": roster.serial().get(),
-            "hash": state.and_then(TrustState::hash).map(|hash| hex(hash.as_bytes())),
-            "issued_at": roster.issued_at().as_secs(),
-            "writer": roster.writer(),
-            "mesh4": roster.params().mesh4().to_string(),
-            "mtu": roster.params().mtu(),
-            "members": roster.members().len(),
-            "spokes": roster.spokes().len(),
-            "equivocation": state.and_then(TrustState::equivocation).map(|alarm| format!("{alarm:?}")),
-            "from": view.roster_from.map(|from| json!({
-                "source": from.origin.source(),
-                "node_id": from.origin.node().map(u16::from),
-                "via": from.origin.via(),
-                "at": from.at.map(WallTime::as_secs),
-            })),
-        })),
-        "record": record.map(|record| json!({
-            "seq": record.object().seq().get(),
-            "issued_at": record.object().issued_at().as_secs(),
-            "not_after": record.object().not_after().as_secs(),
-            "key_issued_at": record.object().key_issued_at().map(WallTime::as_secs),
-            "key_lifecycle": match record.object().key_lifecycle(view.now) {
-                KeyLifecycle::Current => "current",
-                KeyLifecycle::RotationDue => "rotation_due",
-                KeyLifecycle::Expired => "expired",
-            },
-        })),
+        "roster": roster.map(|roster| roster_json(roster, state, view.roster_from)),
+        "record": record.map(|record| record_json(record.object(), view.now)),
         "crl": crl,
         "cache": cache(view.cache, view.cache_file, view.cache_error),
         "enrolment": view.enrolment.map(|enrolment| enrolment_json(&enrolment)),
@@ -587,6 +561,44 @@ pub(crate) fn render(view: &View<'_>) -> Value {
         obj.insert(String::from("edge"), edge.clone());
     }
     doc
+}
+
+fn roster_json(
+    roster: &hopak_proto::Roster,
+    state: Option<&TrustState>,
+    roster_from: Option<RosterFrom>,
+) -> Value {
+    json!({
+        "serial": roster.serial().get(),
+        "hash": state.and_then(TrustState::hash).map(|hash| hex(hash.as_bytes())),
+        "issued_at": roster.issued_at().as_secs(),
+        "writer": roster.writer(),
+        "mesh4": roster.params().mesh4().to_string(),
+        "mtu": roster.params().mtu(),
+        "members": roster.members().len(),
+        "spokes": roster.spokes().len(),
+        "equivocation": state.and_then(TrustState::equivocation).map(|alarm| format!("{alarm:?}")),
+        "from": roster_from.map(|from| json!({
+            "source": from.origin.source(),
+            "node_id": from.origin.node().map(u16::from),
+            "via": from.origin.via(),
+            "at": from.at.map(WallTime::as_secs),
+        })),
+    })
+}
+
+fn record_json(record: &hopak_proto::NodeRecord, now: WallTime) -> Value {
+    json!({
+        "seq": record.seq().get(),
+        "issued_at": record.issued_at().as_secs(),
+        "not_after": record.not_after().as_secs(),
+        "key_issued_at": record.key_issued_at().map(WallTime::as_secs),
+        "key_lifecycle": match record.key_lifecycle(now) {
+            KeyLifecycle::Current => "current",
+            KeyLifecycle::RotationDue => "rotation_due",
+            KeyLifecycle::Expired => "expired",
+        },
+    })
 }
 
 fn tunnel_json(view: &View<'_>) -> Value {

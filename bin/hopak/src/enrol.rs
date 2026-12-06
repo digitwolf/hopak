@@ -784,6 +784,7 @@ impl Watch {
                 | Msg::Update(_)
                 | Msg::PublishRecord(_)
                 | Msg::SubmitRoster(_)
+                | Msg::SubmitCrl(_)
                 | Msg::Ack(_)
                 | Msg::Conflict(_)
                 | Msg::Ping(_)

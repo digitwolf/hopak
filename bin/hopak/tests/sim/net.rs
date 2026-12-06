@@ -917,6 +917,7 @@ pub(crate) fn name(msg: &Msg) -> &'static str {
         Msg::Enrol(_) => "Enrol",
         Msg::PublishRecord(_) => "PublishRecord",
         Msg::SubmitRoster(_) => "SubmitRoster",
+        Msg::SubmitCrl(_) => "SubmitCrl",
         Msg::Ack(_) => "Ack",
         Msg::Conflict(_) => "Conflict",
         Msg::Ping(_) => "Ping",

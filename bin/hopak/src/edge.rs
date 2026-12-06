@@ -187,7 +187,8 @@ async fn run_exit(sock: &Path, sub: EdgeExitCommand, out: &mut impl Write) -> an
         EdgeExitCommand::Ls { json } => {
             let val = call_edge_json(sock, Req::EdgeStatus(wire::EdgeStatus {})).await?;
             if json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&val["exits"])?)?;
+                let exits = val.get("exits").unwrap_or(&Value::Null);
+                writeln!(out, "{}", serde_json::to_string_pretty(exits)?)?;
                 return Ok(());
             }
             let Some(arr) = val.get("exits").and_then(Value::as_array) else {
@@ -236,7 +237,7 @@ async fn run_exit(sock: &Path, sub: EdgeExitCommand, out: &mut impl Write) -> an
 }
 
 async fn run_fail_mode(sock: &Path, args: &EdgeFailModeArgs, out: &mut impl Write) -> anyhow::Result<()> {
-    let ttl_s = args.ttl.map_or(0, |t| t.secs());
+    let ttl_s = args.ttl.map(crate::args::BanTtl::secs).unwrap_or(0);
     let val = call_edge_json(
         sock,
         Req::EdgeFailMode(wire::EdgeFailMode {
@@ -379,7 +380,7 @@ async fn run_quarantine(sock: &Path, args: &EdgeQuarantineArgs, out: &mut impl W
         Req::EdgeQuarantine(wire::EdgeQuarantine {
             client_ip: args.ip.to_string(),
             active: true,
-            ttl_s: args.ttl.map_or(0, |t| t.secs()),
+            ttl_s: args.ttl.map(crate::args::BanTtl::secs).unwrap_or(0),
             reason: String::from("operator CLI"),
         }),
     )

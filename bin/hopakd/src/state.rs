@@ -213,7 +213,7 @@ impl NodeKeys {
 }
 
 /// Reads the persisted issuance timestamp of `mesh.key` from `mesh.key.meta`, if present and valid.
-pub fn load_mesh_key_issued_at(dir: &StateDir) -> Result<Option<WallTime>, StateError> {
+pub(crate) fn load_mesh_key_issued_at(dir: &StateDir) -> Result<Option<WallTime>, StateError> {
     let path = dir.mesh_key_meta();
     let read = files::read_bounded(&path, MAX_KEY_META_LEN).map_err(|source| StateError::Io {
         action: "reading",
@@ -241,7 +241,7 @@ pub fn load_mesh_key_issued_at(dir: &StateDir) -> Result<Option<WallTime>, State
 }
 
 /// Persists `issued_at` for `mesh.key` crash-consistently with mode 0600.
-pub fn store_mesh_key_issued_at(dir: &StateDir, issued_at: WallTime) -> Result<(), StateError> {
+pub(crate) fn store_mesh_key_issued_at(dir: &StateDir, issued_at: WallTime) -> Result<(), StateError> {
     let path = dir.mesh_key_meta();
     let content = format!("{KEY_META_HEADER}\ncreated_at {}\n", issued_at.as_secs());
     files::write_atomic(&path, content.as_bytes()).map_err(|source| StateError::Io {
@@ -252,7 +252,7 @@ pub fn store_mesh_key_issued_at(dir: &StateDir, issued_at: WallTime) -> Result<(
 }
 
 /// Reads an optional staged `next_mesh.key`, if present.
-pub fn load_next_mesh_key(dir: &StateDir) -> Result<Option<WgSecretKey>, StateError> {
+pub(crate) fn load_next_mesh_key(dir: &StateDir) -> Result<Option<WgSecretKey>, StateError> {
     let path = dir.next_mesh_key();
     let read = files::read_bounded(&path, KEY_LEN).map_err(|source| StateError::Io {
         action: "reading",
@@ -277,7 +277,7 @@ pub fn load_next_mesh_key(dir: &StateDir) -> Result<Option<WgSecretKey>, StateEr
 }
 
 /// Atomically writes a staged `next_mesh.key` with mode 0600.
-pub fn store_next_mesh_key(dir: &StateDir, key: &WgSecretKey) -> Result<(), StateError> {
+pub(crate) fn store_next_mesh_key(dir: &StateDir, key: &WgSecretKey) -> Result<(), StateError> {
     let path = dir.next_mesh_key();
     files::write_atomic(&path, key.expose_bytes()).map_err(|source| StateError::Io {
         action: "writing",
@@ -287,7 +287,7 @@ pub fn store_next_mesh_key(dir: &StateDir, key: &WgSecretKey) -> Result<(), Stat
 }
 
 /// Removes a staged `next_mesh.key` if it exists.
-pub fn remove_next_mesh_key(dir: &StateDir) -> Result<(), StateError> {
+pub(crate) fn remove_next_mesh_key(dir: &StateDir) -> Result<(), StateError> {
     let path = dir.next_mesh_key();
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -302,7 +302,7 @@ pub fn remove_next_mesh_key(dir: &StateDir) -> Result<(), StateError> {
 
 /// Atomically replaces `mesh.key` with `new_key`, updates `mesh.key.meta` to `issued_at`, and clears
 /// any staged `next_mesh.key`.
-pub fn replace_mesh_key(
+pub(crate) fn replace_mesh_key(
     dir: &StateDir,
     new_key: &WgSecretKey,
     issued_at: WallTime,

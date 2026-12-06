@@ -1876,6 +1876,10 @@ pub struct UpdateCheckArgs {
 
 /// `hopak update apply`.
 #[derive(Debug, Clone, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent boolean CLI flags parsed by clap"
+)]
 pub struct UpdateApplyArgs {
     /// Install a specific release tag or version (e.g. `v0.2.0` or `0.2.0`); defaults to latest.
     #[arg(long, value_name = "VERSION")]

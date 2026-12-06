@@ -2224,42 +2224,7 @@ fn prepare_node_set(
         );
     }
 
-    if rm_roles.contains(Roles::EXIT) {
-        let dependents: Vec<&str> = roster
-            .members()
-            .iter()
-            .filter(|m| m.node_id() != node && m.allowed_exits().contains(&node))
-            .map(|m| m.name().as_str())
-            .collect();
-        if !dependents.is_empty() {
-            bail!(
-                "cannot remove exit role from {name:?} (node {node}): still authorized as an exit by {}",
-                dependents.join(", ")
-            );
-        }
-    }
-
-    let allowed_exits = if args.clear_allowed_exits {
-        Some(Vec::new())
-    } else if !args.allow_exits.is_empty() {
-        let mut resolved = Vec::with_capacity(args.allow_exits.len());
-        for exit_name in &args.allow_exits {
-            let target = member_target(roster, exit_name)?;
-            if target.node_id() == node {
-                bail!("member {name:?} cannot authorize itself as an exit: nothing was signed");
-            }
-            if !target.roles().contains(Roles::EXIT) {
-                bail!(
-                    "{exit_name:?} (node {}) does not hold the `exit` role: add `--add-role exit` first",
-                    target.node_id()
-                );
-            }
-            resolved.push(target.node_id());
-        }
-        Some(resolved)
-    } else {
-        None
-    };
+    let allowed_exits = resolve_allowed_exits(roster, node, name, rm_roles, args)?;
 
     let spoke_endpoint = if let Some(text) = args.spoke_endpoint.as_deref() {
         if !new_roles.contains(Roles::GATEWAY) {
@@ -2289,22 +2254,7 @@ fn prepare_node_set(
         None
     };
 
-    let static_endpoints = if args.clear_static_endpoints {
-        Some(Vec::new())
-    } else if !args.static_endpoints.is_empty() {
-        let default_port = base
-            .state()
-            .record(node)
-            .map(|record| record.object().wg_port())
-            .unwrap_or_else(|| hopakd::record::Ports::default().wg);
-        let mut parsed = Vec::with_capacity(args.static_endpoints.len());
-        for text in &args.static_endpoints {
-            parsed.push(endpoint_with_default(text, default_port)?);
-        }
-        Some(parsed)
-    } else {
-        None
-    };
+    let static_endpoints = resolve_static_endpoints(base, node, args)?;
 
     let edits = roster::MemberEdits {
         add_roles,
@@ -2333,6 +2283,73 @@ fn prepare_node_set(
         resolved_spoke_endpoint: spoke_endpoint,
         gateway_spokes,
     })
+}
+
+fn resolve_static_endpoints(
+    base: &Base,
+    node: NodeId,
+    args: &NodeSetArgs,
+) -> anyhow::Result<Option<Vec<Endpoint>>> {
+    if args.clear_static_endpoints {
+        return Ok(Some(Vec::new()));
+    }
+    if args.static_endpoints.is_empty() {
+        return Ok(None);
+    }
+    let default_port = base
+        .state()
+        .record(node)
+        .map(|record| record.object().wg_port())
+        .unwrap_or_else(|| hopakd::record::Ports::default().wg);
+    let mut parsed = Vec::with_capacity(args.static_endpoints.len());
+    for text in &args.static_endpoints {
+        parsed.push(endpoint_with_default(text, default_port)?);
+    }
+    Ok(Some(parsed))
+}
+
+fn resolve_allowed_exits(
+    roster: &Roster,
+    node: NodeId,
+    name: &str,
+    rm_roles: Roles,
+    args: &NodeSetArgs,
+) -> anyhow::Result<Option<Vec<NodeId>>> {
+    if rm_roles.contains(Roles::EXIT) {
+        let dependents: Vec<&str> = roster
+            .members()
+            .iter()
+            .filter(|m| m.node_id() != node && m.allowed_exits().contains(&node))
+            .map(|m| m.name().as_str())
+            .collect();
+        if !dependents.is_empty() {
+            bail!(
+                "cannot remove exit role from {name:?} (node {node}): still authorized as an exit by {}",
+                dependents.join(", ")
+            );
+        }
+    }
+    if args.clear_allowed_exits {
+        return Ok(Some(Vec::new()));
+    }
+    if args.allow_exits.is_empty() {
+        return Ok(None);
+    }
+    let mut resolved = Vec::with_capacity(args.allow_exits.len());
+    for exit_name in &args.allow_exits {
+        let target = member_target(roster, exit_name)?;
+        if target.node_id() == node {
+            bail!("member {name:?} cannot authorize itself as an exit: nothing was signed");
+        }
+        if !target.roles().contains(Roles::EXIT) {
+            bail!(
+                "{exit_name:?} (node {}) does not hold the `exit` role: add `--add-role exit` first",
+                target.node_id()
+            );
+        }
+        resolved.push(target.node_id());
+    }
+    Ok(Some(resolved))
 }
 
 /// The member named `name` for `node set`, with distinct errors when `name` is a device, invite, or absent.

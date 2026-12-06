@@ -100,6 +100,35 @@ fn needed(app: &App, snapshot: &Snapshot) -> Option<Tip> {
             Tone::Bad,
         ));
     }
+    if let Some(tip) = spoke_tip(snapshot) {
+        return Some(tip);
+    }
+    if !snapshot.coordinator_connected {
+        return Some(Tip::new(
+            "the coordinator is not connected. The mesh keeps working with the roster it has; journalctl -u \
+             hopakd says why."
+                .to_owned(),
+            Tone::Warn,
+        ));
+    }
+    if let Some(upd) = &snapshot.update
+        && upd.update_available
+    {
+        let ver = upd.latest_version.as_deref().unwrap_or("a newer version");
+        let tone = if upd.verified { Tone::Soon } else { Tone::Warn };
+        return Some(Tip::new(
+            format!(
+                "Hopak {ver} is available ({}): press space → \"Install official PQC update\" or run sudo \
+                 hopak update apply.",
+                upd.signature_status
+            ),
+            tone,
+        ));
+    }
+    None
+}
+
+fn spoke_tip(snapshot: &Snapshot) -> Option<Tip> {
     let named = |row: &SpokeRow| printable(row.name.as_deref().unwrap_or("a device")).into_owned();
     if let Some(row) = snapshot.spokes.iter().find(|row| row.lapse == Lapse::Past) {
         return Some(Tip::new(
@@ -161,28 +190,6 @@ fn needed(app: &App, snapshot: &Snapshot) -> Option<Tip> {
             "add your phone with a: hopak shows a QR code, and in the WireGuard app you tap + and scan it."
                 .to_owned(),
             Tone::Plain,
-        ));
-    }
-    if !snapshot.coordinator_connected {
-        return Some(Tip::new(
-            "the coordinator is not connected. The mesh keeps working with the roster it has; journalctl -u \
-             hopakd says why."
-                .to_owned(),
-            Tone::Warn,
-        ));
-    }
-    if let Some(upd) = &snapshot.update
-        && upd.update_available
-    {
-        let ver = upd.latest_version.as_deref().unwrap_or("a newer version");
-        let tone = if upd.verified { Tone::Soon } else { Tone::Warn };
-        return Some(Tip::new(
-            format!(
-                "Hopak {ver} is available ({}): press space → \"Install official PQC update\" or run sudo \
-                 hopak update apply.",
-                upd.signature_status
-            ),
-            tone,
         ));
     }
     None

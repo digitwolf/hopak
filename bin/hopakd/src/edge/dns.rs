@@ -169,8 +169,8 @@ pub async fn run_edge_dns_udp(
     let mut buf = vec![0_u8; MAX_DNS_PACKET_LEN];
     loop {
         while inflight.try_join_next().is_some() {}
-        // CANCELLATION SAFETY: `UdpSocket::recv_from` is cancel-safe (no datagram is lost or partially
-        // consumed if dropped before readiness), and `watch::Receiver::changed` is cancel-safe.
+        // Both branches are cancel-safe: `UdpSocket::recv_from` loses no datagram if dropped before
+        // readiness, and `watch::Receiver::changed` is cancel-safe.
         let (len, peer) = tokio::select! {
             biased;
             _ = shutdown.changed() => {

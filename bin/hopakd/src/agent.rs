@@ -1863,17 +1863,16 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             }
         }
         let held = state.record(anchor.node).map(Verified::object);
-        let key_issued_at = match self.mesh_key_issued_at {
-            Some(issued) => issued,
-            None => {
-                let adopted = held
-                    .filter(|r| r.wg_key() == self.keys.mesh.public_key())
-                    .and_then(NodeRecord::key_issued_at)
-                    .unwrap_or(now);
-                self.mesh_key_issued_at = Some(adopted);
-                let _ignored = store_mesh_key_issued_at(&self.dir, adopted);
-                adopted
-            }
+        let key_issued_at = if let Some(issued) = self.mesh_key_issued_at {
+            issued
+        } else {
+            let adopted = held
+                .filter(|r| r.wg_key() == self.keys.mesh.public_key())
+                .and_then(NodeRecord::key_issued_at)
+                .unwrap_or(now);
+            self.mesh_key_issued_at = Some(adopted);
+            let _ignored = store_mesh_key_issued_at(&self.dir, adopted);
+            adopted
         };
         let next_pub = self.next_mesh_key.as_ref().map(WgSecretKey::public_key);
         let advertised = self.ports.advertised(self.tunnel.backend);
@@ -2868,7 +2867,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         self.metrics.since(Step::Take, started);
         match applied {
             Ok(outcome) => {
-                let crl_number = state.crl_number().map(|n| n.get()).unwrap_or(0);
+                let crl_number = state.crl_number().map(hopak_proto::CrlNumber::get).unwrap_or(0);
                 if outcome.is_changed() {
                     self.metrics.add(Count::ObjectsTaken, 1);
                     tracing::info!(crl_number, from = "admin", "mesh CRL applied");

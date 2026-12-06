@@ -146,7 +146,7 @@ fn collect_revoke_targets(
                 ));
             }
             targets.push((
-                RevocationTarget::SigKeyId(member.identity().key_id()),
+                RevocationTarget::SigKeyId(member.identity_key().key_id()),
                 Some(member.node_id()),
             ));
         }
@@ -176,7 +176,7 @@ async fn revoke(
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let reason = RevocationReason::from_str(&args.reason)
-        .map_err(|_| anyhow::anyhow!("unknown revocation reason {:?}", args.reason))?;
+        .map_err(|_err| anyhow::anyhow!("unknown revocation reason {:?}", args.reason))?;
     let mut agent = LocalClient::connect(&paths.agent_socket)
         .await
         .with_context(|| format!("connecting to local agent at {}", paths.agent_socket.display()))?;

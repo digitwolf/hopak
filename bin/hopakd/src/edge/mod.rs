@@ -204,7 +204,7 @@ impl EdgeRuntime {
                 return;
             };
             loop {
-                // CANCELLATION SAFETY: `watch::Receiver::changed` is cancel-safe, and
+                // Both branches are cancel-safe: `watch::Receiver::changed` is cancel-safe, and
                 // `EdgeNflogReader::recv_batch` reads whole netlink datagrams from a kernel socket so
                 // dropping it before readiness loses no partial frame.
                 tokio::select! {

@@ -254,7 +254,7 @@ impl QuinnBackend {
         }
     }
 
-    /// Hot-reloads the DER-encoded RFC 5280 X.509 v2 CRLs enforced in [`CertMode::OwnerCa`] handshakes
+    /// Hot-reloads the DER-encoded RFC 5280 X.509 v2 CRLs enforced in [`crate::CertMode::OwnerCa`] handshakes
     /// without restarting the QUIC endpoint.
     pub fn update_crls(&mut self, crl_ders: Vec<Vec<u8>>) {
         self.settings.owner_ca_crls.clone_from(&crl_ders);
