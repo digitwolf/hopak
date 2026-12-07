@@ -64,6 +64,10 @@ install -m 0644 "${SRC_DIR}/bin/hopak/systemd/hopak-update.service" \
   "${PKG_ROOT}/usr/lib/systemd/system/hopak-update.service"
 install -m 0644 "${SRC_DIR}/bin/hopak/systemd/hopak-update.timer" \
   "${PKG_ROOT}/usr/lib/systemd/system/hopak-update.timer"
+install -m 0644 "${SRC_DIR}/bin/hopak/systemd/hopak-edge-feeds.service" \
+  "${PKG_ROOT}/usr/lib/systemd/system/hopak-edge-feeds.service"
+install -m 0644 "${SRC_DIR}/bin/hopak/systemd/hopak-edge-feeds.timer" \
+  "${PKG_ROOT}/usr/lib/systemd/system/hopak-edge-feeds.timer"
 
 cat > "${PKG_ROOT}/etc/apt/apt.conf.d/52-hopak-unattended-upgrades" <<'EOF'
 // Allow Ubuntu unattended-upgrades to automatically update Hopak from the official signed APT repository.
@@ -141,9 +145,9 @@ set -e
 
 if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1; then
   if [ -d /run/systemd/system ]; then
-    systemctl stop hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
+    systemctl stop hopak-edge-feeds.timer hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
   fi
-  systemctl disable hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
+  systemctl disable hopak-edge-feeds.timer hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
 fi
 
 exit 0
