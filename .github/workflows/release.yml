@@ -77,7 +77,7 @@ jobs:
       - name: Install verification dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config libtss2-dev
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -197,10 +197,10 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.tag }}
 
-      - name: Install build dependencies (protoc, cmake, pkg-config)
+      - name: Install build dependencies (protoc, cmake, pkg-config, libtss2-dev)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config dpkg-dev
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config dpkg-dev libtss2-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -361,7 +361,7 @@ jobs:
           Installed-Size: ${INSTALLED_KB}
           Maintainer: Hopak Release Engineering <noreply@users.noreply.github.com>
           Homepage: https://github.com/${GITHUB_REPOSITORY}
-          Depends: nftables, iproute2, systemd, systemd-resolved
+          Depends: nftables, iproute2, systemd, systemd-resolved, libtss2-esys-3.0.2-0t64, libtss2-mu-4.0.1-0t64, libtss2-sys1t64, libtss2-tctildr0t64, libtss2-tcti-device0t64
           Recommends: wireguard-tools
           Description: Hopak managed WireGuard and PQC QUIC mesh VPN
            Installs the hopakd agent, hopak-coord coordinator, hopak CLI,

@@ -107,7 +107,7 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Hopak Release Engineering <noreply@users.noreply.github.com>
 Homepage: https://github.com/digitwolf/hopak
-Depends: nftables, iproute2, systemd, systemd-resolved
+Depends: nftables, iproute2, systemd, systemd-resolved, libtss2-esys-3.0.2-0t64, libtss2-mu-4.0.1-0t64, libtss2-sys1t64, libtss2-tctildr0t64, libtss2-tcti-device0t64
 Recommends: wireguard-tools
 Description: Hopak managed WireGuard and PQC QUIC mesh VPN
  Installs the hopakd agent, hopak-coord coordinator, hopak CLI,

@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     dpkg-dev \
     git \
+    libtss2-dev \
     perl \
     pkg-config \
     protobuf-compiler \
