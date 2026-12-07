@@ -6,7 +6,7 @@
 # `ios/spoke-engine/Cargo.toml`.
 [package]
 name = "hopak-android-bridge"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -27,7 +27,7 @@ backend-quinn = ["hopak-spoke-engine/backend-quinn"]
 
 [dependencies]
 # Workspace Ring 3 C ABI for full mesh membership and join-token validation.
-hopak-ffi = { path = "../../crates/hopak-ffi", version = "0.3.0" }
+hopak-ffi = { path = "../../crates/hopak-ffi", version = "0.4.0" }
 # Mobile spoke engine (WireGuard + PQC QUIC over platform TUN fd).
 hopak-spoke-engine = { path = "../../ios/spoke-engine", version = "0.1.0", default-features = false }
 

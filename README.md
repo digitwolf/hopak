@@ -10,7 +10,7 @@
 
 **[Project overview & landing page → digitwolf.github.io/hopak](https://digitwolf.github.io/hopak/)**
 
-Hopak (гопак, say *HO-pak*) is a self-hosted private mesh VPN in Rust (`MIT OR Apache-2.0`, `v0.3.0`) that connects your Linux servers, laptops, iPhones, and Android devices into one encrypted network—**without handing your keys or firewall rules to a cloud vendor**.
+Hopak (гопак, say *HO-pak*) is a self-hosted private mesh VPN in Rust (`MIT OR Apache-2.0`, `v0.4.0`) that connects your Linux servers, laptops, iPhones, and Android devices into one encrypted network—**without handing your keys or firewall rules to a cloud vendor**.
 
 ### Why Hopak? (The Top 3 Problems It Solves)
 
@@ -23,7 +23,7 @@ Hopak (гопак, say *HO-pak*) is a self-hosted private mesh VPN in Rust (`MIT
 - **Sovereign Linux & Rust Engineers:** Linking home servers and cloud VPS nodes across NATs with `[[test]]`-verified TOML access rules, `<1 s` peer gossip revocation, and permissive `MIT OR Apache-2.0` licensing.
 - **Hostile-Network & Post-Quantum Evaluators:** Running silent `AES-256-GCM-SIV` stealth framing, CGNAT-safe UDP flood defense, and full `ML-KEM-1024` + `ML-DSA-87` mutual-authenticated tunnels.
 
-> **Alpha Disclaimer (`v0.3.0`):** All 16 workspace crates (14 libraries, 2 binaries), a 56-finding internal security review (`review/README.md`), Miri (`hopak-host`, `hopak-ffi`), real-kernel `netns` / Docker labs, and 19 libFuzzer targets pass. Hopak currently requires UDP reachability (no TCP/443 fallback carrier yet) and has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
+> **Alpha Disclaimer (`v0.4.0`):** All 16 workspace crates (14 libraries, 2 binaries), a 56-finding internal security review (`review/README.md`), Miri (`hopak-host`, `hopak-ffi`), real-kernel `netns` / Docker labs, and 19 libFuzzer targets pass. Hopak currently requires UDP reachability (no TCP/443 fallback carrier yet) and has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
 
 ### Create Your Network in 3 Steps (Quick Start)
 
