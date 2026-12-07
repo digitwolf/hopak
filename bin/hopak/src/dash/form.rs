@@ -73,15 +73,15 @@ impl FormKind {
                  that signs every change, so write it down."
             }
             Self::SpokeAdd => {
-                "For a phone, tablet or laptop with the WireGuard app. Shows a QR code once: in the app, \
-                 tap + and scan it."
+                "For a phone, tablet or laptop (Hopak PQC QUIC app or WireGuard fallback). Shows a QR code \
+                 once: in the app, tap + and scan it."
             }
             Self::SpokeRenew => "Lets the device connect for longer. Nothing to do on the device itself.",
             Self::SpokeRm => "The device can't connect any more. To use it again, add it anew.",
             Self::SpokeExit => {
                 "on: the device sends all its traffic through its hub to the internet (IPv4), and asks the \
                  DNS servers you give for names. off: it reaches the mesh only. hopak then prints the lines \
-                 to change in the device's WireGuard app."
+                 to update in the Hopak or WireGuard app."
             }
             Self::Invite => {
                 "For a computer that runs hopak. Next, hopak prints a join token: run sudo hopak join on \

@@ -262,19 +262,19 @@ struct SettingsView: View {
         )
         return Section {
             Picker("Backend", selection: backendBinding) {
-                if settings.protocols != "quinn" {
-                    Text("WireGuard").tag("wireguard")
-                }
                 if settings.protocols != "wireguard" {
-                    Text("QUIC (PQC mTLS)").tag("quinn")
+                    Text("QUIC PQC · X.509 mTLS (Primary)").tag("quinn")
+                }
+                if settings.protocols != "quinn" {
+                    Text("WireGuard (Fallback)").tag("wireguard")
                 }
             }
             .disabled(model.isBusy)
 
             Picker("Supported protocols", selection: protocolsBinding) {
-                Text("WireGuard & QUIC PQC").tag("both")
-                Text("WireGuard only").tag("wireguard")
+                Text("QUIC PQC & WireGuard fallback").tag("both")
                 Text("QUIC PQC only").tag("quinn")
+                Text("WireGuard fallback only").tag("wireguard")
             }
             .disabled(model.isBusy)
 
@@ -303,8 +303,8 @@ struct SettingsView: View {
                 }
 
                 Picker("Certificate mode", selection: certModeBinding) {
-                    Text("Self-issued (Roster SPKI)").tag("self-issued")
-                    Text("Owner Root CA (ML-DSA)").tag("owner-ca")
+                    Text("Self-issued X.509 (Roster SPKI)").tag("self-issued")
+                    Text("Owner Root CA X.509 (ML-DSA)").tag("owner-ca")
                 }
                 .disabled(model.isBusy)
 
@@ -355,10 +355,10 @@ struct SettingsView: View {
         } footer: {
             if settings.isQuinn {
                 Text(settings.certMode == "owner-ca"
-                     ? "Owner Root CA mode validates participant X.509 chains signed offline by the mesh owner’s ML-DSA Root CA (`hopak admin quic-ca`) over dedicated UDP port \(settings.quicPort). Secrets at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM."
-                     : "Self-issued mode binds deterministic ML-DSA X.509 certificates to a persistent device QUIC identity seed over dedicated UDP port \(settings.quicPort), separate from WireGuard. Secrets at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM.")
+                     ? "Primary transport: CNSA 2.0 QUIC PQC with Owner Root CA X.509 certificate chains signed offline (`hopak admin quic-ca`) over UDP port \(settings.quicPort). Secrets at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM."
+                     : "Primary transport: CNSA 2.0 QUIC PQC using self-issued ML-DSA X.509 certificate identities pinned to your device QUIC seed over UDP port \(settings.quicPort). WireGuard remains available as a fallback. Secrets at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM.")
             } else {
-                Text("Switch between classical WireGuard (GotaTun) and post-quantum QUIC (quinn + rustls CNSA 2.0 mTLS). Tunnel keys at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM.")
+                Text("WireGuard (GotaTun) fallback mode is active. Switch back to QUIC PQC for CNSA 2.0 post-quantum encryption and X.509 ML-DSA certificate identities. Tunnel keys at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM.")
             }
         }
     }

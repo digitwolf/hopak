@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Hopak: a managed WireGuard mesh VPN in Rust that connects Linux and iOS devices. `DESIGN.md` is the source of
+Hopak: a self-hosted post-quantum mesh VPN in Rust (CNSA 2.0 PQC QUIC + X.509 `ML-DSA` mTLS primary default, with WireGuard selectable as fallback) that connects Linux, iOS, and Android devices. `DESIGN.md` is the source of
 truth; `docs/architecture.md` is a short overview of it, with diagrams and pointers into its sections.
 
 Milestone 1 (DESIGN.md section 16.2) is built and running on the hub (`tests/m1-netns.sh`). Spike S2 passed
@@ -117,7 +117,7 @@ library, a Cargo project of its own outside the workspace and the gate; the engi
 
 - R1: iOS and Linux devices in one mesh. Other platforms do not shape version one.
 - R2: the stock WireGuard iOS app can connect for testing, as a spoke of a gateway node.
-- R3: Rust for coordinator, agent and shared core. WireGuard is the default data plane and is required only on a gateway's spoke interface (R2); a QUIC backend may carry the mesh once spikes S7 to S10 pass (DESIGN.md row 143).
+- R3: Rust for coordinator, agent and shared core. Post-quantum QUIC with CNSA 2.0 (`ML-KEM-1024` + `ML-DSA-87`) and X.509 certificate-based mTLS (`hopak-quinn`) is the primary default data plane across Linux, iOS, and Android (DESIGN.md row 173); WireGuard (`hopak-kernel` / `gotatun`) remains compiled in (`protocols = both`) as the selectable fallback and for stock WireGuard app compatibility on `hpk-gw0` (R2).
 - R4: personal deployment first (one owner, a home Linux hub), buildable by one developer, able to grow into a managed service.
 
 ## Rules

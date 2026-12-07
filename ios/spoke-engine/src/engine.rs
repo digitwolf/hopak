@@ -1198,7 +1198,26 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (engine_end, _tun) = UnixDatagram::pair().unwrap();
-        let engine = start(OwnedFd::from(engine_end));
+        let text = Zeroizing::new(format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32\n[Peer]\nPublicKey = {}\n\
+             AllowedIPs = 100.80.7.0/24\n",
+            random_key().as_str(),
+            random_key().as_str()
+        ));
+        let cfg = config::parse(&text).unwrap();
+        let wg_opts = TunnelOptions {
+            backend: SpokeBackend::WireGuard,
+            ..TunnelOptions::default()
+        };
+        let engine = Engine::start_with_options(
+            &cfg,
+            None,
+            OwnedFd::from(engine_end),
+            Framing::Plain,
+            NetChange::SwapSocket,
+            wg_opts,
+        )
+        .unwrap();
         engine.sleep().unwrap();
         engine
             .shared
@@ -1278,7 +1297,10 @@ mod tests {
         let regular_file = std::fs::File::open("Cargo.toml").unwrap();
         let res = Engine::start(&cfg, None, OwnedFd::from(regular_file), Framing::Plain);
         match res {
-            Err(err) => assert!(matches!(err, EngineError::Tun(_)), "{err:?}"),
+            Err(err) => assert!(
+                matches!(err, EngineError::Tun(_) | EngineError::Backend(_)),
+                "{err:?}"
+            ),
             Ok(engine) => engine.stop(),
         }
     }

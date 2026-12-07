@@ -630,7 +630,7 @@ impl Snapshot {
             coordinator_node: coord["node_id"].as_u64(),
             mesh4,
             ula,
-            gw_port: node["gw_port"].as_u64(),
+            gw_port: node["gateway_port"].as_u64().or_else(|| node["gw_port"].as_u64()),
             outside_port: node["spoke_endpoint"]
                 .as_str()
                 .and_then(|endpoint| endpoint.rsplit_once(':'))
@@ -705,9 +705,40 @@ fn node_card(status: &Value, mesh4: Option<hopak_proto::Mesh4>, ula: Option<&Ula
     };
     let ports = format!(
         "mesh {}, devices {}",
-        text(&node["wg_port"]),
-        text(&node["gw_port"])
+        text(if node["mesh_port"].is_null() {
+            &node["wg_port"]
+        } else {
+            &node["mesh_port"]
+        }),
+        text(if node["gateway_port"].is_null() {
+            &node["gw_port"]
+        } else {
+            &node["gateway_port"]
+        })
     );
+    let tunnel_field = {
+        let tun = &status["tunnel"];
+        match tun["backend"].as_str() {
+            Some("quinn") => {
+                let cert = tun["cert_mode"].as_str().unwrap_or("self-issued");
+                let kem = tun["pq_kem"].as_str().unwrap_or("mlkem1024");
+                let sig = tun["pq_sig"].as_str().unwrap_or("mldsa87");
+                Field::new(
+                    "tunnel",
+                    format!(
+                        "QUIC PQC ({} / {}, cert: {})",
+                        printable(kem),
+                        printable(sig),
+                        printable(cert)
+                    ),
+                    Tone::Good,
+                )
+            }
+            Some("kernel") => Field::new("tunnel", "WireGuard (fallback)".to_owned(), Tone::Warn),
+            Some(other) => Field::new("tunnel", printable(other).into_owned(), Tone::Plain),
+            None => Field::new("tunnel", "-".to_owned(), Tone::Dim),
+        }
+    };
     let software_field = match UpdateSummary::read(status) {
         Some(upd) if upd.update_available => {
             let target = upd.latest_version.as_deref().unwrap_or("new");
@@ -740,6 +771,7 @@ fn node_card(status: &Value, mesh4: Option<hopak_proto::Mesh4>, ula: Option<&Ula
         Field::new("identity", key(&node["identity"]), Tone::Dim),
         Field::new("mesh key", key(&node["mesh_key"]), Tone::Dim),
         Field::new("ports", ports, Tone::Accent),
+        tunnel_field,
         Field::new("device address", text(&node["spoke_endpoint"]), Tone::Plain),
         software_field,
     ]

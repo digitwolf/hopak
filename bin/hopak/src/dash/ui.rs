@@ -828,7 +828,7 @@ fn spoke_row(row: &SpokeRow) -> Row<'static> {
 /// The title of the Devices tab, with the devices prepared here that wait to be signed, and the minutes each
 /// has left (DESIGN.md section 9.1, shape 2).
 fn devices_title(snapshot: &Snapshot) -> String {
-    let mut title = "Devices: phones, tablets and laptops on the WireGuard app".to_owned();
+    let mut title = "Devices: phones, tablets and laptops (Hopak QUIC PQC / WireGuard fallback)".to_owned();
     for (at, (name, left)) in snapshot.prepared.iter().enumerate() {
         title.push_str(if at == 0 { "; waiting to be signed: " } else { ", " });
         title.push_str(name);
@@ -1326,7 +1326,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         ("R  F5", "refresh now (it also refreshes by itself)"),
         (
             "a",
-            "add a device: a phone, tablet or laptop with the WireGuard app",
+            "add a device: a phone, tablet or laptop (Hopak QUIC PQC or WireGuard fallback)",
         ),
         ("r", "renew the selected device before it expires"),
         (
@@ -1504,7 +1504,7 @@ mod tests {
         press(&mut app, KeyCode::Char('3'));
         let spokes = screen(&app, 160, 40);
         assert!(
-            spokes.contains("WireGuard app; waiting to be signed: phone-b2 (14 min)"),
+            spokes.contains("Hopak QUIC PQC / WireGuard fallback); waiting to be signed: phone-b2 (14 min)"),
             "{spokes}"
         );
         assert!(!spokes.contains("gone"), "{spokes}");

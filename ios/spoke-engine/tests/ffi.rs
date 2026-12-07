@@ -57,17 +57,19 @@ unsafe extern "C" fn log(ctx: *mut c_void, level: i32, line: *const c_char) {
     }
 }
 
-/// Starts a spoke through the C ABI on a fresh descriptor pair; returns the test's end of it.
+/// Starts a WireGuard fallback spoke through the C ABI on a fresh descriptor pair; returns the test's end.
 fn start_spoke(config: &[u8], endpoint: &CString) -> UnixDatagram {
     let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
     spoke_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let wg_opts = CString::new(r#"{"backend": "wireguard"}"#).unwrap();
     // SAFETY: NUL-terminated strings and an open descriptor, valid for the call; `log` with its context
     // stays callable for the whole test.
     let rc = unsafe {
-        hpk_spoke_start(
+        hpk_spoke_start_with_options(
             config.as_ptr().cast(),
             endpoint.as_ptr(),
             spoke_end.as_raw_fd(),
+            wg_opts.as_ptr(),
             Some(log),
             0x5EED as *mut c_void,
         )
@@ -253,10 +255,11 @@ fn the_c_abi_runs_a_spoke() {
     let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
     // SAFETY: as for the first start.
     let rc = unsafe {
-        hpk_spoke_start(
+        hpk_spoke_start_with_options(
             c_config.as_ptr().cast(),
             c_endpoint.as_ptr(),
             spoke_end.as_raw_fd(),
+            c_wg_opts.as_ptr(),
             Some(log),
             ctx,
         )

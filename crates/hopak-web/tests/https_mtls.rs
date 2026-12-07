@@ -441,7 +441,7 @@ impl AdminBackend for FakeBackend {
     }
 
     async fn hub_tunnel_set(&self, req: HubTunnelUpdateRequest) -> Result<ActionOutcome, BackendError> {
-        let backend = req.backend.unwrap_or_else(|| "kernel".to_owned());
+        let backend = req.backend.unwrap_or_else(|| "quinn".to_owned());
         Ok(ActionOutcome {
             message: format!("saved tunnel settings (backend={backend})"),
             roster_serial: None,

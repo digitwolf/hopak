@@ -9,7 +9,7 @@ import java.util.Base64
  */
 @Serializable
 data class TunnelSettings(
-    val backend: String = BACKEND_WIREGUARD,
+    val backend: String = BACKEND_QUINN,
     val protocols: String = PROTOCOLS_BOTH,
     val quicPort: Int = DEFAULT_QUIC_PORT,
     val certMode: String = CERT_SELF_ISSUED,

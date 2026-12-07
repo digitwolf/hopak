@@ -112,10 +112,10 @@ private struct ConnectionCard: View {
         if engine.backend == "quinn" {
             let kem = engine.pqKem == "x25519-mlkem768" ? "X25519+ML-KEM-768" : "ML-KEM-1024"
             let sig = engine.pqSig == "mldsa65" ? "ML-DSA-65" : "ML-DSA-87"
-            let mode = engine.certMode == "owner-ca" ? "Owner CA" : "Self-issued"
+            let mode = engine.certMode == "owner-ca" ? "Owner CA X.509" : "Self-issued X.509"
             KeyValueRow("Protocol", "QUIC PQC", secondary: "\(kem) · \(sig) · \(mode)")
         } else if engine.backend == "wireguard" {
-            KeyValueRow("Protocol", "WireGuard")
+            KeyValueRow("Protocol", "WireGuard (Fallback)")
         }
     }
 

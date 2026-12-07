@@ -218,7 +218,7 @@ private fun RustEngineTelemetryCard(state: AppUiState) {
             KeyValueRow("Engine State", engine.state.replaceFirstChar { it.uppercase() })
             KeyValueRow("Compiled Backends", engine.compiledBackends ?: "both", mono = true)
             engine.backend?.let {
-                KeyValueRow("Active Backend", if (it == "quinn") "QUIC (PQC mTLS)" else "WireGuard (GotaTun)")
+                KeyValueRow("Active Backend", if (it == "quinn") "QUIC PQC · X.509 mTLS (Primary)" else "WireGuard · GotaTun (Fallback)")
             }
             engine.certMode?.let { KeyValueRow("Certificate Mode", it, mono = true) }
             engine.pqKem?.let { KeyValueRow("Post-Quantum KEM", it, mono = true) }

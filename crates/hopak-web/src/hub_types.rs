@@ -123,8 +123,8 @@ impl Default for HubTunnelConfig {
     fn default() -> Self {
         Self {
             compiled_backends: "both".to_owned(),
-            backend: "kernel".to_owned(),
-            gw_backend: "kernel".to_owned(),
+            backend: "quinn".to_owned(),
+            gw_backend: "quinn".to_owned(),
             protocols: "both".to_owned(),
             wg_port: 51_821,
             gw_port: 51_820,
@@ -138,7 +138,7 @@ impl Default for HubTunnelConfig {
             tcp_fallback: "auto".to_owned(),
             tcp_fallback_port: 443,
             tcp_fallback_listen_mode: "auto".to_owned(),
-            tcp_fallback_sni: "cdn.example.com".to_owned(),
+            tcp_fallback_sni: "relay.hopak.internal".to_owned(),
             defense_mode: "enforce".to_owned(),
             defense_notrack: "auto".to_owned(),
             defense_allow_lan: true,

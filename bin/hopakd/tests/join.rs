@@ -632,7 +632,10 @@ fn check_enrolled(enrolled: &Enrolled, status: &Value) {
     assert_eq!(enrolled.redemption.time(), WallTime::from(T0));
     assert_eq!(enrolled.record.node_id(), node(NEW));
     assert_eq!(enrolled.record.wg_key().to_string(), shown_mesh_key(status));
-    assert_eq!(enrolled.record.wg_port(), 51_821);
+    assert_eq!(
+        enrolled.record.wg_port(),
+        hopakd::record::Ports::default().mesh_port(hopakd::default_backend())
+    );
     let gateway = enrolled
         .record
         .gateway()

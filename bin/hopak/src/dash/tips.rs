@@ -178,8 +178,8 @@ fn spoke_tip(snapshot: &Snapshot) -> Option<Tip> {
         };
         return Some(Tip::new(
             format!(
-                "\"{}\" has not connected yet. Switch it on in the WireGuard app; away from home, the \
-                 router must forward {port} to this computer.",
+                "\"{}\" has not connected yet. Switch it on in the Hopak (or WireGuard) app; away from home, \
+                 the router must forward {port} to this computer.",
                 named(row)
             ),
             Tone::Warn,

@@ -4,20 +4,20 @@ For a principal engineer reviewing the design. Written 2026-11-29 from `DESIGN.m
 
 ## 1. What it is, and the requirements
 
-Hopak is a managed WireGuard mesh for a few devices of one owner, built so that it can later become a hosted service. Linux nodes use in-kernel WireGuard; a root agent, `hopakd`, only edits peers, routes and nftables. The iPhone will run a userspace engine in a packet-tunnel extension. A coordinator, `hopak-coord`, stores and forwards signed objects and holds no authority. The owner's authority key signs one small document, the roster; every node compiles its own peers and filter from it.
+Hopak is a self-hosted post-quantum mesh VPN for a few devices of one owner, built so that it can later become a hosted service. Since `DESIGN.md` row 173, the primary default data plane across Linux (`hopakd`), iOS, and Android is **CNSA 2.0 Post-Quantum QUIC + X.509 `ML-DSA-87` certificate-based mTLS** (`hopak-quinn`, UDP `51822` mesh / `51823` gateway, with automatic TCP/443 TLS 1.3 fallback). **WireGuard** (`hopak-kernel` on Linux, `gotatun` on mobile, UDP `51821`/`51820`) remains compiled in by default (`protocols = both`) as the selectable fallback and stock WireGuard app compatibility path (R2). A coordinator, `hopak-coord`, stores and forwards signed objects and holds no authority. The owner's authority key signs one small document, the roster; every node compiles its own peers and filter from it.
 
 Requirements, in the owner's priority order (§1.1):
 
-- **R1.** iOS and Linux devices in one mesh. Other platforms do not shape version one.
-- **R2.** The stock WireGuard iOS app can connect for testing, before and independently of a custom app, as a plain spoke of a reachable gateway.
-- **R3.** Coordinator, agent and shared core are Rust. WireGuard is the default data plane and is required only on a gateway's spoke interface (R2); a QUIC backend with post-quantum TLS is evaluated beside it (§5.8, §10.4, spikes S7 to S10, row 143).
+- **R1.** iOS, Android, and Linux devices in one mesh.
+- **R2.** The stock WireGuard iOS app can connect for testing, before and independently of a custom app, as a plain spoke of a reachable gateway (using the WireGuard fallback backend on `hpk-gw0`).
+- **R3.** Coordinator, agent and shared core are Rust. Post-quantum QUIC with CNSA 2.0 (`ML-KEM-1024` + `ML-DSA-87`) and X.509 certificate-based mTLS (`hopak-quinn`) is the primary default data plane (§5.8, §10.4, row 173); WireGuard remains compiled in as the selectable fallback and for stock-app spoke compatibility (R2).
 - **R4.** Personal first: one owner, a few devices, an always-on home Linux laptop behind a consumer router; buildable by one developer; able to grow into a multi-tenant service.
 
 Goals (§1.2): direct where possible, otherwise a relay that cannot read traffic; no hand-edited WireGuard configuration; a compromised coordinator can deny and delay but not forge; kernel tunnels survive agent and coordinator outages. Out of scope (§1.3): exit nodes, subnet routes, UDP-blocked networks, hard-NAT techniques, accounts, web UI, App Store.
 
 ## 2. The five decisions that shape everything
 
-**D1. Kernel WireGuard on Linux; a userspace engine only on iOS** (§5.1; log rows 2, 19). The agent never touches packets: it configures `hpk0` and `hpk-gw0` over generic netlink and the kernel owns the UDP sockets. iOS gets `gotatun` 0.10.3 `Device` with our own transports, `noise::Tunn` as fallback. *Rejected:* one userspace engine everywhere, which puts new data-plane code into the first milestone. *Risk:* dependence on kernel behaviour: the endpoint follows every authenticated packet, there are no notifications, every dump carries private keys, and relay and gateway roles need Linux 6.17 for per-interface `force_forwarding`.
+**D1. Post-quantum QUIC + X.509 mTLS primary default; Kernel WireGuard / GotaTun selectable fallback** (§5.1, §5.8; log rows 2, 19, 143, 173). By default, `hopakd` and the mobile spoke/mesh engines run `hopak-quinn` (`ML-KEM-1024` + `ML-DSA-87` X.509 mTLS over `/dev/net/tun` with RFC 8452 `AES-256-GCM-SIV` stealth and automatic TCP/443 fallback). Both kernel WireGuard (`hopak-kernel` on Linux) and `gotatun` 0.10.3 (iOS/Android) stay compiled in (`protocols = both`) and selectable in settings, CLI, and UI for kernel-only environments or stock WireGuard app spokes (R2).
 
 **D2. An owner-signed roster is the root of trust** (§3.2; rows 7, 8, 12). The roster is state with a serial, not a log; a successor is accepted when signed by an authority of the previous one. Every node verifies it and compiles its own netmap and filter. *Rejected:* the coordinator as root (proposal B); a hash chain (A, C, D), which needs a fork rule and compaction and can be stalled. *Risk:* complexity and key placement. Equal serials, rank, rival intersection and "contested hosts" fill much of log rows 48 to 75, and in shape 1 the sealed key sits on the hub (§10.2).
 

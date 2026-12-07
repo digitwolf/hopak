@@ -491,11 +491,11 @@ async fn invite_prints_the_token_on_one_line_and_shows_the_redemption_and_a_riva
     assert_eq!(token.roster_hash(), hopak_trust::roster_hash(base.roster()));
     assert_eq!(token.authority_key(), Some(&authority(&rig).public_key()));
     let hub_key: WgPublicKey = status["node"]["mesh_key"].as_str().unwrap().parse().unwrap();
-    let wg_port = u16::try_from(status["node"]["wg_port"].as_u64().unwrap()).unwrap();
+    let mesh_port = u16::try_from(status["node"]["mesh_port"].as_u64().unwrap()).unwrap();
     let introducer = token.introducer();
     assert_eq!(u16::from(introducer.node_id()), 1);
     assert_eq!(introducer.wg_key(), hub_key);
-    let lan = SocketAddr::new(IpAddr::V4(HUB_LAN), wg_port);
+    let lan = SocketAddr::new(IpAddr::V4(HUB_LAN), mesh_port);
     assert_eq!(introducer.endpoints(), [IntroducerEndpoint::Local(lan)]);
     assert_eq!(u16::from(token.coordinator().node_id()), 1);
     assert_eq!(token.coordinator().wg_key(), hub_key);

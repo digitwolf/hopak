@@ -640,7 +640,7 @@ fn a_node_of_the_graph_shows_its_details_and_its_actions_on_enter() {
     for (width, height) in [(80, 24), (160, 48)] {
         let text = sized(&app, width, height);
         for needle in [
-            "device: a phone, tablet or laptop (WireGuard app)",
+            "device: phone, tablet or laptop (PQC QUIC / WG)",
             "connects to",
             "expires",
             "in 90 d on 2027-04-15 (UTC), renewed 0 time(s)",

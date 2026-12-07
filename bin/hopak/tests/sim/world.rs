@@ -611,7 +611,7 @@ impl World {
     /// The hub's `hpk0` endpoint on its LAN, from the hub's address and the port its agent shows: where the
     /// newcomer's bootstrap peer must point, as the token's first introducer endpoint that is an address.
     pub(crate) async fn hub_endpoint(&self) -> SocketAddr {
-        let port = self.hub.status().await["node"]["wg_port"].as_u64().unwrap();
+        let port = self.hub.status().await["node"]["mesh_port"].as_u64().unwrap();
         SocketAddr::new(IpAddr::V4(HUB_LAN), u16::try_from(port).unwrap())
     }
 

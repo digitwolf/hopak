@@ -183,12 +183,13 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     ) -> Result<wire::Signed, hopak_proto::ValidationError> {
         let wg_pub = override_keys.unwrap_or(&self.keys).mesh.public_key();
         let quic_spki_commit = self.local_quic_spki_commit(wg_pub);
+        let advertised = self.advertised_ports();
         let keys = override_keys.unwrap_or(&self.keys);
         record::sign_with_lifecycle(
             keys,
             mesh,
             node,
-            self.ports,
+            advertised,
             &[],
             None,
             now,

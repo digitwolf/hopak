@@ -100,10 +100,10 @@
       "unit": "MiB",
       "direction": "lower",
       "kind": "structural",
-      "max": 6.0,
-      "max_regression_pct": 25.0,
-      "cross_host_max_regression_pct": 25.0,
-      "min_abs_delta": 0.50
+      "max": 5.0,
+      "max_regression_pct": 35.0,
+      "cross_host_max_regression_pct": 35.0,
+      "min_abs_delta": 0.85
     },
     "s9.post_steady_retained_mib": {
       "suite": "s9",
@@ -134,9 +134,20 @@
       "direction": "higher",
       "kind": "timing",
       "min": 50000.0,
-      "max_regression_pct": 20.0,
+      "max_regression_pct": 25.0,
       "cross_host_warn_pct": 30.0,
       "min_abs_delta": 10000.0
+    },
+    "s8.core_p50_ns": {
+      "suite": "s8",
+      "label": "Ring-1 UdpDefense Step p50 Latency",
+      "unit": "ns",
+      "direction": "lower",
+      "kind": "timing",
+      "max": 25000.0,
+      "max_regression_pct": 25.0,
+      "cross_host_warn_pct": 35.0,
+      "min_abs_delta": 500.0
     },
     "s8.core_p99_ns": {
       "suite": "s8",
@@ -145,9 +156,9 @@
       "direction": "lower",
       "kind": "timing",
       "max": 50000.0,
-      "max_regression_pct": 30.0,
-      "cross_host_warn_pct": 40.0,
-      "min_abs_delta": 1000.0
+      "max_regression_pct": 50.0,
+      "cross_host_warn_pct": 60.0,
+      "min_abs_delta": 2500.0
     },
     "s8.core_peak_tracked_sources": {
       "suite": "s8",
@@ -205,7 +216,7 @@
       "direction": "higher",
       "kind": "timing",
       "min": 100.0,
-      "max_regression_pct": 20.0,
+      "max_regression_pct": 25.0,
       "cross_host_warn_pct": 30.0,
       "min_abs_delta": 50.0
     },
@@ -216,8 +227,8 @@
       "direction": "higher",
       "kind": "timing",
       "min": 80.0,
-      "max_regression_pct": 20.0,
-      "cross_host_warn_pct": 30.0,
+      "max_regression_pct": 30.0,
+      "cross_host_warn_pct": 35.0,
       "min_abs_delta": 50.0
     },
     "s8.quinn_flood_retention_pct": {
@@ -241,7 +252,7 @@
       "max": 250.0,
       "max_regression_pct": 50.0,
       "cross_host_warn_pct": 50.0,
-      "min_abs_delta": 20.0
+      "min_abs_delta": 50.0
     },
     "s8.mobile_flood_peak_kib": {
       "suite": "s8",

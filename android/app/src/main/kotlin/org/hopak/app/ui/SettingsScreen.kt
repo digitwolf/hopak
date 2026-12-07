@@ -287,24 +287,75 @@ private fun ProtocolAndPqcCard(
     var portDraft by remember(s.quicPort) { mutableStateOf(s.quicPort.toString()) }
 
     SectionCard(
-        title = "Tunnel Protocol & Post-Quantum Cryptography",
-        subtitle = "Shared `hopak-spoke-engine` (`GotaTun` WireGuard + `hopak-quinn` CNSA 2.0)",
+        title = "Tunnel Protocol, PQC & Certificate Identity",
+        subtitle = "Primary: CNSA 2.0 QUIC PQC + X.509 ML-DSA mTLS (`hopak-quinn`). WireGuard (`GotaTun`) remains available as fallback.",
     ) {
         Text("Active Data-Plane Backend", style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (s.protocols != TunnelSettings.PROTOCOLS_WIREGUARD) {
+                FilterChip(
+                    selected = s.backend == TunnelSettings.BACKEND_QUINN,
+                    onClick = { viewModel.updateTunnelSettings { it.copy(backend = TunnelSettings.BACKEND_QUINN) } },
+                    label = { Text("QUIC PQC · X.509 (Primary)") },
+                )
+            }
+            if (s.protocols != TunnelSettings.PROTOCOLS_QUINN) {
+                FilterChip(
+                    selected = s.backend == TunnelSettings.BACKEND_WIREGUARD,
+                    onClick = { viewModel.updateTunnelSettings { it.copy(backend = TunnelSettings.BACKEND_WIREGUARD) } },
+                    label = { Text("WireGuard (Fallback)") },
+                )
+            }
+        }
+
+        Text("Supported Protocols", style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             FilterChip(
-                selected = s.backend == TunnelSettings.BACKEND_WIREGUARD,
-                onClick = { viewModel.updateTunnelSettings { it.copy(backend = TunnelSettings.BACKEND_WIREGUARD) } },
-                label = { Text("WireGuard (GotaTun)") },
+                selected = s.protocols == TunnelSettings.PROTOCOLS_BOTH,
+                onClick = { viewModel.updateTunnelSettings { it.copy(protocols = TunnelSettings.PROTOCOLS_BOTH) } },
+                label = { Text("QUIC PQC + WireGuard") },
             )
             FilterChip(
-                selected = s.backend == TunnelSettings.BACKEND_QUINN,
-                onClick = { viewModel.updateTunnelSettings { it.copy(backend = TunnelSettings.BACKEND_QUINN) } },
-                label = { Text("QUIC PQC (hopak-quinn)") },
+                selected = s.protocols == TunnelSettings.PROTOCOLS_QUINN,
+                onClick = {
+                    viewModel.updateTunnelSettings {
+                        it.copy(
+                            protocols = TunnelSettings.PROTOCOLS_QUINN,
+                            backend = TunnelSettings.BACKEND_QUINN,
+                        )
+                    }
+                },
+                label = { Text("QUIC PQC only") },
+            )
+            FilterChip(
+                selected = s.protocols == TunnelSettings.PROTOCOLS_WIREGUARD,
+                onClick = {
+                    viewModel.updateTunnelSettings {
+                        it.copy(
+                            protocols = TunnelSettings.PROTOCOLS_WIREGUARD,
+                            backend = TunnelSettings.BACKEND_WIREGUARD,
+                        )
+                    }
+                },
+                label = { Text("WireGuard fallback only") },
             )
         }
 
         if (s.isQuinn) {
+            Text("Certificate Identity Mode (X.509 ML-DSA)", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilterChip(
+                    selected = s.certMode == TunnelSettings.CERT_SELF_ISSUED,
+                    onClick = { viewModel.updateTunnelSettings { it.copy(certMode = TunnelSettings.CERT_SELF_ISSUED) } },
+                    label = { Text("Self-issued X.509 (Roster SPKI)") },
+                )
+                FilterChip(
+                    selected = s.certMode == TunnelSettings.CERT_OWNER_CA,
+                    onClick = { viewModel.updateTunnelSettings { it.copy(certMode = TunnelSettings.CERT_OWNER_CA) } },
+                    label = { Text("Owner CA X.509 (ML-DSA Chain)") },
+                )
+            }
+
             OutlinedTextField(
                 value = portDraft,
                 onValueChange = { raw ->

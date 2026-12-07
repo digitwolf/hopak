@@ -834,8 +834,8 @@ pub(crate) const ALL_TOOLS: &[ToolSpec] = &[
     // --- Spoke / device management (`Permission::Devices`) ---
     ToolSpec {
         name: "hopak_device_add",
-        description: "Sign a new stock/iOS WireGuard spoke into the roster (requires unlocked \
-                      authority key). Returns one-time wg-quick config.",
+        description: "Sign a new mobile/laptop spoke into the roster (Hopak QUIC PQC primary or \
+                      WireGuard fallback; requires unlocked authority key). Returns one-time QR config.",
         access: ToolAccess::Perm(Permission::Devices),
         annotations: ToolAnnotations::MUTATING,
         schema: schema_device_add,

@@ -185,6 +185,7 @@ def extract_s8_sample(s8_doc: dict[str, Any]) -> tuple[dict[str, float], dict[st
 
     metrics: dict[str, float] = {
         "s8.core_ops_per_sec": float(core["ops_per_sec"]),
+        "s8.core_p50_ns": float(core["step_latency_ns"]["p50"]),
         "s8.core_p99_ns": float(core["step_latency_ns"]["p99"]),
         "s8.core_peak_tracked_sources": float(core["bounds"]["peak_tracked_sources"]),
         "s8.core_peak_active_bans": float(core["bounds"]["peak_active_bans"]),

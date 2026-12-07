@@ -74,7 +74,27 @@ fn tunnel(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     let Some(tun) = status.get("tunnel") else {
         return Ok(());
     };
-    if tun.get("backend").and_then(Value::as_str) != Some("quinn") {
+    let Some(backend) = tun.get("backend").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let extra_proto = tun
+        .get("protocols")
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |p| format!(", protocols {}", printable(p)));
+    if backend != "quinn" {
+        let extra_wg = tun
+            .get("wg_port")
+            .and_then(Value::as_u64)
+            .map_or_else(String::new, |p| format!(", wg-port {p}"));
+        let extra_gw = tun
+            .get("gw_backend")
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |g| format!(", gw-backend {}", printable(g)));
+        writeln!(
+            out,
+            "tunnel: {} (wireguard fallback{extra_wg}{extra_gw}{extra_proto})",
+            printable(backend),
+        )?;
         return Ok(());
     }
     let field = |k: &str| tun.get(k).map_or_else(|| "-".to_owned(), text);
@@ -82,10 +102,14 @@ fn tunnel(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         .get("quic_port")
         .and_then(Value::as_u64)
         .map_or_else(String::new, |p| format!(", quic-port {p}"));
-    let extra_proto = tun
-        .get("protocols")
+    let extra_gw = tun
+        .get("gw_backend")
         .and_then(Value::as_str)
-        .map_or_else(String::new, |p| format!(", protocols {}", printable(p)));
+        .map_or_else(String::new, |g| format!(", gw-backend {}", printable(g)));
+    let extra_gw_port = tun
+        .get("gw_quic_port")
+        .and_then(Value::as_u64)
+        .map_or_else(String::new, |p| format!(", gw-quic-port {p}"));
     let extra_tcp = tun
         .get("tcp_fallback")
         .and_then(Value::as_str)
@@ -115,7 +139,7 @@ fn tunnel(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     writeln!(
         out,
         "tunnel: quinn (cert-mode {}, kem {}, sig {}, \
-         cc {}{extra_port}{extra_proto}{extra_tcp}){extra_roots}",
+         cc {}{extra_port}{extra_gw}{extra_gw_port}{extra_proto}{extra_tcp}){extra_roots}",
         field("cert_mode"),
         field("pq_kem"),
         field("pq_sig"),
@@ -1640,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn quinn_tunnel_settings_are_shown_while_kernel_backend_stays_silent() {
+    fn quinn_primary_and_kernel_fallback_tunnel_settings_are_rendered() {
         let mut doc = serde_json::json!({
             "tunnel": {
                 "backend": "kernel",
@@ -1652,8 +1676,12 @@ mod tests {
         });
         let mut buf = Vec::new();
         tunnel(&doc, &mut buf).unwrap();
-        assert_eq!(buf.as_slice(), b"");
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "tunnel: kernel (wireguard fallback)\n"
+        );
 
+        let mut buf = Vec::new();
         doc["tunnel"]["backend"] = serde_json::json!("quinn");
         doc["tunnel"]["cert_mode"] = serde_json::json!("owner-ca");
         doc["tunnel"]["pq_kem"] = serde_json::json!("mlkem1024");

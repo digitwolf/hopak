@@ -531,7 +531,7 @@
     $("overview-kpis").innerHTML = `
       <div class="kpi-card"><div class="kpi-label">Signed Roster</div><div class="kpi-value">#${esc(serial)}</div><div class="kpi-sub">${esc(roster.members ?? (node.initialised === false ? 0 : peers.length + 1))} member(s)</div></div>
       <div class="kpi-card"><div class="kpi-label">Remote Mesh Servers</div><div class="kpi-value">${esc(peers.length)}</div><div class="kpi-sub">Subnet: ${esc(mesh4)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Phones &amp; Laptops</div><div class="kpi-value">${esc(activeSpokes.length)}</div><div class="kpi-sub">QR / WireGuard devices</div></div>
+      <div class="kpi-card"><div class="kpi-label">Phones &amp; Laptops</div><div class="kpi-value">${esc(activeSpokes.length)}</div><div class="kpi-sub">PQC QUIC / WireGuard fallback</div></div>
       <div class="kpi-card"><div class="kpi-label">UDP Flood Shield</div><div class="kpi-value">${esc(defense.active_bans ?? 0)} bans</div><div class="kpi-sub">Mode: ${esc(defense.mode || "off")} · ${esc(defense.total_drops ?? 0)} drops</div></div>
       ${edgeCard}
     `;
@@ -539,7 +539,11 @@
     const coord = status.coordinator || {};
     const dnsSuffix = (status.dns && status.dns.suffix) || roster.dns_suffix || "mesh.internal";
     const fqdn = node.name ? `${node.name}.${dnsSuffix}` : "-";
-    const tunBackend = status.tunnel && status.tunnel.backend === "quinn" ? "QUIC (CNSA 2.0 PQC)" : "Kernel WireGuard";
+    const tunObj = status.tunnel || {};
+    const tunCertMode = tunObj.cert_mode === "owner-ca" ? "Owner CA X.509" : "Self-Issued X.509 SPKI";
+    const tunBackend = tunObj.backend === "kernel"
+      ? "WireGuard (Kernel Fallback)"
+      : `QUIC PQC (${tunObj.pq_kem || "mlkem1024"} · ${tunObj.pq_sig || "mldsa87"} · ${tunCertMode})`;
     const swLine = upd
       ? upd.update_available
         ? `${upd.current_version} → ${upd.latest_version || "new"} available (${upd.signature_status || "unchecked"})`
@@ -916,17 +920,20 @@
     lcPill.textContent = `Mesh Key: ${lc}`;
     lcPill.className = `pill ${lc === "current" ? "ok" : lc === "rotation_due" ? "warn" : "danger"}`;
     $("hub-rekey-kv").innerHTML = [
+      ["Primary PQC QUIC Ports (mesh / gw)", `UDP ${tun.quic_port ?? 51822} / UDP ${tun.gw_quic_port ?? 51823}`],
+      ["Certificate Identity Mode", `${tun.cert_mode || "self-issued"} (${tun.owner_ca_configured ? "Owner CA chain loaded" : "Roster SPKI-pinned X.509 ML-DSA"})`],
+      ["WireGuard Fallback Ports (mesh / gw)", `UDP ${tun.wg_port ?? 51821} / UDP ${tun.gw_port ?? 51820}`],
       ["Active hpk0 Public Key", tun.mesh_key || "-"],
       ["Staged Next Key (Announce)", tun.next_mesh_key || "None staged"],
-      ["WireGuard Ports (mesh / gw)", `UDP ${tun.wg_port ?? 51821} / UDP ${tun.gw_port ?? 51820}`],
       ["Key Rotation Due / Max Expiry", `${fmtTime(tun.mesh_key_rotation_due_at)} / ${fmtTime(tun.mesh_key_expires_at)}`],
     ]
       .map(([k, v]) => `<div class="kv-row"><span class="muted">${esc(k)}</span><span class="mono">${esc(v)}</span></div>`)
       .join("");
 
-    $("tun-backend").value = tun.backend || "kernel";
-    $("tun-gw-backend").value = tun.gw_backend || "kernel";
+    $("tun-backend").value = tun.backend || "quinn";
+    $("tun-gw-backend").value = tun.gw_backend || "quinn";
     $("tun-protocols").value = tun.protocols || "both";
+    $("tun-cert-mode").value = tun.cert_mode || "self-issued";
     $("tun-quic-port").value = tun.quic_port ?? 51822;
     $("tun-gw-quic-port").value = tun.gw_quic_port ?? 51823;
     $("tun-pq-kem").value = tun.pq_kem || "mlkem1024";
@@ -1738,6 +1745,7 @@
           backend: $("tun-backend").value,
           gw_backend: $("tun-gw-backend").value,
           protocols: $("tun-protocols").value,
+          cert_mode: $("tun-cert-mode").value,
           quic_port: Number($("tun-quic-port").value) || 51822,
           gw_quic_port: Number($("tun-gw-quic-port").value) || 51823,
           pq_kem: $("tun-pq-kem").value,
@@ -1899,9 +1907,9 @@
       showSecretModal({
         title: `Device Added: ${res.name}`,
         note: "Shown once only — the device's private key is never stored on the hub.",
-        stepsHtml: "<strong>Next on your phone or laptop:</strong><br>1. Open the <strong>Hopak</strong> or <strong>WireGuard</strong> app &rarr; tap <strong>+</strong> &rarr; <em>Scan from QR code</em> (or import the <code>.conf</code> file).<br>2. Away from home, ensure your router forwards UDP port <code>51820</code> to this hub.",
+        stepsHtml: "<strong>Next on your phone or laptop:</strong><br>1. Open the <strong>Hopak</strong> app (default PQC QUIC + X.509 mTLS) or the <strong>WireGuard</strong> fallback app &rarr; tap <strong>+</strong> &rarr; <em>Scan from QR code</em> (or import the <code>.conf</code> file).<br>2. Away from home, ensure your router forwards UDP port <code>51823</code> (PQC QUIC gateway) or UDP <code>51820</code> (if using WireGuard fallback) to this hub.",
         qrSvg: res.qr_svg,
-        textLabel: "WireGuard Configuration (wg-quick)",
+        textLabel: "Device Profile Configuration (Hopak PQC QUIC / wg-quick fallback)",
         text: res.config,
         downloadName: `${res.name}.conf`,
         lanQrSvg: res.lan_qr_svg || null,

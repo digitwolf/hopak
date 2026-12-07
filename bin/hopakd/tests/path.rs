@@ -599,8 +599,12 @@ async fn net_changed_updates_candidates_and_epoch_in_status() {
         "epoch must advance on network change: {after}"
     );
     let cands = after["paths"]["candidates"].as_array().unwrap();
+    let expected_cand = format!(
+        "203.0.113.10:{}",
+        hopakd::record::Ports::default().mesh_port(hopakd::default_backend())
+    );
     assert!(
-        cands.iter().any(|c| c["addr"] == "203.0.113.10:51821"),
+        cands.iter().any(|c| c["addr"] == expected_cand),
         "expected new local candidate in status: {cands:?}"
     );
 

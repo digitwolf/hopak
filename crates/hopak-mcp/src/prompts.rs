@@ -39,7 +39,8 @@ pub fn list() -> Vec<PromptDefinition> {
         },
         PromptDefinition {
             name: "onboard-device".to_owned(),
-            description: "Guide onboarding a new stock/iOS WireGuard spoke or Linux mesh member safely."
+            description: "Guide onboarding a new mobile/laptop spoke (QUIC PQC primary or WireGuard \
+                          fallback) or Linux mesh member safely."
                 .to_owned(),
             arguments: vec![
                 PromptArgument {
@@ -51,7 +52,8 @@ pub fn list() -> Vec<PromptDefinition> {
                 PromptArgument {
                     name: "kind".to_owned(),
                     description:
-                        "Device kind: `spoke` (phone/tablet/WireGuard app) or `member` (Linux hopakd)."
+                        "Device kind: `spoke` (phone/tablet/laptop on Hopak PQC QUIC or WireGuard) or \
+                         `member` (Linux hopakd)."
                             .to_owned(),
                     required: false,
                 },
@@ -163,7 +165,7 @@ pub fn get(
                              3. For a `spoke`, use `hopak_device_add`; for a `member`, use \
                                 `hopak_invite_create` and later confirm via `hopak_invite_pending` + \
                                 `hopak_invite_confirm`.\n\
-                             4. Remind me WireGuard private keys and join tokens are one-time secrets."
+                             4. Remind me device private keys and join tokens are one-time secrets."
                         ),
                     },
                 }],

@@ -107,7 +107,7 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
     public var peerSpkiCommitBase64: String?
 
     public static let `default` = TunnelProtocolSettings(
-        backend: "wireguard",
+        backend: "quinn",
         protocols: "both",
         quicPort: defaultQuicPort,
         certMode: "self-issued",
@@ -119,7 +119,7 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
         peerSpkiCommitBase64: nil
     )
 
-    public init(backend: String = "wireguard", protocols: String = "both", quicPort: UInt16 = defaultQuicPort,
+    public init(backend: String = "quinn", protocols: String = "both", quicPort: UInt16 = defaultQuicPort,
                 certMode: String = "self-issued", pqKem: String = "mlkem1024", pqSig: String = "mldsa87",
                 congestion: String = "unconstrained", ownerCaCertBase64: String? = nil,
                 participantCertBase64: String? = nil, peerSpkiCommitBase64: String? = nil) {

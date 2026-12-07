@@ -22,13 +22,15 @@ pub const DAY: u64 = 86_400;
 /// The words a user meets, and where to start: shown under `hopak --help`.
 const GLOSSARY: &str = "\
 Why Hopak:
-  Connect your Linux servers, laptops, iPhones, and Android devices into one encrypted private mesh.
+  Connect your Linux servers, laptops, iPhones, and Android devices into one post-quantum private mesh.
+  Primary transport: CNSA 2.0 Post-Quantum QUIC (ML-KEM-1024 + ML-DSA-87 X.509 mTLS certificates);
+  WireGuard remains built in as a selectable fallback (`--backend kernel`).
   You hold the passphrase-sealed authority key; the coordinator and relays hold zero private keys.
 
 Create or Join a Network (3 Steps):
   1. Create your hub:   sudo hopak admin init --name hub --endpoint home.example.net
   2. Check firewall:    sudo hopak doctor   (then: sudo hopak setup --ufw --nm)
-  3. Add your phone:    sudo hopak admin device add my-phone   (scan the QR in Hopak or WireGuard)
+  3. Add your phone:    sudo hopak admin device add my-phone   (Hopak PQC QUIC default; WG fallback)
 
 Grow & Manage Visually:
   Join a 2nd Linux box: sudo hopak admin invite box2   (on hub) -> sudo hopak join   (on box2)
@@ -37,7 +39,7 @@ Grow & Manage Visually:
 
 Words:
   member   a Linux computer running hopakd (such as your home hub or a cloud server)
-  device   a phone, tablet, or laptop connecting through a gateway via QR code
+  device   a phone, tablet, or laptop connecting via Hopak PQC QUIC (or WireGuard fallback) from a QR code
   roster   the signed list of members, devices, and access rules; only your authority key can sign it";
 
 /// What `hopak admin --help` prints under its subcommands.
@@ -63,8 +65,8 @@ How Joining Works (3 Steps):
 /// What `admin device add` prints under its help.
 const DEVICE_ADD_TIPS: &str = "\
 Tips:
-  In the WireGuard app: tap +, then \"Create from QR code\", and scan the code this prints.
-  Away from home, your router must forward this hub's UDP port (51820 unless changed) to it.
+  In the Hopak app (PQC QUIC + X.509 mTLS default) or WireGuard fallback app: tap +, then scan the QR code.
+  Away from home, forward UDP 51823 (PQC QUIC gateway default) or UDP 51820 (if using WireGuard fallback).
   The QR code is shown once and holds the device's private key: don't photograph or send it.
   Before it expires: `hopak admin device renew NAME`; nothing changes on the device.
   With --exit --dns ADDRESS it also reaches the internet through this hub (IPv4 only), and the hub sees
@@ -79,11 +81,11 @@ Tips:
   hub. Copy the command it prints to the hub and run it there: this one waits, then shows the QR code.
   The preshared key never leaves this computer, and the private key is shown once, in the QR code.
   Ctrl-C, or closing the terminal, forgets both keys; after 15 minutes the wait ends by itself.
-  Away from home, the router in front of this computer must forward its UDP port (51820 unless changed).";
+  Away from home, forward UDP 51823 (PQC QUIC default) or UDP 51820 (WireGuard fallback) to this computer.";
 
 /// Short one-line summary shown at the top of `hopak --help`.
-const CLI_ABOUT: &str =
-    "Self-hosted private mesh VPN — connect servers, laptops, and phones with zero keys on the coordinator";
+const CLI_ABOUT: &str = "Self-hosted post-quantum QUIC mesh VPN (X.509 mTLS primary, WireGuard fallback) \
+     with zero keys on the coordinator";
 
 /// The command line of hopak, the self-hosted zero-trust mesh VPN.
 #[derive(Debug, Parser)]
@@ -2498,7 +2500,12 @@ mod tests {
             .unwrap()
             .render_long_help()
             .to_string();
-        assert!(add.contains("Create from QR code"), "{add}");
+        assert!(
+            add.contains("scan the QR code")
+                && add.contains("PQC QUIC")
+                && add.contains("WireGuard fallback"),
+            "{add}"
+        );
     }
 
     #[test]

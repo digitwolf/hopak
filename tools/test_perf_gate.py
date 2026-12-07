@@ -49,6 +49,7 @@ def sample_s8(
     *,
     all_passed: bool = True,
     ops_per_sec: float = 340_000.0,
+    p50_ns: int = 2900,
     p99_ns: int = 3800,
     peak_tracked: int = 4096,
     peak_bans: int = 0,
@@ -72,7 +73,7 @@ def sample_s8(
         "benchmarks": {
             "core_random_ip_spray": {
                 "ops_per_sec": ops_per_sec,
-                "step_latency_ns": {"p50": 2900, "p95": 3200, "p99": p99_ns},
+                "step_latency_ns": {"p50": p50_ns, "p95": 3200, "p99": p99_ns},
                 "bounds": {
                     "peak_tracked_sources": peak_tracked,
                     "peak_active_bans": peak_bans,
@@ -183,16 +184,37 @@ class PerfGateTests(unittest.TestCase):
         self.assertEqual(len(ev_adv["warnings"]), 2)
 
     def test_small_absolute_jitter_does_not_trigger_false_positive(self) -> None:
-        base = make_snapshot(s8_doc=sample_s8(time_to_ban_ms=1))
-        # 1 ms -> 3 ms is +200% relative, but below min_abs_delta (20 ms) -> MUST PASS.
-        cand = make_snapshot(s8_doc=sample_s8(time_to_ban_ms=3))
+        base = make_snapshot(s8_doc=sample_s8(time_to_ban_ms=1, p99_ns=3800))
+        # 1 ms -> 25 ms is +2400% relative, but below min_abs_delta (50 ms) -> MUST PASS.
+        # p99 3800 -> 5800 ns (+52%) is below min_abs_delta (2500 ns) -> MUST PASS.
+        cand = make_snapshot(s8_doc=sample_s8(time_to_ban_ms=25, p99_ns=5800))
         ev = pg.evaluate_snapshot(cand, self.budgets, baseline=base, comparison_mode="same-runner")
         self.assertTrue(ev["passed"], ev)
 
-        # 1 ms -> 30 ms exceeds both +50% and 20 ms absolute delta -> MUST FAIL.
-        cand_bad = make_snapshot(s8_doc=sample_s8(time_to_ban_ms=30))
+        # 1 ms -> 60 ms exceeds both +50% and 50 ms absolute delta -> MUST FAIL.
+        cand_bad = make_snapshot(s8_doc=sample_s8(time_to_ban_ms=60))
         ev_bad = pg.evaluate_snapshot(cand_bad, self.budgets, baseline=base, comparison_mode="same-runner")
         self.assertFalse(ev_bad["passed"])
+
+    def test_core_p50_and_peak_heap_calibration(self) -> None:
+        base = make_snapshot(
+            s9_doc=sample_s9(peak_bytes=int(2.20 * pg.MIB)),
+            s8_doc=sample_s8(p50_ns=2900),
+        )
+        # Normal QUIC burst heap fluctuation (2.20 -> 2.85 MiB, +0.65 MiB < 0.85 MiB) -> MUST PASS.
+        cand_ok = make_snapshot(s9_doc=sample_s9(peak_bytes=int(2.85 * pg.MIB)))
+        ev_ok = pg.evaluate_snapshot(cand_ok, self.budgets, baseline=base, comparison_mode="same-runner")
+        self.assertTrue(ev_ok["passed"], ev_ok)
+
+        # Historical pre-opt peak heap (6.17 MiB > 5.0 MiB hard ceiling) -> MUST FAIL.
+        cand_heap_bad = make_snapshot(s9_doc=sample_s9(peak_bytes=int(6.17 * pg.MIB)))
+        ev_heap = pg.evaluate_snapshot(cand_heap_bad, self.budgets)
+        self.assertFalse(ev_heap["passed"])
+
+        # Median step latency regression (2900 -> 4000 ns, +37.9% and +1100 ns) -> MUST FAIL.
+        cand_p50_bad = make_snapshot(s8_doc=sample_s8(p50_ns=4000))
+        ev_p50 = pg.evaluate_snapshot(cand_p50_bad, self.budgets, baseline=base, comparison_mode="same-runner")
+        self.assertFalse(ev_p50["passed"])
 
     def test_retention_above_100_pct_never_triggers_false_regression(self) -> None:
         base = make_snapshot(s8_doc=sample_s8(retention_pct=125.0))

@@ -171,7 +171,7 @@ fun KeyValueRow(
 fun TunnelStatusPill(phase: HopakVpnService.TunnelPhase, backend: String?) {
     val (dotColor, label) = when (phase) {
         HopakVpnService.TunnelPhase.CONNECTED -> {
-            val proto = if (backend == "quinn") "QUIC PQC" else "WireGuard"
+            val proto = if (backend == "wireguard") "WireGuard" else "QUIC PQC"
             HopakColors.PositiveFill to "Connected · $proto"
         }
         HopakVpnService.TunnelPhase.CONNECTING -> HopakColors.CautionFill to "Connecting…"

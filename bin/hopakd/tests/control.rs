@@ -120,7 +120,7 @@ fn hub_record() -> Signed<NodeRecord> {
         seq: T0,
         wg_pub: hub_mesh_key().public_key().into(),
         gw_pub: WgSecretKey::from_bytes(&[0xC2; 32]).public_key().into(),
-        wg_port: 51_821,
+        wg_port: u32::from(hopakd::record::Ports::default().mesh_port(hopakd::default_backend())),
         gw_port: 51_820,
         cap: 1,
         local_endpoints: vec!["192.0.2.1:51821".into()],
@@ -168,7 +168,7 @@ fn box_record_of(local: &[&str], age_s: u64, cap: u32) -> Signed<NodeRecord> {
         seq: issued,
         wg_pub: box_mesh_key().public_key().into(),
         gw_pub: WgSecretKey::from_bytes(&[0xC4; 32]).public_key().into(),
-        wg_port: 51_821,
+        wg_port: u32::from(hopakd::record::Ports::default().mesh_port(hopakd::default_backend())),
         gw_port: 51_820,
         cap,
         local_endpoints: local.iter().map(ToString::to_string).collect(),
@@ -792,14 +792,20 @@ async fn a_roster_that_makes_the_member_a_relay_has_it_publish_its_addresses_at_
         .map(ToString::to_string)
         .collect();
     // The link-local and the mesh address are no candidates.
-    assert_eq!(published, ["192.0.2.3:51821", "[2001:db8::3]:51821"]);
+    let port = hopakd::record::Ports::default().mesh_port(hopakd::default_backend());
+    assert_eq!(
+        published,
+        [format!("192.0.2.3:{port}"), format!("[2001:db8::3]:{port}")]
+    );
     agent.stop().await;
 }
 
-/// A relay box whose cached record publishes 192.0.2.3:51821, and whose interfaces, if given, hold
-/// `addresses`.
+/// A relay box whose cached record publishes `192.0.2.3:<active mesh port>`, and whose interfaces, if given,
+/// hold `addresses`.
 fn relay_box(addresses: Option<Vec<IpAddr>>) -> BoxAgent {
-    relay_box_with(box_record(&["192.0.2.3:51821"]), addresses)
+    let port = hopakd::record::Ports::default().mesh_port(hopakd::default_backend());
+    let ep = format!("192.0.2.3:{port}");
+    relay_box_with(box_record(&[ep.as_str()]), addresses)
 }
 
 /// A relay box with `own` as its cached record.
@@ -844,14 +850,16 @@ async fn a_start_signs_no_change_of_the_local_endpoints_until_the_scans_have_sho
     let mut agent = relay_box(Some(addresses));
     let (_, mut server) = agent.accept().await;
     // The record the box publishes at start is the one it held: a start is no change of roles.
-    handshake_publishing(&mut server, wire::Update::default(), &["192.0.2.3:51821"]).await;
+    let port = hopakd::record::Ports::default().mesh_port(hopakd::default_backend());
+    let initial_ep = format!("192.0.2.3:{port}");
+    handshake_publishing(&mut server, wire::Update::default(), &[initial_ep.as_str()]).await;
     let status = agent
         .status_when(|status| status["coordinator"]["connected"] == true)
         .await;
     let seq = status["record"]["seq"].clone();
 
     // Once the scans have shown the new set for a minute, the box signs it.
-    assert_eq!(next_record(&mut server).await, ["198.51.100.3:51821"]);
+    assert_eq!(next_record(&mut server).await, [format!("198.51.100.3:{port}")]);
     let waited = started.elapsed();
     assert!(
         waited >= Duration::from_secs(60) && waited < Duration::from_secs(61),
@@ -866,7 +874,9 @@ async fn a_start_signs_no_change_of_the_local_endpoints_until_the_scans_have_sho
 async fn a_record_signed_again_at_start_for_its_age_keeps_the_endpoints_the_scans_have_not_confirmed() {
     // The relay was off for 8 days, so its record is due at start; its first scan finds another set.
     let old = 8 * 86_400;
-    let own = box_record_aged(&["192.0.2.3:51821"], old).into_wire();
+    let port = hopakd::record::Ports::default().mesh_port(hopakd::default_backend());
+    let initial_ep = format!("192.0.2.3:{port}");
+    let own = box_record_aged(&[initial_ep.as_str()], old).into_wire();
     let cached_seq = Signed::<NodeRecord>::from_wire(own.clone())
         .unwrap()
         .verify(mesh(), box_identity().public_key())
@@ -879,7 +889,7 @@ async fn a_record_signed_again_at_start_for_its_age_keeps_the_endpoints_the_scan
     let mut agent = relay_box_with(own, Some(addresses));
     let (_, mut server) = agent.accept().await;
     // The record published at start is a new one, with the endpoints the old one published.
-    handshake_publishing(&mut server, wire::Update::default(), &["192.0.2.3:51821"]).await;
+    handshake_publishing(&mut server, wire::Update::default(), &[initial_ep.as_str()]).await;
     let status = agent
         .status_when(|status| status["coordinator"]["connected"] == true)
         .await;
@@ -899,7 +909,9 @@ async fn a_record_signed_again_at_start_for_its_age_keeps_the_endpoints_the_scan
 #[tokio::test(start_paused = true)]
 async fn an_upgraded_agent_signs_its_record_again_at_start_with_its_capability_and_the_same_endpoints() {
     // The record a version of capability 1 signed an hour ago; the first scan finds another set.
-    let own = box_record_of(&["192.0.2.3:51821"], 3_600, 1).into_wire();
+    let port = hopakd::record::Ports::default().mesh_port(hopakd::default_backend());
+    let initial_ep = format!("192.0.2.3:{port}");
+    let own = box_record_of(&[initial_ep.as_str()], 3_600, 1).into_wire();
     let cached = Signed::<NodeRecord>::from_wire(own.clone())
         .unwrap()
         .verify(mesh(), box_identity().public_key())
@@ -910,7 +922,7 @@ async fn an_upgraded_agent_signs_its_record_again_at_start_with_its_capability_a
     let addresses = vec!["198.51.100.3".parse().unwrap()];
     let mut agent = relay_box_with(Signed::from_wire(own).unwrap(), Some(addresses));
     let (_, mut server) = agent.accept().await;
-    let published = handshake_publishing(&mut server, wire::Update::default(), &["192.0.2.3:51821"]).await;
+    let published = handshake_publishing(&mut server, wire::Update::default(), &[initial_ep.as_str()]).await;
     assert_eq!(published.cap(), hopakd::record::CAP);
     assert!(published.seq() > cached.seq(), "{published:?}");
     let status = agent
@@ -926,7 +938,9 @@ async fn a_node_that_cannot_read_its_interfaces_keeps_the_endpoints_its_record_p
     // Without devices and without given addresses no scan succeeds: the set is unknown, not empty.
     let mut agent = relay_box(None);
     let (_, mut server) = agent.accept().await;
-    handshake_publishing(&mut server, wire::Update::default(), &["192.0.2.3:51821"]).await;
+    let port = hopakd::record::Ports::default().mesh_port(hopakd::default_backend());
+    let initial_ep = format!("192.0.2.3:{port}");
+    handshake_publishing(&mut server, wire::Update::default(), &[initial_ep.as_str()]).await;
     let status = agent
         .status_when(|status| status["coordinator"]["connected"] == true)
         .await;
@@ -946,7 +960,9 @@ async fn a_server_that_never_stops_sending_holds_off_no_rebuild() {
     let addresses = vec!["198.51.100.3".parse().unwrap()];
     let mut agent = relay_box(Some(addresses));
     let (_, mut server) = agent.accept().await;
-    handshake_publishing(&mut server, wire::Update::default(), &["192.0.2.3:51821"]).await;
+    let port = hopakd::record::Ports::default().mesh_port(hopakd::default_backend());
+    let initial_ep = format!("192.0.2.3:{port}");
+    handshake_publishing(&mut server, wire::Update::default(), &[initial_ep.as_str()]).await;
     let status = agent
         .status_when(|status| status["coordinator"]["connected"] == true)
         .await;

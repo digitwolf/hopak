@@ -70,10 +70,11 @@ impl NodeFacts {
             .and_then(|bits| u32::try_from(bits).ok())
             .and_then(|bits| Roles::try_from(bits).ok())
             .unwrap_or(Roles::NONE);
-        let gw_port = node["gw_port"]
+        let gw_port = node["gateway_port"]
             .as_u64()
+            .or_else(|| node["gw_port"].as_u64())
             .and_then(|port| u16::try_from(port).ok())
-            .unwrap_or(51_820);
+            .unwrap_or(51_823);
         let wg_port = node["mesh_port"]
             .as_u64()
             .or_else(|| node["wg_port"].as_u64())

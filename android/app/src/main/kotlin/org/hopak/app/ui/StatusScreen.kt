@@ -320,11 +320,11 @@ private fun LiveConnectionCard(state: AppUiState, profile: SpokeProfile, isTable
         },
     ) {
         if (live.phase == HopakVpnService.TunnelPhase.CONNECTED && eng != null) {
-            val protoValue = if (eng.backend == "quinn") "QUIC PQC" else "WireGuard"
+            val protoValue = if (eng.backend == "quinn") "QUIC PQC" else "WireGuard (Fallback)"
             val protoSecondary = if (eng.backend == "quinn") {
                 val kem = if (eng.pqKem == "x25519-mlkem768") "X25519+ML-KEM-768" else "ML-KEM-1024"
                 val sig = if (eng.pqSig == "mldsa65") "ML-DSA-65" else "ML-DSA-87"
-                val mode = if (eng.certMode == "owner-ca") "Owner CA" else "Self-issued"
+                val mode = if (eng.certMode == "owner-ca") "Owner CA X.509" else "Self-issued X.509"
                 "$kem · $sig · $mode"
             } else {
                 null

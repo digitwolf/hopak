@@ -578,7 +578,7 @@ impl Graph {
             Facts::This { .. } => "this computer: the one this dashboard runs on",
             Facts::Member(_) => "member: a computer that runs hopak",
             Facts::Unseen => "member: a hub this computer has no peer for",
-            Facts::Device(_) => "device: a phone, tablet or laptop (WireGuard app)",
+            Facts::Device(_) => "device: phone, tablet or laptop (PQC QUIC / WG)",
         };
         let mut fields = vec![field("what", what.to_owned(), Tone::Plain)];
         if node.kind() != NodeKind::Device {

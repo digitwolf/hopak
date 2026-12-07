@@ -1017,7 +1017,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     }
 
     /// Returns [`Ports`] with `wg` set to [`Self::active_mesh_port`] for `NodeRecord` signing.
-    const fn advertised_ports(&self) -> Ports {
+    pub(super) const fn advertised_ports(&self) -> Ports {
         self.ports.advertised(self.tunnel.backend)
     }
 

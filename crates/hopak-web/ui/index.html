@@ -308,15 +308,15 @@
         <div class="card" id="hub-tunnel-card">
           <div class="card-head">
             <div>
-              <h3>Tunnel Data Plane, Post-Quantum Transport &amp; Key Rotation</h3>
-              <p class="section-hint">Persist <code>/var/lib/hopak/settings</code> (Kernel WireGuard vs CNSA 2.0 QUIC, ML-KEM / ML-DSA suites, TCP/443 fallback) and rotate this hub's <code>hpk0</code> mesh key.</p>
+              <h3>Tunnel Data Plane, Post-Quantum Transport &amp; Certificate Identity</h3>
+              <p class="section-hint">Primary transport: CNSA 2.0 Post-Quantum QUIC with X.509 ML-DSA mTLS certificate identities (<code>/var/lib/hopak/settings</code>). Kernel WireGuard remains selectable as a fallback.</p>
             </div>
             <span id="hub-key-lifecycle-pill" class="pill neutral">Key: -</span>
           </div>
 
           <div class="subcard" style="margin-bottom:14px">
             <div class="card-head" style="margin-bottom:8px">
-              <h4>Mesh WireGuard Key (<code>hpk0</code> · 90d soft / 360d max)</h4>
+              <h4>Mesh Identity &amp; Tunnel Key (<code>hpk0</code> · 90d soft / 360d max)</h4>
               <div class="btn-row" style="margin-top:0" data-perm="nodes">
                 <button type="button" class="btn ghost xs" data-rekey-phase="announce">1. Stage Next Key (Announce)</button>
                 <button type="button" class="btn ghost xs" data-rekey-phase="commit">2. Commit Staged Key</button>
@@ -331,23 +331,30 @@
               <div class="field">
                 <label for="tun-backend">Mesh Backend (hpk0)</label>
                 <select id="tun-backend" name="backend">
-                  <option value="kernel">kernel (WireGuard)</option>
-                  <option value="quinn">quinn (PQC QUIC)</option>
+                  <option value="quinn">quinn (PQC QUIC · X.509 mTLS Primary)</option>
+                  <option value="kernel">kernel (WireGuard Fallback)</option>
                 </select>
               </div>
               <div class="field">
                 <label for="tun-gw-backend">Spoke Gateway Backend (hpk-gw0)</label>
                 <select id="tun-gw-backend" name="gw_backend">
-                  <option value="kernel">kernel (WireGuard)</option>
-                  <option value="quinn">quinn (PQC QUIC)</option>
+                  <option value="quinn">quinn (PQC QUIC · X.509 mTLS Primary)</option>
+                  <option value="kernel">kernel (WireGuard Fallback / Stock App)</option>
                 </select>
               </div>
               <div class="field">
                 <label for="tun-protocols">Declared Protocols</label>
                 <select id="tun-protocols" name="protocols">
-                  <option value="both">both (WireGuard + QUIC)</option>
-                  <option value="wireguard">wireguard only</option>
-                  <option value="quinn">quinn only</option>
+                  <option value="both">both (QUIC PQC primary + WireGuard fallback)</option>
+                  <option value="quinn">quinn only (PQC QUIC exclusive)</option>
+                  <option value="wireguard">wireguard only (classical fallback)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="tun-cert-mode">Certificate Identity Mode (X.509 ML-DSA)</label>
+                <select id="tun-cert-mode" name="cert_mode">
+                  <option value="self-issued">self-issued (X.509 ML-DSA · Roster SPKI Pin)</option>
+                  <option value="owner-ca">owner-ca (X.509 ML-DSA · Root/Sub CA Chain)</option>
                 </select>
               </div>
               <div class="field">
@@ -361,14 +368,14 @@
               <div class="field">
                 <label for="tun-pq-kem">PQC Key Exchange (TLS 1.3 KEM)</label>
                 <select id="tun-pq-kem" name="pq_kem">
-                  <option value="mlkem1024">mlkem1024 (CNSA 2.0)</option>
+                  <option value="mlkem1024">mlkem1024 (CNSA 2.0 Default)</option>
                   <option value="x25519-mlkem768">x25519-mlkem768 (hybrid)</option>
                 </select>
               </div>
               <div class="field">
                 <label for="tun-pq-sig">PQC Signature Algorithm</label>
                 <select id="tun-pq-sig" name="pq_sig">
-                  <option value="mldsa87">mldsa87 (CNSA 2.0)</option>
+                  <option value="mldsa87">mldsa87 (CNSA 2.0 Default)</option>
                   <option value="mldsa65">mldsa65</option>
                 </select>
               </div>
