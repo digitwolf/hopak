@@ -29,9 +29,13 @@ use hopak_trust::{AuthoritySecretKey, Passphrase, SealParams};
 use hopak_web::api::{AppState, CSRF_HEADER_NAME, REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE, build_router};
 use hopak_web::backend::{
     ActionOutcome, AdminBackend, AuthorityStatus, DefenseBanRequest, DeviceAddRequest, DeviceAddResult,
-    DeviceExitRequest, DeviceRenewRequest, DoctorCheck, DoctorReport, InviteConfirmRequest,
-    InviteCreateRequest, InviteCreateResult, NodeSetRequest, PendingRedemption, PolicyApplyRequest,
-    PolicyCheckResult, PolicyDocument, PolicyPlanResult, RosterLogEntry, UpdateApplyRequest, UpdateStatus,
+    DeviceExitRequest, DeviceRenewRequest, DoctorCheck, DoctorReport, EdgeBypassActionRequest,
+    EdgeDnsActionRequest, EdgeExitSelectRequest, EdgeExtAddRequest, EdgeFailModeSetRequest,
+    EdgeFeedsActionRequest, HubConfigSnapshot, HubEdgeSetupRequest, HubInitRequest, HubInitResult,
+    HubJoinRequest, HubJoinResult, HubMemberConfig, HubNetcheckRequest, HubRekeyRequest,
+    HubTunnelUpdateRequest, InviteConfirmRequest, InviteCreateRequest, InviteCreateResult, NodeSetRequest,
+    PendingRedemption, PolicyApplyRequest, PolicyCheckResult, PolicyDocument, PolicyPlanResult,
+    RosterLogEntry, UpdateApplyRequest, UpdateStatus,
 };
 use hopak_web::error::BackendError;
 use hopak_web::perms::{PermissionSet, VaultScope};
@@ -246,8 +250,12 @@ impl AdminBackend for FakeBackend {
 
     async fn node_set(&self, scope: &VaultScope, req: NodeSetRequest) -> Result<ActionOutcome, BackendError> {
         self.vault.with_key(scope, Instant::now(), |_| ())?;
+        let exits = req
+            .allow_exits
+            .as_ref()
+            .map_or_else(String::new, |v| format!(" exits={}", v.join(",")));
         Ok(ActionOutcome {
-            message: format!("updated {}", req.name),
+            message: format!("updated {}{exits}", req.name),
             roster_serial: Some(14),
             details: vec![],
         })
@@ -350,6 +358,167 @@ impl AdminBackend for FakeBackend {
             message: "rolled back hopak 0.2.0 -> 0.1.0".to_owned(),
             roster_serial: None,
             details: vec!["hopak".to_owned()],
+        })
+    }
+
+    async fn hub_config(&self) -> Result<HubConfigSnapshot, BackendError> {
+        let mut snap = HubConfigSnapshot::default();
+        snap.members.push(HubMemberConfig {
+            node_id: 1,
+            name: "hub".to_owned(),
+            is_self: true,
+            app4: Some("100.80.7.1".to_owned()),
+            app6: Some("fd00::1".to_owned()),
+            roles: vec!["coordinator".to_owned(), "relay".to_owned(), "gateway".to_owned()],
+            tags: vec!["core".to_owned()],
+            static_endpoints: vec!["198.51.100.10:51821".to_owned()],
+            spoke_endpoint: Some("198.51.100.10:51820".to_owned()),
+            allowed_exits: vec!["hub-eu".to_owned()],
+            path: None,
+            path_detail: None,
+            live_endpoint: None,
+            handshake_age_s: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            gossip_live: true,
+            gossip_serial: Some(7),
+        });
+        snap.members.push(HubMemberConfig {
+            node_id: 2,
+            name: "hub-eu".to_owned(),
+            is_self: false,
+            app4: Some("100.80.7.2".to_owned()),
+            app6: Some("fd00::2".to_owned()),
+            roles: vec!["relay".to_owned(), "exit".to_owned()],
+            tags: vec!["eu".to_owned()],
+            static_endpoints: vec!["203.0.113.20:51821".to_owned()],
+            spoke_endpoint: None,
+            allowed_exits: Vec::new(),
+            path: Some("direct".to_owned()),
+            path_detail: Some("203.0.113.20:51821".to_owned()),
+            live_endpoint: Some("203.0.113.20:51821".to_owned()),
+            handshake_age_s: Some(12),
+            rx_bytes: Some(4096),
+            tx_bytes: Some(8192),
+            gossip_live: true,
+            gossip_serial: Some(7),
+        });
+        Ok(snap)
+    }
+
+    async fn hub_init(&self, scope: &VaultScope, req: HubInitRequest) -> Result<HubInitResult, BackendError> {
+        let key = AuthoritySecretKey::from_bytes(&[9_u8; 32]);
+        let authority = self.vault.unlock(scope, key, Instant::now());
+        Ok(HubInitResult {
+            name: req.name,
+            mesh_id: "4D".repeat(32),
+            mesh4: "100.80.7.0/24".to_owned(),
+            endpoint: req.endpoint,
+            roster_serial: 1,
+            authority,
+            details: vec!["signed: roster 1".to_owned()],
+        })
+    }
+
+    async fn hub_join(&self, _req: HubJoinRequest) -> Result<HubJoinResult, BackendError> {
+        Ok(HubJoinResult {
+            node_id: 3,
+            coordinator_id: 1,
+            mesh_id: "4D".repeat(32),
+            fingerprint: "ABCD EFGH IJKL MNOP QRST UVWX YZ".to_owned(),
+            not_after: 1_800_000_900,
+            details: vec!["enrolment started".to_owned()],
+        })
+    }
+
+    async fn hub_rekey(&self, req: HubRekeyRequest) -> Result<ActionOutcome, BackendError> {
+        let phase = req.phase.unwrap_or_else(|| "rotate".to_owned());
+        Ok(ActionOutcome {
+            message: format!("mesh key {phase} completed"),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_tunnel_set(&self, req: HubTunnelUpdateRequest) -> Result<ActionOutcome, BackendError> {
+        let backend = req.backend.unwrap_or_else(|| "kernel".to_owned());
+        Ok(ActionOutcome {
+            message: format!("saved tunnel settings (backend={backend})"),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_netcheck(&self, req: HubNetcheckRequest) -> Result<Value, BackendError> {
+        Ok(json!({
+            "probes": req.probes,
+            "ipv4": true,
+            "ipv6": true,
+        }))
+    }
+
+    async fn hub_edge_setup(&self, req: HubEdgeSetupRequest) -> Result<ActionOutcome, BackendError> {
+        let mode = req.mode.unwrap_or_else(|| "enforce".to_owned());
+        Ok(ActionOutcome {
+            message: format!("saved edge.json (mode={mode})"),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_edge_ext_add(&self, req: EdgeExtAddRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: format!("imported ext:{}", req.name),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_edge_ext_rm(&self, name: String) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: format!("removed ext:{name}"),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_edge_exit_select(&self, req: EdgeExitSelectRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: format!("selected exit {}", req.target),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_edge_fail_mode(&self, req: EdgeFailModeSetRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: format!("fail-mode set to {}", req.mode),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_edge_dns(&self, req: EdgeDnsActionRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: format!("edge dns {}", req.action),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_edge_bypass(&self, req: EdgeBypassActionRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: format!("edge bypass {} {}", req.action, req.target),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+
+    async fn hub_edge_feeds(&self, req: EdgeFeedsActionRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: format!("edge feeds {}", req.action),
+            roster_serial: None,
+            details: vec![],
         })
     }
 }
@@ -465,6 +634,9 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
     let (st, head, html) = https_request(addr, &browser, "GET", "/", &[], None).await;
     assert_eq!(st, 200);
     assert!(html.contains("Hopak Admin"));
+    assert!(html.contains("id=\"nav-tab-hub\""));
+    assert!(html.contains("id=\"tab-hub\""));
+    assert!(html.contains("id=\"node-edit-modal\""));
     assert!(head.to_ascii_lowercase().contains("x-frame-options: deny"));
 
     let (st, _, _) = https_request(addr, &browser, "GET", "/api/v1/status", &[], None).await;
@@ -1086,6 +1258,365 @@ async fn security_regressions_web01_web02_web03_web04_web06() {
         st, 429,
         "second immediate vault unlock attempt must be backed off"
     );
+
+    let _sent = tx.send(());
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn hub_config_peer_hubs_onboarding_tunnel_and_edge_end_to_end() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let (ca, server_cert) = store.ensure_pki(&["127.0.0.1".to_owned()]).unwrap();
+    let ca = Arc::new(ca);
+
+    store
+        .create_user("admin", "router-secret-99", PermissionSet::FULL)
+        .unwrap();
+
+    let viewer_cert = ca
+        .issue_client_cert(
+            "viewer-pad",
+            None,
+            PermissionSet::VIEWER,
+            "https://127.0.0.1:8443",
+            30,
+            unix_now(),
+        )
+        .unwrap();
+    store.record_client_cert(&viewer_cert).unwrap();
+
+    let defense_cert = ca
+        .issue_client_cert(
+            "edge-operator",
+            None,
+            PermissionSet::OPERATOR,
+            "https://127.0.0.1:8443",
+            30,
+            unix_now(),
+        )
+        .unwrap();
+    store.record_client_cert(&defense_cert).unwrap();
+
+    let acceptor = build_tls_acceptor(&ca, &server_cert).unwrap();
+    let state = Arc::new(AppState {
+        store: Arc::clone(&store),
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<FakeBackend>::default_argon2_semaphore(),
+        backend: Arc::new(FakeBackend::new("authority-pass-42")),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl: Arc::new(std::sync::RwLock::new(None)),
+    });
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_https(listener, acceptor, router, async {
+            let _closed = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let browser = tls_client(&ca, None);
+    let viewer = tls_client(&ca, Some((&viewer_cert.cert_der, &viewer_cert.key_pkcs8)));
+    let operator = tls_client(&ca, Some((&defense_cert.cert_der, &defense_cert.key_pkcs8)));
+
+    // 1. Unauthenticated /api/v1/hub/config is rejected (401); Read-only viewer succeeds (200).
+    let (st, _, _) = https_request(addr, &browser, "GET", "/api/v1/hub/config", &[], None).await;
+    assert_eq!(st, 401);
+
+    let (st, _, cfg_body) = https_request(addr, &viewer, "GET", "/api/v1/hub/config", &[], None).await;
+    assert_eq!(st, 200, "viewer hub_config failed: {cfg_body}");
+    let cfg_json: Value = serde_json::from_str(&cfg_body).unwrap();
+    assert_eq!(cfg_json["hub_name"], "hub");
+    assert_eq!(cfg_json["members"].as_array().unwrap().len(), 2);
+    assert_eq!(cfg_json["members"][1]["name"], "hub-eu");
+    assert_eq!(
+        cfg_json["members"][1]["static_endpoints"][0],
+        "203.0.113.20:51821"
+    );
+
+    // 2. Viewer and Operator (`read,defense`) lack `nodes` -> onboarding, tunnel, ext-wg rejected (403).
+    for path_and_body in [
+        (
+            "/api/v1/hub/init",
+            r#"{"name":"hub","endpoint":"198.51.100.10:51820","passphrase":"secret-init-pass-99"}"#,
+        ),
+        ("/api/v1/hub/join", r#"{"token":"hpk1.secret-join-token-value"}"#),
+        ("/api/v1/hub/rekey", r#"{"phase":"announce"}"#),
+        ("/api/v1/hub/netcheck", r#"{"probes":["203.0.113.20:51821"]}"#),
+        (
+            "/api/v1/hub/edge/ext",
+            r#"{"name":"mullvad","config":"[Interface]\nPrivateKey = SECRETWGKEY999\n"}"#,
+        ),
+    ] {
+        let (st, _, _) = https_request(
+            addr,
+            &operator,
+            "POST",
+            path_and_body.0,
+            &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+            Some(path_and_body.1),
+        )
+        .await;
+        assert_eq!(st, 403, "operator without nodes must 403 on {}", path_and_body.0);
+    }
+
+    // 3. Operator (`read,defense`) CAN manage runtime exit pinning, fail-mode, DNS, bypass, and feeds;
+    //    Viewer (`read` only) is rejected with 403.
+    let (st, _, _) = https_request(
+        addr,
+        &viewer,
+        "POST",
+        "/api/v1/hub/edge/exit",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"target":"hopak:hub-eu"}"#),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    for (path, payload) in [
+        ("/api/v1/hub/edge/exit", r#"{"target":"hopak:hub-eu"}"#),
+        (
+            "/api/v1/hub/edge/fail-mode",
+            r#"{"mode":"emergency_open","ttl":"15m"}"#,
+        ),
+        (
+            "/api/v1/hub/edge/dns",
+            r#"{"action":"block","domain":"ads.example.net"}"#,
+        ),
+        (
+            "/api/v1/hub/edge/bypass",
+            r#"{"action":"add","target":"192.0.2.55"}"#,
+        ),
+        (
+            "/api/v1/hub/edge/feeds",
+            r#"{"action":"enable","preset":"tier1"}"#,
+        ),
+    ] {
+        let (st, _, body) = https_request(
+            addr,
+            &operator,
+            "POST",
+            path,
+            &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, 200, "operator failed on {path}: {body}");
+    }
+
+    // 4. Browser admin logs in and exercises onboarding, node allow_exits, tunnel, netcheck, and ext WG.
+    let (st, head, body) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/auth/login",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"username":"admin","password":"router-secret-99"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "admin login: {body}");
+    let login_json: Value = serde_json::from_str(&body).unwrap();
+    let csrf = login_json["csrf_token"].as_str().unwrap().to_owned();
+    let cookie = head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().split(';').next().unwrap().to_owned())
+        .unwrap();
+    let auth_hdrs = [
+        ("Cookie", cookie.as_str()),
+        (CSRF_HEADER_NAME, csrf.as_str()),
+        (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+    ];
+
+    // Short passphrase rejected with 400 on /api/v1/hub/init.
+    let (st, _, _) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/hub/init",
+        &auth_hdrs,
+        Some(r#"{"name":"hub","endpoint":"198.51.100.10:51820","passphrase":"short"}"#),
+    )
+    .await;
+    assert_eq!(st, 400, "passphrase under 8 chars must be 400");
+
+    // Valid /api/v1/hub/init unlocks the caller's authority vault scope automatically!
+    let (st, _, init_body) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/hub/init",
+        &auth_hdrs,
+        Some(
+            r#"{"name":"hub","endpoint":"198.51.100.10:51820","passphrase":"UltraSecretInitPassphrase-77"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "hub init failed: {init_body}");
+    let init_json: Value = serde_json::from_str(&init_body).unwrap();
+    assert_eq!(init_json["authority"]["unlocked"], true);
+
+    // Because hub_init unlocked this session's vault scope, PATCH /api/v1/nodes/hub with allow_exits
+    // succeeds immediately without a separate /authority/unlock call.
+    let node_payload = json!({
+        "static_endpoints": ["198.51.100.10:51821"],
+        "spoke_endpoint": "198.51.100.10:51820",
+        "allow_exits": ["hub-eu", "hub-us"],
+    })
+    .to_string();
+    let (st, _, node_body) = https_request(
+        addr,
+        &browser,
+        "PATCH",
+        "/api/v1/nodes/hub",
+        &auth_hdrs,
+        Some(&node_payload),
+    )
+    .await;
+    assert_eq!(st, 200, "PATCH /api/v1/nodes/hub failed: {node_body}");
+    assert!(node_body.contains("exits=hub-eu,hub-us"), "{node_body}");
+
+    // Join existing hub returns 26-char fingerprint.
+    let (st, _, join_body) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/hub/join",
+        &auth_hdrs,
+        Some(r#"{"token":"hpk1.UltraSecretJoinTokenValue999"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "hub join failed: {join_body}");
+    assert!(join_body.contains("ABCD EFGH"), "{join_body}");
+
+    // Tunnel settings, rekey, netcheck (with >8 probes bound check), Edge setup, and ext WG import/rm.
+    let (st, _, _) = https_request(
+        addr,
+        &browser,
+        "PUT",
+        "/api/v1/hub/tunnel",
+        &auth_hdrs,
+        Some(r#"{"backend":"quinn","pq_kem":"mlkem1024","tcp_fallback":"auto"}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, _, _) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/hub/rekey",
+        &auth_hdrs,
+        Some(r#"{"phase":"announce"}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let nine_probes = json!({
+        "probes": [
+            "198.51.100.1:51821", "198.51.100.2:51821", "198.51.100.3:51821",
+            "198.51.100.4:51821", "198.51.100.5:51821", "198.51.100.6:51821",
+            "198.51.100.7:51821", "198.51.100.8:51821", "198.51.100.9:51821",
+        ]
+    })
+    .to_string();
+    let (st, _, _) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/hub/netcheck",
+        &auth_hdrs,
+        Some(&nine_probes),
+    )
+    .await;
+    assert_eq!(st, 400, "more than 8 netcheck probes must return 400");
+
+    let (st, _, nc_body) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/hub/netcheck",
+        &auth_hdrs,
+        Some(r#"{"probes":["203.0.113.20:51821"]}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "netcheck failed: {nc_body}");
+
+    let edge_payload = json!({
+        "mode": "enforce",
+        "wan_if": "eth0",
+        "lan_if": "eth1",
+        "lan_cidr": "192.0.2.0/24",
+        "lan_gw_ip": "192.0.2.1",
+    })
+    .to_string();
+    let (st, _, _) = https_request(
+        addr,
+        &browser,
+        "PUT",
+        "/api/v1/hub/edge",
+        &auth_hdrs,
+        Some(&edge_payload),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let ext_payload = json!({
+        "name": "trunk-ch",
+        "config": concat!(
+            "[Interface]\nPrivateKey = UltraSecretWireGuardPrivKey888\n",
+            "Address = 198.51.100.50/32\n[Peer]\nPublicKey = PeerPubKey\n",
+            "Endpoint = 203.0.113.99:51820\n"
+        ),
+    })
+    .to_string();
+    let (st, _, _) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/hub/edge/ext",
+        &auth_hdrs,
+        Some(&ext_payload),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, _, _) = https_request(
+        addr,
+        &browser,
+        "DELETE",
+        "/api/v1/hub/edge/ext/trunk-ch",
+        &auth_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 5. Secret redaction audit check: passphrase, join token, and WG PrivateKey MUST NOT appear in /audit!
+    let (st, _, audit_body) = https_request(
+        addr,
+        &browser,
+        "GET",
+        "/api/v1/audit?limit=100",
+        &[("Cookie", cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "audit log failed: {audit_body}");
+    assert!(audit_body.contains("hub.init"));
+    assert!(audit_body.contains("hub.join"));
+    assert!(audit_body.contains("hub.edge.ext.add"));
+    assert!(!audit_body.contains("UltraSecretInitPassphrase-77"));
+    assert!(!audit_body.contains("UltraSecretJoinTokenValue999"));
+    assert!(!audit_body.contains("UltraSecretWireGuardPrivKey888"));
 
     let _sent = tx.send(());
     srv_handle.await.unwrap();

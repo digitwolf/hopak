@@ -33,6 +33,7 @@
 //! | Print the agent's timings and counts for Prometheus | [`metrics::prometheus`] |
 //! | Check the host and apply what it lacks | [`doctor`] |
 //! | A dashboard on the terminal, with the admin commands one key away | [`dash`] |
+//! | Local MCP server for AI-assisted hub administration (stdio & localhost HTTP) | [`mcp`] |
 //! | Check for, PQC-verify (`ML-DSA-87` + `SHA-384`), install, and roll back GitHub releases | [`update`] |
 //! | Print text another process wrote | [`untrusted::printable`] |
 //!
@@ -72,6 +73,7 @@ pub mod edge_feeds;
 pub mod enrol;
 pub mod join;
 pub mod log;
+pub mod mcp;
 pub mod metrics;
 pub mod netcheck;
 pub mod policy;
@@ -87,3 +89,5 @@ pub mod untrusted;
 pub mod update;
 pub mod web;
 pub mod web_backend;
+pub(crate) mod web_edge;
+pub(crate) mod web_hub;

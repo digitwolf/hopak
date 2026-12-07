@@ -27,6 +27,7 @@ hopak-ffi = { path = "crates/hopak-ffi", version = "0.3.0" }
 hopak-sim = { path = "crates/hopak-sim", version = "0.3.0" }
 hopak-update = { path = "crates/hopak-update", version = "0.3.0" }
 hopak-web = { path = "crates/hopak-web", version = "0.3.0" }
+hopak-mcp = { path = "crates/hopak-mcp", version = "0.3.0" }
 hopakd = { path = "bin/hopakd", version = "0.3.0", default-features = false }
 
 # External crates are added one at a time, by the change that first needs them: a minimum version,

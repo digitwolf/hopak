@@ -159,13 +159,25 @@ pub fn render(config: &StockConfig<'_>) -> Zeroizing<String> {
 /// The text as a QR code for a terminal, two modules per character, light on dark, with its quiet zone.
 pub fn qr(text: &str) -> anyhow::Result<Zeroizing<String>> {
     let code = QrCode::new(text.as_bytes())?;
+    Ok(render_qr_code(&code))
+}
+
+/// Renders a QR code for a terminal, falling back to low error correction for larger bundles (such as
+/// mobile admin certificate bundles), with its quiet zone and wiped on drop.
+pub fn qr_or_dense(text: &str) -> anyhow::Result<Zeroizing<String>> {
+    let code = QrCode::new(text.as_bytes())
+        .or_else(|_err| QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::L))?;
+    Ok(render_qr_code(&code))
+}
+
+fn render_qr_code(code: &QrCode) -> Zeroizing<String> {
     let image = code
         .render::<Dense1x2>()
         .dark_color(Dense1x2::Light)
         .light_color(Dense1x2::Dark)
         .quiet_zone(true)
         .build();
-    Ok(Zeroizing::new(image))
+    Zeroizing::new(image)
 }
 
 #[cfg(test)]

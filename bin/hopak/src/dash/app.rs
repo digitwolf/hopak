@@ -120,9 +120,18 @@ impl Run {
                      later."
                 )
             }
+            ["admin", "init", ..] => "What happens now: choose a NEW passphrase (typed twice) to seal \
+                                      this mesh's root authority key in /var/lib/hopak-admin/authority.key, \
+                                      then hopak signs roster 1. Store a copy of that file and passphrase \
+                                      safely."
+                .to_owned(),
+            ["join", ..] => "What happens now: paste the hpk1... join token from your hub and press Enter \
+                             (characters are hidden as you paste). hopak will print a 26-character \
+                             fingerprint—compare it on your hub and confirm."
+                .to_owned(),
             ["admin", "device", "add", ..] => "What happens now: hopak asks for the mesh passphrase, then \
-                                              shows a QR code once. In the WireGuard app tap +, then \
-                                              \"Create from QR code\", and scan it. The code holds the \
+                                              shows a QR code once. In the Hopak or WireGuard app tap +, \
+                                              then \"Create from QR code\", and scan it. The code holds the \
                                               device's private key: don't photograph or send it."
                 .to_owned(),
             ["admin", "confirm", ..] => "What happens now: hopak asks for the mesh passphrase and shows \
@@ -174,10 +183,10 @@ pub(crate) const MENU: [(&str, &str, &str, Action); 23] = [
     (
         "◆",
         "Create a mesh with this computer as its hub",
-        "",
+        "c",
         Action::Form(FormKind::Init),
     ),
-    ("→", "Join a mesh with a join token", "", Action::Join),
+    ("→", "Join a mesh with a join token", "j", Action::Join),
     (
         "+",
         "Add a device (phone, tablet, laptop) with a QR code",
@@ -821,6 +830,11 @@ impl App {
                 let index = digit.to_digit(10).and_then(|digit| usize::try_from(digit).ok());
                 self.show(Tab::by_index(index.unwrap_or(1).saturating_sub(1)))
             }
+            (KeyCode::Char('j'), false)
+                if self.tab == Tab::Overview && self.snapshot.is_some() && !self.initialised() =>
+            {
+                self.act(Action::Join)
+            }
             (KeyCode::Down | KeyCode::Char('j'), _) | (KeyCode::Char('n'), true) => {
                 self.select(|at, _| at + 1);
                 None
@@ -861,6 +875,9 @@ impl App {
                 None
             }
             (KeyCode::Char('d'), _) => self.act(Action::Doctor),
+            (KeyCode::Char('c'), false) if self.snapshot.is_some() && !self.initialised() => {
+                self.open(FormKind::Init)
+            }
             (KeyCode::Char(c), false) if self.initialised() => self.on_action_key(c),
             _ => None,
         }

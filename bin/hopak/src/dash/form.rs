@@ -137,10 +137,13 @@ impl FormKind {
     fn own_fields(self) -> Vec<Input> {
         match self {
             Self::Init => vec![
-                Input::required("name", "this computer's name in the mesh, e.g. home"),
+                Input::required("name", "this computer's name in the mesh, e.g. hub"),
                 Input::required(
                     "address",
-                    "where devices reach it from outside: a DNS name or public IP; add :port if not 51820",
+                    concat!(
+                        "DNS name or IP where devices reach it ",
+                        "(e.g. hub.example.net or 192.0.2.10; edit via e)"
+                    ),
                 ),
             ],
             Self::SpokeAdd => vec![
@@ -156,7 +159,7 @@ impl FormKind {
                 ),
                 Input::optional(
                     "internet",
-                    "empty: the mesh only; or 1-4 public DNS servers (IPv4) to send all its traffic via this hub",
+                    "empty: mesh only; or 1-4 IPv4 DNS resolvers (e.g. 198.51.100.53) to route internet here",
                 ),
             ],
             Self::SpokeRenew => vec![
@@ -172,12 +175,15 @@ impl FormKind {
                 ),
                 Input::optional(
                     "dns",
-                    "with on: 1-4 public DNS servers (IPv4), separated by spaces; not one at home",
+                    "with on: 1-4 IPv4 DNS resolvers (e.g. 198.51.100.53), separated by spaces; not LAN IPs",
                 ),
             ],
             Self::Invite => vec![
                 Input::required("name", "a name for the computer, e.g. office-pc"),
-                Input::optional("roles", "usually empty; or coordinator, relay, gateway, witness"),
+                Input::optional(
+                    "roles",
+                    "usually empty; or coordinator, relay, gateway, witness, exit, edge",
+                ),
                 Input::optional("tags", "for the policy, separated by spaces or commas"),
                 Input::with("expires", "how long the token works: 15m to 24h", "15m"),
             ],
@@ -199,11 +205,14 @@ impl FormKind {
                     "a DNS name or public IP; add :port if its port is not 51820",
                 ),
             ],
-            Self::PolicyCheck => vec![Input::optional("file", "a policy text; empty: the roster's own")],
-            Self::PolicyPlan => vec![Input::required("file", "the new policy text")],
+            Self::PolicyCheck => vec![Input::optional(
+                "file",
+                "path to a policy .toml file; empty: test the roster's active policy",
+            )],
+            Self::PolicyPlan => vec![Input::required("file", "path to the new policy .toml file")],
             Self::PolicyApply => vec![
-                Input::required("file", "the policy text plan read"),
-                Input::required("plan hash", "as `admin policy plan` printed it"),
+                Input::required("file", "path to the policy .toml file `plan` read"),
+                Input::required("plan hash", "64-hex plan hash printed by `admin policy plan`"),
             ],
         }
     }

@@ -16,7 +16,10 @@ use hopak_trust::Passphrase;
 use hopak_web::api::{AppState, CSRF_HEADER_NAME, REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE, build_router};
 use hopak_web::backend::{
     ActionOutcome, AdminBackend, AuthorityStatus, DefenseBanRequest, DeviceAddRequest, DeviceAddResult,
-    DeviceExitRequest, DeviceRenewRequest, DoctorReport, InviteConfirmRequest, InviteCreateRequest,
+    DeviceExitRequest, DeviceRenewRequest, DoctorReport, EdgeBypassActionRequest, EdgeDnsActionRequest,
+    EdgeExitSelectRequest, EdgeExtAddRequest, EdgeFailModeSetRequest, EdgeFeedsActionRequest,
+    HubConfigSnapshot, HubEdgeSetupRequest, HubInitRequest, HubInitResult, HubJoinRequest, HubJoinResult,
+    HubNetcheckRequest, HubRekeyRequest, HubTunnelUpdateRequest, InviteConfirmRequest, InviteCreateRequest,
     InviteCreateResult, NodeSetRequest, PendingRedemption, PolicyApplyRequest, PolicyCheckResult,
     PolicyDocument, PolicyPlanResult, RosterLogEntry, UpdateApplyRequest, UpdateStatus,
 };
@@ -255,6 +258,103 @@ impl AdminBackend for NoopBackend {
         })
     }
     async fn update_rollback(&self) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_config(&self) -> Result<HubConfigSnapshot, BackendError> {
+        Ok(HubConfigSnapshot::default())
+    }
+    async fn hub_init(&self, scope: &VaultScope, req: HubInitRequest) -> Result<HubInitResult, BackendError> {
+        Ok(HubInitResult {
+            name: req.name,
+            mesh_id: "00".repeat(32),
+            mesh4: "100.80.7.0/24".to_owned(),
+            endpoint: req.endpoint,
+            roster_serial: 1,
+            authority: self.authority_status(scope).await?,
+            details: vec![],
+        })
+    }
+    async fn hub_join(&self, _req: HubJoinRequest) -> Result<HubJoinResult, BackendError> {
+        Ok(HubJoinResult {
+            node_id: 2,
+            coordinator_id: 1,
+            mesh_id: "00".repeat(32),
+            fingerprint: "AAAA BBBB CCCC DDDD EEEE FFFF GG".to_owned(),
+            not_after: 1_800_000_900,
+            details: vec![],
+        })
+    }
+    async fn hub_rekey(&self, _req: HubRekeyRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_tunnel_set(&self, _req: HubTunnelUpdateRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_netcheck(&self, _req: HubNetcheckRequest) -> Result<Value, BackendError> {
+        Ok(json!({}))
+    }
+    async fn hub_edge_setup(&self, _req: HubEdgeSetupRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_edge_ext_add(&self, _req: EdgeExtAddRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_edge_ext_rm(&self, _name: String) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_edge_exit_select(&self, _req: EdgeExitSelectRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_edge_fail_mode(&self, _req: EdgeFailModeSetRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_edge_dns(&self, _req: EdgeDnsActionRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_edge_bypass(&self, _req: EdgeBypassActionRequest) -> Result<ActionOutcome, BackendError> {
+        Ok(ActionOutcome {
+            message: String::new(),
+            roster_serial: None,
+            details: vec![],
+        })
+    }
+    async fn hub_edge_feeds(&self, _req: EdgeFeedsActionRequest) -> Result<ActionOutcome, BackendError> {
         Ok(ActionOutcome {
             message: String::new(),
             roster_serial: None,

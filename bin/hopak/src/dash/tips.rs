@@ -85,8 +85,8 @@ fn turning(tips: &[&str], now: u64) -> Tip {
 fn needed(app: &App, snapshot: &Snapshot) -> Option<Tip> {
     if !snapshot.initialised {
         return Some(Tip::new(
-            "press space, then \"Create a mesh\" on the computer that stays at home and on, or \"Join a \
-             mesh\" with a join token from the hub."
+            "press c to \"Create a mesh\" on this hub, j to \"Join a mesh\" with a join token, or space for \
+             the full menu."
                 .to_owned(),
             Tone::Warn,
         ));
@@ -187,9 +187,10 @@ fn spoke_tip(snapshot: &Snapshot) -> Option<Tip> {
     }
     if snapshot.spokes.is_empty() && snapshot.roles.contains("gateway") {
         return Some(Tip::new(
-            "add your phone with a: hopak shows a QR code, and in the WireGuard app you tap + and scan it."
+            "add your phone with a: hopak shows a QR code, and in the Hopak or WireGuard app you tap + and \
+             scan it."
                 .to_owned(),
-            Tone::Plain,
+            Tone::Accent,
         ));
     }
     None

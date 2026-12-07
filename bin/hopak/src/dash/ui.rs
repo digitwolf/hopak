@@ -142,12 +142,20 @@ fn maybe(text: Option<&str>) -> Span<'static> {
     )
 }
 
+fn bar_title() -> Line<'static> {
+    Line::from(vec![
+        span(" ╞", Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
+        span("◈", Style::new().fg(theme::ORANGE).add_modifier(Modifier::BOLD)),
+        span("╡", Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
+        span(
+            " hopak ",
+            Style::new().fg(theme::BRIGHT).add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
 fn draw_bar(frame: &mut Frame<'_>, app: &App, now: Instant, area: Rect) {
-    let title = Line::from(vec![span(
-        " ◆ hopak ",
-        Style::new().fg(theme::MAGENTA).add_modifier(Modifier::BOLD),
-    )]);
-    let block = theme::frame(true).title(title);
+    let block = theme::frame(true).title(bar_title());
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -191,29 +199,8 @@ fn draw_bar(frame: &mut Frame<'_>, app: &App, now: Instant, area: Rect) {
             right.push(toned("   ● ", tone));
             right.push(toned("coordinator", Tone::Plain));
         }
-        if let Some(defense) = &snapshot.defense {
-            if let Some(ports) = defense.flood_ports_label() {
-                right.push(toned("   ✗ ", Tone::Bad));
-                right.push(span(
-                    format!("FLOOD MODE: {ports}"),
-                    theme::tone(Tone::Bad).add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                let (mark, label, tone) = match defense.mode.as_str() {
-                    "enforce" => {
-                        let label = if defense.active_bans > 0 {
-                            format!("ARMED ({} ban)", defense.active_bans)
-                        } else {
-                            "ARMED".to_owned()
-                        };
-                        ("   ● ", label, Tone::Good)
-                    }
-                    "monitor" => ("   ▲ ", "MONITOR".to_owned(), Tone::Warn),
-                    _ => ("   ○ ", "DEFENSE OFF".to_owned(), Tone::Dim),
-                };
-                right.push(toned(mark, tone));
-                right.push(toned(label, tone));
-            }
+        if snapshot.initialised {
+            push_bar_defense(&mut right, snapshot);
         }
         if let Some(edge) = &snapshot.edge {
             let (mark, label, tone) = if let Some(exit) = &edge.active_exit {
@@ -242,6 +229,34 @@ fn draw_bar(frame: &mut Frame<'_>, app: &App, now: Instant, area: Rect) {
     );
 }
 
+fn push_bar_defense(right: &mut Vec<Span<'static>>, snapshot: &super::model::Snapshot) {
+    let Some(defense) = &snapshot.defense else {
+        return;
+    };
+    if let Some(ports) = defense.flood_ports_label() {
+        right.push(toned("   ✗ ", Tone::Bad));
+        right.push(span(
+            format!("FLOOD MODE: {ports}"),
+            theme::tone(Tone::Bad).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        let (mark, label, tone) = match defense.mode.as_str() {
+            "enforce" => {
+                let label = if defense.active_bans > 0 {
+                    format!("UDP shield ({} ban)", defense.active_bans)
+                } else {
+                    "UDP shield".to_owned()
+                };
+                ("   ● ", label, Tone::Good)
+            }
+            "monitor" => ("   ▲ ", "UDP monitor".to_owned(), Tone::Warn),
+            _ => ("   ○ ", "UDP shield off".to_owned(), Tone::Dim),
+        };
+        right.push(toned(mark, tone));
+        right.push(toned(label, tone));
+    }
+}
+
 fn draw_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let titles = Tab::ALL
         .iter()
@@ -263,10 +278,16 @@ fn draw_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn draw_keys(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let contextual: &[(&str, &str)] = match (app.tab, app.snapshot.as_ref().is_some_and(|s| s.initialised)) {
-        (_, false) => &[],
-        (Tab::Overview, true) => &[("a", "add device"), ("i", "invite computer"), ("e", "address")],
-        (Tab::Members, true) => &[
+    let contextual: &[(&str, &str)] = match (
+        app.tab,
+        app.snapshot.is_some(),
+        app.snapshot.as_ref().is_some_and(|s| s.initialised),
+    ) {
+        (Tab::Overview, true, false) => &[("c", "create hub"), ("j", "join mesh"), ("d", "doctor")],
+        (_, true, false) => &[("c", "create hub"), ("d", "doctor")],
+        (_, false, _) => &[],
+        (Tab::Overview, _, true) => &[("a", "add device"), ("i", "invite computer"), ("e", "address")],
+        (Tab::Members, _, true) => &[
             ("j/k", "move"),
             ("enter", "actions"),
             ("i", "invite"),
@@ -274,7 +295,7 @@ fn draw_keys(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("x", "remove"),
             ("e", "address"),
         ],
-        (Tab::Spokes, true) => &[
+        (Tab::Spokes, _, true) => &[
             ("j/k", "move"),
             ("enter", "actions"),
             ("a", "add"),
@@ -282,15 +303,15 @@ fn draw_keys(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("n", "internet"),
             ("x", "remove"),
         ],
-        (Tab::Doctor, true) => &[("d", "check again"), ("u", "set up ufw"), ("n", "NetworkManager")],
-        (Tab::Performance, true) => &[("R", "measure again")],
-        (Tab::Graph, true) if app.graph_detailed.get() => &[
+        (Tab::Doctor, _, true) => &[("d", "check again"), ("u", "set up ufw"), ("n", "NetworkManager")],
+        (Tab::Performance, _, true) => &[("R", "measure again")],
+        (Tab::Graph, _, true) if app.graph_detailed.get() => &[
             ("←↓↑→ hjkl", "move"),
             ("tab", "every node"),
             ("enter", "details"),
             ("v", "compact"),
         ],
-        (Tab::Graph, true) => &[
+        (Tab::Graph, _, true) => &[
             ("←↓↑→ hjkl", "move"),
             ("tab", "every node"),
             ("enter", "details"),
@@ -386,7 +407,97 @@ fn fields_card(frame: &mut Frame<'_>, title: &str, fields: &[Field], area: Rect)
     frame.render_widget(Paragraph::new(lines).block(theme::card(title, false)), area);
 }
 
+fn draw_uninitialised_overview(frame: &mut Frame<'_>, snapshot: &Snapshot, area: Rect) {
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(area);
+    let welcome = vec![
+        Line::from(toned("This computer is in no mesh yet.", Tone::Warn)),
+        Line::default(),
+        Line::from(toned(
+            "Hopak connects your Linux servers, laptops, and phones into one encrypted private mesh. \
+             You hold the passphrase-sealed authority key; the coordinator and relays hold zero private \
+             keys.",
+            Tone::Plain,
+        )),
+        Line::default(),
+        Line::from(vec![
+            span(" c ", theme::key()),
+            toned(" Create a mesh with this computer as its hub", Tone::Accent),
+        ]),
+        Line::from(toned(
+            "     Choose a passphrase to seal /var/lib/hopak-admin/authority.key and sign roster 1.",
+            Tone::Dim,
+        )),
+        Line::default(),
+        Line::from(vec![
+            span(" j ", theme::key()),
+            toned(" Join an existing mesh with a join token", Tone::Accent),
+        ]),
+        Line::from(toned(
+            "     Paste an hpk1... token created on your hub (`hopak admin invite <name>`).",
+            Tone::Dim,
+        )),
+        Line::default(),
+        Line::from(toned("After creating your hub:", Tone::Plain)),
+        Line::from(vec![
+            toned("  1. Press ", Tone::Dim),
+            span("d", theme::key()),
+            toned(" (Doctor) to check firewall & forwarding rules.", Tone::Dim),
+        ]),
+        Line::from(vec![
+            toned("  2. Press ", Tone::Dim),
+            span("a", theme::key()),
+            toned(" to add your phone or laptop via a one-time QR code.", Tone::Dim),
+        ]),
+        Line::from(vec![
+            toned("  3. Press ", Tone::Dim),
+            span("space", theme::key()),
+            toned(" anytime to open the searchable menu of all actions.", Tone::Dim),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(welcome)
+            .wrap(Wrap { trim: false })
+            .block(theme::card("Welcome to Hopak — Get Started", true)),
+        left,
+    );
+
+    let [node_area, right_bottom] = Layout::vertical([
+        Constraint::Length(clamp(snapshot.node.len()).saturating_add(2)),
+        Constraint::Fill(1),
+    ])
+    .areas(right);
+    fields_card(frame, "Node", &snapshot.node, node_area);
+
+    let health_area = if snapshot.enrolment.is_empty() {
+        right_bottom
+    } else {
+        let [enrolment, rest] = Layout::vertical([
+            Constraint::Length(clamp(snapshot.enrolment.len()).saturating_add(2)),
+            Constraint::Fill(1),
+        ])
+        .areas(right_bottom);
+        fields_card(frame, "Enrolment", &snapshot.enrolment, enrolment);
+        rest
+    };
+    let health_lines: Vec<Line<'_>> = snapshot
+        .health
+        .iter()
+        .map(|(status, line)| Line::from(vec![status_mark(*status), toned(format!(" {line}"), Tone::Plain)]))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(health_lines)
+            .wrap(Wrap { trim: true })
+            .block(theme::card("Health", false)),
+        health_area,
+    );
+}
+
 fn draw_overview(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect) {
+    if !snapshot.initialised {
+        draw_uninitialised_overview(frame, snapshot, area);
+        return;
+    }
     let tallest = [&snapshot.node, &snapshot.roster, &snapshot.coordinator]
         .iter()
         .map(|fields| fields.len())
@@ -568,6 +679,19 @@ fn draw_members(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rec
         app.member,
     );
     let Some(row) = snapshot.members.get(app.member) else {
+        let hint = vec![Line::from(vec![
+            toned("No members yet. Press ", Tone::Dim),
+            span("c", theme::key()),
+            toned(" to create a hub on this computer, or ", Tone::Dim),
+            span("space", theme::key()),
+            toned(" to join an existing mesh.", Tone::Dim),
+        ])];
+        frame.render_widget(
+            Paragraph::new(hint)
+                .wrap(Wrap { trim: true })
+                .block(theme::card("Getting Started", false)),
+            detail,
+        );
         return;
     };
     let rate = row.key.as_ref().and_then(|key| app.traffic.rates.get(key));
@@ -600,7 +724,8 @@ fn draw_members(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rec
     if row.kind == MemberKind::This {
         fields.push(Field {
             label: "this one",
-            value: "the computer this dashboard runs on".to_owned(),
+            value: "the computer this dashboard runs on (press i to invite another Linux computer)"
+                .to_owned(),
             tone: Tone::Dim,
         });
     }
@@ -767,6 +892,33 @@ fn internet_words(exit: bool) -> &'static str {
     }
 }
 
+fn draw_empty_spokes(frame: &mut Frame<'_>, snapshot: &Snapshot, detail: Rect) {
+    let msg = if snapshot.initialised {
+        Line::from(vec![
+            toned("No phones, tablets, or laptops added yet. Press ", Tone::Plain),
+            span("a", theme::key()),
+            toned(
+                " to generate a one-time QR code for the Hopak or WireGuard app.",
+                Tone::Plain,
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            toned("Create your mesh hub first (press ", Tone::Dim),
+            span("c", theme::key()),
+            toned("), then press ", Tone::Dim),
+            span("a", theme::key()),
+            toned(" here to add your phone via QR code.", Tone::Dim),
+        ])
+    };
+    frame.render_widget(
+        Paragraph::new(vec![msg])
+            .wrap(Wrap { trim: true })
+            .block(theme::card("Getting Started", false)),
+        detail,
+    );
+}
+
 fn draw_spokes(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect) {
     let rows = snapshot.spokes.iter().map(spoke_row).collect();
     let detail = draw_table(
@@ -801,6 +953,7 @@ fn draw_spokes(frame: &mut Frame<'_>, app: &App, snapshot: &Snapshot, area: Rect
         app.spoke,
     );
     let Some(row) = snapshot.spokes.get(app.spoke) else {
+        draw_empty_spokes(frame, snapshot, detail);
         return;
     };
     let lapses = match (row.lapse, row.not_after) {
@@ -1155,7 +1308,7 @@ fn draw_confirm(frame: &mut Frame<'_>, confirm: &Confirm, area: Rect) {
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
-    const KEYS: [(&str, &str); 17] = [
+    const KEYS: [(&str, &str); 18] = [
         ("space  m", "the menu: every action, with a search"),
         (
             "tab  1-6",
@@ -1186,17 +1339,25 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         ("e", "set the address devices connect to"),
         ("d", "check this computer (the doctor)"),
         ("u  n", "on the Doctor tab: set up ufw, NetworkManager"),
-        ("?  q  esc", "this help; q and esc quit"),
+        ("?  q  esc", "this help (any key closes help; q and esc quit)"),
+        (
+            "c  j",
+            "before a mesh exists: create a hub here (c), or join with a token (j)",
+        ),
         (
             "",
             "Changes run hopak on this terminal; it asks for the passphrase.",
         ),
     ];
-    const WORDS: [(&str, &str); 4] = [
-        ("member", "a computer that runs hopak, such as the hub"),
-        ("device", "a phone, tablet or laptop on the WireGuard app"),
-        ("hub", "the computer devices connect through (gateway)"),
-        ("roster", "the signed list of members and devices"),
+    const WORDS: [(&str, &str); 5] = [
+        ("member", "a Linux computer running hopakd, such as your hub"),
+        ("device", "a phone, tablet or laptop connected via QR code"),
+        ("hub", "the gateway computer devices connect through"),
+        ("roster", "the signed list of members, devices, and access rules"),
+        (
+            "passphrase",
+            "unlocks /var/lib/hopak-admin/authority.key to sign changes",
+        ),
     ];
     let mut lines: Vec<Line<'_>> = KEYS
         .iter()
@@ -1391,7 +1552,7 @@ mod tests {
         app.on_status(Ok(hub()), Instant::now());
         let overview = screen(&app, 140, 40);
         for needle in [
-            "◆ hopak",
+            "╞◈╡ hopak",
             "hub",
             "node 1",
             "roster 7",

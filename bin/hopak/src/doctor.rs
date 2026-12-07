@@ -320,8 +320,16 @@ fn unknown(check: doctor::Check, summary: &str) -> Finding {
 /// and spokes near expiry. Each line with its status.
 pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
     let mut lines = Vec::new();
+    let uninitialised = status.pointer("/node/initialised") == Some(&Value::Bool(false));
     let coord = &status["coordinator"];
-    if coord["connected"] == Value::Bool(true) {
+    if uninitialised {
+        lines.push((
+            Status::Info,
+            "mesh: no network configured yet (create a hub with \
+             `sudo hopak admin init --name hub --endpoint <host>`, or join one with `sudo hopak join`)"
+                .to_owned(),
+        ));
+    } else if coord["connected"] == Value::Bool(true) {
         lines.push((Status::Ok, "coordinator: connected".to_owned()));
     } else {
         lines.push((
@@ -560,7 +568,14 @@ pub fn confirm(
 ) -> anyhow::Result<bool> {
     if plan.file.is_none() && plan.commands.is_empty() {
         by_hand(plan, out)?;
-        writeln!(out, "nothing to do")?;
+        if !args.ufw && !args.nm {
+            writeln!(
+                out,
+                "nothing to do (pass --ufw, --nm, or both: e.g. `sudo hopak setup --ufw --nm`)"
+            )?;
+        } else {
+            writeln!(out, "nothing to do")?;
+        }
         return Ok(false);
     }
     writeln!(out, "hopak setup will:")?;

@@ -531,7 +531,7 @@ pub(crate) async fn call_edge_json(sock: &Path, req: Req) -> anyhow::Result<Valu
     }
 }
 
-fn parse_cidr_arg(text: &str) -> anyhow::Result<IpNet> {
+pub(crate) fn parse_cidr_arg(text: &str) -> anyhow::Result<IpNet> {
     let Some((addr_s, len_s)) = text.split_once('/') else {
         let v4: Ipv4Addr = text
             .parse()

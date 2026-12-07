@@ -46,7 +46,7 @@ pub const REQUEST_HEADER_VALUE: &str = "1";
 const MAX_API_BODY_BYTES: usize = 256 * 1024;
 
 /// Retry-After hint (seconds) returned when the bounded Argon2id semaphore is saturated.
-const ARGON2_BUSY_RETRY_SECS: u64 = 2;
+pub(crate) const ARGON2_BUSY_RETRY_SECS: u64 = 2;
 
 /// Shared application state injected into every Axum route handler.
 pub struct AppState<B: AdminBackend> {
@@ -87,7 +87,7 @@ impl<B: AdminBackend> std::fmt::Debug for AppState<B> {
 
 /// Builds the complete `hopak-web` Axum router (embedded UI + `/api/v1/*` endpoints).
 pub fn build_router<B: AdminBackend>(state: Arc<AppState<B>>) -> Router {
-    Router::new()
+    let base = Router::new()
         // Embedded router Web UI
         .route("/", get(ui::index_html))
         .route("/assets/app.css", get(ui::app_css))
@@ -151,7 +151,8 @@ pub fn build_router<B: AdminBackend>(state: Arc<AppState<B>>) -> Router {
         .route("/api/v1/admin/certs/{id}/revoke", post(revoke_cert::<B>))
         .route("/api/v1/admin/certs/{id}/rotate", post(rotate_cert::<B>))
         .route("/api/v1/admin/crl", get(get_admin_crl::<B>))
-        .route("/api/v1/admin/crl/refresh", post(refresh_admin_crl::<B>))
+        .route("/api/v1/admin/crl/refresh", post(refresh_admin_crl::<B>));
+    crate::api_hub::register_hub_routes(base)
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .layer(middleware::from_fn(csrf_origin_guard))
         .layer(middleware::from_fn(security_headers))
@@ -258,7 +259,7 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
 
 /// Unified HTTP JSON error response.
 #[derive(Debug)]
-struct ApiError {
+pub(crate) struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
@@ -402,10 +403,10 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 /// Authenticates the incoming request via mTLS client certificate or browser session cookie.
-async fn authenticate<B: AdminBackend>(
+pub(crate) async fn authenticate<B: AdminBackend>(
     state: &Arc<AppState<B>>,
     peer: Option<&PeerTlsInfo>,
     headers: &HeaderMap,
@@ -508,7 +509,7 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-async fn audit<B: AdminBackend>(
+pub(crate) async fn audit<B: AdminBackend>(
     state: &AppState<B>,
     principal: &Principal,
     action: &'static str,
@@ -1240,6 +1241,8 @@ struct NodeSetBody {
     #[serde(default)]
     spoke_endpoint: Option<String>,
     #[serde(default)]
+    allow_exits: Option<Vec<String>>,
+    #[serde(default)]
     force: bool,
 }
 
@@ -1265,6 +1268,7 @@ async fn node_set<B: AdminBackend>(
                 rm_tags: body.rm_tags,
                 static_endpoints: body.static_endpoints,
                 spoke_endpoint: body.spoke_endpoint,
+                allow_exits: body.allow_exits,
                 force: body.force,
             },
         )

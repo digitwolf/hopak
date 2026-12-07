@@ -40,11 +40,23 @@ pub fn attach_cached_update(document: &mut Value, state_dir: &Path) {
     }
 }
 
+/// Whether an error chain contains an OS `PermissionDenied` cause.
+fn is_permission_denied(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |e| e.source())
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 /// The agent's status document.
 pub async fn fetch(agent_socket: &Path) -> anyhow::Result<Value> {
-    let mut agent = LocalClient::connect(agent_socket)
-        .await
-        .context("the local agent is not reachable")?;
+    let mut agent = LocalClient::connect(agent_socket).await.map_err(|err| {
+        let context = if is_permission_denied(&err) {
+            "the local agent is not reachable (permission denied: run with `sudo`)"
+        } else {
+            "the local agent is not reachable"
+        };
+        anyhow::Error::new(err).context(context)
+    })?;
     let reply = agent
         .request(&wire::LocalRequest::from(Req::Status(wire::LocalStatus {})))
         .await

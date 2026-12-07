@@ -275,6 +275,16 @@ impl TunnelSettings {
             source,
         })
     }
+
+    /// Reads any existing `owner_ca_cert` and `participant_cert` paths configured in `<state_dir>/settings`
+    /// so callers updating non-path settings (such as `hopak-web`) preserve local operator certificate paths.
+    pub fn read_cert_paths(dir: &StateDir) -> (Option<PathBuf>, Option<PathBuf>) {
+        let settings_path = dir.root().join(SETTINGS_FILE);
+        match load_overrides_file(&settings_path) {
+            Ok(ov) => (ov.owner_ca_cert, ov.participant_cert),
+            Err(_) => (None, None),
+        }
+    }
 }
 
 fn merge_overrides(base: TunnelOverrides, high: &TunnelOverrides) -> TunnelOverrides {

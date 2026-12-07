@@ -6,18 +6,24 @@
 //! policy safety, PSK hand-off, and coordinator submission sequence as `hopak admin`.
 
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use hopak_core::defense::BanKey;
 use hopak_host::doctor::Status as HostStatus;
 use hopak_policy::Policy;
+use hopak_proto::{AddressPlan, Mesh4, MeshId, NodeId};
 use hopak_trust::{AuthoritySecretKey, Passphrase};
 use hopak_web::backend::{
     ActionOutcome, AdminBackend, AuthorityStatus, DefenseBanRequest, DeviceAddRequest, DeviceAddResult,
-    DeviceExitRequest, DeviceRenewRequest, DoctorCheck, DoctorReport, InviteConfirmRequest,
-    InviteCreateRequest, InviteCreateResult, NodeSetRequest, PendingRedemption, PolicyApplyRequest,
-    PolicyCheckResult, PolicyDocument, PolicyPlanResult, RosterLogEntry, UpdateApplyRequest, UpdateStatus,
+    DeviceExitRequest, DeviceRenewRequest, DoctorCheck, DoctorReport, EdgeBypassActionRequest,
+    EdgeDnsActionRequest, EdgeExitSelectRequest, EdgeExtAddRequest, EdgeFailModeSetRequest,
+    EdgeFeedsActionRequest, HubConfigSnapshot, HubEdgeSetupRequest, HubInitRequest, HubInitResult,
+    HubJoinRequest, HubJoinResult, HubNetcheckRequest, HubRekeyRequest, HubTunnelUpdateRequest,
+    InviteConfirmRequest, InviteCreateRequest, InviteCreateResult, NodeSetRequest, PendingRedemption,
+    PolicyApplyRequest, PolicyCheckResult, PolicyDocument, PolicyPlanResult, RosterLogEntry,
+    UpdateApplyRequest, UpdateStatus,
 };
 use hopak_web::error::BackendError;
 use hopak_web::perms::VaultScope;
@@ -42,16 +48,40 @@ use crate::{defense, doctor, enrol, log, metrics, roster, status};
 #[derive(Debug)]
 pub struct HopakAdminBackend {
     paths: Paths,
+    state_dir: PathBuf,
     vault: AuthorityVault,
 }
 
 impl HopakAdminBackend {
     /// Creates a new live backend bound to `paths` with an authority vault idle timeout.
-    pub const fn new(paths: Paths, vault_idle: Duration) -> Self {
+    pub fn new(paths: Paths, vault_idle: Duration) -> Self {
         Self {
             paths,
+            state_dir: PathBuf::from("/var/lib/hopak"),
             vault: AuthorityVault::new(vault_idle),
         }
+    }
+
+    /// Overrides the agent state directory holding `settings`, `edge.json`, and `ext-exits/`.
+    #[must_use]
+    pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = state_dir;
+        self
+    }
+
+    /// Returns the hub socket and admin directory paths configured on this backend.
+    pub(crate) const fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// Returns the agent state directory configured on this backend.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Returns the session-scoped authority key vault.
+    pub(crate) const fn vault(&self) -> &AuthorityVault {
+        &self.vault
     }
 
     async fn authority_pub_fingerprint(&self) -> Option<String> {
@@ -82,7 +112,9 @@ impl HopakAdminBackend {
             .map_err(map_anyhow)
     }
 
-    async fn read_verified_base(&self) -> Result<(roster::Base, hopak_proto::NodeId), BackendError> {
+    pub(crate) async fn read_verified_base(
+        &self,
+    ) -> Result<(roster::Base, hopak_proto::NodeId), BackendError> {
         let dir = self.paths.admin_dir.clone();
         let pub_key = tokio::task::spawn_blocking(move || AdminDir::new(&dir).public_key())
             .await
@@ -111,11 +143,18 @@ impl HopakAdminBackend {
 
 impl AdminBackend for HopakAdminBackend {
     async fn status(&self) -> Result<Value, BackendError> {
-        status::fetch(&self.paths.agent_socket)
-            .await
-            .map_err(|err| BackendError::Unavailable {
-                message: format!("{err:#}"),
-            })
+        let mut doc =
+            status::fetch(&self.paths.agent_socket)
+                .await
+                .map_err(|err| BackendError::Unavailable {
+                    message: format!("{err:#}"),
+                })?;
+        status::attach_cached_update(
+            &mut doc,
+            std::path::Path::new(hopak_update::state::DEFAULT_STATE_DIR),
+        );
+        enrich_status_for_web(&mut doc);
+        Ok(doc)
     }
 
     async fn doctor(&self) -> Result<DoctorReport, BackendError> {
@@ -629,6 +668,11 @@ impl AdminBackend for HopakAdminBackend {
             Some(v) => (v, false),
             None => (Vec::new(), false),
         };
+        let (allow_exits, clear_allowed_exits) = match req.allow_exits {
+            Some(v) if v.is_empty() => (Vec::new(), true),
+            Some(v) => (v, false),
+            None => (Vec::new(), false),
+        };
         let args = NodeSetArgs {
             name: req.name.clone(),
             spoke_endpoint: req.spoke_endpoint,
@@ -638,8 +682,8 @@ impl AdminBackend for HopakAdminBackend {
             rm_tags: req.rm_tags,
             static_endpoints,
             clear_static_endpoints,
-            allow_exits: Vec::new(),
-            clear_allowed_exits: false,
+            allow_exits,
+            clear_allowed_exits,
             sign,
         };
         let serial = admin::node_set_with_session(&self.paths, &args, &mut session, &mut out)
@@ -932,6 +976,62 @@ impl AdminBackend for HopakAdminBackend {
             details: outcome.restored_binaries,
         })
     }
+
+    async fn hub_config(&self) -> Result<HubConfigSnapshot, BackendError> {
+        self.hub_config_impl().await
+    }
+
+    async fn hub_init(&self, scope: &VaultScope, req: HubInitRequest) -> Result<HubInitResult, BackendError> {
+        self.hub_init_impl(scope, req).await
+    }
+
+    async fn hub_join(&self, req: HubJoinRequest) -> Result<HubJoinResult, BackendError> {
+        self.hub_join_impl(req).await
+    }
+
+    async fn hub_rekey(&self, req: HubRekeyRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_rekey_impl(req).await
+    }
+
+    async fn hub_tunnel_set(&self, req: HubTunnelUpdateRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_tunnel_set_impl(req).await
+    }
+
+    async fn hub_netcheck(&self, req: HubNetcheckRequest) -> Result<Value, BackendError> {
+        self.hub_netcheck_impl(req).await
+    }
+
+    async fn hub_edge_setup(&self, req: HubEdgeSetupRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_edge_setup_impl(req).await
+    }
+
+    async fn hub_edge_ext_add(&self, req: EdgeExtAddRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_edge_ext_add_impl(req).await
+    }
+
+    async fn hub_edge_ext_rm(&self, name: String) -> Result<ActionOutcome, BackendError> {
+        self.hub_edge_ext_rm_impl(name).await
+    }
+
+    async fn hub_edge_exit_select(&self, req: EdgeExitSelectRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_edge_exit_select_impl(req).await
+    }
+
+    async fn hub_edge_fail_mode(&self, req: EdgeFailModeSetRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_edge_fail_mode_impl(req).await
+    }
+
+    async fn hub_edge_dns(&self, req: EdgeDnsActionRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_edge_dns_impl(req).await
+    }
+
+    async fn hub_edge_bypass(&self, req: EdgeBypassActionRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_edge_bypass_impl(req).await
+    }
+
+    async fn hub_edge_feeds(&self, req: EdgeFeedsActionRequest) -> Result<ActionOutcome, BackendError> {
+        self.hub_edge_feeds_impl(req).await
+    }
 }
 
 /// Decouples unprivileged `hopak-web` update apply from `/usr/bin` writes by triggering the
@@ -993,7 +1093,7 @@ const fn sign_args(force: bool) -> SignArgs {
     }
 }
 
-fn split_lines(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn split_lines(bytes: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(bytes)
         .lines()
         .map(str::trim)
@@ -1128,7 +1228,7 @@ fn render_spoke_configs(
     clippy::needless_pass_by_value,
     reason = "signature matches `.map_err(map_anyhow)` conversion sites cleanly"
 )]
-fn map_anyhow(err: anyhow::Error) -> BackendError {
+pub(crate) fn map_anyhow(err: anyhow::Error) -> BackendError {
     let text = format!("{err:#}");
     let lower = text.to_ascii_lowercase();
     if lower.contains("not found") || lower.contains("no device") || lower.contains("no open invite") {
@@ -1139,5 +1239,241 @@ fn map_anyhow(err: anyhow::Error) -> BackendError {
         BackendError::Unavailable { message: text }
     } else {
         BackendError::InvalidRequest { message: text }
+    }
+}
+
+fn split_role_list(val: Option<&Value>) -> Vec<Value> {
+    match val {
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && *part != "-" && *part != "none")
+            .map(|part| Value::String(part.to_owned()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn build_address_plan(doc: &Value) -> Option<AddressPlan> {
+    let mesh4_str = doc.pointer("/roster/mesh4").and_then(Value::as_str)?;
+    let mesh4 = Mesh4::from_str(mesh4_str).ok()?;
+    let mesh_id_hex = doc.pointer("/node/mesh_id").and_then(Value::as_str)?;
+    let mesh_bytes = hopakd::text::parse_hex(mesh_id_hex)?;
+    let mesh_id = MeshId::try_from(mesh_bytes.as_slice()).ok()?;
+    Some(AddressPlan::new(mesh4, &mesh_id))
+}
+
+pub(crate) fn app_ips_for(
+    plan: Option<&AddressPlan>,
+    raw_id: Option<u64>,
+) -> (Option<String>, Option<String>) {
+    let Some(plan) = plan else {
+        return (None, None);
+    };
+    let Some((v4, v6)) = raw_id
+        .and_then(|n| u16::try_from(n).ok())
+        .and_then(NodeId::new)
+        .and_then(|id| plan.app(id).ok())
+    else {
+        return (None, None);
+    };
+    (Some(v4.to_string()), Some(v6.to_string()))
+}
+
+fn enrich_node_and_spokes(doc: &mut Value, plan: Option<&AddressPlan>, mesh4: Option<String>) {
+    let hub_id = doc.pointer("/node/node_id").and_then(Value::as_u64);
+    let (hub_v4, hub_v6) = app_ips_for(plan, hub_id);
+    if let Some(node_obj) = doc.get_mut("node").and_then(Value::as_object_mut) {
+        let roles = split_role_list(node_obj.get("roles"));
+        node_obj.insert("roles".to_owned(), Value::Array(roles));
+        if !node_obj.contains_key("mesh4")
+            && let Some(m4) = mesh4
+        {
+            node_obj.insert("mesh4".to_owned(), Value::String(m4));
+        }
+        if !node_obj.contains_key("app4")
+            && let Some(v4) = hub_v4
+        {
+            node_obj.insert("app4".to_owned(), Value::String(v4));
+        }
+        if !node_obj.contains_key("app6")
+            && let Some(v6) = hub_v6
+        {
+            node_obj.insert("app6".to_owned(), Value::String(v6));
+        }
+    }
+    if let Some(spokes) = doc.get_mut("spokes").and_then(Value::as_array_mut) {
+        for spoke in spokes {
+            let sid = spoke.get("node_id").and_then(Value::as_u64);
+            let (sv4, sv6) = app_ips_for(plan, sid);
+            if let Some(obj) = spoke.as_object_mut() {
+                if !obj.contains_key("app4")
+                    && let Some(v4) = sv4
+                {
+                    obj.insert("app4".to_owned(), Value::String(v4));
+                }
+                if !obj.contains_key("app6")
+                    && let Some(v6) = sv6
+                {
+                    obj.insert("app6".to_owned(), Value::String(v6));
+                }
+            }
+        }
+    }
+}
+
+/// Enriches `hopakd`'s raw status JSON with normalized `roles` arrays, derived `AddressPlan`
+/// mesh IPs (`app4`/`app6`), and top-level `peers`/`invites` views expected by `hopak-web` and
+/// mobile mTLS admin clients.
+fn enrich_status_for_web(doc: &mut Value) {
+    let plan = build_address_plan(doc);
+    let mesh4 = doc
+        .pointer("/roster/mesh4")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    enrich_node_and_spokes(doc, plan.as_ref(), mesh4);
+
+    let mut members = Vec::new();
+    let mut invites = Vec::new();
+    let live_hpk0: Vec<Value> = doc
+        .get("devices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|dev| dev.get("device").and_then(Value::as_str) == Some("hpk0"))
+        .flat_map(|dev| dev.get("peers").and_then(Value::as_array).into_iter().flatten())
+        .cloned()
+        .collect();
+
+    if let Some(netmap_peers) = doc.pointer("/netmap/peers").and_then(Value::as_array) {
+        for peer in netmap_peers {
+            let kind = peer.get("kind").and_then(Value::as_str);
+            if kind == Some("member") {
+                let pid = peer.get("node_id").and_then(Value::as_u64);
+                let (pv4, pv6) = app_ips_for(plan.as_ref(), pid);
+                let key = peer.get("key").and_then(Value::as_str);
+                let live = key.and_then(|k| {
+                    live_hpk0
+                        .iter()
+                        .find(|lp| lp.get("key").and_then(Value::as_str) == Some(k))
+                });
+                let endpoint = live
+                    .and_then(|lp| lp.get("endpoint"))
+                    .filter(|v| !v.is_null())
+                    .or_else(|| peer.get("first_endpoint"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let hs_age = live
+                    .and_then(|lp| lp.get("handshake_age_s"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let rx = live
+                    .and_then(|lp| lp.get("rx_bytes"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let tx = live
+                    .and_then(|lp| lp.get("tx_bytes"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                members.push(serde_json::json!({
+                    "name": peer.get("name").cloned().unwrap_or(Value::Null),
+                    "node_id": peer.get("node_id").cloned().unwrap_or(Value::Null),
+                    "app4": pv4,
+                    "app6": pv6,
+                    "endpoint": endpoint,
+                    "handshake_age_s": hs_age,
+                    "rx_bytes": rx,
+                    "tx_bytes": tx,
+                    "roles": split_role_list(peer.get("roles")),
+                    "tags": split_role_list(peer.get("tags")),
+                }));
+            } else if kind == Some("invite") {
+                invites.push(serde_json::json!({
+                    "name": peer.get("name").cloned().unwrap_or(Value::Null),
+                    "node_id": peer.get("node_id").cloned().unwrap_or(Value::Null),
+                    "not_after": peer.get("not_after").cloned().unwrap_or(Value::Null),
+                }));
+            }
+        }
+    }
+    if let Some(root) = doc.as_object_mut() {
+        if !root.contains_key("peers") {
+            root.insert("peers".to_owned(), Value::Array(members));
+        }
+        if !root.contains_key("invites") {
+            root.insert("invites".to_owned(), Value::Array(invites));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrich_status_populates_mesh_ips_roles_peers_and_invites() {
+        let mesh_id = MeshId::from_bytes([0x42_u8; 32]);
+        let mut doc = serde_json::json!({
+            "node": {
+                "initialised": true,
+                "name": "hub",
+                "node_id": 1,
+                "roles": "coordinator, gateway",
+                "mesh_id": hex(mesh_id.as_bytes()),
+            },
+            "roster": { "serial": 3, "mesh4": "100.80.7.0/24" },
+            "netmap": {
+                "peers": [
+                    {
+                        "device": "hpk0",
+                        "kind": "member",
+                        "node_id": 2,
+                        "name": "box2",
+                        "key": "k-box2",
+                        "roles": "relay, witness",
+                        "first_endpoint": "198.51.100.7:51821",
+                    },
+                    {
+                        "device": "hpk0",
+                        "kind": "invite",
+                        "node_id": 3,
+                        "name": "laptop-linux",
+                        "not_after": 1_800_000_000_u64,
+                    }
+                ]
+            },
+            "devices": [{
+                "device": "hpk0",
+                "peers": [{
+                    "key": "k-box2",
+                    "endpoint": "203.0.113.9:51821",
+                    "handshake_age_s": 12,
+                    "rx_bytes": 4096,
+                    "tx_bytes": 8192,
+                }]
+            }],
+            "spokes": [{
+                "node_id": 4,
+                "name": "my-phone",
+                "standing": "active",
+                "exit": false,
+            }]
+        });
+
+        enrich_status_for_web(&mut doc);
+
+        assert_eq!(doc["node"]["app4"], "100.80.7.1");
+        assert_eq!(doc["node"]["mesh4"], "100.80.7.0/24");
+        assert_eq!(
+            doc["node"]["roles"],
+            serde_json::json!(["coordinator", "gateway"])
+        );
+        assert_eq!(doc["spokes"][0]["app4"], "100.80.7.4");
+        assert_eq!(doc["peers"][0]["name"], "box2");
+        assert_eq!(doc["peers"][0]["app4"], "100.80.7.2");
+        assert_eq!(doc["peers"][0]["endpoint"], "203.0.113.9:51821");
+        assert_eq!(doc["peers"][0]["roles"], serde_json::json!(["relay", "witness"]));
+        assert_eq!(doc["invites"][0]["name"], "laptop-linux");
     }
 }

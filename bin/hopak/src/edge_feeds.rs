@@ -112,7 +112,8 @@ async fn run_rpc(sock: &Path, action: &str, out: &mut impl Write) -> anyhow::Res
     Ok(())
 }
 
-fn run_list(state_dir: &Path, as_json: bool, out: &mut impl Write) -> anyhow::Result<()> {
+/// Collects the curated Tier-1 and Tier-2 Threat-IP feed preset metadata and local file stats.
+pub(crate) fn collect_preset_rows(state_dir: &Path) -> Vec<Value> {
     let settings = EdgeSettings::load(state_dir).unwrap_or_default();
     let now = SystemTime::now();
     let mut rows = Vec::with_capacity(THREAT_FEED_PRESETS.len());
@@ -143,6 +144,40 @@ fn run_list(state_dir: &Path, as_json: bool, out: &mut impl Write) -> anyhow::Re
             "description": preset.description,
         }));
     }
+    rows
+}
+
+/// Enables a curated Threat-IP preset (`tier1` or a built-in preset ID) without accepting local paths.
+pub(crate) fn enable_curated_preset(
+    state_dir: &Path,
+    preset: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    run_enable(state_dir, preset, None, out)
+}
+
+/// Disables a configured Threat-IP preset in `edge.json`.
+pub(crate) fn disable_preset(state_dir: &Path, preset: &str, out: &mut impl Write) -> anyhow::Result<()> {
+    run_disable(state_dir, preset, out)
+}
+
+/// Downloads enabled (or single curated) Threat-IP presets over TLS 1.3 and reloads `hopakd`.
+pub(crate) async fn update_presets(
+    sock: &Path,
+    state_dir: &Path,
+    only_preset: Option<&str>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    run_update(sock, state_dir, only_preset, false, out).await
+}
+
+/// Triggers an atomic Threat-IP and DNS feed reload in `hopakd`.
+pub(crate) async fn reload_feeds(sock: &Path) -> anyhow::Result<Value> {
+    call_feeds_rpc(sock, "reload").await
+}
+
+fn run_list(state_dir: &Path, as_json: bool, out: &mut impl Write) -> anyhow::Result<()> {
+    let rows = collect_preset_rows(state_dir);
 
     if as_json {
         writeln!(

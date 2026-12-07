@@ -480,9 +480,9 @@ fn dash_renders_defense_badges_and_overview_card() {
     // Absent defense object -> no Defense card or badges.
     let plain = render_dash(base.clone());
     assert!(!plain.contains("FLOOD MODE"), "{plain}");
-    assert!(!plain.contains("ARMED"), "{plain}");
+    assert!(!plain.contains("UDP shield"), "{plain}");
 
-    // Enforce mode (quiet) -> ARMED badge + Defense card.
+    // Enforce mode (quiet) -> UDP shield badge + Defense card.
     let mut armed = base.clone();
     armed["defense"] = json!({
         "mode": "enforce",
@@ -493,11 +493,11 @@ fn dash_renders_defense_badges_and_overview_card() {
         "total_drops": 321,
     });
     let armed_screen = render_dash(armed);
-    assert!(armed_screen.contains("ARMED (2 ban)"), "{armed_screen}");
+    assert!(armed_screen.contains("UDP shield (2 ban)"), "{armed_screen}");
     assert!(armed_screen.contains("Defense"), "{armed_screen}");
     assert!(armed_screen.contains("321 dropped"), "{armed_screen}");
 
-    // Monitor mode -> MONITOR badge.
+    // Monitor mode -> UDP monitor badge.
     let mut monitor = base.clone();
     monitor["defense"] = json!({
         "mode": "monitor",
@@ -507,7 +507,7 @@ fn dash_renders_defense_badges_and_overview_card() {
         "total_drops": 0,
     });
     let monitor_screen = render_dash(monitor);
-    assert!(monitor_screen.contains("MONITOR"), "{monitor_screen}");
+    assert!(monitor_screen.contains("UDP monitor"), "{monitor_screen}");
 
     // Flood Mode -> FLOOD MODE badge with port number.
     let mut flood = base;

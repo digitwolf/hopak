@@ -258,6 +258,9 @@ fn event_loop(
                 let outcome = on_terminal(terminal, paths, &command)?;
                 app.on_finished(&command, &outcome);
                 let _best_effort = requests.try_send(Request::Refresh);
+                if command.args.first().map(String::as_str) == Some("setup") {
+                    let _best_effort = requests.try_send(Request::Doctor);
+                }
             }
         }
     }

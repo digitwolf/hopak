@@ -13,7 +13,7 @@ use clap::Parser;
 #[cfg(feature = "backend-quinn")]
 use hopak::args::QuicCaCommand;
 use hopak::args::{
-    AdminArgs, AdminCommand, AuthorityCommand, BackupCommand, Cli, Command, DashArgs, DeviceCommand,
+    AdminArgs, AdminCommand, AuthorityCommand, BackupCommand, Cli, Command, DashArgs, DeviceCommand, McpArgs,
     NodeCommand, Paths, PolicyCommand, SpokeCommand, WebCommand,
 };
 #[cfg(feature = "backend-quinn")]
@@ -21,13 +21,16 @@ use hopak::quic_ca;
 use hopak::runner::{self, Clock, Random, Runner, SystemConsole};
 use hopak::untrusted::printable;
 use hopak::{
-    admin, authority_ops, backup, bugreport, crl, dash, defense, device, doctor, edge, enrol, join, log,
+    admin, authority_ops, backup, bugreport, crl, dash, defense, device, doctor, edge, enrol, join, log, mcp,
     metrics, netcheck, policy, rekey, status, update, web,
 };
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let use_multi_thread = matches!(cli.command, Command::Web(WebCommand::Serve(_)));
+    let use_multi_thread = matches!(
+        cli.command,
+        Command::Web(WebCommand::Serve(_)) | Command::Mcp(McpArgs { http: Some(_), .. })
+    );
     let runtime = if use_multi_thread {
         tokio::runtime::Builder::new_multi_thread().enable_all().build()
     } else {
@@ -49,6 +52,19 @@ fn main() -> ExitCode {
     };
     if let Some((args, start)) = start {
         return match dash::run(runtime, &cli.paths, args, start) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _best_effort = writeln!(std::io::stderr(), "hopak: {}", printable(&format!("{error:#}")));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Command::Mcp(args) = cli.command {
+        let result = runtime.block_on(async {
+            runner::no_core_dumps()?;
+            mcp::run(&cli.paths, &args).await
+        });
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 let _best_effort = writeln!(std::io::stderr(), "hopak: {}", printable(&format!("{error:#}")));
@@ -143,9 +159,9 @@ async fn run(cli: Cli, out: &mut impl Write) -> anyhow::Result<ExitCode> {
                 doctor::apply(&plan, out).await?;
             }
         }
-        // `main` hands the dashboard the runtime before it gets here.
-        Command::Dash(_) | Command::Admin(AdminArgs { command: None }) => {
-            anyhow::bail!("hopak dash cannot run inside the runtime")
+        // `main` hands the dashboard and MCP server the runtime before it gets here.
+        Command::Dash(_) | Command::Admin(AdminArgs { command: None }) | Command::Mcp(_) => {
+            anyhow::bail!("hopak dash/mcp cannot run inside the standard output command loop")
         }
         Command::Bugreport(args) => bugreport::run(paths, &args, out).await?,
         Command::Netcheck(args) => netcheck::run(paths, &args, out).await?,

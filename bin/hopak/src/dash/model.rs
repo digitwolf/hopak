@@ -614,6 +614,12 @@ impl Snapshot {
         let now = status["now"].as_u64().unwrap_or(0);
         let roster = &status["roster"];
         let coord = &status["coordinator"];
+        let mesh4 = roster["mesh4"].as_str().and_then(|text| text.parse().ok());
+        let ula = node["mesh_id"]
+            .as_str()
+            .and_then(parse_hex)
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .map(|bytes| Ula::from_mesh_id(&MeshId::from_bytes(bytes)));
         Self {
             initialised: is_true(&node["initialised"]),
             name: string(&node["name"]),
@@ -622,24 +628,20 @@ impl Snapshot {
             roster_serial: roster["serial"].as_u64(),
             coordinator_connected: is_true(&coord["connected"]),
             coordinator_node: coord["node_id"].as_u64(),
-            mesh4: roster["mesh4"].as_str().and_then(|text| text.parse().ok()),
-            ula: node["mesh_id"]
-                .as_str()
-                .and_then(parse_hex)
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                .map(|bytes| Ula::from_mesh_id(&MeshId::from_bytes(bytes))),
+            mesh4,
+            ula,
             gw_port: node["gw_port"].as_u64(),
             outside_port: node["spoke_endpoint"]
                 .as_str()
                 .and_then(|endpoint| endpoint.rsplit_once(':'))
                 .and_then(|(_, port)| port.parse().ok()),
             now,
-            node: node_card(status),
+            node: node_card(status, mesh4, ula.as_ref()),
             roster: roster_card(status, now),
             coordinator: coordinator_card(coord, now),
             enrolment: enrolment_card(&status["enrolment"], now),
             health: health(status),
-            members: members(status),
+            members: members(status, mesh4, ula.as_ref()),
             spokes: spokes(status),
             prepared: prepared(status),
             devices: devices(status),
@@ -665,8 +667,37 @@ impl Snapshot {
     }
 }
 
-fn node_card(status: &Value) -> Vec<Field> {
+fn own_plan_ips(
+    node_id: Option<u64>,
+    mesh4: Option<hopak_proto::Mesh4>,
+    ula: Option<&Ula>,
+) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let Some(id) = node_id
+        .and_then(|id| u16::try_from(id).ok())
+        .and_then(NodeId::new)
+    else {
+        return (None, None);
+    };
+    (
+        mesh4.and_then(|m4| m4.app(id).ok()),
+        ula.map(|prefix| prefix.app(id)),
+    )
+}
+
+fn node_card(status: &Value, mesh4: Option<hopak_proto::Mesh4>, ula: Option<&Ula>) -> Vec<Field> {
     let node = &status["node"];
+    let (own_v4, _) = own_plan_ips(node["node_id"].as_u64(), mesh4, ula);
+    let mesh_addr = match (
+        own_v4,
+        node["name"].as_str(),
+        status.pointer("/dns/suffix").and_then(Value::as_str),
+    ) {
+        (Some(v4), Some(name), Some(suffix)) => {
+            format!("{v4} ({}.{})", printable(name), printable(suffix))
+        }
+        (Some(v4), _, _) => v4.to_string(),
+        (None, _, _) => "-".to_owned(),
+    };
     let key = |value: &Value| {
         value
             .as_str()
@@ -697,6 +728,7 @@ fn node_card(status: &Value) -> Vec<Field> {
     vec![
         Field::new("name", text(&node["name"]), Tone::Plain),
         Field::new("node", text(&node["node_id"]), Tone::Accent),
+        Field::new("mesh IP", mesh_addr, Tone::Accent),
         Field::new("roles", text(&node["roles"]), Tone::Plain),
         Field::new(
             "mesh",
@@ -895,17 +927,26 @@ fn live_peer<'a>(status: &'a Value, device: &str, key: Option<&str>) -> Option<&
     live_peers(status, device).find(|peer| peer["key"] == key)
 }
 
-fn members(status: &Value) -> Vec<MemberRow> {
+fn members(status: &Value, mesh4: Option<hopak_proto::Mesh4>, ula: Option<&Ula>) -> Vec<MemberRow> {
     let node = &status["node"];
     let mut rows = Vec::new();
     if is_true(&node["initialised"]) {
+        let node_id = node["node_id"].as_u64();
+        let (own_v4, own_v6) = own_plan_ips(node_id, mesh4, ula);
+        let mut allowed_ips = Vec::new();
+        if let Some(v4) = own_v4 {
+            allowed_ips.push(format!("{v4}/32"));
+        }
+        if let Some(v6) = own_v6 {
+            allowed_ips.push(format!("{v6}/128"));
+        }
         rows.push(MemberRow {
             kind: MemberKind::This,
             name: string(&node["name"]),
-            node_id: node["node_id"].as_u64(),
+            node_id,
             roles: string(&node["roles"]),
             key: string(&node["mesh_key"]),
-            allowed_ips: Vec::new(),
+            allowed_ips,
             endpoint: None,
             handshake_age_s: None,
             rx_bytes: None,

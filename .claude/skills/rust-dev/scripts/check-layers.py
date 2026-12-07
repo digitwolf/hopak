@@ -34,8 +34,8 @@ RING = {
     "hopak-core": 1,
     # 2 adapters that own a platform or a framework: netlink, the Linux host, the userspace engines.
     "hopak-kernel": 2, "hopak-host": 2, "hopak-engine": 2, "hopak-quinn": 2,
-    # 3 composition and delivery: the coordinator, the C ABI, the simulator, the updater, the web admin server and the binaries.
-    "hopak-coord": 3, "hopak-ffi": 3, "hopak-sim": 3, "hopak-update": 3, "hopak-web": 3, "hopakd": 3, "hopak": 3,
+    # 3 composition and delivery: the coordinator, the C ABI, the simulator, the updater, the web/MCP admin servers and the binaries.
+    "hopak-coord": 3, "hopak-ffi": 3, "hopak-sim": 3, "hopak-update": 3, "hopak-web": 3, "hopak-mcp": 3, "hopakd": 3, "hopak": 3,
 }
 NAMES = {0: "pure kernel", 1: "sans-IO core", 2: "adapter", 3: "composition/delivery"}
 

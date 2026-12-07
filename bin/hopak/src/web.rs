@@ -16,8 +16,6 @@ use hopak_web::pki::{DEFAULT_CRL_VALIDITY_SECS, unix_now};
 use hopak_web::session::{LoginRateLimiter, SessionManager, VaultUnlockRateLimiter};
 use hopak_web::store::WebStore;
 use hopak_web::tls::{build_tls_acceptor_live, run_maintenance_loop, serve_https_listeners};
-use qrcode::QrCode;
-use qrcode::render::unicode;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
@@ -76,10 +74,14 @@ async fn init(paths: &Paths, args: &WebInitArgs, out: &mut impl Write) -> anyhow
         user.username,
         user.permissions.to_csv()
     )?;
+    let dir_arg = if args.web_dir == Path::new("/var/lib/hopak-web") {
+        String::new()
+    } else {
+        format!(" --web-dir {}", args.web_dir.display())
+    };
     writeln!(
         out,
-        "\nStart the web console with:\n  hopak web serve --web-dir {} --listen 127.0.0.1:8443 --listen-mesh",
-        args.web_dir.display()
+        "\nStart the web console with:\n  sudo hopak web serve{dir_arg} --listen-mesh"
     )?;
     Ok(())
 }
@@ -107,6 +109,12 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
         .try_init();
 
     let store = Arc::new(WebStore::open_dir(&args.web_dir).context("opening hopak-web store")?);
+    if store.list_users()?.is_empty() {
+        writeln!(
+            out,
+            "warning: no web login users exist yet; create one first with `sudo hopak web init`"
+        )?;
+    }
     let agent_doc = status::fetch(&paths.agent_socket).await.ok();
     let sans = collect_server_sans_from_doc(agent_doc.as_ref(), &args.sans);
     let (ca, server) = store
@@ -126,7 +134,8 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
     };
 
     let vault_idle = Duration::from_secs(args.vault_timeout_mins.saturating_mul(60));
-    let backend = Arc::new(HopakAdminBackend::new(paths.clone(), vault_idle));
+    let backend =
+        Arc::new(HopakAdminBackend::new(paths.clone(), vault_idle).with_state_dir(args.state_dir.clone()));
     let state = Arc::new(AppState {
         store: Arc::clone(&store),
         ca: Arc::clone(&ca),
@@ -394,17 +403,9 @@ async fn cert_issue(paths: &Paths, args: WebCertIssueArgs, out: &mut impl Write)
         writeln!(out, "  bundle file: {} (mode 0600)", file_path.display())?;
     }
     if args.qr {
-        let code = QrCode::new(issued.ios_bundle.as_bytes())
-            .or_else(|_err| {
-                QrCode::with_error_correction_level(issued.ios_bundle.as_bytes(), qrcode::EcLevel::L)
-            })
-            .context("rendering iOS admin bundle QR code")?;
-        let rendered = code
-            .render::<unicode::Dense1x2>()
-            .dark_color(unicode::Dense1x2::Light)
-            .light_color(unicode::Dense1x2::Dark)
-            .build();
-        writeln!(out, "\nScan in the Hopak iOS app (Admin tab):\n{rendered}")?;
+        let rendered = crate::stock::qr_or_dense(issued.ios_bundle.as_str())
+            .context("rendering mobile admin bundle QR code")?;
+        writeln!(out, "\nScan in the Hopak mobile app (Admin tab):\n{}", *rendered)?;
     }
     writeln!(
         out,
@@ -465,17 +466,9 @@ async fn cert_rotate(paths: &Paths, args: WebCertRotateArgs, out: &mut impl Writ
         writeln!(out, "  bundle file: {} (mode 0600)", file_path.display())?;
     }
     if args.qr {
-        let code = QrCode::new(issued.ios_bundle.as_bytes())
-            .or_else(|_err| {
-                QrCode::with_error_correction_level(issued.ios_bundle.as_bytes(), qrcode::EcLevel::L)
-            })
-            .context("rendering iOS admin bundle QR code")?;
-        let rendered = code
-            .render::<unicode::Dense1x2>()
-            .dark_color(unicode::Dense1x2::Light)
-            .light_color(unicode::Dense1x2::Dark)
-            .build();
-        writeln!(out, "\nScan in the Hopak iOS app (Admin tab):\n{rendered}")?;
+        let rendered = crate::stock::qr_or_dense(issued.ios_bundle.as_str())
+            .context("rendering mobile admin bundle QR code")?;
+        writeln!(out, "\nScan in the Hopak mobile app (Admin tab):\n{}", *rendered)?;
     }
     writeln!(
         out,
@@ -633,13 +626,22 @@ fn infer_hub_url_from_doc(doc: Option<&Value>, listen: SocketAddr) -> String {
 
 fn read_password(file: Option<&Path>, prompt: &str, confirm: bool) -> anyhow::Result<Zeroizing<String>> {
     let bytes = if let Some(path) = file {
-        let raw = Zeroizing::new(
-            std::fs::read(path).with_context(|| format!("reading password file {}", path.display()))?,
-        );
-        let first_line = raw.split(|b| *b == b'\n').next().unwrap_or_default();
+        let mut handle =
+            std::fs::File::open(path).with_context(|| format!("opening password file {}", path.display()))?;
+        let raw = crate::runner::read_bounded(&mut handle, 4096)
+            .with_context(|| format!("reading password file {}", path.display()))?;
+        let first_line = raw
+            .split(|b| *b == b'\n')
+            .next()
+            .unwrap_or_default()
+            .strip_suffix(b"\r")
+            .unwrap_or_else(|| raw.split(|b| *b == b'\n').next().unwrap_or_default());
         Zeroizing::new(first_line.to_vec())
     } else {
         let first = read_terminal(prompt, 256)?;
+        if first.is_empty() {
+            bail!("password must not be empty");
+        }
         if confirm {
             let again = read_terminal("again: ", 256)?;
             if first != again {

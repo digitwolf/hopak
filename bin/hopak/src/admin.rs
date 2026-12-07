@@ -980,16 +980,58 @@ pub async fn init(
             admin.key_path().display()
         );
     }
+    let mut agent_precheck = LocalClient::connect(&paths.agent_socket)
+        .await
+        .context("the local agent is not reachable; start hopakd first")?;
+    if let (Some((mesh, node)), _) = fetch(&mut agent_precheck).await? {
+        bail!("the local agent belongs to mesh {mesh} as node {node} already");
+    }
+    drop(agent_precheck);
+    let passphrase = PassphraseSource::from_option(args.passphrase_file.clone()).read(PROMPT, true)?;
+    let _created = init_with_passphrase(paths, args, passphrase, &runner.random, &runner.clock, out).await?;
+    writeln!(
+        out,
+        "\nCopy {} off this machine and write the passphrase down: without both, nothing can be signed \
+         and the only recovery is a new mesh.",
+        admin.key_path().display()
+    )?;
+    writeln!(
+        out,
+        "\nNext steps:\n  \
+         1. Check firewall & forwarding:  sudo hopak doctor   (and: sudo hopak setup --ufw --nm)\n  \
+         2. Add a phone or laptop (QR):   sudo hopak admin device add my-phone\n  \
+         3. Open the terminal dashboard:  sudo hopak dash"
+    )?;
+    Ok(())
+}
+
+/// Core `init` workflow shared by `hopak admin init` and `hopak-web` (`POST /api/v1/hub/init`).
+///
+/// Seals `authority.key` inside `spawn_blocking` so Argon2id + `fsync` never block Tokio workers.
+pub(crate) async fn init_with_passphrase(
+    paths: &Paths,
+    args: &InitArgs,
+    passphrase: hopak_trust::Passphrase,
+    random_src: &Random,
+    clock: &Clock,
+    out: &mut impl Write,
+) -> anyhow::Result<(AuthoritySecretKey, MeshId, hopak_proto::Mesh4, Endpoint, Serial)> {
+    let admin = AdminDir::new(&paths.admin_dir);
+    if admin.has_key() {
+        bail!(
+            "an authority key exists at {}: this host has created a mesh already",
+            admin.key_path().display()
+        );
+    }
     let mut agent = LocalClient::connect(&paths.agent_socket)
         .await
         .context("the local agent is not reachable; start hopakd first")?;
     if let (Some((mesh, node)), _) = fetch(&mut agent).await? {
         bail!("the local agent belongs to mesh {mesh} as node {node} already");
     }
-    let passphrase = PassphraseSource::from_option(args.passphrase_file.clone()).read(PROMPT, true)?;
 
-    let (authority, mesh, mesh4) = new_mesh(&runner.random)?;
-    let now = runner.clock.now();
+    let (authority, mesh, mesh4) = new_mesh(random_src)?;
+    let now = clock.now();
     // The agent takes its anchor once and for good, and the authority key exists only in this process
     // until it is sealed below: whatever can refuse the arguments or the admin directory runs before the
     // agent is told the mesh, or a typo would leave an agent bound to a mesh whose key is gone.
@@ -1039,12 +1081,22 @@ pub async fn init(
     );
     let payload = hopak_proto::signed::encode_payload(&message).context("encoding roster 1")?;
     let roster = Roster::from_payload(payload).context("roster 1 breaks a rule")?;
-    admin.create_key(&authority, &passphrase)?;
-    admin.keep_public_key(authority.public_key())?;
-    writeln!(out, "authority key: sealed in {}", admin.key_path().display())?;
     let signed = authority.sign(&roster).into_wire();
     let serial = roster.serial();
-    admin.record_signed(serial, roster_hash(&roster), &signed)?;
+    let hash = roster_hash(&roster);
+    let admin_for_seal = admin.clone();
+    let key_for_seal = AuthoritySecretKey::from_bytes(authority.expose_bytes());
+    let signed_for_seal = signed.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        admin_for_seal.create_key(&key_for_seal, &passphrase)?;
+        admin_for_seal.keep_public_key(key_for_seal.public_key())?;
+        admin_for_seal.record_signed(serial, hash, &signed_for_seal)?;
+        Ok(())
+    })
+    .await
+    .context("sealing authority key task panicked")??;
+
+    writeln!(out, "authority key: sealed in {}", admin.key_path().display())?;
     writeln!(
         out,
         "signed: roster {serial}: mesh4 {mesh4}, hub {:?} with every role, devices reach it at {endpoint}",
@@ -1054,13 +1106,7 @@ pub async fn init(
     writeln!(out, "agent: holds roster {serial}")?;
 
     give_coordinator_the_mesh(paths, mesh, &authority, &signed, &record_wire, out).await;
-    writeln!(
-        out,
-        "\nCopy {} off this machine and write the passphrase down: without both, nothing can be signed \
-         and the only recovery is a new mesh (DESIGN.md section 3.6).",
-        admin.key_path().display()
-    )?;
-    Ok(())
+    Ok((authority, mesh, mesh4, endpoint, serial))
 }
 
 /// The authority key, the mesh id and the mesh prefix of a new mesh, drawn from `random` in that order.

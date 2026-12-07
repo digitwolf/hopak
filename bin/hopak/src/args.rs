@@ -21,15 +21,44 @@ pub const DAY: u64 = 86_400;
 
 /// The words a user meets, and where to start: shown under `hopak --help`.
 const GLOSSARY: &str = "\
-Words:
-  member   a computer that runs hopak, such as the hub at home
-  device   a phone, tablet or laptop that connects through the hub with the WireGuard app
-  roster   the signed list of members and devices; each change makes a new version
+Why Hopak:
+  Connect your Linux servers, laptops, iPhones, and Android devices into one encrypted private mesh.
+  You hold the passphrase-sealed authority key; the coordinator and relays hold zero private keys.
 
-Tips:
-  Start with `sudo hopak dash`: it shows everything and runs the changes for you.
-  Add your phone with `sudo hopak admin device add my-phone` and scan the QR code in the WireGuard app.
-  `sudo hopak doctor` checks what this computer needs: firewall, forwarding, IPv6.";
+Create or Join a Network (3 Steps):
+  1. Create your hub:   sudo hopak admin init --name hub --endpoint home.example.net
+  2. Check firewall:    sudo hopak doctor   (then: sudo hopak setup --ufw --nm)
+  3. Add your phone:    sudo hopak admin device add my-phone   (scan the QR in Hopak or WireGuard)
+
+Grow & Manage Visually:
+  Join a 2nd Linux box: sudo hopak admin invite box2   (on hub) -> sudo hopak join   (on box2)
+  Terminal dashboard:   sudo hopak dash   (press Space for all actions)
+  HTTPS Web Console:    sudo hopak web init && sudo hopak web serve --listen-mesh
+
+Words:
+  member   a Linux computer running hopakd (such as your home hub or a cloud server)
+  device   a phone, tablet, or laptop connecting through a gateway via QR code
+  roster   the signed list of members, devices, and access rules; only your authority key can sign it";
+
+/// What `hopak admin --help` prints under its subcommands.
+const ADMIN_TIPS: &str = "\
+Workflow:
+  1. Create a new mesh on your hub:    sudo hopak admin init --name hub --endpoint home.example.net
+  2. Connect a phone or laptop (QR):   sudo hopak admin device add my-phone
+  3. Invite another Linux computer:    sudo hopak admin invite box2   ->   sudo hopak admin confirm box2
+  4. Preview & apply access rules:     sudo hopak admin policy plan policy.toml
+  5. Back up your authority key:       sudo hopak admin backup create --out ./hopak-backup.tar
+
+Tip: Running `sudo hopak admin` with no subcommand opens `hopak dash` with the interactive action menu.";
+
+/// What `hopak join --help` prints under its options.
+const JOIN_TIPS: &str = "\
+How Joining Works (3 Steps):
+  1. On your hub, mint a 15-minute token:   sudo hopak admin invite box2
+  2. On this new Linux computer, run:       sudo hopak join
+     Paste the `hpk1....` token at the hidden prompt (nothing echoes on screen), or pass `--token-file`.
+  3. Compare the 26-character fingerprint shown here with the hub, and confirm on the hub:
+     sudo hopak admin confirm box2";
 
 /// What `admin device add` prints under its help.
 const DEVICE_ADD_TIPS: &str = "\
@@ -52,9 +81,13 @@ Tips:
   Ctrl-C, or closing the terminal, forgets both keys; after 15 minutes the wait ends by itself.
   Away from home, the router in front of this computer must forward its UDP port (51820 unless changed).";
 
-/// The command line of hopak, the managed WireGuard mesh.
+/// Short one-line summary shown at the top of `hopak --help`.
+const CLI_ABOUT: &str =
+    "Self-hosted private mesh VPN — connect servers, laptops, and phones with zero keys on the coordinator";
+
+/// The command line of hopak, the self-hosted zero-trust mesh VPN.
 #[derive(Debug, Parser)]
-#[command(name = "hopak", version, about, after_help = GLOSSARY)]
+#[command(name = "hopak", version, about = CLI_ABOUT, after_help = GLOSSARY)]
 pub struct Cli {
     /// Where the commands find the agent, the coordinator and the authority key.
     #[command(flatten)]
@@ -72,6 +105,8 @@ pub struct Paths {
     #[arg(
         long,
         global = true,
+        hide_short_help = true,
+        help_heading = "Socket & Directory Paths",
         value_name = "PATH",
         default_value = "/run/hopak/agent.sock"
     )]
@@ -80,6 +115,8 @@ pub struct Paths {
     #[arg(
         long,
         global = true,
+        hide_short_help = true,
+        help_heading = "Socket & Directory Paths",
         value_name = "PATH",
         default_value = "/run/hopak-coord/admin.sock"
     )]
@@ -88,6 +125,8 @@ pub struct Paths {
     #[arg(
         long,
         global = true,
+        hide_short_help = true,
+        help_heading = "Socket & Directory Paths",
         value_name = "DIR",
         default_value = "/var/lib/hopak-admin"
     )]
@@ -97,6 +136,10 @@ pub struct Paths {
 /// The commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// A dashboard on the terminal: overview, members, devices, doctor checks, topology graph, and admin
+    /// actions one key away (run as root: `sudo hopak dash`).
+    #[command(next_help_heading = "Everyday & Onboarding")]
+    Dash(DashArgs),
     /// Show this computer's view of the mesh: its members, its devices and the roster.
     Status {
         /// Print the agent's status document as JSON.
@@ -105,41 +148,42 @@ pub enum Command {
     },
     /// Check this computer for what its roles need: kernel, forwarding, ufw, nft, IPv6, LAN address.
     Doctor,
-    /// Print how long the agent's steps take, and its counts, in Prometheus' text format: for a node
-    /// exporter's textfile collector, or a look by hand (as root, like `status`). Nothing listens.
-    Metrics,
     /// Apply what `doctor` finds missing, after confirmation: ufw rules and a `NetworkManager` drop-in.
     Setup(SetupArgs),
     /// Join a mesh with a join token from `hopak admin invite` (as root, on the new node).
     Join(JoinArgs),
-    /// Rotate, stage (`--announce`), or commit (`--commit`) this node's `hpk0` mesh key (90d rotation / 360d max).
-    Rekey(RekeyArgs),
-    /// A dashboard on the terminal: this computer, the members and devices, the doctor's checks, and the
-    /// admin commands one key away, with tips (as root, like `status`).
-    Dash(DashArgs),
-    /// Collect a redacted diagnostic bundle (`status`, `doctor`, `metrics`, system info) with zero secrets.
-    Bugreport(BugreportArgs),
-    /// Probe local interfaces, IPv4/IPv6 reachability, MTU, and UDP NAT/endpoint diagnostics.
-    Netcheck(NetcheckArgs),
-    /// Inspect and manage the adaptive UDP port defense firewall (`status`, `bans`, `ban`, `unban`).
-    #[command(subcommand)]
-    Defense(DefenseCommand),
-    /// Configure, monitor, and manage Home Edge Shield (perimeter firewall, exit failover, ad/malware DNS, threats).
-    #[command(subcommand)]
-    Edge(EdgeCommand),
-    /// Change the mesh: everything that is signed with the authority key. Without a command, the
-    /// dashboard opens with its menu of these commands.
+    /// Change the mesh: create a hub (`init`), add phones (`device add`), invite nodes, edit policy, or back
+    /// up keys. Without a subcommand, opens `hopak dash` with the action menu up.
+    #[command(next_help_heading = "Manage Your Mesh")]
     Admin(AdminArgs),
     /// Devices that connect through this computer when the authority key is on another one: `prepare`
     /// makes a device's keys here and shows its QR code once the other computer has signed it.
     #[command(subcommand, name = "device", alias = "spoke")]
     Device(DeviceCommand),
-    /// Router-style HTTPS web administration UI and iOS mTLS admin certificate management.
+    /// Router-style HTTPS web administration UI and mobile mTLS admin certificate management.
     #[command(subcommand)]
     Web(WebCommand),
+    /// Rotate, stage (`--announce`), or commit (`--commit`) this node's `hpk0` mesh key (90d / 360d max).
+    Rekey(RekeyArgs),
+    /// Inspect and manage the adaptive UDP port defense firewall (`status`, `bans`, `ban`, `unban`).
+    #[command(subcommand, next_help_heading = "Security & Home Edge")]
+    Defense(DefenseCommand),
+    /// Configure, monitor, and manage Home Edge Shield (firewall, Threat-IP feeds, exit failover, DNS).
+    #[command(subcommand)]
+    Edge(EdgeCommand),
+    /// Probe local interfaces, IPv4/IPv6 reachability, MTU, and UDP NAT/endpoint diagnostics.
+    #[command(next_help_heading = "Diagnostics, Automation & Updates")]
+    Netcheck(NetcheckArgs),
+    /// Print how long the agent's steps take, and its counts, in Prometheus' text format: for a node
+    /// exporter's textfile collector, or a look by hand (as root, like `status`). Nothing listens.
+    Metrics,
+    /// Collect a redacted diagnostic bundle (`status`, `doctor`, `metrics`, system info) with zero secrets.
+    Bugreport(BugreportArgs),
     /// Check for, verify (PQC `ML-DSA-87` + `SHA-384`), install, or roll back official GitHub releases.
     #[command(subcommand)]
     Update(UpdateCommand),
+    /// Run a local Model Context Protocol (MCP) server for AI-assisted hub management (e.g. Claude).
+    Mcp(McpArgs),
 }
 
 /// `rekey`: rotate this node's `hpk0` mesh WireGuard key (90-day periodic rotation / 360-day max).
@@ -188,14 +232,15 @@ pub struct PrepareArgs {
     /// authority machine carries it, and the configuration then sends all the device's traffic here.
     #[arg(long, requires = "dns")]
     pub exit: bool,
-    /// With --exit: a resolver the device asks for names, an IPv4 address this computer forwards to, such as
-    /// a public DNS service's. Repeat for up to 4.
+    /// With --exit: an IPv4 DNS resolver this computer forwards to (e.g. `--dns 198.51.100.53`). Repeat for
+    /// up to 4.
     #[arg(long = "dns", value_name = "ADDRESS", value_parser = resolver, requires = "exit")]
     pub dns: Vec<Ipv4Addr>,
 }
 
 /// `admin`: one of its commands, or none for the dashboard with its menu open.
 #[derive(Debug, Args)]
+#[command(after_help = ADMIN_TIPS)]
 pub struct AdminArgs {
     /// The command; none opens `hopak dash` with its menu open.
     #[command(subcommand)]
@@ -324,7 +369,7 @@ pub struct DefenseUnbanArgs {
 /// `hopak edge` (`DESIGN.md` section 5.10): Home Edge Shield home-perimeter router management.
 #[derive(Debug, Subcommand)]
 pub enum EdgeCommand {
-    /// Write or update `/var/lib/hopak/edge.json` for Home Edge Shield (Xfinity WAN <-> Eero LAN).
+    /// Write or update `/var/lib/hopak/edge.json` for Home Edge Shield (upstream WAN <-> downstream LAN).
     Setup(EdgeSetupArgs),
     /// Show Home Edge Shield status, active exit, failover counts, DNS ad/threat totals, and firewall counters.
     Status(EdgeStatusArgs),
@@ -366,19 +411,19 @@ pub enum EdgeModeArg {
     Enforce,
 }
 
-/// CLI choice for Eero LAN topology.
+/// CLI choice for downstream Wi-Fi/LAN router topology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EdgeTopologyArg {
-    /// Eero in Bridge Mode (per-device LAN visibility and client quarantine).
+    /// Downstream Wi-Fi router in Bridge Mode (per-device LAN visibility and client quarantine).
     Bridge,
-    /// Eero in Router/Automatic Mode (drop-in transit subnet; source-IP quarantine disabled).
+    /// Downstream Wi-Fi router in Router/NAT Mode (transit subnet; source-IP quarantine disabled).
     NatDownstream,
 }
 
 /// CLI choice for Edge Shield failover posture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EdgeFailModeArg {
-    /// Default: fall back to ISP/Xfinity if all exits stay down past grace (keeps firewall + DNS shield active).
+    /// Default: fall back to direct ISP WAN if all exits stay down past grace (keeps firewall + DNS active).
     Open,
     /// Strict zero-leak kill switch: block LAN->WAN traffic whenever no exit is healthy.
     Closed,
@@ -396,19 +441,19 @@ pub enum EdgeIpv6Arg {
 /// `edge setup`.
 #[derive(Debug, Clone, Args)]
 pub struct EdgeSetupArgs {
-    /// Upstream WAN interface connected to Xfinity modem (e.g., `eth0`).
+    /// Upstream WAN interface connected to ISP modem/ONT (e.g., `eth0`).
     #[arg(long)]
     pub wan: Option<String>,
-    /// Downstream LAN interface connected to Eero Wi-Fi (e.g., `eth1`).
+    /// Downstream LAN interface connected to home switch or Wi-Fi AP (e.g., `eth1`).
     #[arg(long)]
     pub lan: Option<String>,
-    /// Home LAN IPv4 prefix (e.g., `192.168.50.0/24` or `172.16.87.0/30`).
+    /// Home LAN IPv4 prefix (e.g., `192.0.2.0/24`).
     #[arg(long)]
     pub lan_cidr: Option<String>,
-    /// Router LAN gateway IPv4 address (e.g., `192.168.50.1`).
+    /// Router LAN gateway IPv4 address (e.g., `192.0.2.1`).
     #[arg(long)]
     pub lan_gw: Option<std::net::Ipv4Addr>,
-    /// Eero topology (`bridge` or `nat-downstream`).
+    /// Downstream Wi-Fi router topology (`bridge` or `nat-downstream`).
     #[arg(long, value_enum)]
     pub topology: Option<EdgeTopologyArg>,
     /// Enforcement posture (`enforce`, `monitor`, or `off`).
@@ -423,7 +468,7 @@ pub struct EdgeSetupArgs {
     /// Intercept hardcoded LAN port-53 DNS and block `DoT`/`DoH` bypasses.
     #[arg(long)]
     pub enforce_dns: Option<bool>,
-    /// Optional Xfinity cable modem status page IPv4 reachable only from admin LAN hosts (e.g., `192.168.100.1`).
+    /// Optional upstream modem status page IPv4 reachable only from admin LAN hosts (e.g., `198.51.100.1`).
     #[arg(long)]
     pub modem_ui: Option<std::net::Ipv4Addr>,
     /// State directory holding `edge.json` (defaults to `/var/lib/hopak`).
@@ -706,36 +751,37 @@ pub struct SetupArgs {
 /// agent first and then to the coordinator, and reports each step.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
-    /// Create a mesh with this computer as its hub: the authority key, protected by a passphrase you choose,
-    /// and roster 1.
+    /// Create a mesh with this computer as its hub: seals a new authority key under a passphrase you choose
+    /// and signs roster 1.
+    #[command(next_help_heading = "Create & Grow Your Mesh")]
     Init(InitArgs),
+    /// Phones, tablets and laptops that connect through a gateway with the Hopak or WireGuard app, each from
+    /// a one-time QR code.
+    #[command(subcommand, name = "device", alias = "spoke")]
+    Spoke(SpokeCommand),
     /// Invite a computer that runs hopak to join as a member: print its join token for `hopak join`, and
     /// wait for it to be used.
     Invite(InviteArgs),
     /// Confirm a computer that used its join token, once its fingerprint matches the one `hopak join`
     /// printed: it becomes a member.
     Confirm(ConfirmArgs),
-    /// Change members' entries in the roster.
-    #[command(subcommand)]
-    Node(NodeCommand),
-    /// Phones, tablets and laptops that connect through this hub with the WireGuard app, each from a QR
-    /// code (`spoke` in DESIGN.md, and still accepted here).
-    #[command(subcommand, name = "device", alias = "spoke")]
-    Spoke(SpokeCommand),
     /// Remove members, devices and invites, for good: they can't connect any more, and their node ids are
     /// never issued again. Withdrawing an invite voids its token and frees its name.
     Revoke(RevokeArgs),
     /// The access policy in the roster: run its tests, show what a new text changes, sign it.
-    #[command(subcommand)]
+    #[command(subcommand, next_help_heading = "Access Policy & Member Settings")]
     Policy(PolicyCommand),
+    /// Change members' entries in the roster (roles, tags, endpoints, allowed exits).
+    #[command(subcommand)]
+    Node(NodeCommand),
+    /// List verified roster history from the coordinator, local agent, admin directory, or cache.
+    Log(LogArgs),
+    /// Create or restore an encrypted backup archive of the authority key and hub state.
+    #[command(subcommand, next_help_heading = "Keys, Backups & PKI")]
+    Backup(BackupCommand),
     /// Manage the authority signing keys listed in the roster (add, remove, list).
     #[command(subcommand)]
     Authority(AuthorityCommand),
-    /// List roster history from the coordinator, local agent, admin directory, or cache.
-    Log(LogArgs),
-    /// Create or restore an encrypted backup archive of the authority key and hub state.
-    #[command(subcommand)]
-    Backup(BackupCommand),
     /// Inspect, publish, or export the authority-signed mesh Certificate Revocation List (`RevocationList`).
     #[command(subcommand)]
     Crl(CrlCommand),
@@ -932,10 +978,8 @@ pub struct InitArgs {
 /// The options every signing command shares.
 #[derive(Debug, Clone, Args)]
 pub struct SignArgs {
-    /// Sign even though the base may be stale: the roster lists other agent nodes, and the local agent has
-    /// received no Head from any of them since it started, or one of them announced a roster the base is
-    /// not (DESIGN.md section 4.6). On a terminal (input and output), the first case names them and asks
-    /// instead.
+    /// Sign even if another mesh member has not reported its current roster version yet or announced a newer
+    /// version. On an interactive terminal, hopak names silent members and asks for confirmation instead.
     #[arg(long)]
     pub force: bool,
     /// Read the passphrase from this file instead of the terminal. For tests only.
@@ -951,8 +995,8 @@ pub struct InviteArgs {
     /// A tag the new node's member entry carries; repeat for several.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
-    /// A role the new node's member entry carries (coordinator, relay, gateway or witness); repeat for
-    /// several.
+    /// A role the new node's member entry carries (`coordinator`, `relay`, `gateway`, `witness`, `exit`, or
+    /// `edge`); repeat for several.
     #[arg(long = "role", value_name = "ROLE")]
     pub roles: Vec<RoleName>,
     /// How long the token can be redeemed: minutes (`15m`) or hours (`2h`), at most a day.
@@ -981,6 +1025,7 @@ pub struct ConfirmArgs {
 /// no terminal, or from a prompt without echo; never from the argument list, where the sudo log and `/proc`
 /// would show it.
 #[derive(Debug, Clone, Args)]
+#[command(after_help = JOIN_TIPS)]
 pub struct JoinArgs {
     /// Read the token from this file; one line end at its end is ignored.
     #[arg(long, value_name = "FILE")]
@@ -1084,10 +1129,12 @@ pub struct NodeSetArgs {
         group = "change"
     )]
     pub spoke_endpoint: Option<String>,
-    /// Add a role to the member (`coordinator`, `relay`, `gateway`, or `witness`); repeat for several.
+    /// Add a role to the member (`coordinator`, `relay`, `gateway`, `witness`, `exit`, or `edge`); repeat for
+    /// several.
     #[arg(long = "add-role", value_name = "ROLE", group = "change")]
     pub add_roles: Vec<RoleName>,
-    /// Remove a role from the member (`coordinator`, `relay`, `gateway`, or `witness`); repeat for several.
+    /// Remove a role from the member (`coordinator`, `relay`, `gateway`, `witness`, `exit`, or `edge`);
+    /// repeat for several.
     #[arg(long = "rm-role", value_name = "ROLE", group = "change")]
     pub rm_roles: Vec<RoleName>,
     /// Add a policy tag to the member; repeat for several.
@@ -1170,8 +1217,8 @@ pub struct SpokeAddArgs {
     /// all its traffic into the tunnel. Needs --dns.
     #[arg(long, requires = "dns")]
     pub exit: bool,
-    /// With --exit: a resolver the device asks for names, an IPv4 address the hub forwards to, such as a
-    /// public DNS service's; not one on the home network, which the exit does not reach. Repeat for up to 4.
+    /// With --exit: an IPv4 DNS resolver the hub forwards to (e.g. `--dns 198.51.100.53`), not a private LAN
+    /// address, which the exit blocks. Repeat for up to 4.
     #[arg(long = "dns", value_name = "ADDRESS", value_parser = resolver, requires = "exit")]
     pub dns: Vec<Ipv4Addr>,
     /// The member the device connects through, when that is not this computer: a gateway on which
@@ -1623,6 +1670,9 @@ pub struct WebServeArgs {
     /// Directory storing `web.db` (mode `0700`).
     #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
     pub web_dir: PathBuf,
+    /// Agent state directory holding persistent `settings` and `edge.json` (defaults to `/var/lib/hopak`).
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak")]
+    pub state_dir: PathBuf,
     /// Address and port to bind the HTTPS/mTLS server on (defaults to loopback `127.0.0.1:8443`).
     #[arg(long, value_name = "ADDR:PORT", default_value = "127.0.0.1:8443")]
     pub listen: SocketAddr,
@@ -1843,6 +1893,41 @@ pub enum WebCaCommand {
         #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
         web_dir: PathBuf,
     },
+}
+
+/// `hopak mcp`: local Model Context Protocol (MCP) server for hub administration.
+#[derive(Debug, Clone, Args)]
+pub struct McpArgs {
+    /// Granted RBAC permissions (`viewer`, `operator`, `full`, or comma list e.g. `read,defense`).
+    /// Defaults to `viewer` (read-only) so mutating tools require explicit opt-in.
+    #[arg(long, value_name = "PERMS", default_value = "viewer")]
+    pub perms: String,
+    /// Run localhost Streamable HTTP transport at `127.0.0.1:PORT` or `[::1]:PORT` instead of stdio.
+    /// Non-loopback bind addresses are always refused.
+    #[arg(long, value_name = "LOOPBACK_ADDR")]
+    pub http: Option<SocketAddr>,
+    /// Optional mode-0600 file containing a bearer token required on `--http` requests.
+    #[arg(long, value_name = "PATH", requires = "http")]
+    pub token_file: Option<PathBuf>,
+    /// Optional mode-0600 file containing the authority key passphrase to unseal into the zeroized
+    /// vault at startup (keeps the passphrase out of model conversation context).
+    #[arg(long, value_name = "PATH")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Idle timeout in minutes before a cached authority key auto-locks and zeroes itself (`1..=1440`).
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(1..=1440)
+    )]
+    pub vault_timeout_mins: u64,
+    /// Opt-in flag exposing the `hopak_authority_unlock` tool (disabled by default to keep the
+    /// authority passphrase out of model context).
+    #[arg(long)]
+    pub allow_vault_unlock_tool: bool,
+    /// Print ready-to-use `claude mcp add` and `.mcp.json` configuration snippets and exit.
+    #[arg(long)]
+    pub print_claude_config: bool,
 }
 
 /// `hopak update`: CNSA 2.0 post-quantum official GitHub release updater.

@@ -31,8 +31,10 @@
 )]
 
 pub mod api;
+mod api_hub;
 pub mod backend;
 pub mod error;
+pub mod hub_types;
 pub mod perms;
 pub mod pki;
 pub mod session;

@@ -761,6 +761,7 @@ dependencies = [
  "hopak-coord",
  "hopak-core",
  "hopak-host",
+ "hopak-mcp",
  "hopak-policy",
  "hopak-proto",
  "hopak-quinn",
@@ -873,6 +874,24 @@ dependencies = [
  "rtnetlink",
  "thiserror",
  "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "hopak-mcp"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "base64",
+ "getrandom 0.4.3",
+ "hopak-trust",
+ "hopak-web",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tower",
  "tracing",
  "zeroize",
 ]

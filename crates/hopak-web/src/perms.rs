@@ -132,7 +132,7 @@ impl PermissionSet {
             | Permission::Defense.bit(),
     );
 
-    /// Full administrator preset (all 7 permissions).
+    /// Full administrator preset (all 8 permissions).
     pub const FULL: Self = Self(Self::ALL_BITS);
 
     /// Builds a permission set from an iterator of permissions.
@@ -261,13 +261,15 @@ impl<'de> Deserialize<'de> for PermissionSet {
 }
 
 /// Unique principal scope binding an unlocked authority vault key to the exact browser login
-/// session or mTLS client certificate that unlocked it.
+/// session, mTLS client certificate, or local MCP session that unlocked it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VaultScope {
     /// Specific browser login session (opaque non-cookie session identifier).
     Session(String),
     /// Specific mTLS client certificate (`cert_id`).
     ClientCert(String),
+    /// Specific local MCP server session (stdio or localhost Streamable HTTP session ID).
+    Mcp(String),
 }
 
 /// Authenticated caller of the web or mTLS admin API.
