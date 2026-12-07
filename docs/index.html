@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Hopak — Your Private Mesh VPN Without Cloud Middlemen</title>
-  <meta name="description" content="Connect your Linux servers, laptops, iPhones, and Android devices into one encrypted private network. You hold the signing key; the coordinator holds zero keys. Built in Rust with WireGuard, post-quantum QUIC, and built-in UDP flood defense.">
+  <meta name="description" content="Connect your Linux servers, laptops, iPhones, and Android devices into one post-quantum private network. CNSA 2.0 QUIC + X.509 ML-DSA certificate identities by default, with WireGuard fallback, keyless coordinator, and built-in UDP flood defense.">
   <meta name="color-scheme" content="dark light">
-  <meta property="og:title" content="Hopak — Your Private Mesh VPN Without Cloud Middlemen">
-  <meta property="og:description" content="Connect your servers, laptops, and phones in 3 steps. Owner-signed access rules, keyless coordinator, QR phone setup, post-quantum QUIC, and edge flood defense.">
+  <meta property="og:title" content="Hopak — Self-Hosted Post-Quantum QUIC Mesh VPN">
+  <meta property="og:description" content="Connect your servers, laptops, and phones in 3 steps. CNSA 2.0 Post-Quantum QUIC + X.509 mTLS primary transport, WireGuard fallback, keyless coordinator, and edge flood defense.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://digitwolf.github.io/hopak/">
   <meta property="og:image" content="https://digitwolf.github.io/hopak/assets/hopak-og.png">
@@ -121,8 +121,8 @@
               <dd>0 <span>held on server</span></dd>
             </div>
             <div>
-              <dt>Phone Onboarding</dt>
-              <dd>1 QR <span>Hopak or WireGuard</span></dd>
+              <dt>Primary Transport</dt>
+              <dd>QUIC PQC <span>X.509 mTLS · WG fallback</span></dd>
             </div>
             <div>
               <dt>PQC Goodput</dt>
@@ -202,8 +202,8 @@
                 <path class="link-spoke-base" d="M 104 208 Q 236 244 348 314" fill="none"></path>
                 <path class="link-spoke-flow packet-flow-spoke" d="M 104 208 Q 236 244 348 314" fill="none"></path>
                 <g class="path-label path-label-spoke" transform="translate(242, 266)">
-                  <rect x="-72" y="-11" width="144" height="21" rx="6"></rect>
-                  <text text-anchor="middle" y="3">QR tunnel · WG or PQC</text>
+                  <rect x="-82" y="-11" width="164" height="21" rx="6"></rect>
+                  <text text-anchor="middle" y="3">PQC QUIC · X.509 (WG fallback)</text>
                 </g>
               </g>
 
@@ -240,7 +240,7 @@
                 <circle r="16" fill="url(#peerOrb)" class="node-core"></circle>
                 <circle r="21" fill="none" class="node-ring"></circle>
                 <text class="node-name" x="28" y="-2" text-anchor="start">my-phone</text>
-                <text class="node-meta" x="28" y="13" text-anchor="start">iOS / Android / WireGuard</text>
+                <text class="node-meta" x="28" y="13" text-anchor="start">iOS / Android · PQC QUIC / WG</text>
               </g>
             </svg>
           </div>
@@ -306,7 +306,7 @@
             </p>
             <p class="problem-fix">
               <strong>With Hopak</strong>
-              Run one command to create your hub, scan a QR code to connect any phone or laptop (Hopak or stock WireGuard app), invite Linux servers with a 15-minute token, and manage everything from CLI, TUI, or Web UI.
+              Run one command to create your hub, scan a QR code to connect any phone or laptop over <strong>PQC QUIC + X.509 mTLS</strong> by default (or the stock WireGuard app as fallback), invite Linux servers with a 15-minute token, and manage everything from CLI, TUI, or Web UI.
             </p>
             <ul class="feature-specs">
               <li>Automatic NAT traversal: blind kernel relay &rarr; hitless direct P2P</li>
@@ -328,7 +328,7 @@
             </p>
             <p class="problem-fix">
               <strong>With Hopak</strong>
-              Every outer UDP port is shielded <em>before</em> connection tracking by an adaptive flood firewall, optional <strong>CNSA 2.0 Post-Quantum QUIC</strong> with 0-byte scanner stealth, and curated Threat-IP blocklists.
+              Out of the box, Hopak runs <strong>CNSA 2.0 Post-Quantum QUIC + X.509 <code>ML-DSA-87</code> certificate identities</strong> with 0-byte scanner stealth and automatic TCP/443 fallback, shielded pre-conntrack by an adaptive flood firewall and curated Threat-IP blocklists (with WireGuard always selectable as fallback).
             </p>
             <ul class="feature-specs">
               <li>52+ Mpps pre-crypto flood drop; 96–100% goodput under live attack</li>
@@ -372,7 +372,7 @@
             <span class="badge badge-violet">Hostile-Network &amp; PQC Adopters</span>
             <h3>Harden exposed UDP endpoints</h3>
             <p>
-              Run kernel WireGuard alongside full CNSA 2.0 post-quantum QUIC (<code>ML-KEM-1024</code> + <code>ML-DSA-87</code>) wrapped in an <code>AES-256-GCM-SIV</code> stealth envelope that sends zero bytes to unauthorized scanners and sheds multi-million-pps floods automatically.
+              Runs full CNSA 2.0 post-quantum QUIC (<code>ML-KEM-1024</code> + <code>ML-DSA-87</code> X.509 mTLS certificate identities) by default inside an <code>AES-256-GCM-SIV</code> stealth envelope with automatic TCP/443 fallback, multi-million-pps flood shedding, and selectable kernel WireGuard fallback.
             </p>
           </article>
         </div>
@@ -397,7 +397,7 @@
               </tr>
               <tr>
                 <th scope="row">Phone &amp; laptop setup</th>
-                <td class="col-hopak">1 command &rarr; scan QR in Hopak or stock WireGuard app (auto-expiring &amp; renewable)</td>
+                <td class="col-hopak">1 command &rarr; scan QR in Hopak (PQC QUIC + X.509 mTLS default) or stock WireGuard fallback</td>
                 <td>OAuth / SSO account sign-in in vendor app</td>
                 <td>Manual keygen, PSK copy, and config editing</td>
               </tr>
@@ -409,7 +409,7 @@
               </tr>
               <tr>
                 <th scope="row">Post-quantum &amp; active-probe stealth</th>
-                <td class="col-hopak">Full <code>ML-KEM-1024</code> + <code>ML-DSA-87</code> QUIC + <code>0 B</code> scanner reply</td>
+                <td class="col-hopak">Default <code>ML-KEM-1024</code> + <code>ML-DSA-87</code> X.509 QUIC + <code>0 B</code> reply + TCP/443 fallback (WG fallback built in)</td>
                 <td>Classical framing (some offer hybrid PSK only)</td>
                 <td>Classical X25519 WireGuard header</td>
               </tr>
@@ -430,7 +430,7 @@
         </div>
 
         <p class="scope-note">
-          <strong>Current Alpha Scope (<code>v0.4.0</code>):</strong> Hopak runs on Linux (<code>amd64</code>/<code>arm64</code> APT packages or source), connects any phone/laptop on day one via the stock WireGuard app, and includes native iOS &amp; Android apps, the <code>hopak dash</code> TUI, and the <code>hopak-web</code> HTTPS console. Hopak currently requires UDP reachability (no TCP/443 fallback carrier yet) and has completed an internal 56-finding security review + 19 fuzz targets, but has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
+          <strong>Current Alpha Scope (<code>v0.5.0</code>):</strong> Hopak runs on Linux (<code>amd64</code>/<code>arm64</code> APT packages or source), defaults to CNSA 2.0 Post-Quantum QUIC + X.509 <code>ML-DSA-87</code> certificate identities with automatic TCP/443 TLS 1.3 fallback and built-in WireGuard fallback (for kernel or stock WireGuard app compatibility), and includes native iOS &amp; Android apps, the <code>hopak dash</code> TUI, and the <code>hopak-web</code> HTTPS console. Hopak has completed an internal 56-finding security review + 19 fuzz targets, but has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
         </p>
       </div>
     </section>
@@ -455,7 +455,7 @@
           <div class="step-card">
             <span class="step-num">Step 2 · Phone / Laptop</span>
             <h3>Add a device &amp; scan the QR code</h3>
-            <p>Run <code>hopak admin device add my-phone</code> and scan the QR code in the Hopak app or stock WireGuard app. Forward UDP <code>51820</code> on your router for cellular access.</p>
+            <p>Run <code>hopak admin device add my-phone</code> and scan the QR code in the Hopak app (PQC QUIC + X.509 mTLS default) or stock WireGuard fallback app. Forward UDP <code>51823</code> (or <code>51820</code> for WireGuard fallback) on your router.</p>
           </div>
           <div class="step-card">
             <span class="step-num">Step 3 · Grow &amp; Manage</span>
@@ -475,7 +475,7 @@
               <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-init" data-tab="init">2. Create Mesh &amp; Phone QR</button>
               <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-join" data-tab="join">3. Join 2nd Linux Node</button>
               <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-dash" data-tab="dash">4. TUI Dash &amp; Web UI</button>
-              <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-feeds" data-tab="feeds">5. Edge Shield &amp; PQC</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-feeds" data-tab="feeds">5. Cert PKI, Feeds &amp; WG Fallback</button>
             </div>
 
             <button type="button" class="copy-btn" id="copy-snippet" aria-label="Copy current commands">
@@ -544,7 +544,7 @@
                 <div class="dash-top">
                   <span class="dash-brand">HOPAK DASH</span>
                   <span>roster <strong>#14</strong> · signed</span>
-                  <span>backend <strong>quinn (CNSA 2.0)</strong> + <strong>hpk-gw0 (WG)</strong></span>
+                  <span>backend <strong>quinn (CNSA 2.0 · X.509 mTLS)</strong> · <strong>WG fallback ready</strong></span>
                   <span class="dash-ok">● doctor: all checks pass</span>
                 </div>
                 <div class="dash-cols">
@@ -571,16 +571,16 @@
               </div>
             </div>
 
-            <!-- TAB 5: Edge Shield & PQC QUIC -->
+            <!-- TAB 5: Edge Shield, Owner CA PKI & WireGuard Fallback -->
             <div class="term-panel" role="tabpanel" id="panel-feeds" aria-labelledby="tab-feeds" data-panel="feeds" hidden>
-<pre><code><span class="c-comment"># Enable Tier 1 Threat-IP CIDR blocklists (Spamhaus DROP/DROPv6 + Feodo C2) with zero-lockout LAN subtraction</span>
-<span class="c-prompt">$</span> sudo hopak edge feeds enable tier1
-<span class="c-prompt">$</span> sudo hopak edge feeds update
+<pre><code><span class="c-comment"># Default transport is already CNSA 2.0 Post-Quantum QUIC + X.509 ML-DSA-87 (UDP 51822 / 51823 + TCP/443 fallback)</span>
+<span class="c-comment"># Optional: enable Tier 1 Threat-IP CIDR blocklists with zero-lockout LAN subtraction</span>
+<span class="c-prompt">$</span> sudo hopak edge feeds enable tier1 &amp;&amp; sudo hopak edge feeds update
 <span class="c-prompt">$</span> sudo systemctl enable --now hopak-edge-feeds.timer
 
-<span class="c-comment"># Optional: run CNSA 2.0 Post-Quantum QUIC (ML-KEM-1024 + ML-DSA-87) on UDP 51822</span>
-<span class="c-prompt">$</span> sudo hopakd --backend quinn --protocols both --quic-port 51822 \
-    --cert-mode self-issued --quic-kem mlkem1024 --quic-sig mldsa87</code></pre>
+<span class="c-comment"># Optional: switch to 3-tier Owner CA X.509 PKI (or opt into classical WireGuard fallback on UDP 51821 / 51820)</span>
+<span class="c-prompt">$</span> sudo hopak admin quic-ca init --out /var/lib/hopak-admin/quic-ca
+<span class="c-prompt">$</span> sudo hopakd --backend kernel --gw-backend kernel --protocols both   <span class="c-comment"># WireGuard fallback</span></code></pre>
             </div>
           </div>
         </div>

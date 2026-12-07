@@ -10,20 +10,20 @@
 
 **[Project overview & landing page → digitwolf.github.io/hopak](https://digitwolf.github.io/hopak/)**
 
-Hopak (гопак, say *HO-pak*) is a self-hosted private mesh VPN in Rust (`MIT OR Apache-2.0`, `v0.4.0`) that connects your Linux servers, laptops, iPhones, and Android devices into one encrypted network—**without handing your keys or firewall rules to a cloud vendor**.
+Hopak (гопак, say *HO-pak*) is a self-hosted post-quantum private mesh VPN in Rust (`MIT OR Apache-2.0`, `v0.5.0`) that connects your Linux servers, laptops, iPhones, and Android devices into one encrypted network using **CNSA 2.0 Post-Quantum QUIC + X.509 `ML-DSA` certificate-based mTLS by default** (with WireGuard built in as a selectable fallback)—**without handing your keys or firewall rules to a cloud vendor**.
 
 ### Why Hopak? (The Top 3 Problems It Solves)
 
 1. **Zero-Trust Without a Cloud Middleman:** Cloud mesh VPNs rely on a vendor's server to distribute peer keys and ACLs. In Hopak, you hold a passphrase-sealed `authority.key`. Every member, phone/laptop device, and default-deny access rule lives in one signed **Roster** verified on every node *before* decoding—leaving **zero private keys** on `hopak-coord` or on blind relays.
-2. **One-Command Mesh Instead of Manual `wg0.conf` Sprawl:** Create your hub once (`hopak admin init`), connect any phone or laptop by scanning a QR code (`hopak admin device add`—works with the Hopak app or the stock WireGuard app on day one), invite additional Linux nodes with a 15-minute `hpk1` token (`hopak admin invite` / `hopak join`), reach peers by name (`*.mesh.internal`), and manage everything from the CLI, `hopak dash` TUI, HTTPS Web Console (`hopak web`), or mobile app.
-3. **Hardened Against Scanners, Floods & Quantum Capture:** Outer UDP ports drop floods pre-conntrack at **52+ Mpps** (`DESIGN.md` §5.9), optional **CNSA 2.0 Post-Quantum QUIC** (`ML-KEM-1024` + `ML-DSA-87` at ~2.8–2.9 Gbps) replies with **0 bytes** to unauthorized probes, and **Home Edge Shield** (§5.10) blocks curated Threat-IP CIDRs with guaranteed zero-lockout subtraction of your LAN and mesh.
+2. **One-Command Mesh Instead of Manual Config Sprawl:** Create your hub once (`hopak admin init`), connect any phone or laptop by scanning a QR code (`hopak admin device add`—connects over **PQC QUIC + X.509 mTLS** in the Hopak app by default, with the stock WireGuard app supported as fallback), invite additional Linux nodes with a 15-minute `hpk1` token (`hopak admin invite` / `hopak join`), reach peers by name (`*.mesh.internal`), and manage everything from the CLI, `hopak dash` TUI, HTTPS Web Console (`hopak web`), or mobile app.
+3. **Post-Quantum Cert Identities & Flood Hardening by Default:** Out of the box, Hopak runs **CNSA 2.0 Post-Quantum QUIC** (`ML-KEM-1024` + `ML-DSA-87` X.509 mTLS certificates at ~2.8–2.9 Gbps, with `self-issued` Roster-SPKI-pinned certs or 3-tier `owner-ca` PKI + automatic TCP/443 TLS 1.3 fallback), replies with **0 bytes** to unauthorized probes, drops UDP floods pre-conntrack at **52+ Mpps** (`DESIGN.md` §5.9), and blocks curated Threat-IP CIDRs via **Home Edge Shield** (§5.10).
 
 ### Who It's For
 - **Home Lab & Personal Cloud Owners:** One always-on Linux box at home connecting your phone and laptop from anywhere over cellular or café Wi-Fi (with optional internet exit).
 - **Sovereign Linux & Rust Engineers:** Linking home servers and cloud VPS nodes across NATs with `[[test]]`-verified TOML access rules, `<1 s` peer gossip revocation, and permissive `MIT OR Apache-2.0` licensing.
-- **Hostile-Network & Post-Quantum Evaluators:** Running silent `AES-256-GCM-SIV` stealth framing, CGNAT-safe UDP flood defense, and full `ML-KEM-1024` + `ML-DSA-87` mutual-authenticated tunnels.
+- **Hostile-Network & Post-Quantum Adopters:** Running full `ML-KEM-1024` + `ML-DSA-87` X.509 certificate-authenticated QUIC tunnels by default with `AES-256-GCM-SIV` stealth framing, automatic TCP/443 fallback, CGNAT-safe UDP flood defense, and selectable WireGuard fallback whenever needed.
 
-> **Alpha Disclaimer (`v0.4.0`):** All 16 workspace crates (14 libraries, 2 binaries), a 56-finding internal security review (`review/README.md`), Miri (`hopak-host`, `hopak-ffi`), real-kernel `netns` / Docker labs, and 19 libFuzzer targets pass. Hopak currently requires UDP reachability (no TCP/443 fallback carrier yet) and has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
+> **Alpha Disclaimer (`v0.5.0`):** All 18 workspace crates (16 libraries, 2 binaries), a 56-finding internal security review (`review/README.md`), Miri (`hopak-host`, `hopak-ffi`), real-kernel `netns` / Docker labs (including TCP/443 fallback), and 19 libFuzzer targets pass. Hopak has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
 
 ### Create Your Network in 3 Steps (Quick Start)
 
@@ -32,15 +32,16 @@ Hopak (гопак, say *HO-pak*) is a self-hosted private mesh VPN in Rust (`MIT
    sudo hopak admin init --name hub --endpoint home.example.net
    sudo hopak doctor && sudo hopak setup --ufw --nm
    ```
-2. **Connect Your Phone or Laptop via QR Code** (forward UDP `51820` on your router for cellular access):
+2. **Connect Your Phone or Laptop via QR Code** (forward UDP `51823` for PQC QUIC gateway default, or UDP `51820` if using WireGuard fallback):
    ```bash
    sudo hopak admin device add my-phone --lan-endpoint 192.0.2.10
    ```
-3. **Grow & Manage Your Mesh** (link a second Linux server, open the TUI dashboard, or start the HTTPS Web Console):
+3. **Grow & Manage Your Mesh** (link a second Linux server, open the TUI dashboard, start the HTTPS Web Console, or switch to WireGuard fallback):
    ```bash
    sudo hopak admin invite box2        # then run `sudo hopak join` on box2, and `sudo hopak admin confirm box2` here
    sudo hopak dash                     # interactive terminal dashboard (press Space for all actions)
    sudo hopak web init && sudo hopak web serve --listen-mesh
+   # Optional WireGuard fallback: sudo hopakd --backend kernel --gw-backend kernel --protocols both
    ```
 
 ## What is here
@@ -142,14 +143,9 @@ opens the dashboard with its menu up.
 
 ### Words, and tips for the first day
 
-- A **member** is a computer that runs Hopak, such as the hub at home. A **device** is a phone, tablet or laptop
-  that connects through the hub with the WireGuard app, from a QR code; DESIGN.md calls it a spoke. The
-  **roster** is the signed list of both, and every change makes a new version of it.
-- Add your phone with `sudo hopak admin device add my-phone`, then in the WireGuard app tap **+**, choose
-  *Create from QR code* (iOS) or *Scan from QR code* (Android), and scan. The command prints these steps too.
-- Away from home the phone reaches the hub through your router: forward UDP port 51820 (or the `--gw-port` you
-  chose) to the hub. If the phone connects away but not at home, the router cannot loop back to its own public
-  address: add the device with `--lan-endpoint` and use the second QR code at home.
+- A **member** is a computer that runs Hopak, such as the hub at home (using CNSA 2.0 Post-Quantum QUIC + X.509 mTLS certificates on UDP `51822` by default, with kernel WireGuard on UDP `51821` selectable as fallback). A **device** is a phone, tablet or laptop that connects through the hub with the Hopak app (QUIC PQC on UDP `51823` by default) or the stock WireGuard app (fallback on UDP `51820`), from a QR code; DESIGN.md calls it a spoke. The **roster** is the signed list of both, and every change makes a new version of it.
+- Add your phone with `sudo hopak admin device add my-phone`, then in the Hopak app (or WireGuard fallback app) tap **+**, choose *Scan from QR code*, and scan. The command prints these steps too.
+- Away from home the phone reaches the hub through your router: forward UDP port `51823` for the default PQC QUIC gateway (or UDP `51820` / `--gw-port` if you selected WireGuard fallback) to the hub. If the phone connects away but not at home, the router cannot loop back to its own public address: add the device with `--lan-endpoint` and use the second QR code at home.
 - A device can connect through another member instead of the hub, one with the gateway role and its own address
   for devices (`sudo hopak admin node set box2 --device-endpoint …` on the hub). On that member run `sudo hopak
   device prepare my-tablet`: it prints one line to run on the hub, waits while you do, then shows the QR code.
