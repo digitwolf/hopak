@@ -426,6 +426,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Install TSS2 runtime libraries for hopak signer binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libtss2-esys-3.0.2-0t64 \
+            libtss2-mu-4.0.1-0t64 \
+            libtss2-sys1t64 \
+            libtss2-tctildr0t64 \
+            libtss2-tcti-device0t64
+
       - name: Download build and performance artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
