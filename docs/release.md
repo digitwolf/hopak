@@ -6,23 +6,34 @@ This runbook documents how Hopak releases are built, cryptographically signed, p
 
 ## 1. Release Pipeline Overview
 
-Pushing a version tag (`vX.Y.Z`) runs [`.github/workflows/release.yml`](../.github/workflows/release.yml), which chains three jobs and triggers [`.github/workflows/pages.yml`](../.github/workflows/pages.yml):
+Pushing a version tag (`vX.Y.Z`) runs [`.github/workflows/release.yml`](../.github/workflows/release.yml), which chains five jobs and triggers [`.github/workflows/pages.yml`](../.github/workflows/pages.yml):
 
 ```text
 git push origin vX.Y.Z
    │
    ▼
-release.yml :: build (ubuntu-24.04 amd64 + ubuntu-24.04-arm arm64)
-   │  • cargo build --release --locked -p hopak -p hopakd -p hopak-coord --bins
-   │  • Packages hopak-<ver>-<triple>.tar.gz (cross-distro tarball + systemd units)
-   │  • Packages hopak_<ver>_{amd64,arm64}.deb (glibc 2.39 → runs on Ubuntu 24.04 & 26.04,
-   │    units in /usr/lib/systemd/system/, conffile /etc/apt/apt.conf.d/52-hopak-unattended-upgrades)
-   ▼
-release.yml :: sign-and-publish
+release.yml :: verify (ubuntu-24.04)
+   │  • Validates tag format (vX.Y.Z[-prerelease])
+   │  • Runs full workspace gate: .claude/skills/rust-dev/scripts/gate.sh --workspace --msrv --miri
+   │
+   ├──────────────────────────────────────────────────────────────────────┐
+   ▼                                                                      ▼
+release.yml :: perf (ubuntu-24.04)                              release.yml :: build (amd64 + arm64)
+   │  • Builds & runs spikes/s9-perf-profile + s8-defense-load     │  • cargo build --release --locked
+   │    (3 interleaved iterations, medians)                        │    -p hopak -p hopakd -p hopak-coord --bins
+   │  • Same-runner A/B regression check against previous stable   │  • Checks stripped binary sizes against
+   │    release tag (fallback: prev hopak-*-perf-report.json)      │    tools/perf-budgets.json & prev release
+   │  • Enforces hard budgets & invariants (tools/perf-budgets.json)│  • Packages .tar.gz and .deb bundles
+   │  • Blocks release on any budget, invariant, or regression fail│
+   └──────────────────────────────────┬───────────────────────────────────┘
+                                      ▼
+release.yml :: sign-and-publish (needs: [verify, perf, build])
+   │  • Merges per-arch binary sizes into hopak-<ver>-perf-report.json
    │  • Computes SHA384SUMS over all .deb and .tar.gz assets
    │  • Signs (domain, tag, SHA384SUMS) with ML-DSA-87 (FIPS 204 Level 5) → SHA384SUMS.mldsa87.sig
    │  • Self-verifies signature against HOPAK_RELEASE_MLDSA87_PUB
-   │  • Creates/updates GitHub Release vX.Y.Z with all assets
+   │  • Creates/updates GitHub Release vX.Y.Z with packages, signatures, perf report JSON,
+   │    and appends the Performance & Regression Gate table to the release notes
    ▼
 release.yml :: publish-apt  (stable vX.Y.Z tags only; skipped for pre-releases like vX.Y.Z-rc.1)
    │  • Downloads hopak_*.deb from up to the latest 5 stable GitHub Releases
@@ -39,6 +50,15 @@ pages.yml :: deploy
    │    every .deb SHA-256 against pool-manifest.tsv and the signed Packages indexes
    │  • Deploys combined site to https://digitwolf.github.io/hopak/ and /apt/
 ```
+
+### Performance Testing & Regression Detection
+
+Every release is gated by [`tools/perf_gate.py`](../tools/perf_gate.py) and [`tools/perf-budgets.json`](../tools/perf-budgets.json) before `sign-and-publish` can run:
+
+- **Data-plane profiling (`spikes/s9-perf-profile`):** sustained bidirectional CNSA 2.0 (`ML-KEM-1024 + ML-DSA-87`, `AES-256-GCM-SIV` outer stealth) throughput, packet rate, exact `GlobalAlloc` allocations/packet, bytes/packet, and idle/peak/retained/teardown heap footprints.
+- **UDP port defense load (`spikes/s8-defense-load`):** 100k-source Ring-1 `UdpDefense` spray throughput/p99 latency/table bounds, `FastDropCache` pre-GMAC Mpps, live CNSA 2.0 tunnel goodput retention under 4-socket flood, spoofed active-peer IP immunity, and mobile `ShedMemory` heap ceiling (`<= 128 KiB`).
+- **Stripped release binary sizes:** `hopak`, `hopakd`, and `hopak-coord` checked per target (`amd64` & `arm64`) against hard ceilings and previous-release size growth limits.
+- **Interleaved same-runner A/B comparison:** `perf` checks out the previous stable `vX.Y.Z` tag into an isolated `git worktree` on the same runner and runs baseline and candidate iterations interleaved (`B1, C1, B2, C2, B3, C3`), comparing medians to cancel shared-runner CPU/thermal jitter. If an older tag cannot be built on the current toolchain, it falls back to that tag's published `hopak-*-perf-report.json` release asset (enforcing structural metrics strictly and warning on cross-host timing deltas).
 
 ### Update channels
 
@@ -73,7 +93,7 @@ gh variable list
 
 ## 3. Step-by-Step: Cutting a Release
 
-### Step 1 — Run the full pre-release gate
+### Step 1 — Run the full pre-release gate & local performance check
 
 Ensure `master` is clean and passes formatting, Clippy, tests, doctests, docs, licences, crate-ring checks, and the MSRV `1.95` build:
 
@@ -84,17 +104,25 @@ git status
 
 If `hopak-ffi` or any `unsafe` code changed, also run `--miri hopak-ffi`.
 
+Run the release performance and A/B regression gate locally against the previous stable release tag:
+
+```bash
+python3 tools/perf_gate.py run --auto-baseline --tag vX.Y.Z --locked
+```
+
 ### Step 2 — Bump the workspace version
 
 1. Update `version = "X.Y.Z"` in `[workspace.package]` and all internal crate entries under `[workspace.dependencies]` in [`Cargo.toml`](../Cargo.toml).
-2. Refresh `Cargo.lock` so `--locked` builds succeed in CI:
+2. Refresh `Cargo.lock` and the standalone performance harness lockfiles so `--locked` builds succeed in CI:
    ```bash
    cargo check --workspace
+   cargo check --manifest-path spikes/s9-perf-profile/Cargo.toml
+   cargo check --manifest-path spikes/s8-defense-load/Cargo.toml
    ```
 3. Re-run `.claude/skills/rust-dev/scripts/gate.sh --workspace --msrv` if any files besides version numbers changed.
 4. Commit and push to `master`:
    ```bash
-   git add Cargo.toml Cargo.lock
+   git add Cargo.toml Cargo.lock spikes/s9-perf-profile/Cargo.lock spikes/s8-defense-load/Cargo.lock
    git commit -m "chore(release): bump version to vX.Y.Z"
    git push origin master
    ```
@@ -121,7 +149,7 @@ Pre-release tags (containing a `-` suffix) are built, ML-DSA-87 signed, and uplo
 
 ### Step 4 — Monitor CI workflows
 
-Watch `release.yml` through `build`, `sign-and-publish`, and `publish-apt`, then verify the triggered `pages.yml` deployment succeeds:
+Watch `release.yml` through `verify`, `perf`, `build`, `sign-and-publish`, and `publish-apt`, then verify the triggered `pages.yml` deployment succeeds:
 
 ```bash
 gh run list --workflow=release.yml --limit 3
@@ -135,7 +163,7 @@ gh run list --workflow=pages.yml --limit 3
    ```bash
    gh release view vX.Y.Z
    ```
-   Confirm `hopak_<ver>_amd64.deb`, `hopak_<ver>_arm64.deb`, `hopak-<ver>-x86_64-unknown-linux-gnu.tar.gz`, `hopak-<ver>-aarch64-unknown-linux-gnu.tar.gz`, `SHA384SUMS`, and `SHA384SUMS.mldsa87.sig` are all attached.
+   Confirm `hopak_<ver>_amd64.deb`, `hopak_<ver>_arm64.deb`, `hopak-<ver>-x86_64-unknown-linux-gnu.tar.gz`, `hopak-<ver>-aarch64-unknown-linux-gnu.tar.gz`, `SHA384SUMS`, `SHA384SUMS.mldsa87.sig`, and `hopak-<ver>-perf-report.json` are all attached, and the Performance & Regression Gate table appears in the release notes.
 
 2. **Verify the signed GitHub Pages APT repository:**
    ```bash
@@ -159,9 +187,13 @@ gh run list --workflow=pages.yml --limit 3
 
 ## 4. Re-running or Recovering a Release
 
-- **Re-run a release build/publish for an existing tag:**
+- **Re-run a release build/publish for an existing tag (optionally overriding the perf baseline or downgrading A/B deltas to advisory):**
   ```bash
   gh workflow run release.yml -f tag=vX.Y.Z
+  # Compare against a specific baseline tag:
+  gh workflow run release.yml -f tag=vX.Y.Z -f baseline_tag=v0.4.0
+  # Intentional perf trade-off (e.g. security hardening) — hard budgets & invariants still fail:
+  gh workflow run release.yml -f tag=vX.Y.Z -f allow_perf_regression=true
   ```
 - **Re-deploy GitHub Pages without re-signing APT metadata:**
   ```bash

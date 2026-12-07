@@ -10,6 +10,16 @@ on:
         description: "Release tag to build (e.g. v0.2.0)"
         required: true
         type: string
+      baseline_tag:
+        description: "Optional baseline git tag for A/B perf regression check (default: previous stable release)"
+        required: false
+        type: string
+        default: ""
+      allow_perf_regression:
+        description: "Downgrade A/B perf delta regressions to advisory warnings (hard budgets & invariants still fail)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,11 +38,16 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      baseline_tag: ${{ steps.meta.outputs.baseline_tag }}
+      allow_perf_regression: ${{ steps.meta.outputs.allow_perf_regression }}
     steps:
       - name: Validate release tag format
         id: meta
         env:
           TAG_RAW: ${{ inputs.tag || github.ref_name }}
+          BASELINE_TAG_RAW: ${{ inputs.baseline_tag || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_PERF_REG_RAW: ${{ inputs.allow_perf_regression }}
         shell: bash
         run: |
           set -euo pipefail
@@ -40,9 +55,19 @@ jobs:
             echo "::error::Invalid release tag format: must match vX.Y.Z[-prerelease]" >&2
             exit 1
           fi
+          if [[ -n "${BASELINE_TAG_RAW}" && ! "${BASELINE_TAG_RAW}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid baseline_tag format: must match vX.Y.Z[-prerelease]" >&2
+            exit 1
+          fi
+          ALLOW_PERF_REG="false"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${ALLOW_PERF_REG_RAW}" == "true" ]]; then
+            ALLOW_PERF_REG="true"
+          fi
           VERSION="${TAG_RAW#v}"
           printf 'tag=%s\n' "${TAG_RAW}" >> "${GITHUB_OUTPUT}"
           printf 'version=%s\n' "${VERSION}" >> "${GITHUB_OUTPUT}"
+          printf 'baseline_tag=%s\n' "${BASELINE_TAG_RAW}" >> "${GITHUB_OUTPUT}"
+          printf 'allow_perf_regression=%s\n' "${ALLOW_PERF_REG}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout exact release tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -79,6 +104,78 @@ jobs:
         run: |
           set -euo pipefail
           .claude/skills/rust-dev/scripts/gate.sh --workspace --msrv --miri
+
+  perf:
+    name: Performance Suite & Regression Gate (s9 + s8 A/B)
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact release tag with full tag history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Install benchmark build & symbolization dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake pkg-config binutils
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Run release performance suite and A/B regression detection
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          MANUAL_BASELINE: ${{ needs.verify.outputs.baseline_tag }}
+          ALLOW_PERF_REG: ${{ needs.verify.outputs.allow_perf_regression }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASELINE_TAG="${MANUAL_BASELINE}"
+          if [[ -z "${BASELINE_TAG}" ]]; then
+            BASELINE_TAG="$(python3 tools/perf_gate.py resolve-baseline --tag "${TAG}")"
+          fi
+          echo "Resolved performance baseline tag: ${BASELINE_TAG:-<none>}"
+
+          EXTRA_ARGS=()
+          if [[ -n "${BASELINE_TAG}" ]]; then
+            EXTRA_ARGS+=(--baseline-ref "${BASELINE_TAG}")
+            if gh release download "${BASELINE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern 'hopak-*-perf-report.json' \
+              --output prev-perf-report.json 2>/dev/null; then
+              EXTRA_ARGS+=(--fallback-baseline-json prev-perf-report.json)
+            else
+              rm -f prev-perf-report.json
+            fi
+          fi
+          if [[ "${ALLOW_PERF_REG}" == "true" ]]; then
+            echo "::warning::allow_perf_regression=true: A/B delta regressions downgraded to advisory warnings (hard budgets and invariants still enforced)."
+            EXTRA_ARGS+=(--allow-regression)
+          fi
+
+          mkdir -p perf-out
+          python3 tools/perf_gate.py run \
+            --budgets tools/perf-budgets.json \
+            --tag "${TAG}" \
+            --locked \
+            --json-out "perf-out/hopak-${VERSION}-perf-report.json" \
+            --markdown-out "perf-out/perf-summary.md" \
+            --github-summary \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Upload performance report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hopak-perf-report
+          path: perf-out/*
+          if-no-files-found: warn
 
   build:
     name: Build Linux (${{ matrix.target }})
@@ -118,6 +215,52 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --target "${TARGET}" \
             -p hopak -p hopakd -p hopak-coord --bins
+
+      - name: Check release binary size budgets and regressions
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          MANUAL_BASELINE: ${{ needs.verify.outputs.baseline_tag }}
+          ALLOW_PERF_REG: ${{ needs.verify.outputs.allow_perf_regression }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --quiet || true
+          BASELINE_TAG="${MANUAL_BASELINE}"
+          if [[ -z "${BASELINE_TAG}" ]]; then
+            BASELINE_TAG="$(python3 tools/perf_gate.py resolve-baseline --tag "${TAG}")"
+          fi
+          EXTRA_ARGS=()
+          if [[ -n "${BASELINE_TAG}" ]]; then
+            if gh release download "${BASELINE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern 'hopak-*-perf-report.json' \
+              --output prev-perf-report.json 2>/dev/null; then
+              EXTRA_ARGS+=(--baseline-json prev-perf-report.json)
+            else
+              rm -f prev-perf-report.json
+            fi
+          fi
+          if [[ "${ALLOW_PERF_REG}" == "true" ]]; then
+            EXTRA_ARGS+=(--allow-regression)
+          fi
+          mkdir -p perf-bin
+          python3 tools/perf_gate.py check-binaries \
+            --bin-dir "target/${TARGET}/release" \
+            --target "${TARGET}" \
+            --budgets tools/perf-budgets.json \
+            --json-out "perf-bin/perf-binaries-${TARGET}.json" \
+            --github-summary \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Upload binary size check artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hopak-perf-binaries-${{ matrix.target }}
+          path: perf-bin/*
+          if-no-files-found: warn
 
       - name: Package cross-distro .tar.gz bundle
         env:
@@ -277,13 +420,13 @@ jobs:
 
   sign-and-publish:
     name: PQC Sign (ML-DSA-87 + SHA-384) & Publish Release
-    needs: [verify, build]
+    needs: [verify, perf, build]
     environment: release-signing
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: Download build artifacts
+      - name: Download build and performance artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
@@ -291,6 +434,7 @@ jobs:
       - name: Assemble release assets, compute SHA384SUMS, and sign with ML-DSA-87
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
           HOPAK_RELEASE_MLDSA87_SEED: ${{ secrets.HOPAK_RELEASE_MLDSA87_SEED }}
           HOPAK_RELEASE_MLDSA87_PUB: ${{ vars.HOPAK_RELEASE_MLDSA87_PUB }}
         shell: bash
@@ -304,6 +448,24 @@ jobs:
           cp artifacts/hopak-dist-*/* release-assets/
           HOPAK_BIN="artifacts/hopak-signer-x86_64/hopak"
           chmod +x "${HOPAK_BIN}"
+
+          # Merge per-target stripped binary sizes into the published release perf report JSON.
+          PERF_JSON_SRC="artifacts/hopak-perf-report/hopak-${VERSION}-perf-report.json"
+          if [[ -f "${PERF_JSON_SRC}" ]]; then
+            python3 - "${PERF_JSON_SRC}" "release-assets/hopak-${VERSION}-perf-report.json" <<'PY'
+          import glob, json, sys
+          from pathlib import Path
+          src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+          report = json.loads(src.read_text(encoding="utf-8"))
+          binaries = {}
+          for p in sorted(glob.glob("artifacts/hopak-perf-binaries-*/perf-binaries-*.json")):
+              entry = json.loads(Path(p).read_text(encoding="utf-8"))
+              binaries[entry["target"]] = entry
+          if binaries:
+              report["binaries"] = binaries
+          dst.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+          fi
 
           (
             cd release-assets
@@ -350,6 +512,20 @@ jobs:
             --generate-notes \
             --verify-tag || \
           gh release upload "${TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+
+          PERF_MD="artifacts/hopak-perf-report/perf-summary.md"
+          if [[ -f "${PERF_MD}" ]]; then
+            BODY="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body' 2>/dev/null || true)"
+            if ! grep -q "Hopak Release Performance & Regression Gate" <<< "${BODY}"; then
+              COMBINED="$(mktemp)"
+              {
+                printf '%s\n\n---\n\n' "${BODY}"
+                cat "${PERF_MD}"
+              } > "${COMBINED}"
+              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${COMBINED}" || true
+              rm -f "${COMBINED}"
+            fi
+          fi
 
   publish-apt:
     name: Sign & Publish Ubuntu/Debian APT Metadata (GitHub Pages)

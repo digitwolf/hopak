@@ -1,0 +1,292 @@
+{
+  "schema_version": 1,
+  "description": "Release performance budgets and regression detection thresholds for Hopak (CNSA 2.0 PQC QUIC data plane, UDP port defense, and stripped release binaries).",
+  "runner_defaults": {
+    "iterations": 3,
+    "s9_duration_s": 3,
+    "s8_quick": false
+  },
+  "invariants": [
+    {
+      "id": "s8.all_passed",
+      "label": "S8 defense invariants (all_passed)",
+      "required": true
+    },
+    {
+      "id": "s8.core_flood_disarmed_cleanly",
+      "label": "Ring-1 Flood Mode disarms cleanly",
+      "required": true
+    },
+    {
+      "id": "s8.core_ipv6_slash64_escalated",
+      "label": "IPv6 /64 IID-rotation escalation + peer exemption",
+      "required": true
+    },
+    {
+      "id": "s8.quinn_peer_never_banned",
+      "label": "Legitimate peer never banned under UDP flood",
+      "required": true
+    },
+    {
+      "id": "s8.spoof_passed",
+      "label": "Spoofed active-peer IP resilience (zero self-DoS)",
+      "required": true
+    },
+    {
+      "id": "s8.mobile_passed",
+      "label": "Mobile ShedMemory table caps & ban preservation",
+      "required": true
+    }
+  ],
+  "metrics": {
+    "s9.bidir_goodput_mbps": {
+      "suite": "s9",
+      "label": "CNSA 2.0 Bidir Goodput",
+      "unit": "Mbps",
+      "direction": "higher",
+      "kind": "timing",
+      "min": 300.0,
+      "max_regression_pct": 15.0,
+      "cross_host_warn_pct": 25.0,
+      "min_abs_delta": 50.0
+    },
+    "s9.bidir_kpps": {
+      "suite": "s9",
+      "label": "CNSA 2.0 Bidir Packet Rate",
+      "unit": "kpps",
+      "direction": "higher",
+      "kind": "timing",
+      "min": 30.0,
+      "max_regression_pct": 15.0,
+      "cross_host_warn_pct": 25.0,
+      "min_abs_delta": 5.0
+    },
+    "s9.allocs_per_packet": {
+      "suite": "s9",
+      "label": "Heap Allocations / Packet",
+      "unit": "allocs/pkt",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 0.85,
+      "max_regression_pct": 12.0,
+      "cross_host_max_regression_pct": 15.0,
+      "min_abs_delta": 0.08
+    },
+    "s9.bytes_alloc_per_packet": {
+      "suite": "s9",
+      "label": "Heap Bytes Allocated / Packet",
+      "unit": "B/pkt",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 2048.0,
+      "max_regression_pct": 12.0,
+      "cross_host_max_regression_pct": 15.0,
+      "min_abs_delta": 128.0
+    },
+    "s9.idle_heap_mib": {
+      "suite": "s9",
+      "label": "Data-Plane Idle Live Heap",
+      "unit": "MiB",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 3.0,
+      "max_regression_pct": 20.0,
+      "cross_host_max_regression_pct": 20.0,
+      "min_abs_delta": 0.25
+    },
+    "s9.peak_heap_mib": {
+      "suite": "s9",
+      "label": "Data-Plane Peak Live Heap",
+      "unit": "MiB",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 6.0,
+      "max_regression_pct": 25.0,
+      "cross_host_max_regression_pct": 25.0,
+      "min_abs_delta": 0.50
+    },
+    "s9.post_steady_retained_mib": {
+      "suite": "s9",
+      "label": "Post-Steady Retained Heap",
+      "unit": "MiB",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 3.5,
+      "max_regression_pct": 20.0,
+      "cross_host_max_regression_pct": 20.0,
+      "min_abs_delta": 0.25
+    },
+    "s9.post_teardown_retained_mib": {
+      "suite": "s9",
+      "label": "Post-Teardown Retained Heap",
+      "unit": "MiB",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 1.0,
+      "max_regression_pct": 35.0,
+      "cross_host_max_regression_pct": 35.0,
+      "min_abs_delta": 0.15
+    },
+    "s8.core_ops_per_sec": {
+      "suite": "s8",
+      "label": "Ring-1 UdpDefense Spray Throughput",
+      "unit": "ops/s",
+      "direction": "higher",
+      "kind": "timing",
+      "min": 50000.0,
+      "max_regression_pct": 20.0,
+      "cross_host_warn_pct": 30.0,
+      "min_abs_delta": 10000.0
+    },
+    "s8.core_p99_ns": {
+      "suite": "s8",
+      "label": "Ring-1 UdpDefense Step p99 Latency",
+      "unit": "ns",
+      "direction": "lower",
+      "kind": "timing",
+      "max": 50000.0,
+      "max_regression_pct": 30.0,
+      "cross_host_warn_pct": 40.0,
+      "min_abs_delta": 1000.0
+    },
+    "s8.core_peak_tracked_sources": {
+      "suite": "s8",
+      "label": "Ring-1 Peak Tracked Sources",
+      "unit": "entries",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 4096.0
+    },
+    "s8.core_peak_active_bans": {
+      "suite": "s8",
+      "label": "Ring-1 Peak Active Bans",
+      "unit": "entries",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 4096.0
+    },
+    "s8.core_heap_peak_kib": {
+      "suite": "s8",
+      "label": "Ring-1 Spray Peak Heap",
+      "unit": "KiB",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 640.0,
+      "max_regression_pct": 15.0,
+      "cross_host_max_regression_pct": 15.0,
+      "min_abs_delta": 32.0
+    },
+    "s8.fast_drop_min_mpps": {
+      "suite": "s8",
+      "label": "FastDropCache Min Lookup Rate",
+      "unit": "Mpps",
+      "direction": "higher",
+      "kind": "timing",
+      "min": 5.0,
+      "max_regression_pct": 20.0,
+      "cross_host_warn_pct": 30.0,
+      "min_abs_delta": 2.0
+    },
+    "s8.fast_drop_v4_mpps": {
+      "suite": "s8",
+      "label": "FastDropCache IPv4 /32 Drop Rate",
+      "unit": "Mpps",
+      "direction": "higher",
+      "kind": "timing",
+      "min": 10.0,
+      "max_regression_pct": 20.0,
+      "cross_host_warn_pct": 30.0,
+      "min_abs_delta": 3.0
+    },
+    "s8.quinn_baseline_goodput_mbps": {
+      "suite": "s8",
+      "label": "Live CNSA Tunnel Baseline Goodput",
+      "unit": "Mbps",
+      "direction": "higher",
+      "kind": "timing",
+      "min": 100.0,
+      "max_regression_pct": 20.0,
+      "cross_host_warn_pct": 30.0,
+      "min_abs_delta": 50.0
+    },
+    "s8.quinn_flood_goodput_mbps": {
+      "suite": "s8",
+      "label": "Live CNSA Tunnel Under-Flood Goodput",
+      "unit": "Mbps",
+      "direction": "higher",
+      "kind": "timing",
+      "min": 80.0,
+      "max_regression_pct": 20.0,
+      "cross_host_warn_pct": 30.0,
+      "min_abs_delta": 50.0
+    },
+    "s8.quinn_flood_retention_pct": {
+      "suite": "s8",
+      "label": "Under-Flood Goodput Retention",
+      "unit": "%",
+      "direction": "higher",
+      "kind": "structural",
+      "min": 75.0,
+      "max_regression_pct": 15.0,
+      "cross_host_warn_pct": 15.0,
+      "min_abs_delta": 10.0,
+      "no_regression_above": 100.0
+    },
+    "s8.quinn_time_to_ban_ms": {
+      "suite": "s8",
+      "label": "Flood Auto-Ban Latency",
+      "unit": "ms",
+      "direction": "lower",
+      "kind": "timing",
+      "max": 250.0,
+      "max_regression_pct": 50.0,
+      "cross_host_warn_pct": 50.0,
+      "min_abs_delta": 20.0
+    },
+    "s8.mobile_flood_peak_kib": {
+      "suite": "s8",
+      "label": "Mobile ShedMemory Flood Peak Heap",
+      "unit": "KiB",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 128.0,
+      "max_regression_pct": 20.0,
+      "cross_host_max_regression_pct": 20.0,
+      "min_abs_delta": 8.0
+    },
+    "s8.mobile_post_shed_kib": {
+      "suite": "s8",
+      "label": "Mobile Post-Shed Retained Heap",
+      "unit": "KiB",
+      "direction": "lower",
+      "kind": "structural",
+      "max": 64.0,
+      "max_regression_pct": 20.0,
+      "cross_host_max_regression_pct": 20.0,
+      "min_abs_delta": 6.0
+    }
+  },
+  "binaries": {
+    "hopak": {
+      "label": "hopak CLI binary size",
+      "unit": "MiB",
+      "max_mib": 22.0,
+      "max_regression_pct": 15.0,
+      "min_abs_delta_mib": 1.0
+    },
+    "hopakd": {
+      "label": "hopakd agent binary size",
+      "unit": "MiB",
+      "max_mib": 20.0,
+      "max_regression_pct": 15.0,
+      "min_abs_delta_mib": 1.0
+    },
+    "hopak-coord": {
+      "label": "hopak-coord coordinator binary size",
+      "unit": "MiB",
+      "max_mib": 10.0,
+      "max_regression_pct": 15.0,
+      "min_abs_delta_mib": 0.5
+    }
+  }
+}
