@@ -34,7 +34,7 @@ struct StatusView: View {
         }
         // Asks the extension again, e.g. after a failed reply.
         .refreshable { await model.refreshReport() }
-        .navigationTitle("hopak")
+        .navigationTitle("Hopak")
         .task(id: RefreshKey(status: model.status, phase: scenePhase)) {
             guard model.status == .connected, scenePhase == .active else { return }
             while !Task.isCancelled {
@@ -130,10 +130,15 @@ private struct ConnectionCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 KeyValueRow("Latest handshake", "No handshake yet")
                 if let since = model.connectedDate, Date.now.timeIntervalSince(since) > Self.handshakeGrace {
+                    let activePort = engine.backend == "quinn"
+                        ? "\(model.tunnelSettings.quicPort)"
+                        : Self.port(of: facts.endpoint)
+                    let protoName = engine.backend == "quinn" ? "QUIC PQC" : "WireGuard"
                     Label {
-                        Text("The hub hasn’t answered. Check that the endpoint is right, that the router "
-                            + "forwards UDP port \(Self.port(of: facts.endpoint)) to the hub, and that cellular "
-                            + "data is on for hopak in iOS Settings.")
+                        Text("The hub hasn’t answered over \(protoName). Check that the endpoint is right, that "
+                            + "your router forwards UDP port \(activePort) to the hub, and that cellular data is "
+                            + "enabled for Hopak in iOS Settings. On the same home Wi-Fi as your hub, issue the "
+                            + "profile with --lan-endpoint if your router lacks NAT loopback.")
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
@@ -204,6 +209,7 @@ private struct ConnectionCard: View {
 /// card says that and does not list mesh members.
 private struct HubCard: View {
     @EnvironmentObject private var model: TunnelModel
+    @EnvironmentObject private var nav: RootNavigation
 
     var body: some View {
         Card(
@@ -231,6 +237,16 @@ private struct HubCard: View {
             .accessibilityElement(children: .combine)
             .accessibilityAction(named: "Copy hub address") {
                 if let hub { UIPasteboard.general.string = hub }
+            }
+            if model.profile == nil {
+                Button {
+                    nav.profileSheet = .welcome
+                } label: {
+                    Label("How Hopak works & Linux hub setup", systemImage: "questionmark.circle")
+                        .font(.footnote)
+                }
+                .buttonStyle(.borderless)
+                .padding(.top, 2)
             }
         }
     }

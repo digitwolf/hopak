@@ -464,3 +464,97 @@ struct FeatureRow: View {
         .accessibilityElement(children: .combine)
     }
 }
+
+// MARK: - Brand emblem
+
+/// Vector Hopak emblem (45° Sovereign Mesh-H + Lattice Shield + Amber Authority Key), drawn natively
+/// in code because xtool builds without an `.xcassets` asset catalog.
+struct HopakLogoBadge: View {
+    var size: CGFloat = 68
+
+    var body: some View {
+        Canvas { context, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height) / 1024.0
+            func poly(_ pts: [(CGFloat, CGFloat)]) -> Path {
+                var path = Path()
+                guard let first = pts.first else { return path }
+                path.move(to: CGPoint(x: first.0 * s, y: first.1 * s))
+                for pt in pts.dropFirst() {
+                    path.addLine(to: CGPoint(x: pt.0 * s, y: pt.1 * s))
+                }
+                path.closeSubpath()
+                return path
+            }
+
+            let rect = CGRect(origin: .zero, size: canvasSize)
+            let corner = 224.0 * s
+            let bgPath = Path(roundedRect: rect, cornerRadius: corner, style: .continuous)
+            context.fill(
+                bgPath,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0.086, green: 0.157, blue: 0.322),
+                        Color(red: 0.043, green: 0.082, blue: 0.188),
+                        Color(red: 0.024, green: 0.043, blue: 0.098),
+                    ]),
+                    startPoint: CGPoint(x: 160 * s, y: 64 * s),
+                    endPoint: CGPoint(x: 864 * s, y: 960 * s)
+                )
+            )
+            context.stroke(
+                Path(roundedRect: rect.insetBy(dx: 8 * s, dy: 8 * s), cornerRadius: 216 * s, style: .continuous),
+                with: .color(Color(red: 0.478, green: 0.635, blue: 0.969).opacity(0.24)),
+                lineWidth: max(1, 16 * s)
+            )
+
+            let topChev = poly([(356, 300), (512, 144), (668, 300), (612, 356), (512, 256), (412, 356)])
+            let botChev = poly([(356, 724), (512, 880), (668, 724), (612, 668), (512, 768), (412, 668)])
+            let shieldShade = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [
+                    Color(red: 0.576, green: 0.773, blue: 0.992).opacity(0.76),
+                    Color(red: 0.114, green: 0.306, blue: 0.847).opacity(0.76),
+                ]),
+                startPoint: CGPoint(x: 512 * s, y: 144 * s),
+                endPoint: CGPoint(x: 512 * s, y: 880 * s)
+            )
+            context.fill(topChev, with: shieldShade)
+            context.fill(botChev, with: shieldShade)
+
+            let leftPts: [(CGFloat, CGFloat)] = [
+                (192, 298), (302, 188), (302, 366), (391, 455),
+                (334, 512), (391, 569), (302, 658), (302, 836), (192, 726),
+            ]
+            let rightPts = leftPts.map { (1024 - $0.0, $0.1) }
+            let wingShade = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [
+                    Color(red: 0.878, green: 0.949, blue: 0.996),
+                    Color(red: 0.298, green: 0.765, blue: 0.980),
+                    Color(red: 0.145, green: 0.388, blue: 0.922),
+                ]),
+                startPoint: CGPoint(x: 512 * s, y: 188 * s),
+                endPoint: CGPoint(x: 512 * s, y: 836 * s)
+            )
+            context.fill(poly(leftPts), with: wingShade)
+            context.fill(poly(rightPts), with: wingShade)
+
+            let dia = poly([(512, 380), (644, 512), (512, 644), (380, 512)])
+            context.fill(
+                dia,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 1.000, green: 0.894, blue: 0.710),
+                        Color(red: 0.976, green: 0.518, blue: 0.231),
+                        Color(red: 0.851, green: 0.306, blue: 0.078),
+                    ]),
+                    startPoint: CGPoint(x: 400 * s, y: 400 * s),
+                    endPoint: CGPoint(x: 624 * s, y: 624 * s)
+                )
+            )
+            let spark = poly([(512, 466), (558, 512), (512, 558), (466, 512)])
+            context.fill(spark, with: .color(Color(red: 1.0, green: 0.969, blue: 0.929)))
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.22), radius: 8, y: 4)
+        .accessibilityHidden(true)
+    }
+}

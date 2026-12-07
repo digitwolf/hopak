@@ -1,3 +1,4 @@
+import CoreImage
 import SwiftUI
 import UIKit
 import Vision
@@ -136,9 +137,41 @@ struct AdminSecretSheetView: View {
     let secret: AdminSecretPresentation
     @Environment(\.dismiss) private var dismiss
 
+    private static func makeQRImage(from text: String) -> UIImage? {
+        guard let data = text.data(using: .utf8),
+              data.count <= 2900,
+              let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            return nil
+        }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if let qrImage = Self.makeQRImage(from: secret.payload) {
+                    Section("Scan QR Code") {
+                        HStack {
+                            Spacer()
+                            Image(uiImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: 220, maxHeight: 220)
+                                .padding(12)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .accessibilityLabel("QR code for \(secret.title)")
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
                 Section {
                     Text(secret.subtitle)
                         .font(.footnote)
@@ -186,6 +219,7 @@ private final class DeviceFormState: ObservableObject {
     @Published var exitEnabled = false
     @Published var dns = "1.1.1.1"
     @Published var busy = false
+    @Published var pendingRevoke: String?
 }
 
 struct AdminDevicesView: View {
@@ -275,7 +309,7 @@ struct AdminDevicesView: View {
                                     .controlSize(.small)
 
                                     Button("Revoke", role: .destructive) {
-                                        Task { await admin.removeDevice(name: spoke.name) }
+                                        form.pendingRevoke = spoke.name
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
@@ -290,6 +324,24 @@ struct AdminDevicesView: View {
         }
         .navigationTitle("Devices & Spokes")
         .refreshable { await admin.refreshAll() }
+        .confirmationDialog(
+            "Revoke device \(form.pendingRevoke ?? "")?",
+            isPresented: Binding(
+                get: { form.pendingRevoke != nil },
+                set: { if !$0 { form.pendingRevoke = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = form.pendingRevoke {
+                Button("Revoke \(target)", role: .destructive) {
+                    form.pendingRevoke = nil
+                    Task { await admin.removeDevice(name: target) }
+                }
+            }
+            Button("Cancel", role: .cancel) { form.pendingRevoke = nil }
+        } message: {
+            Text("This signs a new roster removing the device’s WireGuard/QUIC access immediately.")
+        }
     }
 }
 
@@ -304,6 +356,7 @@ private final class InviteFormState: ObservableObject {
     @Published var busy = false
     /// Out-of-band fingerprint confirmation inputs keyed by `AdminPendingRedemption.id`.
     @Published var confirmInputs: [String: String] = [:]
+    @Published var pendingRevokeMember: String?
 
     /// Returns true only when the operator entered either the full fingerprint or its final 2
     /// groups matching the out-of-band device display (DESIGN.md sections 3.4 and 13.1;
@@ -432,7 +485,7 @@ struct AdminMembersView: View {
                             Spacer()
                             if admin.has(.nodes) {
                                 Button("Revoke", role: .destructive) {
-                                    Task { await admin.revokeEntity(name: peer.name) }
+                                    form.pendingRevokeMember = peer.name
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -444,6 +497,24 @@ struct AdminMembersView: View {
         }
         .navigationTitle("Members & Invites")
         .refreshable { await admin.refreshAll() }
+        .confirmationDialog(
+            "Revoke mesh member \(form.pendingRevokeMember ?? "")?",
+            isPresented: Binding(
+                get: { form.pendingRevokeMember != nil },
+                set: { if !$0 { form.pendingRevokeMember = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = form.pendingRevokeMember {
+                Button("Revoke \(target)", role: .destructive) {
+                    form.pendingRevokeMember = nil
+                    Task { await admin.revokeEntity(name: target) }
+                }
+            }
+            Button("Cancel", role: .cancel) { form.pendingRevokeMember = nil }
+        } message: {
+            Text("Revoking a mesh member permanently invalidates its node identity in the signed roster.")
+        }
     }
 }
 
@@ -634,6 +705,7 @@ private final class CertIssueFormState: ObservableObject {
     @Published var days = "90"
     @Published var selected: Set<AdminPermission> = [.read, .devices, .defense]
     @Published var busy = false
+    @Published var pendingRevokeCertID: String?
 }
 
 struct AdminCertsView: View {
@@ -701,7 +773,7 @@ struct AdminCertsView: View {
                                 .foregroundStyle(.secondary)
                             if cert.revoked_at == nil {
                                 Button("Revoke Immediately", role: .destructive) {
-                                    Task { await admin.revokeCert(certID: cert.cert_id) }
+                                    form.pendingRevokeCertID = cert.cert_id
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -714,5 +786,23 @@ struct AdminCertsView: View {
         }
         .navigationTitle("Admin Certificates")
         .refreshable { await admin.refreshAll() }
+        .confirmationDialog(
+            "Revoke admin certificate?",
+            isPresented: Binding(
+                get: { form.pendingRevokeCertID != nil },
+                set: { if !$0 { form.pendingRevokeCertID = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let certID = form.pendingRevokeCertID {
+                Button("Revoke Certificate", role: .destructive) {
+                    form.pendingRevokeCertID = nil
+                    Task { await admin.revokeCert(certID: certID) }
+                }
+            }
+            Button("Cancel", role: .cancel) { form.pendingRevokeCertID = nil }
+        } message: {
+            Text("Active mTLS sessions using this certificate will be terminated immediately.")
+        }
     }
 }

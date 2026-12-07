@@ -13,6 +13,7 @@ enum AdminPermission: String, Codable, CaseIterable, Sendable, Hashable, Identif
     case policy
     case defense
     case certs
+    case updates
 
     var id: String { rawValue }
 
@@ -25,6 +26,7 @@ enum AdminPermission: String, Codable, CaseIterable, Sendable, Hashable, Identif
         case .policy: "Access Policy"
         case .defense: "UDP Port Defense"
         case .certs: "Admin Certs & Users"
+        case .updates: "Software Updates"
         }
     }
 
@@ -37,6 +39,7 @@ enum AdminPermission: String, Codable, CaseIterable, Sendable, Hashable, Identif
         case .policy: "checklist.checked"
         case .defense: "shield.lefthalf.filled"
         case .certs: "key.horizontal"
+        case .updates: "arrow.down.circle"
         }
     }
 }
@@ -99,6 +102,18 @@ enum AdminIdentityStore {
     /// Parses either an `hpkadm1.<base64url>` string or raw bundle JSON.
     static func parseBundle(_ rawText: String) throws -> AdminBundlePayload {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[Interface]") || trimmed.contains("\nPrivateKey") {
+            throw AdminIdentityError.invalidFormat(
+                "This is a WireGuard VPN profile, not an Admin certificate. Import it on the Status tab first, "
+                    + "then issue an admin certificate on your hub with sudo hopak web cert issue."
+            )
+        }
+        if trimmed.hasPrefix("hpk1.") {
+            throw AdminIdentityError.invalidFormat(
+                "This is a Linux server join token (hpk1) for sudo hopak join, not an Admin certificate. "
+                    + "Run sudo hopak web cert issue <name> --qr on your hub."
+            )
+        }
         var jsonData: Data
         if trimmed.hasPrefix(bundlePrefix) {
             let encoded = String(trimmed.dropFirst(bundlePrefix.count))

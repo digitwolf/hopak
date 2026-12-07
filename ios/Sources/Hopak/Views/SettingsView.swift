@@ -329,6 +329,7 @@ struct SettingsView: View {
                 if settings.certMode == "owner-ca" {
                     ownerCaCertRows(settings)
                 }
+                peerSpkiPinRow(settings)
             }
 
             if model.tunnelSettingsChangePending {
@@ -354,10 +355,10 @@ struct SettingsView: View {
         } footer: {
             if settings.isQuinn {
                 Text(settings.certMode == "owner-ca"
-                     ? "Owner Root CA mode validates participant X.509 chains signed offline by the mesh owner’s ML-DSA Root CA (`hopak admin quic-ca`) over dedicated UDP port \(settings.quicPort)."
-                     : "Self-issued mode binds deterministic ML-DSA X.509 certificates to the signed roster’s SPKI commitments over dedicated UDP port \(settings.quicPort), separate from WireGuard.")
+                     ? "Owner Root CA mode validates participant X.509 chains signed offline by the mesh owner’s ML-DSA Root CA (`hopak admin quic-ca`) over dedicated UDP port \(settings.quicPort). Secrets at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM."
+                     : "Self-issued mode binds deterministic ML-DSA X.509 certificates to a persistent device QUIC identity seed over dedicated UDP port \(settings.quicPort), separate from WireGuard. Secrets at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM.")
             } else {
-                Text("Switch between classical WireGuard (GotaTun) and post-quantum QUIC (quinn + rustls CNSA 2.0 mTLS over a dedicated UDP socket).")
+                Text("Switch between classical WireGuard (GotaTun) and post-quantum QUIC (quinn + rustls CNSA 2.0 mTLS). Tunnel keys at rest are sealed in the Secure Enclave with ML-KEM-1024 + AES-256-GCM.")
             }
         }
     }
@@ -422,6 +423,37 @@ struct SettingsView: View {
             if hasLeaf {
                 Button("Clear", role: .destructive) {
                     updateSettings { $0.participantCertBase64 = nil }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isBusy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func peerSpkiPinRow(_ settings: TunnelProtocolSettings) -> some View {
+        let hasPin = !(settings.peerSpkiCommitBase64 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Gateway SPKI pin")
+                Text(hasPin ? "Pinned (SHA-256 Base64)" : "Optional")
+                    .font(.footnote)
+                    .foregroundStyle(hasPin ? .green : .secondary)
+            }
+            Spacer()
+            Button("Paste") {
+                if let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !text.isEmpty {
+                    updateSettings { $0.peerSpkiCommitBase64 = text }
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(model.isBusy)
+            if hasPin {
+                Button("Clear", role: .destructive) {
+                    updateSettings { $0.peerSpkiCommitBase64 = nil }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

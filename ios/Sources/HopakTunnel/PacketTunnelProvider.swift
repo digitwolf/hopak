@@ -182,15 +182,42 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return fail(done, TunnelFailure.engineStart.error("Couldn’t find the tunnel’s network interface."))
         }
 
-        // 5. The engine. The profile text is wiped as soon as it returns (the `defer` above).
+        // 5. The engine. Both the profile text and any QUIC identity seed buffer are wiped on return.
         let tunnelSettings = current.tunnelSettings
-        let optionsJSON = tunnelSettings.optionsJSON()
+        var optionsBuffer = Data()
+        defer {
+            if !optionsBuffer.isEmpty {
+                optionsBuffer.resetBytes(in: 0..<optionsBuffer.count)
+            }
+        }
+        if tunnelSettings.isQuinn {
+            let quicSeed: QuicIdentitySeedBuffer
+            switch QuicSeedStore.loadOrCreate() {
+            case .ready(let seed):
+                quicSeed = seed
+            case .locked:
+                return fail(done, TunnelFailure.profileLocked.error(
+                    "The post-quantum identity key can’t be read until this iPhone has been unlocked once since it restarted."))
+            case .failed(let status):
+                let reason = ProfileStore.describe(status)
+                return fail(done, TunnelFailure.keychainRead.error(
+                    "Couldn’t prepare the post-quantum identity key (\(reason))."))
+            }
+            defer { quicSeed.wipe() }
+            if let encoded = Self.makeWipedOptionsCString(settings: tunnelSettings, quicSeed: quicSeed) {
+                optionsBuffer = encoded
+            }
+        } else if let encoded = Self.makeWipedOptionsCString(settings: tunnelSettings, quicSeed: nil) {
+            optionsBuffer = encoded
+        }
+
         let sink = EngineLogSink { [weak self] line in self?.engineFailed(line) }
         let rc: Int32 = text.withCString { config in
             resolved.engineText.withCString { endpoint in
-                if let optionsJSON {
-                    return optionsJSON.withCString { options in
-                        hpk_spoke_start_with_options(
+                if !optionsBuffer.isEmpty {
+                    return optionsBuffer.withUnsafeBytes { raw in
+                        let options = raw.baseAddress!.assumingMemoryBound(to: CChar.self)
+                        return hpk_spoke_start_with_options(
                             config, endpoint, fd, options, engineLogCallback, sink.retainedContext()
                         )
                     }
@@ -208,6 +235,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         done(nil)
     }
 
+    /// Builds a NUL-terminated UTF-8 JSON buffer for `hpk_spoke_start_with_options`, splicing the
+    /// 32-byte `QuicIdentitySeed` directly in bytes so no immutable Swift `String` holds the secret.
+    private static func makeWipedOptionsCString(
+        settings: TunnelProtocolSettings,
+        quicSeed: QuicIdentitySeedBuffer?
+    ) -> Data? {
+        guard var base = settings.optionsJSONData(), base.last == 0x7D /* '}' */ else { return nil }
+        defer { base.resetBytes(in: 0..<base.count) }
+        guard let quicSeed else {
+            var plain = Data(capacity: base.count + 1)
+            plain.append(base)
+            plain.append(0)
+            return plain
+        }
+
+        let fieldPrefix = Data((base.count > 2
+            ? ",\"quic_identity_seed_base64\":\""
+            : "\"quic_identity_seed_base64\":\"").utf8)
+        var out = Data(capacity: base.count + fieldPrefix.count + 44 + 3)
+        out.append(base.prefix(base.count - 1))
+        out.append(fieldPrefix)
+        quicSeed.appendBase64(to: &out)
+        out.append(0x22) // '"'
+        out.append(0x7D) // '}'
+        out.append(0)    // NUL
+        return out
+    }
+
     private func fail(_ done: StartCompletion, _ error: NSError) {
         Self.log.error("start failed: \(error.localizedDescription, privacy: .public)")
         update { $0.phase = .idle }
@@ -217,13 +272,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// The app removes the profile while no tunnel runs: delete the stored copy and end this start with
     /// `TunnelFailure.forgotten`, which tells the app it is gone.
     private func forget(_ done: StartCompletion) {
-        let status = ProfileStore.delete()
+        let profileStatus = ProfileStore.delete()
+        let seedStatus = QuicSeedStore.delete()
+        let status = profileStatus != errSecSuccess ? profileStatus : seedStatus
         guard status == errSecSuccess else {
             let reason = ProfileStore.describe(status)
             Self.log.error("forget at start: \(reason, privacy: .public)")
             return done(TunnelFailure.keychainRead.error("Couldn’t delete the stored profile (\(reason))."))
         }
-        Self.log.notice("forget at start: profile deleted")
+        Self.log.notice("forget at start: profile and PQC seed deleted")
         done(TunnelFailure.forgotten.error("The stored profile was deleted."))
     }
 
@@ -249,8 +306,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
             switch ProfileStore.save(text) {
             case .stored(let at, let accessGroup):
-                Self.log.notice("profile stored in the Keychain, access group \(accessGroup, privacy: .public)")
-                setKeychainCheck(.passed, "Stored the new profile in the extension’s Keychain.")
+                Self.log.notice("profile sealed with Secure Enclave PQC in Keychain, access group \(accessGroup, privacy: .public)")
+                setKeychainCheck(.passed, "Stored the new profile in the extension’s Keychain (Secure Enclave ML-KEM-1024).")
                 return .success(AcceptedProfile(text: text, summary: summary, importedAt: at))
             case .failed(let status, let previousKept):
                 // The tunnel can still run on the text it was given; only later starts need the Keychain.
@@ -276,13 +333,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     guard belongsToConfiguration(summary) else {
                         text.wipe()
                         ProfileStore.delete()
+                        QuicSeedStore.delete()
                         Self.log.notice("stored profile deleted: it doesn’t match the configuration")
                         setKeychainCheck(.warning, "The stored profile didn’t match this VPN configuration, "
                             + "so it was deleted.")
                         return .failure(TunnelFailure.noProfile.error("The stored profile doesn’t match this "
                             + "VPN configuration. Import the profile from your hub in hopak again."))
                     }
-                    setKeychainCheck(.passed, "Read the stored profile from the extension’s Keychain.")
+                    setKeychainCheck(.passed, "Unsealed the stored profile from the extension’s Keychain (Secure Enclave ML-KEM-1024).")
                     return .success(AcceptedProfile(text: text, summary: summary, importedAt: importedAt))
                 case .failure(let error):
                     text.wipe()
@@ -723,8 +781,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
         if command == .forget {
-            let status = ProfileStore.delete()
-            let outcome = status == errSecSuccess ? "profile deleted" : ProfileStore.describe(status)
+            let profileStatus = ProfileStore.delete()
+            let seedStatus = QuicSeedStore.delete()
+            let status = profileStatus != errSecSuccess ? profileStatus : seedStatus
+            let outcome = status == errSecSuccess ? "profile and PQC seed deleted" : ProfileStore.describe(status)
             Self.log.notice("forget: \(outcome, privacy: .public)")
         }
         let reply: Data?

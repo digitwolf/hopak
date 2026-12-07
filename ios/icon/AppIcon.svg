@@ -1,56 +1,51 @@
 <!-- hopak app icon source; render with: rsvg-convert -w 1024 -h 1024 icon/AppIcon.svg -o AppIcon.png, then make it opaque -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <radialGradient id="bg" cx="530" cy="480" r="760" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#1e5fc2"/>
-      <stop offset="0.5" stop-color="#14428f"/>
-      <stop offset="1" stop-color="#10306c"/>
+    <linearGradient id="bg" x1="160" y1="64" x2="864" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#162852"/>
+      <stop offset="0.50" stop-color="#0B1530"/>
+      <stop offset="1" stop-color="#060B19"/>
+    </linearGradient>
+    <radialGradient id="ambient" cx="512" cy="492" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.20"/>
+      <stop offset="0.55" stop-color="#3B82F6" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#060B19" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="nodeBlue" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="0.5" stop-color="#eaf5ff"/>
-      <stop offset="0.82" stop-color="#a6d1ff"/>
-      <stop offset="1" stop-color="#6fb0fa"/>
+    <radialGradient id="amberGlow" cx="512" cy="512" r="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F27B38" stop-opacity="0.44"/>
+      <stop offset="1" stop-color="#F27B38" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="nodeOrange" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#fff1e6"/>
-      <stop offset="0.3" stop-color="#ffc39c"/>
-      <stop offset="0.7" stop-color="#f6834a"/>
-      <stop offset="1" stop-color="#e2602b"/>
-    </radialGradient>
-    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="6"/>
-    </filter>
-    <filter id="halo" x="-100%" y="-100%" width="300%" height="300%">
-      <feGaussianBlur stdDeviation="24"/>
-    </filter>
-    <g id="links">
-      <line x1="300" y1="270" x2="700" y2="225"/>
-      <line x1="700" y1="225" x2="820" y2="560"/>
-      <line x1="820" y1="560" x2="630" y2="810"/>
-      <line x1="630" y1="810" x2="250" y2="690"/>
-      <line x1="250" y1="690" x2="300" y2="270"/>
-      <line x1="530" y1="480" x2="300" y2="270"/>
-      <line x1="530" y1="480" x2="820" y2="560"/>
-      <line x1="530" y1="480" x2="250" y2="690"/>
-    </g>
+    <linearGradient id="wingL" x1="192" y1="188" x2="391" y2="836" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E0F2FE"/>
+      <stop offset="0.42" stop-color="#4CC3FA"/>
+      <stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="wingR" x1="832" y1="188" x2="633" y2="836" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E0F2FE"/>
+      <stop offset="0.42" stop-color="#4CC3FA"/>
+      <stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="shieldTop" x1="356" y1="144" x2="668" y2="356" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#93C5FD"/>
+      <stop offset="1" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="shieldBot" x1="356" y1="668" x2="668" y2="880" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#60A5FA"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="amberCore" x1="400" y1="400" x2="624" y2="624" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFE4B5"/>
+      <stop offset="0.42" stop-color="#F9843B"/>
+      <stop offset="1" stop-color="#D94E14"/>
+    </linearGradient>
   </defs>
   <rect width="1024" height="1024" fill="url(#bg)"/>
-  <use href="#links" stroke="#4f9dff" stroke-width="48" stroke-linecap="round" opacity="0.5" filter="url(#halo)"/>
-  <use href="#links" stroke="#7dbcff" stroke-width="46" stroke-linecap="round" opacity="0.55" filter="url(#soft)"/>
-  <use href="#links" stroke="#d4eaff" stroke-width="30" stroke-linecap="round"/>
-  <g filter="url(#halo)">
-    <circle cx="300" cy="270" r="86" fill="#62acff" opacity="0.6"/>
-    <circle cx="700" cy="225" r="80" fill="#62acff" opacity="0.6"/>
-    <circle cx="820" cy="560" r="90" fill="#62acff" opacity="0.6"/>
-    <circle cx="630" cy="810" r="92" fill="#62acff" opacity="0.6"/>
-    <circle cx="530" cy="480" r="86" fill="#62acff" opacity="0.6"/>
-    <circle cx="250" cy="690" r="104" fill="#ff7a3a" opacity="0.6"/>
-  </g>
-  <circle cx="300" cy="270" r="66" fill="url(#nodeBlue)"/>
-  <circle cx="700" cy="225" r="62" fill="url(#nodeBlue)"/>
-  <circle cx="820" cy="560" r="70" fill="url(#nodeBlue)"/>
-  <circle cx="630" cy="810" r="72" fill="url(#nodeBlue)"/>
-  <circle cx="530" cy="480" r="66" fill="url(#nodeBlue)"/>
-  <circle cx="250" cy="690" r="88" fill="url(#nodeOrange)"/>
+  <circle cx="512" cy="512" r="460" fill="url(#ambient)"/>
+  <circle cx="512" cy="512" r="225" fill="url(#amberGlow)"/>
+  <path d="M 366.6 310.6 Q 356.0 300.0 366.6 289.4 L 501.4 154.6 Q 512.0 144.0 522.6 154.6 L 657.4 289.4 Q 668.0 300.0 657.4 310.6 L 622.6 345.4 Q 612.0 356.0 601.4 345.4 L 522.6 266.6 Q 512.0 256.0 501.4 266.6 L 422.6 345.4 Q 412.0 356.0 401.4 345.4 Z" fill="url(#shieldTop)" fill-opacity="0.74"/>
+  <path d="M 366.6 713.4 Q 356.0 724.0 366.6 734.6 L 501.4 869.4 Q 512.0 880.0 522.6 869.4 L 657.4 734.6 Q 668.0 724.0 657.4 713.4 L 622.6 678.6 Q 612.0 668.0 601.4 678.6 L 522.6 757.4 Q 512.0 768.0 501.4 757.4 L 422.6 678.6 Q 412.0 668.0 401.4 678.6 Z" fill="url(#shieldBot)" fill-opacity="0.74"/>
+  <path d="M 192.0 314.0 Q 192.0 298.0 203.3 286.7 L 290.7 199.3 Q 302.0 188.0 302.0 204.0 L 302.0 350.0 Q 302.0 366.0 313.3 377.3 L 379.7 443.7 Q 391.0 455.0 379.7 466.3 L 345.3 500.7 Q 334.0 512.0 345.3 523.3 L 379.7 557.7 Q 391.0 569.0 379.7 580.3 L 313.3 646.7 Q 302.0 658.0 302.0 674.0 L 302.0 820.0 Q 302.0 836.0 290.7 824.7 L 203.3 737.3 Q 192.0 726.0 192.0 710.0 Z" fill="url(#wingL)"/>
+  <path d="M 832.0 314.0 Q 832.0 298.0 820.7 286.7 L 733.3 199.3 Q 722.0 188.0 722.0 204.0 L 722.0 350.0 Q 722.0 366.0 710.7 377.3 L 644.3 443.7 Q 633.0 455.0 644.3 466.3 L 678.7 500.7 Q 690.0 512.0 678.7 523.3 L 644.3 557.7 Q 633.0 569.0 644.3 580.3 L 710.7 646.7 Q 722.0 658.0 722.0 674.0 L 722.0 820.0 Q 722.0 836.0 733.3 824.7 L 820.7 737.3 Q 832.0 726.0 832.0 710.0 Z" fill="url(#wingR)"/>
+  <path d="M 499.3 392.7 Q 512.0 380.0 524.7 392.7 L 631.3 499.3 Q 644.0 512.0 631.3 524.7 L 524.7 631.3 Q 512.0 644.0 499.3 631.3 L 392.7 524.7 Q 380.0 512.0 392.7 499.3 Z" fill="url(#amberCore)"/>
+  <path d="M 507.1 470.9 Q 512.0 466.0 516.9 470.9 L 553.1 507.1 Q 558.0 512.0 553.1 516.9 L 516.9 553.1 Q 512.0 558.0 507.1 553.1 L 470.9 516.9 Q 466.0 512.0 470.9 507.1 Z" fill="#FFF7ED"/>
 </svg>

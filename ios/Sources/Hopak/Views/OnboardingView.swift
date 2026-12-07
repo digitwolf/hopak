@@ -19,18 +19,13 @@ struct OnboardingView: View {
         let large = typeSize.isAccessibilitySize
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                Image(systemName: "point.3.filled.connected.trianglepath.dotted")
-                    .font(.largeTitle)
-                    .imageScale(.large)
-                    .foregroundStyle(.tint)
-                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                    .accessibilityHidden(true)
+                HopakLogoBadge(size: 68)
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Welcome to hopak")
+                    Text("Welcome to Hopak")
                         .font(.largeTitle.bold())
                         .accessibilityAddTraits(.isHeader)
-                    Text("hopak connects this \(device) to your hub over WireGuard, so you can reach the hub from anywhere, on Wi-Fi or cellular.")
+                    Text("Hopak connects this \(device) directly to your own Linux hub over WireGuard or Post-Quantum QUIC—with no cloud account and no third party holding your keys.")
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
@@ -38,23 +33,37 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     FeatureRow(
                         symbol: "terminal",
-                        title: "Get a profile from your hub",
-                        text: "On the hub, run sudo hopak admin device add with a name for this \(device). "
-                            + "It prints a QR code and the same text."
+                        title: "1. Issue a profile on your hub",
+                        text: "On your Linux hub, run sudo hopak admin device add my-phone. "
+                            + "It prints a scannable QR code and matching WireGuard configuration."
                     )
                     FeatureRow(
                         symbol: "qrcode.viewfinder",
-                        title: "Scan, paste or import it",
-                        text: "hopak shows what it will set up before anything is saved. The private key stays "
-                            + "on this \(device), in the tunnel’s own Keychain."
+                        title: "2. Scan, paste or import it",
+                        text: "Hopak shows what it will set up before anything is saved. Your private key stays "
+                            + "on this \(device), sealed in the Secure Enclave and tunnel Keychain."
                     )
                     FeatureRow(
                         symbol: "hand.raised",
-                        title: "iOS asks first",
+                        title: "3. Allow iOS VPN permission",
                         text: "When you confirm, iOS asks you to allow a VPN configuration and may ask for your "
-                            + "passcode. iOS shows the same notice for every VPN app. Only traffic to your mesh "
-                            + "goes through the tunnel, unless the profile from your hub includes the internet exit."
+                            + "passcode. Only traffic to your private mesh goes through the tunnel, unless your "
+                            + "profile enables the internet exit."
                     )
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Don’t have a hub yet?", systemImage: "server.rack")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Create one in three commands on any Ubuntu or Debian host:")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text("sudo hopak admin init --name hub --endpoint vpn.example.net\nsudo hopak setup --ufw\nsudo hopak admin device add my-phone")
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 if large {

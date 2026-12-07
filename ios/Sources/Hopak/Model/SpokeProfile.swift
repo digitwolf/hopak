@@ -287,6 +287,22 @@ enum ProfileParser {
         + "hopak admin device add."
 
     static func parse(_ text: String) -> Result<SpokeProfile, ProfileProblem> {
+        let trimmedWhole = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedWhole.hasPrefix("hpkadm1.")
+            || (trimmedWhole.hasPrefix("{") && trimmedWhole.contains("\"hub_url\"")
+                && trimmedWhole.contains("\"client_cert_der\"")) {
+            return .failure(ProfileProblem(
+                "This is a Hub Admin Certificate (hpkadm1), not a VPN device profile. Add your VPN profile here "
+                    + "first, then import this admin certificate on the Admin tab."
+            ))
+        }
+        if trimmedWhole.hasPrefix("hpk1.") {
+            return .failure(ProfileProblem(
+                "This is a Linux server join token (hpk1) for sudo hopak join. For this device, run "
+                    + "sudo hopak admin device add <name> on your hub instead."
+            ))
+        }
+
         var draft = Draft()
         var section: Section?
         var seen: Set<String> = []

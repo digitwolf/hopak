@@ -1,0 +1,74 @@
+# Unified mobile static archive for the Hopak Android app (designs/android-tablet-client.md).
+# Links both `hopak-spoke-engine` (WireGuard GotaTun + PQC QUIC `hopak-quinn`) and `hopak-ffi`
+# (full mesh member `MeshEngine` + join-token summary) into a single LTO staticlib (`libhopak_mobile.a`)
+# so Rust `std`, `tokio`, `ring`, and `aws-lc-sys` are linked once without duplicate symbols.
+# Standalone outside the root Cargo workspace via the empty `[workspace]` table below, mirroring
+# `ios/spoke-engine/Cargo.toml`.
+[package]
+name = "hopak-android-bridge"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "hopak: unified staticlib C ABI bridge for the native Android client"
+
+[lib]
+name = "hopak_mobile"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["backend-gotatun", "backend-quinn"]
+# Userspace WireGuard backend (GotaTun) — compatible with stock WireGuard gateways.
+backend-gotatun = ["hopak-spoke-engine/backend-gotatun"]
+# Post-quantum QUIC + rustls mTLS backend (CNSA 2.0 ML-KEM-1024 + ML-DSA-87, SelfIssued + OwnerCa).
+backend-quinn = ["hopak-spoke-engine/backend-quinn"]
+
+[dependencies]
+# Workspace Ring 3 C ABI for full mesh membership and join-token validation.
+hopak-ffi = { path = "../../crates/hopak-ffi", version = "0.3.0" }
+# Mobile spoke engine (WireGuard + PQC QUIC over platform TUN fd).
+hopak-spoke-engine = { path = "../../ios/spoke-engine", version = "0.1.0", default-features = false }
+
+[dev-dependencies]
+# MIT OR Apache-2.0. Parses JSON payloads returned by C ABI smoke tests.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unused_lifetimes = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+indexing_slicing = "warn"
+mem_forget = "deny"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = "s"
+
+[workspace]

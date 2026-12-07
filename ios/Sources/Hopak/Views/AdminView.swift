@@ -1,4 +1,6 @@
+import NetworkExtension
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import VisionKit
 
@@ -18,7 +20,11 @@ private final class AdminTabUIState: ObservableObject {
 /// Hopak hub. Shows scoped administrative tools strictly matching the certificate's permissions.
 struct AdminView: View {
     @EnvironmentObject private var admin: AdminModel
+    @EnvironmentObject private var tunnel: TunnelModel
+    @EnvironmentObject private var nav: RootNavigation
     @StateObject private var ui = AdminTabUIState()
+
+    private var deviceModel: String { UIDevice.current.localizedModel }
 
     var body: some View {
         Group {
@@ -58,9 +64,22 @@ struct AdminView: View {
     private var onboarding: some View {
         ScrollView {
             VStack(spacing: Theme.cardSpacing) {
-                Card(title: "iOS Spoke Administration") {
+                if tunnel.status != .connected {
+                    Card {
+                        Label {
+                            Text("Connect the VPN on the Status tab first so your hub’s private mesh IP (https://100.x.y.1:8443) is reachable.")
+                        } icon: {
+                            Image(systemName: "network.slash").foregroundStyle(.orange)
+                        }
+                        .font(.footnote)
+                        Button("Go to Status Tab") { nav.tab = .status }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                Card(title: "Hub Administration (Optional)") {
                     Text(
-                        "Import a Hub-issued admin certificate bundle (`hpkadm1.…`) to administer your Hopak mesh directly from this iPhone using mutual TLS."
+                        "Import a Hub-issued admin certificate bundle (`hpkadm1.…`) to manage devices, invites, firewall policies, and UDP defense directly from this \(deviceModel) over mutual TLS."
                     )
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -122,6 +141,21 @@ struct AdminView: View {
 
     private func dashboard(_ cred: AdminCredentialMeta) -> some View {
         List {
+            if tunnel.status != .connected {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(
+                            "VPN is disconnected. Connect on the Status tab so this \(deviceModel) can reach \(cred.hubURL) over the mesh.",
+                            systemImage: "network.slash"
+                        )
+                        .foregroundStyle(.orange)
+                        .font(.footnote)
+                        Button("Open Status Tab") { nav.tab = .status }
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+            }
+
             if let notice = admin.noticeMessage {
                 Section {
                     HStack {

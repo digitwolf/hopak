@@ -1,0 +1,11 @@
+.gradle/
+build/
+local.properties
+app/build/
+app/.cxx/
+app/src/main/jniLibs-static/
+rust-bridge/target/
+*.apk
+*.aab
+*.keystore
+*.jks

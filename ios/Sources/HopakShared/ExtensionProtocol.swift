@@ -103,6 +103,8 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
     public var ownerCaCertBase64: String?
     /// Public DER-encoded participant X.509 certificate in standard base64 (`owner-ca` mode).
     public var participantCertBase64: String?
+    /// Optional 32-byte `ML-DSA` SPKI SHA-256 commitment pinning the gateway's certificate (`CRYPTO-02`).
+    public var peerSpkiCommitBase64: String?
 
     public static let `default` = TunnelProtocolSettings(
         backend: "wireguard",
@@ -113,13 +115,14 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
         pqSig: "mldsa87",
         congestion: "unconstrained",
         ownerCaCertBase64: nil,
-        participantCertBase64: nil
+        participantCertBase64: nil,
+        peerSpkiCommitBase64: nil
     )
 
     public init(backend: String = "wireguard", protocols: String = "both", quicPort: UInt16 = defaultQuicPort,
                 certMode: String = "self-issued", pqKem: String = "mlkem1024", pqSig: String = "mldsa87",
                 congestion: String = "unconstrained", ownerCaCertBase64: String? = nil,
-                participantCertBase64: String? = nil) {
+                participantCertBase64: String? = nil, peerSpkiCommitBase64: String? = nil) {
         self.backend = backend
         self.protocols = protocols
         self.quicPort = quicPort == 0 ? Self.defaultQuicPort : quicPort
@@ -129,6 +132,7 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
         self.congestion = congestion
         self.ownerCaCertBase64 = ownerCaCertBase64
         self.participantCertBase64 = participantCertBase64
+        self.peerSpkiCommitBase64 = peerSpkiCommitBase64
     }
 
     public var isQuinn: Bool { backend == "quinn" }
@@ -138,10 +142,15 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
             && !(participantCertBase64 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Encodes as UTF-8 JSON for `hpk_spoke_start_with_options`.
+    /// Encodes the non-secret fields as UTF-8 JSON for `hpk_spoke_start_with_options`.
     public func optionsJSON() -> String? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    /// Encodes as UTF-8 JSON `Data` ready for splicing secret fields without creating a Swift `String`.
+    public func optionsJSONData() -> Data? {
+        try? JSONEncoder().encode(self)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -154,6 +163,7 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
         case congestion
         case ownerCaCertBase64 = "owner_ca_cert_base64"
         case participantCertBase64 = "participant_cert_base64"
+        case peerSpkiCommitBase64 = "peer_spki_commit_base64"
     }
 }
 
