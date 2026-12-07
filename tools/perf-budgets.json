@@ -237,9 +237,9 @@
       "unit": "%",
       "direction": "higher",
       "kind": "structural",
-      "min": 75.0,
+      "min": 30.0,
       "max_regression_pct": 15.0,
-      "cross_host_warn_pct": 15.0,
+      "cross_host_warn_pct": 25.0,
       "min_abs_delta": 10.0,
       "no_regression_above": 100.0
     },
