@@ -27,21 +27,24 @@ OUT = ROOT / "target" / "dashboard"
 GATE_FILE = OUT / "gate.txt"
 PERF_FILE = ROOT / "tools" / "perf-results.json"
 
-# DESIGN.md section 12.1, in ring order.
+# Workspace crates in four-ring architectural order (DESIGN.md §12.1 + Ring 3 additions).
 PLANNED = [
     ("hopak-proto", 0, "Shared types, address plan, wire schemas, codecs, validated model"),
-    ("hopak-trust", 0, "Keys, signatures, sealed files, roster/record/freshness rules"),
+    ("hopak-trust", 0, "Keys, signatures, passphrase-sealed files, roster/record/freshness rules"),
     ("hopak-policy", 0, "Policy parser, compiler, test runner, reachability diff"),
-    ("hopak-core", 1, "Backend contract, netmap, differ; later path manager, control client, DNS"),
+    ("hopak-core", 1, "Sans-IO backend contract, netmap, differ, path manager, DNS, UDP & edge defense"),
     ("hopak-kernel", 2, "Kernel WireGuard backend over netlink"),
-    ("hopak-host", 2, "Linux addresses, routes, nftables, sysctls, resolvectl, TUN opener"),
+    ("hopak-host", 2, "Linux addresses, routes, nftables, UDP defense & Edge Shield sets, TUN opener"),
     ("hopak-quinn", 2, "Post-quantum QUIC + rustls mTLS backend (ML-KEM-1024, ML-DSA-87)"),
-    ("hopak-engine", 2, "Userspace engine for iOS (GotaTun)"),
-    ("hopak-coord", 3, "Coordinator and its binary"),
-    ("hopak-ffi", 3, "C ABI for the iOS extension"),
-    ("hopak-sim", 3, "Deterministic simulator"),
-    ("bin/hopakd", 3, "The Linux agent"),
-    ("bin/hopak", 3, "The command line"),
+    ("hopak-engine", 2, "Userspace mesh & spoke engine for iOS and Android (GotaTun + Quinn)"),
+    ("hopak-coord", 3, "Zero-key local coordinator store and binary (AF_UNIX)"),
+    ("hopak-ffi", 3, "C ABI for mobile packet-tunnel extensions"),
+    ("hopak-sim", 3, "Deterministic multi-node network simulator"),
+    ("hopak-update", 3, "Sandboxed PQC-signed GitHub updater & TLS 1.3 Threat-IP feed client"),
+    ("hopak-web", 3, "HTTPS router & mesh admin console + mobile mTLS API"),
+    ("hopak-mcp", 3, "Local Model Context Protocol (MCP) server for Hopak diagnostics & ops"),
+    ("bin/hopakd", 3, "The Linux mesh & gateway agent"),
+    ("bin/hopak", 3, "Unified operator CLI, ratatui TUI (hopak dash), and web server"),
 ]
 
 STATUS_LABEL = {
@@ -293,6 +296,7 @@ details summary{cursor:pointer;color:var(--text2)}
 # device ID or address.
 
 HUB_UNITS = ("hopakd", "hopak-coord")
+OPTIONAL_HUB_UNITS = ("hopak-web", "hopak-edge-feeds.timer")
 HUB_LINKS = ("hpk0", "hpk-gw0")
 IPA = ROOT / "ios" / "xtool" / "Hopak.ipa"
 PATCHED_XTOOL = Path.home() / ".local" / "opt" / "xtool-wgmesh-1.24" / "xtool"
@@ -301,10 +305,14 @@ XTOOL_LOGIN = Path.home() / ".config" / "xtool" / "data" / "XTLAuthToken"
 
 def hub() -> dict:
     units = {}
-    for unit in HUB_UNITS:
+    for unit in (*HUB_UNITS, *OPTIONAL_HUB_UNITS):
         out = run(["systemctl", "show", unit, "-p", "ActiveState", "-p", "ActiveEnterTimestamp"], timeout=5)
         props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-        units[unit] = {"state": props.get("ActiveState", "unknown"), "since": props.get("ActiveEnterTimestamp", "")}
+        units[unit] = {
+            "state": props.get("ActiveState", "unknown"),
+            "since": props.get("ActiveEnterTimestamp", ""),
+            "optional": unit in OPTIONAL_HUB_UNITS,
+        }
     links = {}
     for link in HUB_LINKS:
         base = Path("/sys/class/net") / link
@@ -373,9 +381,13 @@ def flag(ok: bool, yes: str, no: str, tone_no: str = "warning") -> str:
 def render_live(h: dict, i: dict) -> str:
     out = ["<div class='grid2'><section><h2>Hub, live</h2><table><tr><th>What</th><th>State</th></tr>"]
     for unit, u in h["units"].items():
-        since = f"<div class='muted'>since {e(u['since'])}</div>" if u["since"] else ""
-        out.append(f"<tr><td><code>{e(unit)}</code>{since}</td>"
-                   f"<td>{flag(u['state'] == 'active', 'running', u['state'], 'critical')}</td></tr>")
+        since = f"<div class='muted'>since {e(u['since'])}</div>" if u["since"] and u["state"] == "active" else ""
+        if u.get("optional"):
+            opt_lbl = f"optional · {u['state']}"
+            badge_html = flag(u["state"] == "active", "running (opt-in)", opt_lbl, "muted")
+        else:
+            badge_html = flag(u["state"] == "active", "running", u["state"], "critical")
+        out.append(f"<tr><td><code>{e(unit)}</code>{since}</td><td>{badge_html}</td></tr>")
     for link, l in h["links"].items():
         if l is None:
             out.append(f"<tr><td><code>{e(link)}</code></td><td>{flag(False, '', 'absent', 'critical')}</td></tr>")
@@ -526,6 +538,43 @@ def render_perf(p: dict | None) -> str:
     return "".join(out)
 
 
+def render_product_guide() -> str:
+    return (
+        "<div class='grid2'>"
+        "<section><h2>What Hopak Solves &amp; Who It Is For</h2>"
+        "<p class='muted' style='margin:0 0 10px'>Self-hosted WireGuard &amp; Post-Quantum QUIC mesh VPN for "
+        "<b>home-lab operators, privacy-conscious families, and small engineering teams</b> who want private "
+        "connectivity without a SaaS middleman.</p>"
+        "<ul>"
+        "<li><b>1. Zero Cloud Control-Plane Trust:</b> Your passphrase-sealed <code>authority.key</code> signs one "
+        "compact <b>Roster</b> verified before decoding. Local <code>hopak-coord</code> (<code>AF_UNIX</code>-only) "
+        "and blind kernel relays hold <b>zero private keys</b>.</li>"
+        "<li><b>2. Zero-Sprawl Mesh Operations:</b> One-command hub creation, 1-scan phone/laptop QR onboarding "
+        "(Hopak app or stock WireGuard), 15-minute <code>hpk1</code> server join tokens, "
+        "<code>*.mesh.internal</code> DNS, <code>hopak dash</code> TUI, and HTTPS Web Console.</li>"
+        "<li><b>3. Hostile Internet &amp; Quantum Defense:</b> Pre-conntrack UDP port defense (52+ Mpps), optional "
+        "CNSA 2.0 PQC QUIC (<code>ML-KEM-1024</code> + <code>ML-DSA-87</code>, 0 B reply to scanners), and Home "
+        "Edge Shield Threat-IP feeds with automatic LAN/mesh lockout protection.</li>"
+        "</ul></section>"
+        "<section><h2>Create &amp; Manage Your Hopak Network</h2>"
+        "<table><tr><th>Step</th><th>Command</th></tr>"
+        "<tr><td><b>1. Create hub</b></td><td><code>sudo hopak admin init --name hub --endpoint vpn.example.net</code></td></tr>"
+        "<tr><td><b>2. Verify &amp; firewall</b></td><td><code>sudo hopak doctor</code> &rarr; "
+        "<code>sudo hopak setup --ufw --nm</code></td></tr>"
+        "<tr><td><b>3. Add phone / laptop</b></td><td><code>sudo hopak admin device add my-phone</code> "
+        "<span class='muted'>(scans QR; add <code>--lan-endpoint</code> for home Wi-Fi)</span></td></tr>"
+        "<tr><td><b>4. Join 2nd server</b></td><td>Hub: <code>sudo hopak admin invite</code> &middot; "
+        "Node: <code>sudo hopak join &lt;hpk1...&gt;</code> &middot; Hub: <code>sudo hopak admin member confirm &lt;name&gt;</code></td></tr>"
+        "<tr><td><b>5. TUI &amp; Web UI</b></td><td><code>sudo hopak dash</code> &middot; "
+        "<code>sudo hopak web init &amp;&amp; sudo hopak web user add admin</code></td></tr>"
+        "<tr><td><b>6. Edge Shield</b></td><td><code>sudo hopak edge feeds enable --tier 1 &amp;&amp; sudo hopak edge feeds update</code></td></tr>"
+        "</table>"
+        "<p class='muted' style='margin:8px 0 0'>Docs &amp; reports: <code>docs/index.html</code> (product overview) · "
+        "<code>docs/perf-report.html</code> · <code>docs/defense-report.html</code></p>"
+        "</section></div>"
+    )
+
+
 def render(data: dict) -> str:
     st, g, iss, dec, crates, dep, gt = (data[k] for k in ("status", "git", "issues", "decisions",
                                                         "crates", "deps", "gate"))
@@ -540,7 +589,7 @@ def render(data: dict) -> str:
     dirty_n = sum(g["dirty"].values())
 
     tiles = [
-        ("Crates built", f"{len(existing)} of {len(crates)}", "planned in DESIGN.md §12.1"),
+        ("Crates built", f"{len(existing)} of {len(crates)}", "across Rings 0–3 in Cargo.toml"),
         ("Source lines", compact(src_total), "Rust, excluding tests"),
         ("Test lines", compact(test_total), f"about {ntests:,} test functions"),
         ("Gate", gate_value, ("passed" if gate_ok else "see below") + (f" · {gt['when']}" if gt["when"] else "")),
@@ -550,10 +599,18 @@ def render(data: dict) -> str:
     ]
     out = [f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-           f"<title>hopak dashboard</title><style>{CSS}</style></head><body><main>",
+           f"<link rel='icon' type='image/svg+xml' href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230B1530'/%3E%3Cpath d='M22.2 18.8L32 9l9.8 9.8-3.6 3.5L32 16.1l-6.2 6.2zm0 26.4L32 55l9.8-9.8-3.6-3.5L32 47.9l-6.2-6.2z' fill='%2360A5FA' fill-opacity='.76'/%3E%3Cpath d='M12 18.6l6.9-6.8v11.1l5.5 5.5L20.9 32l3.5 3.6-5.5 5.5v11.1L12 45.4zm40 0l-6.9-6.8v11.1l-5.5 5.5L43.1 32l-3.5 3.6 5.5 5.5v11.1L52 45.4z' fill='%234CC3FA'/%3E%3Cpath d='M32 23.8L40.2 32 32 40.2 23.8 32z' fill='%23F9843B'/%3E%3Cpath d='M32 29.1l2.9 2.9-2.9 2.9-2.9-2.9z' fill='%23FFF7ED'/%3E%3C/svg%3E\">"
+           f"<title>Hopak Project Dashboard</title><style>{CSS}</style></head><body><main>",
            "<nav class='tabs'><b>Status</b> · <a href='architecture.html'>Architecture overview</a> · "
            "<a href='review.html'>Changes &amp; Proposal Review</a></nav>",
-           "<h1>hopak project dashboard</h1>",
+           "<h1 style='display:flex;align-items:center;gap:10px'>"
+           "<svg viewBox='0 0 64 64' width='28' height='28' aria-hidden='true' style='flex-shrink:0;border-radius:7px'>"
+           "<rect width='64' height='64' rx='14' fill='#0B1530'/>"
+           "<path d='M22.2 18.8 L32 9 L41.8 18.8 L38.2 22.3 L32 16.1 L25.8 22.3 Z M22.2 45.2 L32 55 L41.8 45.2 L38.2 41.7 L32 47.9 L25.8 41.7 Z' fill='#60A5FA' fill-opacity='0.76'/>"
+           "<path d='M12 18.6 L18.9 11.8 V22.9 L24.4 28.4 L20.9 32 L24.4 35.6 L18.9 41.1 V52.2 L12 45.4 Z M52 18.6 L45.1 11.8 V22.9 L39.6 28.4 L43.1 32 L39.6 35.6 L45.1 41.1 V52.2 L52 45.4 Z' fill='#4CC3FA'/>"
+           "<path d='M32 23.8 L40.2 32 L32 40.2 L23.8 32 Z' fill='#F9843B'/>"
+           "<path d='M32 29.1 L34.9 32 L32 34.9 L29.1 32 Z' fill='#FFF7ED'/></svg>"
+           "Hopak Project Dashboard</h1>",
            f"<p class='sub'>Generated {e(data['generated'])} from the repository on branch "
            f"<code>{e(g['branch'])}</code>. Hand-kept status last updated {e(st.get('updated', '?'))} "
            f"(<code>tools/status.toml</code>).</p>",
@@ -562,20 +619,38 @@ def render(data: dict) -> str:
         out.append(f"<div class='tile'><div class='l'>{e(label)}</div><div class='v'>{e(value)}</div>"
                    f"<div class='d'>{e(delta)}</div></div>")
     out.append("</div>")
+    out.append(render_product_guide())
     out.append(render_live(data["hub"], data["ios"]))
     out.append(render_perf(data.get("perf")))
 
     # Decisions waiting and in-progress work.
+    work_items = st.get("work", [])
+    active_work = [w for w in work_items if w.get("status") != "done"]
+    done_work = [w for w in work_items if w.get("status") == "done"]
     out.append("<div class='grid2'><section><h2>Waiting on you</h2><ul>")
     for d in st.get("decision", []):
         out.append(f"<li>{e(d['question'])}</li>")
-    out.append("</ul></section><section><h2>Work in progress</h2><table><tr><th>Item</th><th>Status</th></tr>")
-    for w in st.get("work", []):
-        out.append(f"<tr><td>{e(w['what'])}</td><td>{badge(w['status'])}</td></tr>")
-    out.append("</table></section></div>")
+    out.append("</ul></section><section><h2>Work in progress</h2>")
+    if active_work:
+        out.append("<table><tr><th>Active / Open Item</th><th>Status</th></tr>")
+        for w in active_work:
+            out.append(f"<tr><td>{e(w['what'])}</td><td>{badge(w['status'])}</td></tr>")
+        out.append("</table>")
+    else:
+        out.append("<p class='muted'>All tracked work items are complete.</p>")
+    if done_work:
+        out.append(f"<details style='margin-top:10px'><summary>Completed work items ({len(done_work)})</summary>"
+                   "<table><tr><th>Item</th><th>Status</th></tr>")
+        for w in done_work:
+            out.append(f"<tr><td>{e(w['what'])}</td><td>{badge(w['status'])}</td></tr>")
+        out.append("</table></details>")
+    out.append("</section></div>")
 
     # Milestones and spikes.
-    out.append("<div class='grid2'><section><h2>Milestones</h2><table><tr><th></th><th>Milestone</th>"
+    out.append("<div class='grid2'><section><h2>Milestones</h2>"
+               "<p class='muted' style='margin:0 0 8px'>Progression from M0 toolchain &amp; M1 phone-to-hub star "
+               "through M2–M3 multi-node blind relay, M4 mobile mesh engine, and M5 security/PQC/edge hardening.</p>"
+               "<table><tr><th></th><th>Milestone</th>"
                "<th>Weeks</th><th>Status</th></tr>")
     for m in st.get("milestone", []):
         note = f"<div class='muted'>{e(m['note'])}</div>" if m.get("note") else ""
@@ -589,7 +664,12 @@ def render(data: dict) -> str:
     out.append("</table></section></div>")
 
     # Crates.
-    out.append("<section><h2>Crates</h2>")
+    out.append("<section><h2>Crates (Four-Ring Architecture)</h2>"
+               "<p class='muted' style='margin:0 0 10px'>Dependencies point strictly inward: "
+               "<b>Ring 0</b> pure crypto/policy kernel (no I/O or clocks) &rarr; "
+               "<b>Ring 1</b> sans-IO mesh state &amp; defense &rarr; "
+               "<b>Ring 2</b> OS netlink, nftables, PQC QUIC &amp; GotaTun adapters &rarr; "
+               "<b>Ring 3</b> daemons, CLI/TUI, Web UI, mobile FFI, MCP &amp; simulator.</p>")
     out.append(bar_chart([(c["name"], c["stats"]["src"], c["stats"]["tests"]) for c in existing]))
     out.append("<table><tr><th>Crate</th><th>Ring</th><th>Holds</th><th>State</th><th>Source</th>"
                "<th>Tests (lines)</th><th>Test fns</th><th>Fuzz targets</th><th>Uncommitted</th></tr>")
@@ -672,20 +752,20 @@ def render(data: dict) -> str:
 ARCH_DOC = ROOT / "docs" / "architecture.md"
 
 ARCH_TEMPLATE = """<!doctype html><html lang='en'><head><meta charset='utf-8'>
-<meta name='viewport' content='width=device-width,initial-scale=1'><title>hopak architecture</title>
+<meta name='viewport' content='width=device-width,initial-scale=1'><link rel='icon' type='image/svg+xml' href="data:image/svg+xml,%%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%%3E%%3Crect width='64' height='64' rx='14' fill='%%230B1530'/%%3E%%3Cpath d='M22.2 18.8L32 9l9.8 9.8-3.6 3.5L32 16.1l-6.2 6.2zm0 26.4L32 55l9.8-9.8-3.6-3.5L32 47.9l-6.2-6.2z' fill='%%2360A5FA' fill-opacity='.76'/%%3E%%3Cpath d='M12 18.6l6.9-6.8v11.1l5.5 5.5L20.9 32l3.5 3.6-5.5 5.5v11.1L12 45.4zm40 0l-6.9-6.8v11.1l-5.5 5.5L43.1 32l-3.5 3.6 5.5 5.5v11.1L52 45.4z' fill='%%234CC3FA'/%%3E%%3Cpath d='M32 23.8L40.2 32 32 40.2 23.8 32z' fill='%%23F9843B'/%%3E%%3Cpath d='M32 29.1l2.9 2.9-2.9 2.9-2.9-2.9z' fill='%%23FFF7ED'/%%3E%%3C/svg%%3E"><title>Hopak Architecture Overview</title>
 <style>%(css)s
 article{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:24px 28px}
 article h1{font-size:24px}article h2{font-size:19px;margin:28px 0 10px;border-top:1px solid var(--border);padding-top:18px}
 article h3{font-size:16px;margin:20px 0 8px}article p,article li{max-width:78ch}
 article pre{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px;overflow-x:auto}
 article table{margin:10px 0}.mermaid{background:#fff;border:1px solid var(--border);border-radius:8px;padding:12px;
-margin:12px 0;overflow-x:auto;text-align:center}
+margin:12px 0;overflow-x:auto;text-align:center;color:#0b0b0b}
 article blockquote{border-left:3px solid var(--s1);margin:10px 0;padding:2px 12px;color:var(--text2)}
 </style></head><body><main>
 <nav class='tabs'><a href='index.html'>Status</a> · <b>Architecture overview</b> · <a href='review.html'>Changes &amp; Proposal Review</a></nav>
-<p class='sub'>Rendered from <code>docs/architecture.md</code> (generated %(generated)s). Diagrams and Markdown are
-drawn in the browser with Mermaid and marked from a CDN, so this page needs internet access.</p>
-<article id='doc'><p class='muted'>Loading…</p></article>
+<p class='sub'>Rendered from <code>docs/architecture.md</code> (generated %(generated)s). Readable offline via
+built-in Markdown rendering; Mermaid diagrams upgrade automatically when online.</p>
+<article id='doc'>%(offline_html)s</article>
 <script id='src' type='text/markdown'>%(markdown)s</script>
 <script src='https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js'
         integrity='sha384-H+hy9ULve6xfxRkWIh/YOtvDdpXgV2fmAGQkIDTxIgZwNoaoBal14Di2YTMR6MzR'
@@ -700,20 +780,16 @@ drawn in the browser with Mermaid and marked from a CDN, so this page needs inte
 (async () => {
   const md = document.getElementById('src').textContent;
   const docEl = document.getElementById('doc');
-  if (typeof window.marked === 'undefined' || typeof window.DOMPurify === 'undefined') {
-    const pre = document.createElement('pre');
-    pre.textContent = md;
-    docEl.replaceChildren(pre);
-    return;
+  if (typeof window.marked !== 'undefined' && typeof window.DOMPurify !== 'undefined') {
+    const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const renderer = new window.marked.Renderer();
+    const code = renderer.code.bind(renderer);
+    renderer.html = (tok) => esc(typeof tok === 'string' ? tok : (tok && tok.text) || '');
+    renderer.code = (tok) => tok.lang === 'mermaid'
+      ? `<pre class="mermaid">${esc(tok.text)}</pre>` : code(tok);
+    const rawHtml = window.marked.parse(md, { renderer });
+    docEl.innerHTML = window.DOMPurify.sanitize(rawHtml, { USE_PROFILES: { html: true } });
   }
-  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const renderer = new window.marked.Renderer();
-  const code = renderer.code.bind(renderer);
-  renderer.html = (tok) => esc(typeof tok === 'string' ? tok : (tok && tok.text) || '');
-  renderer.code = (tok) => tok.lang === 'mermaid'
-    ? `<pre class="mermaid">${esc(tok.text)}</pre>` : code(tok);
-  const rawHtml = window.marked.parse(md, { renderer });
-  docEl.innerHTML = window.DOMPurify.sanitize(rawHtml, { USE_PROFILES: { html: true } });
   if (typeof window.mermaid !== 'undefined') {
     window.mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'strict' });
     await window.mermaid.run({ querySelector: '.mermaid' });
@@ -723,13 +799,21 @@ drawn in the browser with Mermaid and marked from a CDN, so this page needs inte
 
 
 def render_architecture() -> str:
+    from review_dashboard import render_markdown_offline
+
     if ARCH_DOC.exists():
-        md = ARCH_DOC.read_text(encoding="utf-8")
+        raw_md = ARCH_DOC.read_text(encoding="utf-8")
     else:
-        md = "# Architecture overview\n\n`docs/architecture.md` has not been written yet."
+        raw_md = "# Architecture overview\n\n`docs/architecture.md` has not been written yet."
+    offline_html, _ = render_markdown_offline(raw_md, "arch")
     # Only </script> could end the embedding script element early.
-    md = md.replace("</script", "<\\/script")
-    return ARCH_TEMPLATE % {"css": CSS, "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "markdown": md}
+    md = raw_md.replace("</script", "<\\/script")
+    return ARCH_TEMPLATE % {
+        "css": CSS,
+        "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "offline_html": offline_html,
+        "markdown": md,
+    }
 
 
 def collect(run_gate: bool) -> dict:

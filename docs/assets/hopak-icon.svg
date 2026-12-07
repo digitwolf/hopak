@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="160" y1="64" x2="864" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#162852"/>
+      <stop offset="0.50" stop-color="#0B1530"/>
+      <stop offset="1" stop-color="#060B19"/>
+    </linearGradient>
+    <radialGradient id="amberGlow" cx="512" cy="512" r="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F27B38" stop-opacity="0.44"/>
+      <stop offset="1" stop-color="#F27B38" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wing" x1="512" y1="188" x2="512" y2="836" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E0F2FE"/>
+      <stop offset="0.44" stop-color="#4CC3FA"/>
+      <stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="512" y1="144" x2="512" y2="880" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#93C5FD"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="amberCore" x1="400" y1="400" x2="624" y2="624" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFE4B5"/>
+      <stop offset="0.42" stop-color="#F9843B"/>
+      <stop offset="1" stop-color="#D94E14"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
+  <rect x="8" y="8" width="1008" height="1008" rx="216" fill="none" stroke="#7AA2F7" stroke-opacity="0.22" stroke-width="16"/>
+  <circle cx="512" cy="512" r="225" fill="url(#amberGlow)"/>
+  <path d="M 366.6 310.6 Q 356.0 300.0 366.6 289.4 L 501.4 154.6 Q 512.0 144.0 522.6 154.6 L 657.4 289.4 Q 668.0 300.0 657.4 310.6 L 622.6 345.4 Q 612.0 356.0 601.4 345.4 L 522.6 266.6 Q 512.0 256.0 501.4 266.6 L 422.6 345.4 Q 412.0 356.0 401.4 345.4 Z" fill="url(#shield)" fill-opacity="0.76"/>
+  <path d="M 366.6 713.4 Q 356.0 724.0 366.6 734.6 L 501.4 869.4 Q 512.0 880.0 522.6 869.4 L 657.4 734.6 Q 668.0 724.0 657.4 713.4 L 622.6 678.6 Q 612.0 668.0 601.4 678.6 L 522.6 757.4 Q 512.0 768.0 501.4 757.4 L 422.6 678.6 Q 412.0 668.0 401.4 678.6 Z" fill="url(#shield)" fill-opacity="0.76"/>
+  <path d="M 192.0 314.0 Q 192.0 298.0 203.3 286.7 L 290.7 199.3 Q 302.0 188.0 302.0 204.0 L 302.0 350.0 Q 302.0 366.0 313.3 377.3 L 379.7 443.7 Q 391.0 455.0 379.7 466.3 L 345.3 500.7 Q 334.0 512.0 345.3 523.3 L 379.7 557.7 Q 391.0 569.0 379.7 580.3 L 313.3 646.7 Q 302.0 658.0 302.0 674.0 L 302.0 820.0 Q 302.0 836.0 290.7 824.7 L 203.3 737.3 Q 192.0 726.0 192.0 710.0 Z" fill="url(#wing)"/>
+  <path d="M 832.0 314.0 Q 832.0 298.0 820.7 286.7 L 733.3 199.3 Q 722.0 188.0 722.0 204.0 L 722.0 350.0 Q 722.0 366.0 710.7 377.3 L 644.3 443.7 Q 633.0 455.0 644.3 466.3 L 678.7 500.7 Q 690.0 512.0 678.7 523.3 L 644.3 557.7 Q 633.0 569.0 644.3 580.3 L 710.7 646.7 Q 722.0 658.0 722.0 674.0 L 722.0 820.0 Q 722.0 836.0 733.3 824.7 L 820.7 737.3 Q 832.0 726.0 832.0 710.0 Z" fill="url(#wing)"/>
+  <path d="M 499.3 392.7 Q 512.0 380.0 524.7 392.7 L 631.3 499.3 Q 644.0 512.0 631.3 524.7 L 524.7 631.3 Q 512.0 644.0 499.3 631.3 L 392.7 524.7 Q 380.0 512.0 392.7 499.3 Z" fill="url(#amberCore)"/>
+  <path d="M 507.1 470.9 Q 512.0 466.0 516.9 470.9 L 553.1 507.1 Q 558.0 512.0 553.1 516.9 L 516.9 553.1 Q 512.0 558.0 507.1 553.1 L 470.9 516.9 Q 466.0 512.0 470.9 507.1 Z" fill="#FFF7ED"/>
+</svg>

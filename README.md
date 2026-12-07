@@ -1,24 +1,47 @@
-# Hopak
+<p align="left">
+  <a href="https://digitwolf.github.io/hopak/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hopak-wordmark-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="docs/assets/hopak-wordmark-light.svg">
+      <img alt="Hopak" src="docs/assets/hopak-wordmark-dark.svg" height="64">
+    </picture>
+  </a>
+</p>
 
 **[Project overview & landing page → digitwolf.github.io/hopak](https://digitwolf.github.io/hopak/)**
 
-A managed WireGuard / CNSA 2.0 PQC QUIC mesh VPN in Rust that connects Linux and iOS devices (`v0.2.0`).
-All planned workspace crates (13 libraries, 2 binaries) are implemented across milestones M1–M5 plus post-v1
-additions: signed rosters and policy, second-node join, gossip and peer sync, mesh DNS, path manager and
-deterministic simulator (`hopak-sim`), sibling post-quantum QUIC backend (`hopak-quinn` with RFC 8452
-`AES-256-GCM-SIV` nonce-misuse-resistant outer stealth and QUIC SPKI pinning), adaptive UDP port defense
-firewall (§5.9), Home Edge Shield with curated Threat-IP CIDR blocklists (§5.10), HTTPS/mTLS admin UI
-(`hopak-web`), PQC auto-updater (`hopak-update`), 90d/360d key rotation and CRLs, and the iOS app/extension
-(`hopak-engine`, `hopak-ffi`, `ios/`). A 56-finding principal security engineering review (`review/README.md`:
-9 Critical, 22 High, 19 Medium, 6 Low) has been fully remediated and benchmarked (`docs/perf-report.html`).
-Real-kernel namespace suites (`tests/m1-netns.sh`, `tests/m2-netns.sh`, `crates/hopak-host/netns-test.sh`
-43/43), rootless Docker labs (`tests/docker/{m2,quic,quic-s9,defense}.sh`), Miri (`hopak-host`, `hopak-ffi`),
-and all 19 libFuzzer targets across 7 `fuzz/` packages pass; remaining verification is real-hub
-reboot/cutover and on-device iOS spikes (S6, S10).
+Hopak (гопак, say *HO-pak*) is a self-hosted private mesh VPN in Rust (`MIT OR Apache-2.0`, `v0.3.0`) that connects your Linux servers, laptops, iPhones, and Android devices into one encrypted network—**without handing your keys or firewall rules to a cloud vendor**.
 
-**Why "Hopak"?** The hopak (гопак, say HO-pak) is the Ukrainian Cossack dance of squat-kicks and high leaps. Packets
-in a mesh move the same way: in hops, from one device to the next, until they land where they should. Hopak keeps your
-computers and phones in one private network, wherever they are.
+### Why Hopak? (The Top 3 Problems It Solves)
+
+1. **Zero-Trust Without a Cloud Middleman:** Cloud mesh VPNs rely on a vendor's server to distribute peer keys and ACLs. In Hopak, you hold a passphrase-sealed `authority.key`. Every member, phone/laptop device, and default-deny access rule lives in one signed **Roster** verified on every node *before* decoding—leaving **zero private keys** on `hopak-coord` or on blind relays.
+2. **One-Command Mesh Instead of Manual `wg0.conf` Sprawl:** Create your hub once (`hopak admin init`), connect any phone or laptop by scanning a QR code (`hopak admin device add`—works with the Hopak app or the stock WireGuard app on day one), invite additional Linux nodes with a 15-minute `hpk1` token (`hopak admin invite` / `hopak join`), reach peers by name (`*.mesh.internal`), and manage everything from the CLI, `hopak dash` TUI, HTTPS Web Console (`hopak web`), or mobile app.
+3. **Hardened Against Scanners, Floods & Quantum Capture:** Outer UDP ports drop floods pre-conntrack at **52+ Mpps** (`DESIGN.md` §5.9), optional **CNSA 2.0 Post-Quantum QUIC** (`ML-KEM-1024` + `ML-DSA-87` at ~2.8–2.9 Gbps) replies with **0 bytes** to unauthorized probes, and **Home Edge Shield** (§5.10) blocks curated Threat-IP CIDRs with guaranteed zero-lockout subtraction of your LAN and mesh.
+
+### Who It's For
+- **Home Lab & Personal Cloud Owners:** One always-on Linux box at home connecting your phone and laptop from anywhere over cellular or café Wi-Fi (with optional internet exit).
+- **Sovereign Linux & Rust Engineers:** Linking home servers and cloud VPS nodes across NATs with `[[test]]`-verified TOML access rules, `<1 s` peer gossip revocation, and permissive `MIT OR Apache-2.0` licensing.
+- **Hostile-Network & Post-Quantum Evaluators:** Running silent `AES-256-GCM-SIV` stealth framing, CGNAT-safe UDP flood defense, and full `ML-KEM-1024` + `ML-DSA-87` mutual-authenticated tunnels.
+
+> **Alpha Disclaimer (`v0.3.0`):** All 16 workspace crates (14 libraries, 2 binaries), a 56-finding internal security review (`review/README.md`), Miri (`hopak-host`, `hopak-ffi`), real-kernel `netns` / Docker labs, and 19 libFuzzer targets pass. Hopak currently requires UDP reachability (no TCP/443 fallback carrier yet) and has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
+
+### Create Your Network in 3 Steps (Quick Start)
+
+1. **Install & Create Your Hub** (on an always-on Linux machine—via [Ubuntu APT](#ubuntu-apt-repository-auto-updating) or [from source](#install-and-try-milestone-1-on-the-hub)):
+   ```bash
+   sudo hopak admin init --name hub --endpoint home.example.net
+   sudo hopak doctor && sudo hopak setup --ufw --nm
+   ```
+2. **Connect Your Phone or Laptop via QR Code** (forward UDP `51820` on your router for cellular access):
+   ```bash
+   sudo hopak admin device add my-phone --lan-endpoint 192.0.2.10
+   ```
+3. **Grow & Manage Your Mesh** (link a second Linux server, open the TUI dashboard, or start the HTTPS Web Console):
+   ```bash
+   sudo hopak admin invite box2        # then run `sudo hopak join` on box2, and `sudo hopak admin confirm box2` here
+   sudo hopak dash                     # interactive terminal dashboard (press Space for all actions)
+   sudo hopak web init && sudo hopak web serve --listen-mesh
+   ```
 
 ## What is here
 
@@ -59,6 +82,7 @@ computers and phones in one private network, wherever they are.
 | `hopak-ffi` | Hand-written C ABI (`include/hopak_ffi.h`) and Tokio runtime host for `hopak-engine` on iOS (M4), verified under Miri (`-Zmiri-tree-borrows -Zmiri-strict-provenance`). | SwiftUI full-member extension wiring. |
 | `hopak-coord` | The coordinator: SQLite store with schema v3 (`crl` table, bounded deduplicated `audit` #28), atomic `VACUUM INTO` `backup` and `TrustState::restore`-verified `restore` (M5), lock-free Prometheus `CoordMetrics` (#80), admin and agent sockets, distribution, `Init`, control stream with enrolment and listener hand-over (M2), its daemon and unit. | Nothing for M1–M5. |
 | `hopak-web` | Router-style HTTPS web administration UI (Argon2id sessions, CSRF, RBAC, idle-timed zeroized `AuthorityVault`, authenticated `/api/v1/status` Edge Threat Feeds KPI) and ECDSA P-256 mTLS iOS admin API with live RFC 5280 CRL enforcement (row 168, row 170). | Nothing the design names. |
+| `hopak-mcp` | Local Model Context Protocol (MCP) server (`hopak mcp`, stdio & localhost-only Streamable HTTP) with read-only `viewer` default, scoped RBAC, `--passphrase-file` zeroized vault unlock, 41 tools, 7 `hopak://` resources, and 4 operational prompts. | Nothing the design names. |
 | `hopak-update` | Sandboxed CNSA 2.0 post-quantum GitHub auto-updater (`hopak update`, `hopak-update.timer`, TLS 1.3 PQC, `ML-DSA-87` detached manifest signatures, streaming `SHA-384`, `.deb`/`.tar.gz` atomic install + rollback, row 169) and shared TLS 1.3 `FeedHttpClient` (per-preset exact host allowlist, `ETag`/`304`, 15 s timeout, 16 MiB cap) for Edge Threat-IP feeds. | Nothing the design names. |
 | `hopakd` | The agent: core-dump disable (#50), keys, anchor, cache with previous generation, spoke keys, zeroized local socket decoder (#34), coordinator streams, newcomer join and bootstrap tunnel (M2), dual `kernel`/`quinn` device driver with gateway teardown (#55) and listener re-handover (#78), `DefenseRuntime` adaptive UDP port defense firewall (§5.9), sans-HTTP Home Edge Shield Threat-IP CIDR compilation against live protected prefixes with `O_NOFOLLOW` bounded reads & `> 7d` staleness warnings (§5.10), `PathManager` driving all in-band datagrams, `NetlinkPinDriver`, and `LinkMonitor` (M3, #97), witness `FreshnessStmt` signing/publishing (M5), gossip/peer sync, mesh DNS, `sd_notify`, and systemd unit. | Wake gap detection (`CLOCK_BOOTTIME`), path cache persistence (#94). |
 | `hopak` | `admin init`, `admin invite`, `admin confirm`, `join`, `admin device add \| renew \| rm \| ls` (`spoke` alias), `device prepare` + `admin device add --gateway`, `admin revoke`, `admin node set` (roles, tags, static & device endpoints), `admin authority add \| rm \| ls`, `admin policy check \| plan \| apply` with pre-sign safety (#11), `admin backup \| restore`, `admin log`, `admin quic-ca`, `defense status \| bans \| ban \| unban` (§5.9), `edge feeds list \| enable \| disable \| update \| status \| reload` + `hopak-edge-feeds.{service,timer}` (§5.10), `status [--json]` (with `paths`, `freshness`, and aggregate `defense`), `metrics` (including closed-label `hopak_defense_*`), `doctor`, `netcheck`, `bugreport` (with `/24`/`/48` + salted-hash IP redaction), `setup --ufw --nm`, `dash`; stock-app config + QR; stale-base check. | `rekey` drill automation. |
@@ -244,7 +268,7 @@ Spikes S1–S4 and S7–S9 have passed (section 16.1, `tools/status.toml`). Thre
   local-socket/cache choices (rows 92–95, amended by rows 96, 100, 108, and 170)—plus post-M1 additions:
   adaptive UDP port defense (rows 164–165), Home Edge Shield (rows 166–167), HTTPS/mTLS web UI (row 168), PQC
   auto-updater (row 169), and 90d/360d key rotation + dual CRLs (row 170). *(Row 51's clock-free acceptance was
-  reaffirmed in `ISSUES #10`; the original 23-week schedule estimate of row 28 has been overtaken by `v0.2.0`.)*
+  reaffirmed in `ISSUES #10`; the original 23-week schedule estimate of row 28 has been overtaken by `v0.3.0`.)*
 - **Real-hardware and operational sign-offs (`tools/status.toml`):** hub reboot with disk unlock and interim-star
   cutover (M1 criteria 2 and 5), plugging in the iPhone for the redesigned app and S6/S10 testing, removing
   unused spokes (`hopak admin device ls` / `rm`), rotating the `name.com` API token, and triaging the remaining
@@ -288,7 +312,7 @@ sudo unattended-upgrade --dry-run --debug
    - `APT_GPG_PRIVATE_KEY`: armored (or base64-encoded) output of `gpg --armor --export-secret-keys <KEY_ID>`
    - `APT_GPG_PASSPHRASE`: passphrase for the key (omit if the dedicated CI key has no passphrase)
    - `HOPAK_RELEASE_MLDSA87_SEED`: PQC release signing seed from `hopak update keygen --out ./keys`
-3. Tag and push a release (`git tag -a v0.2.0 -m "Hopak v0.2.0" && git push origin v0.2.0`) to publish the GitHub Release, update `apt-repo`, and deploy `https://digitwolf.github.io/hopak/apt`.
+3. Tag and push a release (`git tag -a v0.3.0 -m "Hopak v0.3.0" && git push origin v0.3.0`) to publish the GitHub Release, update `apt-repo`, and deploy `https://digitwolf.github.io/hopak/apt`.
 
 See [`docs/release.md`](docs/release.md) for the complete release runbook (pre-release gate, version bump, post-release verification, recovery, Ubuntu Appliance ISO builds, and ML-DSA-87 / GPG key rotation).
 

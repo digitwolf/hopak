@@ -55,10 +55,10 @@
   var topologyButtons = document.querySelectorAll('[data-topology-mode]');
 
   var topologyCaptions = {
-    all: 'Every node compiles its own netmap from the owner-signed <code>Roster</code>. Direct paths upgrade hitlessly under a <code>@pinned</code> netlink filter; relayed pairs nest end-to-end inside a blind kernel relay.',
-    direct: '<strong>Direct (@pinned):</strong> <code>PathManager</code> installs a 2 s dead-man <code>@pinned</code> element over <code>NETLINK_NETFILTER</code> while exchanging in-band <code>Probe</code>/<code>Commit</code> datagrams so relayed packets cannot pull endpoints back.',
-    relay: '<strong>Blind Nested Relay:</strong> Relayed pairs run an end-to-end WireGuard or CNSA 2.0 QUIC tunnel nested inside the relay tunnel. <code>relay-1</code> forwards ciphertext in kernel with zero keys and no relay daemon.',
-    spoke: '<strong>iOS Spoke &amp; Engine:</strong> Stock WireGuard iOS devices attach to <code>hpk-gw0</code> (UDP 51820) via one-time QR codes with 180-day renewable expiry, while <code>HopakTunnel</code> runs <code>hopak-engine</code> &amp; optional PQC QUIC.'
+    all: '<strong>How packets move:</strong> Your phones and laptops connect via QR code, while Linux servers link peer-to-peer or hop through a blind cloud relay—all governed by a single <code>Roster</code> that only your key can sign.',
+    direct: '<strong>Direct P2P Tunnel:</strong> When two servers can reach each other over UDP, Hopak automatically upgrades from the relay to a direct peer-to-peer path without dropping active connections.',
+    relay: '<strong>Zero-Knowledge Blind Relay:</strong> Behind strict NAT or CGNAT, nodes run an end-to-end encrypted tunnel <em>inside</em> the relay tunnel. The relay forwards ciphertext in its kernel and can never read your traffic.',
+    spoke: '<strong>1-Scan Phone &amp; Laptop QR:</strong> Add an iPhone, Android device, or laptop with <code>hopak admin device add</code>. Use the native Hopak app or the stock WireGuard app—plus optional internet exit on public Wi-Fi.'
   };
 
   topologyButtons.forEach(function (btn) {
@@ -185,13 +185,14 @@
         { name: 'hopak-ffi', desc: 'Hand-written C ABI (<code>hopak_ffi.h</code>) and Tokio host for iOS <code>NetworkExtension</code>, verified clean under Miri Tree Borrows + Strict Provenance.' },
         { name: 'hopak-sim', desc: 'Deterministic simulator running pairs of <code>PathManager</code> instances across model relays and NATs across 10,000 seeds.' },
         { name: 'hopak-update', desc: 'Sandboxed CNSA 2.0 PQC auto-updater (<code>ML-DSA-87</code> manifest signatures, streaming <code>SHA-384</code>) and TLS 1.3 <code>FeedHttpClient</code> (per-preset host allowlist, <code>ETag</code>/<code>304</code>, 16 MiB cap) for Edge Threat-IP feeds.' },
-        { name: 'hopak-web', desc: 'Router-style HTTPS web admin UI (Argon2id sessions, CSRF, RBAC, zeroized <code>AuthorityVault</code>, Edge Threat Feeds KPI) and ECDSA P-256 mTLS iOS admin API with RFC 5280 CRL enforcement.' },
+        { name: 'hopak-web', desc: 'Router-style HTTPS web admin UI (Argon2id sessions, CSRF, RBAC, zeroized <code>AuthorityVault</code>, Edge Threat Feeds KPI) and ECDSA P-256 mTLS mobile admin API with RFC 5280 CRL enforcement.' },
+        { name: 'hopak-mcp', desc: 'Local Model Context Protocol (MCP) server (<code>hopak mcp</code>, stdio &amp; localhost HTTP) with read-only viewer default, scoped RBAC, and zeroized vault unlock.' },
         { name: 'hopakd', desc: 'Linux agent daemon (root with <code>CAP_NET_ADMIN</code> + <code>CAP_NET_BIND_SERVICE</code> only, strictly sans-HTTP), <code>PR_SET_DUMPABLE=0</code>, dual kernel/QUIC driver, <code>DefenseRuntime</code>, live Threat-IP prefix subtraction, witness freshness, <code>sd_notify</code>.' },
-        { name: 'hopak', desc: 'Operator CLI &amp; Tokyo Night <code>hopak dash</code> TUI: <code>admin init/invite/confirm/device/policy/quic-ca/backup</code>, <code>defense</code>, <code>edge feeds list|enable|disable|update|status|reload</code>, <code>status</code>, <code>doctor</code>, <code>netcheck</code>, <code>metrics</code>.' }
+        { name: 'hopak', desc: 'Operator CLI &amp; Tokyo Night <code>hopak dash</code> TUI: <code>admin init/invite/confirm/device/policy/quic-ca/backup</code>, <code>web</code>, <code>defense</code>, <code>edge feeds</code>, <code>status</code>, <code>doctor</code>, <code>netcheck</code>, <code>metrics</code>.' }
       ]
     },
     'all': {
-      badge: 'All 4 Rings · 15 Crates',
+      badge: 'All 4 Rings · 16 Crates',
       badgeClass: 'badge-blue',
       rule: 'Ring 3 → Ring 2 → Ring 1 → Ring 0',
       title: 'Complete workspace inventory at a glance.',
@@ -199,8 +200,8 @@
       crates: [
         { name: 'Ring 0 (3 crates)', desc: '<code>hopak-proto</code>, <code>hopak-trust</code>, <code>hopak-policy</code> — pure sans-IO wire types, strict crypto verification, policy compiler.' },
         { name: 'Ring 1 (1 crate)', desc: '<code>hopak-core</code> — sans-IO <code>WgBackend</code> port, netmap, differ, gossip, DNS, <code>PathManager</code>, UDP defense, and Threat-IP CIDR compiler.' },
-        { name: 'Ring 2 (4 crates)', desc: '<code>hopak-kernel</code>, <code>hopak-quinn</code>, <code>hopak-host</code>, <code>hopak-engine</code> — Linux netlink WG, CNSA 2.0 QUIC, nftables/rtnetlink, iOS userspace engine.' },
-        { name: 'Ring 3 (7 crates)', desc: '<code>hopak-coord</code>, <code>hopak-ffi</code>, <code>hopak-sim</code>, <code>hopak-update</code>, <code>hopak-web</code>, <code>hopakd</code>, <code>hopak</code> — zero-key coordinator, Miri-clean iOS C ABI, 10k-seed sim, PQC updater, web UI, agent, CLI + TUI.' }
+        { name: 'Ring 2 (4 crates)', desc: '<code>hopak-kernel</code>, <code>hopak-quinn</code>, <code>hopak-host</code>, <code>hopak-engine</code> — Linux netlink WG, CNSA 2.0 QUIC, nftables/rtnetlink, mobile userspace engine.' },
+        { name: 'Ring 3 (8 crates)', desc: '<code>hopak-coord</code>, <code>hopak-ffi</code>, <code>hopak-sim</code>, <code>hopak-update</code>, <code>hopak-web</code>, <code>hopak-mcp</code>, <code>hopakd</code>, <code>hopak</code> — zero-key coordinator, Miri-clean C ABI, 10k-seed sim, PQC updater, web UI, MCP server, agent, CLI + TUI.' }
       ]
     }
   };
@@ -240,7 +241,6 @@
   ringList.forEach(function (btn, idx) {
     var ringId = btn.getAttribute('data-ring');
     btn.addEventListener('click', function () { selectRing(ringId); });
-    btn.addEventListener('mouseenter', function () { selectRing(ringId); });
     btn.addEventListener('focus', function () { selectRing(ringId); });
     btn.addEventListener('keydown', function (e) {
       var nextIdx = null;
@@ -268,12 +268,11 @@
 
   var copyTexts = {
     install: [
-      'cargo build --release --locked -p hopakd -p hopak -p hopak-coord --bins',
-      'sudo install -m 0755 target/release/hopakd target/release/hopak target/release/hopak-coord /usr/bin/',
-      'sudo install -m 0644 bin/hopakd/systemd/hopakd.service crates/hopak-coord/systemd/hopak-coord.service /etc/systemd/system/',
-      'printf \'u hopak-coord - "hopak coordinator" -\\ng hopak-admin -\\n\' | sudo tee /etc/sysusers.d/hopak.conf',
-      'sudo systemd-sysusers',
-      'sudo systemctl daemon-reload',
+      '# Option A: Ubuntu 24.04 / 26.04 signed APT repository',
+      'sudo install -d -m 0755 /usr/share/keyrings',
+      'curl -fsSL https://digitwolf.github.io/hopak/apt/hopak-archive-keyring.gpg | sudo tee /usr/share/keyrings/hopak-archive-keyring.gpg >/dev/null',
+      'curl -fsSL https://digitwolf.github.io/hopak/apt/hopak.sources | sudo tee /etc/apt/sources.list.d/hopak.sources >/dev/null',
+      'sudo apt-get update && sudo apt-get install -y hopak',
       'sudo systemctl enable --now hopakd.service hopak-coord.service'
     ].join('\n'),
     init: [
@@ -283,20 +282,32 @@
       'sudo hopak admin device add my-phone --lan-endpoint 192.0.2.10',
       'sudo hopak status'
     ].join('\n'),
-    pqc: [
-      'sudo hopakd --backend quinn --protocols both --quic-port 51822 --cert-mode self-issued --quic-kem mlkem1024 --quic-sig mldsa87',
-      'sudo hopak admin quic-ca init --ca-seed /var/lib/hopak-admin/ca.seed --ca-cert /var/lib/hopak-admin/ca.der --sig mldsa87',
-      'sudo hopak admin quic-ca issue --ca-seed /var/lib/hopak-admin/ca.seed --state-dir /var/lib/hopak --out /var/lib/hopak/node.der --sig mldsa87',
-      'sudo hopakd --backend quinn --cert-mode owner-ca --owner-ca-cert /var/lib/hopak-admin/ca.der --participant-cert /var/lib/hopak/node.der'
+    join: [
+      '# 1. On the hub: mint a 15-minute one-time join token',
+      'sudo hopak admin invite box2 --tag server',
+      '',
+      '# 2. On box2: paste the hpk1 token at the hidden prompt & note the 26-char fingerprint',
+      'sudo hopak join',
+      '',
+      '# 3. Back on the hub: verify the fingerprint matches and admit box2',
+      'sudo hopak admin confirm box2'
     ].join('\n'),
-    dash: 'sudo hopak dash',
+    dash: [
+      '# Terminal dashboard (Tokyo Night TUI)',
+      'sudo hopak dash',
+      '',
+      '# Or initialize & start the HTTPS Router Web Console',
+      'sudo hopak web init --admin-user admin',
+      'sudo hopak web serve --listen-mesh'
+    ].join('\n'),
     feeds: [
-      'sudo hopak edge feeds list',
+      '# Enable default-safe Tier 1 Threat-IP CIDR blocklists (zero-lockout LAN/mesh subtraction)',
       'sudo hopak edge feeds enable tier1',
       'sudo hopak edge feeds update',
-      'sudo hopak edge feeds status',
-      'sudo install -m 0644 bin/hopak/systemd/hopak-edge-feeds.{service,timer} /etc/systemd/system/',
-      'sudo systemctl daemon-reload && sudo systemctl enable --now hopak-edge-feeds.timer'
+      'sudo systemctl enable --now hopak-edge-feeds.timer',
+      '',
+      '# Optional: run CNSA 2.0 Post-Quantum QUIC (ML-KEM-1024 + ML-DSA-87) on UDP 51822',
+      'sudo hopakd --backend quinn --protocols both --quic-port 51822 --cert-mode self-issued --quic-kem mlkem1024 --quic-sig mldsa87'
     ].join('\n')
   };
 

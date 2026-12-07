@@ -3,15 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hopak — Zero-Trust Managed Mesh VPN in Rust</title>
-  <meta name="description" content="Zero-trust managed mesh VPN in Rust for Linux and iOS. Owner-signed rosters, zero-key coordinator, dual kernel WireGuard and RFC 8452 AES-256-GCM-SIV CNSA 2.0 post-quantum QUIC data planes, adaptive UDP port defense, and Home Edge Shield curated Threat-IP CIDR blocklists.">
+  <title>Hopak — Your Private Mesh VPN Without Cloud Middlemen</title>
+  <meta name="description" content="Connect your Linux servers, laptops, iPhones, and Android devices into one encrypted private network. You hold the signing key; the coordinator holds zero keys. Built in Rust with WireGuard, post-quantum QUIC, and built-in UDP flood defense.">
   <meta name="color-scheme" content="dark light">
-  <meta property="og:title" content="Hopak — Zero-Trust Managed Mesh VPN in Rust">
-  <meta property="og:description" content="Packets leap in hops. Trust stays with you. Dual kernel WireGuard + CNSA 2.0 post-quantum QUIC mesh VPN for Linux and iOS.">
+  <meta property="og:title" content="Hopak — Your Private Mesh VPN Without Cloud Middlemen">
+  <meta property="og:description" content="Connect your servers, laptops, and phones in 3 steps. Owner-signed access rules, keyless coordinator, QR phone setup, post-quantum QUIC, and edge flood defense.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://digitwolf.github.io/hopak/">
-  <meta property="og:image" content="https://digitwolf.github.io/hopak/assets/hopak-icon.png">
-  <link rel="icon" type="image/png" href="assets/hopak-icon.png">
+  <meta property="og:image" content="https://digitwolf.github.io/hopak/assets/hopak-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://digitwolf.github.io/hopak/assets/hopak-og.png">
+  <link rel="icon" type="image/svg+xml" href="assets/hopak-icon.svg">
+  <link rel="icon" type="image/png" sizes="1024x1024" href="assets/hopak-icon.png">
   <link rel="apple-touch-icon" href="assets/hopak-icon.png">
   <link rel="stylesheet" href="styles.css">
   <script>
@@ -34,24 +39,23 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#top" aria-label="Hopak home">
-        <img class="brand-icon" src="assets/hopak-icon.png" alt="" width="30" height="30">
+        <img class="brand-icon" src="assets/hopak-icon.svg" alt="" width="32" height="32" fetchpriority="high">
         <span class="brand-name">Hopak</span>
-        <span class="brand-tag">Rust 2024</span>
+        <span class="brand-tag">MIT / Apache-2.0</span>
       </a>
 
       <nav class="site-nav" id="site-nav" aria-label="Primary">
-        <a href="#why">Why Hopak</a>
+        <a href="#problems">Problems Solved</a>
+        <a href="#for-whom">Who It's For</a>
+        <a href="#quickstart">How to Use</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#architecture">Architecture</a>
-        <a href="#quickstart">Quick Start</a>
-        <a href="#security">Security</a>
         <a href="#roadmap">Roadmap</a>
         <a href="./defense-report.html">Defense Report</a>
-        <a href="./perf-report.html">Perf Report</a>
       </nav>
 
       <div class="header-actions">
-        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" aria-pressed="true" title="Toggle dark/light theme">
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" aria-pressed="true">
           <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"></circle>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
@@ -85,48 +89,48 @@
         <div class="hero-copy">
           <div class="eyebrow">
             <span class="eyebrow-dot" aria-hidden="true"></span>
-            <span>Zero-Trust Mesh VPN · Linux + iOS · MIT / Apache-2.0</span>
+            <span>Self-Hosted Private Mesh VPN · Linux, iOS &amp; Android · Rust</span>
           </div>
 
           <h1>
-            Packets leap in hops.<br>
-            <span class="accent-text">Trust stays with you.</span>
+            Your private network,<br>
+            <span class="accent-text">without a cloud middleman.</span>
           </h1>
 
           <p class="hero-lead">
-            <strong>Hopak</strong> (<em>гопак</em>, HO-pak — the Ukrainian Cossack dance of high leaps) is a managed mesh VPN written in Rust. Devices connect directly or hop through blind nested relays, governed by an owner-signed roster verified before decoding — with zero private keys on the coordinator.
+            <strong>Hopak</strong> (<em>гопак</em>, HO-pak) connects your home Linux server, cloud machines, laptops, and phones into one fast encrypted mesh. Scan a QR code to add your phone, reach hosts by name (<code>*.mesh.internal</code>), and sign every access rule with your own passphrase-sealed key—leaving <strong>zero private keys</strong> on any coordination or relay server.
           </p>
 
           <div class="hero-ctas">
-            <a class="btn btn-primary" href="#quickstart">Quick Start</a>
-            <a class="btn btn-secondary" href="https://github.com/digitwolf/hopak" target="_blank" rel="noopener noreferrer">
-              View on GitHub
+            <a class="btn btn-primary" href="#quickstart">Create Your Network in 3 Steps</a>
+            <a class="btn btn-secondary" href="#problems">
+              Why Hopak?
               <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M5 10h10M11 6l4 4-4 4"></path>
               </svg>
             </a>
+            <a class="btn btn-text" href="https://github.com/digitwolf/hopak" target="_blank" rel="noopener noreferrer">GitHub</a>
             <a class="btn btn-text" href="https://github.com/digitwolf/hopak/blob/master/DESIGN.md" target="_blank" rel="noopener noreferrer">DESIGN.md</a>
-            <a class="btn btn-text" href="https://github.com/digitwolf/hopak/blob/master/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
             <a class="btn btn-text" href="./defense-report.html">Defense Report</a>
             <a class="btn btn-text" href="./perf-report.html">Perf Report</a>
           </div>
 
           <dl class="hero-telemetry">
             <div>
+              <dt>Coordinator Keys</dt>
+              <dd>0 <span>held on server</span></dd>
+            </div>
+            <div>
+              <dt>Phone Onboarding</dt>
+              <dd>1 QR <span>Hopak or WireGuard</span></dd>
+            </div>
+            <div>
               <dt>PQC Goodput</dt>
               <dd>2.90 <span>Gbps</span></dd>
             </div>
             <div>
-              <dt>Stealth Reply</dt>
+              <dt>Scanner Reply</dt>
               <dd>0 <span>bytes</span></dd>
-            </div>
-            <div>
-              <dt>Workspace</dt>
-              <dd>15 <span>crates</span></dd>
-            </div>
-            <div>
-              <dt>Simulator</dt>
-              <dd>10,000 <span>seeds</span></dd>
             </div>
           </dl>
         </div>
@@ -136,13 +140,13 @@
           <div class="topology-header">
             <div class="topology-title">
               <span class="status-pulse" aria-hidden="true"></span>
-              <span>Mesh Topology &amp; Path States</span>
+              <span>How Your Devices Connect</span>
             </div>
-            <span class="mono-pill">hpk0 · hpk-gw0</span>
+            <span class="mono-pill">Direct · Blind Relay · QR</span>
           </div>
 
           <div class="topology-stage" data-mode="all" id="topology-stage">
-            <svg class="topology-svg" viewBox="0 0 540 368" role="img" aria-label="Hopak mesh topology showing home hub, Linux node, blind VPS relay, and iPhone spoke connected via direct pinned, blind nested relay, and spoke paths">
+            <svg class="topology-svg" viewBox="0 0 540 368" role="img" aria-label="Hopak mesh topology showing your home Linux hub, a remote Linux server, a blind cloud relay, and your phone connected via direct peer-to-peer, blind nested relay, and QR device tunnels">
               <defs>
                 <radialGradient id="hubGlow" cx="50%" cy="50%" r="50%">
                   <stop offset="0%" stop-color="#f27b38" stop-opacity="0.45"></stop>
@@ -164,7 +168,6 @@
                 </linearGradient>
               </defs>
 
-              <!-- Subtle reference grid -->
               <g class="svg-grid" opacity="0.22">
                 <line x1="0" y1="92" x2="540" y2="92" stroke="currentColor" stroke-dasharray="2 6"></line>
                 <line x1="0" y1="184" x2="540" y2="184" stroke="currentColor" stroke-dasharray="2 6"></line>
@@ -179,163 +182,412 @@
                 <path class="link-outer" d="M 104 208 Q 172 106 270 86 Q 368 104 434 198" fill="none"></path>
                 <path class="link-inner packet-flow-slow" d="M 104 208 Q 172 106 270 86 Q 368 104 434 198" fill="none"></path>
                 <g class="path-label" transform="translate(270, 134)">
-                  <rect x="-82" y="-12" width="164" height="22" rx="6"></rect>
-                  <text text-anchor="middle" y="3">nested ciphertext · blind</text>
+                  <rect x="-86" y="-12" width="172" height="22" rx="6"></rect>
+                  <text text-anchor="middle" y="3">blind relay (ciphertext only)</text>
                 </g>
               </g>
 
-              <!-- PATH: DIRECT @PINNED (hub <-> box2) -->
+              <!-- PATH: DIRECT P2P (hub <-> box2) -->
               <g class="mesh-path path-direct">
                 <path class="link-direct-base" d="M 104 208 Q 270 190 434 198" fill="none"></path>
                 <path class="link-direct-flow packet-flow" d="M 104 208 Q 270 190 434 198" fill="none"></path>
                 <g class="path-label path-label-direct" transform="translate(270, 196)">
-                  <rect x="-78" y="-12" width="156" height="22" rx="6"></rect>
-                  <text text-anchor="middle" y="3">direct @pinned · 51822</text>
+                  <rect x="-82" y="-12" width="164" height="22" rx="6"></rect>
+                  <text text-anchor="middle" y="3">direct P2P · auto-upgrade</text>
                 </g>
               </g>
 
-              <!-- PATH: SPOKE / iOS (hub hpk-gw0 <-> iphone) -->
+              <!-- PATH: PHONE / QR DEVICE (hub <-> phone) -->
               <g class="mesh-path path-spoke">
                 <path class="link-spoke-base" d="M 104 208 Q 236 244 348 314" fill="none"></path>
                 <path class="link-spoke-flow packet-flow-spoke" d="M 104 208 Q 236 244 348 314" fill="none"></path>
                 <g class="path-label path-label-spoke" transform="translate(242, 266)">
-                  <rect x="-66" y="-11" width="132" height="21" rx="6"></rect>
-                  <text text-anchor="middle" y="3">hpk-gw0 · WG / QUIC</text>
+                  <rect x="-72" y="-11" width="144" height="21" rx="6"></rect>
+                  <text text-anchor="middle" y="3">QR tunnel · WG or PQC</text>
                 </g>
               </g>
 
-              <!-- NODE: VPS BLIND RELAY (top center) -->
+              <!-- NODE: VPS BLIND RELAY -->
               <g class="mesh-node node-relay" transform="translate(270, 86)">
                 <circle r="35" fill="url(#nodeGlow)"></circle>
                 <circle r="18" fill="url(#peerOrb)" class="node-core"></circle>
                 <circle r="23" fill="none" class="node-ring"></circle>
-                <text class="node-name" y="-42" text-anchor="middle">relay-1</text>
-                <text class="node-meta" y="-29" text-anchor="middle">203.0.113.42 · kernel-blind</text>
+                <text class="node-name" y="-42" text-anchor="middle">cloud-relay</text>
+                <text class="node-meta" y="-29" text-anchor="middle">203.0.113.42 · sees 0 keys</text>
               </g>
 
-              <!-- NODE: HOME HUB (left, orange ember) -->
+              <!-- NODE: HOME HUB -->
               <g class="mesh-node node-hub" transform="translate(104, 208)">
                 <circle r="46" fill="url(#hubGlow)"></circle>
                 <circle r="24" fill="url(#hubOrb)" class="node-core"></circle>
                 <circle r="31" fill="none" class="node-ring hub-ring"></circle>
-                <text class="node-name node-name-hub" x="-10" y="50" text-anchor="middle">hub</text>
-                <text class="node-meta" x="-10" y="64" text-anchor="middle">192.0.2.10 · coord · gw</text>
+                <text class="node-name node-name-hub" x="-10" y="50" text-anchor="middle">home-hub</text>
+                <text class="node-meta" x="-10" y="64" text-anchor="middle">Linux · your signed roster</text>
               </g>
 
-              <!-- NODE: LINUX MEMBER box2 (right) -->
+              <!-- NODE: LINUX SERVER box2 -->
               <g class="mesh-node node-member" transform="translate(434, 198)">
                 <circle r="38" fill="url(#nodeGlow)"></circle>
                 <circle r="20" fill="url(#peerOrb)" class="node-core"></circle>
                 <circle r="26" fill="none" class="node-ring"></circle>
                 <text class="node-name" y="43" text-anchor="middle">box2</text>
-                <text class="node-meta" y="57" text-anchor="middle">198.51.100.24 · hopakd</text>
+                <text class="node-meta" y="57" text-anchor="middle">Linux member · *.mesh.internal</text>
               </g>
 
-              <!-- NODE: iPHONE SPOKE / ENGINE (bottom right) -->
+              <!-- NODE: PHONE / LAPTOP -->
               <g class="mesh-node node-spoke" transform="translate(348, 314)">
                 <circle r="32" fill="url(#nodeGlow)"></circle>
                 <circle r="16" fill="url(#peerOrb)" class="node-core"></circle>
                 <circle r="21" fill="none" class="node-ring"></circle>
-                <text class="node-name" x="28" y="-2" text-anchor="start">iphone</text>
-                <text class="node-meta" x="28" y="13" text-anchor="start">HopakTunnel / Stock WG</text>
+                <text class="node-name" x="28" y="-2" text-anchor="start">my-phone</text>
+                <text class="node-meta" x="28" y="13" text-anchor="start">iOS / Android / WireGuard</text>
               </g>
             </svg>
           </div>
 
-          <div class="topology-controls" role="group" aria-label="Highlight mesh path type">
+          <div class="topology-controls" role="group" aria-label="Highlight connection path">
             <button type="button" class="chip is-active" data-topology-mode="all" aria-pressed="true">All Paths</button>
-            <button type="button" class="chip" data-topology-mode="direct" aria-pressed="false">Direct (@pinned)</button>
+            <button type="button" class="chip" data-topology-mode="direct" aria-pressed="false">Direct P2P</button>
             <button type="button" class="chip" data-topology-mode="relay" aria-pressed="false">Blind Relay</button>
-            <button type="button" class="chip" data-topology-mode="spoke" aria-pressed="false">iOS Spoke</button>
+            <button type="button" class="chip" data-topology-mode="spoke" aria-pressed="false">Phone / Laptop QR</button>
           </div>
 
           <p class="topology-caption" id="topology-caption">
-            Every node compiles its own netmap from the owner-signed <code>Roster</code>. Direct paths upgrade hitlessly under a <code>@pinned</code> netlink filter; relayed pairs nest end-to-end inside a blind kernel relay.
+            <strong>How packets move:</strong> Your phones and laptops connect via QR code, while Linux servers link peer-to-peer or hop through a blind cloud relay—all governed by a single <code>Roster</code> that only your key can sign.
           </p>
         </div>
       </div>
     </section>
 
-    <!-- WHY HOPAK -->
-    <section class="section" id="why">
+    <!-- SECTION 1: TOP 3 PROBLEMS HOPAK SOLVES -->
+    <section class="section" id="problems">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">Core Differentiators</span>
-          <h2>Engineered so neither the coordinator nor the relay needs your trust.</h2>
+          <span class="section-kicker">Top 3 Problems Hopak Solves</span>
+          <h2>Why choose between trusting a vendor's cloud and hand-editing config files?</h2>
           <p class="section-sub">
-            Hopak starts from a strict personal-first threat model and scales cleanly without surrendering keys, readability, or kernel-grade throughput.
+            Hopak is built backwards from the three biggest headaches of connecting personal and small-team devices across the internet.
           </p>
         </div>
 
-        <div class="feature-grid">
-          <article class="card feature-card">
+        <div class="problem-grid">
+          <!-- Problem 1 -->
+          <article class="card problem-card">
             <div class="feature-meta">
-              <span class="feature-index">01</span>
-              <span class="badge badge-amber">Trust Root</span>
+              <span class="feature-index">PROBLEM 01</span>
+              <span class="badge badge-amber">Control-Plane Trust</span>
             </div>
-            <h3>Zero-Trust Coordinator</h3>
-            <p>
-              <code>hopak-coord</code> runs unprivileged on <code>AF_UNIX</code> sockets only and holds <strong>zero private keys</strong>. Every node verifies the owner-signed <code>Roster</code> and device-signed <code>NodeRecord</code> with strict Ed25519 before protobuf decoding; in-band gossip and peer sync defeat coordinator withholding or equivocation.
+            <h3>Cloud mesh VPNs hold the keys to your network.</h3>
+            <p class="problem-pain">
+              <strong>Without Hopak</strong>
+              Convenient SaaS mesh VPNs rely on a vendor's central server to distribute peer keys and firewall ACLs—and self-hosted alternatives often demand heavy multi-service stacks or AGPL servers.
+            </p>
+            <p class="problem-fix">
+              <strong>With Hopak</strong>
+              You hold a passphrase-sealed <code>authority.key</code>. Every member, device, and default-deny access rule lives in one signed <strong>Roster</strong> verified on every node before decoding. The coordinator holds <strong>zero private keys</strong>.
             </p>
             <ul class="feature-specs">
-              <li>Verify-before-decode bounded codecs</li>
-              <li>Monotonic serial rollback protection</li>
-              <li>Bounded deduplicated SQLite audit log</li>
+              <li>Compromised coordinator or relay cannot add a peer or widen a rule</li>
+              <li>Peer-to-peer gossip propagates revocations in under 1 second</li>
+              <li>100% permissive <code>MIT OR Apache-2.0</code> client and server</li>
             </ul>
           </article>
 
-          <article class="card feature-card">
+          <!-- Problem 2 -->
+          <article class="card problem-card">
             <div class="feature-meta">
-              <span class="feature-index">02</span>
-              <span class="badge badge-violet">Dual Data Plane</span>
+              <span class="feature-index">PROBLEM 02</span>
+              <span class="badge badge-emerald">Operational Simplicity</span>
             </div>
-            <h3>Kernel WireGuard &amp; CNSA 2.0 PQC QUIC</h3>
-            <p>
-              Compile-time Cargo features (<code>backend-kernel</code>, <code>backend-quinn</code>, or both) run Linux in-kernel WireGuard (<code>51821</code>/<code>51820</code>) beside CNSA 2.0 Post-Quantum QUIC (<code>ML-KEM-1024</code> + <code>ML-DSA-87</code>, <code>AES-256-GCM</code>) on dedicated UDP <code>51822</code>/<code>51823</code>.
+            <h3>Raw WireGuard becomes painful past two devices.</h3>
+            <p class="problem-pain">
+              <strong>Without Hopak</strong>
+              Hand-editing <code>wg0.conf</code> files across roaming phones, laptops, NAT routers, and cloud servers turns adding a device, resolving names, or cutting off a lost phone into fragile shell scripts.
+            </p>
+            <p class="problem-fix">
+              <strong>With Hopak</strong>
+              Run one command to create your hub, scan a QR code to connect any phone or laptop (Hopak or stock WireGuard app), invite Linux servers with a 15-minute token, and manage everything from CLI, TUI, or Web UI.
             </p>
             <ul class="feature-specs">
-              <li><code>SelfIssued</code> QUIC SPKI pinning &amp; offline <code>OwnerCa</code> certs</li>
-              <li>RFC 8452 <code>AES-256-GCM-SIV</code> NMR stealth &amp; lock-free RX</li>
-              <li><code>0 B</code> reply to scanners &amp; <code>-53.6%</code> S9 peak heap</li>
+              <li>Automatic NAT traversal: blind kernel relay &rarr; hitless direct P2P</li>
+              <li>Built-in <code>*.mesh.internal</code> DNS &amp; optional phone internet exit</li>
+              <li>Manage via <code>hopak dash</code> TUI, HTTPS Web Console, or mobile app</li>
             </ul>
           </article>
 
-          <article class="card feature-card">
+          <!-- Problem 3 -->
+          <article class="card problem-card">
             <div class="feature-meta">
-              <span class="feature-index">03</span>
-              <span class="badge badge-emerald">Connectivity</span>
+              <span class="feature-index">PROBLEM 03</span>
+              <span class="badge badge-violet">Hostile Internet &amp; PQC</span>
             </div>
-            <h3>Blind Nested Relays &amp; <code>@pinned</code> Upgrades</h3>
-            <p>
-              Relayed pairs run their own end-to-end tunnel nested inside the relay's tunnel — the relay forwards ciphertext in its kernel with zero plaintext access and no relay protocol. Direct upgrades install a brief <code>NETLINK_NETFILTER</code> <code>@pinned</code> filter so in-flight relayed packets cannot pull endpoints back.
+            <h3>Exposed VPN ports face floods, probing, and quantum risk.</h3>
+            <p class="problem-pain">
+              <strong>Without Hopak</strong>
+              Forwarding a UDP port to your home box or VPS attracts constant internet scanners, UDP packet floods that exhaust <code>nf_conntrack</code>, static WireGuard header DPI, and long-term harvest-now/decrypt-later exposure.
+            </p>
+            <p class="problem-fix">
+              <strong>With Hopak</strong>
+              Every outer UDP port is shielded <em>before</em> connection tracking by an adaptive flood firewall, optional <strong>CNSA 2.0 Post-Quantum QUIC</strong> with 0-byte scanner stealth, and curated Threat-IP blocklists.
             </p>
             <ul class="feature-specs">
-              <li>20/20 hitless pinned upgrades under load (S2/S9)</li>
-              <li>In-band UDP probes inside the tunnel (no STUN)</li>
-              <li>10,000-seed deterministic <code>hopak-sim</code> verification</li>
-            </ul>
-          </article>
-
-          <article class="card feature-card">
-            <div class="feature-meta">
-              <span class="feature-index">04</span>
-              <span class="badge badge-blue">Linux + iOS</span>
-            </div>
-            <h3>One Sans-IO Core Across Linux &amp; iPhone</h3>
-            <p>
-              A four-ring Rust workspace of <strong>15 crates</strong> (13 libraries, 2 binaries) shares deterministic sans-IO state machines across Linux <code>hopakd</code>, <code>hopak-sim</code>, and Apple's <code>NetworkExtension</code> (<code>hopak-engine</code> + Miri-verified <code>hopak-ffi</code>). Stock WireGuard iOS spokes connect to <code>hpk-gw0</code> from day one via QR code.
-            </p>
-            <ul class="feature-specs">
-              <li><code>#![forbid(unsafe_code)]</code> across inner crates</li>
-              <li>2.5 MiB idle / ~213 KiB/node inside 50 MiB iOS limit</li>
-              <li>Built &amp; signed for iOS from Linux via patched xtool</li>
+              <li>52+ Mpps pre-crypto flood drop; 96–100% goodput under live attack</li>
+              <li><code>ML-KEM-1024</code> + <code>ML-DSA-87</code> at 2.82–2.90 Gbps; <code>0 B</code> reply to scanners</li>
+              <li>Home Edge Shield Threat-IP feeds with zero-lockout LAN subtraction</li>
             </ul>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- BENCHMARKS -->
+    <!-- SECTION 2: FOR WHOM & WHY USE HOPAK -->
+    <section class="section section-alt" id="for-whom">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Who Hopak Is For &amp; Why</span>
+          <h2>Built for self-hosters, sovereign engineers, and hostile-network operators.</h2>
+          <p class="section-sub">
+            Start with one Linux box at home and your phone today; add cloud relays, servers, and declarative port policies whenever you grow.
+          </p>
+        </div>
+
+        <div class="audience-grid">
+          <article class="card audience-card">
+            <span class="badge badge-amber">Home Lab &amp; Personal Cloud</span>
+            <h3>Reach home from anywhere—privately</h3>
+            <p>
+              Run Hopak on an always-on Linux mini-PC, laptop, or Raspberry Pi/ARM64 box at home. Scan a QR code on your iPhone or Android device to SSH in, reach private web apps, and optionally route café Wi-Fi traffic through your home connection—with zero monthly accounts.
+            </p>
+          </article>
+
+          <article class="card audience-card">
+            <span class="badge badge-blue">Sovereign Linux &amp; Rust Engineers</span>
+            <h3>Mesh convenience without SaaS lock-in</h3>
+            <p>
+              Link Linux workstations and cloud servers across NATs with a single lightweight Rust installation. Test firewall policies with built-in <code>[[test]]</code> assertions before signing, audit every change, and never worry about AGPL server licensing or third-party outages.
+            </p>
+          </article>
+
+          <article class="card audience-card">
+            <span class="badge badge-violet">Hostile-Network &amp; PQC Adopters</span>
+            <h3>Harden exposed UDP endpoints</h3>
+            <p>
+              Run kernel WireGuard alongside full CNSA 2.0 post-quantum QUIC (<code>ML-KEM-1024</code> + <code>ML-DSA-87</code>) wrapped in an <code>AES-256-GCM-SIV</code> stealth envelope that sends zero bytes to unauthorized scanners and sheds multi-million-pps floods automatically.
+            </p>
+          </article>
+        </div>
+
+        <div class="compare-wrap">
+          <table class="compare-table">
+            <caption class="visually-hidden">Comparison of Hopak, Cloud SaaS Mesh VPNs, and Manual WireGuard Scripts</caption>
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col" class="col-hopak">Hopak</th>
+                <th scope="col">Cloud SaaS Mesh VPNs</th>
+                <th scope="col">Manual <code>wg-quick</code></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Who controls peers &amp; firewall policy?</th>
+                <td class="col-hopak">Only your passphrase-sealed <code>authority.key</code> (keyless coordinator)</td>
+                <td>Vendor's cloud control plane distributes ACLs &amp; maps</td>
+                <td>You, by editing static files on every host</td>
+              </tr>
+              <tr>
+                <th scope="row">Phone &amp; laptop setup</th>
+                <td class="col-hopak">1 command &rarr; scan QR in Hopak or stock WireGuard app (auto-expiring &amp; renewable)</td>
+                <td>OAuth / SSO account sign-in in vendor app</td>
+                <td>Manual keygen, PSK copy, and config editing</td>
+              </tr>
+              <tr>
+                <th scope="row">NAT traversal &amp; relays</th>
+                <td class="col-hopak">Automatic direct P2P upgrade + zero-knowledge nested kernel relay</td>
+                <td>Automatic via vendor-operated relays</td>
+                <td>Manual port forwards &amp; static endpoints only</td>
+              </tr>
+              <tr>
+                <th scope="row">Post-quantum &amp; active-probe stealth</th>
+                <td class="col-hopak">Full <code>ML-KEM-1024</code> + <code>ML-DSA-87</code> QUIC + <code>0 B</code> scanner reply</td>
+                <td>Classical framing (some offer hybrid PSK only)</td>
+                <td>Classical X25519 WireGuard header</td>
+              </tr>
+              <tr>
+                <th scope="row">Port flood &amp; Threat-IP defense</th>
+                <td class="col-hopak">Built-in pre-conntrack UDP flood shield + zero-lockout Threat-IP feeds</td>
+                <td>External firewall required</td>
+                <td>External firewall required</td>
+              </tr>
+              <tr>
+                <th scope="row">License &amp; external dependencies</th>
+                <td class="col-hopak"><code>MIT OR Apache-2.0</code> (client &amp; server), zero cloud accounts</td>
+                <td>Proprietary SaaS or AGPLv3 management stack</td>
+                <td>Open source, DIY scripts</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="scope-note">
+          <strong>Current Alpha Scope (<code>v0.3.0</code>):</strong> Hopak runs on Linux (<code>amd64</code>/<code>arm64</code> APT packages or source), connects any phone/laptop on day one via the stock WireGuard app, and includes native iOS &amp; Android apps, the <code>hopak dash</code> TUI, and the <code>hopak-web</code> HTTPS console. Hopak currently requires UDP reachability (no TCP/443 fallback carrier yet) and has completed an internal 56-finding security review + 19 fuzz targets, but has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
+        </p>
+      </div>
+    </section>
+
+    <!-- SECTION 3: HOW TO CREATE & USE YOUR NETWORK -->
+    <section class="section" id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">How to Use Hopak</span>
+          <h2>Create your private network in 3 steps.</h2>
+          <p class="section-sub">
+            Start with one Linux computer as your hub and connect your phone in minutes. Examples use RFC 5737 documentation addresses (<code>192.0.2.0/24</code>) and example domains.
+          </p>
+        </div>
+
+        <div class="steps-strip">
+          <div class="step-card">
+            <span class="step-num">Step 1 · Hub</span>
+            <h3>Install &amp; initialize your hub</h3>
+            <p>Install <code>hopak</code> on an always-on Linux box, run <code>hopak admin init</code> to seal your root key, and verify firewall rules with <code>hopak doctor</code>.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">Step 2 · Phone / Laptop</span>
+            <h3>Add a device &amp; scan the QR code</h3>
+            <p>Run <code>hopak admin device add my-phone</code> and scan the QR code in the Hopak app or stock WireGuard app. Forward UDP <code>51820</code> on your router for cellular access.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">Step 3 · Grow &amp; Manage</span>
+            <h3>Link servers or open the dashboard</h3>
+            <p>Invite additional Linux servers with <code>hopak admin invite</code> + <code>hopak join</code>, or manage everything visually in <code>hopak dash</code> or the HTTPS Web Console.</p>
+          </div>
+        </div>
+
+        <div class="terminal-shell">
+          <div class="terminal-topbar">
+            <div class="terminal-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+
+            <div class="terminal-tabs" role="tablist" aria-label="Setup steps">
+              <button type="button" class="term-tab is-active" role="tab" aria-selected="true" id="tab-install" data-tab="install">1. Install Hub</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-init" data-tab="init">2. Create Mesh &amp; Phone QR</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-join" data-tab="join">3. Join 2nd Linux Node</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-dash" data-tab="dash">4. TUI Dash &amp; Web UI</button>
+              <button type="button" class="term-tab" role="tab" aria-selected="false" id="tab-feeds" data-tab="feeds">5. Edge Shield &amp; PQC</button>
+            </div>
+
+            <button type="button" class="copy-btn" id="copy-snippet" aria-label="Copy current commands">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>Copy</span>
+            </button>
+          </div>
+
+          <div class="terminal-body">
+            <!-- TAB 1: Install Hub -->
+            <div class="term-panel is-active" role="tabpanel" id="panel-install" aria-labelledby="tab-install" data-panel="install">
+<pre><code><span class="c-comment"># Option A: Ubuntu 24.04 / 26.04 signed APT repository (amd64 &amp; arm64)</span>
+<span class="c-prompt">$</span> sudo install -d -m 0755 /usr/share/keyrings
+<span class="c-prompt">$</span> curl -fsSL https://digitwolf.github.io/hopak/apt/hopak-archive-keyring.gpg \
+    | sudo tee /usr/share/keyrings/hopak-archive-keyring.gpg &gt;/dev/null
+<span class="c-prompt">$</span> curl -fsSL https://digitwolf.github.io/hopak/apt/hopak.sources \
+    | sudo tee /etc/apt/sources.list.d/hopak.sources &gt;/dev/null
+<span class="c-prompt">$</span> sudo apt-get update &amp;&amp; sudo apt-get install -y hopak
+<span class="c-prompt">$</span> sudo systemctl enable --now hopakd.service hopak-coord.service
+
+<span class="c-comment"># Option B: Any Linux distro from source (requires Rust 1.95+, protoc, nftables)</span>
+<span class="c-prompt">$</span> cargo build --release --locked -p hopakd -p hopak -p hopak-coord --bins
+<span class="c-prompt">$</span> sudo install -m 0755 target/release/{hopakd,hopak,hopak-coord} /usr/bin/</code></pre>
+            </div>
+
+            <!-- TAB 2: Create Mesh & Add Phone QR -->
+            <div class="term-panel" role="tabpanel" id="panel-init" aria-labelledby="tab-init" data-panel="init" hidden>
+<pre><code><span class="c-comment"># 1. Create your mesh: seals /var/lib/hopak-admin/authority.key under your passphrase</span>
+<span class="c-prompt">$</span> sudo hopak admin init --name hub --endpoint hub.example.net
+
+<span class="c-comment"># 2. Check firewall, forwarding &amp; DNS, and apply UFW / NetworkManager rules if needed</span>
+<span class="c-prompt">$</span> sudo hopak doctor
+<span class="c-prompt">$</span> sudo hopak setup --ufw --nm
+
+<span class="c-comment"># 3. Add your phone or laptop &amp; scan the one-time QR code (optional --lan-endpoint for home Wi-Fi)</span>
+<span class="c-prompt">$</span> sudo hopak admin device add my-phone --lan-endpoint 192.0.2.10
+
+<span class="c-comment"># 4. Inspect live network status</span>
+<span class="c-prompt">$</span> sudo hopak status</code></pre>
+            </div>
+
+            <!-- TAB 3: Join a 2nd Linux Node -->
+            <div class="term-panel" role="tabpanel" id="panel-join" aria-labelledby="tab-join" data-panel="join" hidden>
+<pre><code><span class="c-comment"># 1. On your hub: create a short-lived (15m) join token for the new Linux machine</span>
+<span class="c-prompt">$</span> sudo hopak admin invite box2 --tag server
+
+<span class="c-comment"># 2. On box2: run join, paste the hpk1... token at the prompt, and read the 26-char fingerprint</span>
+<span class="c-prompt">$</span> sudo hopak join
+
+<span class="c-comment"># 3. Back on your hub: compare the 26-char fingerprint and admit box2 into the signed roster</span>
+<span class="c-prompt">$</span> sudo hopak admin confirm box2</code></pre>
+            </div>
+
+            <!-- TAB 4: hopak dash & Web Console -->
+            <div class="term-panel" role="tabpanel" id="panel-dash" aria-labelledby="tab-dash" data-panel="dash" hidden>
+<pre><code><span class="c-comment"># Option A: Interactive terminal dashboard (refreshes every 2s; press Space for all actions)</span>
+<span class="c-prompt">$</span> sudo hopak dash
+
+<span class="c-comment"># Option B: Router-style HTTPS Web Console + mobile mTLS admin API</span>
+<span class="c-prompt">$</span> sudo hopak web init --admin-user admin
+<span class="c-prompt">$</span> sudo hopak web serve --listen-mesh</code></pre>
+              <div class="dash-preview" aria-label="Preview of hopak dash terminal interface">
+                <div class="dash-top">
+                  <span class="dash-brand">HOPAK DASH</span>
+                  <span>roster <strong>#14</strong> · signed</span>
+                  <span>backend <strong>quinn (CNSA 2.0)</strong> + <strong>hpk-gw0 (WG)</strong></span>
+                  <span class="dash-ok">● doctor: all checks pass</span>
+                </div>
+                <div class="dash-cols">
+                  <div>
+                    <div class="dash-section-title">MEMBERS (mesh · hpk0)</div>
+                    <div class="dash-row"><span class="dash-hub">● hub</span><span>100.64.0.1</span><span>coord · relay · gw</span><span class="dash-dim">this computer</span></div>
+                    <div class="dash-row"><span class="dash-ok">● box2</span><span>100.64.0.2</span><span>direct @pinned</span><span>TX 1.4 GiB · RX 842 MiB</span></div>
+                    <div class="dash-row"><span class="dash-ok">● relay-1</span><span>100.64.0.3</span><span>static · blind</span><span>TX 412 MiB · RX 410 MiB</span></div>
+                  </div>
+                  <div>
+                    <div class="dash-section-title">DEVICES (phones &amp; laptops · hpk-gw0)</div>
+                    <div class="dash-row"><span class="dash-ok">● my-phone</span><span>100.64.0.128</span><span>expires 174d</span><span>hs 12s ago</span></div>
+                    <div class="dash-row"><span class="dash-warn">● tablet</span><span>100.64.0.129</span><span>expires 14d</span><span class="dash-warn">tip: [r] renew</span></div>
+                  </div>
+                </div>
+                <div class="dash-keys">
+                  <span><kbd>space</kbd> actions</span>
+                  <span><kbd>a</kbd> add device</span>
+                  <span><kbd>i</kbd> invite node</span>
+                  <span><kbd>n</kbd> internet exit</span>
+                  <span><kbd>6</kbd> mesh graph</span>
+                  <span><kbd>?</kbd> help</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 5: Edge Shield & PQC QUIC -->
+            <div class="term-panel" role="tabpanel" id="panel-feeds" aria-labelledby="tab-feeds" data-panel="feeds" hidden>
+<pre><code><span class="c-comment"># Enable Tier 1 Threat-IP CIDR blocklists (Spamhaus DROP/DROPv6 + Feodo C2) with zero-lockout LAN subtraction</span>
+<span class="c-prompt">$</span> sudo hopak edge feeds enable tier1
+<span class="c-prompt">$</span> sudo hopak edge feeds update
+<span class="c-prompt">$</span> sudo systemctl enable --now hopak-edge-feeds.timer
+
+<span class="c-comment"># Optional: run CNSA 2.0 Post-Quantum QUIC (ML-KEM-1024 + ML-DSA-87) on UDP 51822</span>
+<span class="c-prompt">$</span> sudo hopakd --backend quinn --protocols both --quic-port 51822 \
+    --cert-mode self-issued --quic-kem mlkem1024 --quic-sig mldsa87</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: BENCHMARKS & DEFENSE METRICS -->
     <section class="section section-alt" id="benchmarks">
       <div class="container">
         <div class="section-head">
@@ -370,7 +622,6 @@
         </div>
 
         <div class="bench-grid">
-          <!-- Panel A: Spike S7 Loopback -->
           <div class="card bench-panel">
             <div class="bench-panel-head">
               <div>
@@ -385,7 +636,6 @@
             </div>
 
             <div class="bar-list" id="s7-bars">
-              <!-- Populated / updated cleanly by app.js; initial semantic HTML for no-JS fallback -->
               <div class="bar-row">
                 <div class="bar-meta">
                   <span class="bar-name">WireGuard <small>GotaTun · X25519 + ChaCha20</small></span>
@@ -424,7 +674,6 @@
             </div>
           </div>
 
-          <!-- Panel B: Docker TUN Lab & Wire Profile -->
           <div class="card bench-panel">
             <div class="bench-panel-head">
               <div>
@@ -479,7 +728,6 @@
           </div>
         </div>
 
-        <!-- Adaptive UDP Port Defense Firewall Highlight -->
         <div class="card bench-panel defense-callout" id="udp-defense">
           <div class="defense-callout-head">
             <div>
@@ -488,7 +736,7 @@
                 <span class="badge badge-emerald">All 4 Layers Verified · 83/83</span>
               </div>
               <p class="bench-sub">
-                Pre-conntrack <code>raw_prerouting</code>/<code>raw_output</code> filtering, two-tier CGNAT-safe peer immunity, per-port Flood Mode, pre-crypto <code>FastDropCache</code>, and iOS <code>ShedMemory</code> across UDP <code>51820–51823</code>.
+                Pre-conntrack <code>raw_prerouting</code>/<code>raw_output</code> filtering, two-tier CGNAT-safe peer immunity, per-port Flood Mode, pre-crypto <code>FastDropCache</code>, and mobile <code>ShedMemory</code> across UDP <code>51820–51823</code>.
               </p>
             </div>
             <a class="btn btn-primary btn-sm" href="./defense-report.html">
@@ -513,13 +761,12 @@
               <span class="wire-fact-v">338.8k ops/s <small>22.8&times; faster · armed @ #128 · 4,096 cap</small></span>
             </div>
             <div class="wire-fact">
-              <span class="wire-fact-k">iOS Mobile Heap Budget</span>
+              <span class="wire-fact-k">Mobile Heap Budget</span>
               <span class="wire-fact-v">39.22 KiB <small>peak &rarr; 24.42 KiB shed (&lt; 128 KiB)</small></span>
             </div>
           </div>
         </div>
 
-        <!-- Home Edge Shield Curated Threat-IP CIDR Blocklists Highlight -->
         <div class="card bench-panel defense-callout" id="threat-feeds">
           <div class="defense-callout-head">
             <div>
@@ -528,7 +775,7 @@
                 <span class="badge badge-amber">Zero-Lockout Kernel Interval Sets</span>
               </div>
               <p class="bench-sub">
-                Static coalesced <code>nftables</code> <code>flags interval</code> sets (<code>@edge_threat_cidr_v4</code> / <code>@edge_threat_cidr_v6</code> in <code>table inet hopak-edge</code>, capped at 65,536 CIDRs/set, rejecting <code>&lt; /8</code> v4 &amp; <code>&lt; /19</code> v6) with silent WAN drop (<code>edge_log_wan_drop</code>), LAN outbound blocking honoring <code>@edge_bypass_v4</code>, and <code>EdgeMode::Monitor</code> dry-run support.
+                Static coalesced <code>nftables</code> <code>flags interval</code> sets (<code>@edge_threat_cidr_v4</code> / <code>@edge_threat_cidr_v6</code> in <code>table inet hopak-edge</code>, capped at 65,536 CIDRs/set) with silent WAN drop, LAN outbound blocking, and guaranteed subtraction of private/mesh/peer prefixes.
               </p>
             </div>
             <a class="btn btn-secondary btn-sm" href="https://github.com/digitwolf/hopak/blob/master/designs/home-edge-shield.md" target="_blank" rel="noopener noreferrer">
@@ -561,35 +808,34 @@
       </div>
     </section>
 
-    <!-- FOUR-RING ARCHITECTURE -->
+    <!-- SECTION 5: FOUR-RING ARCHITECTURE -->
     <section class="section" id="architecture">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">Four-Ring Crate Boundary</span>
-          <h2>Strict inward dependencies, enforced in CI.</h2>
+          <span class="section-kicker">How It's Built · Four-Ring Crate Boundary</span>
+          <h2>Strict inward dependencies across 16 Rust crates.</h2>
           <p class="section-sub">
-            <code>check-layers.py</code> forbids outward dependencies across all 15 workspace crates (13 libraries, 2 binaries). Rings 0 and 1 are pure sans-IO: no runtime, clock, socket, file, thread, or OS randomness. Hover or select a ring to inspect its crates.
+            <code>check-layers.py</code> forbids outward dependencies across all 16 workspace crates (14 libraries, 2 binaries). Rings 0 and 1 are pure sans-IO: no runtime, clock, socket, file, thread, or OS randomness—so Linux, iOS, Android, and the 10,000-seed simulator run the exact same core logic.
           </p>
         </div>
 
         <div class="arch-layout">
-          <!-- Interactive Concentric Ring Selector -->
           <div class="arch-diagram-card">
             <div class="rings-stack" role="tablist" aria-label="Hopak four-ring architecture" aria-orientation="vertical">
-              <button type="button" class="ring-layer ring-3" id="ring-tab-3" role="tab" aria-selected="false" aria-controls="arch-inspector" data-ring="3">
+              <button type="button" class="ring-layer ring-3" id="ring-tab-3" role="tab" aria-selected="false" data-ring="3">
                 <div class="ring-header">
                   <span class="ring-num">Ring 3</span>
                   <span class="ring-title">Composition &amp; Binaries</span>
-                  <span class="ring-count">7 crates</span>
+                  <span class="ring-count">8 crates</span>
                 </div>
                 <div class="ring-pills">
-                  <span>hopak-coord</span><span>hopak-ffi</span><span>hopak-sim</span><span>hopak-update</span><span>hopak-web</span><span>hopakd</span><span>hopak</span>
+                  <span>hopak-coord</span><span>hopak-ffi</span><span>hopak-sim</span><span>hopak-update</span><span>hopak-web</span><span>hopak-mcp</span><span>hopakd</span><span>hopak</span>
                 </div>
               </button>
 
               <div class="ring-arrow" aria-hidden="true">↓ depends strictly inward</div>
 
-              <button type="button" class="ring-layer ring-2" id="ring-tab-2" role="tab" aria-selected="false" aria-controls="arch-inspector" data-ring="2">
+              <button type="button" class="ring-layer ring-2" id="ring-tab-2" role="tab" aria-selected="false" data-ring="2">
                 <div class="ring-header">
                   <span class="ring-num">Ring 2</span>
                   <span class="ring-title">Platform &amp; Transport Adapters</span>
@@ -602,7 +848,7 @@
 
               <div class="ring-arrow" aria-hidden="true">↓ implements <code>WgBackend</code> port</div>
 
-              <button type="button" class="ring-layer ring-1" id="ring-tab-1" role="tab" aria-selected="false" aria-controls="arch-inspector" data-ring="1">
+              <button type="button" class="ring-layer ring-1" id="ring-tab-1" role="tab" aria-selected="false" data-ring="1">
                 <div class="ring-header">
                   <span class="ring-num">Ring 1</span>
                   <span class="ring-title">Sans-IO Core</span>
@@ -615,7 +861,7 @@
 
               <div class="ring-arrow" aria-hidden="true">↓ verifies before decoding</div>
 
-              <button type="button" class="ring-layer ring-0 is-active" id="ring-tab-0" role="tab" aria-selected="true" aria-controls="arch-inspector" data-ring="0">
+              <button type="button" class="ring-layer ring-0 is-active" id="ring-tab-0" role="tab" aria-selected="true" data-ring="0">
                 <div class="ring-header">
                   <span class="ring-num">Ring 0</span>
                   <span class="ring-title">Pure Kernel</span>
@@ -629,13 +875,11 @@
 
             <div class="ring-footer-bar">
               <span>Enforced by <code>check-layers.py</code> &amp; per-crate <code>clippy.toml</code></span>
-              <button type="button" class="link-btn" id="ring-show-all" data-ring="all" aria-pressed="false">Show all 15 crates</button>
+              <button type="button" class="link-btn" id="ring-show-all" data-ring="all" aria-pressed="false">Show all 16 crates</button>
             </div>
           </div>
 
-          <!-- Ring Inspector Panel -->
           <div class="card arch-inspector" id="arch-inspector" role="tabpanel" aria-labelledby="ring-tab-0" aria-live="polite">
-            <!-- Dynamically updated by app.js; initial static content for Ring 0 -->
             <div class="inspector-head">
               <span class="badge badge-amber">Ring 0 · Pure Kernel</span>
               <span class="inspector-rule">Sans-IO · <code>#![forbid(unsafe_code)]</code></span>
@@ -663,151 +907,8 @@
       </div>
     </section>
 
-    <!-- QUICK START -->
-    <section class="section section-alt" id="quickstart">
-      <div class="container">
-        <div class="section-head">
-          <span class="section-kicker">Quick Start</span>
-          <h2>From source to a signed mesh in minutes.</h2>
-          <p class="section-sub">
-            Examples use RFC 5737 documentation addresses (<code>192.0.2.0/24</code>) and RFC 2606 example domains. Requires Rust <code>1.95+</code>, <code>protoc</code>, and <code>nftables</code>.
-          </p>
-        </div>
-
-        <div class="terminal-shell">
-          <div class="terminal-topbar">
-            <div class="terminal-dots" aria-hidden="true">
-              <span></span><span></span><span></span>
-            </div>
-
-            <div class="terminal-tabs" role="tablist" aria-label="Quick Start steps">
-              <button type="button" class="term-tab is-active" role="tab" aria-selected="true" aria-controls="panel-install" id="tab-install" data-tab="install">1. Build &amp; Hub</button>
-              <button type="button" class="term-tab" role="tab" aria-selected="false" aria-controls="panel-init" id="tab-init" data-tab="init">2. Init &amp; QR</button>
-              <button type="button" class="term-tab" role="tab" aria-selected="false" aria-controls="panel-pqc" id="tab-pqc" data-tab="pqc">3. CNSA 2.0 QUIC</button>
-              <button type="button" class="term-tab" role="tab" aria-selected="false" aria-controls="panel-dash" id="tab-dash" data-tab="dash">4. hopak dash</button>
-              <button type="button" class="term-tab" role="tab" aria-selected="false" aria-controls="panel-feeds" id="tab-feeds" data-tab="feeds">5. Edge Feeds</button>
-            </div>
-
-            <button type="button" class="copy-btn" id="copy-snippet" aria-label="Copy current commands">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-              </svg>
-              <span>Copy</span>
-            </button>
-          </div>
-
-          <div class="terminal-body">
-            <!-- TAB 1: Build & Install Hub -->
-            <div class="term-panel is-active" role="tabpanel" id="panel-install" aria-labelledby="tab-install" data-panel="install">
-<pre><code><span class="c-comment"># Build release binaries (both kernel WireGuard + PQC QUIC backends enabled by default)</span>
-<span class="c-prompt">$</span> cargo build --release --locked -p hopakd -p hopak -p hopak-coord --bins
-
-<span class="c-comment"># Install binaries and hardened systemd units</span>
-<span class="c-prompt">$</span> sudo install -m 0755 target/release/hopakd target/release/hopak target/release/hopak-coord /usr/bin/
-<span class="c-prompt">$</span> sudo install -m 0644 bin/hopakd/systemd/hopakd.service \
-    crates/hopak-coord/systemd/hopak-coord.service /etc/systemd/system/
-
-<span class="c-comment"># Provision unprivileged coordinator user and admin group</span>
-<span class="c-prompt">$</span> printf 'u hopak-coord - "hopak coordinator" -\ng hopak-admin -\n' | sudo tee /etc/sysusers.d/hopak.conf
-<span class="c-prompt">$</span> sudo systemd-sysusers
-<span class="c-prompt">$</span> sudo systemctl daemon-reload
-<span class="c-prompt">$</span> sudo systemctl enable --now hopakd.service hopak-coord.service</code></pre>
-            </div>
-
-            <!-- TAB 2: Init Mesh & Add Device QR -->
-            <div class="term-panel" role="tabpanel" id="panel-init" aria-labelledby="tab-init" data-panel="init" hidden>
-<pre><code><span class="c-comment"># Initialize the mesh authority key (Argon2id sealed) and sign Roster #1</span>
-<span class="c-prompt">$</span> sudo hopak admin init --name hub --endpoint hub.example.net
-
-<span class="c-comment"># Verify nftables, forwarding, IPv6, and optionally configure UFW / NetworkManager</span>
-<span class="c-prompt">$</span> sudo hopak doctor
-<span class="c-prompt">$</span> sudo hopak setup --ufw --nm
-
-<span class="c-comment"># Add a phone spoke and print a one-time WireGuard QR code (RFC 5737 LAN example)</span>
-<span class="c-prompt">$</span> sudo hopak admin device add my-phone --lan-endpoint 192.0.2.10
-
-<span class="c-comment"># Inspect live roster, peers, paths, and witness freshness</span>
-<span class="c-prompt">$</span> sudo hopak status</code></pre>
-            </div>
-
-            <!-- TAB 3: CNSA 2.0 PQC QUIC -->
-            <div class="term-panel" role="tabpanel" id="panel-pqc" aria-labelledby="tab-pqc" data-panel="pqc" hidden>
-<pre><code><span class="c-comment"># Mode A: Roster-anchored SelfIssued CNSA 2.0 PQC QUIC (ML-KEM-1024 + ML-DSA-87) on UDP 51822</span>
-<span class="c-prompt">$</span> sudo hopakd --backend quinn --protocols both --quic-port 51822 \
-    --cert-mode self-issued --quic-kem mlkem1024 --quic-sig mldsa87
-
-<span class="c-comment"># Mode B: Offline Owner Root CA (ML-DSA-87 X.509 v3 chain + live Roster enforcement)</span>
-<span class="c-prompt">$</span> sudo hopak admin quic-ca init --ca-seed /var/lib/hopak-admin/ca.seed \
-    --ca-cert /var/lib/hopak-admin/ca.der --sig mldsa87
-<span class="c-prompt">$</span> sudo hopak admin quic-ca issue --ca-seed /var/lib/hopak-admin/ca.seed \
-    --state-dir /var/lib/hopak --out /var/lib/hopak/node.der --sig mldsa87
-<span class="c-prompt">$</span> sudo hopakd --backend quinn --cert-mode owner-ca \
-    --owner-ca-cert /var/lib/hopak-admin/ca.der --participant-cert /var/lib/hopak/node.der
-
-<span class="c-comment"># Optional: compile a QUIC-only binary without kernel WireGuard netlink code</span>
-<span class="c-prompt">$</span> cargo build --release --locked -p hopakd --no-default-features --features backend-quinn</code></pre>
-            </div>
-
-            <!-- TAB 4: hopak dash -->
-            <div class="term-panel" role="tabpanel" id="panel-dash" aria-labelledby="tab-dash" data-panel="dash" hidden>
-<pre><code><span class="c-comment"># Launch the Tokyo Night terminal dashboard (refreshes every 2s)</span>
-<span class="c-prompt">$</span> sudo hopak dash</code></pre>
-              <div class="dash-preview" aria-label="Preview of hopak dash terminal interface">
-                <div class="dash-top">
-                  <span class="dash-brand">HOPAK DASH</span>
-                  <span>roster <strong>#14</strong> · signed</span>
-                  <span>backend <strong>quinn (CNSA 2.0)</strong> + <strong>hpk-gw0 (WG)</strong></span>
-                  <span class="dash-ok">● doctor: all checks pass</span>
-                </div>
-                <div class="dash-cols">
-                  <div>
-                    <div class="dash-section-title">MEMBERS (hpk0 · UDP 51822)</div>
-                    <div class="dash-row"><span class="dash-hub">● hub</span><span>100.64.0.1</span><span>coord · relay · gw</span><span class="dash-dim">local</span></div>
-                    <div class="dash-row"><span class="dash-ok">● box2</span><span>100.64.0.2</span><span>direct @pinned</span><span>TX 1.4 GiB · RX 842 MiB</span></div>
-                    <div class="dash-row"><span class="dash-ok">● relay-1</span><span>100.64.0.3</span><span>static · blind</span><span>TX 412 MiB · RX 410 MiB</span></div>
-                  </div>
-                  <div>
-                    <div class="dash-section-title">DEVICES (hpk-gw0 · UDP 51820)</div>
-                    <div class="dash-row"><span class="dash-ok">● my-phone</span><span>100.64.0.128</span><span>expires 174d</span><span>hs 12s ago</span></div>
-                    <div class="dash-row"><span class="dash-warn">● tablet</span><span>100.64.0.129</span><span>expires 14d</span><span class="dash-warn">tip: [r] renew</span></div>
-                  </div>
-                </div>
-                <div class="dash-keys">
-                  <span><kbd>space</kbd> actions</span>
-                  <span><kbd>a</kbd> add device</span>
-                  <span><kbd>i</kbd> invite</span>
-                  <span><kbd>n</kbd> exit node</span>
-                  <span><kbd>5</kbd> performance</span>
-                  <span><kbd>6</kbd> mesh graph</span>
-                  <span><kbd>?</kbd> help</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- TAB 5: Home Edge Shield Threat-IP Feeds -->
-            <div class="term-panel" role="tabpanel" id="panel-feeds" aria-labelledby="tab-feeds" data-panel="feeds" hidden>
-<pre><code><span class="c-comment"># Inspect built-in Tier 1 (default-safe) and Tier 2 (opt-in) Threat-IP presets</span>
-<span class="c-prompt">$</span> sudo hopak edge feeds list
-
-<span class="c-comment"># Enable Tier 1 defaults (Spamhaus DROP/DROPv6 + Abuse.ch Feodo C2); optional Tier 2: firehol-l1, et-compromised, cins-army</span>
-<span class="c-prompt">$</span> sudo hopak edge feeds enable tier1
-
-<span class="c-comment"># Privilege-separated TLS 1.3 fetch (per-preset host allowlist, ETag/304), atomic O_NOFOLLOW swap + hopakd reload</span>
-<span class="c-prompt">$</span> sudo hopak edge feeds update
-<span class="c-prompt">$</span> sudo hopak edge feeds status
-
-<span class="c-comment"># Enable hardened 6h + 15m jitter systemd timer (hopakd stays strictly sans-HTTP)</span>
-<span class="c-prompt">$</span> sudo install -m 0644 bin/hopak/systemd/hopak-edge-feeds.{service,timer} /etc/systemd/system/
-<span class="c-prompt">$</span> sudo systemctl daemon-reload &amp;&amp; sudo systemctl enable --now hopak-edge-feeds.timer</code></pre>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- SECURITY & ENGINEERING RIGOR -->
-    <section class="section" id="security">
+    <!-- SECTION 6: SECURITY & ENGINEERING RIGOR -->
+    <section class="section section-alt" id="security">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Security &amp; Engineering Rigor</span>
@@ -834,7 +935,7 @@
             </div>
             <h3>Memory Hygiene &amp; <code>PR_SET_DUMPABLE=0</code></h3>
             <p>
-              <code>hopakd</code> disables core dumps at startup. Private keys, spoke PSKs, kernel netlink dumps, and local socket frames wipe on drop via <code>zeroize</code> and redact <code>Debug</code> output to short fingerprints.
+              <code>hopakd</code> disables core dumps at startup. Private keys, device PSKs, kernel netlink dumps, and local socket frames wipe on drop via <code>zeroize</code> and redact <code>Debug</code> output to short fingerprints.
             </p>
           </article>
 
@@ -844,7 +945,7 @@
             </div>
             <h3>Miri Tree Borrows &amp; Strict Provenance</h3>
             <p>
-              Inner crates enforce <code>#![forbid(unsafe_code)]</code>. Every <code>unsafe</code> boundary in <code>hopak-ffi</code> (hand-written C ABI for iOS) and <code>hopak-host</code> passes <code>cargo +nightly miri</code> under <code>-Zmiri-tree-borrows -Zmiri-strict-provenance</code>.
+              Inner crates enforce <code>#![forbid(unsafe_code)]</code>. Every <code>unsafe</code> boundary in <code>hopak-ffi</code> (hand-written C ABI for mobile) and <code>hopak-host</code> passes <code>cargo +nightly miri</code> under <code>-Zmiri-tree-borrows -Zmiri-strict-provenance</code>.
             </p>
           </article>
 
@@ -854,7 +955,7 @@
             </div>
             <h3>Non-Destructive <code>nftables</code>, UDP Defense &amp; Threat-IP Feeds</h3>
             <p>
-              <code>table inet hopak</code> enforces compiled roster policy and pre-conntrack adaptive UDP port defense (<a href="./defense-report.html">report</a>) without wiping live <code>@pinned</code> or <code>@udp_ban_*</code> sets; <code>table inet hopak-edge</code> loads curated Threat-IP CIDR interval sets (<code>@edge_threat_cidr_v4</code>/<code>v6</code>) with exact zero-lockout prefix subtraction and privilege-separated TLS 1.3 refresh.
+              <code>table inet hopak</code> enforces compiled roster policy and pre-conntrack adaptive UDP port defense (<a href="./defense-report.html">report</a>) without wiping live <code>@pinned</code> or <code>@udp_ban_*</code> sets; <code>table inet hopak-edge</code> loads curated Threat-IP CIDR interval sets with exact zero-lockout subtraction.
             </p>
           </article>
 
@@ -874,15 +975,15 @@
             </div>
             <h3>56-Finding Security Review &amp; Continuous Verification</h3>
             <p>
-              Principal security review (<a href="https://github.com/digitwolf/hopak/blob/master/review/README.md" target="_blank" rel="noopener noreferrer">56 findings remediated</a>: 9 Critical, 22 High, 19 Medium, 6 Low) and post-security optimization (<a href="./perf-report.html">perf report</a>: <code>-53.6%</code> S9 heap, <code>22.8&times;</code> faster <code>UdpDefense</code>), <code>gate.sh --workspace --msrv --miri</code> (16/16), 19 libFuzzer targets (~14.95M execs, 0 crashes), <code>netns-test.sh</code> (43/43), and Docker labs (<code>defense.sh</code> 19/19).
+              Principal security review (<a href="https://github.com/digitwolf/hopak/blob/master/review/README.md" target="_blank" rel="noopener noreferrer">56 findings remediated</a>: 9 Critical, 22 High, 19 Medium, 6 Low) and post-security optimization (<a href="./perf-report.html">perf report</a>), <code>gate.sh --workspace --msrv --miri</code>, 19 libFuzzer targets (~14.95M execs, 0 crashes), <code>netns-test.sh</code> (43/43), and Docker labs (<code>defense.sh</code> 19/19).
             </p>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- ROADMAP & STATUS -->
-    <section class="section section-alt" id="roadmap">
+    <!-- SECTION 7: ROADMAP & STATUS -->
+    <section class="section" id="roadmap">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Project Status · Snapshot 2026-12-06</span>
@@ -893,7 +994,6 @@
         </div>
 
         <div class="roadmap-grid">
-          <!-- Milestones M0–M5 -->
           <div class="card roadmap-col">
             <div class="roadmap-col-head">
               <h3>Milestones (M0–M5)</h3>
@@ -939,7 +1039,7 @@
                   <strong>iPhone as full mesh member (R1)</strong>
                   <span class="status-pill status-progress">In Progress</span>
                 </div>
-                <p>Spoke mode runs on iPhone (GotaTun + optional PQC QUIC); <code>hopak-engine</code> &amp; Miri-clean <code>hopak-ffi</code> built. Open: on-phone S6 soak &amp; SwiftUI full-member wiring.</p>
+                <p>Device mode runs on iPhone &amp; Android (GotaTun + optional PQC QUIC + Secure Enclave / Keystore sealing); <code>hopak-engine</code> &amp; Miri-clean <code>hopak-ffi</code> built. Open: on-phone S6 soak &amp; full-member wiring.</p>
               </li>
               <li class="milestone-item">
                 <div class="milestone-top">
@@ -947,12 +1047,11 @@
                   <strong>Hardening &amp; operations</strong>
                   <span class="status-pill status-progress">In Progress</span>
                 </div>
-                <p>Principal security review &amp; 56-finding remediation (<a href="https://github.com/digitwolf/hopak/blob/master/review/README.md" target="_blank" rel="noopener noreferrer">review</a>), post-security dataplane optimization (<a href="./perf-report.html">perf report</a>), adaptive UDP port defense firewall (§5.9, <a href="./defense-report.html">defense report</a>), Home Edge Shield curated Threat-IP CIDR blocklists (§5.10, <code>@edge_threat_cidr_v4</code>/<code>v6</code>, <code>hopak edge feeds</code>, <code>hopak-edge-feeds.timer</code>), 19/19 libFuzzer targets, coordinator backup/restore, bounded audit, Prometheus metrics, and witness freshness built. Open: real-hardware soak drill.</p>
+                <p>Principal security review &amp; 56-finding remediation (<a href="https://github.com/digitwolf/hopak/blob/master/review/README.md" target="_blank" rel="noopener noreferrer">review</a>), post-security dataplane optimization (<a href="./perf-report.html">perf report</a>), adaptive UDP port defense firewall (§5.9, <a href="./defense-report.html">defense report</a>), Home Edge Shield Threat-IP feeds (§5.10), HTTPS/mTLS Web UI, MCP server, 19/19 libFuzzer targets, backup/restore, and Prometheus metrics built. Open: real-hardware soak drill.</p>
               </li>
             </ol>
           </div>
 
-          <!-- Verification Spikes S1–S10 -->
           <div class="card roadmap-col">
             <div class="roadmap-col-head">
               <h3>Verification Spikes (S1–S10)</h3>
@@ -1051,11 +1150,11 @@
     <div class="container footer-grid">
       <div class="footer-brand">
         <a class="brand" href="#top">
-          <img class="brand-icon" src="assets/hopak-icon.png" alt="" width="28" height="28">
+          <img class="brand-icon" src="assets/hopak-icon.svg" alt="" width="30" height="30" loading="lazy">
           <span class="brand-name">Hopak</span>
         </a>
         <p class="footer-desc">
-          Zero-trust managed mesh VPN in Rust for Linux and iOS. Dual-licensed under <a href="https://github.com/digitwolf/hopak/blob/master/LICENSE-MIT" target="_blank" rel="noopener noreferrer">MIT</a> or <a href="https://github.com/digitwolf/hopak/blob/master/LICENSE-APACHE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>.
+          Self-hosted private mesh VPN in Rust for Linux, iOS, and Android. Dual-licensed under <a href="https://github.com/digitwolf/hopak/blob/master/LICENSE-MIT" target="_blank" rel="noopener noreferrer">MIT</a> or <a href="https://github.com/digitwolf/hopak/blob/master/LICENSE-APACHE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>.
         </p>
         <p class="footer-privacy">
           Static HTML/CSS/JS · Zero external scripts, trackers, or cookies.
@@ -1063,7 +1162,7 @@
       </div>
 
       <div class="footer-links">
-        <h4>Specifications</h4>
+        <h3>Specifications &amp; Reports</h3>
         <ul>
           <li><a href="https://github.com/digitwolf/hopak/blob/master/DESIGN.md" target="_blank" rel="noopener noreferrer">DESIGN.md (Full Spec)</a></li>
           <li><a href="https://github.com/digitwolf/hopak/blob/master/docs/architecture.md" target="_blank" rel="noopener noreferrer">docs/architecture.md</a></li>
@@ -1073,12 +1172,11 @@
           <li><a href="./defense-report.html">UDP Defense Benchmark Report</a></li>
           <li><a href="./perf-report.html">Performance &amp; Flamegraph Report</a></li>
           <li><a href="https://github.com/digitwolf/hopak/blob/master/review/README.md" target="_blank" rel="noopener noreferrer">Principal Security Review (56 Findings)</a></li>
-          <li><a href="https://github.com/digitwolf/hopak/blob/master/spikes/s7-quinn-vs-wg/RESULTS.md" target="_blank" rel="noopener noreferrer">Spike S7 Benchmark Results</a></li>
         </ul>
       </div>
 
       <div class="footer-links">
-        <h4>Repository</h4>
+        <h3>Repository</h3>
         <ul>
           <li><a href="https://github.com/digitwolf/hopak" target="_blank" rel="noopener noreferrer">github.com/digitwolf/hopak</a></li>
           <li><a href="https://github.com/digitwolf/hopak/blob/master/ISSUES.md" target="_blank" rel="noopener noreferrer">ISSUES.md (Open Tracker)</a></li>

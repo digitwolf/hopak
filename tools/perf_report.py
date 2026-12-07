@@ -1103,6 +1103,8 @@ def render_html(results: dict[str, Any]) -> str:
   <title>Hopak — Performance, CPU/Memory &amp; Flamegraph Profiling Report</title>
   <meta name="description" content="Real iperf3 throughput, live /proc CPU and memory telemetry, SIGPROF CPU flamegraph, global-allocator heap flamegraph, and bottleneck optimization roadmap for Hopak Kernel WireGuard vs CNSA 2.0 Post-Quantum QUIC.">
   <meta name="color-scheme" content="dark light">
+  <link rel="icon" type="image/svg+xml" href="assets/hopak-icon.svg">
+  <link rel="icon" type="image/png" sizes="1024x1024" href="assets/hopak-icon.png">
   <script>
     (function () {{
       try {{
@@ -1225,8 +1227,8 @@ def render_html(results: dict[str, Any]) -> str:
       color: var(--text); font-weight: 800; font-size: 1.05rem; text-decoration: none; flex-shrink: 0;
     }}
     .brand-mark {{
-      display: inline-grid; place-items: center; width: 28px; height: 28px;
-      border-radius: 8px; background: var(--accent); color: #fff; font-weight: 900; font-size: 0.9rem;
+      display: block; width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0;
+      box-shadow: 0 2px 8px rgba(7, 12, 28, 0.38);
     }}
     .brand-tag {{
       font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600;
@@ -1454,7 +1456,18 @@ def render_html(results: dict[str, Any]) -> str:
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="./index.html">
-        <span class="brand-mark">H</span>
+        <svg class="brand-mark" viewBox="0 0 64 64" width="28" height="28" aria-hidden="true">
+          <defs>
+            <linearGradient id="hpk-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#162852"/><stop offset="0.5" stop-color="#0B1530"/><stop offset="1" stop-color="#060B19"/></linearGradient>
+            <linearGradient id="hpk-w" x1="32" y1="11" x2="32" y2="53" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#E0F2FE"/><stop offset="0.45" stop-color="#4CC3FA"/><stop offset="1" stop-color="#2563EB"/></linearGradient>
+            <linearGradient id="hpk-c" x1="25" y1="25" x2="39" y2="39" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFE4B5"/><stop offset="0.45" stop-color="#F9843B"/><stop offset="1" stop-color="#D94E14"/></linearGradient>
+          </defs>
+          <rect width="64" height="64" rx="14" fill="url(#hpk-bg)"/>
+          <path d="M22.2 18.8 L32 9 L41.8 18.8 L38.2 22.3 L32 16.1 L25.8 22.3 Z M22.2 45.2 L32 55 L41.8 45.2 L38.2 41.7 L32 47.9 L25.8 41.7 Z" fill="#60A5FA" fill-opacity="0.76"/>
+          <path d="M12 18.6 L18.9 11.8 V22.9 L24.4 28.4 L20.9 32 L24.4 35.6 L18.9 41.1 V52.2 L12 45.4 Z M52 18.6 L45.1 11.8 V22.9 L39.6 28.4 L43.1 32 L39.6 35.6 L45.1 41.1 V52.2 L52 45.4 Z" fill="url(#hpk-w)"/>
+          <path d="M32 23.8 L40.2 32 L32 40.2 L23.8 32 Z" fill="url(#hpk-c)"/>
+          <path d="M32 29.1 L34.9 32 L32 34.9 L29.1 32 Z" fill="#FFF7ED"/>
+        </svg>
         <span>Hopak</span>
         <span class="brand-tag">Perf &amp; Flamegraphs</span>
       </a>

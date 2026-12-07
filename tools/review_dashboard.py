@@ -753,12 +753,20 @@ def render_review(base_css: str, gate_info: dict) -> str:
     out = [
         f"<!doctype html><html lang='en'><head><meta charset='utf-8'>",
         "<meta name='viewport' content='width=device-width,initial-scale=1'>",
+        "<link rel='icon' type='image/svg+xml' href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230B1530'/%3E%3Cpath d='M22.2 18.8L32 9l9.8 9.8-3.6 3.5L32 16.1l-6.2 6.2zm0 26.4L32 55l9.8-9.8-3.6-3.5L32 47.9l-6.2-6.2z' fill='%2360A5FA' fill-opacity='.76'/%3E%3Cpath d='M12 18.6l6.9-6.8v11.1l5.5 5.5L20.9 32l3.5 3.6-5.5 5.5v11.1L12 45.4zm40 0l-6.9-6.8v11.1l-5.5 5.5L43.1 32l-3.5 3.6 5.5 5.5v11.1L52 45.4z' fill='%234CC3FA'/%3E%3Cpath d='M32 23.8L40.2 32 32 40.2 23.8 32z' fill='%23F9843B'/%3E%3Cpath d='M32 29.1l2.9 2.9-2.9 2.9-2.9-2.9z' fill='%23FFF7ED'/%3E%3C/svg%3E\">",
         "<title>hopak · changes & proposal review</title>",
         f"<style>{base_css}\n{REVIEW_EXTRA_CSS}</style></head><body><main>",
         "<nav class='tabs'><a href='index.html'>Status</a> · "
         "<a href='architecture.html'>Architecture overview</a> · "
         "<b>Changes &amp; Proposal Review</b></nav>",
-        "<h1>Changes &amp; Post-Quantum QUIC Proposal Review</h1>",
+        "<h1 style='display:flex;align-items:center;gap:10px'>"
+        "<svg viewBox='0 0 64 64' width='28' height='28' aria-hidden='true' style='flex-shrink:0;border-radius:7px'>"
+        "<rect width='64' height='64' rx='14' fill='#0B1530'/>"
+        "<path d='M22.2 18.8 L32 9 L41.8 18.8 L38.2 22.3 L32 16.1 L25.8 22.3 Z M22.2 45.2 L32 55 L41.8 45.2 L38.2 41.7 L32 47.9 L25.8 41.7 Z' fill='#60A5FA' fill-opacity='0.76'/>"
+        "<path d='M12 18.6 L18.9 11.8 V22.9 L24.4 28.4 L20.9 32 L24.4 35.6 L18.9 41.1 V52.2 L12 45.4 Z M52 18.6 L45.1 11.8 V22.9 L39.6 28.4 L43.1 32 L39.6 35.6 L45.1 41.1 V52.2 L52 45.4 Z' fill='#4CC3FA'/>"
+        "<path d='M32 23.8 L40.2 32 L32 40.2 L23.8 32 Z' fill='#F9843B'/>"
+        "<path d='M32 29.1 L34.9 32 L32 34.9 L29.1 32 Z' fill='#FFF7ED'/></svg>"
+        "Changes &amp; Post-Quantum QUIC Proposal Review</h1>",
         f"<p class='sub'>Generated {e(now_str)} against base commit <code>{e(head_sha)}</code> on branch "
         f"<code>{e(branch)}</code>. Keyboard: <code>1</code>–<code>4</code> switch tabs, "
         f"<code>j</code>/<code>k</code> step files, <code>/</code> filters paths.</p>",

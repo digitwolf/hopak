@@ -201,7 +201,7 @@ button:focus-visible,
 
 .brand-icon {
   border-radius: 7px;
-  box-shadow: 0 2px 10px rgba(16, 53, 122, 0.35);
+  box-shadow: 0 2px 10px rgba(7, 12, 28, 0.42);
 }
 
 .brand-name {
@@ -741,6 +741,192 @@ button:focus-visible,
 .badge-emerald { background: var(--emerald-soft); color: var(--emerald); }
 .badge-violet { background: var(--violet-soft); color: var(--violet); }
 .badge-gold { background: var(--gold-soft); color: var(--gold); }
+
+/* Problem -> Solution Cards & Audience / Comparison Sections */
+.problem-grid,
+.audience-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.problem-card,
+.audience-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+.problem-card:hover,
+.audience-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-2px);
+}
+
+.problem-card h3,
+.audience-card h3 {
+  margin: 0;
+  font-size: 1.15rem;
+  line-height: 1.28;
+  letter-spacing: -0.02em;
+}
+
+.problem-pain {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-alt);
+  border-left: 3px solid var(--gold);
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+.problem-pain strong,
+.problem-fix strong {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 4px;
+}
+.problem-pain strong { color: var(--gold); }
+
+.problem-fix {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--emerald-soft);
+  border-left: 3px solid var(--emerald);
+  font-size: 0.91rem;
+  color: var(--text);
+}
+.problem-fix strong { color: var(--emerald); }
+
+.audience-card p {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--text-secondary);
+}
+
+.compare-wrap {
+  margin-top: 28px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  text-align: left;
+}
+
+.compare-table th,
+.compare-table td {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.compare-table thead th {
+  background: var(--bg-alt);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+}
+
+.compare-table thead th.col-hopak {
+  color: var(--accent);
+}
+
+.compare-table tbody th {
+  font-weight: 650;
+  color: var(--text);
+  width: 24%;
+}
+
+.compare-table tbody td.col-hopak {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.compare-table tbody tr:last-child th,
+.compare-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.scope-note {
+  margin-top: 20px;
+  padding: 14px 18px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+}
+.scope-note strong {
+  color: var(--text);
+}
+
+.visually-hidden {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+
+/* 3-Step Onboarding Strip */
+.steps-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.step-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.step-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+}
+
+.step-card h3 {
+  margin: 0;
+  font-size: 1.04rem;
+  letter-spacing: -0.015em;
+}
+
+.step-card p {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+}
 
 /* Feature Grid */
 .feature-grid {
@@ -1571,7 +1757,7 @@ button:focus-visible,
   color: var(--text-muted);
 }
 
-.footer-links h4 {
+.footer-links h3 {
   margin: 0 0 12px;
   font-size: 0.82rem;
   text-transform: uppercase;
@@ -1616,7 +1802,10 @@ button:focus-visible,
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .rigor-grid {
+  .rigor-grid,
+  .problem-grid,
+  .audience-grid,
+  .steps-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1667,6 +1856,9 @@ button:focus-visible,
   }
 
   .feature-grid,
+  .problem-grid,
+  .audience-grid,
+  .steps-strip,
   .rigor-grid,
   .kpi-strip,
   .footer-grid {
