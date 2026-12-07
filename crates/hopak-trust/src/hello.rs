@@ -154,8 +154,8 @@ impl HelloAuth {
     /// # Errors
     ///
     /// [`SignedError::Alg`], [`SignedError::Key`] and [`SignedError::Signature`], with the kind `hello`.
-    pub fn verify(&self, mesh: MeshId, key: SigPublicKey, signature: &Signature) -> Result<(), SignedError> {
-        sig::verify(SignedKind::Hello, &mesh, &key, &self.to_bytes(), signature)
+    pub fn verify(&self, mesh: MeshId, key: &SigPublicKey, signature: &Signature) -> Result<(), SignedError> {
+        sig::verify(SignedKind::Hello, &mesh, key, &self.to_bytes(), signature)
     }
 }
 

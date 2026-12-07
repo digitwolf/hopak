@@ -143,11 +143,13 @@ pub use crl::{
 };
 pub use endpoint::{Endpoint, Host, MAX_ENDPOINTS};
 pub use error::{
-    AddressError, Entry, FrameError, InBandError, KeyTextError, ObjectError, Rule, SyntaxError, TokenError,
-    TokenField, TokenRule, ValidationError, ValueError,
+    AddressError, Entry, FrameError, InBandError, KeyTextError, ObjectError, RevocationReasonError, Rule,
+    SigAlgTextError, SigKeyTextError, SyntaxError, TokenError, TokenField, TokenRule, ValidationError,
+    ValueError,
 };
 pub use ids::{
-    CrlNumber, KeyId, MeshId, NodeId, PskCommit, QuicSpkiCommit, RecordSeq, RosterHash, Serial, WallTime,
+    AuthorityKeyCommit, CrlNumber, KeyId, MeshId, NodeId, PskCommit, QuicSpkiCommit, RecordSeq, RosterHash,
+    Serial, WallTime,
 };
 pub use inband::{Candidate, InBand};
 pub use keys::{SigPublicKey, WgPublicKey};
@@ -160,4 +162,4 @@ pub use report::{chain, sources};
 pub use roles::Roles;
 pub use roster::{Invite, Member, Params, Roster, Spoke};
 pub use text::write_wg_key;
-pub use token::JoinToken;
+pub use token::{JoinToken, TokenAuthority};

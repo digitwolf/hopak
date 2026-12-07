@@ -19,6 +19,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::Router;
+use hopak_pki::HOPAK_ROOT_E1_P521_DER;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -39,6 +40,7 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt as _;
 use tracing::{debug, info, warn};
 
+use crate::acme::{ACME_TLS_ALPN_PROTO, AcmeChallengeRegistry};
 use crate::error::WebError;
 use crate::pki::{
     AdminCa, DEFAULT_CRL_VALIDITY_SECS, ServerCertBundle, cert_fingerprint, server_rustls_credentials,
@@ -112,6 +114,17 @@ pub fn build_tls_acceptor_live(
     server: &ServerCertBundle,
     live_crl: LiveCrlHandle,
 ) -> Result<(TlsAcceptor, LiveServerCertHandle), WebError> {
+    build_tls_acceptor_live_with_acme(ca, server, live_crl, AcmeChallengeRegistry::new())
+}
+
+/// Builds a TLS 1.3-only `tokio_rustls::TlsAcceptor` with hot-reloadable CRL, hot-reloadable Hopak
+/// server certificate, and live SNI / `TLS-ALPN-01` ACME certificate resolution.
+pub fn build_tls_acceptor_live_with_acme(
+    ca: &AdminCa,
+    server: &ServerCertBundle,
+    live_crl: LiveCrlHandle,
+    acme_challenges: AcmeChallengeRegistry,
+) -> Result<(TlsAcceptor, LiveServerCertHandle), WebError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     roots
@@ -120,6 +133,7 @@ pub fn build_tls_acceptor_live(
             what: "adding Hub Admin CA to mTLS root store",
             source: Box::new(err),
         })?;
+    let _official = roots.add(CertificateDer::from(HOPAK_ROOT_E1_P521_DER));
     let base_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
         .allow_unauthenticated()
         .build()
@@ -136,6 +150,7 @@ pub fn build_tls_acceptor_live(
     let live_cert: LiveServerCertHandle = Arc::new(RwLock::new(Arc::new(initial_cert)));
     let cert_resolver = Arc::new(LiveServerCertResolver {
         live_cert: Arc::clone(&live_cert),
+        acme_challenges,
     });
 
     // Pin strictly to TLS 1.3 (never negotiate TLS 1.2).
@@ -147,7 +162,7 @@ pub fn build_tls_acceptor_live(
         })?
         .with_client_cert_verifier(client_verifier)
         .with_cert_resolver(cert_resolver);
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"http/1.1".to_vec(), ACME_TLS_ALPN_PROTO.to_vec()];
     // Disable TLS session resumption so every new connection re-validates client certificates
     // against the live RFC 5280 CRL (revocation takes effect at the TLS layer immediately).
     config.send_tls13_tickets = 0;
@@ -296,7 +311,10 @@ pub async fn run_maintenance_loop(
                         }
                     }
                     Ok(Err(err)) => {
-                        warn!(error = %crate::error::ErrorChain(&err), "hopak-web background PKI/CRL refresh failed");
+                        warn!(
+                            error = %crate::error::ErrorChain(&err),
+                            "hopak-web background PKI/CRL refresh failed"
+                        );
                     }
                     Err(err) => {
                         warn!(error = %err, "hopak-web background PKI/CRL refresh task panicked");
@@ -310,10 +328,22 @@ pub async fn run_maintenance_loop(
 #[derive(Debug)]
 struct LiveServerCertResolver {
     live_cert: LiveServerCertHandle,
+    acme_challenges: AcmeChallengeRegistry,
 }
 
 impl ResolvesServerCert for LiveServerCertResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some(sni) = client_hello.server_name() {
+            let wants_acme_alpn = client_hello
+                .alpn()
+                .is_some_and(|mut protos| protos.any(|p| p == ACME_TLS_ALPN_PROTO));
+            if wants_acme_alpn && let Some(alpn_cert) = self.acme_challenges.get_tls_alpn01(sni) {
+                return Some(alpn_cert);
+            }
+            if let Some(acme_cert) = self.acme_challenges.get_domain_cert(sni) {
+                return Some(acme_cert);
+            }
+        }
         let guard = self
             .live_cert
             .read()
@@ -522,6 +552,11 @@ async fn handle_connection(
             return;
         }
     };
+    // RFC 8737 §4: TLS-ALPN-01 validation connections complete the TLS handshake and close
+    // immediately without exchanging HTTP application data.
+    if tls_stream.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN_PROTO) {
+        return;
+    }
     let client_cert_fingerprint = tls_stream
         .get_ref()
         .1

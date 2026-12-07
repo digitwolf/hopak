@@ -19,7 +19,7 @@ use crate::record::NodeRecord;
 use crate::roles::Roles;
 use crate::roster::Roster;
 use crate::signed::MAX_SIGNED_LEN;
-use crate::token::{MAX_TOKEN_LEN, MAX_TOKEN_TEXT_LEN, PREFIX};
+use crate::token::{MAX_TOKEN_LEN, MAX_TOKEN_TEXT_LEN, PREFIX, PREFIX_V2};
 
 /// Why a wire value is not one of the shared types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -267,8 +267,8 @@ pub enum TokenError {
         /// The text's length in bytes.
         len: usize,
     },
-    /// The text does not start with the version prefix.
-    #[error("join token does not start with {prefix:?}", prefix = PREFIX)]
+    /// The text does not start with a known version prefix.
+    #[error("join token does not start with {v1:?} or {v2:?}", v1 = PREFIX, v2 = PREFIX_V2)]
     Prefix,
     /// A character is outside the base64url alphabet. Padding and white space are outside it too.
     #[error("join token has a character outside base64url at offset {index}")]
@@ -305,6 +305,8 @@ pub enum TokenField {
     MeshId,
     /// `authority_pub`.
     AuthorityPub,
+    /// `authority_pub_sha384`.
+    AuthorityPubSha384,
     /// `roster_serial`.
     RosterSerial,
     /// `roster_hash`.
@@ -337,6 +339,7 @@ impl fmt::Display for TokenField {
         f.write_str(match self {
             Self::MeshId => "mesh_id",
             Self::AuthorityPub => "authority_pub",
+            Self::AuthorityPubSha384 => "authority_pub_sha384",
             Self::RosterSerial => "roster_serial",
             Self::RosterHash => "roster_hash",
             Self::Introducer => "introducer",
@@ -740,9 +743,33 @@ pub enum ValidationError {
 #[error("a WireGuard key is 44 characters of padded standard base64")]
 pub struct KeyTextError;
 
+/// Why a text is not one of the known [`SigAlg`](crate::SigAlg) names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "unknown signature algorithm (expected Ed25519, EcdsaP256, MlDsa87, \
+     HybridEd25519MlDsa87, or HybridP256MlDsa87)"
+)]
+pub struct SigAlgTextError;
+
+/// Why a text is not a [`SigPublicKey`](crate::SigPublicKey) written as `<Alg>:<hex>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a signature public key is written as <Alg>:<hex> with the algorithm's exact byte length")]
+pub struct SigKeyTextError;
+
+/// Why a text is not one of the known [`RevocationReason`](crate::RevocationReason) names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "unknown revocation reason (expected unspecified, key-compromise, ca-compromise, \
+     affiliation-changed, superseded, cessation-of-operation, or certificate-hold)"
+)]
+pub struct RevocationReasonError;
+
 const _: () = {
     const fn is_error<T: std::error::Error + Send + Sync + 'static>() {}
     is_error::<KeyTextError>();
+    is_error::<SigAlgTextError>();
+    is_error::<SigKeyTextError>();
+    is_error::<RevocationReasonError>();
     is_error::<ValueError>();
     is_error::<AddressError>();
     is_error::<ObjectError>();
@@ -751,6 +778,7 @@ const _: () = {
     is_error::<TokenError>();
     is_error::<SyntaxError>();
     is_error::<ValidationError>();
+    assert!(size_of::<RevocationReasonError>() == 0, "unit error struct");
     assert!(size_of::<ValueError>() <= 48, "keep the Err side small");
     assert!(size_of::<AddressError>() <= 16, "keep the Err side small");
     assert!(size_of::<ObjectError>() <= 32, "keep the Err side small");

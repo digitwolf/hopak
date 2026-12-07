@@ -166,11 +166,36 @@ fn a_signature_public_key_travels_as_its_type_byte_and_the_key() -> TestResult {
     assert_eq!(wire[0], 1);
     assert_eq!(&wire[1..], counting());
     assert_eq!(SigPublicKey::try_from(wire.as_slice())?, key);
-    assert_eq!(Vec::from(key), wire);
-    assert_eq!((key.alg(), key.as_bytes()), (SigAlg::Ed25519, &counting()));
+    assert_eq!(Vec::from(key.clone()), wire);
+    assert_eq!((key.alg(), key.as_bytes()), (SigAlg::Ed25519, &counting()[..]));
     assert_eq!(
         key.to_string(),
         "Ed25519:000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F"
+    );
+    assert_eq!(key.to_string().parse::<SigPublicKey>()?, key);
+
+    let p256 = SigPublicKey::ecdsa_p256([0x02; 33]);
+    assert_eq!(p256.to_wire().len(), 34);
+    assert_eq!(SigPublicKey::try_from(p256.to_wire().as_slice())?, p256);
+    assert_eq!(p256.to_string().parse::<SigPublicKey>()?, p256);
+
+    let mldsa = SigPublicKey::mldsa87([0x33; 2592]);
+    assert_eq!(mldsa.to_wire().len(), 2593);
+    assert_eq!(SigPublicKey::try_from(mldsa.to_wire().as_slice())?, mldsa);
+    assert_eq!(mldsa.to_string().parse::<SigPublicKey>()?, mldsa);
+
+    let hyb_ed = SigPublicKey::hybrid_ed25519_mldsa87(counting(), &[0x44; 2592]);
+    assert_eq!(hyb_ed.to_wire().len(), 2625);
+    assert_eq!(SigPublicKey::try_from(hyb_ed.to_wire().as_slice())?, hyb_ed);
+    assert_eq!(hyb_ed.to_string().parse::<SigPublicKey>()?, hyb_ed);
+
+    let hyb_p256 = SigPublicKey::hybrid_p256_mldsa87([0x03; 33], &[0x55; 2592]);
+    assert_eq!(hyb_p256.to_wire().len(), 2626);
+    assert_eq!(SigPublicKey::try_from(hyb_p256.to_wire().as_slice())?, hyb_p256);
+    assert_eq!(hyb_p256.to_string().parse::<SigPublicKey>()?, hyb_p256);
+    assert_eq!(
+        hyb_p256.commit(),
+        hopak_proto::AuthorityKeyCommit::of_wire(&hyb_p256.to_wire())
     );
     Ok(())
 }
@@ -213,21 +238,21 @@ fn a_signature_public_key_with_an_unknown_type_or_a_wrong_length_is_rejected() {
         })
     );
     wire.truncate(33);
-    wire[0] = 2;
+    wire[0] = 6;
     assert_eq!(
         SigPublicKey::try_from(wire.as_slice()),
         Err(ValueError::Unknown {
             what: "signature algorithm",
-            got: 2
+            got: 6
         })
     );
     assert_eq!(
         ValueError::Unknown {
             what: "signature algorithm",
-            got: 2
+            got: 6
         }
         .to_string(),
-        "unknown signature algorithm 2"
+        "unknown signature algorithm 6"
     );
 }
 
@@ -391,8 +416,20 @@ fn the_wire_numbers_of_the_closed_sets_are_those_of_the_design() {
         SignedKind::Hello,
     ];
     assert_eq!(kinds.map(SignedKind::number), [1, 2, 3, 4, 5]);
-    assert_eq!(SigAlg::Ed25519.number(), 1);
-    assert_eq!((SigAlg::Ed25519.key_len(), SigAlg::Ed25519.sig_len()), (32, 64));
+    let algs = [
+        SigAlg::Ed25519,
+        SigAlg::EcdsaP256,
+        SigAlg::MlDsa87,
+        SigAlg::HybridEd25519MlDsa87,
+        SigAlg::HybridP256MlDsa87,
+    ];
+    assert_eq!(algs.map(SigAlg::number), [1, 2, 3, 4, 5]);
+    assert_eq!(algs.map(SigAlg::key_len), [32, 33, 2592, 2624, 2625]);
+    assert_eq!(algs.map(SigAlg::sig_len), [64, 64, 4627, 4691, 4691]);
+    assert_eq!(
+        algs.map(SigAlg::uses_token_commit),
+        [false, false, true, true, true]
+    );
     assert_eq!(
         [FreshnessMode::Warn, FreshnessMode::Enforce].map(FreshnessMode::number),
         [1, 2]
@@ -448,11 +485,15 @@ fn an_unknown_number_is_an_error_and_never_a_default() {
             got: 0
         })
     );
+    assert_eq!(SigAlg::try_from(2), Ok(SigAlg::EcdsaP256));
+    assert_eq!(SigAlg::try_from(3), Ok(SigAlg::MlDsa87));
+    assert_eq!(SigAlg::try_from(4), Ok(SigAlg::HybridEd25519MlDsa87));
+    assert_eq!(SigAlg::try_from(5), Ok(SigAlg::HybridP256MlDsa87));
     assert_eq!(
-        SigAlg::try_from(2),
+        SigAlg::try_from(6),
         Err(ValueError::Unknown {
             what: "signature algorithm",
-            got: 2
+            got: 6
         })
     );
     assert_eq!(

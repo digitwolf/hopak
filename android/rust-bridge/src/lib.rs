@@ -14,7 +14,8 @@
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::panic,
-        clippy::indexing_slicing
+        clippy::indexing_slicing,
+        reason = "unit tests"
     )
 )]
 
@@ -42,7 +43,7 @@ mod tests {
     fn android_platform_uses_plain_tun_framing_and_compiles_both_backends() {
         assert_eq!(Framing::native(), Framing::Plain);
         assert_eq!(compiled_protocols(), SupportedProtocols::Both);
-        assert_eq!(default_backend(), SpokeBackend::WireGuard);
+        assert_eq!(default_backend(), SpokeBackend::Quinn);
         assert_eq!(hpk_spoke_utun_fd(), -1);
     }
 }

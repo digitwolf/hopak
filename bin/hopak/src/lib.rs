@@ -55,10 +55,21 @@
 //!   passes for a join token or a fingerprint.
 //! - **The host is changed only after a yes**: `setup` prints the exact commands first.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        reason = "unit tests may panic to pinpoint assertion failures"
+    )
+)]
 
 pub mod admin;
 pub mod args;
 pub mod authority;
+pub mod authority_custody;
 pub mod authority_ops;
 pub mod backup;
 pub mod bugreport;
@@ -83,6 +94,7 @@ pub mod rekey;
 pub mod roster;
 pub mod runner;
 pub mod secret_file;
+pub mod signerd;
 pub mod status;
 pub mod stock;
 pub mod untrusted;

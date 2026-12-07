@@ -32,8 +32,8 @@ RING = {
     "hopak-proto": 0, "hopak-trust": 0, "hopak-policy": 0,
     # 1 use cases and their ports: the sans-IO core.
     "hopak-core": 1,
-    # 2 adapters that own a platform or a framework: netlink, the Linux host, the userspace engines.
-    "hopak-kernel": 2, "hopak-host": 2, "hopak-engine": 2, "hopak-quinn": 2,
+    # 2 adapters that own a platform or a framework: netlink, the Linux host, TPM/keystore, PKI/CSR codecs, the userspace engines.
+    "hopak-kernel": 2, "hopak-keystore": 2, "hopak-host": 2, "hopak-pki": 2, "hopak-engine": 2, "hopak-quinn": 2,
     # 3 composition and delivery: the coordinator, the C ABI, the simulator, the updater, the web/MCP admin servers and the binaries.
     "hopak-coord": 3, "hopak-ffi": 3, "hopak-sim": 3, "hopak-update": 3, "hopak-web": 3, "hopak-mcp": 3, "hopakd": 3, "hopak": 3,
 }
@@ -50,7 +50,7 @@ FRAMEWORKS = {
     # Platform and framework crates owned by an adapter.
     "netlink-packet-wireguard": 2, "nl-wireguard": 2, "rtnetlink": 2, "gotatun": 2, "smoltcp": 2, "tun-rs": 2,
     "portmapper": 2, "quinn": 2, "quinn-proto": 2, "rustls": 2, "rustls-pki-types": 2, "rustls-webpki": 2,
-    "tokio-rustls": 2, "aws-lc-rs": 2, "bytes": 2,
+    "tokio-rustls": 2, "tss-esapi": 2, "bytes": 2,
     # The coordinator's store and the web admin server stack.
     "rusqlite": 3, "axum": 3, "hyper": 3, "hyper-util": 3, "tower": 3,
 }
@@ -63,8 +63,8 @@ FEATURES = {
     ("rand_core", "os_rng"): 2, ("rand_core", "getrandom"): 2,
 }
 # The engines and the C ABI are built for Apple targets, where the netlink crates do not build.
-APPLE = {"hopak-engine", "hopak-ffi", "hopak-quinn"}
-LINUX_ONLY = {"hopak-kernel", "hopak-host", "netlink-packet-wireguard", "nl-wireguard", "rtnetlink"}
+APPLE = {"hopak-engine", "hopak-ffi", "hopak-pki", "hopak-quinn"}
+LINUX_ONLY = {"hopak-kernel", "hopak-host", "netlink-packet-wireguard", "nl-wireguard", "rtnetlink", "tss-esapi"}
 
 # Rings whose crates are sans-IO, and what each one's clippy.toml must forbid: std is no dependency, so the
 # graph cannot show these calls. Key: the clippy.toml list that holds the paths.

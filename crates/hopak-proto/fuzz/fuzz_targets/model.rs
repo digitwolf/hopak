@@ -6,9 +6,9 @@
 //! only. A payload that carries a newer roster format is an unknown format, whatever else it holds.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use hopak_proto::signed::{self, Validated};
 use hopak_proto::{FreshnessStmt, NodeRecord, Redemption, Roles, Roster, ValidationError, wire};
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     if let Some(roster) = accepted::<Roster>(data) {
@@ -51,7 +51,8 @@ fn check_roster(roster: &Roster) {
     let plan = roster.address_plan();
     assert!(roster.serial().get() != 0 && !roster.authorities().is_empty());
     for (rank, key) in roster.authorities().iter().enumerate() {
-        assert_eq!(roster.authority(key.key_id()), Some((rank, *key)));
+        let got = roster.authority(key.key_id());
+        assert_eq!(got.as_ref().map(|(r, k)| (*r, k)), Some((rank, key)));
     }
     for member in roster.members() {
         let id = member.node_id();

@@ -10,22 +10,27 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use hopak_trust::Passphrase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
+use crate::acme::AcmeChallengeRegistry;
 use crate::backend::{
     AdminBackend, AuthorityStatus, DefenseBanRequest, DeviceAddRequest, DeviceExitRequest,
     DeviceRenewRequest, InviteConfirmRequest, InviteCreateRequest, NodeSetRequest, PolicyApplyRequest,
-    UpdateApplyRequest, UpdateStatus,
+    UpdateApplyRequest, UpdateStatus, serde_zeroizing,
 };
-use crate::error::{BackendError, WebError};
+use crate::error::{BackendError, RateLimitKind, WebError};
 use crate::perms::{Permission, PermissionSet, Principal, VaultScope};
-use crate::pki::{AdminCa, DEFAULT_CLIENT_CERT_DAYS, DEFAULT_CRL_VALIDITY_SECS, SignedWebCrl, unix_now};
+use crate::pki::{
+    AdminCa, DEFAULT_CLIENT_CERT_DAYS, DEFAULT_CRL_VALIDITY_SECS, SignedWebCrl, parse_enroll_token, unix_now,
+};
 use crate::session::{LoginRateLimiter, MAX_CONCURRENT_ARGON2, SessionManager, VaultUnlockRateLimiter};
-use crate::store::{AuditEntry, ClientCertRecord, WebStore, WebUserRecord};
+use crate::store::{AuditEntry, ClientCertRecord, DEFAULT_CERT_INVITE_TTL_SECS, WebStore, WebUserRecord};
 use crate::tls::{LiveCrlHandle, PeerTlsInfo};
 use crate::ui;
 
@@ -87,11 +92,27 @@ impl<B: AdminBackend> std::fmt::Debug for AppState<B> {
 
 /// Builds the complete `hopak-web` Axum router (embedded UI + `/api/v1/*` endpoints).
 pub fn build_router<B: AdminBackend>(state: Arc<AppState<B>>) -> Router {
+    build_router_with_acme(state, AcmeChallengeRegistry::new())
+}
+
+/// Builds the complete `hopak-web` Axum router with a shared [`AcmeChallengeRegistry`] for
+/// `HTTP-01` (`GET /.well-known/acme-challenge/{token}`) validation.
+pub fn build_router_with_acme<B: AdminBackend>(
+    state: Arc<AppState<B>>,
+    acme_challenges: AcmeChallengeRegistry,
+) -> Router {
     let base = Router::new()
         // Embedded router Web UI
         .route("/", get(ui::index_html))
         .route("/assets/app.css", get(ui::app_css))
         .route("/assets/app.js", get(ui::app_js))
+        .route(
+            "/.well-known/acme-challenge/{token}",
+            get(move |Path(token): Path<String>| {
+                let reg = acme_challenges.clone();
+                async move { acme_http01_challenge(&reg, &token) }
+            }),
+        )
         // Public health + CA cert & CRL downloads + login
         .route("/api/v1/health", get(health))
         .route("/api/v1/ca.pem", get(download_ca_pem::<B>))
@@ -147,6 +168,8 @@ pub fn build_router<B: AdminBackend>(state: Arc<AppState<B>>) -> Router {
             post(set_user_password::<B>),
         )
         .route("/api/v1/admin/certs", get(list_certs::<B>).post(issue_cert::<B>))
+        .route("/api/v1/admin/certs/invite", post(create_cert_invite::<B>))
+        .route("/api/v1/admin/certs/enroll", post(enroll_cert_csr::<B>))
         .route("/api/v1/admin/certs/{id}", patch(update_cert_perms::<B>))
         .route("/api/v1/admin/certs/{id}/revoke", post(revoke_cert::<B>))
         .route("/api/v1/admin/certs/{id}/rotate", post(rotate_cert::<B>))
@@ -193,29 +216,22 @@ fn normalize_https_authority(authority: &str) -> &str {
 async fn csrf_origin_guard(req: axum::extract::Request, next: Next) -> Response {
     if is_mutating_method(req.method()) {
         let headers = req.headers();
-        if let Some(sfs_val) = headers.get("sec-fetch-site") {
-            let sfs = sfs_val.to_str().unwrap_or("").trim().to_ascii_lowercase();
+        for raw in headers.get_all("sec-fetch-site") {
+            let Ok(sfs_str) = raw.to_str() else {
+                return ApiError::csrf("malformed Sec-Fetch-Site header rejected").into_response();
+            };
+            let sfs = sfs_str.trim().to_ascii_lowercase();
             if sfs != "same-origin" && sfs != "none" {
-                return ApiError {
-                    status: StatusCode::FORBIDDEN,
-                    code: "csrf_rejected",
-                    message: "cross-site mutating request rejected".to_owned(),
-                    required_permission: None,
-                }
-                .into_response();
+                return ApiError::csrf("cross-site mutating request rejected").into_response();
             }
         }
-        if let Some(origin_val) = headers.get(header::ORIGIN) {
-            let origin = origin_val.to_str().unwrap_or("");
-            let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        for origin_val in headers.get_all(header::ORIGIN) {
+            let Ok(origin) = origin_val.to_str() else {
+                return ApiError::csrf("malformed Origin header rejected").into_response();
+            };
             if !origin_matches_host(origin, host) {
-                return ApiError {
-                    status: StatusCode::FORBIDDEN,
-                    code: "csrf_rejected",
-                    message: "mismatched Origin header rejected".to_owned(),
-                    required_permission: None,
-                }
-                .into_response();
+                return ApiError::csrf("mismatched Origin header rejected").into_response();
             }
         }
         let custom_ok = headers
@@ -223,13 +239,7 @@ async fn csrf_origin_guard(req: axum::extract::Request, next: Next) -> Response 
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim() == REQUEST_HEADER_VALUE);
         if !custom_ok {
-            return ApiError {
-                status: StatusCode::FORBIDDEN,
-                code: "csrf_rejected",
-                message: "missing required X-Hopak-Request: 1 header".to_owned(),
-                required_permission: None,
-            }
-            .into_response();
+            return ApiError::csrf("missing required X-Hopak-Request: 1 header").into_response();
         }
     }
     next.run(req).await
@@ -264,9 +274,33 @@ pub(crate) struct ApiError {
     code: &'static str,
     message: String,
     required_permission: Option<Permission>,
+    retry_after_secs: Option<u64>,
+    log_detail: Option<String>,
 }
 
 impl ApiError {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "internal_error",
+            message: message.into(),
+            required_permission: None,
+            retry_after_secs: None,
+            log_detail: None,
+        }
+    }
+
+    fn csrf(message: &'static str) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "csrf_rejected",
+            message: message.to_owned(),
+            required_permission: None,
+            retry_after_secs: None,
+            log_detail: None,
+        }
+    }
+
     fn from_web(err: WebError) -> Self {
         match err {
             WebError::Unauthorized { reason } => Self {
@@ -274,42 +308,59 @@ impl ApiError {
                 code: "unauthorized",
                 message: reason.to_owned(),
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             WebError::Forbidden { actor, required } => Self {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
                 message: format!("{actor} lacks `{required}` permission"),
                 required_permission: Some(required),
+                retry_after_secs: None,
+                log_detail: None,
             },
             WebError::InvalidInput { message } => Self {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_input",
                 message,
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             WebError::NotFound { kind, id } => Self {
                 status: StatusCode::NOT_FOUND,
                 code: "not_found",
                 message: format!("{kind} `{id}` not found"),
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             WebError::Conflict { kind, id } => Self {
                 status: StatusCode::CONFLICT,
                 code: "conflict",
                 message: format!("{kind} `{id}` already exists"),
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
-            WebError::RateLimited { retry_after_secs } => Self {
+            WebError::RateLimited {
+                kind,
+                retry_after_secs,
+            } => Self {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 code: "rate_limited",
-                message: format!("too many login attempts; retry in {retry_after_secs}s"),
+                message: format!("{kind}; retry in {retry_after_secs}s"),
                 required_permission: None,
+                retry_after_secs: Some(retry_after_secs),
+                log_detail: None,
             },
             other => Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "internal_error",
-                message: other.to_string(),
+                message: "internal server error".to_owned(),
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: Some(crate::error::format_chain(&other)),
             },
         }
     }
@@ -321,42 +372,56 @@ impl ApiError {
                 code: "authority_locked",
                 message: "authority key is locked; unlock with the authority passphrase first".to_owned(),
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             BackendError::InvalidPassphrase => Self {
                 status: StatusCode::UNAUTHORIZED,
                 code: "invalid_passphrase",
                 message: "invalid authority key passphrase".to_owned(),
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             BackendError::InvalidRequest { message } => Self {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_request",
                 message,
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             BackendError::NotFound { message } => Self {
                 status: StatusCode::NOT_FOUND,
                 code: "not_found",
                 message,
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             BackendError::Conflict { message } => Self {
                 status: StatusCode::CONFLICT,
                 code: "conflict",
                 message,
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             BackendError::Unavailable { message } => Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "backend_unavailable",
                 message,
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
             BackendError::Internal { message } => Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "backend_error",
                 message,
                 required_permission: None,
+                retry_after_secs: None,
+                log_detail: None,
             },
         }
     }
@@ -377,10 +442,11 @@ impl From<BackendError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status.is_server_error() {
+            let detail = self.log_detail.as_deref().unwrap_or(&self.message);
             tracing::error!(
                 http_status = self.status.as_u16(),
                 error_code = self.code,
-                message = %self.message,
+                error = %detail,
                 "hopak-web internal error response"
             );
         } else if matches!(
@@ -399,7 +465,13 @@ impl IntoResponse for ApiError {
             "message": self.message,
             "required_permission": self.required_permission,
         });
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after_secs
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
     }
 }
 
@@ -417,12 +489,7 @@ pub(crate) async fn authenticate<B: AdminBackend>(
         let now = unix_now();
         let rec = tokio::task::spawn_blocking(move || store.authenticate_client_cert(&fp, now))
             .await
-            .map_err(|_err| ApiError {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "internal_error",
-                message: "certificate authentication task failed".to_owned(),
-                required_permission: None,
-            })??;
+            .map_err(|_err| ApiError::internal("certificate authentication task failed"))??;
         return Ok(Principal::ClientCert {
             cert_id: rec.cert_id,
             name: rec.name,
@@ -438,12 +505,37 @@ pub(crate) async fn authenticate<B: AdminBackend>(
         }
         .into());
     };
-    let Some(info) = state.sessions.validate(&token, Instant::now()) else {
+    let (maybe_info, expired_sid) = state.sessions.validate_evicting(&token, Instant::now());
+    if let Some(sid) = expired_sid {
+        let _locked = state.backend.authority_lock(&VaultScope::Session(sid)).await;
+    }
+    let Some(info) = maybe_info else {
         return Err(WebError::Unauthorized {
             reason: "session expired or invalid",
         }
         .into());
     };
+    // Re-verify account liveness, permissions, and `updated_at` against SQLite so CLI edits
+    // (`hopak web user rm|passwd` or role downgrades) and concurrent login races take effect immediately.
+    let store = Arc::clone(&state.store);
+    let session_user = info.username.clone();
+    let db_user = tokio::task::spawn_blocking(move || store.get_user(&session_user))
+        .await
+        .map_err(|_err| ApiError::internal("session user verification task failed"))??;
+    let user_valid = db_user.as_ref().is_some_and(|u| {
+        !u.disabled && u.permissions == info.permissions && u.updated_at == info.user_updated_at
+    });
+    if !user_valid {
+        let _revoked = state.sessions.revoke(&token);
+        let _locked = state
+            .backend
+            .authority_lock(&VaultScope::Session(info.session_id))
+            .await;
+        return Err(WebError::Unauthorized {
+            reason: "session expired or invalid",
+        }
+        .into());
+    }
     if require_csrf {
         let provided = headers
             .get(CSRF_HEADER_NAME)
@@ -557,6 +649,18 @@ async fn health() -> Json<Value> {
     }))
 }
 
+fn acme_http01_challenge(registry: &AcmeChallengeRegistry, token: &str) -> Response {
+    match registry.get_http01(token) {
+        Some(key_auth) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            key_auth,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "unknown acme challenge token").into_response(),
+    }
+}
+
 async fn download_ca_pem<B: AdminBackend>(State(state): State<Arc<AppState<B>>>) -> Response {
     (
         StatusCode::OK,
@@ -577,12 +681,7 @@ async fn ensure_and_sync_crl<B: AdminBackend>(state: &Arc<AppState<B>>) -> ApiRe
     let ca = Arc::clone(&state.ca);
     let crl = tokio::task::spawn_blocking(move || store.ensure_crl(&ca))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "loading CRL task failed".to_owned(),
-            required_permission: None,
-        })??;
+        .map_err(|_err| ApiError::internal("loading CRL task failed"))??;
     update_live_crl(&state.live_crl, &crl);
     Ok(crl)
 }
@@ -627,7 +726,8 @@ async fn download_crl_der<B: AdminBackend>(State(state): State<Arc<AppState<B>>>
 #[derive(Deserialize)]
 struct LoginRequest {
     username: String,
-    password: String,
+    #[serde(with = "serde_zeroizing")]
+    password: Zeroizing<String>,
 }
 
 #[derive(Serialize)]
@@ -661,6 +761,7 @@ async fn login<B: AdminBackend>(
 
     let Ok(_argon2_permit) = Arc::clone(&state.argon2_permits).try_acquire_owned() else {
         return Err(WebError::RateLimited {
+            kind: RateLimitKind::KeyDerivationBusy,
             retry_after_secs: ARGON2_BUSY_RETRY_SECS,
         }
         .into());
@@ -668,15 +769,10 @@ async fn login<B: AdminBackend>(
 
     let store = Arc::clone(&state.store);
     let username = req.username.clone();
-    let password = Zeroizing::new(req.password);
+    let password = req.password;
     let verified = tokio::task::spawn_blocking(move || store.verify_user_login(&username, &password))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "login verification task failed".to_owned(),
-            required_permission: None,
-        })?;
+        .map_err(|_err| ApiError::internal("login verification task failed"))?;
 
     let user = match verified {
         Ok(user) => {
@@ -701,10 +797,15 @@ async fn login<B: AdminBackend>(
         }
     };
 
-    let (cookie_token, session_info) =
-        state
-            .sessions
-            .create(user.username.clone(), user.permissions, Instant::now())?;
+    let (cookie_token, session_info, evicted_sids) = state.sessions.create_evicting(
+        user.username.clone(),
+        user.permissions,
+        user.updated_at,
+        Instant::now(),
+    )?;
+    for sid in evicted_sids {
+        let _locked = state.backend.authority_lock(&VaultScope::Session(sid)).await;
+    }
     let principal = Principal::WebUser {
         session_id: session_info.session_id,
         username: user.username.clone(),
@@ -756,29 +857,23 @@ async fn login<B: AdminBackend>(
 }
 
 async fn logout<B: AdminBackend>(State(state): State<Arc<AppState<B>>>, headers: HeaderMap) -> Response {
-    if let Some(token) = extract_session_cookie(&headers) {
-        if let Some(info) = state.sessions.validate(&token, Instant::now()) {
-            let _locked = state
-                .backend
-                .authority_lock(&VaultScope::Session(info.session_id))
-                .await;
-            audit_raw(
-                &state,
-                format!("web:{}", info.username),
-                "web-session",
-                "auth.logout",
-                "-".to_owned(),
-                "ok",
-                "signed out".to_owned(),
-            )
+    if let Some(token) = extract_session_cookie(&headers)
+        && let Some(info) = state.sessions.revoke_session(&token)
+    {
+        let _locked = state
+            .backend
+            .authority_lock(&VaultScope::Session(info.session_id))
             .await;
-        }
-        if let Some(revoked_sid) = state.sessions.revoke(&token) {
-            let _locked = state
-                .backend
-                .authority_lock(&VaultScope::Session(revoked_sid))
-                .await;
-        }
+        audit_raw(
+            &state,
+            format!("web:{}", info.username),
+            "web-session",
+            "auth.logout",
+            "-".to_owned(),
+            "ok",
+            "signed out".to_owned(),
+        )
+        .await;
     }
     let mut resp = Json(json!({ "ok": true })).into_response();
     let clear = format!("{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0");
@@ -862,7 +957,8 @@ async fn authority_status<B: AdminBackend>(
 
 #[derive(Deserialize)]
 struct UnlockRequest {
-    passphrase: String,
+    #[serde(with = "serde_zeroizing")]
+    passphrase: Zeroizing<String>,
 }
 
 async fn authority_unlock<B: AdminBackend>(
@@ -883,13 +979,15 @@ async fn authority_unlock<B: AdminBackend>(
     state.vault_rate_limiter.check(&actor, Instant::now())?;
     let Ok(_argon2_permit) = Arc::clone(&state.argon2_permits).try_acquire_owned() else {
         return Err(WebError::RateLimited {
+            kind: RateLimitKind::KeyDerivationBusy,
             retry_after_secs: ARGON2_BUSY_RETRY_SECS,
         }
         .into());
     };
 
     let scope = principal.vault_scope();
-    let passphrase = Passphrase::from_bytes(req.passphrase.into_bytes());
+    let mut raw_pass = req.passphrase;
+    let passphrase = Passphrase::from_bytes(std::mem::take(&mut *raw_pass).into_bytes());
     match state.backend.authority_unlock(&scope, passphrase).await {
         Ok(status) => {
             state.vault_rate_limiter.record_success(&actor);
@@ -905,7 +1003,9 @@ async fn authority_unlock<B: AdminBackend>(
             Ok(Json(status))
         }
         Err(err) => {
-            state.vault_rate_limiter.record_failure(&actor, Instant::now());
+            if matches!(err, BackendError::InvalidPassphrase) {
+                state.vault_rate_limiter.record_failure(&actor, Instant::now());
+            }
             audit(
                 &state,
                 &principal,
@@ -1021,12 +1121,7 @@ async fn audit_log<B: AdminBackend>(
     let store = Arc::clone(&state.store);
     let entries = tokio::task::spawn_blocking(move || store.list_audit(limit))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "audit query failed".to_owned(),
-            required_permission: None,
-        })??;
+        .map_err(|_err| ApiError::internal("audit query failed"))??;
     Ok(Json(entries))
 }
 
@@ -1507,19 +1602,15 @@ async fn list_users<B: AdminBackend>(
     let store = Arc::clone(&state.store);
     let users = tokio::task::spawn_blocking(move || store.list_users())
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "listing users failed".to_owned(),
-            required_permission: None,
-        })??;
+        .map_err(|_err| ApiError::internal("listing users failed"))??;
     Ok(Json(users))
 }
 
 #[derive(Deserialize)]
 struct CreateUserBody {
     username: String,
-    password: String,
+    #[serde(with = "serde_zeroizing")]
+    password: Zeroizing<String>,
     permissions: PermissionSet,
 }
 
@@ -1534,16 +1625,11 @@ async fn create_user<B: AdminBackend>(
     require_attenuation(&principal, body.permissions)?;
     let store = Arc::clone(&state.store);
     let username = body.username.clone();
-    let password = Zeroizing::new(body.password);
+    let password = body.password;
     let perms = body.permissions;
     let rec = tokio::task::spawn_blocking(move || store.create_user(&username, &password, perms))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "creating user failed".to_owned(),
-            required_permission: None,
-        })??;
+        .map_err(|_err| ApiError::internal("creating user failed"))??;
     audit(
         &state,
         &principal,
@@ -1578,12 +1664,7 @@ async fn update_user<B: AdminBackend>(
     let lookup_target = username.clone();
     let existing = tokio::task::spawn_blocking(move || store.get_user(&lookup_target))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "loading user failed".to_owned(),
-            required_permission: None,
-        })??
+        .map_err(|_err| ApiError::internal("loading user failed"))??
         .ok_or_else(|| WebError::NotFound {
             kind: "user",
             id: username.clone(),
@@ -1591,16 +1672,11 @@ async fn update_user<B: AdminBackend>(
     require_attenuation(&principal, existing.permissions)?;
 
     let store = Arc::clone(&state.store);
-    let target = username.clone();
+    let target = existing.username.clone();
     let rec =
         tokio::task::spawn_blocking(move || store.update_user(&target, body.permissions, body.disabled))
             .await
-            .map_err(|_err| ApiError {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "internal_error",
-                message: "updating user failed".to_owned(),
-                required_permission: None,
-            })??;
+            .map_err(|_err| ApiError::internal("updating user failed"))??;
     for sid in state.sessions.invalidate_user(&rec.username) {
         let _locked = state.backend.authority_lock(&VaultScope::Session(sid)).await;
     }
@@ -1618,7 +1694,8 @@ async fn update_user<B: AdminBackend>(
 
 #[derive(Deserialize)]
 struct PasswordBody {
-    password: String,
+    #[serde(with = "serde_zeroizing")]
+    password: Zeroizing<String>,
 }
 
 async fn set_user_password<B: AdminBackend>(
@@ -1634,37 +1711,28 @@ async fn set_user_password<B: AdminBackend>(
     let lookup_target = username.clone();
     let existing = tokio::task::spawn_blocking(move || store.get_user(&lookup_target))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "loading user failed".to_owned(),
-            required_permission: None,
-        })??
+        .map_err(|_err| ApiError::internal("loading user failed"))??
         .ok_or_else(|| WebError::NotFound {
             kind: "user",
             id: username.clone(),
         })?;
     require_attenuation(&principal, existing.permissions)?;
 
+    let canonical_username = existing.username;
     let store = Arc::clone(&state.store);
-    let target = username.clone();
-    let pw = Zeroizing::new(body.password);
+    let target = canonical_username.clone();
+    let pw = body.password;
     tokio::task::spawn_blocking(move || store.set_user_password(&target, &pw))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "updating password failed".to_owned(),
-            required_permission: None,
-        })??;
-    for sid in state.sessions.invalidate_user(&username) {
+        .map_err(|_err| ApiError::internal("updating password failed"))??;
+    for sid in state.sessions.invalidate_user(&canonical_username) {
         let _locked = state.backend.authority_lock(&VaultScope::Session(sid)).await;
     }
     audit(
         &state,
         &principal,
         "user.passwd",
-        &username,
+        &canonical_username,
         "ok",
         "password rotated",
     )
@@ -1680,7 +1748,8 @@ async fn delete_user<B: AdminBackend>(
 ) -> ApiResult<Json<Value>> {
     let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, true).await?;
     principal.require(Permission::Certs)?;
-    if matches!(&principal, Principal::WebUser { username: me, .. } if me == &username) {
+    let trimmed_username = username.trim();
+    if matches!(&principal, Principal::WebUser { username: me, .. } if me == trimmed_username) {
         return Err(WebError::InvalidInput {
             message: "cannot delete your own active admin account".to_owned(),
         }
@@ -1690,32 +1759,31 @@ async fn delete_user<B: AdminBackend>(
     let lookup_target = username.clone();
     let existing = tokio::task::spawn_blocking(move || store.get_user(&lookup_target))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "loading user failed".to_owned(),
-            required_permission: None,
-        })??
+        .map_err(|_err| ApiError::internal("loading user failed"))??
         .ok_or_else(|| WebError::NotFound {
             kind: "user",
             id: username.clone(),
         })?;
     require_attenuation(&principal, existing.permissions)?;
 
+    let canonical_username = existing.username;
     let store = Arc::clone(&state.store);
-    let target = username.clone();
+    let target = canonical_username.clone();
     tokio::task::spawn_blocking(move || store.delete_user(&target))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "deleting user failed".to_owned(),
-            required_permission: None,
-        })??;
-    for sid in state.sessions.invalidate_user(&username) {
+        .map_err(|_err| ApiError::internal("deleting user failed"))??;
+    for sid in state.sessions.invalidate_user(&canonical_username) {
         let _locked = state.backend.authority_lock(&VaultScope::Session(sid)).await;
     }
-    audit(&state, &principal, "user.delete", &username, "ok", "deleted").await;
+    audit(
+        &state,
+        &principal,
+        "user.delete",
+        &canonical_username,
+        "ok",
+        "deleted",
+    )
+    .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1729,12 +1797,7 @@ async fn list_certs<B: AdminBackend>(
     let store = Arc::clone(&state.store);
     let certs = tokio::task::spawn_blocking(move || store.list_client_certs())
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "listing certificates failed".to_owned(),
-            required_permission: None,
-        })??;
+        .map_err(|_err| ApiError::internal("listing certificates failed"))??;
     Ok(Json(certs))
 }
 
@@ -1753,10 +1816,13 @@ struct IssueCertBody {
 #[derive(Serialize)]
 struct IssueCertResponse {
     record: ClientCertRecord,
-    ios_bundle: String,
-    qr_svg: String,
+    #[serde(with = "serde_zeroizing")]
+    ios_bundle: Zeroizing<String>,
+    #[serde(with = "serde_zeroizing")]
+    qr_svg: Zeroizing<String>,
     cert_pem: String,
-    key_pem: String,
+    #[serde(with = "serde_zeroizing")]
+    key_pem: Zeroizing<String>,
     ca_pem: String,
 }
 
@@ -1790,12 +1856,7 @@ async fn issue_cert<B: AdminBackend>(
         Ok::<_, WebError>((issued, record))
     })
     .await
-    .map_err(|_err| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        code: "internal_error",
-        message: "issuing certificate failed".to_owned(),
-        required_permission: None,
-    })??;
+    .map_err(|_err| ApiError::internal("issuing certificate failed"))??;
 
     let (issued, record) = issued_and_rec;
     audit(
@@ -1809,10 +1870,10 @@ async fn issue_cert<B: AdminBackend>(
     .await;
     Ok(Json(IssueCertResponse {
         record,
-        ios_bundle: issued.ios_bundle.to_string(),
+        ios_bundle: issued.ios_bundle,
         qr_svg: issued.qr_svg,
         cert_pem: issued.cert_pem,
-        key_pem: issued.key_pem.to_string(),
+        key_pem: issued.key_pem,
         ca_pem: issued.ca_pem,
     }))
 }
@@ -1836,12 +1897,7 @@ async fn update_cert_perms<B: AdminBackend>(
     let lookup_id = id.clone();
     let existing = tokio::task::spawn_blocking(move || store.get_client_cert(&lookup_id))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "loading certificate failed".to_owned(),
-            required_permission: None,
-        })??
+        .map_err(|_err| ApiError::internal("loading certificate failed"))??
         .ok_or_else(|| WebError::NotFound {
             kind: "certificate",
             id: id.clone(),
@@ -1849,16 +1905,17 @@ async fn update_cert_perms<B: AdminBackend>(
     require_attenuation(&principal, existing.permissions)?;
 
     let store = Arc::clone(&state.store);
-    let target = id.clone();
+    let target = existing.cert_id.clone();
     let rec =
         tokio::task::spawn_blocking(move || store.update_client_cert_permissions(&target, body.permissions))
             .await
-            .map_err(|_err| ApiError {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "internal_error",
-                message: "updating certificate failed".to_owned(),
-                required_permission: None,
-            })??;
+            .map_err(|_err| ApiError::internal("updating certificate failed"))??;
+    if !rec.permissions.can_sign_authority() || rec.permissions != existing.permissions {
+        let _locked = state
+            .backend
+            .authority_lock(&VaultScope::ClientCert(rec.cert_id.clone()))
+            .await;
+    }
     audit(
         &state,
         &principal,
@@ -1883,12 +1940,7 @@ async fn revoke_cert<B: AdminBackend>(
     let lookup_id = id.clone();
     let existing = tokio::task::spawn_blocking(move || store.get_client_cert(&lookup_id))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "loading certificate failed".to_owned(),
-            required_permission: None,
-        })??
+        .map_err(|_err| ApiError::internal("loading certificate failed"))??
         .ok_or_else(|| WebError::NotFound {
             kind: "certificate",
             id: id.clone(),
@@ -1897,16 +1949,11 @@ async fn revoke_cert<B: AdminBackend>(
 
     let store = Arc::clone(&state.store);
     let ca = Arc::clone(&state.ca);
-    let target = id.clone();
+    let target = existing.cert_id.clone();
     let (rec, crl) =
         tokio::task::spawn_blocking(move || store.revoke_client_cert_and_rebuild_crl(&ca, &target))
             .await
-            .map_err(|_err| ApiError {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "internal_error",
-                message: "revoking certificate failed".to_owned(),
-                required_permission: None,
-            })??;
+            .map_err(|_err| ApiError::internal("revoking certificate failed"))??;
     update_live_crl(&state.live_crl, &crl);
     let _locked = state
         .backend
@@ -1945,12 +1992,7 @@ async fn rotate_cert<B: AdminBackend>(
     let lookup_id = id.clone();
     let existing = tokio::task::spawn_blocking(move || store.get_client_cert(&lookup_id))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "loading certificate failed".to_owned(),
-            required_permission: None,
-        })??
+        .map_err(|_err| ApiError::internal("loading certificate failed"))??
         .ok_or_else(|| WebError::NotFound {
             kind: "certificate",
             id: id.clone(),
@@ -1987,12 +2029,7 @@ async fn rotate_cert<B: AdminBackend>(
         Ok::<_, WebError>((old.cert_id, issued, record, crl))
     })
     .await
-    .map_err(|_err| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        code: "internal_error",
-        message: "rotating certificate failed".to_owned(),
-        required_permission: None,
-    })??;
+    .map_err(|_err| ApiError::internal("rotating certificate failed"))??;
     update_live_crl(&state.live_crl, &crl);
     let _locked = state
         .backend
@@ -2009,10 +2046,10 @@ async fn rotate_cert<B: AdminBackend>(
     .await;
     Ok(Json(IssueCertResponse {
         record,
-        ios_bundle: issued.ios_bundle.to_string(),
+        ios_bundle: issued.ios_bundle,
         qr_svg: issued.qr_svg,
         cert_pem: issued.cert_pem,
-        key_pem: issued.key_pem.to_string(),
+        key_pem: issued.key_pem,
         ca_pem: issued.ca_pem,
     }))
 }
@@ -2039,12 +2076,7 @@ async fn refresh_admin_crl<B: AdminBackend>(
     let ca = Arc::clone(&state.ca);
     let crl = tokio::task::spawn_blocking(move || store.rebuild_crl(&ca, DEFAULT_CRL_VALIDITY_SECS))
         .await
-        .map_err(|_err| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal_error",
-            message: "rebuilding CRL failed".to_owned(),
-            required_permission: None,
-        })??;
+        .map_err(|_err| ApiError::internal("rebuilding CRL failed"))??;
     update_live_crl(&state.live_crl, &crl);
     audit(
         &state,
@@ -2056,4 +2088,185 @@ async fn refresh_admin_crl<B: AdminBackend>(
     )
     .await;
     Ok(Json(crl))
+}
+
+#[derive(Deserialize)]
+struct CreateCertInviteBody {
+    name: String,
+    #[serde(default)]
+    spoke_name: Option<String>,
+    permissions: PermissionSet,
+    #[serde(default)]
+    valid_days: Option<u32>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    hub_url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CreateCertInviteResponse {
+    invite_id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spoke_name: Option<String>,
+    permissions: PermissionSet,
+    valid_days: u32,
+    expires_at: u64,
+    enroll_token: String,
+    qr_svg: String,
+}
+
+async fn create_cert_invite<B: AdminBackend>(
+    State(state): State<Arc<AppState<B>>>,
+    peer: Option<Extension<PeerTlsInfo>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateCertInviteBody>,
+) -> ApiResult<Json<CreateCertInviteResponse>> {
+    let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, true).await?;
+    principal.require(Permission::Certs)?;
+    require_attenuation(&principal, body.permissions)?;
+    let ca = Arc::clone(&state.ca);
+    let store = Arc::clone(&state.store);
+    let hub_url = body
+        .hub_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| state.default_hub_url.clone());
+    let valid_days = body.valid_days.unwrap_or(DEFAULT_CLIENT_CERT_DAYS);
+    let ttl_secs = body.ttl_secs.unwrap_or(DEFAULT_CERT_INVITE_TTL_SECS);
+
+    let invite = tokio::task::spawn_blocking(move || {
+        store.create_cert_invite(
+            &ca,
+            &body.name,
+            body.spoke_name.as_deref(),
+            body.permissions,
+            valid_days,
+            ttl_secs,
+            &hub_url,
+            unix_now(),
+        )
+    })
+    .await
+    .map_err(|_err| ApiError::internal("creating certificate invite failed"))??;
+
+    audit(
+        &state,
+        &principal,
+        "cert.invite",
+        &invite.invite_id,
+        "ok",
+        &format!("name={} perms={}", invite.name, invite.permissions.to_csv()),
+    )
+    .await;
+
+    Ok(Json(CreateCertInviteResponse {
+        invite_id: invite.invite_id,
+        name: invite.name,
+        spoke_name: invite.spoke_name,
+        permissions: invite.permissions,
+        valid_days: invite.valid_days,
+        expires_at: invite.expires_at,
+        enroll_token: invite.enroll_token.as_str().to_owned(),
+        qr_svg: invite.qr_svg.as_str().to_owned(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct EnrollCertCsrBody {
+    #[serde(default)]
+    enroll_token: Option<String>,
+    #[serde(default)]
+    invite_id: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    csr_pem: String,
+}
+
+#[derive(Serialize)]
+struct EnrollCertCsrResponse {
+    record: ClientCertRecord,
+    cert_pem: String,
+    cert_der_b64: String,
+    ca_pem: String,
+    ca_cert_der_b64: String,
+    official_roots_pem: String,
+}
+
+async fn enroll_cert_csr<B: AdminBackend>(
+    State(state): State<Arc<AppState<B>>>,
+    peer: Option<Extension<PeerTlsInfo>>,
+    Json(body): Json<EnrollCertCsrBody>,
+) -> ApiResult<Json<EnrollCertCsrResponse>> {
+    let remote_ip = peer.as_ref().map(|Extension(p)| p.remote_addr.ip());
+    state
+        .rate_limiter
+        .check_login(remote_ip, "cert-enroll", Instant::now())?;
+
+    let (invite_id, secret) = if let Some(tok) = &body.enroll_token {
+        let parsed = parse_enroll_token(tok)?;
+        (parsed.invite_id, parsed.secret)
+    } else if let (Some(id), Some(sec)) = (body.invite_id, body.secret) {
+        (id, Zeroizing::new(sec))
+    } else {
+        return Err(WebError::InvalidInput {
+            message: "supply either `enroll_token` or (`invite_id` + `secret`)".to_owned(),
+        }
+        .into());
+    };
+
+    let store = Arc::clone(&state.store);
+    let ca = Arc::clone(&state.ca);
+    let csr_raw = body.csr_pem.into_bytes();
+    let inv_for_audit = invite_id.clone();
+    let redeemed = tokio::task::spawn_blocking(move || {
+        store.redeem_cert_invite_with_csr(&ca, &invite_id, &secret, &csr_raw, unix_now())
+    })
+    .await
+    .map_err(|_err| ApiError::internal("CSR enrollment task failed"))?;
+
+    let (record, artifact) = match redeemed {
+        Ok(pair) => {
+            state.rate_limiter.record_login_success(remote_ip, "cert-enroll");
+            pair
+        }
+        Err(err) => {
+            state
+                .rate_limiter
+                .record_login_failure(remote_ip, "cert-enroll", Instant::now());
+            audit_raw(
+                &state,
+                format!("invite:{inv_for_audit}"),
+                "enroll-token",
+                "cert.enroll",
+                inv_for_audit,
+                "denied",
+                err.to_string(),
+            )
+            .await;
+            return Err(err.into());
+        }
+    };
+
+    let cert_der_b64 = B64_STD.encode(&artifact.cert_der);
+    let ca_cert_der_b64 = B64_STD.encode(&state.ca.cert_der);
+    audit_raw(
+        &state,
+        format!("invite:{inv_for_audit}"),
+        "enroll-token",
+        "cert.enroll",
+        record.cert_id.clone(),
+        "ok",
+        format!("name={} perms={}", record.name, record.permissions.to_csv()),
+    )
+    .await;
+
+    Ok(Json(EnrollCertCsrResponse {
+        record,
+        cert_pem: artifact.cert_pem,
+        cert_der_b64,
+        ca_pem: artifact.ca_pem,
+        ca_cert_der_b64,
+        official_roots_pem: artifact.official_roots_pem,
+    }))
 }

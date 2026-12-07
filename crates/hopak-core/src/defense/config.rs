@@ -8,6 +8,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::IpNet;
+use crate::error::truncate_error_got;
 
 /// Hard compile-time cap on tracked offending source IPs (Linux server profile; matches the
 /// `size 4096` kernel nftables meter sets so userspace memory stays bounded under random-IP floods).
@@ -124,13 +125,14 @@ pub const MIN_TIMER_DURATION: Duration = Duration::from_secs(1);
 pub struct DefenseSettingError {
     /// Which setting was being parsed.
     pub what: &'static str,
-    /// The rejected text value.
+    /// The rejected text value (truncated to at most 64 characters).
     pub got: String,
 }
 
 const _: () = {
     const fn is_std_error<T: std::error::Error + Send + Sync + 'static>() {}
     is_std_error::<DefenseSettingError>();
+    assert!(size_of::<DefenseSettingError>() <= 64, "keep the Err side small");
 };
 
 /// Enforcement posture selectable in `<state_dir>/settings` and `hopakd` flags.
@@ -172,7 +174,7 @@ impl FromStr for DefenseMode {
             "off" => Ok(Self::Off),
             other => Err(DefenseSettingError {
                 what: "defense mode",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }
@@ -219,7 +221,7 @@ impl FromStr for NotrackPolicy {
             "never" => Ok(Self::Never),
             other => Err(DefenseSettingError {
                 what: "defense notrack policy",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }

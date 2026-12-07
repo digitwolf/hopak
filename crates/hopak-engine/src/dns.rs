@@ -30,6 +30,18 @@ pub struct DnsStats {
     pub malformed: u64,
 }
 
+/// Outcome of inspecting an outbound IP packet in [`MeshDns::handle_outbound_packet`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsPacketOutcome {
+    /// Synthesized IP+UDP Mesh DNS reply packet ready to inject back into utun.
+    Reply(Vec<u8>),
+    /// Packet targeted the local Mesh DNS responder on UDP port 53, so a malformed or unanswered
+    /// query must be dropped rather than forwarded into the tunnel.
+    DropMalformed,
+    /// Packet is not addressed to the local Mesh DNS responder; continue normal outbound filtering.
+    NotLocalDns,
+}
+
 /// In-tunnel Mesh DNS responder.
 #[derive(Debug, Clone)]
 pub struct MeshDns {
@@ -119,24 +131,32 @@ impl MeshDns {
     }
 
     /// Intercepts an outbound IPv4 or IPv6 UDP packet targeting port 53 on the mesh DNS sentinel (or this
-    /// node's own app addresses) and returns a complete IP+UDP reply packet ready for utun injection.
+    /// node's own app addresses) and returns a [`DnsPacketOutcome`].
     ///
-    /// Returns `None` if the packet is not a local Mesh DNS query or if no zone is loaded.
-    pub fn handle_outbound_packet(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-        let parsed = parse_ip_packet(packet)?;
+    /// Malformed or non-query DNS datagrams targeting the local responder return
+    /// [`DnsPacketOutcome::DropMalformed`] so callers drop them instead of forwarding them into the tunnel.
+    pub fn handle_outbound_packet(&mut self, packet: &[u8]) -> DnsPacketOutcome {
+        let Some(parsed) = parse_ip_packet(packet) else {
+            return DnsPacketOutcome::NotLocalDns;
+        };
         let L4Info::Udp {
             src_port,
             dst_port,
             payload,
         } = parsed.l4
         else {
-            return None;
+            return DnsPacketOutcome::NotLocalDns;
         };
         if dst_port != dns::PORT || !self.is_dns_target(parsed.dst) {
-            return None;
+            return DnsPacketOutcome::NotLocalDns;
         }
-        let (dns_reply, _) = self.respond_raw(payload)?;
-        build_udp_ip_packet(parsed.dst, dst_port, parsed.src, src_port, &dns_reply)
+        let Some((dns_reply, _)) = self.respond_raw(payload) else {
+            return DnsPacketOutcome::DropMalformed;
+        };
+        match build_udp_ip_packet(parsed.dst, dst_port, parsed.src, src_port, &dns_reply) {
+            Some(reply) => DnsPacketOutcome::Reply(reply),
+            None => DnsPacketOutcome::DropMalformed,
+        }
     }
 
     fn is_dns_target(&self, dst: IpAddr) -> bool {

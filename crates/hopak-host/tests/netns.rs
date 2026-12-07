@@ -4522,15 +4522,13 @@ fn edge_shield_table_dynamic_sets_counters_and_policy_routes_work_in_kernel() {
 
         // 3. Policy routing table 87 + rules 1000/1050/1100/1110 across all 3 target modes.
         let lan = IfName::new("lan0").unwrap();
-        host.apply_edge_policy_routes(
-            lan,
-            &hopak_host::EdgeRouteTarget::Interface {
-                iface: String::from("hpk0"),
-                tunnel_ipv6: false,
-            },
-        )
-        .await
-        .unwrap();
+        let hpk0_v4_only = hopak_host::EdgeRouteTarget::Interface {
+            iface: String::from("hpk0"),
+            tunnel_ipv6: false,
+        };
+        host.apply_edge_policy_routes(lan, &hpk0_v4_only).await.unwrap();
+        // Idempotent repeat reconcile keeps rules and routes intact without errors.
+        host.apply_edge_policy_routes(lan, &hpk0_v4_only).await.unwrap();
         let rules = sh(&["ip", "rule", "show"]);
         assert!(rules.contains("1000:"), "{rules}");
         assert!(rules.contains("1050:"), "{rules}");
@@ -4539,25 +4537,71 @@ fn edge_shield_table_dynamic_sets_counters_and_policy_routes_work_in_kernel() {
         let t87 = sh(&["ip", "route", "show", "table", "87"]);
         assert!(t87.contains("default dev hpk0"), "{t87}");
 
-        host.apply_edge_policy_routes(lan, &hopak_host::EdgeRouteTarget::FailClosedUnreachable)
-            .await
-            .unwrap();
-        let t87_closed = sh(&["ip", "route", "show", "table", "87"]);
-        assert!(t87_closed.contains("unreachable default"), "{t87_closed}");
+        // Switching to IPv6 tunnel mode updates IPv6 default route in place.
+        let hpk0_dual = hopak_host::EdgeRouteTarget::Interface {
+            iface: String::from("hpk0"),
+            tunnel_ipv6: true,
+        };
+        host.apply_edge_policy_routes(lan, &hpk0_dual).await.unwrap();
+        host.apply_edge_policy_routes(lan, &hpk0_dual).await.unwrap();
+        let t87_v6 = sh(&["ip", "-6", "route", "show", "table", "87"]);
+        assert!(t87_v6.contains("default dev hpk0"), "{t87_v6}");
 
-        host.apply_edge_policy_routes(lan, &hopak_host::EdgeRouteTarget::FailOpenMain)
-            .await
-            .unwrap();
-        let t87_open = sh(&["ip", "route", "show", "table", "87"]);
-        assert!(t87_open.trim().is_empty(), "{t87_open}");
+        // Reconciling against a missing interface returns Err without clearing active table 87 routes.
+        let missing = hopak_host::EdgeRouteTarget::Interface {
+            iface: String::from("hpk-missing0"),
+            tunnel_ipv6: false,
+        };
+        assert!(host.apply_edge_policy_routes(lan, &missing).await.is_err());
+        let t87_still = sh(&["ip", "route", "show", "table", "87"]);
+        assert!(t87_still.contains("default dev hpk0"), "{t87_still}");
 
-        // 4. Clean teardown removes table inet hopak-edge and all policy rules.
-        host.teardown_edge_policy_routes().await.unwrap();
-        host.teardown_edge_table().await.unwrap();
-        let tables_after = sh(&["nft", "list", "tables"]);
-        assert!(!tables_after.contains("hopak-edge"), "{tables_after}");
-
+        verify_fail_modes_ext_link_and_teardown(&host, lan).await;
         drop(host);
         task.abort();
     });
+}
+
+async fn verify_fail_modes_ext_link_and_teardown(host: &LinuxHost, lan: IfName) {
+    use std::net::Ipv4Addr;
+
+    host.apply_edge_policy_routes(lan, &hopak_host::EdgeRouteTarget::FailClosedUnreachable)
+        .await
+        .expect("fail closed");
+    host.apply_edge_policy_routes(lan, &hopak_host::EdgeRouteTarget::FailClosedUnreachable)
+        .await
+        .expect("idempotent fail closed");
+    assert!(sh(&["ip", "route", "show", "table", "87"]).contains("unreachable default"));
+
+    host.apply_edge_policy_routes(lan, &hopak_host::EdgeRouteTarget::FailOpenMain)
+        .await
+        .expect("fail open");
+    host.apply_edge_policy_routes(lan, &hopak_host::EdgeRouteTarget::FailOpenMain)
+        .await
+        .expect("idempotent fail open");
+    assert_eq!(sh(&["ip", "route", "show", "table", "87"]).trim(), "");
+
+    sh(&["ip", "link", "add", "hpk-ext0", "type", "dummy"]);
+    let ext_v6: std::net::Ipv6Addr = "2001:db8:87::2".parse().expect("valid v6");
+    host.configure_ext_link("hpk-ext0", Ipv4Addr::new(198, 51, 100, 2), Some(ext_v6))
+        .await
+        .expect("configure ext link");
+    host.configure_ext_link("hpk-ext0", Ipv4Addr::new(198, 51, 100, 2), Some(ext_v6))
+        .await
+        .expect("idempotent configure ext link");
+    let ext_addrs = sh(&["ip", "addr", "show", "dev", "hpk-ext0"]);
+    assert!(ext_addrs.contains("198.51.100.2/32"), "{ext_addrs}");
+    assert!(ext_addrs.contains("2001:db8:87::2/128"), "{ext_addrs}");
+    assert!(!ext_addrs.contains("tentative"), "{ext_addrs}");
+    host.delete_ext_link("hpk-ext0").await.expect("delete ext link");
+    host.delete_ext_link("hpk-ext0")
+        .await
+        .expect("idempotent delete ext link");
+
+    host.teardown_edge_policy_routes()
+        .await
+        .expect("teardown edge policy routes");
+    host.teardown_edge_table().await.expect("teardown edge table");
+    let tables_after = sh(&["nft", "list", "tables"]);
+    assert!(!tables_after.contains("hopak-edge"), "{tables_after}");
 }

@@ -424,7 +424,8 @@ impl EdgeRouter {
                 self.transition(degraded, "all_exits_unhealthy", actions);
             }
             ExitState::FailOpenDegraded | ExitState::FailClosed | ExitState::EmergencyFailOpen { .. } => {
-                // First check if a healthy exit has satisfied `recovery_hold` (or immediate on operator select).
+                // First check if a healthy exit has satisfied `recovery_hold` (or immediate on
+                // operator select).
                 let require_hold = reason != "operator_select";
                 if let Some(healthy) = self.best_healthy_exit(now, require_hold) {
                     self.transition(ExitState::Active(healthy), "exit_recovered", actions);

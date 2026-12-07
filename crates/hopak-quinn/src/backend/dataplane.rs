@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use hopak_core::IpNet;
 use hopak_core::defense::RejectReason;
-use hopak_proto::WgPublicKey;
+use hopak_proto::{MeshId, WgPublicKey, chain};
 use quinn::{Connection, ConnectionError, Endpoint, SendDatagramError, VarInt};
 use rustls_pki_types::CertificateDer;
 use tokio::runtime::Handle;
@@ -20,7 +20,8 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use webpki::EndEntityCert;
 
-use crate::certs::{extract_peer_key, peer_server_name};
+use crate::backend::config::MAX_CONCURRENT_SERVER_CONNECTIONS;
+use crate::certs::{extract_peer_key, peer_server_name_for};
 use crate::defense::DefenseTelemetry;
 use crate::mux::{PeerMuxState, authenticated_rx_frames};
 use crate::slab::BytesSlabPool;
@@ -37,6 +38,9 @@ const EGRESS_BATCH_LIMIT: usize = 32;
 const INGRESS_GRO_BATCH_LIMIT: usize = 64;
 /// Maximum entries in the per-loop destination IP route cache before clearing to stay bounded.
 const MAX_ROUTE_CACHE_ENTRIES: usize = 256;
+/// Maximum concurrent inbound QUIC mTLS handshakes tracked in [`spawn_accept_loop`]; excess
+/// attempts are refused immediately so handshake floods cannot exhaust memory or task slots.
+const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 
 /// Per-peer runtime state inside [`super::QuinnBackend`].
 pub(crate) struct PeerRuntime {
@@ -129,6 +133,7 @@ pub(crate) struct SharedPipeline {
     pub(crate) runtime: Handle,
     pub(crate) endpoint: Endpoint,
     pub(crate) local_key: WgPublicKey,
+    pub(crate) mesh_id: Option<MeshId>,
     pub(crate) peers: Arc<Mutex<BTreeMap<WgPublicKey, PeerRuntime>>>,
     pub(crate) mux: Arc<Mutex<PeerMuxState>>,
     pub(crate) sink: PacketSink,
@@ -199,6 +204,9 @@ pub(crate) fn spawn_accept_loop(pipe: SharedPipeline) -> JoinHandle<()> {
     rt.spawn(async move {
         let mut handshakes = JoinSet::new();
         loop {
+            // CANCELLATION SAFETY: `pipe.endpoint.accept()` and `handshakes.join_next()` are
+            // cancel-safe; neither drops an accepted connection or completed task result when the
+            // other branch wins.
             tokio::select! {
                 maybe_inc = pipe.endpoint.accept() => {
                     let Some(incoming) = maybe_inc else {
@@ -222,75 +230,98 @@ pub(crate) fn spawn_accept_loop(pipe: SharedPipeline) -> JoinHandle<()> {
                         }
                         continue;
                     };
+                    if handshakes.len() >= MAX_CONCURRENT_HANDSHAKES
+                        || pipe.endpoint.open_connections() >= MAX_CONCURRENT_SERVER_CONNECTIONS
+                    {
+                        incoming.refuse();
+                        continue;
+                    }
                     let Ok(connecting) = incoming.accept() else {
                         continue;
                     };
                     let inner_pipe = pipe.clone();
                     let spawn_rt = pipe.runtime.clone();
-                    handshakes.spawn_on(async move {
-                        let conn = match connecting.await {
-                            Ok(conn) => conn,
-                            Err(err) => {
-                                tracing::debug!(error = %err, "inbound QUIC mTLS handshake failed");
-                                if is_tls_cert_rejection(&err) {
-                                    let src_addr = inner_pipe
-                                        .mux
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .physical_addr_for_virtual(virtual_addr)
-                                        .or(phys_addr);
-                                    if let Some(addr) = src_addr {
-                                        inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
-                                    }
-                                }
-                                return;
-                            }
-                        };
-                        let Some(peer_key) = verified_peer_key_of(&conn) else {
-                            tracing::warn!("inbound QUIC peer certificate lacked hopak peer identity");
-                            conn.close(VarInt::from_u32(1), b"missing peer identity");
-                            inner_pipe
-                                .mux
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clear_pending_handshake(&initial_expected_peer);
-                            if let Some(addr) = phys_addr {
-                                inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
-                            }
-                            return;
-                        };
-                        // Enforce strict outer-mux-slot to inner-TLS peer channel binding (CRYPTO-02).
-                        let (current_expected_peer, current_phys) = {
-                            let mut mux_guard = inner_pipe
-                                .mux
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let expected = mux_guard.peer_key_for_virtual(virtual_addr);
-                            let phys = mux_guard.physical_addr_for_virtual(virtual_addr);
-                            if peer_key != initial_expected_peer || expected != Some(peer_key) {
-                                mux_guard.clear_pending_handshake(&initial_expected_peer);
-                            }
-                            (expected, phys)
-                        };
-                        if peer_key != initial_expected_peer || current_expected_peer != Some(peer_key) {
-                            tracing::warn!(
-                                cert_peer = %peer_key,
-                                slot_peer = %initial_expected_peer,
-                                "inbound QUIC peer identity mismatched outer mux slot"
-                            );
-                            conn.close(VarInt::from_u32(1), b"channel binding mismatch");
-                            if let Some(addr) = current_phys.or(phys_addr) {
-                                inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
-                            }
-                            return;
-                        }
-                        install_connection(&inner_pipe, peer_key, conn, false);
-                    }, &spawn_rt);
+                    handshakes.spawn_on(
+                        complete_inbound_handshake(
+                            inner_pipe,
+                            connecting,
+                            virtual_addr,
+                            initial_expected_peer,
+                            phys_addr,
+                        ),
+                        &spawn_rt,
+                    );
                 }
                 Some(_) = handshakes.join_next(), if !handshakes.is_empty() => {}
             }
         }
     })
+}
+
+async fn complete_inbound_handshake(
+    inner_pipe: SharedPipeline,
+    connecting: quinn::Connecting,
+    virtual_addr: SocketAddr,
+    initial_expected_peer: WgPublicKey,
+    phys_addr: Option<SocketAddr>,
+) {
+    let conn = match connecting.await {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::debug!(error = %chain(&err), "inbound QUIC mTLS handshake failed");
+            if is_tls_cert_rejection(&err) {
+                let src_addr = inner_pipe
+                    .mux
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .physical_addr_for_virtual(virtual_addr)
+                    .or(phys_addr);
+                if let Some(addr) = src_addr {
+                    inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
+                }
+            }
+            return;
+        }
+    };
+    let Some(peer_key) = verified_peer_key_of(&conn) else {
+        tracing::warn!("inbound QUIC peer certificate lacked hopak peer identity");
+        conn.close(VarInt::from_u32(1), b"missing peer identity");
+        inner_pipe
+            .mux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_pending_handshake(&initial_expected_peer);
+        if let Some(addr) = phys_addr {
+            inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
+        }
+        return;
+    };
+    // Enforce strict outer-mux-slot to inner-TLS peer channel binding (CRYPTO-02).
+    let (current_expected_peer, current_phys) = {
+        let mut mux_guard = inner_pipe
+            .mux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected = mux_guard.peer_key_for_virtual(virtual_addr);
+        let phys = mux_guard.physical_addr_for_virtual(virtual_addr);
+        if peer_key != initial_expected_peer || expected != Some(peer_key) {
+            mux_guard.clear_pending_handshake(&initial_expected_peer);
+        }
+        (expected, phys)
+    };
+    if peer_key != initial_expected_peer || current_expected_peer != Some(peer_key) {
+        tracing::warn!(
+            cert_peer = %peer_key,
+            slot_peer = %initial_expected_peer,
+            "inbound QUIC peer identity mismatched outer mux slot"
+        );
+        conn.close(VarInt::from_u32(1), b"channel binding mismatch");
+        if let Some(addr) = current_phys.or(phys_addr) {
+            inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
+        }
+        return;
+    }
+    install_connection(&inner_pipe, peer_key, conn, false);
 }
 
 pub(crate) fn spawn_egress_loop(pipe: SharedPipeline, source: EgressSource) -> JoinHandle<()> {
@@ -529,7 +560,7 @@ pub(crate) fn ensure_connecting(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear_pending_handshake(&peer_key);
-    let server_name = peer_server_name(peer_key);
+    let server_name = peer_server_name_for(peer_key, pipe.mesh_id);
     let Ok(connecting) = pipe.endpoint.connect(vaddr, &server_name) else {
         return;
     };
@@ -537,10 +568,29 @@ pub(crate) fn ensure_connecting(
     peer.connecting = true;
     let task_pipe = pipe.clone();
     peer.connect_task = Some(pipe.runtime.spawn(async move {
-        if let Ok(conn) = connecting.await {
-            if verified_peer_key_of(&conn) != Some(peer_key) {
-                tracing::warn!(peer = %peer_key, "outbound QUIC peer certificate key mismatch");
-                conn.close(VarInt::from_u32(2), b"peer key mismatch");
+        match connecting.await {
+            Ok(conn) => {
+                if verified_peer_key_of(&conn) != Some(peer_key) {
+                    tracing::warn!(peer = %peer_key, "outbound QUIC peer certificate key mismatch");
+                    conn.close(VarInt::from_u32(2), b"peer key mismatch");
+                    let mut g = task_pipe
+                        .peers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(p) = g.get_mut(&peer_key) {
+                        p.connecting = false;
+                        p.connect_task = None;
+                    }
+                    return;
+                }
+                install_connection(&task_pipe, peer_key, conn, true);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    peer = %peer_key,
+                    error = %chain(&err),
+                    "outbound QUIC mTLS handshake did not complete"
+                );
                 let mut g = task_pipe
                     .peers
                     .lock()
@@ -549,18 +599,6 @@ pub(crate) fn ensure_connecting(
                     p.connecting = false;
                     p.connect_task = None;
                 }
-                return;
-            }
-            install_connection(&task_pipe, peer_key, conn, true);
-        } else {
-            tracing::debug!(peer = %peer_key, "outbound QUIC mTLS handshake did not complete");
-            let mut g = task_pipe
-                .peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(p) = g.get_mut(&peer_key) {
-                p.connecting = false;
-                p.connect_task = None;
             }
         }
     }));
@@ -834,15 +872,16 @@ pub(crate) fn rearm_keepalive(runtime: &Handle, peer: &mut PeerRuntime) {
     }));
 }
 
-pub(crate) fn peer_leaf_cert_of(conn: &Connection) -> Option<CertificateDer<'static>> {
+pub(crate) fn peer_cert_chain_of(conn: &Connection) -> Option<Vec<CertificateDer<'static>>> {
     let any = conn.peer_identity()?;
     let certs = any.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-    certs.into_iter().next()
+    Some(*certs)
 }
 
 fn verified_peer_key_of(conn: &Connection) -> Option<WgPublicKey> {
-    let leaf = peer_leaf_cert_of(conn)?;
-    let parsed = EndEntityCert::try_from(&leaf).ok()?;
+    let certs = peer_cert_chain_of(conn)?;
+    let leaf = certs.first()?;
+    let parsed = EndEntityCert::try_from(leaf).ok()?;
     extract_peer_key(&parsed)
 }
 
@@ -860,6 +899,7 @@ mod tests {
     use crate::backend::config::{build_endpoint_config, build_quic_configs};
     use crate::certs::{
         CERT_ROTATION_SECS, OwnerCaSigner, build_node_cert_with_seed, derive_participant_spki_from_seed,
+        peer_server_name,
     };
     use crate::defense::{DEFAULT_DEFENSE_CHANNEL_CAPACITY, DefenseTelemetryReceiver, FastDropCache};
     use crate::mux::{PeerMuxSocket, TcpFallbackCounters, TcpRxQueue, bind_udp_socket};

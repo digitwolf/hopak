@@ -177,6 +177,8 @@ pub struct CrlChange {
     pub replaced: Option<CrlNumber>,
     /// Number of revocation entries in the newly applied CRL.
     pub entries: usize,
+    /// The alarm this CRL raised: [`Alarm::CrlConflict`] when replacing a distinct equal-number CRL.
+    pub alarm: Option<Alarm>,
 }
 
 /// What holds a WireGuard public key, so that no node record of another node may claim it (DESIGN.md

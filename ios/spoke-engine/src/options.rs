@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -16,7 +17,7 @@ pub use hopak_core::{
     TunnelSettingError,
 };
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Maximum length of the JSON options payload accepted across the C ABI (two base64-encoded 32 KiB
 /// `ML-DSA-87` X.509 DER certificates plus metadata fit easily under 128 KiB).
@@ -24,13 +25,16 @@ pub const MAX_OPTIONS_JSON_LEN: usize = 128 * 1024;
 /// Maximum decoded byte length of one DER X.509 certificate (`ML-DSA-87` certs are ~7.5 KiB).
 const MAX_CERT_DER_LEN: usize = 32 * 1024;
 
-/// Which tunnel backend runs on the iOS spoke engine.
+/// Which tunnel backend runs on the iOS/Android spoke engine.
+///
+/// Post-quantum QUIC + X.509 mTLS (`Quinn`) is the primary default; WireGuard (`WireGuard`) remains
+/// selectable as a classical fallback and stock-app compatibility path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpokeBackend {
-    /// Userspace WireGuard (`gotatun`, compatible with stock WireGuard gateways).
-    WireGuard,
-    /// Post-quantum QUIC + `rustls` mTLS (`hopak-quinn`, CNSA 2.0 `SelfIssued` + `OwnerCa`).
+    /// Post-quantum QUIC + `rustls` mTLS (`hopak-quinn`, CNSA 2.0 `SelfIssued` + `OwnerCa`, primary default).
     Quinn,
+    /// Userspace WireGuard (`gotatun`, selectable fallback compatible with stock WireGuard gateways).
+    WireGuard,
 }
 
 impl SpokeBackend {
@@ -84,20 +88,26 @@ pub const fn compiled_protocols() -> SupportedProtocols {
 }
 
 /// Returns the default active spoke backend for the compiled feature set.
+///
+/// Post-quantum QUIC + X.509 mTLS (`SpokeBackend::Quinn`) is the primary default whenever
+/// `backend-quinn` is compiled in; WireGuard (`SpokeBackend::WireGuard`) is the fallback.
 pub const fn default_backend() -> SpokeBackend {
-    if cfg!(feature = "backend-gotatun") {
-        SpokeBackend::WireGuard
-    } else {
+    if cfg!(feature = "backend-quinn") {
         SpokeBackend::Quinn
+    } else {
+        SpokeBackend::WireGuard
     }
 }
 
 /// Errors produced when parsing or validating [`TunnelOptions`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum OptionsError {
-    /// JSON failed to parse or was not an object.
-    #[error("invalid tunnel options JSON: {0}")]
-    Json(String),
+    /// JSON syntax failed to parse (`serde_json::Error` reports only reason, line, and column).
+    #[error("invalid tunnel options JSON")]
+    JsonSyntax(#[source] Arc<serde_json::Error>),
+    /// Parsed JSON value was not an object.
+    #[error("invalid tunnel options JSON: expected a JSON object")]
+    NotAnObject,
     /// A field had an invalid type or value.
     #[error("invalid tunnel option `{field}`: {detail}")]
     InvalidField {
@@ -114,6 +124,36 @@ pub enum OptionsError {
         /// Compiled protocol set.
         compiled: SupportedProtocols,
     },
+}
+
+/// Guard wrapping a parsed `serde_json::Value` that wipes every owned `String` leaf on drop (both
+/// on `Ok` and `Err` paths) so secret options (`quic_identity_seed_base64`) never linger in freed
+/// heap memory.
+struct ZeroizingJson(Value);
+
+impl ZeroizingJson {
+    fn wipe_value(val: &mut Value) {
+        match val {
+            Value::String(s) => s.zeroize(),
+            Value::Array(items) => {
+                for item in items {
+                    Self::wipe_value(item);
+                }
+            }
+            Value::Object(map) => {
+                for (_, item) in map.iter_mut() {
+                    Self::wipe_value(item);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
+impl Drop for ZeroizingJson {
+    fn drop(&mut self) {
+        Self::wipe_value(&mut self.0);
+    }
 }
 
 /// Runtime tunnel backend and post-quantum options for [`crate::Engine::start_with_options`].
@@ -191,9 +231,11 @@ impl TunnelOptions {
             defaults.validate()?;
             return Ok(defaults);
         }
-        let value: Value = serde_json::from_str(text).map_err(|err| OptionsError::Json(err.to_string()))?;
-        let Some(obj) = value.as_object() else {
-            return Err(OptionsError::Json("expected a JSON object".to_owned()));
+        let value = ZeroizingJson(
+            serde_json::from_str(text).map_err(|source| OptionsError::JsonSyntax(Arc::new(source)))?,
+        );
+        let Some(obj) = value.0.as_object() else {
+            return Err(OptionsError::NotAnObject);
         };
 
         let mut opts = Self::default();
@@ -419,6 +461,8 @@ mod tests {
     fn defaults_and_json_roundtrip() {
         let def = TunnelOptions::from_json("").unwrap();
         assert_eq!(def.backend, default_backend());
+        #[cfg(feature = "backend-quinn")]
+        assert_eq!(def.backend, SpokeBackend::Quinn);
         assert_eq!(def.protocols, compiled_protocols());
         assert_eq!(def.quic_port, DEFAULT_QUIC_PORT);
         assert_eq!(def.cert_mode, CertMode::SelfIssued);
@@ -437,7 +481,15 @@ mod tests {
         {
             assert!(TunnelOptions::from_json(r#"{"backend": "quinn", "protocols": "wireguard"}"#).is_err());
             let parsed = TunnelOptions::from_json(
-                r#"{"backend": "quinn", "protocols": "both", "quic_port": 51822, "cert_mode": "self-issued", "pq_kem": "mlkem1024", "pq_sig": "mldsa87", "congestion": "bbr"}"#,
+                r#"{
+                    "backend": "quinn",
+                    "protocols": "both",
+                    "quic_port": 51822,
+                    "cert_mode": "self-issued",
+                    "pq_kem": "mlkem1024",
+                    "pq_sig": "mldsa87",
+                    "congestion": "bbr"
+                }"#,
             )
             .unwrap();
             assert_eq!(parsed.backend, SpokeBackend::Quinn);
@@ -450,7 +502,12 @@ mod tests {
     fn owner_ca_requires_both_certs_and_decodes_base64() {
         assert!(TunnelOptions::from_json(r#"{"backend": "quinn", "cert_mode": "owner-ca"}"#).is_err());
         let ok = TunnelOptions::from_json(
-            r#"{"backend": "quinn", "cert_mode": "owner-ca", "owner_ca_cert_base64": "AQID", "participant_cert_base64": "BAUG"}"#,
+            r#"{
+                "backend": "quinn",
+                "cert_mode": "owner-ca",
+                "owner_ca_cert_base64": "AQID",
+                "participant_cert_base64": "BAUG"
+            }"#,
         )
         .unwrap();
         assert_eq!(ok.owner_ca_cert_der.as_deref(), Some(&[1, 2, 3][..]));
@@ -474,5 +531,36 @@ mod tests {
         assert!(!dbg.contains("171"), "seed bytes must not appear in Debug: {dbg}");
         assert!(TunnelOptions::from_json(r#"{"quic_identity_seed_base64": "AQID"}"#).is_err());
         assert!(TunnelOptions::from_json(r#"{"peer_spki_commit_base64": "AQID"}"#).is_err());
+    }
+
+    #[test]
+    fn zeroizing_json_wipes_strings_and_parse_errors_never_echo_secrets() {
+        let secret_b64 = STANDARD.encode([0x5A_u8; 32]);
+        let mut tree = serde_json::json!({
+            "quic_identity_seed_base64": secret_b64,
+            "nested": ["nested-secret", {"inner": "leaf-secret"}],
+            "port": 51822,
+            "flag": true,
+        });
+        ZeroizingJson::wipe_value(&mut tree);
+        assert_eq!(tree["quic_identity_seed_base64"].as_str(), Some(""));
+        assert_eq!(tree["nested"][0].as_str(), Some(""));
+        assert_eq!(tree["nested"][1]["inner"].as_str(), Some(""));
+
+        let malformed = format!(r#"{{"quic_identity_seed_base64": "{secret_b64}", broken}}"#);
+        let err = TunnelOptions::from_json(&malformed).unwrap_err();
+        let rendered = crate::engine::chain(&err);
+        let debug_str = format!("{err:?}");
+        assert!(!rendered.contains(&secret_b64), "{rendered}");
+        assert!(!rendered.contains(&secret_b64[..12]), "{rendered}");
+        assert!(!debug_str.contains(&secret_b64), "{debug_str}");
+        assert!(!debug_str.contains(&secret_b64[..12]), "{debug_str}");
+
+        let non_object = format!(r#"["{secret_b64}"]"#);
+        let non_obj_err = TunnelOptions::from_json(&non_object).unwrap_err();
+        assert!(
+            matches!(non_obj_err, OptionsError::NotAnObject),
+            "{non_obj_err:?}"
+        );
     }
 }

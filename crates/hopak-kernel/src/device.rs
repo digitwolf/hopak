@@ -287,6 +287,12 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: if cfg!(miri) { 16 } else { 256 },
+            ..ProptestConfig::default()
+        })]
+
         #[test]
         fn applying_the_difference_gives_what_was_wanted(held in prefixes(), wanted in prefixes()) {
             let change = PrefixChange::between(&held, &wanted);

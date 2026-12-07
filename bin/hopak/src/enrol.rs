@@ -204,7 +204,7 @@ async fn sign_invite(
     // the agent if this one could not: an invite whose token was never shown is withdrawn with revoke.
     let text = join_token(mesh, session, &roster, &host, node, &seed, not_after)?;
     drop(seed);
-    let signed = session.sign_and_record(&roster, out)?;
+    let signed = session.sign_and_record(&roster, out).await?;
     let withdraw = || {
         format!(
             "roster {serial} lists the invite {name:?}, whose token was not shown: once the local agent \
@@ -280,7 +280,7 @@ pub(crate) async fn sign_invite_for_web(
     let serial = roster.serial();
     let text = join_token(mesh, session, &roster, &host, node, &seed, not_after)?;
     drop(seed);
-    let signed = session.sign_and_record(&roster, out)?;
+    let signed = session.sign_and_record(&roster, out).await?;
     session.hand_signed(&signed, serial, out).await?;
     session.finish(paths, &signed, serial, out).await?;
     let token_str = text.expose_str().to_owned();
@@ -536,7 +536,7 @@ async fn held_redemption(
         if record.key_id() != identity.key_id() {
             continue;
         }
-        if let Ok(record) = record.verify(mesh, identity)
+        if let Ok(record) = record.verify(mesh, identity.clone())
             && record.object().node_id() == member.node_id()
         {
             return Ok(match watch.held {
@@ -622,9 +622,11 @@ fn join_token(
     seed: &InviteSeed,
     not_after: WallTime,
 ) -> anyhow::Result<TokenText> {
+    let (authority_pub, authority_pub_sha384) =
+        hopak_proto::TokenAuthority::encode_key_fields(session.authority.public_key());
     let message = wire::Token {
         mesh_id: mesh.into(),
-        authority_pub: session.authority.public_key().to_wire(),
+        authority_pub,
         roster_serial: roster.serial().get(),
         roster_hash: hopak_trust::roster_hash(roster).into(),
         introducer: Some(wire::token::Introducer {
@@ -641,6 +643,7 @@ fn join_token(
         invite_seed: seed.expose_bytes().to_vec(),
         not_after: not_after.as_secs(),
         dial_out: false,
+        authority_pub_sha384,
     };
     drop(JoinToken::try_from(&message).context("the join token breaks a rule; nothing was signed")?);
     token::encode(&message).context("the join token cannot be written; nothing was signed")
@@ -989,7 +992,7 @@ async fn sign_member(
         );
     }
     let mut message = session.base.message()?;
-    let name = roster::confirm_invite(&mut message, node, identity)?;
+    let name = roster::confirm_invite(&mut message, node, &identity)?;
     let roster = session.successor(message)?;
     let signed = session.sign_roster(&roster, out).await?;
     writeln!(
@@ -1046,10 +1049,10 @@ mod tests {
         let spoke_endpoint = "home.example.net:51820".parse().unwrap();
         let mut message = roster::init_roster(
             mesh(),
-            authority.public_key(),
+            &authority.public_key(),
             "100.80.7.0/24".parse().unwrap(),
             "hub",
-            identity.public_key(),
+            &identity.public_key(),
             &spoke_endpoint,
             WallTime::from(T0),
         );

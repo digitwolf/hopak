@@ -212,7 +212,7 @@ impl fmt::Debug for InviteKeys {
 
 /// The public halves of the invite's keys: what tells one token from another, and what the roster's `Invite`
 /// entry must list for the `Enrol` to be sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InvitePublic {
     /// The credential key's public half: the entry's `cred_pub`.
     pub(crate) credential: SigPublicKey,
@@ -857,6 +857,7 @@ mod tests {
             invite_seed: vec![seed; 32],
             not_after: NOT_AFTER,
             dial_out: false,
+            authority_pub_sha384: Vec::new(),
         }
     }
 
@@ -1593,11 +1594,11 @@ mod tests {
         let anchor = anchor();
         let public = invite_keys().public();
         assert_eq!(anchor.invite(), public);
-        assert!(anchor.is_token(anchor.mesh, anchor.node, public));
+        assert!(anchor.is_token(anchor.mesh, anchor.node, &public));
         let other = InviteKeys::derive(&check_token(&text(&message(0x5F)), at(T0)).unwrap())
             .unwrap()
             .public();
-        assert!(!anchor.is_token(anchor.mesh, anchor.node, other));
-        assert!(!anchor.is_token(anchor.mesh, NodeId::new(6).unwrap(), public));
+        assert!(!anchor.is_token(anchor.mesh, anchor.node, &other));
+        assert!(!anchor.is_token(anchor.mesh, NodeId::new(6).unwrap(), &public));
     }
 }

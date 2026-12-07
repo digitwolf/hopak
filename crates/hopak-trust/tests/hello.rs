@@ -35,14 +35,14 @@ fn a_hello_signature_verifies_against_the_clients_key() -> TestResult {
     let identity = identity_key(0xB3);
     let signature = identity.sign_hello(mesh(), &hello());
     assert_eq!(signature.alg(), SigAlg::Ed25519);
-    hello().verify(mesh(), identity.public_key(), &signature)?;
+    hello().verify(mesh(), &identity.public_key(), &signature)?;
 
     // The signature travels bare in `Auth` and comes back through its wire form.
-    let sent: Vec<u8> = signature.into();
+    let sent: Vec<u8> = signature.clone().into();
     assert_eq!(sent.len(), 64);
     let received = Signature::from_wire(identity.public_key().alg(), &sent)?;
     assert_eq!(received, signature);
-    hello().verify(mesh(), identity.public_key(), &received)?;
+    hello().verify(mesh(), &identity.public_key(), &received)?;
     Ok(())
 }
 
@@ -51,7 +51,7 @@ fn a_hello_signed_by_another_key_is_refused() {
     let signature = identity_key(0xB3).sign_hello(mesh(), &hello());
     let other = identity_key(0xB4).public_key();
     let error = hello()
-        .verify(mesh(), other, &signature)
+        .verify(mesh(), &other, &signature)
         .expect_err("another key");
     let SignedError::Signature { kind, key_id } = &error else {
         panic!("{error:?}")
@@ -68,7 +68,7 @@ fn a_hello_is_bound_to_its_mesh() {
     let identity = identity_key(0xB3);
     let signature = identity.sign_hello(mesh(), &hello());
     let error = hello()
-        .verify(other_mesh(), identity.public_key(), &signature)
+        .verify(other_mesh(), &identity.public_key(), &signature)
         .expect_err("another mesh");
     assert!(matches!(error, SignedError::Signature { .. }), "{error:?}");
 }
@@ -80,7 +80,7 @@ fn a_hello_under_a_key_of_small_order_is_refused() {
     neutral[0] = 1;
     let key = SigPublicKey::ed25519(neutral);
     let forged = Signature::from_wire(SigAlg::Ed25519, &[neutral, [0; 32]].concat()).expect("64 bytes");
-    let error = hello().verify(mesh(), key, &forged).expect_err("a weak key");
+    let error = hello().verify(mesh(), &key, &forged).expect_err("a weak key");
     let SignedError::Key { kind, source } = error else {
         panic!("{error:?}")
     };
@@ -107,7 +107,7 @@ fn a_signature_over_an_object_is_no_hello_signature() -> TestResult {
     let as_statement = raw_signed(&[0xB3; 32], SignedKind::Freshness, mesh(), &signed_bytes);
     let crossed = Signature::from_wire(SigAlg::Ed25519, &as_statement.sig)?;
     let error = hello()
-        .verify(mesh(), identity.public_key(), &crossed)
+        .verify(mesh(), &identity.public_key(), &crossed)
         .expect_err("signed as another kind");
     assert!(matches!(error, SignedError::Signature { .. }), "{error:?}");
     Ok(())
@@ -193,7 +193,7 @@ proptest! {
             binding: ChannelBinding::from_wg_keys(&hub, &phone),
         };
         let signature = identity.sign_hello(mesh(), &signed);
-        signed.verify(mesh(), identity.public_key(), &signature)?;
+        signed.verify(mesh(), &identity.public_key(), &signature)?;
 
         // The server builds the value from what it saw. One difference in any field, and it is refused.
         let flip = |mut bytes: [u8; 32]| {
@@ -212,17 +212,17 @@ proptest! {
             }
         };
         prop_assert_ne!(seen, signed);
-        let outcome = seen.verify(mesh(), identity.public_key(), &signature);
+        let outcome = seen.verify(mesh(), &identity.public_key(), &signature);
         prop_assert!(matches!(outcome, Err(SignedError::Signature { .. })), "{outcome:?}");
 
         // Swapping the two nonces, or the two node ids, is a difference like any other.
         if nonces.0 != nonces.1 {
             let swapped = HelloAuth { nonce_s: signed.nonce_c, nonce_c: signed.nonce_s, ..signed };
-            prop_assert!(swapped.verify(mesh(), identity.public_key(), &signature).is_err());
+            prop_assert!(swapped.verify(mesh(), &identity.public_key(), &signature).is_err());
         }
         if ids.0 != ids.1 {
             let swapped = HelloAuth { coordinator: signed.client, client: signed.coordinator, ..signed };
-            prop_assert!(swapped.verify(mesh(), identity.public_key(), &signature).is_err());
+            prop_assert!(swapped.verify(mesh(), &identity.public_key(), &signature).is_err());
         }
     }
 }

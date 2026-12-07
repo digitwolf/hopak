@@ -1,0 +1,27 @@
+[package]
+name = "hopak-pki"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "hopak: multi-root X.509 v3 PKI, intermediate CAs with NameConstraints, PKCS#10 CSRs and CRLs"
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+hkdf.workspace = true
+hopak-proto.workspace = true
+hopak-trust.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

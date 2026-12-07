@@ -220,7 +220,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// Where the sockets belong now, if anywhere: the app addresses, or the given ones, once the agent
     /// holds a netmap and a zone.
     fn dns_addresses(&self) -> Option<Vec<SocketAddr>> {
-        let anchor = self.anchor?;
+        let anchor = self.anchor.as_ref()?;
         self.netmap.as_ref()?;
         self.dns.zone.as_ref()?;
         match &self.dns.mode {

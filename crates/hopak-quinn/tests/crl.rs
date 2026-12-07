@@ -9,11 +9,17 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hopak_core::{DeviceId, DeviceSpec, IpNet, PeerOp, WgBackend as _};
+use hopak_pki::{
+    CaSigner, DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS, DEFAULT_ROOT_CA_LIFETIME_SECS, IpSubtree, LeafUsage,
+    NameConstraintsSpec, PkiKeyPair, PkiSigAlg, RevokedSerialEntry, SubjectAltName, TrustPolicy, VerifiedCsr,
+    peer_mesh_dns_name,
+};
+use hopak_proto::MeshId;
 use hopak_quinn::{
     CERT_MAX_LIFETIME_SECS, CERT_ROTATION_SECS, CaSecretSeed, CertMode, CongestionKind,
     MIN_CERT_LIFETIME_SECS, OwnerCaMaterial, OwnerCaSigner, PqKem, PqSig, QuicIdentitySeed, QuinnBackend,
-    QuinnSettings, RevokedCertEntry, derive_participant_spki_from_seed, extract_cert_serial,
-    verify_owner_ca_chain_with_crls,
+    QuinnSettings, RevokedCertEntry, build_participant_csr, derive_participant_spki_from_seed,
+    extract_cert_serial, peer_uri, verify_owner_ca_chain_with_crls,
 };
 use hopak_trust::WgSecretKey;
 use rustls_pki_types::UnixTime;
@@ -291,5 +297,206 @@ async fn quic_mtls_rejects_revoked_peer_and_supports_crl_hot_reload() {
 
     ok_cli.close().await;
     rev_cli.close().await;
+    srv.close().await;
+}
+
+async fn open_three_tier_mesh_node(
+    sub_ca: &CaSigner,
+    roots_der: Vec<Vec<u8>>,
+    mesh_id: MeshId,
+    key_byte: u8,
+    now: u64,
+) -> (QuinnBackend, WgSecretKey) {
+    let sk = WgSecretKey::from_bytes(&[key_byte; 32]);
+    let id_seed = QuicIdentitySeed::from_bytes(&[key_byte.wrapping_add(0x90); 32]);
+    let csr = build_participant_csr(&id_seed, sk.public_key(), PqSig::MlDsa87, Some(mesh_id))
+        .expect("build participant CSR");
+    let verified = VerifiedCsr::parse_and_verify(&csr.csr_der).expect("verify CSR PoP");
+    let leaf = sub_ca
+        .issue_leaf_from_csr(
+            &verified,
+            None,
+            verified.requested_sans(),
+            LeafUsage::MutualPeerAuth,
+            now.saturating_sub(60),
+            CERT_ROTATION_SECS,
+        )
+        .expect("issue 3-tier leaf");
+    let settings = QuinnSettings {
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        congestion: CongestionKind::Unconstrained,
+        participant_chain_der: vec![leaf, sub_ca.cert_der().to_vec()],
+        ca_trust: TrustPolicy::Explicit { roots_der },
+        mesh_id: Some(mesh_id),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ..QuinnSettings::default()
+    };
+    let (mut backend, _tap) = QuinnBackend::open_in_memory(DeviceId::Mesh, settings).expect("open");
+    backend = backend.with_identity_seed(id_seed);
+    backend
+        .configure(&DeviceSpec {
+            device: DeviceId::Mesh,
+            private_key: WgSecretKey::from_bytes(&[key_byte; 32]),
+            listen_port: 0,
+            mtu: 1280,
+        })
+        .await
+        .expect("configure 3-tier node");
+    (backend, sk)
+}
+
+async fn assert_evil_cross_mesh_rejected(sub_ca_a: &CaSigner, roots: Vec<Vec<u8>>, mesh_b: MeshId, now: u64) {
+    let evil_sk = WgSecretKey::from_bytes(&[0x49; 32]);
+    let evil_seed = QuicIdentitySeed::from_bytes(&[0xD9; 32]);
+    let evil_spki =
+        derive_participant_spki_from_seed(&evil_seed, evil_sk.public_key(), PqSig::MlDsa87).expect("spki");
+    let evil_leaf = sub_ca_a
+        .issue_leaf_for_spki(
+            &evil_spki,
+            "cross-mesh",
+            &[
+                SubjectAltName::Dns(peer_mesh_dns_name(evil_sk.public_key(), mesh_b)),
+                SubjectAltName::Uri(peer_uri(evil_sk.public_key())),
+            ],
+            LeafUsage::MutualPeerAuth,
+            now - 60,
+            CERT_ROTATION_SECS,
+        )
+        .expect("evil leaf");
+    let (mut evil_node, _evil_tap) = QuinnBackend::open_in_memory(
+        DeviceId::Mesh,
+        QuinnSettings {
+            cert_mode: CertMode::OwnerCa,
+            participant_chain_der: vec![evil_leaf, sub_ca_a.cert_der().to_vec()],
+            ca_trust: TrustPolicy::Explicit { roots_der: roots },
+            mesh_id: Some(mesh_b),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ..QuinnSettings::default()
+        },
+    )
+    .expect("open evil");
+    evil_node = evil_node.with_identity_seed(evil_seed);
+    evil_node
+        .configure(&DeviceSpec {
+            device: DeviceId::Mesh,
+            private_key: WgSecretKey::from_bytes(&[0x49; 32]),
+            listen_port: 0,
+            mtu: 1280,
+        })
+        .await
+        .expect_err("NameConstraints violation must fail closed");
+}
+
+async fn wait_for_handshake(srv: &mut QuinnBackend, peer_key: hopak_proto::WgPublicKey) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if srv
+            .snapshot()
+            .await
+            .expect("snap")
+            .iter()
+            .any(|s| s.key == peer_key && s.handshake_age.is_some())
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn three_tier_mesh_sub_ca_enforces_name_constraints_and_intermediate_crl_eviction() {
+    let now = unix_now();
+    let mesh_a = MeshId::from_bytes([0xA5; 32]);
+    let mesh_b = MeshId::from_bytes([0xB6; 32]);
+    let root_g1 = CaSigner::new_root(
+        PkiKeyPair::generate(PkiSigAlg::MlDsa87).expect("g1"),
+        "Test Root G1",
+        now - 3600,
+        DEFAULT_ROOT_CA_LIFETIME_SECS,
+    )
+    .expect("root g1");
+    let root_g2 = CaSigner::new_root(
+        PkiKeyPair::generate(PkiSigAlg::MlDsa87).expect("g2"),
+        "Test Backup Root G2",
+        now - 3600,
+        DEFAULT_ROOT_CA_LIFETIME_SECS,
+    )
+    .expect("root g2");
+    let roots = vec![root_g1.cert_der().to_vec(), root_g2.cert_der().to_vec()];
+
+    let constraints = NameConstraintsSpec::for_mesh(
+        mesh_a,
+        vec![IpSubtree::V4 {
+            network: Ipv4Addr::new(100, 64, 0, 0),
+            prefix_len: 24,
+        }],
+    );
+    let sub_ca_a = root_g1
+        .issue_intermediate(
+            PkiKeyPair::generate(PkiSigAlg::MlDsa87).expect("subca key"),
+            "Mesh A Delegated Sub-CA",
+            Some(&constraints),
+            now - 600,
+            DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS,
+        )
+        .expect("subca a");
+
+    assert_evil_cross_mesh_rejected(&sub_ca_a, roots.clone(), mesh_b, now).await;
+
+    // Valid Mesh A nodes complete 3-tier PQC mTLS handshake, then evict on Root CRL revoking Sub-CA!
+    let (mut srv, sk_srv) = open_three_tier_mesh_node(&sub_ca_a, roots.clone(), mesh_a, 0x41, now).await;
+    let (mut cli, sk_cli) = open_three_tier_mesh_node(&sub_ca_a, roots, mesh_a, 0x42, now).await;
+    let srv_addr = srv.local_udp_addr().expect("srv addr");
+    srv.apply(&[PeerOp::Upsert {
+        key: sk_cli.public_key(),
+        psk: None,
+        allowed_ips: vec![IpNet::host(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)))],
+        keepalive_s: 0,
+        initial_endpoint: None,
+    }])
+    .await
+    .expect("srv apply");
+    cli.apply(&[PeerOp::Upsert {
+        key: sk_srv.public_key(),
+        psk: None,
+        allowed_ips: vec![IpNet::host(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)))],
+        keepalive_s: 1,
+        initial_endpoint: Some(srv_addr),
+    }])
+    .await
+    .expect("cli apply");
+
+    assert!(
+        wait_for_handshake(&mut srv, sk_cli.public_key()).await,
+        "3-tier Sub-CA handshake must succeed"
+    );
+
+    let sub_ca_serial = extract_cert_serial(sub_ca_a.cert_der()).expect("subca serial");
+    let root_crl = root_g1
+        .issue_crl(
+            1,
+            now,
+            now + 86_400,
+            &[RevokedSerialEntry {
+                serial: sub_ca_serial,
+                revoked_at: now,
+                reason: Some(2),
+            }],
+        )
+        .expect("root crl");
+    srv.update_crls(vec![root_crl.crl_der]);
+    assert!(
+        !srv.snapshot()
+            .await
+            .expect("snap")
+            .iter()
+            .any(|s| s.key == sk_cli.public_key() && s.handshake_age.is_some()),
+        "revoking Intermediate Sub-CA via Root CRL must immediately evict active sessions"
+    );
+
+    cli.close().await;
     srv.close().await;
 }

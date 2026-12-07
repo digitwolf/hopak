@@ -58,6 +58,7 @@ fn base_token() -> wire::Token {
         invite_seed: SEED.to_vec(),
         not_after: 1_800_000_900,
         dial_out: false,
+        authority_pub_sha384: Vec::new(),
     }
 }
 
@@ -132,7 +133,10 @@ macro_rules! implements {
 fn the_base_token_is_valid_and_reads_back_field_by_field() -> TestResult {
     let token = JoinToken::try_from(&base_token())?;
     assert_eq!(token.mesh_id(), MeshId::from_bytes(MESH));
-    assert_eq!(token.authority_key().to_wire(), sig_key(0xA1));
+    assert_eq!(
+        token.authority_key().expect("v1 carries key").to_wire(),
+        sig_key(0xA1)
+    );
     assert_eq!(token.roster_serial().get(), 12);
     assert_eq!(token.roster_hash().as_bytes(), &[0x33; 32]);
     assert_eq!(token.node_id().get(), 4);
@@ -169,7 +173,23 @@ fn a_token_is_read_from_its_text_and_checked_in_one_step() -> TestResult {
     assert_eq!(token.expose_invite_seed(), &SEED);
 
     // A text that is no token fails as the codec fails, and one that decodes can still be no token.
-    assert_eq!("hpk2.OAM".parse::<JoinToken>().unwrap_err(), TokenError::Prefix);
+    assert_eq!("hpk3.OAM".parse::<JoinToken>().unwrap_err(), TokenError::Prefix);
+    assert_eq!(
+        "hpk2.OAM".parse::<JoinToken>().unwrap_err(),
+        TokenError::Malformed
+    );
+
+    // An `hpk2.` token carrying a 48-byte `AuthorityKeyCommit` for a hybrid post-quantum authority parses
+    // cleanly without embedding the 2626-byte public key.
+    let pq_key = hopak_proto::SigPublicKey::hybrid_p256_mldsa87([0x02; 33], &[0x9B; 2592]);
+    let mut v2_wire = base_token();
+    let (pub_bytes, commit_bytes) = hopak_proto::TokenAuthority::encode_key_fields(&pq_key);
+    v2_wire.authority_pub = pub_bytes;
+    v2_wire.authority_pub_sha384 = commit_bytes;
+    let v2_text = token::encode(&v2_wire)?;
+    let v2_token: JoinToken = v2_text.expose_str().parse()?;
+    assert_eq!(v2_token.authority_key(), None);
+    assert_eq!(v2_token.authority().commit(), pq_key.commit());
     assert_eq!(
         "hpk1.OAM".parse::<JoinToken>().unwrap_err(),
         TokenError::Invalid {
@@ -539,7 +559,16 @@ fn check_token(token: &JoinToken, wire: &wire::Token) -> Result<(), TestCaseErro
         .as_ref()
         .expect("an accepted token has a coordinator");
     prop_assert_eq!(&Vec::from(token.mesh_id()), &wire.mesh_id);
-    prop_assert_eq!(&token.authority_key().to_wire(), &wire.authority_pub);
+    match token.authority() {
+        hopak_proto::TokenAuthority::Key(key) => {
+            prop_assert_eq!(&key.to_wire(), &wire.authority_pub);
+            prop_assert!(wire.authority_pub_sha384.is_empty());
+        }
+        hopak_proto::TokenAuthority::Commit(commit) => {
+            prop_assert_eq!(&Vec::from(*commit), &wire.authority_pub_sha384);
+            prop_assert!(wire.authority_pub.is_empty());
+        }
+    }
     prop_assert_eq!(token.roster_serial().get(), wire.roster_serial);
     prop_assert_eq!(&Vec::from(token.roster_hash()), &wire.roster_hash);
     prop_assert_eq!(u32::from(token.node_id()), wire.node_id);

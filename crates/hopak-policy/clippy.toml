@@ -38,3 +38,6 @@ disallowed-types = [
     { path = "std::fs::OpenOptions", reason = "sans-IO crate: bytes come in as arguments" },
     { path = "std::thread::Builder", reason = "sans-IO crate: the driver owns threads and waiting" },
 ]
+disallowed-macros = [
+    { path = "std::println", reason = "use structured tracing events in production code", replacement = "tracing::info" },
+]

@@ -253,6 +253,8 @@ where
         } else {
             last_read + limits.idle
         };
+        // Cancel-safe: `stop.changed()`, `snapshots.changed()`, `redemptions.changed()`,
+        // `sleep_until()`, and the buffered frame reader are all cancel-safe across loop iterations.
         tokio::select! {
             biased;
             _ = stop.changed() => return Ok((SessionEnd::Stopped, session.stats)),
@@ -498,7 +500,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             // The key is checked as `authority add` would check it: a key no signature can verify under
             // would leave a coordinator that takes no roster at all.
             .and_then(|key| {
-                check_signature_key(key)
+                check_signature_key(&key)
                     .map(|()| key)
                     .map_err(|error| chain(&error).to_string())
             });
@@ -506,9 +508,10 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             Ok(key) => key,
             Err(text) => return self.notice(None, 0, &text).await.map(|()| Flow::Go),
         };
+        let key_id = key.key_id();
         let answer = match self.store.init(mesh, Anchor::AuthorityKey { key }).await {
             Ok(()) => {
-                tracing::info!(%mesh, authority = %key.key_id(), "mesh recorded through the admin socket");
+                tracing::info!(%mesh, authority = %key_id, "mesh recorded through the admin socket");
                 Msg::Ack(wire::Ack { stored: None })
             }
             Err(ServiceError::Store(StoreError::OtherMesh { found, .. })) => notice(

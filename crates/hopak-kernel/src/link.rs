@@ -52,6 +52,8 @@ where
         rtnetlink::new_connection().map_err(|source| KernelError::Socket { source })?;
     let work = work(handle);
     let answered = async {
+        // CANCELLATION SAFETY: `work` and `connection` belong to this single-shot netlink connection and
+        // are both dropped once either finishes; cancelling the losing branch discards no shared state.
         tokio::select! {
             biased;
             outcome = work => outcome.map_err(|error| from_rtnetlink(request, error)),

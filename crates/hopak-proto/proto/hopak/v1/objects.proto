@@ -1,8 +1,8 @@
 // The roster, the node record and the small objects of DESIGN.md section 13.2.
 //
-// In every message a signature public key is a type byte (1 Ed25519) followed by the key, 33 bytes for
-// Ed25519, and a WireGuard public key is the 32 key bytes alone. A time is whole seconds since the Unix
-// epoch. A `node_id` lies between 1 and 65534.
+// In every message a signature public key is a type byte (1 Ed25519, 2 EcdsaP256, 3 MlDsa87,
+// 4 HybridEd25519MlDsa87, 5 HybridP256MlDsa87) followed by the key bytes, and a WireGuard public key is the
+// 32 key bytes alone. A time is whole seconds since the Unix epoch. A `node_id` lies between 1 and 65534.
 syntax = "proto3";
 
 package hopak.v1;
@@ -229,8 +229,9 @@ message RevocationList {
   repeated RevocationEntry entries = 6;
 }
 
-// A join token (DESIGN.md section 3.3). Its text form is `hpk1.` followed by the unpadded base64url of this
-// message, which is at most 1024 bytes long. The token is a secret until `not_after`.
+// A join token (DESIGN.md section 3.3). Its text form is `hpk1.` (or `hpk2.` when pinning a post-quantum
+// authority via `authority_pub_sha384`) followed by the unpadded base64url of this message, which is at most
+// 1024 bytes long. The token is a secret until `not_after`.
 //
 // prost-build does not generate this message: `src/wire.rs` writes it by hand to this schema, so that it
 // derives neither `Clone` nor `PartialEq` and its `Debug` shows nothing of the seed. A change here is a
@@ -283,4 +284,7 @@ message Token {
   uint64 not_after = 9;
   // Whether the newcomer waits for the introducer's handshake instead of starting one.
   bool dial_out = 10;
+  // In an `hpk2.` join token, the 48-byte SHA-384 commitment over `"hopak/v2/token-auth"` and the
+  // authority's wire public key (`authority_pub` is empty when this field is set; DESIGN.md row 171).
+  bytes authority_pub_sha384 = 11;
 }

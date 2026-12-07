@@ -30,7 +30,7 @@ use tokio::net::UdpSocket;
 use common::{AgentTask, CoordTask, Rig, a_second_member, line};
 
 /// Fetches and decodes the wire roster currently held by the rig's local agent.
-async fn current_roster(rig: &Rig, anchor: SigPublicKey) -> wire::Roster {
+async fn current_roster(rig: &Rig, anchor: &SigPublicKey) -> wire::Roster {
     use hopak_proto::wire::{local_reply::Reply, local_request::Req};
 
     let mut client = hopakd::LocalClient::connect(&rig.paths.agent_socket)
@@ -44,7 +44,7 @@ async fn current_roster(rig: &Rig, anchor: SigPublicKey) -> wire::Roster {
         panic!("expected State reply, got {reply:?}");
     };
     let mesh = hopak_proto::MeshId::try_from(state.mesh_id.as_slice()).unwrap();
-    hopak::roster::Base::verify(mesh, anchor, state.update.unwrap())
+    hopak::roster::Base::verify(mesh, anchor.clone(), state.update.unwrap())
         .unwrap()
         .message()
         .unwrap()
@@ -250,7 +250,7 @@ async fn node_set_edits_roles_tags_and_static_endpoints_end_to_end() {
     assert!(text.contains("tags of \"box2\": none -> edge, eu"), "{text}");
     assert!(text.contains("static endpoints of \"box2\":"), "{text}");
 
-    let roster = current_roster(&rig, anchor).await;
+    let roster = current_roster(&rig, &anchor).await;
     let box2 = roster.members.iter().find(|m| m.name == "box2").unwrap();
     assert_eq!(
         box2.roles,
@@ -273,7 +273,7 @@ async fn node_set_edits_roles_tags_and_static_endpoints_end_to_end() {
         .await
         .unwrap();
     assert!(String::from_utf8(out).unwrap().contains("nothing to sign"));
-    assert_eq!(current_roster(&rig, anchor).await.serial, serial_before);
+    assert_eq!(current_roster(&rig, &anchor).await.serial, serial_before);
 
     // Adding coordinator while `hub` is already coordinator fails before passphrase.
     let mut bad_coord = empty_node_set(
@@ -300,7 +300,7 @@ async fn node_set_edits_roles_tags_and_static_endpoints_end_to_end() {
     admin::node_set(&rig.paths, &clear, &mut runner, &mut Vec::new())
         .await
         .unwrap();
-    let after = current_roster(&rig, anchor).await;
+    let after = current_roster(&rig, &anchor).await;
     let box2 = after.members.iter().find(|m| m.name == "box2").unwrap();
     assert_eq!(box2.roles, Roles::RELAY.bits());
     assert_eq!(box2.tags, ["edge"]);

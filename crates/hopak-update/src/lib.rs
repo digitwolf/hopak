@@ -34,7 +34,6 @@ pub mod http;
 pub mod install;
 pub mod state;
 
-use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -368,11 +367,19 @@ pub struct RollbackOutcome {
 /// Builds a live [`UpdateStatusReport`] combining local state, trusted keys, install method, and
 /// systemd timer status without making any network requests.
 pub async fn build_status_report(cfg: &UpdateConfig) -> UpdateStatusReport {
-    let cached = read_cached_state(&cfg.state_path());
-    let rollback = read_rollback_record(&cfg.state_dir).ok().flatten();
-    let trusted_key_count =
-        load_trusted_release_keys(cfg.release_pubkey.as_deref(), Some(&cfg.release_keys_dir))
+    let state_path = cfg.state_path();
+    let state_dir = cfg.state_dir.clone();
+    let release_pubkey = cfg.release_pubkey.clone();
+    let release_keys_dir = cfg.release_keys_dir.clone();
+    let (cached, rollback, trusted_key_count) = tokio::task::spawn_blocking(move || {
+        let cached = read_cached_state(&state_path);
+        let rollback = read_rollback_record(&state_dir).ok().flatten();
+        let trusted_key_count = load_trusted_release_keys(release_pubkey.as_deref(), Some(&release_keys_dir))
             .map_or_else(|_| 0, |keys| keys.len());
+        (cached, rollback, trusted_key_count)
+    })
+    .await
+    .unwrap_or((None, None, 0));
     let install_method = match cached.as_ref().and_then(|c| c.install_method) {
         Some(m) => m,
         None => detect_install_method().await,
@@ -453,7 +460,12 @@ pub async fn check_with_client(
     let asset_name = select_asset_name(arch, method, &latest_version);
     let asset_present = release.asset(&asset_name).is_some();
 
-    let trusted_keys = load_trusted_release_keys(cfg.release_pubkey.as_deref(), Some(&cfg.release_keys_dir))?;
+    let release_pubkey = cfg.release_pubkey.clone();
+    let release_keys_dir = cfg.release_keys_dir.clone();
+    let trusted_keys = run_blocking(cfg.release_keys_dir.clone(), move || {
+        load_trusted_release_keys(release_pubkey.as_deref(), Some(&release_keys_dir))
+    })
+    .await??;
 
     let (signature_status, signing_key_fingerprint, manifest_issued_at) =
         inspect_release_signature(client, &release, &trusted_keys).await;
@@ -467,51 +479,22 @@ pub async fn check_with_client(
             "verified release manifest is older than 30 days (possible freeze attack)"
         );
     }
-    let prev = read_cached_state(&cfg.state_path());
-    let verified_ver = (signature_status == SignatureStatus::Verified).then_some(&latest_ver);
-    let highest_seen_version = Some(compute_highest_version(&current_ver, prev.as_ref(), verified_ver));
-    let verified_ts = if signature_status == SignatureStatus::Verified {
-        manifest_issued_at
-    } else {
-        None
-    };
-    let highest_manifest_issued_at = compute_highest_issued_at(prev.as_ref(), verified_ts);
-    let rollback_version = read_rollback_record(&cfg.state_dir)
-        .ok()
-        .flatten()
-        .map(|r| r.previous_version);
-    let cached = CachedUpdateState {
-        schema: CachedUpdateState::SCHEMA,
-        repository: client.repository().to_owned(),
-        current_version: cfg.current_version.clone(),
-        latest_version: Some(latest_version.clone()),
-        latest_tag: Some(release.tag_name.clone()),
-        highest_seen_version,
-        highest_manifest_issued_at,
-        manifest_issued_at,
+    persist_check_state(
+        cfg,
+        client.repository(),
+        &current_ver,
+        &latest_ver,
+        &latest_version,
+        &release,
         update_available,
         signature_status,
-        signing_key_fingerprint: signing_key_fingerprint.clone(),
-        pqc_tls_posture: Some(tls_posture.clone()),
-        release_url: release.html_url.clone(),
-        published_at: release.published_at.clone(),
-        last_checked_at: Some(now),
-        last_applied_at: prev.as_ref().and_then(|p| p.last_applied_at),
-        last_outcome: Some(if update_available {
-            format!(
-                "update {} available ({})",
-                release.tag_name,
-                signature_status.as_str()
-            )
-        } else {
-            format!("up to date ({})", cfg.current_version)
-        }),
-        install_method: Some(method),
-        rollback_version,
-    };
-    if let Err(err) = write_cached_state(&cfg.state_path(), &cached) {
-        tracing::debug!(error = %err, "could not persist cached update state (non-root check)");
-    }
+        signing_key_fingerprint.as_deref(),
+        &tls_posture,
+        manifest_issued_at,
+        method,
+        now,
+    )
+    .await?;
 
     Ok(CheckOutcome {
         current_version: cfg.current_version.clone(),
@@ -552,12 +535,8 @@ where
     };
     let current_ver: SemVer = cfg.current_version.parse()?;
 
-    // UPD-02: Acquire non-blocking exclusive flock on updates/.lock to prevent concurrent staging
-    // or installation races across processes or in-process callers.
-    let _update_lock = UpdateLock::try_acquire(&cfg.state_dir)?;
-
-    // Fail closed BEFORE downloading any executable if no trusted ML-DSA-87 key is configured.
-    let trusted_keys = load_trusted_release_keys(cfg.release_pubkey.as_deref(), Some(&cfg.release_keys_dir))?;
+    // UPD-02: Acquire non-blocking exclusive flock on updates/.lock and load trusted keys off-thread.
+    let (_update_lock, trusted_keys, prev_state) = acquire_lock_and_keys(cfg).await?;
     if trusted_keys.is_empty() {
         return Err(CryptoError::NoTrustedKeys.into());
     }
@@ -579,7 +558,6 @@ where
     let target_version = target_ver.to_version_string();
 
     // UPD-01: Enforce monotonic high-water mark against superseded-`latest` downgrades.
-    let prev_state = read_cached_state(&cfg.state_path());
     let high_water_ver = effective_high_water_version(&current_ver, prev_state.as_ref());
     let high_water_issued_at = prev_state.as_ref().and_then(|p| p.highest_manifest_issued_at);
     let explicit_downgrade = opts.requested_version.is_some() && opts.allow_downgrade;
@@ -615,7 +593,7 @@ where
 
     let restart = match opts.mode {
         ApplyMode::DryRun => {
-            let _cleanup = fs::remove_file(&verified.artifact_path);
+            let _cleanup = tokio::fs::remove_file(&verified.artifact_path).await;
             return Ok(ApplyOutcome {
                 previous_version: cfg.current_version.clone(),
                 installed_version: target_version,
@@ -702,8 +680,21 @@ async fn download_and_verify_artifact(
     })?;
     let signature = ReleaseSignature::from_armored(sig_text)?;
 
-    let manifest =
-        verify_and_parse_manifest(&release.tag_name, &sums_fetched.bytes, &signature, trusted_keys)?;
+    let tag_for_verify = release.tag_name.clone();
+    let sums_bytes = sums_fetched.bytes;
+    let keys_for_verify = trusted_keys.to_vec();
+    let state_dir = cfg.state_dir.clone();
+    let asset_name_owned = asset_name.to_owned();
+    let (manifest, staging_dir, artifact_path) = run_blocking(cfg.state_dir.clone(), move || {
+        let manifest = verify_and_parse_manifest(&tag_for_verify, &sums_bytes, &signature, &keys_for_verify)?;
+        // UPD-02 + UPD-04: Private 0700 staging directory with 64-bit CSPRNG hex nonce per download.
+        let staging_dir = staging_dir_in(&state_dir);
+        ensure_private_dir(&staging_dir)?;
+        let nonce = random_hex_nonce()?;
+        let artifact_path = staging_dir.join(format!("{asset_name_owned}.{nonce}"));
+        Ok::<_, UpdateError>((manifest, staging_dir, artifact_path))
+    })
+    .await??;
     if !explicit_downgrade
         && let (Some(issued_at), Some(prev_ts)) = (manifest.issued_at, high_water_issued_at)
         && issued_at < prev_ts
@@ -735,17 +726,11 @@ async fn download_and_verify_artifact(
         });
     }
 
-    // UPD-02 + UPD-04: Private 0700 staging directory with 64-bit CSPRNG hex nonce per download.
-    let staging_dir = staging_dir_in(&cfg.state_dir);
-    ensure_private_dir(&staging_dir)?;
-    let nonce = random_hex_nonce()?;
-    let artifact_path = staging_dir.join(format!("{asset_name}.{nonce}"));
-
     let downloaded = client
         .download_to_file_sha384(&asset.browser_download_url, &artifact_path, MAX_ARTIFACT_BYTES)
         .await?;
     if !downloaded.sha384.ct_eq(&expected_digest) {
-        let _cleanup = fs::remove_file(&artifact_path);
+        let _cleanup = tokio::fs::remove_file(&artifact_path).await;
         return Err(CryptoError::DigestMismatch {
             asset: asset_name.to_owned(),
             expected: expected_digest,
@@ -788,14 +773,14 @@ where
 {
     let now = unix_now();
     let hopakd_was_active = !cfg.skip_systemd && is_service_active(HOPAKD_UNIT).await;
-    let _snapshot = capture_rollback_snapshot(
-        &cfg.state_dir,
-        &cfg.bin_dir,
-        &cfg.current_version,
-        &target_version,
-        method,
-        now,
-    )?;
+    let snap_state_dir = cfg.state_dir.clone();
+    let snap_bin_dir = cfg.bin_dir.clone();
+    let snap_cur = cfg.current_version.clone();
+    let snap_tgt = target_version.clone();
+    let _snapshot = run_blocking(cfg.state_dir.clone(), move || {
+        capture_rollback_snapshot(&snap_state_dir, &snap_bin_dir, &snap_cur, &snap_tgt, method, now)
+    })
+    .await??;
 
     let install_result = match method {
         InstallMethodKind::Deb => install_deb(&verified.artifact_path).await.map(|()| Vec::new()),
@@ -822,12 +807,7 @@ where
 
     match post_install {
         Ok(verified_version_line) => {
-            // UPD-04: Retain the newly installed .deb for clean future dpkg rollback.
-            if method == InstallMethodKind::Deb {
-                let _cached = cache_installed_deb(&cfg.state_dir, &verified.artifact_path);
-            }
-            let _cleanup = fs::remove_file(&verified.artifact_path);
-            record_update_state(
+            let cached_state = build_recorded_state(
                 cfg,
                 repository,
                 release,
@@ -844,6 +824,7 @@ where
                     cfg.current_version, target_version
                 ),
             );
+            persist_installed_artifact_and_state(cfg, method, &verified.artifact_path, cached_state).await;
             Ok(ApplyOutcome {
                 previous_version: cfg.current_version.clone(),
                 installed_version: target_version,
@@ -859,7 +840,7 @@ where
             })
         }
         Err(err) => {
-            let _cleanup = fs::remove_file(&verified.artifact_path);
+            let _cleanup = tokio::fs::remove_file(&verified.artifact_path).await;
             let rollback_note = handle_failed_install(
                 cfg,
                 repository,
@@ -902,8 +883,9 @@ async fn handle_failed_install(
     now: u64,
     err: &InstallError,
 ) -> String {
+    let err_chain = ErrorChain(err).to_string();
     tracing::error!(
-        error = %err,
+        error = %err_chain,
         previous = %cfg.current_version,
         target = %target_version,
         "upgrade failed; initiating automatic rollback"
@@ -914,9 +896,9 @@ async fn handle_failed_install(
     }
     let rollback_note = match rollback_status {
         Ok(_) => format!("automatically rolled back to {}", cfg.current_version),
-        Err(rb_err) => format!("automatic rollback also failed: {rb_err}"),
+        Err(rb_err) => format!("automatic rollback also failed: {}", ErrorChain(&rb_err)),
     };
-    record_update_state(
+    let cached_state = build_recorded_state(
         cfg,
         repository,
         release,
@@ -928,8 +910,13 @@ async fn handle_failed_install(
         prev_state,
         now,
         true,
-        format!("upgrade failed ({err}); {rollback_note}"),
+        format!("upgrade failed ({err_chain}); {rollback_note}"),
     );
+    let state_path = cfg.state_path();
+    let _persisted = run_blocking(cfg.state_path(), move || {
+        let _saved = write_cached_state(&state_path, &cached_state);
+    })
+    .await;
     rollback_note
 }
 
@@ -965,27 +952,42 @@ fn up_to_date_outcome(
 }
 
 async fn restore_rollback_media(state_dir: &std::path::Path) -> Result<RollbackRecord, UpdateError> {
-    let Some(record) = read_rollback_record(state_dir)? else {
-        return Err(StateError::NoRollback {
-            dir: state::rollback_dir_in(state_dir),
-        }
-        .into());
-    };
-    if record.method == InstallMethodKind::Deb
-        && let Some(prev_deb) = verified_rollback_deb(state_dir, &record)?
-    {
+    let dir_buf = state_dir.to_owned();
+    let (record, verified_deb) = run_blocking(state_dir.to_owned(), move || {
+        let Some(record) = read_rollback_record(&dir_buf)? else {
+            return Err(StateError::NoRollback {
+                dir: state::rollback_dir_in(&dir_buf),
+            });
+        };
+        let verified_deb = if record.method == InstallMethodKind::Deb {
+            verified_rollback_deb(&dir_buf, &record)?
+        } else {
+            None
+        };
+        Ok((record, verified_deb))
+    })
+    .await??;
+    if let Some(prev_deb) = verified_deb {
         install_deb_downgrade(&prev_deb).await?;
-        let _re_cached = cache_installed_deb(state_dir, &prev_deb);
+        let dir_for_cache = state_dir.to_owned();
+        let _re_cached = run_blocking(state_dir.to_owned(), move || {
+            let _cached = cache_installed_deb(&dir_for_cache, &prev_deb);
+        })
+        .await;
         return Ok(record);
     }
-    Ok(restore_rollback_snapshot(state_dir)?)
+    let dir_for_restore = state_dir.to_owned();
+    Ok(run_blocking(state_dir.to_owned(), move || {
+        restore_rollback_snapshot(&dir_for_restore)
+    })
+    .await??)
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper assembling CachedUpdateState after install or rollback"
 )]
-fn record_update_state(
+fn build_recorded_state(
     cfg: &UpdateConfig,
     repository: &str,
     release: &GitHubRelease,
@@ -998,10 +1000,10 @@ fn record_update_state(
     now: u64,
     failed: bool,
     last_outcome: String,
-) {
+) -> CachedUpdateState {
     let highest_seen_version = Some(compute_highest_version(current_ver, prev_state, Some(target_ver)));
     let highest_manifest_issued_at = compute_highest_issued_at(prev_state, verified.manifest_issued_at);
-    let cached = CachedUpdateState {
+    CachedUpdateState {
         schema: CachedUpdateState::SCHEMA,
         repository: repository.to_owned(),
         current_version: if failed {
@@ -1025,28 +1027,32 @@ fn record_update_state(
         last_outcome: Some(last_outcome),
         install_method: Some(method),
         rollback_version: Some(cfg.current_version.clone()),
-    };
-    let _saved = write_cached_state(&cfg.state_path(), &cached);
+    }
 }
 
 /// Restores the previously backed-up Hopak package/binaries (verifying `SHA-384` digests and
 /// `MANAGED_BINARIES` allowlist) and restarts services.
 pub async fn rollback_in(cfg: &UpdateConfig, no_restart: bool) -> Result<RollbackOutcome, UpdateError> {
-    let _update_lock = UpdateLock::try_acquire(&cfg.state_dir)?;
+    let lock_dir = cfg.state_dir.clone();
+    let _update_lock =
+        run_blocking(cfg.state_dir.clone(), move || UpdateLock::try_acquire(&lock_dir)).await??;
     let record = restore_rollback_media(&cfg.state_dir).await?;
     if !no_restart && !cfg.skip_systemd {
         restart_services().await?;
     }
     let now = unix_now();
-    if let Some(mut cached) = read_cached_state(&cfg.state_path()) {
-        cached.current_version.clone_from(&record.previous_version);
-        cached.last_applied_at = Some(now);
-        cached.last_outcome = Some(format!(
-            "rolled back {} -> {}",
-            record.target_version, record.previous_version
-        ));
-        let _saved = write_cached_state(&cfg.state_path(), &cached);
-    }
+    let state_path = cfg.state_path();
+    let prev_ver = record.previous_version.clone();
+    let tgt_ver = record.target_version.clone();
+    let _persisted = run_blocking(cfg.state_path(), move || {
+        if let Some(mut cached) = read_cached_state(&state_path) {
+            cached.current_version.clone_from(&prev_ver);
+            cached.last_applied_at = Some(now);
+            cached.last_outcome = Some(format!("rolled back {tgt_ver} -> {prev_ver}"));
+            let _saved = write_cached_state(&state_path, &cached);
+        }
+    })
+    .await;
     Ok(RollbackOutcome {
         restored_version: record.previous_version,
         replaced_version: record.target_version,
@@ -1098,17 +1104,169 @@ async fn inspect_release_signature(
             None,
         );
     }
-    match verify_and_parse_manifest(&release.tag_name, &sums_fetched.bytes, &signature, trusted_keys) {
-        Ok(verified) => (
+    let tag = release.tag_name.clone();
+    let sums_bytes = sums_fetched.bytes;
+    let keys = trusted_keys.to_vec();
+    let fp_fallback = signature.fingerprint().to_owned();
+    let verify_res =
+        tokio::task::spawn_blocking(move || verify_and_parse_manifest(&tag, &sums_bytes, &signature, &keys))
+            .await;
+    match verify_res {
+        Ok(Ok(verified)) => (
             SignatureStatus::Verified,
             Some(verified.verified_by_fingerprint),
             verified.issued_at,
         ),
-        Err(_) => (
-            SignatureStatus::InvalidSignature,
-            Some(signature.fingerprint().to_owned()),
-            None,
-        ),
+        Ok(Err(_)) | Err(_) => (SignatureStatus::InvalidSignature, Some(fp_fallback), None),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper persisting check outcome onto the blocking pool"
+)]
+async fn persist_check_state(
+    cfg: &UpdateConfig,
+    repository: &str,
+    current_ver: &SemVer,
+    latest_ver: &SemVer,
+    latest_version: &str,
+    release: &GitHubRelease,
+    update_available: bool,
+    signature_status: SignatureStatus,
+    signing_key_fingerprint: Option<&str>,
+    tls_posture: &str,
+    manifest_issued_at: Option<u64>,
+    method: InstallMethodKind,
+    now: u64,
+) -> Result<(), StateError> {
+    let state_path = cfg.state_path();
+    let state_dir = cfg.state_dir.clone();
+    let repo = repository.to_owned();
+    let cur_ver_str = cfg.current_version.clone();
+    let cur_ver_cloned = current_ver.clone();
+    let lat_ver_cloned = latest_ver.clone();
+    let lat_ver_str = latest_version.to_owned();
+    let tag_str = release.tag_name.clone();
+    let sig_fp = signing_key_fingerprint.map(str::to_owned);
+    let posture = tls_posture.to_owned();
+    let html_url = release.html_url.clone();
+    let published_at = release.published_at.clone();
+    run_blocking(cfg.state_path(), move || {
+        let prev = read_cached_state(&state_path);
+        let verified_ver = (signature_status == SignatureStatus::Verified).then_some(&lat_ver_cloned);
+        let highest_seen_version = Some(compute_highest_version(
+            &cur_ver_cloned,
+            prev.as_ref(),
+            verified_ver,
+        ));
+        let verified_ts = if signature_status == SignatureStatus::Verified {
+            manifest_issued_at
+        } else {
+            None
+        };
+        let highest_manifest_issued_at = compute_highest_issued_at(prev.as_ref(), verified_ts);
+        let rollback_version = read_rollback_record(&state_dir)
+            .ok()
+            .flatten()
+            .map(|r| r.previous_version);
+        let last_outcome = if update_available {
+            format!("update {tag_str} available ({})", signature_status.as_str())
+        } else {
+            format!("up to date ({cur_ver_str})")
+        };
+        let cached = CachedUpdateState {
+            schema: CachedUpdateState::SCHEMA,
+            repository: repo,
+            current_version: cur_ver_str,
+            latest_version: Some(lat_ver_str),
+            latest_tag: Some(tag_str),
+            highest_seen_version,
+            highest_manifest_issued_at,
+            manifest_issued_at,
+            update_available,
+            signature_status,
+            signing_key_fingerprint: sig_fp,
+            pqc_tls_posture: Some(posture),
+            release_url: html_url,
+            published_at,
+            last_checked_at: Some(now),
+            last_applied_at: prev.as_ref().and_then(|p| p.last_applied_at),
+            last_outcome: Some(last_outcome),
+            install_method: Some(method),
+            rollback_version,
+        };
+        if let Err(err) = write_cached_state(&state_path, &cached) {
+            tracing::debug!(
+                error = %ErrorChain(&err),
+                "could not persist cached update state (non-root check)"
+            );
+        }
+    })
+    .await
+}
+
+async fn acquire_lock_and_keys(
+    cfg: &UpdateConfig,
+) -> Result<(UpdateLock, Vec<ReleasePublicKey>, Option<CachedUpdateState>), UpdateError> {
+    let state_dir = cfg.state_dir.clone();
+    let state_path = cfg.state_path();
+    let release_pubkey = cfg.release_pubkey.clone();
+    let release_keys_dir = cfg.release_keys_dir.clone();
+    run_blocking(cfg.state_dir.clone(), move || {
+        let lock = UpdateLock::try_acquire(&state_dir)?;
+        let keys = load_trusted_release_keys(release_pubkey.as_deref(), Some(&release_keys_dir))?;
+        let prev = read_cached_state(&state_path);
+        Ok((lock, keys, prev))
+    })
+    .await?
+}
+
+async fn persist_installed_artifact_and_state(
+    cfg: &UpdateConfig,
+    method: InstallMethodKind,
+    artifact_path: &std::path::Path,
+    cached_state: CachedUpdateState,
+) {
+    let state_dir = cfg.state_dir.clone();
+    let state_path = cfg.state_path();
+    let artifact_for_cache = artifact_path.to_owned();
+    let _persisted = run_blocking(cfg.state_dir.clone(), move || {
+        // UPD-04: Retain the newly installed .deb for clean future dpkg rollback.
+        if method == InstallMethodKind::Deb {
+            let _cached = cache_installed_deb(&state_dir, &artifact_for_cache);
+        }
+        let _cleanup = std::fs::remove_file(&artifact_for_cache);
+        let _saved = write_cached_state(&state_path, &cached_state);
+    })
+    .await;
+}
+
+async fn run_blocking<T, F>(path: PathBuf, f: F) -> Result<T, StateError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| StateError::Io {
+            op: "joining blocking task",
+            path,
+            source: std::io::Error::other(err),
+        })
+}
+
+struct ErrorChain<'a>(&'a (dyn std::error::Error + 'static));
+
+impl std::fmt::Display for ErrorChain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)?;
+        let mut cur = self.0.source();
+        while let Some(src) = cur {
+            write!(f, ": {src}")?;
+            cur = src.source();
+        }
+        Ok(())
     }
 }
 
@@ -1164,4 +1322,23 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or_else(|_| 0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_chain_renders_nested_causes_without_flattening() {
+        let state_err = StateError::NoRollback {
+            dir: PathBuf::from("/var/lib/hopak/updates/rollback"),
+        };
+        let update_err = UpdateError::State { source: state_err };
+        let rendered = ErrorChain(&update_err).to_string();
+        assert!(rendered.contains("update state error"), "{rendered}");
+        assert!(
+            rendered.contains("no rollback snapshot found in /var/lib/hopak/updates/rollback"),
+            "{rendered}"
+        );
+    }
 }

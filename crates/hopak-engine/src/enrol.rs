@@ -113,7 +113,7 @@ impl JoinTokenSummary {
     pub fn from_token(token: &JoinToken) -> Self {
         Self {
             mesh_id: token.mesh_id(),
-            authority_key_id: token.authority_key().key_id(),
+            authority_key_id: token.authority().summary_key_id(),
             roster_serial: token.roster_serial(),
             roster_hash: token.roster_hash(),
             node_id: token.node_id(),
@@ -226,8 +226,8 @@ impl EnrolmentState {
 
     /// Returns the trust anchor pinned by the join token.
     #[inline]
-    pub const fn anchor(&self) -> Anchor {
-        self.anchor
+    pub fn anchor(&self) -> Anchor {
+        self.anchor.clone()
     }
 
     /// Returns the mesh id from the token.

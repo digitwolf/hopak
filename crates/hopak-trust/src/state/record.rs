@@ -141,6 +141,7 @@ impl TrustState {
         };
         let key_id = record.key_id();
         let signer = head.record_signer_by_key_id(key_id);
+        let signer_bounds = signer.as_ref().map(|s| (s.node, s.min));
         let key = match (signer, mode) {
             (Some(signer), _) => signer.key,
             (None, Mode::Rebuild) => self
@@ -164,16 +165,21 @@ impl TrustState {
                 });
             }
         }
-        if let Some(signer) = signer {
-            if node != signer.node {
-                let signer = signer.node;
-                return Err(RecordRejection::WrongSigner { node, signer });
+        if let Some((signer_node, signer_min)) = signer_bounds {
+            if node != signer_node {
+                return Err(RecordRejection::WrongSigner {
+                    node,
+                    signer: signer_node,
+                });
             }
-            if seq < signer.min {
-                let min = signer.min;
-                return Err(RecordRejection::BelowMinSeq { node, seq, min });
+            if seq < signer_min {
+                return Err(RecordRejection::BelowMinSeq {
+                    node,
+                    seq,
+                    min: signer_min,
+                });
             }
-        } else if !self.lists(node, key, seq) {
+        } else if !self.lists(node, &record.signer(), seq) {
             // Rebuilding: the key is a member's, and not one that every roster gives this node.
             return Err(RecordRejection::UnknownSigner { key_id });
         }

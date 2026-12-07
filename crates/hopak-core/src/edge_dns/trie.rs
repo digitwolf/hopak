@@ -287,7 +287,8 @@ impl DomainFilter {
     /// 2. `CategoryBits::ALLOWLIST` (exact or parent suffix) -> `Allow`.
     /// 3. `CategoryBits::SECURITY_MASK` (`MALWARE | PHISHING | C2 | CRYPTOMINER`) -> `BlockThreat`
     ///    (always enforced, even while `paused_privacy == true`!).
-    /// 4. Enabled privacy/ad categories (`enabled_mask` masked off when `paused_privacy == true`) -> `BlockAd`.
+    /// 4. Enabled privacy/ad categories (`enabled_mask` masked off when `paused_privacy == true`) ->
+    ///    `BlockAd`.
     pub fn evaluate(
         &self,
         qname: &str,

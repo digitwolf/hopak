@@ -1,8 +1,11 @@
 //! Layer-1 behavioral and property tests for `hopak_core::defense::UdpDefense`
 //! (`designs/udp-port-defense-firewall.md` §3.1, §5.1 Layer 1).
-#![expect(
+#![allow(
+    clippy::unwrap_used,
     clippy::expect_used,
-    reason = "integration test parses fixed RFC 5737/3849 fixtures"
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "integration tests may panic to pinpoint assertion failures"
 )]
 
 use std::collections::BTreeSet;
@@ -962,6 +965,10 @@ fn modes_manual_bans_parsers_and_bugreport_redaction() {
             got: "192.0.2.0/24".to_owned(),
         })
     );
+    let huge = "z".repeat(2048);
+    assert_eq!(huge.parse::<DefenseMode>().unwrap_err().got.len(), 64);
+    assert_eq!(huge.parse::<NotrackPolicy>().unwrap_err().got.len(), 64);
+    assert_eq!(huge.parse::<BanKey>().unwrap_err().got.len(), 64);
 
     // Off mode is completely inert.
     let mut off_cfg = DefenseConfig::for_profile(DefenseProfile::LinuxServer);
@@ -1292,6 +1299,57 @@ fn ipv6_slash64_fold_at_full_ban_capacity_never_evicts_unrelated_ban() {
     assert_eq!(snap.active_bans_v4, 1);
     assert_eq!(snap.active_bans_v6, 0);
     assert_eq!(snap.active_bans_v6_net, 1);
+}
+
+#[test]
+fn manual_ban_rejects_ipv6_slash64_containing_known_peer() {
+    let mut defense = UdpDefense::new(DefenseConfig::linux_server(), secs(0));
+    let peer_ep = ep("[2001:db8:cafe:7::42]:51822");
+    defense.step(
+        secs(1),
+        DefenseEvent::PeerAuthenticated {
+            endpoint: peer_ep,
+            local_port: 51_822,
+        },
+    );
+
+    // Manual /64 ban covering an authenticated peer's /64 must be rejected to prevent self-DoS.
+    let net_key = BanKey::v6_net(v6("2001:db8:cafe:7::9999"));
+    let rejected = defense.step(
+        secs(2),
+        DefenseEvent::ManualBan {
+            key: net_key,
+            ttl: Duration::from_secs(300),
+        },
+    );
+    assert_eq!(rejected, []);
+    assert!(!defense.is_banned(peer_ep.ip(), secs(2)));
+    assert!(!defense.is_banned(ip("2001:db8:cafe:7::9999"), secs(2)));
+    assert_eq!(defense.snapshot(secs(2)).counters.manual_bans_rejected, 1);
+
+    // Once the peer is revoked, manual /64 ban on that prefix is accepted normally.
+    defense.step(
+        secs(3),
+        DefenseEvent::PeerRevoked {
+            endpoints: vec![peer_ep],
+        },
+    );
+    let installed = defense.step(
+        secs(4),
+        DefenseEvent::ManualBan {
+            key: net_key,
+            ttl: Duration::from_secs(300),
+        },
+    );
+    assert_eq!(
+        installed,
+        [DefenseAction::InstallBan {
+            key: BanKey::V6Net(v6("2001:db8:cafe:7::")),
+            ttl: Duration::from_secs(300),
+            origin: BanOrigin::Manual,
+        }]
+    );
+    assert!(defense.is_banned(ip("2001:db8:cafe:7::9999"), secs(4)));
 }
 
 #[derive(Debug, Clone)]

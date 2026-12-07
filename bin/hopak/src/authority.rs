@@ -18,27 +18,38 @@
 //! The key is loaded by `hopak admin` alone, never by a daemon (section 4.6). Its passphrase is read from
 //! the terminal without echo, or from a file for tests; never from the argument list (section 3.4).
 
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use hopak_proto::{RosterHash, Serial, SigPublicKey, wire};
-use hopak_trust::seal::{self, NONCE_LEN, SALT_LEN};
-use hopak_trust::{AuthoritySecretKey, Passphrase, SealParams};
+#[cfg(target_os = "linux")]
+use hopak_keystore::TssTpmBackend;
+use hopak_keystore::{
+    AuthoritySigner, KeystoreError, MockTpmBackend, SoftwareAuthoritySigner, TpmAuthorityBundle,
+    TpmHybridAuthoritySigner,
+};
+use hopak_proto::{MeshId, RevocationList, Roster, RosterHash, Serial, SigPublicKey, wire};
+use hopak_trust::seal::{self, NONCE_LEN, SALT_LEN, SealPurpose, SealV2Context};
+use hopak_trust::{AuthoritySecretKey, Passphrase, SealParams, Signed};
 use hopakd::random;
 use hopakd::text::{hex, parse_hex};
 use prost::Message;
 use zeroize::Zeroizing;
 
+use crate::secret_file::write_atomic_0600;
+
 /// The longest passphrase read, in bytes.
 const MAX_PASSPHRASE: usize = 1024;
 /// The largest copy of a signed roster read: a control frame (DESIGN.md section 4.2).
 const MAX_SIGNED_ROSTER: u64 = 256 * 1024;
-/// The longest public key file read: longer than the 33 bytes of an Ed25519 key, so that a longer file is
-/// refused rather than cut.
-const MAX_PUBLIC_KEY: u64 = 64;
+/// The longest public key file read: accommodates classical `Ed25519` (33 B) and hybrid/PQC
+/// `ML-DSA-87` wire public keys (`<= 2626` B) while still bounding untrusted disk reads.
+const MAX_PUBLIC_KEY: u64 = 4096;
+/// Prefix written by `SoftwareAuthoritySigner::export_secret_bytes` ahead of `(alg_u8 || seeds)`.
+const SOFTWARE_KEY_PREFIX: &[u8; 8] = b"hpkakey1";
 
 /// Where the passphrase comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,10 +70,12 @@ impl PassphraseSource {
     pub fn read(&self, prompt: &str, confirm: bool) -> anyhow::Result<Passphrase> {
         let text = match self {
             Self::File(path) => {
-                let content = Zeroizing::new(
-                    fs::read(path)
-                        .with_context(|| format!("reading the passphrase file {}", path.display()))?,
-                );
+                let content = crate::secret_file::read_bounded_0600(
+                    path,
+                    MAX_PASSPHRASE.saturating_add(256),
+                    "passphrase",
+                )
+                .with_context(|| format!("reading the passphrase file {}", path.display()))?;
                 let line = content.split(|byte| *byte == b'\n').next().unwrap_or_default();
                 Zeroizing::new(line.to_vec())
             }
@@ -84,6 +97,103 @@ impl PassphraseSource {
             bail!("the passphrase is longer than {MAX_PASSPHRASE} bytes");
         }
         Ok(Passphrase::from_bytes(text.to_vec()))
+    }
+
+    /// Reads a passphrase for sealing a software authority key, enforcing the `DESIGN.md` row 171
+    /// software passphrase floor (`>= 16` bytes, `>= 6` distinct bytes, non-sequential) whenever read
+    /// interactively from a terminal or when `enforce_policy` is `true`.
+    pub fn read_for_software_seal(&self, prompt: &str, enforce_policy: bool) -> anyhow::Result<Passphrase> {
+        let pass = self.read(prompt, true)?;
+        if enforce_policy || matches!(self, Self::Terminal) {
+            pass.validate_software_policy()
+                .context("passphrase does not meet the authority security floor")?;
+        }
+        Ok(pass)
+    }
+
+    /// Reads an owner PIN for provisioning a hardware TPM 2.0 authority key (`>= 8` bytes).
+    pub fn read_for_tpm_pin(&self, prompt: &str, confirm: bool) -> anyhow::Result<Passphrase> {
+        let pin = self.read(prompt, confirm)?;
+        pin.validate_hardware_pin()
+            .context("TPM owner PIN does not meet the minimum length floor")?;
+        Ok(pin)
+    }
+}
+
+/// Parses `MemAvailable:` (in KiB) from Linux `/proc/meminfo` text.
+pub fn parse_memavailable_kib(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let digits = rest.split_whitespace().next()?;
+            return digits.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Reads available host RAM in KiB from `/proc/meminfo` when available.
+pub fn available_ram_kib() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_memavailable_kib(&text)
+}
+
+/// Selects RAM-adaptive `Argon2id` parameters for interactive human sealing while keeping
+/// file-driven test invocations at the `RFC9106_SECOND` floor (`64` MiB, `3` passes).
+pub fn adaptive_seal_params(source: &PassphraseSource) -> SealParams {
+    match source {
+        PassphraseSource::Terminal => available_ram_kib()
+            .map(SealParams::for_available_ram_kib)
+            .unwrap_or(SealParams::RFC9106_SECOND),
+        PassphraseSource::File(_) => SealParams::RFC9106_SECOND,
+    }
+}
+
+/// Local authority signing backend held in-process by `hopak admin` or `hopak-signerd`.
+pub enum LocalAuthoritySigner {
+    /// Passphrase-sealed software authority key (`Ed25519`, `MlDsa87`, or `HybridEd25519MlDsa87`).
+    Software(SoftwareAuthoritySigner),
+    /// Linux hardware TPM 2.0 `HybridP256MlDsa87` authority key (`/dev/tpmrm0`).
+    #[cfg(target_os = "linux")]
+    Tpm(Box<TpmHybridAuthoritySigner<TssTpmBackend>>),
+    /// Deterministic mock TPM 2.0 `HybridP256MlDsa87` authority key (unprivileged tests).
+    MockTpm(Box<TpmHybridAuthoritySigner<MockTpmBackend>>),
+}
+
+impl fmt::Debug for LocalAuthoritySigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalAuthoritySigner")
+            .field("alg", &self.public_key().alg())
+            .field("key_id", &self.public_key().key_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthoritySigner for LocalAuthoritySigner {
+    fn public_key(&self) -> &SigPublicKey {
+        match self {
+            Self::Software(s) => s.public_key(),
+            #[cfg(target_os = "linux")]
+            Self::Tpm(s) => s.public_key(),
+            Self::MockTpm(s) => s.public_key(),
+        }
+    }
+
+    fn sign_roster(&mut self, roster: &Roster) -> Result<Signed<Roster>, KeystoreError> {
+        match self {
+            Self::Software(s) => s.sign_roster(roster),
+            #[cfg(target_os = "linux")]
+            Self::Tpm(s) => s.sign_roster(roster),
+            Self::MockTpm(s) => s.sign_roster(roster),
+        }
+    }
+
+    fn sign_crl(&mut self, crl: &RevocationList) -> Result<Signed<RevocationList>, KeystoreError> {
+        match self {
+            Self::Software(s) => s.sign_crl(crl),
+            #[cfg(target_os = "linux")]
+            Self::Tpm(s) => s.sign_crl(crl),
+            Self::MockTpm(s) => s.sign_crl(crl),
+        }
     }
 }
 
@@ -149,6 +259,21 @@ impl AdminDir {
         self.root.join("authority.key")
     }
 
+    /// The TPM 2.0 `hpktpm01` authority bundle, when provisioned via `hopak admin authority init-tpm`.
+    pub fn tpm_bundle_path(&self) -> PathBuf {
+        self.root.join("authority.tpm")
+    }
+
+    /// Default per-admin-dir `AF_UNIX` socket path used when `hopak admin signerd` runs in this dir.
+    pub fn signer_socket_path(&self) -> PathBuf {
+        self.root.join("signer.sock")
+    }
+
+    /// Optional mock-TPM SRK seed file used by unprivileged integration tests (`--mock-tpm-state`).
+    pub fn mock_tpm_srk_path(&self) -> PathBuf {
+        self.root.join("mock-tpm.srk")
+    }
+
     /// The authority's public key, kept beside the sealed key.
     pub fn public_key_path(&self) -> PathBuf {
         self.root.join("authority.pub")
@@ -164,9 +289,14 @@ impl AdminDir {
         self.root.join("last-signed.roster")
     }
 
-    /// Whether an authority key exists here.
+    /// Whether an authority key or TPM bundle exists here.
     pub fn has_key(&self) -> bool {
-        self.key_path().exists()
+        self.key_path().exists() || self.tpm_bundle_path().exists()
+    }
+
+    /// Whether a TPM 2.0 `authority.tpm` bundle exists here.
+    pub fn has_tpm_bundle(&self) -> bool {
+        self.tpm_bundle_path().exists()
     }
 
     /// Creates the directory with mode 0700 if it is absent and checks that a file can be created in it,
@@ -192,18 +322,31 @@ impl AdminDir {
 
     /// Seals `key` under `passphrase` into a new key file; an existing one is never replaced.
     ///
-    /// The Argon2id parameters are the floor of DESIGN.md section 13.1, RFC 9106's second option: 64 MiB
-    /// and 3 passes (decision-log row 91).
+    /// Uses `hpkseal` v2 (`SealPurpose::AuthorityKey`) with `SealParams::RFC9106_SECOND` (`64` MiB,
+    /// `3` passes).
     pub fn create_key(&self, key: &AuthoritySecretKey, passphrase: &Passphrase) -> anyhow::Result<()> {
+        self.create_key_for_mesh(key, passphrase, None, SealParams::RFC9106_SECOND)
+    }
+
+    /// Seals `key` under `passphrase` in `hpkseal` v2 bound to `mesh_id` and `params`.
+    pub fn create_key_for_mesh(
+        &self,
+        key: &AuthoritySecretKey,
+        passphrase: &Passphrase,
+        mesh_id: Option<MeshId>,
+        params: SealParams,
+    ) -> anyhow::Result<()> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.root)
             .with_context(|| format!("creating {}", self.root.display()))?;
-        seal_key_to(&self.key_path(), key, passphrase)
+        let signer = SoftwareAuthoritySigner::from_ed25519_seed(*key.expose_bytes())
+            .context("preparing Ed25519 authority signer")?;
+        seal_software_signer_to(&self.key_path(), &signer, passphrase, mesh_id, params, false)
     }
 
-    /// Opens the key file with `passphrase`.
+    /// Opens a legacy or v2 `Ed25519` authority key file with `passphrase`.
     pub fn open_key(&self, passphrase: &Passphrase) -> anyhow::Result<AuthoritySecretKey> {
         let path = self.key_path();
         open_key_file(&path, passphrase).with_context(|| {
@@ -212,6 +355,65 @@ impl AdminDir {
                 path.display()
             )
         })
+    }
+
+    /// Opens the authority signer stored in this admin directory (`authority.tpm` when present,
+    /// otherwise `authority.key`), verifying `expected_mesh` against the `hpkseal` v2 header.
+    pub fn open_signer(
+        &self,
+        passphrase: &Passphrase,
+        expected_mesh: Option<MeshId>,
+    ) -> anyhow::Result<LocalAuthoritySigner> {
+        let tpm_path = self.tpm_bundle_path();
+        if tpm_path.exists() {
+            return self.open_tpm_signer(passphrase.clone_passphrase_via_expose(), expected_mesh);
+        }
+        let path = self.key_path();
+        open_signer_file(&path, passphrase, expected_mesh).with_context(|| {
+            format!(
+                "reading the authority key {}; `hopak admin init` creates it",
+                path.display()
+            )
+        })
+    }
+
+    fn open_tpm_signer(
+        &self,
+        pin: Passphrase,
+        expected_mesh: Option<MeshId>,
+    ) -> anyhow::Result<LocalAuthoritySigner> {
+        let bundle_path = self.tpm_bundle_path();
+        let raw = fs::read(&bundle_path)
+            .with_context(|| format!("reading TPM authority bundle {}", bundle_path.display()))?;
+        let bundle = TpmAuthorityBundle::decode(&raw)
+            .with_context(|| format!("decoding TPM authority bundle {}", bundle_path.display()))?;
+        let mock_srk_path = self.mock_tpm_srk_path();
+        if mock_srk_path.exists() {
+            let srk_bytes = Zeroizing::new(
+                fs::read(&mock_srk_path)
+                    .with_context(|| format!("reading mock TPM SRK {}", mock_srk_path.display()))?,
+            );
+            let srk: [u8; 32] = srk_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_err| anyhow::anyhow!("mock TPM SRK file must be 32 bytes"))?;
+            let backend = MockTpmBackend::new(srk);
+            let signer = TpmHybridAuthoritySigner::unlock(backend, pin, expected_mesh, &bundle)
+                .context("unlocking mock-TPM hybrid authority key")?;
+            return Ok(LocalAuthoritySigner::MockTpm(Box::new(signer)));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let backend = TssTpmBackend::from_env_or_default().context("opening /dev/tpmrm0")?;
+            let signer = TpmHybridAuthoritySigner::unlock(backend, pin, expected_mesh, &bundle)
+                .context("unlocking TPM 2.0 hybrid authority key")?;
+            Ok(LocalAuthoritySigner::Tpm(Box::new(signer)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _unused = (pin, expected_mesh, bundle);
+            bail!("hardware TPM 2.0 authority keys require Linux (/dev/tpmrm0)")
+        }
     }
 
     /// The authority's public key kept here, if one is. It is read as written, the wire form of the key, and
@@ -224,9 +426,15 @@ impl AdminDir {
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
         let mut bytes = Vec::new();
-        file.take(MAX_PUBLIC_KEY)
+        file.take(MAX_PUBLIC_KEY.saturating_add(1))
             .read_to_end(&mut bytes)
             .with_context(|| format!("reading {}", path.display()))?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PUBLIC_KEY {
+            bail!(
+                "{} holds no public key (exceeds {MAX_PUBLIC_KEY} bytes)",
+                path.display()
+            );
+        }
         let key = SigPublicKey::try_from(bytes.as_slice()).with_context(|| {
             format!(
                 "{} holds no public key; the next command that unseals the authority key writes it again",
@@ -238,8 +446,8 @@ impl AdminDir {
 
     /// Keeps `key` as the authority's public key, unless this directory keeps it already: a missing file,
     /// one that cannot be read and one with another key are written again. Whether it was written.
-    pub fn keep_public_key(&self, key: SigPublicKey) -> anyhow::Result<bool> {
-        if matches!(self.public_key(), Ok(Some(kept)) if kept == key) {
+    pub fn keep_public_key(&self, key: &SigPublicKey) -> anyhow::Result<bool> {
+        if matches!(self.public_key(), Ok(Some(ref kept)) if kept == key) {
             return Ok(false);
         }
         write_synced(&self.public_key_path(), &key.to_wire())?;
@@ -295,9 +503,27 @@ impl AdminDir {
     }
 }
 
-/// Seals `key` under `passphrase` into a new file at `path` with mode 0600; an existing file is never
-/// replaced.
-pub fn seal_key_to(path: &Path, key: &AuthoritySecretKey, passphrase: &Passphrase) -> anyhow::Result<()> {
+trait PassphraseCloneExt {
+    fn clone_passphrase_via_expose(&self) -> Passphrase;
+}
+
+impl PassphraseCloneExt for Passphrase {
+    fn clone_passphrase_via_expose(&self) -> Passphrase {
+        Passphrase::from_bytes(self.expose_bytes().to_vec())
+    }
+}
+
+/// Seals `signer` under `passphrase` into `path` with mode `0600` (`hpkseal` v2,
+/// `SealPurpose::AuthorityKey`). When `replace` is `false`, refuses to overwrite an existing file;
+/// when `replace` is `true`, swaps atomically via CSPRNG temp file + `O_NOFOLLOW` + directory sync.
+pub fn seal_software_signer_to(
+    path: &Path,
+    signer: &SoftwareAuthoritySigner,
+    passphrase: &Passphrase,
+    mesh_id: Option<MeshId>,
+    params: SealParams,
+    replace: bool,
+) -> anyhow::Result<()> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::DirBuilder::new()
             .recursive(true)
@@ -309,14 +535,12 @@ pub fn seal_key_to(path: &Path, key: &AuthoritySecretKey, passphrase: &Passphras
     let mut nonce = [0_u8; NONCE_LEN];
     random(&mut salt, "a salt")?;
     random(&mut nonce, "a nonce")?;
-    let sealed = seal::seal(
-        passphrase,
-        key.expose_bytes(),
-        SealParams::RFC9106_SECOND,
-        salt,
-        nonce,
-    )
-    .context("sealing the authority key")?;
+    let sealed = signer
+        .seal(passphrase, mesh_id, params, salt, nonce)
+        .context("sealing the authority key")?;
+    if replace {
+        return write_atomic_0600(path, &sealed);
+    }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -328,12 +552,66 @@ pub fn seal_key_to(path: &Path, key: &AuthoritySecretKey, passphrase: &Passphras
     sync_dir(path)
 }
 
-/// Opens a sealed authority key file at `path` with `passphrase`.
+/// Seals `key` under `passphrase` into a new file at `path` with mode 0600 (`hpkseal` v2,
+/// `SealPurpose::AuthorityKey`); an existing file is never replaced.
+pub fn seal_key_to(path: &Path, key: &AuthoritySecretKey, passphrase: &Passphrase) -> anyhow::Result<()> {
+    let signer = SoftwareAuthoritySigner::from_ed25519_seed(*key.expose_bytes())
+        .context("preparing Ed25519 authority signer")?;
+    seal_software_signer_to(path, &signer, passphrase, None, SealParams::RFC9106_SECOND, false)
+}
+
+/// Opens a sealed authority signer file (`authority.key` or `authority.tpm`) at `path`.
+pub fn open_signer_file(
+    path: &Path,
+    passphrase: &Passphrase,
+    expected_mesh: Option<MeshId>,
+) -> anyhow::Result<LocalAuthoritySigner> {
+    let raw = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if raw.starts_with(b"hpktpm01") {
+        let bundle = TpmAuthorityBundle::decode(&raw)
+            .with_context(|| format!("decoding TPM bundle {}", path.display()))?;
+        #[cfg(target_os = "linux")]
+        {
+            let backend = TssTpmBackend::from_env_or_default().context("opening /dev/tpmrm0")?;
+            let pin = passphrase.clone_passphrase_via_expose();
+            let signer = TpmHybridAuthoritySigner::unlock(backend, pin, expected_mesh, &bundle)
+                .with_context(|| format!("unlocking TPM bundle {}", path.display()))?;
+            return Ok(LocalAuthoritySigner::Tpm(Box::new(signer)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _unused = (expected_mesh, bundle);
+            bail!("TPM bundle {} requires Linux (/dev/tpmrm0)", path.display());
+        }
+    }
+    let signer = SoftwareAuthoritySigner::open(passphrase, expected_mesh, &raw)
+        .with_context(|| format!("opening {}", path.display()))?;
+    Ok(LocalAuthoritySigner::Software(signer))
+}
+
+/// Opens a sealed `Ed25519` authority key file at `path` with `passphrase` (accepting both `hpkseal`
+/// v2 `SealPurpose::AuthorityKey` and legacy `hpkseal` v1 32-byte payloads).
 pub fn open_key_file(path: &Path, passphrase: &Passphrase) -> anyhow::Result<AuthoritySecretKey> {
     let sealed = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let opened = seal::open(passphrase, &sealed).with_context(|| format!("opening {}", path.display()))?;
-    AuthoritySecretKey::try_from(opened.expose_bytes())
-        .with_context(|| format!("{} holds no authority key", path.display()))
+    let ctx = SealV2Context::software(SealPurpose::AuthorityKey, None);
+    let opened =
+        seal::open_any(passphrase, ctx, &sealed).with_context(|| format!("opening {}", path.display()))?;
+    let bytes = opened.expose_bytes();
+    if let Some(rest) = bytes.strip_prefix(SOFTWARE_KEY_PREFIX) {
+        let Some((&alg, seed)) = rest.split_first() else {
+            bail!("{} holds a truncated software key payload", path.display());
+        };
+        if alg != 1 {
+            bail!(
+                "{} holds a post-quantum/hybrid authority key (alg={alg}); use `hopak admin signerd` or CLI \
+                 authority commands",
+                path.display()
+            );
+        }
+        return AuthoritySecretKey::try_from(seed)
+            .with_context(|| format!("{} holds no Ed25519 authority key", path.display()));
+    }
+    AuthoritySecretKey::try_from(bytes).with_context(|| format!("{} holds no authority key", path.display()))
 }
 
 /// Writes `bytes` to `path` with mode 0600 through a synced temporary file and a rename.
@@ -408,17 +686,17 @@ mod tests {
         let admin = AdminDir::new(dir.path());
         let key = AuthoritySecretKey::from_bytes(&[0xA0; 32]).public_key();
         assert_eq!(admin.public_key().unwrap(), None);
-        assert!(admin.keep_public_key(key).unwrap());
-        assert_eq!(admin.public_key().unwrap(), Some(key));
+        assert!(admin.keep_public_key(&key).unwrap());
+        assert_eq!(admin.public_key().unwrap(), Some(key.clone()));
         let path = admin.public_key_path();
         assert_eq!(fs::read(&path).unwrap(), key.to_wire());
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(!admin.keep_public_key(key).unwrap(), "kept already");
+        assert!(!admin.keep_public_key(&key).unwrap(), "kept already");
 
         let other = AuthoritySecretKey::from_bytes(&[0xA1; 32]).public_key();
         fs::write(&path, other.to_wire()).unwrap();
-        assert!(admin.keep_public_key(key).unwrap());
-        assert_eq!(admin.public_key().unwrap(), Some(key));
+        assert!(admin.keep_public_key(&key).unwrap());
+        assert_eq!(admin.public_key().unwrap(), Some(key.clone()));
         // A file that holds no key, a cut one and a longer one: refused when read, and written again.
         let mut longer = key.to_wire();
         longer.push(0);
@@ -427,8 +705,8 @@ mod tests {
             fs::write(&path, &bad).unwrap();
             let err = admin.public_key().unwrap_err();
             assert!(format!("{err:#}").contains("holds no public key"), "{err:#}");
-            assert!(admin.keep_public_key(key).unwrap());
-            assert_eq!(admin.public_key().unwrap(), Some(key));
+            assert!(admin.keep_public_key(&key).unwrap());
+            assert_eq!(admin.public_key().unwrap(), Some(key.clone()));
         }
     }
 

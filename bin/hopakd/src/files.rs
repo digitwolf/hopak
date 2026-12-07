@@ -210,6 +210,32 @@ pub(crate) fn read_bounded_secret(path: &Path, max: usize) -> io::Result<Option<
     read_bounded_from_file(file, meta.len(), max)
 }
 
+/// Overwrites a regular secret file at `path` (opened with `O_NOFOLLOW` so symlinks are never
+/// followed) with `wipe_len` zero bytes, syncs the zeroed data, unlinks `path`, and syncs its
+/// parent directory. Returns `Ok(())` when `path` does not exist.
+pub(crate) fn wipe_and_remove_secret(path: &Path, wipe_len: usize) -> io::Result<()> {
+    let mut file = match OpenOptions::new().write(true).custom_flags(O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "secret path is not a regular file",
+        ));
+    }
+    let zeros = vec![0_u8; wipe_len];
+    file.write_all(&zeros)?;
+    file.sync_all()?;
+    drop(file);
+    match fs::remove_file(path) {
+        Ok(()) => sync_dir(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Reads a file of at most `max` bytes into a buffer that wipes itself, or `None` if it does not exist.
 pub(crate) fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Bounded>> {
     let file = match File::open(path) {
@@ -280,6 +306,7 @@ mod tests {
 
         assert!(read_bounded_secret(&link_file, 32).is_err());
         assert!(write_synced(&link_file, b"overwrite").is_err());
+        assert!(wipe_and_remove_secret(&link_file, 64).is_err());
         assert_eq!(fs::read(&real_file).unwrap(), b"secret");
 
         let Some(Bounded::Read(secret)) = read_bounded_secret(&real_file, 32).unwrap() else {
@@ -299,5 +326,9 @@ mod tests {
         let read = read_bounded_regular(&real_file, 32).unwrap().unwrap();
         assert_eq!(read.bytes, b"secret");
         assert!(read.modified.is_some());
+
+        wipe_and_remove_secret(&real_file, 64).unwrap();
+        assert!(!real_file.exists());
+        wipe_and_remove_secret(&real_file, 64).unwrap();
     }
 }

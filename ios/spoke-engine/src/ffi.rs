@@ -204,6 +204,32 @@ fn guard_void<F: FnOnce()>(f: F) {
     drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
 }
 
+/// Rolls back `STARTING` and clears any installed log sink if `hpk_spoke_start_with_options`
+/// returns an error or unwinds before publishing the started [`Engine`] to `ENGINE`.
+struct StartGuard {
+    active: bool,
+}
+
+impl StartGuard {
+    const fn new() -> Self {
+        Self { active: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if self.active {
+            STARTING.store(false, Ordering::Relaxed);
+            // The engine did not start; no call into `log` may begin after this return.
+            logging::set_sink(None);
+        }
+    }
+}
+
 /// Starts the engine with default options.
 ///
 /// - `config`: the wg-quick text of the spoke, at most 4096 bytes, with `PrivateKey`.
@@ -312,6 +338,7 @@ pub unsafe extern "C" fn hpk_spoke_start_with_options(
         let Ok(owned) = borrowed.try_clone_to_owned() else {
             return Code::InvalidFd as i32;
         };
+        let mut start_guard = StartGuard::new();
         if let Some(log) = log {
             let swift = SwiftLog { log, ctx };
             // Under the lifecycle lock no other engine runs, so the previous sink (none) has nothing
@@ -327,19 +354,15 @@ pub unsafe extern "C" fn hpk_spoke_start_with_options(
             NetChange::SwapSocket,
             options,
         );
-        let code = match started {
+        match started {
             Ok(started) => {
                 *ENGINE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(started));
-                Code::Ok
+                STARTING.store(false, Ordering::Relaxed);
+                start_guard.disarm();
+                Code::Ok as i32
             }
-            Err(err) => {
-                // The engine is gone; no call into `log` may start after this return.
-                logging::set_sink(None);
-                Code::of(&err)
-            }
-        };
-        STARTING.store(false, Ordering::Relaxed);
-        code as i32
+            Err(err) => Code::of(&err) as i32,
+        }
     })
 }
 
@@ -498,8 +521,12 @@ pub unsafe extern "C" fn hpk_free(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    /// Serializes unit tests that inspect or mutate process-wide `STARTING` / `ENGINE` state.
+    static FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn take(ptr: *mut c_char) -> serde_json::Value {
         assert!(!ptr.is_null());
@@ -538,6 +565,7 @@ mod tests {
 
     #[test]
     fn calls_without_an_engine() {
+        let _serial = FFI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let status = take(hpk_spoke_status());
         assert_eq!(status["state"], "stopped");
         let null = std::ptr::null_mut();
@@ -580,7 +608,12 @@ mod tests {
             )
         };
         assert_eq!(rc, Code::InvalidOptions as i32);
-        let valid_cfg = c"[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 100.80.7.20/32\n[Peer]\nPublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nAllowedIPs = 100.80.7.0/24\n";
+        let valid_cfg = c"[Interface]\n\
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
+            Address = 100.80.7.20/32\n\
+            [Peer]\n\
+            PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n\
+            AllowedIPs = 100.80.7.0/24\n";
         // SAFETY: valid NUL-terminated strings; negative fd is safely rejected before borrowing fd.
         let rc = unsafe {
             hpk_spoke_start_with_options(
@@ -636,5 +669,61 @@ mod tests {
         guard_void(|| {
             panic!("synthetic panic inside spoke guard_void");
         });
+    }
+
+    #[test]
+    fn start_guard_rolls_back_starting_and_sink_on_drop_and_unwind() {
+        let _ffi_serial = FFI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _sink_serial = crate::logging::tests::SINK_TESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let delivered = Arc::new(AtomicUsize::new(0));
+
+        // 1. Dropping without disarming resets STARTING and clears the log sink.
+        {
+            let count = Arc::clone(&delivered);
+            let _start_guard = StartGuard::new();
+            logging::set_sink(Some(Box::new(move |_level, _line| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })));
+            STARTING.store(true, Ordering::Relaxed);
+            assert_eq!(take(hpk_spoke_status())["state"], "starting");
+        }
+        assert!(!STARTING.load(Ordering::Relaxed));
+        assert_eq!(take(hpk_spoke_status())["state"], "stopped");
+        crate::logging::emit(Level::Fatal, format_args!("after non-panic rollback"));
+        assert!(logging::set_sink(None));
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+
+        // 2. Unwinding inside `guard_code` rolls back STARTING and removes the sink before returning.
+        let count = Arc::clone(&delivered);
+        let rc = guard_code(move || -> i32 {
+            let _start_guard = StartGuard::new();
+            logging::set_sink(Some(Box::new(move |_level, _line| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })));
+            STARTING.store(true, Ordering::Relaxed);
+            panic!("simulated panic during Engine::start_with_options");
+        });
+        assert_eq!(rc, Code::InternalPanic as i32);
+        assert!(!STARTING.load(Ordering::Relaxed));
+        assert_eq!(take(hpk_spoke_status())["state"], "stopped");
+        crate::logging::emit(Level::Fatal, format_args!("after unwind rollback"));
+        assert!(logging::set_sink(None));
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+
+        // 3. Disarming preserves the installed sink after Engine publication succeeds.
+        {
+            let count = Arc::clone(&delivered);
+            let mut start_guard = StartGuard::new();
+            logging::set_sink(Some(Box::new(move |_level, _line| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })));
+            start_guard.disarm();
+        }
+        crate::logging::emit(Level::Fatal, format_args!("delivered after disarm"));
+        assert!(logging::set_sink(None));
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
     }
 }

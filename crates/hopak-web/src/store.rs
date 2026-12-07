@@ -13,21 +13,69 @@ use std::sync::{Mutex, OnceLock};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD_NO_PAD as B64_NO_PAD;
+use base64::engine::general_purpose::{
+    STANDARD as B64_STD, STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL,
+};
+use hopak_pki::{decode_pem_cert_chain_or_der, encode_pem as pki_encode_pem};
+use hopak_trust::seal::{
+    self as hpkseal, NONCE_LEN as SEAL_NONCE_LEN, SALT_LEN as SEAL_SALT_LEN, SealPurpose, SealV2Context,
+};
+use hopak_trust::{Passphrase, SealParams};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
+use crate::acme::{AcmeAccountKey, AcmeCertBundle};
 use crate::error::WebError;
 use crate::perms::PermissionSet;
 use crate::pki::{
-    AdminCa, DEFAULT_CRL_VALIDITY_SECS, IssuedClientCert, ROTATION_CLIENT_CERT_DAYS, RevokedCertEntry,
+    AdminCa, DEFAULT_CRL_VALIDITY_SECS, EnrolledCertArtifact, IosEnrollTokenPayload, IssuedClientCert,
+    MAX_CLIENT_CERT_DAYS, MIN_CLIENT_CERT_DAYS, ROTATION_CLIENT_CERT_DAYS, RevokedCertEntry,
     SERVER_LIFETIME_SECS, SERVER_RENEW_BEFORE_EXPIRY_SECS, SERVER_ROTATION_SECS, ServerCertBundle,
-    SignedWebCrl, encode_serial_hex, unix_now, verify_leaf_cert,
+    SignedWebCrl, encode_enroll_token, encode_serial_hex, render_qr_svg, unix_now, verify_leaf_cert,
 };
 
 /// Filename of the separate `0600` Hub Admin CA private key stored outside `web.db`.
 pub const ADMIN_CA_KEY_FILENAME: &str = "admin-ca.key";
+/// Filename of the separate `0600` ACME ES512 account private key stored outside `web.db`.
+pub const ACME_ACCOUNT_KEY_FILENAME: &str = "acme-account.key";
+/// Filename of the separate `0600` ACME server TLS private key stored outside `web.db`.
+pub const ACME_SERVER_KEY_FILENAME: &str = "acme-server.key";
+/// Default one-time CSR enrollment invite TTL (15 minutes in seconds).
+pub const DEFAULT_CERT_INVITE_TTL_SECS: u64 = 15 * 60;
+/// Maximum one-time CSR enrollment invite TTL (24 hours in seconds).
+pub const MAX_CERT_INVITE_TTL_SECS: u64 = 24 * 3_600;
+
+/// One-time `hpkadm2.` CSR enrollment invite created on the hub (zero client private keys).
+pub struct CreatedCertInvite {
+    /// One-time invite identifier (`inv-...`).
+    pub invite_id: String,
+    /// Human-readable device label.
+    pub name: String,
+    /// Optional mesh spoke name.
+    pub spoke_name: Option<String>,
+    /// Granted permissions encoded into the resulting client certificate.
+    pub permissions: PermissionSet,
+    /// Client certificate validity in days once redeemed.
+    pub valid_days: u32,
+    /// Invite expiration timestamp (Unix seconds).
+    pub expires_at: u64,
+    /// Portable `hpkadm2.<base64url(json)>` enrollment token (wiped on drop).
+    pub enroll_token: Zeroizing<String>,
+    /// SVG QR code of `enroll_token` (wiped on drop).
+    pub qr_svg: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for CreatedCertInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedCertInvite")
+            .field("invite_id", &self.invite_id)
+            .field("name", &self.name)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Maximum accepted byte length for `<web_dir>/admin-ca.key` (ECDSA P-256 PKCS#8 DER is ~138 B).
 const MAX_CA_KEY_BYTES: u64 = 4_096;
@@ -200,6 +248,24 @@ impl WebStore {
                  outcome TEXT NOT NULL,
                  detail TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS cert_invites (
+                 invite_id TEXT PRIMARY KEY,
+                 secret_sha256 BLOB NOT NULL,
+                 name TEXT NOT NULL,
+                 spoke_name TEXT,
+                 permissions INTEGER NOT NULL,
+                 valid_days INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 redeemed_cert_id TEXT
+             );
+             CREATE TABLE IF NOT EXISTS acme_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 chain_pem TEXT NOT NULL,
+                 domains_json TEXT NOT NULL,
+                 issued_at INTEGER NOT NULL,
+                 not_after INTEGER NOT NULL
+             );
              CREATE INDEX IF NOT EXISTS idx_client_certs_fp ON client_certs (fingerprint);",
         )
         .map_err(|source| WebError::Store {
@@ -267,8 +333,20 @@ impl WebStore {
     ///
     /// Reads the `AdminCa` private key from `<web_dir>/admin-ca.key` (`0600`, `O_NOFOLLOW`),
     /// transparently migrating any legacy key still stored in `web.db` into the separate key file
-    /// and zeroing out the SQLite column.
+    /// and zeroing out the SQLite column. When `admin-ca.key` is sealed in `hpkseal` v2
+    /// (`SealPurpose::WebAdminCa`), reads the passphrase from `HOPAK_WEB_CA_PASSPHRASE_FILE` unless
+    /// supplied via [`Self::load_pki_with_passphrase`].
     pub fn load_pki(&self) -> Result<Option<(AdminCa, ServerCertBundle)>, WebError> {
+        self.load_pki_with_passphrase(None)
+    }
+
+    /// Loads the persisted Hub Admin CA and server certificate, decrypting a sealed `admin-ca.key`
+    /// (`SealPurpose::WebAdminCa`) with `ca_passphrase` (or `HOPAK_WEB_CA_PASSPHRASE_FILE` when
+    /// `None`).
+    pub fn load_pki_with_passphrase(
+        &self,
+        ca_passphrase: Option<&Passphrase>,
+    ) -> Result<Option<(AdminCa, ServerCertBundle)>, WebError> {
         let row = {
             let guard = self.lock_conn()?;
             guard
@@ -298,7 +376,7 @@ impl WebStore {
             return Ok(None);
         };
         let ca_key_path = self.ca_key_path();
-        let ca_key = if let Some(file_key) = read_secret_key_file(&ca_key_path)? {
+        let raw_ca_key = if let Some(file_key) = read_secret_key_file(&ca_key_path)? {
             if !legacy_ca_key.is_empty() {
                 let guard = self.lock_conn()?;
                 let _cleared = guard.execute("UPDATE pki_state SET ca_key_pkcs8 = X'' WHERE id = 1", []);
@@ -325,6 +403,7 @@ impl WebStore {
                 ),
             });
         };
+        let ca_key = unseal_admin_ca_key_if_needed(&ca_key_path, raw_ca_key, ca_passphrase)?;
         let ca = AdminCa::from_der(ca_cert, ca_key.to_vec())?;
         let sans: Vec<String> = serde_json::from_str(&sans_json).unwrap_or_default();
         let server = ServerCertBundle {
@@ -336,10 +415,52 @@ impl WebStore {
         Ok(Some((ca, server)))
     }
 
+    /// Seals `<web_dir>/admin-ca.key` at rest in `hpkseal` v2 (`SealPurpose::WebAdminCa`),
+    /// replacing any plaintext PKCS#8 `admin-ca.key` atomically (`0600`).
+    pub fn seal_admin_ca_key(&self, passphrase: &Passphrase, params: SealParams) -> Result<(), WebError> {
+        let ca_key_path = self.ca_key_path();
+        let Some(existing) = read_secret_key_file(&ca_key_path)? else {
+            return Err(WebError::Io {
+                path: ca_key_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "AdminCa private key file is missing; run `hopak web init` first",
+                ),
+            });
+        };
+        let pkcs8 = unseal_admin_ca_key_if_needed(&ca_key_path, existing, Some(passphrase))?;
+        let mut salt = [0_u8; SEAL_SALT_LEN];
+        let mut nonce = [0_u8; SEAL_NONCE_LEN];
+        getrandom::fill(&mut salt).map_err(|_err| WebError::Crypto {
+            what: "generating hpkseal v2 salt for AdminCa",
+        })?;
+        getrandom::fill(&mut nonce).map_err(|_err| WebError::Crypto {
+            what: "generating hpkseal v2 nonce for AdminCa",
+        })?;
+        let sealed = hpkseal::seal_v2(
+            passphrase,
+            SealV2Context::software(SealPurpose::WebAdminCa, None),
+            pkcs8.as_slice(),
+            params,
+            salt,
+            nonce,
+        )
+        .map_err(|_err| WebError::Crypto {
+            what: "sealing AdminCa private key in hpkseal v2",
+        })?;
+        write_secret_key_file_atomic(&ca_key_path, &sealed)
+    }
+
     fn save_pki(&self, ca: &AdminCa, server: &ServerCertBundle, now: u64) -> Result<(), WebError> {
         // Persist AdminCa private key in a dedicated 0600 file outside web.db so database
         // snapshots, WAL files, and audit exports never contain the root AdminCa private key.
-        write_secret_key_file_atomic(&self.ca_key_path(), ca.key_pkcs8.as_slice())?;
+        // Preserve an already-sealed `admin-ca.key` (`hpkseal`) when rotating `server_cert_der`.
+        let ca_key_path = self.ca_key_path();
+        let keep_sealed = read_secret_key_file(&ca_key_path)?
+            .is_some_and(|raw| raw.starts_with(b"hpkseal\x02") || raw.starts_with(b"hpkseal\x01"));
+        if !keep_sealed {
+            write_secret_key_file_atomic(&ca_key_path, ca.key_pkcs8.as_slice())?;
+        }
         let sans_json = serde_json::to_string(&server.sans).unwrap_or_else(|_| "[]".to_owned());
         let guard = self.lock_conn()?;
         guard
@@ -436,7 +557,9 @@ impl WebStore {
         let guard = self.lock_conn()?;
         let changed = guard
             .execute(
-                "UPDATE web_users SET password_hash = ?1, updated_at = ?2 WHERE username = ?3",
+                "UPDATE web_users
+                 SET password_hash = ?1, updated_at = MAX(updated_at + 1, ?2)
+                 WHERE username = ?3",
                 params![hash.as_str(), u64_to_i64(now), name],
             )
             .map_err(|source| WebError::Store {
@@ -471,13 +594,14 @@ impl WebStore {
         let guard = self.lock_conn()?;
         let existing = guard
             .query_row(
-                "SELECT permissions, disabled, created_at FROM web_users WHERE username = ?1",
+                "SELECT permissions, disabled, created_at, updated_at FROM web_users WHERE username = ?1",
                 params![name],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 },
             )
@@ -486,7 +610,7 @@ impl WebStore {
                 op: "reading user for update",
                 source,
             })?;
-        let Some((cur_bits, cur_dis, created_at)) = existing else {
+        let Some((cur_bits, cur_dis, created_at, cur_updated)) = existing else {
             return Err(WebError::NotFound {
                 kind: "user",
                 id: name.to_owned(),
@@ -497,13 +621,14 @@ impl WebStore {
             None => PermissionSet::from_bits(u16::try_from(cur_bits).unwrap_or(0))?,
         };
         let next_dis = disabled.unwrap_or(cur_dis != 0);
+        let next_updated = i64_to_u64(cur_updated).saturating_add(1).max(now);
         guard
             .execute(
                 "UPDATE web_users SET permissions = ?1, disabled = ?2, updated_at = ?3 WHERE username = ?4",
                 params![
                     i64::from(next_perms.bits()),
                     i64::from(next_dis),
-                    u64_to_i64(now),
+                    u64_to_i64(next_updated),
                     name
                 ],
             )
@@ -516,7 +641,7 @@ impl WebStore {
             permissions: next_perms,
             disabled: next_dis,
             created_at: i64_to_u64(created_at),
-            updated_at: now,
+            updated_at: next_updated,
         })
     }
 
@@ -718,24 +843,13 @@ impl WebStore {
         })
     }
 
-    /// Looks up a registered client certificate by `cert_id` or `name` (preferring active ones).
+    /// Looks up a registered client certificate by `cert_id` or unambiguous `name` (preferring active ones).
+    ///
+    /// Returns [`WebError::Conflict`] if `id_or_name` matches multiple active certificates by
+    /// `name` so callers must specify an exact `cert_id` (`adm-...`).
     pub fn get_client_cert(&self, id_or_name: &str) -> Result<Option<ClientCertRecord>, WebError> {
         let guard = self.lock_conn()?;
-        let row = guard
-            .query_row(
-                "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
-                        not_after, revoked_at, last_seen_at
-                 FROM client_certs WHERE cert_id = ?1 OR name = ?1
-                 ORDER BY revoked_at IS NOT NULL ASC, issued_at DESC LIMIT 1",
-                params![id_or_name.trim()],
-                row_to_cert_tuple,
-            )
-            .optional()
-            .map_err(|source| WebError::Store {
-                op: "looking up client certificate by id or name",
-                source,
-            })?;
-        row.map(decode_cert_tuple).transpose()
+        resolve_unique_client_cert(&guard, id_or_name.trim(), false)
     }
 
     /// Looks up a client certificate by its SHA-256 fingerprint, rejecting revoked or expired certs,
@@ -783,7 +897,7 @@ impl WebStore {
         Ok(rec)
     }
 
-    /// Updates a registered client certificate's granted permissions live (takes effect immediately).
+    /// Updates a single registered client certificate's granted permissions live (takes effect immediately).
     pub fn update_client_cert_permissions(
         &self,
         id_or_name: &str,
@@ -794,12 +908,19 @@ impl WebStore {
                 message: "certificate must retain at least one permission; revoke it instead".to_owned(),
             });
         }
+        let key = id_or_name.trim();
         let guard = self.lock_conn()?;
+        let Some(mut target) = resolve_unique_client_cert(&guard, key, true)? else {
+            return Err(WebError::NotFound {
+                kind: "certificate",
+                id: id_or_name.to_owned(),
+            });
+        };
         let changed = guard
             .execute(
                 "UPDATE client_certs SET permissions = ?1
-                 WHERE (cert_id = ?2 OR name = ?2) AND revoked_at IS NULL",
-                params![i64::from(permissions.bits()), id_or_name.trim()],
+                 WHERE cert_id = ?2 AND revoked_at IS NULL",
+                params![i64::from(permissions.bits()), target.cert_id],
             )
             .map_err(|source| WebError::Store {
                 op: "updating client certificate permissions",
@@ -811,47 +932,21 @@ impl WebStore {
                 id: id_or_name.to_owned(),
             });
         }
-        let raw = guard
-            .query_row(
-                "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
-                        not_after, revoked_at, last_seen_at
-                 FROM client_certs WHERE cert_id = ?1 OR name = ?1 LIMIT 1",
-                params![id_or_name.trim()],
-                row_to_cert_tuple,
-            )
-            .map_err(|source| WebError::Store {
-                op: "reading updated certificate",
-                source,
-            })?;
-        decode_cert_tuple(raw)
+        target.permissions = permissions;
+        Ok(target)
     }
 
-    /// Immediately revokes a client mTLS certificate by `cert_id` or `name`.
+    /// Immediately revokes a client mTLS certificate by `cert_id` or unambiguous `name`.
     pub fn revoke_client_cert(&self, id_or_name: &str) -> Result<ClientCertRecord, WebError> {
         let now = unix_now();
         let key = id_or_name.trim();
         let guard = self.lock_conn()?;
-        let existing = guard
-            .query_row(
-                "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
-                        not_after, revoked_at, last_seen_at
-                 FROM client_certs WHERE cert_id = ?1 OR name = ?1
-                 ORDER BY revoked_at IS NOT NULL ASC, issued_at DESC LIMIT 1",
-                params![key],
-                row_to_cert_tuple,
-            )
-            .optional()
-            .map_err(|source| WebError::Store {
-                op: "finding certificate to revoke",
-                source,
-            })?;
-        let Some(raw) = existing else {
+        let Some(mut rec) = resolve_unique_client_cert(&guard, key, false)? else {
             return Err(WebError::NotFound {
                 kind: "certificate",
                 id: key.to_owned(),
             });
         };
-        let mut rec = decode_cert_tuple(raw)?;
         if rec.revoked_at.is_none() {
             guard
                 .execute(
@@ -1140,6 +1235,365 @@ impl WebStore {
         Ok(out)
     }
 
+    /// Creates a one-time `hpkadm2.` CSR enrollment invite storing only `SHA-256(secret)` in SQLite.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "invite creation binds CA, subject metadata, permissions, TTLs, and clock explicitly"
+    )]
+    pub fn create_cert_invite(
+        &self,
+        ca: &AdminCa,
+        name: &str,
+        spoke_name: Option<&str>,
+        permissions: PermissionSet,
+        valid_days: u32,
+        ttl_secs: u64,
+        hub_url: &str,
+        now: u64,
+    ) -> Result<CreatedCertInvite, WebError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.len() > 64 {
+            return Err(WebError::InvalidInput {
+                message: "certificate name must be 1 to 64 characters".to_owned(),
+            });
+        }
+        if permissions.is_empty() {
+            return Err(WebError::InvalidInput {
+                message: "certificate invite must grant at least one permission".to_owned(),
+            });
+        }
+        if !(MIN_CLIENT_CERT_DAYS..=MAX_CLIENT_CERT_DAYS).contains(&valid_days) {
+            return Err(WebError::InvalidInput {
+                message: format!(
+                    "validity must be between {MIN_CLIENT_CERT_DAYS} and {MAX_CLIENT_CERT_DAYS} days"
+                ),
+            });
+        }
+        if !(60..=MAX_CERT_INVITE_TTL_SECS).contains(&ttl_secs) {
+            return Err(WebError::InvalidInput {
+                message: format!("invite TTL must be between 60 and {MAX_CERT_INVITE_TTL_SECS} seconds"),
+            });
+        }
+        let hub_trimmed = hub_url.trim().trim_end_matches('/');
+        if !hub_trimmed.starts_with("https://") {
+            return Err(WebError::InvalidInput {
+                message: "hub_url must start with https://".to_owned(),
+            });
+        }
+
+        let mut id_bytes = [0_u8; 8];
+        getrandom::fill(&mut id_bytes).map_err(|_err| WebError::Crypto {
+            what: "generating enrollment invite id",
+        })?;
+        let mut invite_id = String::from("inv-");
+        for b in id_bytes {
+            use std::fmt::Write as _;
+            let _infallible = write!(invite_id, "{b:02x}");
+        }
+
+        let mut raw_secret = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(raw_secret.as_mut_slice()).map_err(|_err| WebError::Crypto {
+            what: "generating enrollment invite secret",
+        })?;
+        let secret_b64 = Zeroizing::new(B64_URL.encode(raw_secret.as_slice()));
+        let secret_hash = Sha256::digest(secret_b64.as_bytes());
+        let expires_at = now.saturating_add(ttl_secs);
+        let spoke_opt = spoke_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let guard = self.lock_conn()?;
+        guard
+            .execute(
+                "INSERT INTO cert_invites
+                    (invite_id, secret_sha256, name, spoke_name, permissions, valid_days,
+                     created_at, expires_at, redeemed_cert_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                params![
+                    invite_id,
+                    secret_hash.as_slice(),
+                    trimmed_name,
+                    spoke_opt,
+                    i64::from(permissions.bits()),
+                    i64::from(valid_days),
+                    u64_to_i64(now),
+                    u64_to_i64(expires_at),
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "inserting cert_invite",
+                source,
+            })?;
+        drop(guard);
+
+        let payload = IosEnrollTokenPayload {
+            v: 2,
+            hub_url: hub_trimmed.to_owned(),
+            invite_id: invite_id.clone(),
+            secret: Zeroizing::new(secret_b64.as_str().to_owned()),
+            name: trimmed_name.to_owned(),
+            spoke_name: spoke_opt.clone(),
+            permissions: permissions
+                .list()
+                .into_iter()
+                .map(|p| p.as_str().to_owned())
+                .collect(),
+            expires_at,
+            ca_fingerprint: ca.fingerprint(),
+            ca_cert_der: B64_STD.encode(&ca.cert_der),
+        };
+        let enroll_token = encode_enroll_token(&payload)?;
+        let qr_svg = Zeroizing::new(render_qr_svg(&enroll_token)?);
+
+        Ok(CreatedCertInvite {
+            invite_id,
+            name: trimmed_name.to_owned(),
+            spoke_name: spoke_opt,
+            permissions,
+            valid_days,
+            expires_at,
+            enroll_token,
+            qr_svg,
+        })
+    }
+
+    fn verify_pending_cert_invite(
+        &self,
+        trimmed_id: &str,
+        secret: &str,
+        now: u64,
+    ) -> Result<(String, Option<String>, PermissionSet, u32), WebError> {
+        let row = {
+            let guard = self.lock_conn()?;
+            guard
+                .query_row(
+                    "SELECT secret_sha256, name, spoke_name, permissions, valid_days, expires_at,
+                            redeemed_cert_id
+                     FROM cert_invites WHERE invite_id = ?1",
+                    params![trimmed_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Vec<u8>>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|source| WebError::Store {
+                    op: "loading cert_invite",
+                    source,
+                })?
+        };
+        let Some((expected_hash, name, spoke_name, bits, valid_days, expires_at, redeemed)) = row else {
+            return Err(WebError::Unauthorized {
+                reason: "invalid or expired enrollment token",
+            });
+        };
+        if redeemed.is_some() || now > i64_to_u64(expires_at) {
+            return Err(WebError::Unauthorized {
+                reason: "enrollment token has expired or already been used",
+            });
+        }
+        let candidate_hash = Sha256::digest(secret.trim().as_bytes());
+        if expected_hash.len() != candidate_hash.len() {
+            return Err(WebError::Unauthorized {
+                reason: "invalid or expired enrollment token",
+            });
+        }
+        let mut diff = 0_u8;
+        for (&a, &b) in expected_hash.iter().zip(candidate_hash.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(WebError::Unauthorized {
+                reason: "invalid or expired enrollment token",
+            });
+        }
+        let permissions = PermissionSet::from_bits(u16::try_from(bits).unwrap_or(0))?;
+        let days = u32::try_from(valid_days).unwrap_or(90);
+        Ok((name, spoke_name, permissions, days))
+    }
+
+    /// Atomically verifies and consumes a one-time `hpkadm2.` invite + client PKCS#10 CSR,
+    /// recording and returning the signed client certificate (with zero client private keys).
+    pub fn redeem_cert_invite_with_csr(
+        &self,
+        ca: &AdminCa,
+        invite_id: &str,
+        secret: &str,
+        csr_pem_or_der: &[u8],
+        now: u64,
+    ) -> Result<(ClientCertRecord, EnrolledCertArtifact), WebError> {
+        let trimmed_id = invite_id.trim();
+        let (name, spoke_name, permissions, days) =
+            self.verify_pending_cert_invite(trimmed_id, secret, now)?;
+        let artifact = ca.issue_client_cert_from_csr(
+            csr_pem_or_der,
+            &name,
+            spoke_name.as_deref(),
+            permissions,
+            days,
+            now,
+        )?;
+
+        let guard = self.lock_conn()?;
+        let claimed = guard
+            .execute(
+                "UPDATE cert_invites SET redeemed_cert_id = ?1
+                 WHERE invite_id = ?2 AND redeemed_cert_id IS NULL",
+                params![artifact.cert_id, trimmed_id],
+            )
+            .map_err(|source| WebError::Store {
+                op: "claiming one-time cert_invite",
+                source,
+            })?;
+        if claimed == 0 {
+            return Err(WebError::Unauthorized {
+                reason: "enrollment token has already been used",
+            });
+        }
+        guard
+            .execute(
+                "INSERT INTO client_certs
+                    (cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                     not_after, revoked_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
+                params![
+                    artifact.cert_id,
+                    artifact.name,
+                    artifact.spoke_name,
+                    artifact.fingerprint,
+                    artifact.cert_serial.as_slice(),
+                    i64::from(artifact.permissions.bits()),
+                    u64_to_i64(artifact.issued_at),
+                    u64_to_i64(artifact.not_after),
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "recording CSR-enrolled client certificate",
+                source,
+            })?;
+        let record = ClientCertRecord {
+            cert_id: artifact.cert_id.clone(),
+            name: artifact.name.clone(),
+            spoke_name: artifact.spoke_name.clone(),
+            fingerprint: artifact.fingerprint.clone(),
+            cert_serial_hex: Some(encode_serial_hex(&artifact.cert_serial)),
+            permissions: artifact.permissions,
+            issued_at: artifact.issued_at,
+            not_after: artifact.not_after,
+            revoked_at: None,
+            last_seen_at: None,
+        };
+        Ok((record, artifact))
+    }
+
+    /// Loads or creates the persistent `0600` `ECDSA P-521` ACME account key (`acme-account.key`).
+    pub fn load_or_create_acme_account_key(&self) -> Result<AcmeAccountKey, WebError> {
+        let key_path = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(ACME_ACCOUNT_KEY_FILENAME);
+        if let Some(existing) = read_secret_key_file(&key_path)? {
+            return AcmeAccountKey::from_pkcs8(existing.to_vec());
+        }
+        let generated = AcmeAccountKey::generate()?;
+        write_secret_key_file_atomic(&key_path, generated.pkcs8_bytes())?;
+        Ok(generated)
+    }
+
+    /// Loads the persisted ACME `WebPKI` certificate chain and `0600` private key (`acme-server.key`).
+    pub fn load_acme_cert(&self) -> Result<Option<AcmeCertBundle>, WebError> {
+        let row = {
+            let guard = self.lock_conn()?;
+            guard
+                .query_row(
+                    "SELECT chain_pem, domains_json, issued_at, not_after FROM acme_state WHERE id = 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|source| WebError::Store {
+                    op: "loading acme_state",
+                    source,
+                })?
+        };
+        let Some((chain_pem, domains_json, issued_at, not_after)) = row else {
+            return Ok(None);
+        };
+        let key_path = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(ACME_SERVER_KEY_FILENAME);
+        let Some(key_pkcs8) = read_secret_key_file(&key_path)? else {
+            return Ok(None);
+        };
+        let chain_der =
+            decode_pem_cert_chain_or_der(chain_pem.as_bytes()).map_err(|_err| WebError::Crypto {
+                what: "decoding persisted ACME PEM chain",
+            })?;
+        let domains: Vec<String> = serde_json::from_str(&domains_json).unwrap_or_default();
+        Ok(Some(AcmeCertBundle {
+            chain_der,
+            key_pkcs8,
+            domains,
+            issued_at: i64_to_u64(issued_at),
+            not_after: i64_to_u64(not_after),
+        }))
+    }
+
+    /// Persists an ACME certificate chain in `web.db` and its private key in `0600` `acme-server.key`.
+    pub fn save_acme_cert(&self, bundle: &AcmeCertBundle) -> Result<(), WebError> {
+        let key_path = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(ACME_SERVER_KEY_FILENAME);
+        write_secret_key_file_atomic(&key_path, bundle.key_pkcs8.as_slice())?;
+        let mut chain_pem = String::new();
+        for der in &bundle.chain_der {
+            chain_pem.push_str(&pki_encode_pem("CERTIFICATE", der));
+        }
+        let domains_json = serde_json::to_string(&bundle.domains).unwrap_or_else(|_| "[]".to_owned());
+        let guard = self.lock_conn()?;
+        guard
+            .execute(
+                "INSERT INTO acme_state (id, chain_pem, domains_json, issued_at, not_after)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                   chain_pem = excluded.chain_pem,
+                   domains_json = excluded.domains_json,
+                   issued_at = excluded.issued_at,
+                   not_after = excluded.not_after",
+                params![
+                    chain_pem,
+                    domains_json,
+                    u64_to_i64(bundle.issued_at),
+                    u64_to_i64(bundle.not_after),
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "saving acme_state",
+                source,
+            })?;
+        Ok(())
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, WebError> {
         self.conn.lock().map_err(|_err| WebError::Crypto {
             what: "acquiring web store lock",
@@ -1201,6 +1655,86 @@ fn decode_cert_tuple(raw: RawCertTuple) -> Result<ClientCertRecord, WebError> {
         revoked_at: revoked_at.map(i64_to_u64),
         last_seen_at: last_seen_at.map(i64_to_u64),
     })
+}
+
+fn resolve_unique_client_cert(
+    conn: &Connection,
+    key: &str,
+    active_only: bool,
+) -> Result<Option<ClientCertRecord>, WebError> {
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let by_id = conn
+        .query_row(
+            "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                    not_after, revoked_at, last_seen_at
+             FROM client_certs WHERE cert_id = ?1",
+            params![key],
+            row_to_cert_tuple,
+        )
+        .optional()
+        .map_err(|source| WebError::Store {
+            op: "looking up client certificate by id",
+            source,
+        })?;
+    if let Some(raw) = by_id {
+        let rec = decode_cert_tuple(raw)?;
+        if active_only && rec.revoked_at.is_some() {
+            return Ok(None);
+        }
+        return Ok(Some(rec));
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                    not_after, revoked_at, last_seen_at
+             FROM client_certs WHERE name = ?1
+             ORDER BY revoked_at IS NOT NULL ASC, issued_at DESC",
+        )
+        .map_err(|source| WebError::Store {
+            op: "preparing client certificate name lookup",
+            source,
+        })?;
+    let rows = stmt
+        .query_map(params![key], row_to_cert_tuple)
+        .map_err(|source| WebError::Store {
+            op: "querying client certificates by name",
+            source,
+        })?;
+    let mut active = Vec::new();
+    let mut revoked = Vec::new();
+    for row in rows {
+        let rec = decode_cert_tuple(row.map_err(|source| WebError::Store {
+            op: "decoding client certificate row",
+            source,
+        })?)?;
+        if rec.revoked_at.is_none() {
+            active.push(rec);
+        } else {
+            revoked.push(rec);
+        }
+    }
+    if active.len() > 1 {
+        return Err(WebError::Conflict {
+            kind: "ambiguous certificate name (specify exact cert_id)",
+            id: key.to_owned(),
+        });
+    }
+    if let Some(one) = active.into_iter().next() {
+        return Ok(Some(one));
+    }
+    if active_only {
+        return Ok(None);
+    }
+    if revoked.len() > 1 {
+        return Err(WebError::Conflict {
+            kind: "ambiguous certificate name (specify exact cert_id)",
+            id: key.to_owned(),
+        });
+    }
+    Ok(revoked.into_iter().next())
 }
 
 fn ensure_cert_serial_column(conn: &Connection) -> Result<(), WebError> {
@@ -1490,6 +2024,50 @@ fn read_secret_key_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, WebEr
     Ok(Some(buf))
 }
 
+fn unseal_admin_ca_key_if_needed(
+    ca_key_path: &Path,
+    raw: Zeroizing<Vec<u8>>,
+    explicit_pass: Option<&Passphrase>,
+) -> Result<Zeroizing<Vec<u8>>, WebError> {
+    if !raw.starts_with(b"hpkseal\x02") && !raw.starts_with(b"hpkseal\x01") {
+        return Ok(raw);
+    }
+    let env_pass = if explicit_pass.is_none() {
+        let pass_file =
+            std::env::var_os("HOPAK_WEB_CA_PASSPHRASE_FILE").ok_or_else(|| WebError::InvalidInput {
+                message: format!(
+                    "AdminCa key {} is hpkseal-sealed; set HOPAK_WEB_CA_PASSPHRASE_FILE or pass a passphrase",
+                    ca_key_path.display()
+                ),
+            })?;
+        let pass_path = PathBuf::from(pass_file);
+        let mut bytes = Zeroizing::new(fs::read(&pass_path).map_err(|source| WebError::Io {
+            path: pass_path,
+            source,
+        })?);
+        while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+            bytes.pop();
+        }
+        Some(Passphrase::from_bytes(bytes.to_vec()))
+    } else {
+        None
+    };
+    let Some(pass) = explicit_pass.or(env_pass.as_ref()) else {
+        return Err(WebError::InvalidInput {
+            message: "missing AdminCa passphrase".to_owned(),
+        });
+    };
+    let opened = hpkseal::open_any(
+        pass,
+        SealV2Context::software(SealPurpose::WebAdminCa, None),
+        raw.as_slice(),
+    )
+    .map_err(|_err| WebError::Unauthorized {
+        reason: "invalid AdminCa passphrase or seal purpose mismatch",
+    })?;
+    Ok(Zeroizing::new(opened.expose_bytes().to_vec()))
+}
+
 fn u64_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -1569,5 +2147,113 @@ mod tests {
         let _err = store
             .authenticate_client_cert(&issued.fingerprint, now + 20)
             .unwrap_err();
+    }
+
+    #[test]
+    fn duplicate_client_cert_names_reject_ambiguous_lookup_and_isolate_cert_id_updates() {
+        let dir = tempdir().expect("tempdir");
+        let store = WebStore::open_dir(dir.path()).expect("open web store");
+        let (ca, _srv) = store.ensure_pki(&["192.0.2.1".to_owned()]).expect("ensure pki");
+        let now = unix_now();
+
+        let first = ca
+            .issue_client_cert(
+                "shared-ipad",
+                Some("ipad-a"),
+                PermissionSet::FULL,
+                "https://192.0.2.1:8443",
+                30,
+                now,
+            )
+            .expect("issue first cert");
+        let second = ca
+            .issue_client_cert(
+                "shared-ipad",
+                Some("ipad-b"),
+                PermissionSet::VIEWER,
+                "https://192.0.2.1:8443",
+                30,
+                now + 1,
+            )
+            .expect("issue second cert");
+        store.record_client_cert(&first).expect("record first");
+        store.record_client_cert(&second).expect("record second");
+
+        // Ambiguous name lookups, permission updates, and revocations must reject with Conflict
+        // rather than silently mutating both rows or picking an arbitrary certificate.
+        assert!(matches!(
+            store.get_client_cert("shared-ipad"),
+            Err(WebError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.update_client_cert_permissions("shared-ipad", PermissionSet::OPERATOR),
+            Err(WebError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.revoke_client_cert("shared-ipad"),
+            Err(WebError::Conflict { .. })
+        ));
+
+        // Updating by exact `cert_id` mutates only that single certificate.
+        let updated_first = store
+            .update_client_cert_permissions(&first.cert_id, PermissionSet::OPERATOR)
+            .expect("update first by cert_id");
+        assert_eq!(updated_first.permissions, PermissionSet::OPERATOR);
+        let untouched_second = store
+            .get_client_cert(&second.cert_id)
+            .expect("lookup second by cert_id")
+            .expect("second exists");
+        assert_eq!(untouched_second.permissions, PermissionSet::VIEWER);
+
+        // Once the first certificate is revoked by `cert_id`, only one active `"shared-ipad"`
+        // remains, so name lookup resolves unambiguously to `second.cert_id`.
+        store
+            .revoke_client_cert(&first.cert_id)
+            .expect("revoke first by cert_id");
+        let resolved = store
+            .get_client_cert("shared-ipad")
+            .expect("unambiguous active lookup")
+            .expect("active cert present");
+        assert_eq!(resolved.cert_id, second.cert_id);
+    }
+
+    #[test]
+    fn user_mutations_monotonically_advance_updated_at_within_same_second() {
+        let dir = tempdir().expect("tempdir");
+        let store = WebStore::open_dir(dir.path()).expect("open web store");
+        let created = store
+            .create_user("alice", "initial-pass-1234", PermissionSet::FULL)
+            .expect("create user");
+        let t0 = created.updated_at;
+
+        let after_perms = store
+            .update_user("alice", Some(PermissionSet::OPERATOR), None)
+            .expect("update permissions");
+        assert!(
+            after_perms.updated_at > t0,
+            "expected {} > {t0}",
+            after_perms.updated_at
+        );
+
+        store
+            .set_user_password("alice", "rotated-pass-5678")
+            .expect("rotate password");
+        let after_pw = store.get_user("alice").expect("get alice").expect("alice exists");
+        assert!(
+            after_pw.updated_at > after_perms.updated_at,
+            "expected {} > {}",
+            after_pw.updated_at,
+            after_perms.updated_at
+        );
+
+        let after_disable = store
+            .update_user("alice", None, Some(true))
+            .expect("disable alice");
+        assert!(
+            after_disable.updated_at > after_pw.updated_at,
+            "expected {} > {}",
+            after_disable.updated_at,
+            after_pw.updated_at
+        );
     }
 }

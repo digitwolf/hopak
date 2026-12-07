@@ -410,7 +410,7 @@ impl Server {
         let Ok(signature) = Signature::from_wire(SigAlg::Ed25519, &auth.sig) else {
             return false;
         };
-        signed.verify(mesh(), key, &signature).is_ok()
+        signed.verify(mesh(), &key, &signature).is_ok()
     }
 
     /// What a client lacks by its heads, as one `Update`: the rosters above its serial and the records it
@@ -927,7 +927,8 @@ fn the_handshake_times_out_at_its_limit_and_not_before_on_every_form() {
     let state = scene_at(1).state();
     assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
     for config in [member_config(), enrolment_config(), local_config()] {
-        let (mut client, _) = ControlClient::new(config, HelloNonce::from_bytes(NONCE_C), ms(500), &state);
+        let (mut client, _) =
+            ControlClient::new(config.clone(), HelloNonce::from_bytes(NONCE_C), ms(500), &state);
         let limit = ms(500).saturating_add(HANDSHAKE_TIMEOUT);
         assert_eq!(client.next_deadline(), Some(limit), "{:?}", config.form);
         // The enrolment form's silence limit does not apply before the session is established.

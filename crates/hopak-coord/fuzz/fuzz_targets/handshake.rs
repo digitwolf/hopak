@@ -136,7 +136,7 @@ fuzz_target!(|data: &[u8]| {
         match msg {
             Msg::Hello(hello) => {
                 admitted = control::admit(&hello, peer, Some(state), now).ok();
-                if let Some(admission) = admitted {
+                if let Some(admission) = &admitted {
                     let app = Ula::from_mesh_id(&mesh()).app(admission.node);
                     assert_eq!(
                         peer.ip(),
@@ -147,7 +147,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             Msg::Auth(auth) => {
-                if let Some(admission) = admitted {
+                if let Some(admission) = &admitted {
                     let signer = admission.signer();
                     let hello = admission.hello_auth(HelloNonce::from_bytes([0x5E; 32]));
                     if let Ok(signature) = Signature::from_wire(signer.alg(), &auth.sig) {

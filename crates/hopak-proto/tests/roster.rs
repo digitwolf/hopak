@@ -1117,14 +1117,14 @@ fn a_member_s_identity_key_is_a_signature_public_key_that_no_other_member_has() 
         )
     );
     assert_eq!(
-        broken(|roster| roster.members[2].identity_pub[0] = 2),
+        broken(|roster| roster.members[2].identity_pub[0] = 6),
         (
             MEMBER_BOX2,
             Rule::Value {
                 field: "identity_pub",
                 error: ValueError::Unknown {
                     what: "signature algorithm",
-                    got: 2
+                    got: 6
                 }
             }
         )
@@ -1710,8 +1710,17 @@ fn a_signer_is_found_by_its_key_id() -> TestResult {
     let [first, second] = roster.authorities() else {
         panic!("the base roster has two authorities");
     };
-    assert_eq!(roster.authority(first.key_id()), Some((0, *first)));
-    assert_eq!(roster.authority(second.key_id()), Some((1, *second)));
+    assert_eq!(roster.authority(first.key_id()), Some((0, first.clone())));
+    assert_eq!(roster.authority(second.key_id()), Some((1, second.clone())));
+
+    // Hybrid post-quantum authority keys validate and index by `KeyId` identically.
+    let mut pq_wire = base_roster();
+    let pq0 = hopak_proto::SigPublicKey::mldsa87([0x71; 2592]);
+    let pq1 = hopak_proto::SigPublicKey::hybrid_p256_mldsa87([0x02; 33], &[0x72; 2592]);
+    pq_wire.authorities = vec![pq0.to_wire(), pq1.to_wire()];
+    let pq_roster = validate(&pq_wire)?;
+    assert_eq!(pq_roster.authority(pq0.key_id()), Some((0, pq0)));
+    assert_eq!(pq_roster.authority(pq1.key_id()), Some((1, pq1)));
 
     let hub = roster.member(node(1)).expect("the hub");
     assert_eq!(roster.member_by_key_id(hub.identity_key().key_id()), Some(hub));
@@ -1940,7 +1949,7 @@ fn check_own_fields(roster: &Roster, wire: &wire::Roster) -> Result<(), TestCase
         .collect();
     prop_assert_eq!(&authorities, &wire.authorities);
     for (rank, key) in roster.authorities().iter().enumerate() {
-        prop_assert_eq!(roster.authority(key.key_id()), Some((rank, *key)));
+        prop_assert_eq!(roster.authority(key.key_id()), Some((rank, key.clone())));
     }
 
     let params = wire.params.as_ref().expect("an accepted roster has parameters");

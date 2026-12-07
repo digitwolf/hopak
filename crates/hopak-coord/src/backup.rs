@@ -382,13 +382,14 @@ pub fn restore_from_cache_with_options(
     let cache_path = cache_path.as_ref();
     let target_db = target_db.as_ref();
     let (mesh, anchor) = resolve_cache_anchor(target_db, mesh, anchor)?;
-    let (Anchor::AuthorityKey { key } | Anchor::PinnedRoster { signer: key, .. }) = anchor;
-    check_signature_key(key).map_err(|source| RestoreError::InvalidKey { source })?;
+    if let Anchor::AuthorityKey { key } | Anchor::PinnedRoster { signer: key, .. } = &anchor {
+        check_signature_key(key).map_err(|source| RestoreError::InvalidKey { source })?;
+    }
 
     let raw = read_bounded(cache_path, MAX_CACHE_LEN)?;
     let batch = decode_cache(&raw, cache_path)?;
     let objects = batch.clone();
-    let (state, report) = TrustState::restore(mesh, anchor, batch);
+    let (state, report) = TrustState::restore(mesh, anchor.clone(), batch);
 
     if let Some((rejected_count, first_reason)) = first_rejection(&report) {
         return Err(RestoreError::TamperedCache {
@@ -406,7 +407,7 @@ pub fn restore_from_cache_with_options(
     check_existing_target(
         target_db,
         mesh,
-        anchor,
+        &anchor,
         state.serial(),
         state.crl_number(),
         options,
@@ -491,7 +492,7 @@ pub fn restore_from_backup_with_options(
     check_existing_target(
         target_db,
         loaded.mesh,
-        loaded.anchor,
+        &loaded.anchor,
         loaded.state.serial(),
         loaded.state.crl_number(),
         options,
@@ -594,7 +595,7 @@ fn load_and_verify_backup(
         crls,
     };
     let objects = batch.clone();
-    let (state, report) = TrustState::restore(row.mesh, row.anchor, batch);
+    let (state, report) = TrustState::restore(row.mesh, row.anchor.clone(), batch);
 
     let mut rejected = count_and_log_rejections(&report);
     if !objects.rosters.is_empty() && state.roster().is_none() {
@@ -743,7 +744,7 @@ fn is_virtual_table_ddl(sql: &str) -> bool {
 fn check_existing_target(
     target_db: &Path,
     restored_mesh: MeshId,
-    restored_anchor: Anchor,
+    restored_anchor: &Anchor,
     restored_serial: Option<Serial>,
     restored_crl: Option<CrlNumber>,
     options: RestoreOptions,
@@ -795,7 +796,7 @@ fn check_existing_target(
                 expected: existing.mesh,
             });
         }
-        if existing.anchor != restored_anchor {
+        if existing.anchor != *restored_anchor {
             return Err(RestoreError::AnchorMismatch {
                 path: target_db.to_owned(),
             });
@@ -895,7 +896,7 @@ fn open_backup_for_restore(
             max: MAX_BACKUP_FILE_BYTES,
         });
     }
-    if let Some(Anchor::AuthorityKey { key } | Anchor::PinnedRoster { signer: key, .. }) = expected_anchor {
+    if let Some(Anchor::AuthorityKey { key } | Anchor::PinnedRoster { signer: key, .. }) = &expected_anchor {
         check_signature_key(key).map_err(|source| RestoreError::InvalidKey { source })?;
     }
     let conn = Connection::open_with_flags(
@@ -957,7 +958,9 @@ fn resolve_cache_anchor(
     mesh: Option<MeshId>,
     anchor: Option<Anchor>,
 ) -> Result<(MeshId, Anchor), RestoreError> {
-    if let (Some(mesh), Some(anchor)) = (mesh, anchor) {
+    if let Some(mesh) = mesh
+        && let Some(anchor) = anchor
+    {
         return Ok((mesh, anchor));
     }
     if !target_db.exists() {

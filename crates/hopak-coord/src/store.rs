@@ -37,8 +37,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hopak_proto::{
-    CrlNumber, MeshId, NodeId, RecordSeq, Roster, RosterHash, Serial, SigPublicKey, SignedKind, WallTime,
-    wire,
+    AuthorityKeyCommit, CrlNumber, MeshId, NodeId, RecordSeq, Roster, RosterHash, Serial, SigPublicKey,
+    SignedKind, WallTime, wire,
 };
 use hopak_trust::{
     Anchor, Applied, Batch, BatchReport, CrlRejection, FreshnessRejection, RecordRejection, RosterRejection,
@@ -84,6 +84,8 @@ const DB_FILE_MODE: u32 = 0o600;
 const ANCHOR_AUTHORITY_KEY: i64 = 1;
 /// The `anchor_kind` of a coordinator started from the roster of a join token.
 const ANCHOR_PINNED_ROSTER: i64 = 2;
+/// The `anchor_kind` of a coordinator started from the `SHA-384` authority commit of an `hpk2.` join token.
+const ANCHOR_PINNED_ROSTER_COMMIT: i64 = 3;
 
 /// Where a signed object came from, for the log and the audit table.
 ///
@@ -394,11 +396,21 @@ impl Store {
                 wanted: mesh,
             });
         }
-        let (kind, key, pin_serial, pin_hash) = match anchor {
-            Anchor::AuthorityKey { key } => (ANCHOR_AUTHORITY_KEY, key, None, None),
+        let (kind, key_bytes, pin_serial, pin_hash) = match anchor {
+            Anchor::AuthorityKey { key } => (ANCHOR_AUTHORITY_KEY, key.to_wire(), None, None),
             Anchor::PinnedRoster { signer, serial, hash } => (
                 ANCHOR_PINNED_ROSTER,
-                signer,
+                signer.to_wire(),
+                Some(serial.get().to_be_bytes().to_vec()),
+                Some(hash.as_bytes().to_vec()),
+            ),
+            Anchor::PinnedRosterCommit {
+                signer_commit,
+                serial,
+                hash,
+            } => (
+                ANCHOR_PINNED_ROSTER_COMMIT,
+                signer_commit.as_bytes().to_vec(),
                 Some(serial.get().to_be_bytes().to_vec()),
                 Some(hash.as_bytes().to_vec()),
             ),
@@ -406,14 +418,7 @@ impl Store {
         tx.execute(
             "INSERT INTO mesh (mesh_id, anchor_kind, anchor_key, pin_serial, pin_hash, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                mesh.as_bytes(),
-                kind,
-                key.to_wire(),
-                pin_serial,
-                pin_hash,
-                secs(now)
-            ],
+            params![mesh.as_bytes(), kind, key_bytes, pin_serial, pin_hash, secs(now)],
         )
         .map_err(|source| write_failed(path, source))?;
         tx.commit().map_err(|source| write_failed(path, source))?;
@@ -1091,10 +1096,15 @@ pub(crate) fn mesh_row(conn: &Connection, path: &Path) -> Result<Option<MeshRow>
         source,
     };
     let mesh = MeshId::try_from(mesh.as_slice()).map_err(|source| bad("mesh_id", Some(source)))?;
-    let key = SigPublicKey::try_from(key.as_slice()).map_err(|source| bad("anchor_key", Some(source)))?;
     let anchor = match kind {
-        ANCHOR_AUTHORITY_KEY => Anchor::AuthorityKey { key },
+        ANCHOR_AUTHORITY_KEY => {
+            let key =
+                SigPublicKey::try_from(key.as_slice()).map_err(|source| bad("anchor_key", Some(source)))?;
+            Anchor::AuthorityKey { key }
+        }
         ANCHOR_PINNED_ROSTER => {
+            let key =
+                SigPublicKey::try_from(key.as_slice()).map_err(|source| bad("anchor_key", Some(source)))?;
             let serial = pin_serial
                 .as_deref()
                 .and_then(be_u64)
@@ -1103,6 +1113,21 @@ pub(crate) fn mesh_row(conn: &Connection, path: &Path) -> Result<Option<MeshRow>
             let hash = RosterHash::try_from(hash).map_err(|source| bad("pin_hash", Some(source)))?;
             Anchor::PinnedRoster {
                 signer: key,
+                serial: Serial::from(serial),
+                hash,
+            }
+        }
+        ANCHOR_PINNED_ROSTER_COMMIT => {
+            let signer_commit = AuthorityKeyCommit::try_from(key.as_slice())
+                .map_err(|source| bad("anchor_key", Some(source)))?;
+            let serial = pin_serial
+                .as_deref()
+                .and_then(be_u64)
+                .ok_or_else(|| bad("pin_serial", None))?;
+            let hash = pin_hash.as_deref().ok_or_else(|| bad("pin_hash", None))?;
+            let hash = RosterHash::try_from(hash).map_err(|source| bad("pin_hash", Some(source)))?;
+            Anchor::PinnedRosterCommit {
+                signer_commit,
                 serial: Serial::from(serial),
                 hash,
             }
@@ -1177,7 +1202,7 @@ fn rebuild(
         crls,
     };
     let objects = batch.clone();
-    let (state, report) = TrustState::restore(row.mesh, row.anchor, batch);
+    let (state, report) = TrustState::restore(row.mesh, row.anchor.clone(), batch);
     audit_rebuild(
         tx,
         path,
@@ -2244,11 +2269,21 @@ fn write_restored_mesh_and_rosters(
 ) -> Result<(), StoreError> {
     let write = |source| write_failed(path, source);
     let mesh = state.mesh_id();
-    let (kind, key, pin_serial, pin_hash) = match anchor {
-        Anchor::AuthorityKey { key } => (ANCHOR_AUTHORITY_KEY, key, None, None),
+    let (kind, key_bytes, pin_serial, pin_hash) = match anchor {
+        Anchor::AuthorityKey { key } => (ANCHOR_AUTHORITY_KEY, key.to_wire(), None, None),
         Anchor::PinnedRoster { signer, serial, hash } => (
             ANCHOR_PINNED_ROSTER,
-            signer,
+            signer.to_wire(),
+            Some(serial.get().to_be_bytes().to_vec()),
+            Some(hash.as_bytes().to_vec()),
+        ),
+        Anchor::PinnedRosterCommit {
+            signer_commit,
+            serial,
+            hash,
+        } => (
+            ANCHOR_PINNED_ROSTER_COMMIT,
+            signer_commit.as_bytes().to_vec(),
             Some(serial.get().to_be_bytes().to_vec()),
             Some(hash.as_bytes().to_vec()),
         ),
@@ -2263,7 +2298,7 @@ fn write_restored_mesh_and_rosters(
         params![
             mesh.as_bytes(),
             kind,
-            key.to_wire(),
+            key_bytes,
             pin_serial,
             pin_hash,
             head_serial,

@@ -44,7 +44,7 @@ fn verify_freshness(envelope: wire::Signed) -> Result<Verified<FreshnessStmt>, S
 fn round_trip<T: Validated + Clone + PartialEq + std::fmt::Debug>(
     object: &T,
     sent: Signed<T>,
-    key: SigPublicKey,
+    key: &SigPublicKey,
 ) -> TestResult {
     let sent = sent.into_wire();
     assert_eq!(sent.kind, u32::from(T::KIND));
@@ -56,14 +56,14 @@ fn round_trip<T: Validated + Clone + PartialEq + std::fmt::Debug>(
     let arrived = Signed::<T>::from_wire(sent.clone())?;
     assert_eq!(arrived.key_id(), key.key_id());
     assert_eq!(arrived.alg(), SigAlg::Ed25519);
-    let verified = arrived.verify(mesh(), key)?;
+    let verified = arrived.verify(mesh(), key.clone())?;
     assert_eq!(verified.object(), object);
-    assert_eq!(verified.signer(), key);
+    assert_eq!(verified.signer(), *key);
     // What is stored and forwarded is what arrived, and it verifies again after a trip through the store.
     assert_eq!(verified.to_wire(), sent);
     let stored = verified.encode()?;
     assert_eq!(stored, signed::encode(&sent)?);
-    let reloaded = Signed::<T>::decode(&stored)?.verify(mesh(), key)?;
+    let reloaded = Signed::<T>::decode(&stored)?.verify(mesh(), key.clone())?;
     assert_eq!(reloaded, verified);
     Ok(())
 }
@@ -72,13 +72,13 @@ fn round_trip<T: Validated + Clone + PartialEq + std::fmt::Debug>(
 fn each_kind_of_object_verifies_against_its_signer() -> TestResult {
     let key = signer_public();
     let roster = common::roster(mesh(), &authority_key(0xA1), &identity_key(0xB1));
-    round_trip(&roster, authority_key(0xA1).sign(&roster), key)?;
+    round_trip(&roster, authority_key(0xA1).sign(&roster), &key)?;
     let record = common::record(mesh(), &wg_key(0x51));
-    round_trip(&record, identity_key(0xA1).sign(&record), key)?;
+    round_trip(&record, identity_key(0xA1).sign(&record), &key)?;
     let redemption = common::redemption(mesh(), &identity_key(0xB4));
-    round_trip(&redemption, credential_key(0xA1).sign(&redemption), key)?;
+    round_trip(&redemption, credential_key(0xA1).sign(&redemption), &key)?;
     let statement = common::freshness(mesh());
-    round_trip(&statement, identity_key(0xA1).sign(&statement), key)
+    round_trip(&statement, identity_key(0xA1).sign(&statement), &key)
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn an_envelope_field_of_the_wrong_shape_is_refused() {
         assert_eq!(kind, SignedKind::Freshness);
         (field, error)
     };
-    for alg in [0, 2, 255, u32::MAX] {
+    for alg in [0, 6, 255, u32::MAX] {
         let envelope = wire::Signed {
             alg,
             ..signed_freshness()
@@ -299,7 +299,7 @@ fn bytes_that_are_no_signed_message_are_refused() {
 fn a_key_other_than_the_one_the_envelope_names_is_refused() -> TestResult {
     let other = identity_key(0xA2).public_key();
     let error = Signed::<FreshnessStmt>::from_wire(signed_freshness())?
-        .verify(mesh(), other)
+        .verify(mesh(), other.clone())
         .expect_err("another key");
     let SignedError::KeyId { kind, named, offered } = &error else {
         panic!("{error:?}")
@@ -346,7 +346,7 @@ fn a_key_that_is_no_point_is_refused() -> TestResult {
         ..signed_freshness()
     };
     let error = Signed::<FreshnessStmt>::from_wire(envelope)?
-        .verify(mesh(), key)
+        .verify(mesh(), key.clone())
         .expect_err("no point");
     let SignedError::Key { kind, source } = &error else {
         panic!("{error:?}")
@@ -642,21 +642,23 @@ fn check_typing<T: Validated>(envelope: &wire::Signed, max: usize) -> Result<(),
             Err(SignedError::Decode(ObjectError::PayloadTooLong { .. }))
         );
         prop_assert!(too_long, "{outcome:?}");
-    } else if envelope.alg != 1 {
+    } else if let Ok(alg) = SigAlg::try_from(envelope.alg) {
+        if envelope.key_id.len() != 8 {
+            let refused = matches!(outcome, Err(SignedError::Envelope { field: "key_id", .. }));
+            prop_assert!(refused, "{outcome:?}");
+        } else if envelope.sig.len() != alg.sig_len() {
+            let refused = matches!(outcome, Err(SignedError::Envelope { field: "sig", .. }));
+            prop_assert!(refused, "{outcome:?}");
+        } else {
+            let typed = outcome.map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
+            let key_id = typed.key_id();
+            prop_assert_eq!(key_id.as_bytes().as_slice(), envelope.key_id.as_slice());
+            // Nothing is lost between the message and the typed envelope.
+            prop_assert_eq!(&typed.into_wire(), envelope);
+        }
+    } else {
         let refused = matches!(outcome, Err(SignedError::Envelope { field: "alg", .. }));
         prop_assert!(refused, "{outcome:?}");
-    } else if envelope.key_id.len() != 8 {
-        let refused = matches!(outcome, Err(SignedError::Envelope { field: "key_id", .. }));
-        prop_assert!(refused, "{outcome:?}");
-    } else if envelope.sig.len() != 64 {
-        let refused = matches!(outcome, Err(SignedError::Envelope { field: "sig", .. }));
-        prop_assert!(refused, "{outcome:?}");
-    } else {
-        let typed = outcome.map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
-        let key_id = typed.key_id();
-        prop_assert_eq!(key_id.as_bytes().as_slice(), envelope.key_id.as_slice());
-        // Nothing is lost between the message and the typed envelope.
-        prop_assert_eq!(&typed.into_wire(), envelope);
     }
     Ok(())
 }

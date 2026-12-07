@@ -22,7 +22,7 @@ use hopak_trust::{
 use tracing::{info, warn};
 
 use crate::defense::{FastDropCache, sum_reject_counters};
-use crate::dns::MeshDns;
+use crate::dns::{DnsPacketOutcome, MeshDns};
 use crate::enrol::{BOOTSTRAP_MTU, EnrolPhase, EnrolmentState, MemberKeys};
 use crate::error::EngineError;
 use crate::filter::{DropReason, FilterDecision, OutboundFilterDecision, PacketFilter};
@@ -107,6 +107,8 @@ pub struct MeshEngine<B: WgBackend> {
     quinn_fast_drop: Option<hopak_quinn::FastDropCache>,
     #[cfg(feature = "backend-quinn")]
     quinn_defense_rx: Option<hopak_quinn::DefenseTelemetryReceiver>,
+    #[cfg(feature = "backend-quinn")]
+    quinn_spki_sync: Option<fn(&mut B, &TrustState)>,
     last_stats: BTreeMap<WgPublicKey, PeerStats>,
     network_changes: u64,
     sleep_count: u64,
@@ -173,6 +175,8 @@ impl<B: WgBackend> MeshEngine<B> {
             quinn_fast_drop: None,
             #[cfg(feature = "backend-quinn")]
             quinn_defense_rx: None,
+            #[cfg(feature = "backend-quinn")]
+            quinn_spki_sync: None,
             last_stats: BTreeMap::new(),
             network_changes: 0,
             sleep_count: 0,
@@ -226,6 +230,8 @@ impl<B: WgBackend> MeshEngine<B> {
             quinn_fast_drop: None,
             #[cfg(feature = "backend-quinn")]
             quinn_defense_rx: None,
+            #[cfg(feature = "backend-quinn")]
+            quinn_spki_sync: None,
             last_stats: BTreeMap::new(),
             network_changes: 0,
             sleep_count: 0,
@@ -347,6 +353,16 @@ impl<B: WgBackend> MeshEngine<B> {
     ) {
         self.quinn_fast_drop = Some(fast_drop);
         self.quinn_defense_rx = Some(rx);
+    }
+
+    #[cfg(feature = "backend-quinn")]
+    pub(crate) fn set_quinn_spki_sync(&mut self, sync: fn(&mut B, &TrustState)) {
+        self.quinn_spki_sync = Some(sync);
+    }
+
+    #[cfg(feature = "backend-quinn")]
+    pub(crate) fn sync_with_trust(&mut self, sync: fn(&mut B, &TrustState)) {
+        sync(&mut self.backend, &self.trust);
     }
 
     /// Drains all queued non-blocking `hopak-quinn` telemetry events into [`UdpDefense`] and syncs
@@ -696,10 +712,12 @@ impl<B: WgBackend> MeshEngine<B> {
                 Ok(())
             }
             EngineState::Suspended => Ok(()),
-            _ => Err(EngineError::InvalidState {
-                action: "sleep",
-                state: self.state.as_str(),
-            }),
+            EngineState::Created | EngineState::Revoked | EngineState::Stopped => {
+                Err(EngineError::InvalidState {
+                    action: "sleep",
+                    state: self.state.as_str(),
+                })
+            }
         }
     }
 
@@ -773,11 +791,13 @@ impl<B: WgBackend> MeshEngine<B> {
         self.filter.filter_inbound(packet, now)
     }
 
-    /// Evaluates an outbound IP packet read from utun: answers Mesh DNS sentinel queries directly or
-    /// applies the outbound filter and flow tracker.
+    /// Evaluates an outbound IP packet read from utun: answers Mesh DNS sentinel queries directly, drops
+    /// malformed local DNS queries before flow tracking, or applies the outbound filter and flow tracker.
     pub fn handle_outbound(&mut self, packet: &[u8], now: Mono) -> OutboundDecision {
-        if let Some(reply) = self.dns.handle_outbound_packet(packet) {
-            return OutboundDecision::DnsReply(reply);
+        match self.dns.handle_outbound_packet(packet) {
+            DnsPacketOutcome::Reply(reply) => return OutboundDecision::DnsReply(reply),
+            DnsPacketOutcome::DropMalformed => return OutboundDecision::Drop(DropReason::Malformed),
+            DnsPacketOutcome::NotLocalDns => {}
         }
         match self.filter.filter_outbound(packet, now) {
             OutboundFilterDecision::Allow => OutboundDecision::Forward,
@@ -945,6 +965,10 @@ impl<B: WgBackend> MeshEngine<B> {
             self.reconcile_state(now, wall_now).await
         } else {
             self.dns.refresh(&self.trust, self.me);
+            #[cfg(feature = "backend-quinn")]
+            if let Some(sync_spki) = self.quinn_spki_sync {
+                sync_spki(&mut self.backend, &self.trust);
+            }
             Ok(StepEffects::default())
         }
     }
@@ -995,6 +1019,10 @@ impl<B: WgBackend> MeshEngine<B> {
                     {
                         *initial_endpoint = self.path_manager.initial_endpoint(now, peer.node());
                     }
+                }
+                #[cfg(feature = "backend-quinn")]
+                if let Some(sync_spki) = self.quinn_spki_sync {
+                    sync_spki(&mut self.backend, &self.trust);
                 }
                 let outcome = self.backend.apply(&ops).await;
                 self.device_sync.applied(&outcome);
@@ -1182,4 +1210,155 @@ fn merge_effects(dst: &mut StepEffects, mut src: StepEffects) {
     dst.send_inband.append(&mut src.send_inband);
     dst.resolve_peers.append(&mut src.resolve_peers);
     dst.sync_peers.append(&mut src.sync_peers);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use hopak_policy::Policy;
+    use hopak_proto::signed::encode_payload;
+    use hopak_proto::{Roles, wire};
+    use hopak_trust::{Anchor, AuthoritySecretKey, IdentitySecretKey, WgSecretKey};
+
+    use super::*;
+    use crate::memory_backend::MemoryBackend;
+    use crate::packet::build_udp_ip_packet;
+
+    const T0: u64 = 1_800_000_000;
+
+    fn build_two_node_dns_engine() -> (MeshEngine<MemoryBackend>, Ipv4Addr, Ipv6Addr, Ipv6Addr) {
+        let mesh = hopak_proto::MeshId::from_bytes([0x44; 32]);
+        let authority = AuthoritySecretKey::from_bytes(&[0xA1; 32]);
+        let hub_id = IdentitySecretKey::from_bytes(&[0xB1; 32]);
+        let me_id = IdentitySecretKey::from_bytes(&[0xB2; 32]);
+        let hub_wg = WgSecretKey::from_bytes(&[0xC1; 32]);
+        let me_wg = WgSecretKey::from_bytes(&[0xC2; 32]);
+
+        let roster_wire = wire::Roster {
+            format: 1,
+            mesh_id: mesh.into(),
+            serial: 1,
+            issued_at: T0,
+            authorities: vec![authority.public_key().to_wire()],
+            params: Some(wire::Params {
+                mesh4: "100.80.7.0/24".to_owned(),
+                mtu: 1280,
+                dns_suffix: "mesh.internal".to_owned(),
+                min_cap: 1,
+                freshness_mode: 1,
+                freshness_ttl_s: 14 * 24 * 3600,
+                freshness_quorum: 1,
+                pq_mode: 0,
+                control_port: 8765,
+                sync_port: 8767,
+            }),
+            members: vec![
+                wire::Member {
+                    node_id: 1,
+                    name: "hub".to_owned(),
+                    identity_pub: hub_id.public_key().to_wire(),
+                    roles: Roles::ALL.bits(),
+                    static_endpoints: vec!["192.0.2.1:51821".to_owned()],
+                    ..Default::default()
+                },
+                wire::Member {
+                    node_id: 2,
+                    name: "phone".to_owned(),
+                    identity_pub: me_id.public_key().to_wire(),
+                    roles: Roles::NONE.bits(),
+                    ..Default::default()
+                },
+            ],
+            policy_toml: Policy::INIT.to_owned(),
+            ..Default::default()
+        };
+        let roster = Roster::from_payload(encode_payload(&roster_wire).expect("enc")).expect("roster");
+        let hub_rec = NodeRecord::from_payload(
+            encode_payload(&wire::NodeRecord {
+                mesh_id: mesh.into(),
+                node_id: 1,
+                seq: 1,
+                wg_pub: hub_wg.public_key().into(),
+                wg_port: 51_821,
+                cap: 1,
+                issued_at: T0,
+                not_after: T0 + 86_400,
+                ..Default::default()
+            })
+            .expect("enc"),
+        )
+        .expect("hub rec");
+
+        let mut trust = TrustState::new(
+            mesh,
+            Anchor::AuthorityKey {
+                key: authority.public_key(),
+            },
+        );
+        trust.apply_roster(authority.sign(&roster)).expect("apply roster");
+        trust.apply_record(hub_id.sign(&hub_rec)).expect("apply hub rec");
+
+        let me = NodeId::new(2).expect("node 2");
+        let plan = roster.address_plan();
+        let (own_v4, own_v6) = plan.app(me).expect("own app ips");
+        let sentinel = plan.ula().dns_sentinel();
+
+        let engine = MeshEngine::new(
+            MemoryBackend::new(DeviceId::Mesh),
+            EngineConfig::default(),
+            me,
+            MemberKeys::new(me_id, me_wg),
+            trust,
+            &Seed::from_bytes([7; 32]),
+            Mono::ZERO,
+        )
+        .expect("new engine");
+        (engine, own_v4, own_v6, sentinel)
+    }
+
+    #[tokio::test]
+    async fn malformed_local_dns_queries_are_dropped_without_polluting_flow_table() {
+        let (mut engine, own_v4, own_v6, sentinel) = build_two_node_dns_engine();
+        engine
+            .start(Mono::from_millis(100), WallTime::from(T0 + 5))
+            .await
+            .expect("start engine");
+
+        // 1. Truncated (< 12-byte DNS header) UDP query to DNS sentinel `ula:ffff::53` -> dropped!
+        let short_sentinel =
+            build_udp_ip_packet(IpAddr::V6(own_v6), 53_000, IpAddr::V6(sentinel), 53, b"short")
+                .expect("build v6 udp");
+        assert_eq!(
+            engine.handle_outbound(&short_sentinel, Mono::from_millis(200)),
+            OutboundDecision::Drop(DropReason::Malformed)
+        );
+
+        // 2. DNS packet with QR=1 response bit set addressed to own IPv4 port 53 -> dropped!
+        let mut qr_response = [0_u8; 12];
+        qr_response[2] = 0x80; // QR = 1 (response, not a query)
+        let bad_own_v4 =
+            build_udp_ip_packet(IpAddr::V4(own_v4), 53_001, IpAddr::V4(own_v4), 53, &qr_response)
+                .expect("build v4 udp");
+        assert_eq!(
+            engine.handle_outbound(&bad_own_v4, Mono::from_millis(200)),
+            OutboundDecision::Drop(DropReason::Malformed)
+        );
+
+        // 3. Truncated DNS packet addressed to own IPv6 port 53 -> dropped!
+        let bad_own_v6 =
+            build_udp_ip_packet(IpAddr::V6(own_v6), 53_002, IpAddr::V6(own_v6), 53, &[0x12, 0x34])
+                .expect("build own v6 udp");
+        assert_eq!(
+            engine.handle_outbound(&bad_own_v6, Mono::from_millis(200)),
+            OutboundDecision::Drop(DropReason::Malformed)
+        );
+
+        assert_eq!(
+            engine.filter().stats().active_flows,
+            0,
+            "malformed local DNS packets must never be recorded in the outbound flow table"
+        );
+        assert_eq!(engine.dns().stats().malformed, 3);
+    }
 }

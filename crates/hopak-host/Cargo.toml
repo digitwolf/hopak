@@ -27,7 +27,7 @@ hopak-proto.workspace = true
 proptest.workspace = true
 # A directory that stands for /proc in the tests of the forwarding flags.
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 hopak-trust.workspace = true
 
 [lints]

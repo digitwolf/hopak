@@ -176,7 +176,7 @@ impl std::fmt::Debug for WallClock {
 /// What the agent believes without a signature, whichever way it got it: the mesh, its node id there and
 /// the anchor its state is judged from, an authority key from `init` or the roster a join token pins
 /// (DESIGN.md sections 3.2 and 4.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Anchored {
     mesh: MeshId,
     node: NodeId,
@@ -720,7 +720,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
         let anchored = anchor
             .map(Anchored::of_init)
             .or_else(|| join.as_ref().map(Anchored::of_join));
-        let (state, cache) = restore(anchored, loaded);
+        let (state, cache) = restore(anchored.as_ref(), loaded);
         let cache_file = CacheFile::restored(&cache, state.as_ref());
         let roster_from = state.as_ref().and_then(TrustState::roster).map(|_| RosterFrom {
             origin: Origin::Cache,
@@ -731,7 +731,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
         let identity = keys.identity.public_key();
         let enrolment = join
             .as_ref()
-            .filter(|join| !lists_member(state.as_ref(), join.node, identity))
+            .filter(|join| !lists_member(state.as_ref(), join.node, &identity))
             .and_then(|join| Enrolment::restored(join, &identity));
         let now = Instant::now();
         let wall = WallClock::system();
@@ -751,7 +751,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
             mesh_key_issued_at,
             next_mesh_key,
             ports: config.ports,
-            builder: anchored.map(|anchor| NetmapBuilder::new(anchor.node)),
+            builder: anchored.as_ref().map(|anchor| NetmapBuilder::new(anchor.node)),
             anchor: anchored,
             join_anchor: join,
             join_saved: true,
@@ -976,7 +976,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// The mesh [`AddressPlan`] of the roster currently in force, if any.
     pub fn address_plan(&self) -> Option<AddressPlan> {
-        let anchor = self.anchor?;
+        let anchor = self.anchor.as_ref()?;
         let roster = self.state.as_ref()?.roster()?;
         Some(AddressPlan::new(roster.object().params().mesh4(), &anchor.mesh))
     }
@@ -1149,7 +1149,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// The node's id, once it has an anchor.
     pub fn node(&self) -> Option<NodeId> {
-        self.anchor.map(|anchor| anchor.node)
+        self.anchor.as_ref().map(|anchor| anchor.node)
     }
 
     /// The verified state, once the agent has an anchor.
@@ -1254,7 +1254,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// When the loop must wake next without an event.
     fn next_wake(&self) -> Instant {
-        let coord = match (&self.coord.link, self.upstream) {
+        let coord = match (&self.coord.link, &self.upstream) {
             (Some(_), _) => self.coord.last_sent + coord::PING_INTERVAL,
             (None, Upstream::Local) => self.coord.retry_at,
             (None, _) => self.rebuild_at,
@@ -1269,6 +1269,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let peers = self.peers_wake().unwrap_or(self.rebuild_at);
         let path = self.path_wake().unwrap_or(self.rebuild_at);
         let defense = self.defense_wake().unwrap_or(self.rebuild_at);
+        let edge = self.edge.next_wake(Instant::now()).unwrap_or(self.rebuild_at);
         let prepared = self.prepared.next_wake().unwrap_or(self.rebuild_at);
         self.rebuild_at
             .min(coord)
@@ -1277,6 +1278,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             .min(peers)
             .min(path)
             .min(defense)
+            .min(edge)
             .min(prepared)
     }
 
@@ -1444,7 +1446,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 if self.devices.is_none() || self.netmap.is_none() || self.apply_error.is_some() {
                     return None;
                 }
-                let anchor = self.anchor?;
+                let anchor = self.anchor.as_ref()?;
                 let roster = self.state.as_ref()?.roster()?;
                 let app = Ula::from_mesh_id(&anchor.mesh).app(anchor.node);
                 let port = roster.object().params().control_port();
@@ -1467,7 +1469,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// Sends `Hello` with the heads the agent holds: the fetch and the subscription in one (section 4.6).
     /// `true` when it was sent; the coordinator answers it with its own heads.
     async fn hello(&mut self) -> bool {
-        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+        let (Some(state), Some(anchor)) = (&self.state, self.anchor.as_ref()) else {
             return false;
         };
         let hello = wire::Hello {
@@ -1594,7 +1596,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if let Some(sent) = self.coord.hello_sent.take() {
             self.metrics.since(Step::CoordinatorHello, sent);
         }
-        if let Some(anchor) = self.anchor
+        if let Some(anchor) = self.anchor.as_ref()
             && !hello.mesh_id.is_empty()
             && hello.mesh_id.as_slice() != anchor.mesh.as_bytes()
         {
@@ -1622,7 +1624,9 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// Sends the coordinator what its last heads lack: rosters and records with an `Update`, the node's own
     /// record with `PublishRecord`.
     async fn publish_missing(&mut self) {
-        let (Some(state), Some(anchor), Some(theirs)) = (&self.state, self.anchor, &self.coord.heads) else {
+        let (Some(state), Some(anchor), Some(theirs)) =
+            (&self.state, self.anchor.as_ref(), &self.coord.heads)
+        else {
             return;
         };
         let update = coord::missing(state, theirs, anchor.node);
@@ -1651,7 +1655,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if self.coord.link.is_none() || self.coord.heads.is_none() {
             return;
         }
-        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+        let (Some(state), Some(anchor)) = (&self.state, self.anchor.as_ref()) else {
             return;
         };
         let Some(stmt) = freshness::own_statement(state, anchor.node) else {
@@ -1828,7 +1832,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// last one (DESIGN.md section 10.3). Returns `true` when the state changed.
     fn refresh_freshness(&mut self) -> bool {
         let now = self.wall();
-        let (Some(state), Some(anchor)) = (self.state.as_mut(), self.anchor) else {
+        let (Some(state), Some(anchor)) = (self.state.as_mut(), self.anchor.as_ref()) else {
             return false;
         };
         if !self.cache.is_accepting() || !freshness::needs_new(state, anchor.node, now) {
@@ -1914,24 +1918,24 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             EndpointPace::AtOnce
         };
         self.publishing = publishing;
-        let (Some(state), Some(anchor)) = (self.state.as_mut(), self.anchor) else {
+        let (Some(state), Some(node)) = (self.state.as_mut(), self.anchor.as_ref().map(|a| a.node)) else {
             return false;
         };
-        if state.member(anchor.node).is_none() || !self.cache.is_accepting() {
+        if state.member(node).is_none() || !self.cache.is_accepting() {
             return false;
         }
         let mut changed = false;
         // The record signed at `init` is taken first, once the roster lists the node and it holds none, so
         // that a newer one rises above it.
         if let Some(signed) = self.own_record.take()
-            && state.record(anchor.node).is_none()
+            && state.record(node).is_none()
         {
             match Signed::from_wire(signed) {
-                Ok(signed) => changed |= take_own_record(state, anchor.node, signed),
+                Ok(signed) => changed |= take_own_record(state, node, signed),
                 Err(error) => tracing::error!(error = %chain(&error), "own node record not taken"),
             }
         }
-        let held = state.record(anchor.node).map(Verified::object);
+        let held = state.record(node).map(Verified::object);
         let key_issued_at = if let Some(issued) = self.mesh_key_issued_at {
             issued
         } else {
@@ -1946,7 +1950,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let next_pub = self.next_mesh_key.as_ref().map(WgSecretKey::public_key);
         let advertised = self.ports.advertised(self.tunnel.backend);
         let quic_spki_commit = self.local_quic_spki_commit(self.keys.mesh.public_key());
-        let (Some(state), Some(anchor)) = (self.state.as_mut(), self.anchor) else {
+        let (Some(state), Some(anchor)) = (self.state.as_mut(), self.anchor.as_ref()) else {
             return changed;
         };
         let held = state.record(anchor.node).map(Verified::object);
@@ -1989,13 +1993,13 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// expiration cutoff, and immediately rotates away from any mesh key revoked by the active CRL.
     async fn maybe_auto_rotate_mesh_key(&mut self) -> bool {
         let now = self.wall();
-        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+        let (Some(state), Some(node)) = (&self.state, self.anchor.as_ref().map(|a| a.node)) else {
             return false;
         };
         if !self.cache.is_accepting() {
             return false;
         }
-        let Some(member) = state.member(anchor.node) else {
+        let Some(member) = state.member(node) else {
             return false;
         };
         let own_pub = self.keys.mesh.public_key();
@@ -2006,7 +2010,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             || roles.contains(Roles::COORDINATOR);
         let issued_at = self.mesh_key_issued_at.or_else(|| {
             state
-                .record(anchor.node)
+                .record(node)
                 .map(Verified::object)
                 .filter(|r| r.wg_key() == own_pub)
                 .and_then(NodeRecord::key_issued_at)
@@ -2090,7 +2094,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// Whether the roles in force make the node publish local endpoints: a relay's, a gateway's or, until
     /// the path manager exists, the coordinator host's ([`endpoints::publishes`]).
     fn publishes(&self) -> bool {
-        let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor) else {
+        let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor.as_ref()) else {
             return false;
         };
         state
@@ -2112,7 +2116,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         }
         // No scan has told the set yet, as when the host adapter could not read the interfaces: the record
         // keeps what it publishes.
-        let published = self.anchor.and_then(|anchor| {
+        let published = self.anchor.as_ref().and_then(|anchor| {
             let record = self.state.as_ref()?.record(anchor.node)?;
             Some(record.object().local_endpoints().to_vec())
         });
@@ -2129,7 +2133,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if !publishes && !feed_path {
             return;
         }
-        let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor) else {
+        let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor.as_ref()) else {
             return;
         };
         let Some(roster) = state.roster() else {
@@ -2257,7 +2261,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         self.rebuild_at = Instant::now() + REBUILD_INTERVAL;
         self.note_freshness_verdict(now);
         // A witness wakes promptly when its hourly freshness statement is due (DESIGN.md section 10.3).
-        if let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor)
+        if let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor.as_ref())
             && let Some(due) = freshness::next_due(state, anchor.node)
         {
             self.rebuild_at = self.rebuild_at.min(instant_at(due, now));
@@ -2509,7 +2513,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// token's key and endpoints of the coordinator host, even when that host's record leaves force later,
     /// as when the owner changes its identity key (ISSUES #43). [`Self::save_join`] writes it.
     fn check_joined(&mut self) {
-        let Some(anchor) = self.anchor else {
+        let Some((mesh, node)) = self.anchor.as_ref().map(|a| (a.mesh, a.node)) else {
             return;
         };
         // A join that is over or failed stays so.
@@ -2523,10 +2527,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         }
         let (identity, mesh_key) = (self.keys.identity.public_key(), self.keys.mesh.public_key());
         let state = self.state.as_ref();
-        if !lists_member(state, anchor.node, identity) {
+        if !lists_member(state, node, &identity) {
             return;
         }
-        let chosen = upstream::choose(state, anchor.node, anchor.mesh, mesh_key, identity);
+        let chosen = upstream::choose(state, node, mesh, mesh_key, identity);
         if !matches!(chosen, Upstream::Local | Upstream::Remote(_)) {
             return;
         }
@@ -2535,7 +2539,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             join.progress = JoinProgress::Joined { since: now };
             self.join_saved = false;
             tracing::info!(
-                node = %anchor.node,
+                %node,
                 "the join is over: the token's key of the coordinator host is not used again"
             );
         }
@@ -2666,14 +2670,14 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                     .handle_fail_mode(mono(self.origin, Instant::now()), &req)
                     .await
             }
-            Some(Req::EdgeDnsCmd(req)) => self.edge.handle_dns_cmd(Instant::now(), &req),
+            Some(Req::EdgeDnsCmd(req)) => self.edge.handle_dns_cmd(Instant::now(), &req).await,
             Some(Req::EdgeQuarantine(req)) => {
                 self.edge
                     .handle_quarantine(mono(self.origin, Instant::now()), &req)
                     .await
             }
-            Some(Req::EdgeBypass(req)) => self.edge.handle_bypass(&req),
-            Some(Req::EdgeFeedsCmd(req)) => self.edge.handle_feeds(&req),
+            Some(Req::EdgeBypass(req)) => self.edge.handle_bypass(&req).await,
+            Some(Req::EdgeFeedsCmd(req)) => self.edge.handle_feeds(&req).await,
             Some(Req::SubmitCrl(submit)) => self.submit_crl(submit).await,
             Some(Req::Rekey(req)) => self.rekey(&req).await,
             None => notice("the agent knows no such request"),
@@ -2779,7 +2783,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             let node = NodeId::try_from(init.node_id).map_err(|error| chain(&error).to_string())?;
             let authority = SigPublicKey::try_from(init.authority_pub.as_slice())
                 .map_err(|error| chain(&error).to_string())?;
-            check_signature_key(authority).map_err(|error| chain(&error).to_string())?;
+            check_signature_key(&authority).map_err(|error| chain(&error).to_string())?;
             Ok::<_, String>(LocalAnchor {
                 mesh,
                 node,
@@ -2790,8 +2794,9 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             Ok(wanted) => wanted,
             Err(text) => return notice(&text),
         };
-        match self.anchor {
-            Some(held) if held == Anchored::of_init(wanted) => {}
+        let (wanted_mesh, wanted_node) = (wanted.mesh, wanted.node);
+        match &self.anchor {
+            Some(held) if *held == Anchored::of_init(wanted.clone()) => {}
             Some(held) => {
                 return notice(&format!(
                     "this agent belongs to mesh {} as node {} already",
@@ -2800,7 +2805,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             }
             None => {
                 let dir = self.dir.clone();
-                let stored = tokio::task::spawn_blocking(move || wanted.store(&dir)).await;
+                let to_store = wanted.clone();
+                let stored = tokio::task::spawn_blocking(move || to_store.store(&dir)).await;
                 let failed = match stored {
                     Ok(Ok(())) => None,
                     Ok(Err(error)) => Some(chain(&error).to_string()),
@@ -2810,15 +2816,15 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                     tracing::error!(error = text, "anchor not written");
                     return notice(&format!("the anchor could not be written: {text}"));
                 }
-                tracing::info!(mesh = %wanted.mesh, node = %wanted.node, "anchor recorded");
-                self.anchor = Some(Anchored::of_init(wanted));
+                tracing::info!(mesh = %wanted_mesh, node = %wanted_node, "anchor recorded");
+                self.anchor = Some(Anchored::of_init(wanted.clone()));
                 self.state = Some(TrustState::new(
-                    wanted.mesh,
+                    wanted_mesh,
                     Anchor::AuthorityKey {
                         key: wanted.authority,
                     },
                 ));
-                self.builder = Some(NetmapBuilder::new(wanted.node));
+                self.builder = Some(NetmapBuilder::new(wanted_node));
                 self.follow_upstream();
             }
         }
@@ -2826,7 +2832,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let existing_record = self
             .state
             .as_ref()
-            .and_then(|state| state.record(wanted.node))
+            .and_then(|state| state.record(wanted_node))
             .map(Verified::to_wire)
             .or_else(|| self.own_record.clone());
         let record = if let Some(signed) = existing_record {
@@ -2836,8 +2842,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             let quic_spki_commit = self.local_quic_spki_commit(self.keys.mesh.public_key());
             match record::sign_with_lifecycle(
                 &self.keys,
-                wanted.mesh,
-                wanted.node,
+                wanted_mesh,
+                wanted_node,
                 self.advertised_ports(),
                 &[],
                 None,
@@ -2862,7 +2868,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// The signed state: the base of every admin change (section 4.6, step 1).
     fn fetch(&self) -> wire::LocalReply {
-        let (mesh_id, node_id, update) = match (&self.state, self.anchor) {
+        let (mesh_id, node_id, update) = match (&self.state, self.anchor.as_ref()) {
             (Some(state), Some(anchor)) => (
                 anchor.mesh.into(),
                 anchor.node.into(),
@@ -3011,19 +3017,15 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 "the cache could not be read: this agent refuses key rotation until cache recovery",
             );
         }
-        let Some(anchor) = self.anchor else {
+        let Some(node) = self.anchor.as_ref().map(|a| a.node) else {
             return notice("this agent has no mesh yet: run hopak admin init or hopak join");
         };
         let now = self.wall();
         let old_wg_pub = self.keys.mesh.public_key();
-        let is_infra = self
-            .state
-            .as_ref()
-            .and_then(|s| s.member(anchor.node))
-            .is_some_and(|m| {
-                let r = m.roles();
-                r.contains(Roles::RELAY) || r.contains(Roles::GATEWAY) || r.contains(Roles::COORDINATOR)
-            });
+        let is_infra = self.state.as_ref().and_then(|s| s.member(node)).is_some_and(|m| {
+            let r = m.roles();
+            r.contains(Roles::RELAY) || r.contains(Roles::GATEWAY) || r.contains(Roles::COORDINATOR)
+        });
         let action_label = match req.mode {
             // 0 = rotate now (generate new mesh.key, persist, re-sign NodeRecord, reconfigure hpk0)
             0 => {
@@ -3068,7 +3070,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let seq = self
             .state
             .as_ref()
-            .and_then(|s| s.record(anchor.node))
+            .and_then(|s| s.record(node))
             .map(|r| r.object().seq().get())
             .unwrap_or(0);
         let key_issued_at = self.mesh_key_issued_at.unwrap_or(now).as_secs();
@@ -3098,10 +3100,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let Ok(node) = NodeId::try_from(spoke.node_id) else {
             return notice("no such node id");
         };
-        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+        let (Some(state), Some(me_node)) = (&self.state, self.anchor.as_ref().map(|a| a.node)) else {
             return notice("this agent has no mesh yet: run hopak admin init");
         };
-        if let Err(refusal) = state.admit_spoke(anchor.node, node, &psk, self.wall()) {
+        if let Err(refusal) = state.admit_spoke(me_node, node, &psk, self.wall()) {
             tracing::warn!(spoke = %node, error = %chain(&refusal), "spoke key refused");
             return notice(&chain(&refusal).to_string());
         }
@@ -3126,7 +3128,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             tracing::warn!(error = %refusal, "device not prepared");
             notice(&refusal.to_string())
         };
-        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+        let (Some(state), Some(anchor)) = (&self.state, self.anchor.as_ref()) else {
             return refusal(&crate::error::PrepareRefusal::NoMesh);
         };
         if !self.cache.is_accepting() {
@@ -3189,11 +3191,11 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// spoke's key: written crash-consistently first, as `spoke_psk` writes one (section 9.1, shape 2). A key
     /// that cannot be written ends that device's wait with the error.
     async fn install_prepared(&mut self) {
-        let (Some(state), Some(anchor)) = (&self.state, self.anchor) else {
+        let (Some(state), Some(node)) = (&self.state, self.anchor.as_ref().map(|a| a.node)) else {
             return;
         };
         let wall = self.wall();
-        for found in self.prepared.take_matches(state, anchor.node, wall) {
+        for found in self.prepared.take_matches(state, node, wall) {
             let store = self.psk_store.clone();
             let (node, copy) = (found.node, Psk::from_bytes(found.psk.expose_bytes()));
             let failed = match tokio::task::spawn_blocking(move || store.store(node, &copy)).await {
@@ -3237,7 +3239,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             mesh_key_issued_at: self.mesh_key_issued_at,
             next_mesh_key: self.next_mesh_key.as_ref().map(WgSecretKey::public_key),
             ports: self.ports,
-            me: self.anchor.map(|anchor| (anchor.mesh, anchor.node)),
+            me: self.anchor.as_ref().map(|anchor| (anchor.mesh, anchor.node)),
             enrolment: self.enrolment.as_ref().map(Enrolment::view),
             bootstrap: self.bootstrap().map(|plan| (plan, self.key_in_use())),
             state: self.state.as_ref(),
@@ -3325,7 +3327,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             notice: None,
             listener: None,
         };
-        match self.upstream {
+        match &self.upstream {
             Upstream::Local => {
                 view.address = Some(self.coord.path.display().to_string());
                 view.connected_at = self.coord.link.as_ref().and(self.coord.connected_at);
@@ -3439,11 +3441,11 @@ async fn next_ifindex(rx: &mut Option<watch::Receiver<Option<u32>>>) {
 /// The state rebuilt from the cache that was read under `anchor`, and how the cache stood (DESIGN.md
 /// section 4.4): every stored object is verified again, and a node whose cache cannot be read accepts
 /// nothing.
-fn restore(anchor: Option<Anchored>, loaded: Loaded) -> (Option<TrustState>, CacheStatus) {
+fn restore(anchor: Option<&Anchored>, loaded: Loaded) -> (Option<TrustState>, CacheStatus) {
     match anchor {
         None => (None, CacheStatus::Absent),
         Some(anchor) => {
-            let trust = anchor.trust;
+            let trust = anchor.trust.clone();
             match loaded {
                 Loaded::Absent => (Some(TrustState::new(anchor.mesh, trust)), CacheStatus::Absent),
                 Loaded::Read { batch, from, newest } => {
@@ -3491,10 +3493,10 @@ fn restore(anchor: Option<Anchored>, loaded: Loaded) -> (Option<TrustState>, Cac
 
 /// Whether the roster in force of `state` lists `node` as a member with the identity key `identity`: what
 /// ends a join (DESIGN.md section 3.4).
-fn lists_member(state: Option<&TrustState>, node: NodeId, identity: SigPublicKey) -> bool {
+fn lists_member(state: Option<&TrustState>, node: NodeId, identity: &SigPublicKey) -> bool {
     state
         .and_then(|state| state.member(node))
-        .is_some_and(|member| member.identity_key() == identity)
+        .is_some_and(|member| member.identity_key() == *identity)
 }
 
 /// Applies a record the node signed itself; `true` when the state changed.

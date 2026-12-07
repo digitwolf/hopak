@@ -16,7 +16,7 @@ use crate::backend::{
     HubEdgeSetupRequest, HubInitRequest, HubInitResult, HubJoinRequest, HubJoinResult, HubNetcheckRequest,
     HubRekeyRequest, HubTunnelUpdateRequest,
 };
-use crate::error::WebError;
+use crate::error::{RateLimitKind, WebError};
 use crate::perms::{Permission, Principal};
 use crate::tls::PeerTlsInfo;
 
@@ -95,6 +95,7 @@ async fn hub_init<B: AdminBackend>(
     }
     let Ok(_argon2_permit) = Arc::clone(&state.argon2_permits).try_acquire_owned() else {
         return Err(WebError::RateLimited {
+            kind: RateLimitKind::KeyDerivationBusy,
             retry_after_secs: ARGON2_BUSY_RETRY_SECS,
         }
         .into());

@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::backend::config::{build_endpoint_config, build_quic_configs};
 use crate::backend::dataplane::{
-    PeerRuntime, SharedPipeline, ensure_connecting, peer_leaf_cert_of, rearm_keepalive, spawn_accept_loop,
+    PeerRuntime, SharedPipeline, ensure_connecting, peer_cert_chain_of, rearm_keepalive, spawn_accept_loop,
     spawn_egress_loop,
 };
 use crate::certs::build_node_cert_with_seed;
@@ -70,7 +70,7 @@ struct ActiveDevice {
     pipeline: SharedPipeline,
     tcp_rx: Arc<TcpRxQueue>,
     tcp_counters: Arc<TcpFallbackCounters>,
-    accept_task: JoinHandle<()>,
+    accept_task: Option<JoinHandle<()>>,
     egress_task: Option<JoinHandle<()>>,
     tcp_listener_task: Option<JoinHandle<()>>,
     tcp_supervisor_task: Option<JoinHandle<()>>,
@@ -78,7 +78,9 @@ struct ActiveDevice {
 
 impl Drop for ActiveDevice {
     fn drop(&mut self) {
-        self.accept_task.abort();
+        if let Some(handle) = self.accept_task.take() {
+            handle.abort();
+        }
         if let Some(handle) = self.egress_task.take() {
             handle.abort();
         }
@@ -95,13 +97,40 @@ impl Drop for ActiveDevice {
 }
 
 impl ActiveDevice {
+    /// Aborts all four background tasks (`egress_task`, `accept_task`, `tcp_listener_task`,
+    /// `tcp_supervisor_task`), drops `self` to close the QUIC endpoint, and awaits every handle so
+    /// child `JoinSet` tasks, UDP/TCP sockets, and TUN descriptors exit cleanly before returning.
+    async fn abort_and_await_tasks(mut self) {
+        let egress_task = self.egress_task.take();
+        let accept_task = self.accept_task.take();
+        let tcp_listener_task = self.tcp_listener_task.take();
+        let tcp_supervisor_task = self.tcp_supervisor_task.take();
+        for handle in [
+            egress_task.as_ref(),
+            accept_task.as_ref(),
+            tcp_listener_task.as_ref(),
+            tcp_supervisor_task.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            handle.abort();
+        }
+        drop(self);
+        for handle in [egress_task, accept_task, tcp_listener_task, tcp_supervisor_task]
+            .into_iter()
+            .flatten()
+        {
+            let _cancelled = handle.await;
+        }
+    }
     /// Re-verifies every currently open peer session against the live CRLs and SPKI pins,
     /// closing any invalidated session immediately without holding locks across crypto (`CRYPTO-04`).
     fn evict_invalidated_peers(&self, reason: &'static [u8]) {
         let candidates: Vec<(
             WgPublicKey,
             usize,
-            Option<rustls_pki_types::CertificateDer<'static>>,
+            Option<Vec<rustls_pki_types::CertificateDer<'static>>>,
         )> = {
             let peers = self
                 .pipeline
@@ -112,7 +141,7 @@ impl ActiveDevice {
                 .iter()
                 .filter_map(|(key, peer)| {
                     let conn = peer.connection.as_ref()?;
-                    Some((*key, conn.stable_id(), peer_leaf_cert_of(conn)))
+                    Some((*key, conn.stable_id(), peer_cert_chain_of(conn)))
                 })
                 .collect()
         };
@@ -121,10 +150,15 @@ impl ActiveDevice {
         }
         let now = UnixTime::now();
         let mut to_close = Vec::new();
-        for (peer_key, stable_id, leaf_opt) in candidates {
-            let valid = leaf_opt
-                .as_ref()
-                .is_some_and(|leaf| self.verifier.reverify_active_peer(peer_key, leaf, now).is_ok());
+        for (peer_key, stable_id, chain_opt) in candidates {
+            let valid = chain_opt
+                .as_deref()
+                .and_then(|chain| chain.split_first())
+                .is_some_and(|(leaf, inter)| {
+                    self.verifier
+                        .reverify_active_peer(peer_key, leaf, inter, now)
+                        .is_ok()
+                });
             if !valid {
                 to_close.push((peer_key, stable_id));
             }
@@ -451,10 +485,10 @@ impl QuinnBackend {
             .map(|dev| dev.pipeline.egress_closed.subscribe())
     }
 
-    /// Deterministically closes the active QUIC endpoint, aborts background accept/egress tasks,
-    /// and awaits their exit so the UDP socket and TUN file descriptor are closed before returning.
+    /// Deterministically closes the active QUIC endpoint, aborts background accept, egress, and
+    /// TCP fallback tasks, and awaits their exit so sockets and TUN descriptors close first.
     pub async fn close(&mut self) {
-        let Some(mut old) = self.active.take() else {
+        let Some(old) = self.active.take() else {
             return;
         };
         {
@@ -467,13 +501,7 @@ impl QuinnBackend {
                 peer.close_session(b"device closed");
             }
         }
-        let old_egress = old.egress_task.take();
-        old.accept_task.abort();
-        drop(old);
-        if let Some(handle) = old_egress {
-            handle.abort();
-            let _cancelled = handle.await;
-        }
+        old.abort_and_await_tasks().await;
     }
 
     async fn configure_device(&mut self, spec: &DeviceSpec) -> Result<(), QuinnError> {
@@ -534,6 +562,7 @@ impl QuinnBackend {
             runtime: self.runtime.clone(),
             endpoint,
             local_key: pub_key,
+            mesh_id: self.settings.mesh_id,
             peers,
             mux,
             sink: tun.sink,
@@ -570,7 +599,7 @@ impl QuinnBackend {
             pipeline,
             tcp_rx,
             tcp_counters,
-            accept_task,
+            accept_task: Some(accept_task),
             egress_task,
             tcp_listener_task,
             tcp_supervisor_task,
@@ -676,7 +705,7 @@ impl QuinnBackend {
                     tracing::warn!(
                         %bind_addr,
                         error = %err,
-                        "TCP/443 fallback listener port unavailable; continuing with UDP and outbound TCP fallback"
+                        "TCP/443 fallback listener port unavailable; continuing with UDP and outbound TCP"
                     );
                 }
                 Err(source) => {
@@ -712,7 +741,7 @@ impl QuinnBackend {
     }
 
     async fn take_preserved_peers(&mut self) -> Vec<PreservedPeer> {
-        let Some(mut old) = self.active.take() else {
+        let Some(old) = self.active.take() else {
             return Vec::new();
         };
         let preserved = {
@@ -739,14 +768,9 @@ impl QuinnBackend {
                 })
                 .collect()
         };
-        // Wait for the old egress task (which holds the TUN `PipeReceiver` fd) to finish dropping its
-        // `OwnedFd` before reopening the same Linux TUN interface name on rekey / port / MTU change.
-        let old_egress = old.egress_task.take();
-        drop(old);
-        if let Some(handle) = old_egress {
-            handle.abort();
-            let _cancelled = handle.await;
-        }
+        // Wait for all old background tasks (including egress holding the TUN `OwnedFd` and any TCP
+        // listener/supervisor tasks) to finish dropping descriptors before reopening on reconfigure.
+        old.abort_and_await_tasks().await;
         preserved
     }
 
@@ -815,7 +839,7 @@ impl QuinnBackend {
             });
         };
         for op in ops {
-            apply_single_op(active, &self.pinned_spkis, op);
+            apply_single_op(active, &mut self.pinned_spkis, op);
         }
         Ok(())
     }
@@ -927,7 +951,11 @@ fn wrap_tun_endpoint(endpoint: TunEndpoint) -> TunSetup {
     }
 }
 
-fn apply_single_op(active: &ActiveDevice, pinned_spkis: &BTreeMap<WgPublicKey, QuicSpkiCommit>, op: &PeerOp) {
+fn apply_single_op(
+    active: &ActiveDevice,
+    pinned_spkis: &mut BTreeMap<WgPublicKey, QuicSpkiCommit>,
+    op: &PeerOp,
+) {
     let pipe = &active.pipeline;
     match op {
         PeerOp::Upsert {
@@ -986,6 +1014,7 @@ fn apply_single_op(active: &ActiveDevice, pinned_spkis: &BTreeMap<WgPublicKey, Q
             }
         }
         PeerOp::Remove { key } => {
+            pinned_spkis.remove(key);
             active
                 .authorized
                 .write()
@@ -1103,3 +1132,69 @@ const _: fn() = || {
     fn sendable<T: Send>() {}
     sendable::<QuinnBackend>();
 };
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use hopak_trust::WgSecretKey;
+
+    use super::*;
+    use crate::settings::{TcpFallbackMode, TcpFallbackSettings};
+
+    #[tokio::test]
+    async fn remove_peer_cleans_up_pinned_spki_and_close_awaits_all_tasks() {
+        let sk_local = WgSecretKey::from_bytes(&[0x11; 32]);
+        let pk_peer = WgSecretKey::from_bytes(&[0x22; 32]).public_key();
+        let commit = QuicSpkiCommit::from_bytes([0xAA; 32]);
+
+        let settings = QuinnSettings {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tcp_fallback: TcpFallbackSettings {
+                mode: TcpFallbackMode::Auto,
+                listen_port: Some(0),
+                ..TcpFallbackSettings::default()
+            },
+            ..QuinnSettings::default()
+        };
+        let (mut backend, _tap) = QuinnBackend::open_in_memory(DeviceId::Mesh, settings).expect("open");
+        backend.pin_peer_spki(pk_peer, commit);
+        assert!(backend.pinned_spkis.contains_key(&pk_peer));
+
+        backend
+            .configure(&DeviceSpec {
+                device: DeviceId::Mesh,
+                private_key: sk_local,
+                listen_port: 0,
+                mtu: 1360,
+            })
+            .await
+            .expect("configure");
+        assert!(backend.local_tcp_addr().is_some());
+
+        backend
+            .apply(&[PeerOp::Upsert {
+                key: pk_peer,
+                psk: None,
+                allowed_ips: vec![IpNet::host(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)))],
+                keepalive_s: 0,
+                initial_endpoint: None,
+            }])
+            .await
+            .expect("upsert");
+        assert!(backend.pinned_spkis.contains_key(&pk_peer));
+
+        backend
+            .apply(&[PeerOp::Remove { key: pk_peer }])
+            .await
+            .expect("remove");
+        assert!(
+            !backend.pinned_spkis.contains_key(&pk_peer),
+            "PeerOp::Remove must purge peer key from pinned_spkis"
+        );
+
+        backend.close().await;
+        assert!(backend.local_udp_addr().is_none());
+        assert!(backend.local_tcp_addr().is_none());
+    }
+}

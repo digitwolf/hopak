@@ -21,7 +21,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use hopak_proto::{MeshId, SigAlg, SigPublicKey};
+use hopak_proto::{MeshId, SigPublicKey};
 use hopak_trust::Anchor;
 
 use crate::error::UsageError;
@@ -392,18 +392,13 @@ fn mesh_id(value: &str) -> Result<MeshId, UsageError> {
     Ok(MeshId::from_bytes(bytes))
 }
 
-/// An authority key as `Ed25519:` and 64 hex digits, the way a `SigPublicKey` prints.
+/// An authority key as `<SigAlg>:<hex>`, the way a `SigPublicKey` prints.
 fn authority_key(value: &str) -> Result<SigPublicKey, UsageError> {
-    let invalid = |why| UsageError::Value {
+    value.parse::<SigPublicKey>().map_err(|_err| UsageError::Value {
         option: "--authority-key",
         value: value.to_owned(),
-        why,
-    };
-    let Some(digits) = value.strip_prefix(&format!("{}:", SigAlg::Ed25519)) else {
-        return Err(invalid("not Ed25519:<64 hex digits>"));
-    };
-    let key = hex::<32>(digits).ok_or_else(|| invalid("not Ed25519:<64 hex digits>"))?;
-    Ok(SigPublicKey::ed25519(key))
+        why: "not <SigAlg>:<hex>",
+    })
 }
 
 /// Exactly `N` bytes written as `2 N` hex digits, in either case.

@@ -167,7 +167,6 @@ pub async fn run(paths: &Paths, args: &McpArgs) -> anyhow::Result<()> {
     let backend = Arc::new(HopakAdminBackend::new(paths.clone(), vault_idle));
 
     let shared_vault_scope = if let Some(pass_path) = &args.passphrase_file {
-        warn_if_broad_permissions(pass_path, "passphrase");
         let passphrase = PassphraseSource::File(pass_path.clone())
             .read("authority passphrase: ", false)
             .with_context(|| format!("reading --passphrase-file {}", pass_path.display()))?;
@@ -311,11 +310,14 @@ pub fn print_claude_config(
 }
 
 fn read_token_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
-    warn_if_broad_permissions(path, "HTTP bearer token");
-    let raw = Zeroizing::new(
-        std::fs::read_to_string(path).with_context(|| format!("reading --token-file {}", path.display()))?,
-    );
-    let first_line = raw.lines().next().unwrap_or("").trim();
+    let raw_bytes = crate::secret_file::read_bounded_0600(
+        path,
+        MAX_HTTP_TOKEN_BYTES.saturating_add(256),
+        "HTTP bearer token",
+    )?;
+    let raw_text = std::str::from_utf8(&raw_bytes)
+        .with_context(|| format!("--token-file {} must be valid UTF-8", path.display()))?;
+    let first_line = raw_text.lines().next().unwrap_or("").trim();
     if first_line.is_empty() {
         bail!("--token-file {} is empty", path.display());
     }
@@ -326,24 +328,6 @@ fn read_token_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
         );
     }
     Ok(Zeroizing::new(first_line.to_owned()))
-}
-
-fn warn_if_broad_permissions(path: &Path, kind: &str) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                tracing::warn!(
-                    path = %path.display(),
-                    mode = format!("{mode:04o}"),
-                    kind,
-                    "secret file is group- or world-accessible; recommend chmod 0600"
-                );
-            }
-        }
-    }
 }
 
 async fn shutdown_signal() {

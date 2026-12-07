@@ -266,6 +266,16 @@ pub enum ConditionalFetch {
     },
 }
 
+/// Aborts a spawned HTTP/1.1 connection driver task on drop, including on early `?` returns,
+/// timeouts, or caller future cancellation.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// TLS 1.3 HTTPS client with strict host allowlist and conditional `If-None-Match` (`ETag`) support
 /// for curated external threat-IP feeds (zero SSRF).
 #[derive(Clone)]
@@ -352,7 +362,7 @@ impl FeedHttpClient {
                     .get(LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                conn_guard.abort();
+                drop(conn_guard);
                 let loc = loc.ok_or_else(|| HttpError::RejectedUrl {
                     url: current.clone(),
                     reason: "redirect missing valid Location header",
@@ -361,14 +371,14 @@ impl FeedHttpClient {
                 continue;
             }
             if status == StatusCode::NOT_MODIFIED {
-                conn_guard.abort();
+                drop(conn_guard);
                 return Ok(ConditionalFetch::NotModified {
                     etag: resp_etag.or(sanitized_inm),
                     tls_posture,
                 });
             }
             if !status.is_success() {
-                conn_guard.abort();
+                drop(conn_guard);
                 return Err(HttpError::HttpStatus {
                     status: status.as_u16(),
                     url: current,
@@ -390,10 +400,13 @@ impl FeedHttpClient {
         parsed: &ParsedUrl,
         raw_url: &str,
         if_none_match: Option<&str>,
-    ) -> Result<(hyper::Response<Incoming>, tokio::task::JoinHandle<()>, String), HttpError> {
+    ) -> Result<(hyper::Response<Incoming>, AbortOnDrop, String), HttpError> {
         let addr = format!("{}:{}", parsed.host, parsed.port);
-        let tcp = TcpStream::connect(&addr)
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
             .await
+            .map_err(|_elapsed| HttpError::Timeout {
+                url: raw_url.to_owned(),
+            })?
             .map_err(|source| HttpError::Connect {
                 host: parsed.host.clone(),
                 port: parsed.port,
@@ -405,9 +418,11 @@ impl FeedHttpClient {
                 reason: "invalid TLS server name",
             })?;
         let connector = TlsConnector::from(Arc::clone(&self.tls));
-        let tls_stream = connector
-            .connect(server_name, tcp)
+        let tls_stream = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
             .await
+            .map_err(|_elapsed| HttpError::Timeout {
+                url: raw_url.to_owned(),
+            })?
             .map_err(|source| HttpError::Connect {
                 host: parsed.host.clone(),
                 port: parsed.port,
@@ -429,11 +444,11 @@ impl FeedHttpClient {
             source,
         })?;
         let handle = tokio::runtime::Handle::current();
-        let conn_guard = handle.spawn(async move {
+        let conn_guard = AbortOnDrop(handle.spawn(async move {
             if let Err(err) = conn_driver.await {
                 tracing::debug!(error = %err, "feed HTTP/1.1 connection closed");
             }
-        });
+        }));
 
         let host_header = if parsed.port == 443 {
             parsed.host.clone()
@@ -449,28 +464,25 @@ impl FeedHttpClient {
         if let Some(etag) = if_none_match {
             builder = builder.header(IF_NONE_MATCH, etag);
         }
-        let req = builder.body(EmptyBody).map_err(|_err| {
-            conn_guard.abort();
-            HttpError::RejectedUrl {
-                url: raw_url.to_owned(),
-                reason: "could not construct HTTP request",
-            }
+        let req = builder.body(EmptyBody).map_err(|_err| HttpError::RejectedUrl {
+            url: raw_url.to_owned(),
+            reason: "could not construct HTTP request",
         })?;
 
-        let resp = sender.send_request(req).await.map_err(|source| {
-            conn_guard.abort();
-            HttpError::Hyper {
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|source| HttpError::Hyper {
                 url: raw_url.to_owned(),
                 source,
-            }
-        })?;
+            })?;
         Ok((resp, conn_guard, tls_posture))
     }
 }
 
 async fn read_bounded_body(
     mut body: Incoming,
-    conn_guard: tokio::task::JoinHandle<()>,
+    conn_guard: AbortOnDrop,
     final_url: &str,
     max_bytes: usize,
     deadline: tokio::time::Instant,
@@ -497,7 +509,7 @@ async fn read_bounded_body(
     };
     let timeout_res = tokio::time::timeout(rem, read_fut).await;
     drop(body);
-    conn_guard.abort();
+    drop(conn_guard);
     timeout_res.map_err(|_elapsed| HttpError::Timeout {
         url: final_url.to_owned(),
     })??;
@@ -711,14 +723,12 @@ impl PqcGitHubClient {
             }
             Ok(())
         };
-        let res = tokio::time::timeout(METADATA_TIMEOUT, read_fut)
-            .await
-            .map_err(|_elapsed| HttpError::Timeout {
-                url: final_url.clone(),
-            })?;
+        let timeout_res = tokio::time::timeout(METADATA_TIMEOUT, read_fut).await;
         drop(body);
-        conn_guard.abort();
-        res?;
+        drop(conn_guard);
+        timeout_res.map_err(|_elapsed| HttpError::Timeout {
+            url: final_url.clone(),
+        })??;
         Ok(FetchedBytes {
             bytes: buf,
             tls_posture,
@@ -779,14 +789,15 @@ impl PqcGitHubClient {
             })?;
             Ok(())
         };
-        let res = tokio::time::timeout(DOWNLOAD_TIMEOUT, stream_fut)
-            .await
-            .map_err(|_elapsed| HttpError::Timeout {
+        let outcome = match tokio::time::timeout(DOWNLOAD_TIMEOUT, stream_fut).await {
+            Ok(inner) => inner,
+            Err(_elapsed) => Err(HttpError::Timeout {
                 url: final_url.clone(),
-            })?;
+            }),
+        };
         drop(body);
-        conn_guard.abort();
-        if let Err(err) = res {
+        drop(conn_guard);
+        if let Err(err) = outcome {
             drop(file);
             let _cleanup = tokio::fs::remove_file(dest_path).await;
             return Err(err);
@@ -803,7 +814,7 @@ impl PqcGitHubClient {
         start_url: &str,
         accept: &str,
         timeout: Duration,
-    ) -> Result<(Incoming, tokio::task::JoinHandle<()>, String, String), HttpError> {
+    ) -> Result<(Incoming, AbortOnDrop, String, String), HttpError> {
         let mut current = start_url.to_owned();
         for _hop in 0..=MAX_REDIRECTS {
             let parsed = self.parse_and_validate_url(&current)?;
@@ -825,7 +836,7 @@ impl PqcGitHubClient {
                     .get(LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                conn_guard.abort();
+                drop(conn_guard);
                 let loc = loc.ok_or_else(|| HttpError::RejectedUrl {
                     url: current.clone(),
                     reason: "redirect missing valid Location header",
@@ -834,7 +845,7 @@ impl PqcGitHubClient {
                 continue;
             }
             if !status.is_success() {
-                conn_guard.abort();
+                drop(conn_guard);
                 return Err(HttpError::HttpStatus {
                     status: status.as_u16(),
                     url: current,
@@ -852,7 +863,7 @@ impl PqcGitHubClient {
         parsed: &ParsedUrl,
         raw_url: &str,
         accept: &str,
-    ) -> Result<(hyper::Response<Incoming>, tokio::task::JoinHandle<()>, String), HttpError> {
+    ) -> Result<(hyper::Response<Incoming>, AbortOnDrop, String), HttpError> {
         let addr = format!("{}:{}", parsed.host, parsed.port);
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
             .await
@@ -896,11 +907,11 @@ impl PqcGitHubClient {
             source,
         })?;
         let handle = tokio::runtime::Handle::current();
-        let conn_guard = handle.spawn(async move {
+        let conn_guard = AbortOnDrop(handle.spawn(async move {
             if let Err(err) = conn_driver.await {
                 tracing::debug!(error = %err, "GitHub HTTP/1.1 connection closed");
             }
-        });
+        }));
 
         let host_header = if parsed.port == 443 {
             parsed.host.clone()
@@ -915,55 +926,23 @@ impl PqcGitHubClient {
             .header(ACCEPT, accept)
             .header("X-GitHub-Api-Version", "2022-11-28")
             .body(EmptyBody)
-            .map_err(|_err| {
-                conn_guard.abort();
-                HttpError::RejectedUrl {
-                    url: raw_url.to_owned(),
-                    reason: "could not construct HTTP request",
-                }
+            .map_err(|_err| HttpError::RejectedUrl {
+                url: raw_url.to_owned(),
+                reason: "could not construct HTTP request",
             })?;
 
-        let resp = sender.send_request(req).await.map_err(|source| {
-            conn_guard.abort();
-            HttpError::Hyper {
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|source| HttpError::Hyper {
                 url: raw_url.to_owned(),
                 source,
-            }
-        })?;
+            })?;
         Ok((resp, conn_guard, tls_posture))
     }
 
     fn parse_and_validate_url(&self, raw: &str) -> Result<ParsedUrl, HttpError> {
-        let uri: Uri = raw.parse().map_err(|_err| HttpError::RejectedUrl {
-            url: raw.to_owned(),
-            reason: "malformed URI",
-        })?;
-        if uri.scheme_str() != Some("https") {
-            return Err(HttpError::RejectedUrl {
-                url: raw.to_owned(),
-                reason: "only https:// URLs are permitted",
-            });
-        }
-        let authority = uri.authority().ok_or_else(|| HttpError::RejectedUrl {
-            url: raw.to_owned(),
-            reason: "missing URL host",
-        })?;
-        let host = authority.host().to_ascii_lowercase();
-        if !self.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-            return Err(HttpError::RejectedUrl {
-                url: raw.to_owned(),
-                reason: "host is outside the official GitHub release allowlist",
-            });
-        }
-        let port = authority.port_u16().unwrap_or(443);
-        let path_and_query = uri
-            .path_and_query()
-            .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
-        Ok(ParsedUrl {
-            host,
-            port,
-            path_and_query,
-        })
+        validate_https_url(raw, &self.allowed_hosts)
     }
 }
 
@@ -1075,6 +1054,27 @@ mod tests {
         let _err = client
             .parse_and_validate_url("https://evil.example.invalid/hopak.deb")
             .unwrap_err();
+        // RFC 9110 §4.2.4: URI userinfo MUST be rejected on GitHub client too.
+        let _err = client
+            .parse_and_validate_url("https://user:pass@api.github.com/repos/digitwolf/hopak/releases/latest")
+            .unwrap_err();
+        let _err = client
+            .parse_and_validate_url("https://api.github.com@evil.example.invalid/hopak.deb")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_spawned_connection_driver() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = AbortOnDrop(tokio::spawn(async move {
+            let _hold = tx;
+            std::future::pending::<()>().await;
+        }));
+        drop(guard);
+        assert!(
+            rx.await.is_err(),
+            "dropping AbortOnDrop must abort the spawned task"
+        );
     }
 
     #[test]

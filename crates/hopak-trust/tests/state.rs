@@ -154,7 +154,7 @@ fn stored_objects_rebuild_nothing_under_another_anchor() {
     let other = Anchor::AuthorityKey {
         key: authority(2).public_key(),
     };
-    let (rebuilt, report) = TrustState::restore(mesh(), other, saved.clone());
+    let (rebuilt, report) = TrustState::restore(mesh(), other.clone(), saved.clone());
     assert_eq!(rebuilt, TrustState::new(mesh(), other));
     assert_eq!(report.refused(), 9);
     assert!(!report.is_changed());
@@ -376,7 +376,7 @@ fn the_seeds_of_the_state_fuzz_corpus_are_objects_the_state_takes() {
     // in the mesh of the vectors. It is test data and signs nothing else.
     let key = hopak_trust::AuthoritySecretKey::from_bytes(&common::run(0x20)).public_key();
     let offer = |seed: &[u8]| {
-        let mut state = TrustState::new(mesh(), Anchor::AuthorityKey { key });
+        let mut state = TrustState::new(mesh(), Anchor::AuthorityKey { key: key.clone() });
         let mut taken = 0;
         for envelope in envelopes(seed) {
             let report = state.apply_batch(Batch {

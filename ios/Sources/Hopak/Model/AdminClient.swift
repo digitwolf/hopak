@@ -280,11 +280,11 @@ struct AdminDefenseSnapshot: Sendable, Equatable {
 // MARK: - mTLS URLSession Delegate
 
 private final class AdminMTLSDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
-    private let caCert: SecCertificate
+    private let anchors: [SecCertificate]
     private let identity: SecIdentity
 
-    init(caCert: SecCertificate, identity: SecIdentity) {
-        self.caCert = caCert
+    init(anchors: [SecCertificate], identity: SecIdentity) {
+        self.anchors = anchors
         self.identity = identity
         super.init()
     }
@@ -300,10 +300,11 @@ private final class AdminMTLSDelegate: NSObject, URLSessionDelegate, @unchecked 
                 completionHandler(.cancelAuthenticationChallenge, nil)
                 return
             }
-            SecTrustSetAnchorCertificates(trust, [caCert] as CFArray)
-            SecTrustSetAnchorCertificatesOnly(trust, true)
-            var error: CFError?
-            if SecTrustEvaluateWithError(trust, &error) {
+            if AdminIdentityStore.evaluateServerTrust(
+                trust,
+                host: challenge.protectionSpace.host,
+                anchors: anchors
+            ) {
                 completionHandler(.useCredential, URLCredential(trust: trust))
             } else {
                 completionHandler(.cancelAuthenticationChallenge, nil)
@@ -332,7 +333,11 @@ final class AdminClient: @unchecked Sendable {
 
     init(baseURL: String, caCert: SecCertificate, identity: SecIdentity) {
         self.baseURL = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        self.delegate = AdminMTLSDelegate(caCert: caCert, identity: identity)
+        var anchors: [SecCertificate] = [caCert]
+        if let rootE1 = AdminIdentityStore.loadOfficialRootE1Certificate() {
+            anchors.append(rootE1)
+        }
+        self.delegate = AdminMTLSDelegate(anchors: anchors, identity: identity)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30

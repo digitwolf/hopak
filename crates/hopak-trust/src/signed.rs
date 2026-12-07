@@ -15,10 +15,10 @@ use hopak_proto::{
     SigPublicKey, SignedKind, wire,
 };
 
-use crate::error::SignedError;
+use crate::error::{KeyError, SignedError};
 use crate::hello::HelloAuth;
 use crate::keys::{AuthoritySecretKey, CredentialSecretKey, IdentitySecretKey, KeyPair};
-use crate::sig::{self, Signature};
+use crate::sig::{self, Signature, check_signature_key};
 
 /// The longest payload of a kind, in bytes (DESIGN.md section 13.1).
 const fn max_payload_len(kind: SignedKind) -> usize {
@@ -168,6 +168,13 @@ impl<T: Validated> Signed<T> {
         })
     }
 
+    /// Internal read-only access to the unverified payload bytes solely so `Head::first` can locate a
+    /// committed `SigPublicKey` in `Roster.authorities` before verifying `Signed<Roster>`.
+    #[inline]
+    pub(crate) fn raw_payload(&self) -> &[u8] {
+        &self.payload
+    }
+
     /// The envelope as a message, to send it. The payload bytes are the ones that came in or were signed.
     pub fn into_wire(self) -> wire::Signed {
         wire::Signed {
@@ -225,6 +232,11 @@ mod sealed {
     pub trait Sealed {}
     impl Sealed for hopak_proto::NodeRecord {}
     impl Sealed for hopak_proto::FreshnessStmt {}
+
+    /// Keeps [`AuthoritySignable`](super::AuthoritySignable) to the objects an authority key signs.
+    pub trait AuthoritySealed {}
+    impl AuthoritySealed for hopak_proto::Roster {}
+    impl AuthoritySealed for hopak_proto::RevocationList {}
 }
 
 /// The objects an identity key signs: the node's own record and, for a witness, its freshness statements
@@ -233,6 +245,71 @@ pub trait IdentitySigned: Validated + sealed::Sealed {}
 
 impl IdentitySigned for NodeRecord {}
 impl IdentitySigned for FreshnessStmt {}
+
+/// The objects an authority key signs: [`Roster`] and [`RevocationList`] (DESIGN.md sections 3.2 and 3.6).
+/// Sealed so external signers (`hopak-keystore`, `hopak-signerd`) can sign only authority objects via
+/// [`SignTranscript`].
+pub trait AuthoritySignable: Validated + sealed::AuthoritySealed {}
+
+impl AuthoritySignable for Roster {}
+impl AuthoritySignable for RevocationList {}
+
+/// Sans-IO signing transcript for an authority-signed object (`Roster` or `RevocationList`; DESIGN.md row
+/// 171).
+///
+/// External hardware (TPM 2.0) and post-quantum/hybrid signers prepare a transcript, sign
+/// [`Self::message_bytes`], and pass the resulting [`Signature`] to [`Self::complete`], which verifies the
+/// signature against [`Self::signer`] before returning [`Signed<T>`] to defeat hardware/lattice fault
+/// injection.
+#[derive(Debug)]
+pub struct SignTranscript<'a, T> {
+    object: &'a T,
+    signer_pub: SigPublicKey,
+    input: Vec<u8>,
+}
+
+impl<'a, T: AuthoritySignable> SignTranscript<'a, T> {
+    /// Validates `signer_pub` and builds the exact domain-separated signing transcript for `object`.
+    pub fn prepare(object: &'a T, signer_pub: &SigPublicKey) -> Result<Self, KeyError> {
+        check_signature_key(signer_pub)?;
+        let input = sig::signing_message(T::KIND, &object.mesh_id(), signer_pub, object.payload());
+        Ok(Self {
+            object,
+            signer_pub: signer_pub.clone(),
+            input,
+        })
+    }
+
+    /// Exact byte sequence to be signed (`hopak/v1/sig` for `Ed25519`, or the 105-byte `hopak/v2/pq-sig`
+    /// transcript for `EcdsaP256`, `MlDsa87`, and hybrid algorithms).
+    #[inline]
+    pub fn message_bytes(&self) -> &[u8] {
+        &self.input
+    }
+
+    /// Public key of the authority that will verify this signature.
+    #[inline]
+    pub const fn signer(&self) -> &SigPublicKey {
+        &self.signer_pub
+    }
+
+    /// Completes signing by running strict post-sign verification before constructing [`Signed<T>`].
+    pub fn complete(self, signature: Signature) -> Result<Signed<T>, SignedError> {
+        sig::verify(
+            T::KIND,
+            &self.object.mesh_id(),
+            &self.signer_pub,
+            self.object.payload(),
+            &signature,
+        )?;
+        Ok(Signed {
+            payload: self.object.payload().to_vec(),
+            key_id: self.signer_pub.key_id(),
+            signature,
+            object: PhantomData,
+        })
+    }
+}
 
 impl AuthoritySecretKey {
     /// Signs a roster (DESIGN.md sections 3.2 and 13.1), and the result is an envelope like any other:
@@ -299,7 +376,7 @@ impl<T: Validated> Verified<T> {
     /// The key the signature was checked against.
     #[inline]
     pub fn signer(&self) -> SigPublicKey {
-        self.signer
+        self.signer.clone()
     }
 
     /// The envelope as a message, for the cache, the store and the next peer. Its payload is the bytes

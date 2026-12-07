@@ -7,9 +7,10 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "integration test assertions"
 )]
-#![allow(unsafe_code, reason = "calls the C ABI")]
+#![expect(unsafe_code, reason = "calls the C ABI")]
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::Read as _;
@@ -137,11 +138,17 @@ fn the_c_abi_runs_a_spoke() {
     ));
     let (hub_end, hub_tun) = UnixDatagram::pair().unwrap();
     hub_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let hub = Engine::start(
+    let wg_opts = hpk_spoke::TunnelOptions {
+        backend: hpk_spoke::SpokeBackend::WireGuard,
+        ..hpk_spoke::TunnelOptions::default()
+    };
+    let hub = Engine::start_with_options(
         &config::parse(&hub_text).unwrap(),
         None,
         OwnedFd::from(hub_end),
         Framing::Plain,
+        hpk_spoke::NetChange::SwapSocket,
+        wg_opts,
     )
     .unwrap();
     let hub_port = hub.status().local_port.unwrap();
@@ -166,13 +173,15 @@ fn the_c_abi_runs_a_spoke() {
     assert_eq!(summary["public_key"], public(&spoke_key));
 
     let ctx = 0x5EED as *mut c_void;
+    let c_wg_opts = CString::new(r#"{"backend": "wireguard"}"#).unwrap();
     // SAFETY: NUL-terminated strings and an open descriptor, valid for the call; `log` with `ctx` stays
     // callable until `hpk_spoke_stop` returns.
     let rc = unsafe {
-        hpk_spoke_start(
+        hpk_spoke_start_with_options(
             c_config.as_ptr().cast(),
             c_endpoint.as_ptr(),
             spoke_end.as_raw_fd(),
+            c_wg_opts.as_ptr(),
             Some(log),
             ctx,
         )
@@ -482,7 +491,8 @@ fn the_c_abi_runs_a_quinn_pqc_spoke_with_options() {
     let ca = OwnerCaSigner::new(CaSecretSeed::from_bytes(&[0x77; 32]), PqSig::MlDsa87);
     let ca_cert = ca.root_ca_cert_der().unwrap();
     let spoke_cfg_tmp = config::parse(&format!(
-        "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32\n[Peer]\nPublicKey = {}\nAllowedIPs = 100.80.7.0/24\n",
+        "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32\n[Peer]\n\
+         PublicKey = {}\nAllowedIPs = 100.80.7.0/24\n",
         spoke_key.as_str(),
         public(&hub_key)
     ))

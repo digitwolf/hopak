@@ -338,9 +338,15 @@ impl World {
         if let Some(app) = held {
             self.peers.hold(app);
         }
+        let mut stdin = Scripted::piped(Vec::new());
         let done = within(
             "the spoke add",
-            Box::pin(hopak::admin::spoke_add(&self.rig.paths, &args, &mut out)),
+            Box::pin(hopak::admin::spoke_add_with_console(
+                &self.rig.paths,
+                &args,
+                &mut stdin,
+                &mut out,
+            )),
         )
         .await;
         output.exited(&done);
@@ -350,9 +356,10 @@ impl World {
         (String::from_utf8(out.text).unwrap(), done)
     }
 
-    /// Runs `admin device exit <name> on --dns <dns>…`, or `off` without `on`, on the run's clock and without
-    /// `--force` (DESIGN.md section 9.1, decision-log row 138). Its output holds no key, so all of it goes to
-    /// the trace.
+    /// Runs `admin device exit <name> on --dns <dns>…`, or `off` without `on`, on the run's clock and
+    /// without `--force` (DESIGN.md section 9.1, decision-log row 138). Its output holds no key, so all of it
+    /// goes to the trace. Like [`Self::spoke_add`] and [`Self::node_set`], it holds datagrams to box2 while
+    /// it runs so the hub's gossip `Head` cannot race the coordinator across the blocking cache write.
     pub(crate) async fn device_exit(
         &self,
         name: &str,
@@ -369,12 +376,19 @@ impl World {
             dns: dns.to_vec(),
             sign: self.rig.sign(),
         };
+        let held = self.box2.as_ref().map(|box2| box2.invited.app);
+        if let Some(app) = held {
+            self.peers.hold(app);
+        }
         let done = within(
             "the internet exit",
             Box::pin(admin::spoke_exit(&self.rig.paths, &args, &mut runner, &mut out)),
         )
         .await;
         output.exited(&done);
+        if held.is_some() {
+            self.peers.release().await;
+        }
         (output, done)
     }
 
@@ -487,9 +501,15 @@ impl World {
         if let Some(app) = held {
             self.peers.hold(app);
         }
+        let mut stdin = Scripted::piped(Vec::new());
         let done = within(
             "the device add",
-            Box::pin(hopak::admin::spoke_add(&self.rig.paths, &args, &mut out)),
+            Box::pin(hopak::admin::spoke_add_with_console(
+                &self.rig.paths,
+                &args,
+                &mut stdin,
+                &mut out,
+            )),
         )
         .await;
         output.exited(&done);

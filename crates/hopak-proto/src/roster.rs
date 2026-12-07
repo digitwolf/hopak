@@ -208,7 +208,7 @@ impl Member {
     /// The signature public key that signs this node's records and its control hello.
     #[inline]
     pub fn identity_key(&self) -> SigPublicKey {
-        self.identity_key
+        self.identity_key.clone()
     }
 
     /// The tags that policy selectors match, in the order of the roster, none twice.
@@ -446,7 +446,7 @@ impl Invite {
     /// The signature public key of the invite credential, which signs the redemption.
     #[inline]
     pub fn cred_key(&self) -> SigPublicKey {
-        self.cred_key
+        self.cred_key.clone()
     }
 
     /// The WireGuard public key of the invite.
@@ -786,7 +786,7 @@ impl Roster {
     /// authority set.
     pub fn authority(&self, key_id: KeyId) -> Option<(usize, SigPublicKey)> {
         let rank = *self.index.authorities.get(&key_id)?;
-        Some((rank, *self.authorities.get(rank)?))
+        Some((rank, self.authorities.get(rank)?.clone()))
     }
 
     /// The parameters of the mesh.

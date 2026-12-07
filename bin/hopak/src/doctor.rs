@@ -393,6 +393,16 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
     }
     lines.extend(dns_findings(&status["dns"]));
     lines.extend(defense_agent_findings(&status["defense"]));
+    if status.pointer("/tunnel/custom_roots_enabled") == Some(&Value::Bool(true)) {
+        let mode = status
+            .pointer("/tunnel/ca_trust")
+            .and_then(Value::as_str)
+            .unwrap_or("custom");
+        lines.push((
+            Status::Warn,
+            format!("ca trust: non-default custom root CA anchors enabled ({mode})"),
+        ));
+    }
     for spoke in status["spokes"].as_array().into_iter().flatten() {
         let name = spoke["name"].as_str().unwrap_or("-");
         if spoke["expiry_soon"] == Value::Bool(true) {

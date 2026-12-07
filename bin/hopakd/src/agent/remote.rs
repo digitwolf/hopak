@@ -34,7 +34,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// before a roster. A stream that no longer fits is closed, and the first attempt at the new one is
     /// due at once.
     pub(super) fn follow_upstream(&mut self) {
-        let chosen = match self.anchor {
+        let chosen = match self.anchor.as_ref() {
             Some(anchor) => upstream::choose(
                 self.state.as_ref(),
                 anchor.node,
@@ -65,8 +65,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             self.handover.on_new_stream();
             self.handover_binding = None;
         }
-        let remote = match chosen {
-            Upstream::Remote(remote) => Some(remote),
+        let remote = match &chosen {
+            Upstream::Remote(remote) => Some(remote.clone()),
             Upstream::Joining { .. } => self.join_target(),
             Upstream::NoRoster
             | Upstream::NotAMember
@@ -157,7 +157,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// A connection opened: the session's client writes its `Hello`.
     async fn control_opened(&mut self, stream: C::Stream) {
         let (Some(target), Some(anchor), Some(state)) =
-            (self.control.target(), self.anchor, self.state.as_ref())
+            (self.control.target(), self.anchor.as_ref(), self.state.as_ref())
         else {
             return;
         };
@@ -208,7 +208,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if self.control.connected_at().is_none() {
             return;
         }
-        let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor) else {
+        let (Some(state), Some(anchor)) = (self.state.as_ref(), self.anchor.as_ref()) else {
             return;
         };
         let Some(stmt) = freshness::own_statement(state, anchor.node) else {
@@ -355,11 +355,11 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// enrolment stream, the invite's credential key, and hands the signature to the client: the outputs
     /// that follow, or `None` when the session was closed instead.
     fn authenticate(&mut self, hello: &HelloAuth) -> Option<Vec<ControlOut>> {
-        let (target, anchor) = (self.control.target()?, self.anchor?);
+        let (target, mesh) = (self.control.target()?, self.anchor.as_ref()?.mesh);
         let invite = self.enrolment.as_ref().and_then(Enrolment::invite);
         let signature = match (target.form, invite) {
-            (Form::Member(_), _) => self.keys.identity.sign_hello(anchor.mesh, hello),
-            (Form::Enrolment(_), Some(invite)) => invite.credential().sign_hello(anchor.mesh, hello),
+            (Form::Member(_), _) => self.keys.identity.sign_hello(mesh, hello),
+            (Form::Enrolment(_), Some(invite)) => invite.credential().sign_hello(mesh, hello),
             // An enrolment stream without the invite's keys has nothing to sign with, and an
             // unauthenticated stream asks for no signature.
             (Form::Enrolment(_), None) | (Form::Unauthenticated, _) => {

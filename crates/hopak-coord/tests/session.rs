@@ -433,7 +433,7 @@ async fn a_hello_for_another_mesh_is_refused_with_a_notice() -> TestResult {
     Ok(())
 }
 
-fn init_message(mesh_id: hopak_proto::MeshId, key: hopak_proto::SigPublicKey) -> Msg {
+fn init_message(mesh_id: hopak_proto::MeshId, key: &hopak_proto::SigPublicKey) -> Msg {
     Msg::Init(wire::Init {
         mesh_id: mesh_id.into(),
         authority_pub: key.to_wire(),
@@ -457,19 +457,19 @@ async fn init_on_the_admin_socket_records_the_mesh_once_and_then_rosters_are_tak
     assert!(notice_text(&admin.expect().await).contains("no mesh"));
 
     let key = common::authority().public_key();
-    admin.send(init_message(mesh(), key)).await;
+    admin.send(init_message(mesh(), &key)).await;
     assert_eq!(admin.expect().await, Msg::Ack(wire::Ack { stored: None }));
     admin.send(submit(signed_roster(1))).await;
     assert_eq!(admin.expect().await, ack_serial(1));
 
     // The same mesh and key again is no change and no error: a client whose answer was lost asks again.
-    admin.send(init_message(mesh(), key)).await;
+    admin.send(init_message(mesh(), &key)).await;
     assert_eq!(admin.expect().await, Msg::Ack(wire::Ack { stored: None }));
     // Another key, or another mesh, is refused, and the roster in force stays.
-    admin.send(init_message(mesh(), stranger().public_key())).await;
+    admin.send(init_message(mesh(), &stranger().public_key())).await;
     assert!(notice_text(&admin.expect().await).contains("holds mesh"));
     let other = hopak_proto::MeshId::from_bytes([0x99; 32]);
-    admin.send(init_message(other, key)).await;
+    admin.send(init_message(other, &key)).await;
     assert!(notice_text(&admin.expect().await).contains("holds mesh"));
     assert_eq!(
         rig.service.snapshot().heads().roster_serial,
@@ -485,7 +485,7 @@ async fn init_is_refused_on_the_agent_socket_and_a_malformed_one_with_a_notice()
     let rig = Rig::with_mesh(false);
     let (mut agent, _) = rig.connect(Socket::Agent);
     agent
-        .send(init_message(mesh(), common::authority().public_key()))
+        .send(init_message(mesh(), &common::authority().public_key()))
         .await;
     // The agent socket skips it: the next answer is that of the ping, and the store still holds no mesh.
     agent.send(Msg::Ping(wire::Ping {})).await;

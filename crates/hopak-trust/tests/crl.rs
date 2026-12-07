@@ -15,8 +15,8 @@ use hopak_proto::{
     RevocationTargetKind, WallTime, WgPublicKey, wire,
 };
 use hopak_trust::{
-    Alarm, Anchor, Applied, CrlRejection, PeerDrop, PeerStanding, Psk, RecordRejection, SpokeRefusal,
-    SpokeStanding, TrustState,
+    Alarm, Anchor, Applied, Batch, CrlOutcome, CrlRejection, PeerDrop, PeerStanding, Psk, RecordRejection,
+    SpokeRefusal, SpokeStanding, TrustState,
 };
 
 use common::{
@@ -81,6 +81,7 @@ fn crl_monotonicity_idempotency_and_conflict_alarm() {
     assert_eq!(change.number, CrlNumber::from(1));
     assert_eq!(change.replaced, None);
     assert_eq!(change.entries, 1);
+    assert_eq!(change.alarm, None);
 
     // Same CRL #1 is unchanged
     let same = sign_crl(0, 1, T0, vec![entry_a.clone()]);
@@ -393,6 +394,7 @@ fn rank_zero_crl_overrides_rank_one_and_equal_rank_converges() {
     };
     assert_eq!(change.number, CrlNumber::from(1));
     assert_eq!(change.replaced, Some(CrlNumber::from(500)));
+    assert_eq!(change.alarm, None);
 
     let outranked = state.apply_crl(sign_crl(1, 1, T0 + 20, vec![])).unwrap_err();
     assert!(
@@ -407,17 +409,31 @@ fn rank_zero_crl_overrides_rank_one_and_equal_rank_converges() {
         "{outranked:?}"
     );
 
-    // Equal-rank equal-number distinct payloads converge deterministically in both arrival orders.
+    // Equal-rank equal-number distinct payloads converge deterministically in both arrival orders
+    // AND emit `Alarm::CrlConflict` in both arrival orders via both `apply_crl` and `apply_batch`.
+    let crl_a = || sign_crl(0, 5, T0, vec![]);
+    let crl_b = || sign_crl(0, 5, T0 + 1, vec![]);
+    let expected_alarm = Alarm::CrlConflict {
+        number: CrlNumber::from(5),
+    };
+    let outcome_alarm = |outcome: &CrlOutcome| match outcome {
+        Ok(Applied::Changed(change)) => change.alarm,
+        Ok(Applied::Unchanged) => None,
+        Err(rejection) => rejection.alarm(),
+    };
+
     let mut ab = make_state();
-    assert!(ab.apply_crl(sign_crl(0, 5, T0, vec![])).unwrap().is_changed());
-    let ab_second = ab.apply_crl(sign_crl(0, 5, T0 + 1, vec![]));
+    let ab_first = ab.apply_crl(crl_a());
+    assert_eq!(outcome_alarm(&ab_first), None);
+    assert!(ab_first.unwrap().is_changed());
+    let ab_second = ab.apply_crl(crl_b());
 
     let mut ba = make_state();
-    assert!(ba.apply_crl(sign_crl(0, 5, T0 + 1, vec![])).unwrap().is_changed());
-    let ba_second = ba.apply_crl(sign_crl(0, 5, T0, vec![]));
+    let ba_first = ba.apply_crl(crl_b());
+    assert_eq!(outcome_alarm(&ba_first), None);
+    assert!(ba_first.unwrap().is_changed());
+    let ba_second = ba.apply_crl(crl_a());
 
-    // Regardless of order, both nodes hold the exact same CRL payload, and the losing order raises
-    // `CrlConflict`.
     assert_eq!(ab, ba);
     assert_eq!(
         ab.crl().unwrap().object().payload(),
@@ -428,6 +444,34 @@ fn rank_zero_crl_overrides_rank_one_and_equal_rank_converges() {
     let one_conflicted = matches!(ab_second, Err(CrlRejection::NumberConflict { .. }))
         || matches!(ba_second, Err(CrlRejection::NumberConflict { .. }));
     assert!(one_changed && one_conflicted, "ab={ab_second:?} ba={ba_second:?}");
+    assert_eq!(
+        outcome_alarm(&ab_second),
+        Some(expected_alarm),
+        "ab={ab_second:?}"
+    );
+    assert_eq!(
+        outcome_alarm(&ba_second),
+        Some(expected_alarm),
+        "ba={ba_second:?}"
+    );
+
+    let mut batch_ab = make_state();
+    let report_ab = batch_ab.apply_batch(Batch {
+        crls: vec![crl_a().into_wire(), crl_b().into_wire()],
+        ..Default::default()
+    });
+    let alarms_ab: Vec<Alarm> = report_ab.alarms().collect();
+    assert_eq!(alarms_ab, vec![expected_alarm]);
+
+    let mut batch_ba = make_state();
+    let report_ba = batch_ba.apply_batch(Batch {
+        crls: vec![crl_b().into_wire(), crl_a().into_wire()],
+        ..Default::default()
+    });
+    let alarms_ba: Vec<Alarm> = report_ba.alarms().collect();
+    assert_eq!(alarms_ba, vec![expected_alarm]);
+    assert_eq!(batch_ab, batch_ba);
+    assert_eq!(batch_ab, ab);
 }
 
 #[test]

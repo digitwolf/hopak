@@ -6,6 +6,7 @@ use std::io::Write;
 use std::str::FromStr;
 
 use anyhow::{Context, bail};
+use hopak_keystore::AuthoritySigner;
 use hopak_proto::signed::encode_payload;
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
@@ -185,10 +186,15 @@ async fn revoke(
     };
     let dir = AdminDir::new(&paths.admin_dir);
     let passphrase = PassphraseSource::from_option(args.passphrase_file.clone()).read(PROMPT, false)?;
-    let authority_secret = dir
-        .open_key(&passphrase)
+    let mut local_signer = dir
+        .open_signer(&passphrase, Some(mesh))
         .context("opening the sealed authority key")?;
-    let base = Base::verify(mesh, authority_secret.public_key(), update)?;
+    let anchor = dir
+        .public_key()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| local_signer.public_key().clone());
+    let base = Base::verify(mesh, anchor, update)?;
     let now = runner.clock.now();
     let new_targets = collect_revoke_targets(args, &base)?;
 
@@ -249,7 +255,10 @@ async fn revoke(
     };
     let total_entries = msg.entries.len();
     let crl = RevocationList::from_payload(encode_payload(&msg)?)?;
-    let signed = authority_secret.sign_crl(&crl).into_wire();
+    let signed = local_signer
+        .sign_crl(&crl)
+        .context("signing mesh CRL")?
+        .into_wire();
 
     submit_crl_everywhere(paths, &mut agent, signed, next_num, total_entries, added, out).await
 }

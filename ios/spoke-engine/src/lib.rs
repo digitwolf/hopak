@@ -20,13 +20,15 @@
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::panic,
-        clippy::indexing_slicing
+        clippy::indexing_slicing,
+        reason = "unit tests"
     )
 )]
 
 #[cfg(not(any(feature = "backend-gotatun", feature = "backend-quinn")))]
 compile_error!(
-    "hopak-spoke-engine requires at least one tunnel backend feature (`backend-gotatun` and/or `backend-quinn`)"
+    "hopak-spoke-engine requires at least one tunnel backend feature \
+     (`backend-gotatun` and/or `backend-quinn`)"
 );
 
 pub mod config;

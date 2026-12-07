@@ -1113,17 +1113,7 @@ impl LinuxHost {
     ///
     /// Returns [`NftError`] if both the full and no-nflog transactions fail.
     pub async fn apply_edge_table(&self, script: &EdgeFilterScript) -> Result<bool, NftError> {
-        match self.nft.load(script.as_str()).await {
-            Ok(()) => Ok(true),
-            Err(first) => {
-                let stripped = script.without_nflog();
-                if stripped.as_str() == script.as_str() {
-                    return Err(first);
-                }
-                self.nft.load(stripped.as_str()).await?;
-                Ok(false)
-            }
-        }
+        apply_edge_table_with(&self.nft, script).await
     }
 
     /// Removes `table inet hopak-edge` cleanly via an atomic `nft -f -` transaction.
@@ -1380,6 +1370,29 @@ impl LinuxHost {
             report.routes.push(RouteChange::Removed(spec.dst));
         }
         Ok(())
+    }
+}
+
+async fn apply_edge_table_with(nft: &Nft, script: &EdgeFilterScript) -> Result<bool, NftError> {
+    match nft.load(script.as_str()).await {
+        Ok(()) => Ok(true),
+        Err(NftError::Failed {
+            program,
+            status,
+            stderr,
+        }) if stderr.contains("No such file or directory") => {
+            let stripped = script.without_nflog();
+            if stripped.as_str() == script.as_str() {
+                return Err(NftError::Failed {
+                    program,
+                    status,
+                    stderr,
+                });
+            }
+            nft.load(stripped.as_str()).await?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1997,5 +2010,87 @@ mod tests {
                 IpNet::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap(),
             ]
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn apply_edge_table_retries_without_nflog_only_on_no_such_file_or_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use hopak_core::edge::{EdgeMode, Ipv6Mode, LanTopology};
+
+        use crate::filter_edge::{EdgeFilterConfig, render_edge_table};
+
+        let cfg = EdgeFilterConfig {
+            wan_if: IfName::new("eth0").unwrap(),
+            lan_if: IfName::new("eth1").unwrap(),
+            lan_cidr: IpNet::new(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 0)), 24).unwrap(),
+            lan_gw_ip: Ipv4Addr::new(192, 168, 50, 1),
+            wan_connected_v4: None,
+            mesh4: IpNet::new(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 0)), 24).unwrap(),
+            mesh6_ula: IpNet::new("fd5e:1c2b:3a49::".parse().unwrap(), 48).unwrap(),
+            outer_tunnel_ports: vec![51_821],
+            mode: EdgeMode::Enforce,
+            lan_topology: LanTopology::Bridge,
+            ipv6_mode: Ipv6Mode::BlockLanLeak,
+            enforce_dns: true,
+            bypass_v4: Vec::new(),
+            admin_v4: Vec::new(),
+            dns_bypass_v4: Vec::new(),
+            dns_bypass_v6: Vec::new(),
+            modem_ui_ip: None,
+            allow_lan_to_mesh: false,
+            doh_v4: Vec::new(),
+            doh_v6: Vec::new(),
+            threat_cidr_v4: Vec::new(),
+            threat_cidr_v6: Vec::new(),
+            emit_nflog: true,
+        };
+        let script = render_edge_table(&cfg);
+
+        let dir = tempfile::tempdir().unwrap();
+        let enoent_nft = dir.path().join("nft-enoent");
+        let enoent_calls = dir.path().join("enoent-calls");
+        std::fs::write(
+            &enoent_nft,
+            format!(
+                "#!/bin/sh\n\
+                 echo x >>'{}'\n\
+                 if grep -q 'group 89' ; then\n\
+                   echo 'Error: Could not process rule: No such file or directory' >&2\n\
+                   exit 1\n\
+                 fi\n",
+                enoent_calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&enoent_nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let nflog_ok = apply_edge_table_with(&Nft::new(&enoent_nft), &script)
+            .await
+            .unwrap();
+        assert!(!nflog_ok);
+        assert_eq!(std::fs::read_to_string(&enoent_calls).unwrap().lines().count(), 2);
+
+        // Permission error does NOT retry with stripped script (invoked once only).
+        let perm_nft = dir.path().join("nft-perm");
+        let perm_calls = dir.path().join("perm-calls");
+        std::fs::write(
+            &perm_nft,
+            format!(
+                "#!/bin/sh\n\
+                 cat >/dev/null\n\
+                 echo x >>'{}'\n\
+                 echo 'Error: Operation not permitted' >&2\n\
+                 exit 1\n",
+                perm_calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&perm_nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = apply_edge_table_with(&Nft::new(&perm_nft), &script)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NftError::Permission { .. }), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&perm_calls).unwrap().lines().count(), 1);
     }
 }

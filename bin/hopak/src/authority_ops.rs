@@ -24,9 +24,9 @@ use crate::runner::Runner;
 const EXPORT_PROMPT: &str = "passphrase for the offline authority key: ";
 
 /// Verifies that `signer` is rank 0 in `roster.authorities()`.
-fn ensure_rank_zero(roster: &Roster, signer: SigPublicKey) -> anyhow::Result<()> {
+pub(crate) fn ensure_rank_zero(roster: &Roster, signer: &SigPublicKey) -> anyhow::Result<()> {
     match roster.authority(signer.key_id()) {
-        Some((0, listed)) if listed == signer => Ok(()),
+        Some((0, listed)) if listed == *signer => Ok(()),
         Some((rank, _)) => bail!(
             "signing key {} (key id {}) is rank {rank} in roster {}: only rank 0 (the first authority key) \
              may change the authority list (DESIGN.md section 3.2)",
@@ -72,7 +72,7 @@ pub async fn add(
     if args.offline && args.key.is_some() {
         bail!("--offline cannot be combined with --key");
     }
-    if let Some(key) = args.key {
+    if let Some(ref key) = args.key {
         hopak_trust::check_signature_key(key).context("invalid authority public key")?;
     }
     if let Some(export_path) = &args.out
@@ -90,9 +90,9 @@ pub async fn add(
     {
         let admin_dir = AdminDir::new(&paths.admin_dir);
         if let Some(local_pub) = admin_dir.public_key()? {
-            ensure_rank_zero(base.roster(), local_pub)?;
+            ensure_rank_zero(base.roster(), &local_pub)?;
         }
-        if let Some(key) = args.key {
+        if let Some(ref key) = args.key {
             let mut message = base.message()?;
             roster::add_authority(&mut message, key, args.first)?;
         }
@@ -125,14 +125,14 @@ pub async fn add(
         None
     };
 
-    let (new_pub, first) = match (&generated, args.key) {
+    let (new_pub, first) = match (&generated, &args.key) {
         (Some(key), None) => (key.public_key(), true),
-        (None, Some(key)) => (key, args.first),
-        _ => bail!("give either --offline or --key Ed25519:<HEX>"),
+        (None, Some(key)) => (key.clone(), args.first),
+        _ => bail!("give either --offline or --key <Alg>:<HEX>"),
     };
 
     let mut message = session.base.message()?;
-    let rank = roster::add_authority(&mut message, new_pub, first)?;
+    let rank = roster::add_authority(&mut message, &new_pub, first)?;
     let candidate = session.successor(message)?;
     crate::policy::verify_candidate(&candidate, session.me, false)?;
 
@@ -186,10 +186,10 @@ pub async fn rm(
     {
         let admin_dir = AdminDir::new(&paths.admin_dir);
         if let Some(local_pub) = admin_dir.public_key()? {
-            ensure_rank_zero(base.roster(), local_pub)?;
+            ensure_rank_zero(base.roster(), &local_pub)?;
         }
         let mut message = base.message()?;
-        roster::remove_authority(&mut message, args.key)?;
+        roster::remove_authority(&mut message, &args.key)?;
     }
 
     let mut session = Session::open_with_key_file(
@@ -204,7 +204,7 @@ pub async fn rm(
     ensure_rank_zero(session.base.roster(), session.authority.public_key())?;
 
     let mut message = session.base.message()?;
-    let (old_rank, removed) = roster::remove_authority(&mut message, args.key)?;
+    let (old_rank, removed) = roster::remove_authority(&mut message, &args.key)?;
     let candidate = session.successor(message)?;
     crate::policy::verify_candidate(&candidate, session.me, false)?;
 

@@ -26,6 +26,16 @@
 //! - Zero production panics (`unwrap`, `expect`, `panic!`, and unchecked indexing denied by workspace lints).
 //! - Apple-compatible (Ring 2): never depends on Linux-only netlink crates or builds a Tokio runtime.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        reason = "unit tests assert invariants by panicking"
+    )
+)]
 
 mod defense;
 mod dns;
@@ -40,7 +50,7 @@ pub mod quinn;
 mod status;
 
 pub use defense::FastDropCache;
-pub use dns::{DnsStats, MeshDns};
+pub use dns::{DnsPacketOutcome, DnsStats, MeshDns};
 pub use engine::{DEFAULT_WG_PORT, EngineConfig, MeshEngine, OutboundDecision, StepEffects};
 pub use enrol::{BOOTSTRAP_MTU, EnrolPhase, EnrolmentState, JoinTokenSummary, MemberKeys};
 pub use error::EngineError;

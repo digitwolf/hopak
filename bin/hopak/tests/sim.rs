@@ -1845,7 +1845,7 @@ async fn from_the_hubs_agent(world: &World, handed: u64) {
 /// 60 s. The hub's agent syncs with box2 for the claim, finds nothing, and waits twice as long each time:
 /// a few syncs, no storm, nothing taken, and box2 never syncs with the hub, which claims nothing.
 async fn claims(seed: u64) -> Run {
-    claiming(seed, false).await
+    Box::pin(claiming(seed, false)).await
 }
 
 /// The same box2, which also takes its claim back while each sync it caused runs: as the hub's agent opens a
@@ -1853,7 +1853,7 @@ async fn claims(seed: u64) -> Run {
 /// only once the session is over. The hub judges each sync by the head it was started for, which it did not
 /// reach, so the pause doubles as for a claim that stays (decision-log row 129).
 async fn claims_taken_back(seed: u64) -> Run {
-    claiming(seed, true).await
+    Box::pin(claiming(seed, true)).await
 }
 
 /// The body of [`claims`] and [`claims_taken_back`].

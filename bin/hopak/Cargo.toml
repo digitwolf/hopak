@@ -49,7 +49,9 @@ tokio = { workspace = true, features = [
 hopak-coord.workspace = true
 hopak-core.workspace = true
 hopak-host.workspace = true
+hopak-keystore.workspace = true
 hopak-mcp.workspace = true
+hopak-pki.workspace = true
 hopak-policy.workspace = true
 hopak-proto.workspace = true
 hopak-quinn = { workspace = true, optional = true }

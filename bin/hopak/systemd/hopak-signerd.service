@@ -1,0 +1,39 @@
+[Unit]
+Description=Hopak Privilege-Separated Authority Signing Daemon
+Documentation=https://github.com/digitwolf/mesh
+Before=hopak-web.service
+
+[Service]
+Type=simple
+User=hopak-signer
+Group=hopak-admin
+SupplementaryGroups=tss
+RuntimeDirectory=hopak-signer
+RuntimeDirectoryMode=0750
+StateDirectory=hopak-admin
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/hopak --admin-dir /var/lib/hopak-admin admin signerd --socket /run/hopak-signer/signer.sock
+Restart=on-failure
+RestartSec=2s
+
+# Zero network surface & crash/memory hardening (DESIGN.md row 171)
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
+LimitMEMLOCK=64M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+
+[Install]
+WantedBy=multi-user.target

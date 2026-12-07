@@ -218,13 +218,23 @@ pub async fn install_tarball(
     staging_root: &Path,
     bin_dir: &Path,
 ) -> Result<Vec<String>, InstallError> {
-    ensure_private_dir(staging_root)?;
-    let nonce = random_hex_nonce()?;
-    let stage = staging_root.join(format!("extract-{nonce}"));
-    ensure_private_dir(&stage)?;
+    let root_buf = staging_root.to_owned();
+    let stage = tokio::task::spawn_blocking(move || -> Result<PathBuf, StateError> {
+        ensure_private_dir(&root_buf)?;
+        let nonce = random_hex_nonce()?;
+        let stage = root_buf.join(format!("extract-{nonce}"));
+        ensure_private_dir(&stage)?;
+        Ok(stage)
+    })
+    .await
+    .map_err(|err| StateError::Io {
+        op: "joining blocking task",
+        path: staging_root.to_owned(),
+        source: std::io::Error::other(err),
+    })??;
 
     let result = extract_and_swap(&stage, tarball_path, bin_dir).await;
-    let _cleanup = fs::remove_dir_all(&stage);
+    let _cleanup = tokio::fs::remove_dir_all(&stage).await;
     result
 }
 
@@ -257,6 +267,18 @@ async fn extract_and_swap(
         });
     }
 
+    let stage_buf = stage.to_owned();
+    let bin_dir_buf = bin_dir.to_owned();
+    tokio::task::spawn_blocking(move || validate_and_install_stage(&stage_buf, &bin_dir_buf))
+        .await
+        .map_err(|err| StateError::Io {
+            op: "joining blocking task",
+            path: stage.to_owned(),
+            source: std::io::Error::other(err),
+        })?
+}
+
+fn validate_and_install_stage(stage: &Path, bin_dir: &Path) -> Result<Vec<String>, InstallError> {
     // Validate every extracted entry recursively: reject symlinks/special files anywhere in stage.
     validate_stage_tree(stage)?;
 

@@ -61,8 +61,8 @@ pub struct BackendCaps {
 ///
 /// The private key is the mesh key or the gateway key, the port is the one the node's record announces
 /// (`wg_port` or `gw_port`), and the MTU is the device MTU of DESIGN.md section 5.6, which the netmap gives
-/// ([`Device::mtu`](crate::Device::mtu)). The value holds a secret, so it cannot be copied or compared, and its `Debug`
-/// shows the key's fingerprint.
+/// ([`Device::mtu`](crate::Device::mtu)). The value holds a secret, so it cannot be copied or compared, and
+/// its `Debug` shows the key's fingerprint.
 #[derive(Debug)]
 pub struct DeviceSpec {
     /// Which device this is.

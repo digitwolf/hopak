@@ -8,10 +8,10 @@
 
 use std::sync::LazyLock;
 
-use libfuzzer_sys::fuzz_target;
 use hopak_policy::{Policy, PolicyError, Reachability, check, compile};
 use hopak_proto::signed::encode_payload;
 use hopak_proto::{Roster, wire};
+use libfuzzer_sys::fuzz_target;
 
 /// A roster of five members, three spokes and one open invite, without a policy. The keys are made up.
 static BASE: LazyLock<wire::Roster> = LazyLock::new(|| {
@@ -35,6 +35,7 @@ static BASE: LazyLock<wire::Roster> = LazyLock::new(|| {
         not_after: 0,
         renewals: 0,
         exit: false,
+        ..Default::default()
     };
     wire::Roster {
         format: 1,
@@ -52,6 +53,7 @@ static BASE: LazyLock<wire::Roster> = LazyLock::new(|| {
             pq_mode: 0,
             control_port: 8765,
             sync_port: 8767,
+            ..Default::default()
         }),
         members: vec![
             member(1, "hub", 15, &[]),
@@ -74,6 +76,7 @@ static BASE: LazyLock<wire::Roster> = LazyLock::new(|| {
             roles: 0,
             not_after: 1_800_000_900,
             dial_endpoint: String::new(),
+            ..Default::default()
         }],
         ..Default::default()
     }

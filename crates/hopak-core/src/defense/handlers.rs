@@ -269,6 +269,10 @@ impl UdpDefense {
                 self.counters.manual_bans_rejected = self.counters.manual_bans_rejected.saturating_add(1);
                 return;
             }
+            BanKey::V6Net(prefix) if self.peers.has_known_ip_in_v6_net(prefix, now) => {
+                self.counters.manual_bans_rejected = self.counters.manual_bans_rejected.saturating_add(1);
+                return;
+            }
             BanKey::V4(_) | BanKey::V6(_) | BanKey::V6Net(_) => {}
         }
 

@@ -9,6 +9,8 @@ pub use hopak_core::{
     BackendKind, CertMode, CongestionKind, DEFAULT_QUIC_PORT, DEFAULT_TCP_FALLBACK_PORT,
     DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
 };
+pub use hopak_pki::TrustPolicy;
+use hopak_proto::MeshId;
 use hopak_trust::WgSecretKey;
 use sha2::{Digest as _, Sha256, Sha384};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -323,10 +325,22 @@ pub struct QuinnSettings {
     pub pq_sig: PqSig,
     /// Outer QUIC congestion controller.
     pub congestion: CongestionKind,
-    /// Required certificate chain material when `cert_mode` is [`CertMode::OwnerCa`].
+    /// Required certificate chain material when `cert_mode` is [`CertMode::OwnerCa`] in legacy
+    /// single-root configurations.
     pub owner_ca: Option<OwnerCaMaterial>,
-    /// Optional DER-encoded RFC 5280 X.509 v2 CRLs signed by the Owner Root CA and enforced
-    /// during [`CertMode::OwnerCa`] mTLS handshakes.
+    /// Ordered DER certificate chain `[leaf_der, intermediate_der, ...]` presented in
+    /// [`CertMode::OwnerCa`] for 3-tier `Root -> Intermediate -> Leaf` deployments. Takes
+    /// precedence over `owner_ca.participant_cert_der` when non-empty.
+    pub participant_chain_der: Vec<Vec<u8>>,
+    /// Plural Root CA trust policy enforced in [`CertMode::OwnerCa`]. Defaults to
+    /// [`TrustPolicy::OfficialOnly`] (compiled-in Hopak Root CAs `G1`, `G2`, `E1`), falling back
+    /// to `owner_ca.root_ca_cert_der` only when `owner_ca` supplies a non-empty legacy root.
+    pub ca_trust: TrustPolicy,
+    /// Optional mesh identifier enforced on peer certificates in [`CertMode::OwnerCa`] (`Option C`
+    /// Dual-Lock / Name-Constrained Mesh Sub-CA mode).
+    pub mesh_id: Option<MeshId>,
+    /// Optional DER-encoded RFC 5280 X.509 v2 CRLs signed by trusted Root or Intermediate CAs and
+    /// enforced across the entire certificate chain during [`CertMode::OwnerCa`] mTLS handshakes.
     pub owner_ca_crls: Vec<Vec<u8>>,
     /// Local IP address on which the backend binds its UDP socket (`::` dual-stack by default, or
     /// `127.0.0.1` in isolated loopback tests).
@@ -347,6 +361,9 @@ impl Default for QuinnSettings {
             pq_sig: PqSig::MlDsa87,
             congestion: CongestionKind::Unconstrained,
             owner_ca: None,
+            participant_chain_der: Vec::new(),
+            ca_trust: TrustPolicy::OfficialOnly,
+            mesh_id: None,
             owner_ca_crls: Vec::new(),
             bind_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             tcp_fallback: TcpFallbackSettings::default(),

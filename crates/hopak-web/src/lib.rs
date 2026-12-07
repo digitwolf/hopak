@@ -30,6 +30,7 @@
     )
 )]
 
+pub mod acme;
 pub mod api;
 mod api_hub;
 pub mod backend;

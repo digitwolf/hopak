@@ -5,7 +5,7 @@
 //! Every test refuses to run unless it is inside an unprivileged user namespace and a network namespace
 //! that holds no interface but loopback and these two, so it can never touch the host's interfaces. The tests
 //! share the two interface names, so they run one at a time.
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(miri)))]
 #![expect(
     clippy::expect_used,
     clippy::unwrap_used,

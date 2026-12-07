@@ -510,6 +510,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn the_socket_asks_the_kernel_not_to_echo_a_refused_request() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -523,6 +524,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn a_message_is_wiped_when_its_request_fails_before_it_is_sent() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

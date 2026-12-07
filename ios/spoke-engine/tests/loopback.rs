@@ -8,7 +8,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "integration test assertions"
 )]
 
 use std::io::Read as _;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hpk_spoke::config::{self, SpokeConfig};
-use hpk_spoke::{Engine, Framing, NetChange, State, Status, summary};
+use hpk_spoke::{Engine, Framing, NetChange, SpokeBackend, State, Status, TunnelOptions, summary};
 use zeroize::Zeroizing;
 
 const SPOKE4: Ipv4Addr = Ipv4Addr::new(100, 80, 7, 20);
@@ -101,7 +102,19 @@ impl Side {
     fn start(config: &SpokeConfig, endpoint: Option<SocketAddr>, framing: Framing, mode: NetChange) -> Side {
         let (engine_end, test_end) = UnixDatagram::pair().unwrap();
         test_end.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let engine = Engine::start_with(config, endpoint, OwnedFd::from(engine_end), framing, mode).unwrap();
+        let wg_opts = TunnelOptions {
+            backend: SpokeBackend::WireGuard,
+            ..TunnelOptions::default()
+        };
+        let engine = Engine::start_with_options(
+            config,
+            endpoint,
+            OwnedFd::from(engine_end),
+            framing,
+            mode,
+            wg_opts,
+        )
+        .unwrap();
         Side {
             engine,
             tun: test_end,

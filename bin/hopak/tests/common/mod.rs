@@ -329,7 +329,8 @@ impl Rig {
             psk_commit: None,
             sign: self.sign(),
         };
-        admin::spoke_add(&self.paths, &args, &mut out).await?;
+        let mut stdin = hopak::runner::Scripted::piped(Vec::new());
+        admin::spoke_add_with_console(&self.paths, &args, &mut stdin, &mut out).await?;
         Ok(String::from_utf8(out).unwrap())
     }
 

@@ -20,7 +20,8 @@ pub const DGA_ENTROPY_THRESHOLD_X100: u32 = 320;
 
 /// Computes `round(100 * H(label))` where `H` is Shannon entropy in bits/character over ASCII bytes.
 ///
-/// Using `H = log2(N) - (1/N) * sum(c_i * log2(c_i))` with a fixed lookup table avoids all floating-point ops.
+/// Using `H = log2(N) - (1/N) * sum(c_i * log2(c_i))` with a fixed lookup table avoids all
+/// floating-point ops.
 pub fn label_entropy_x100(label: &str) -> u32 {
     let bytes = label.as_bytes();
     let n = bytes.len();

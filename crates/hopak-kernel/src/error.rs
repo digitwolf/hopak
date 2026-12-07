@@ -201,7 +201,19 @@ impl From<KernelError> for WgError {
             (_, Some(EPERM | EACCES)) => Self::Permission,
             (KernelError::TimedOut { .. } | KernelError::Interrupted { .. }, _)
             | (_, Some(EBUSY | EAGAIN)) => Self::Busy,
-            _ => Self::Other(chain(&error).to_string()),
+            (
+                KernelError::Mtu { .. }
+                | KernelError::WrongDevice { .. }
+                | KernelError::Socket { .. }
+                | KernelError::Io { .. }
+                | KernelError::Refused { .. }
+                | KernelError::NoRuntime
+                | KernelError::TooLarge { .. }
+                | KernelError::Decode { .. }
+                | KernelError::Reply { .. }
+                | KernelError::Link { .. },
+                _,
+            ) => Self::Other(chain(&error).to_string()),
         }
     }
 }

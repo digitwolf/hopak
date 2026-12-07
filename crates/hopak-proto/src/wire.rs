@@ -94,6 +94,10 @@ pub struct Token {
     /// Whether the newcomer waits for the introducer's handshake instead of starting one.
     #[prost(bool, tag = "10")]
     pub dial_out: bool,
+    /// In an `hpk2.` join token, the 48-byte SHA-384 commitment over `"hopak/v2/token-auth"` and the
+    /// authority's wire public key (`authority_pub` is empty when set; DESIGN.md row 171).
+    #[prost(bytes = "vec", tag = "11")]
+    pub authority_pub_sha384: Vec<u8>,
 }
 
 /// Nested message types in `Token`. They hold nothing secret, and have the derives of a generated message.
@@ -151,6 +155,7 @@ impl fmt::Debug for Token {
             invite_seed: _,
             not_after,
             dial_out,
+            authority_pub_sha384,
         } = self;
         f.debug_struct("Token")
             .field("mesh_id", mesh_id)
@@ -163,6 +168,7 @@ impl fmt::Debug for Token {
             .field("invite_seed", &format_args!("<secret>"))
             .field("not_after", not_after)
             .field("dial_out", dial_out)
+            .field("authority_pub_sha384", authority_pub_sha384)
             .finish()
     }
 }

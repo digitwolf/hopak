@@ -223,6 +223,12 @@ pub enum EdgeConfigError {
     InvalidRecoveryHold,
 }
 
+const _: () = {
+    const fn is_error<T: std::error::Error + Send + Sync + 'static>() {}
+    is_error::<EdgeConfigError>();
+    assert!(size_of::<EdgeConfigError>() <= 64, "keep the Err side small");
+};
+
 /// Pure, sans-IO configuration for [`crate::edge::EdgeRouter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeConfig {
@@ -246,9 +252,11 @@ pub struct EdgeConfig {
     pub modem_ui_ip: Option<Ipv4Addr>,
     /// Consecutive missed health probes before entering `Suspect` (default: `2`).
     pub suspect_misses: u8,
-    /// How long an active exit may remain unhealthy before failing over or falling open/closed (default: `15 s`).
+    /// How long an active exit may remain unhealthy before failing over or falling open/closed
+    /// (default: `15 s`).
     pub failover_grace: Duration,
-    /// Continuous healthy duration required before returning from fail-open/closed to an exit (default: `15 s`).
+    /// Continuous healthy duration required before returning from fail-open/closed to an exit
+    /// (default: `15 s`).
     pub recovery_hold: Duration,
 }
 

@@ -151,6 +151,8 @@ pub async fn serve(
     let socket = spec.socket;
     if !*stop.borrow_and_update() {
         loop {
+            // Cancel-safe: `stop.changed()`, `JoinSet::join_next()`, and `UnixListener::accept()`
+            // are all cancel-safe; unaccepted connections remain queued in the kernel socket backlog.
             tokio::select! {
                 biased;
                 _ = stop.changed() => break,

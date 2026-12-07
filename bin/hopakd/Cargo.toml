@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "hopak: the Linux agent (kernel WireGuard devices, host state, cache, spoke keys, local socket)"
+description = "hopak: the Linux agent (post-quantum QUIC + X.509 mTLS primary, kernel WireGuard fallback, host state, cache, local socket)"
 
 # The library holds everything but `main`, so that the tests and the command line `hopak` can use the
 # agent's parts: the local socket's codec, the cache and the key stores (DESIGN.md sections 4.4 and 11.1).
@@ -43,6 +43,7 @@ tracing-subscriber.workspace = true
 hopak-core.workspace = true
 hopak-host.workspace = true
 hopak-kernel = { workspace = true, optional = true }
+hopak-pki.workspace = true
 hopak-proto.workspace = true
 hopak-quinn = { workspace = true, optional = true }
 hopak-trust.workspace = true

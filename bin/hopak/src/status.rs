@@ -106,9 +106,16 @@ fn tunnel(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
                 format!(", tcp-fallback {mode}:{port}")
             }
         });
+    let extra_roots = if tun.get("custom_roots_enabled") == Some(&Value::Bool(true)) {
+        let mode = tun.get("ca_trust").and_then(Value::as_str).unwrap_or("custom");
+        format!(" [CUSTOM CA ROOTS: {}]", printable(mode))
+    } else {
+        String::new()
+    };
     writeln!(
         out,
-        "tunnel: quinn (cert-mode {}, kem {}, sig {}, cc {}{extra_port}{extra_proto}{extra_tcp})",
+        "tunnel: quinn (cert-mode {}, kem {}, sig {}, \
+         cc {}{extra_port}{extra_proto}{extra_tcp}){extra_roots}",
         field("cert_mode"),
         field("pq_kem"),
         field("pq_sig"),

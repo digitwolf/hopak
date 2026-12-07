@@ -66,10 +66,11 @@ typedef void (*hpk_log_fn)(void *ctx, int32_t level, const char *line);
    Returns HPK_OK once the device runs, or a negative code; within 3 s, after any stop in progress. */
 int32_t hpk_spoke_start(const char *config, const char *endpoint, int32_t tun_fd, hpk_log_fn log, void *ctx);
 
-/* Starts the engine with explicit JSON tunnel options (selecting between GotaTun WireGuard and
-   hopak-quinn post-quantum QUIC, CNSA 2.0 SelfIssued or OwnerCa).
+/* Starts the engine with explicit JSON tunnel options (selecting between hopak-quinn post-quantum
+   QUIC with CNSA 2.0 X.509 mTLS as primary default, and GotaTun WireGuard as fallback).
    options_json: optional NUL-terminated UTF-8 JSON object (at most 128 KiB), or NULL for defaults.
-                 Keys (all optional): "backend" ("wireguard"|"quinn"), "protocols" ("wireguard"|"quinn"|"both"),
+                 Keys (all optional): "backend" ("quinn"|"wireguard", default "quinn"),
+                 "protocols" ("both"|"quinn"|"wireguard", default "both"),
                  "quic_port" (1..65535), "cert_mode" ("self-issued"|"owner-ca"),
                  "pq_kem" ("mlkem1024"|"x25519-mlkem768"), "pq_sig" ("mldsa87"|"mldsa65"),
                  "congestion" ("unconstrained"|"bbr"), "owner_ca_cert_base64", "participant_cert_base64".

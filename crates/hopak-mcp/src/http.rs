@@ -12,7 +12,8 @@
 //!   and caps active `Mcp-Session-Id` entries at [`MAX_HTTP_SESSIONS`] (32) with idle expiry.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+use hopak_web::error::ErrorChain;
 use hopak_web::perms::VaultScope;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -47,6 +49,13 @@ const HTTP_SESSION_IDLE: Duration = Duration::from_hours(2);
 
 /// Number of random bytes encoded into each `Mcp-Session-Id` (128 bits of entropy).
 const SESSION_ID_BYTES: usize = 16;
+
+/// Shared rate-limit bucket key for all localhost HTTP MCP callers so churning `Mcp-Session-Id`
+/// headers cannot bypass `VaultUnlockRateLimiter` per-principal backoff.
+const HTTP_RATE_LIMIT_KEY: &str = "mcp:http";
+
+/// Monotonic fallback counter for stateless ephemeral scopes if OS CSPRNG ever fails.
+static NEXT_EPHEMERAL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Shared state held by the localhost Streamable HTTP router.
 pub struct HttpMcpState<B: McpBackend> {
@@ -74,12 +83,12 @@ impl<B: McpBackend> HttpMcpState<B> {
         }
     }
 
-    fn create_session(&self, now: Instant) -> Result<String, McpError> {
+    fn create_session(&self, now: Instant) -> Result<(String, Vec<String>), McpError> {
         let session_id = generate_session_id()?;
         let mut guard = self.sessions.lock().map_err(|_err| McpError::InvalidConfig {
             message: "HTTP session lock poisoned".to_owned(),
         })?;
-        prune_sessions(&mut guard, now);
+        let mut evicted = prune_sessions(&mut guard, now);
         if guard.len() >= MAX_HTTP_SESSIONS
             && let Some(oldest) = guard
                 .iter()
@@ -87,22 +96,24 @@ impl<B: McpBackend> HttpMcpState<B> {
                 .map(|(k, _)| k.clone())
         {
             guard.remove(&oldest);
+            evicted.push(oldest);
         }
         guard.insert(session_id.clone(), now);
-        Ok(session_id)
+        Ok((session_id, evicted))
     }
 
-    fn touch_session(&self, id: &str, now: Instant) -> bool {
+    fn touch_session(&self, id: &str, now: Instant) -> (bool, Vec<String>) {
         let Ok(mut guard) = self.sessions.lock() else {
-            return false;
+            return (false, Vec::new());
         };
-        prune_sessions(&mut guard, now);
-        if let Some(last_seen) = guard.get_mut(id) {
+        let evicted = prune_sessions(&mut guard, now);
+        let found = if let Some(last_seen) = guard.get_mut(id) {
             *last_seen = now;
             true
         } else {
             false
-        }
+        };
+        (found, evicted)
     }
 
     fn remove_session(&self, id: &str) -> bool {
@@ -204,7 +215,10 @@ where
     serve_result
 }
 
-async fn health() -> impl IntoResponse {
+async fn health(headers: HeaderMap) -> Response {
+    if let Some(resp) = check_origin_and_host(&headers) {
+        return resp;
+    }
     (
         StatusCode::OK,
         axum::Json(json!({
@@ -213,14 +227,19 @@ async fn health() -> impl IntoResponse {
             "version": env!("CARGO_PKG_VERSION")
         })),
     )
+        .into_response()
 }
 
-async fn handle_mcp_get() -> impl IntoResponse {
+async fn handle_mcp_get(headers: HeaderMap) -> Response {
+    if let Some(resp) = check_origin_and_host(&headers) {
+        return resp;
+    }
     (
         StatusCode::METHOD_NOT_ALLOWED,
         [(header::ALLOW, HeaderValue::from_static("POST, DELETE"))],
         "GET SSE stream is not offered; use POST /mcp for JSON-RPC requests",
     )
+        .into_response()
 }
 
 async fn handle_mcp_delete<B: McpBackend>(
@@ -277,28 +296,41 @@ async fn handle_mcp_post<B: McpBackend>(
     let now = Instant::now();
     let incoming_session = header_str(&headers, MCP_SESSION_HEADER).map(ToOwned::to_owned);
     let session_id = if req.method == "initialize" {
-        match incoming_session {
-            Some(existing) if state.touch_session(&existing, now) => existing,
-            _ => match state.create_session(now) {
-                Ok(new_id) => new_id,
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to allocate MCP HTTP session");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        if let Some(existing) = incoming_session {
+            let (found, evicted) = state.touch_session(&existing, now);
+            lock_evicted_scopes(&state.server, evicted).await;
+            if found {
+                existing
+            } else {
+                match allocate_session(&state, now).await {
+                    Ok(new_id) => new_id,
+                    Err(resp) => return resp,
                 }
-            },
+            }
+        } else {
+            match allocate_session(&state, now).await {
+                Ok(new_id) => new_id,
+                Err(resp) => return resp,
+            }
         }
     } else if let Some(existing) = incoming_session {
-        if !state.touch_session(&existing, now) {
+        let (found, evicted) = state.touch_session(&existing, now);
+        lock_evicted_scopes(&state.server, evicted).await;
+        if !found {
             return (StatusCode::NOT_FOUND, "unknown or expired MCP session").into_response();
         }
         existing
     } else {
         // Allow stateless single-shot MCP clients that omit Mcp-Session-Id to still work
-        // cleanly, isolating them to a fresh ephemeral scope that is immediately locked.
-        let ephemeral = VaultScope::Mcp("ephemeral".to_owned());
+        // cleanly, isolating each call to a unique per-request scope that is immediately locked.
+        let eph_id = generate_session_id().unwrap_or_else(|_err| {
+            let seq = NEXT_EPHEMERAL_ID.fetch_add(1, Ordering::Relaxed);
+            format!("ephemeral-{seq}")
+        });
+        let ephemeral = VaultScope::Mcp(eph_id);
         let resp = state
             .server
-            .handle_request(req, &ephemeral, "mcp:http:stateless")
+            .handle_request_for_principal(req, &ephemeral, "mcp:http:stateless", HTTP_RATE_LIMIT_KEY)
             .await;
         state.server.lock_vault_scope(&ephemeral).await;
         return match resp {
@@ -309,7 +341,11 @@ async fn handle_mcp_post<B: McpBackend>(
 
     let scope = VaultScope::Mcp(session_id.clone());
     let actor = format!("mcp:http:{session_id}");
-    if let Some(rpc) = state.server.handle_request(req, &scope, &actor).await {
+    if let Some(rpc) = state
+        .server
+        .handle_request_for_principal(req, &scope, &actor, HTTP_RATE_LIMIT_KEY)
+        .await
+    {
         json_rpc_http(StatusCode::OK, &rpc, Some(&session_id))
     } else {
         let mut resp = StatusCode::ACCEPTED.into_response();
@@ -318,18 +354,69 @@ async fn handle_mcp_post<B: McpBackend>(
     }
 }
 
+async fn allocate_session<B: McpBackend>(state: &HttpMcpState<B>, now: Instant) -> Result<String, Response> {
+    match state.create_session(now) {
+        Ok((new_id, evicted)) => {
+            lock_evicted_scopes(&state.server, evicted).await;
+            Ok(new_id)
+        }
+        Err(err) => {
+            tracing::error!(
+                error = %ErrorChain(&err),
+                "failed to allocate MCP HTTP session"
+            );
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+async fn lock_evicted_scopes<B: McpBackend>(server: &McpServer<B>, evicted: Vec<String>) {
+    for stale_id in evicted {
+        server.lock_vault_scope(&VaultScope::Mcp(stale_id)).await;
+    }
+}
+
+fn check_origin_and_host(headers: &HeaderMap) -> Option<Response> {
+    for val in headers.get_all(header::ORIGIN) {
+        let Ok(origin) = val.to_str() else {
+            tracing::warn!("rejected non-UTF-8 Origin header on MCP HTTP endpoint");
+            return Some((StatusCode::FORBIDDEN, "non-loopback Origin rejected").into_response());
+        };
+        if !is_loopback_origin(origin) {
+            tracing::warn!(origin, "rejected non-loopback Origin on MCP HTTP endpoint");
+            return Some((StatusCode::FORBIDDEN, "non-loopback Origin rejected").into_response());
+        }
+    }
+    let mut host_count = 0_usize;
+    for val in headers.get_all(header::HOST) {
+        host_count = host_count.saturating_add(1);
+        let Ok(host) = val.to_str() else {
+            tracing::warn!("rejected non-UTF-8 Host header on MCP HTTP endpoint");
+            return Some((StatusCode::FORBIDDEN, "non-loopback Host rejected").into_response());
+        };
+        if host_count > 1 || !is_loopback_host(host) {
+            tracing::warn!(
+                host,
+                "rejected non-loopback or duplicate Host on MCP HTTP endpoint"
+            );
+            return Some((StatusCode::FORBIDDEN, "non-loopback Host rejected").into_response());
+        }
+    }
+    None
+}
+
 fn check_origin_and_auth<B: McpBackend>(state: &HttpMcpState<B>, headers: &HeaderMap) -> Option<Response> {
-    if let Some(origin) = header_str(headers, "origin")
-        && !is_loopback_origin(origin)
-    {
-        tracing::warn!(origin, "rejected non-loopback Origin on MCP HTTP endpoint");
-        return Some((StatusCode::FORBIDDEN, "non-loopback Origin rejected").into_response());
+    if let Some(resp) = check_origin_and_host(headers) {
+        return Some(resp);
     }
     if let Some(expected) = &state.bearer_token {
-        let provided = header_str(headers, "authorization")
-            .and_then(|val| val.strip_prefix("Bearer "))
-            .unwrap_or("");
-        if !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+        let mut auth_iter = headers.get_all(header::AUTHORIZATION).iter();
+        let provided = match (auth_iter.next(), auth_iter.next()) {
+            (Some(val), None) => val.to_str().ok().and_then(|s| s.strip_prefix("Bearer ")),
+            _ => None,
+        };
+        let ok = provided.is_some_and(|token| constant_time_eq(expected.as_bytes(), token.as_bytes()));
+        if !ok {
             return Some(
                 (
                     StatusCode::UNAUTHORIZED,
@@ -371,17 +458,30 @@ pub fn is_loopback_origin(origin: &str) -> bool {
     else {
         return false;
     };
-    if rest.contains('/') || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+    is_loopback_host(rest)
+}
+
+/// Checks whether an HTTP `Host` authority targets localhost (`localhost[:port]`,
+/// `127.x.y.z[:port]`, or `[::1][:port]`) to block DNS-rebinding attacks.
+pub fn is_loopback_host(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return false;
     }
-    if let Some(after_v6) = rest.strip_prefix("[::1]") {
+    if let Some(after_v6) = authority.strip_prefix("[::1]") {
         return after_v6.is_empty() || is_valid_port_suffix(after_v6);
     }
-    let (host, port_suffix) = match rest.split_once(':') {
+    let (host, port_suffix) = match authority.split_once(':') {
         Some((h, p)) => (h, Some(p)),
-        None => (rest, None),
+        None => (authority, None),
     };
-    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+    let host_ok =
+        host.eq_ignore_ascii_case("localhost") || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
     let port_ok = port_suffix.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok());
     host_ok && port_ok
 }
@@ -394,6 +494,9 @@ fn is_valid_port_suffix(suffix: &str) -> bool {
 
 /// Constant-time byte slice equality over the expected secret's length to prevent timing oracles.
 fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
     let mut diff = usize::from(expected.len() != provided.len());
     for (idx, &exp_byte) in expected.iter().enumerate() {
         let prov_byte = provided.get(idx).copied().unwrap_or(0);
@@ -410,8 +513,16 @@ fn generate_session_id() -> Result<String, McpError> {
     Ok(format!("mcp-{}", B64_URL.encode(bytes)))
 }
 
-fn prune_sessions(map: &mut BTreeMap<String, Instant>, now: Instant) {
-    map.retain(|_, last_seen| now.saturating_duration_since(*last_seen) < HTTP_SESSION_IDLE);
+fn prune_sessions(map: &mut BTreeMap<String, Instant>, now: Instant) -> Vec<String> {
+    let expired: Vec<String> = map
+        .iter()
+        .filter(|(_, last_seen)| now.saturating_duration_since(**last_seen) >= HTTP_SESSION_IDLE)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in &expired {
+        map.remove(key);
+    }
+    expired
 }
 
 #[cfg(test)]
@@ -441,5 +552,23 @@ mod tests {
         assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
         assert!(!constant_time_eq(b"secret-token-123", b"secret-token-12"));
         assert!(!constant_time_eq(b"secret-token-123", b""));
+        assert!(!constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn loopback_host_validation_blocks_dns_rebinding() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("localhost:8765"));
+        assert!(is_loopback_host("127.0.0.1:8765"));
+        assert!(is_loopback_host("127.0.0.2:8765"));
+        assert!(is_loopback_host("[::1]:8765"));
+        assert!(is_loopback_host("[::1]"));
+
+        assert!(!is_loopback_host(""));
+        assert!(!is_loopback_host("evil.example"));
+        assert!(!is_loopback_host("evil.example:8765"));
+        assert!(!is_loopback_host("localhost.evil.example:8765"));
+        assert!(!is_loopback_host("192.0.2.10:8765"));
+        assert!(!is_loopback_host("localhost@evil.example"));
     }
 }

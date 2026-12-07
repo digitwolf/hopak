@@ -2,8 +2,8 @@
 //! `designs/home-edge-shield.md` §3.2).
 //!
 //! Uses `hopak-kernel`'s zeroizing generic-netlink path (`KernelBackend::open_external`) with root-only
-//! [`crate::edge::config::ExternalWgSecret`] keys from `/var/lib/hopak/ext-exits/<name>.key` so third-party VPN provider keys
-//! never share an interface or key store with `hpk0` or `hpk-gw0`.
+//! [`crate::edge::config::ExternalWgSecret`] keys from `/var/lib/hopak/ext-exits/<name>.key` so third-party
+//! VPN provider keys never share an interface or key store with `hpk0` or `hpk-gw0`.
 
 #[cfg(feature = "backend-kernel")]
 use std::net::SocketAddr;

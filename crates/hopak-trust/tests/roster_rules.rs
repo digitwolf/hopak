@@ -87,6 +87,7 @@ fn token(pinned: &wire::Roster, signer: u8, stated_serial: u64) -> JoinToken {
         invite_seed: vec![0x79; 32],
         not_after: T0 + 900,
         dial_out: false,
+        authority_pub_sha384: Vec::new(),
     };
     JoinToken::try_from(&token).expect("the fixture token is valid")
 }
@@ -601,7 +602,7 @@ fn a_roster_stays_on_the_path_when_the_step_from_the_last_one_kept_would_be_too_
     const STEP: u64 = 1 << 32;
     let pinned = mesh_roster(1);
     let anchor = Anchor::from_token(&token(&pinned, 0, 1));
-    let mut state = TrustState::new(mesh(), anchor);
+    let mut state = TrustState::new(mesh(), anchor.clone());
     take(&mut state, authority(0), &pinned);
     take(&mut state, authority(0), &mesh_roster(2));
     take(&mut state, authority(0), &mesh_roster(2 + STEP));

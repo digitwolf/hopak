@@ -64,7 +64,7 @@ fn only_the_key_a_verified_entry_of_this_gateway_commits_to_is_admitted() {
     let anchor = Anchor::AuthorityKey {
         key: authority().public_key(),
     };
-    let (state, _) = TrustState::restore(mesh(), anchor, batch(2));
+    let (state, _) = TrustState::restore(mesh(), anchor.clone(), batch(2));
     let now = WallTime::from(common::T0 + 60);
     let _ok = state.admit_spoke(node(HUB), node(PHONE), &psk(), now).unwrap();
     let other = Psk::from_bytes(&[0xE1; 32]);

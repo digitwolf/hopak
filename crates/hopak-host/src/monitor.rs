@@ -41,6 +41,10 @@ use crate::netlink::{
 /// netlink dumps while `PathManager` applies its own 1 s `NET_DEBOUNCE` (DESIGN.md section 6.6).
 pub const DEFAULT_MONITOR_DEBOUNCE: Duration = Duration::from_millis(200);
 
+/// Saturation horizon (~30 years, matching Tokio's internal `far_future`) when `Instant::now() + debounce`
+/// overflows on pathological `Duration` values such as `Duration::MAX`.
+const MAX_DEBOUNCE_FALLBACK: Duration = Duration::from_hours(24 * 365 * 30);
+
 /// Multicast groups watched by [`LinkMonitor`] (DESIGN.md section 6.8).
 const MONITOR_GROUPS: &[MulticastGroup] = &[
     MulticastGroup::Link,
@@ -216,7 +220,12 @@ impl LinkMonitor {
                 return Ok(None);
             };
             if is_relevant_message(&msg, &mut self.link_names, self.plan) {
-                self.pending_deadline = Some(Instant::now() + self.debounce);
+                let now = Instant::now();
+                let deadline = now
+                    .checked_add(self.debounce)
+                    .or_else(|| now.checked_add(MAX_DEBOUNCE_FALLBACK))
+                    .unwrap_or(now);
+                self.pending_deadline = Some(deadline);
             }
         }
     }
@@ -966,5 +975,36 @@ mod tests {
         // 5. Closing the stream ends next_change cleanly with Ok(None).
         drop(tx);
         assert_eq!(monitor.next_change().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn duration_max_debounce_saturates_cleanly_without_panicking() {
+        let net_a = sample_local_net("192.0.2.10", "192.0.2.1", 1);
+        let net_b = sample_local_net("198.51.100.20", "198.51.100.1", 2);
+        let (monitor, tx, _reads) = mock_monitor(vec![net_a.clone(), net_b.clone()]);
+        let mut monitor = monitor.with_debounce(Duration::MAX);
+
+        assert_eq!(monitor.next_change().await.unwrap(), Some(net_a));
+
+        tx.send((
+            wrap(RouteNetlinkMessage::NewAddress(mk_addr(
+                2,
+                "198.51.100.20",
+                24,
+                AddressFlags::empty(),
+            ))),
+            SocketAddr::new(0, 0),
+        ))
+        .unwrap();
+
+        // Must not panic on `Instant::now().checked_add(Duration::MAX)`; saturates into pending debounce.
+        let _pending = tokio::time::timeout(Duration::from_millis(20), monitor.next_change())
+            .await
+            .unwrap_err();
+        assert!(monitor.pending_deadline.is_some());
+
+        // Closing the stream flushes the coalesced final snapshot cleanly.
+        drop(tx);
+        assert_eq!(monitor.next_change().await.unwrap(), Some(net_b));
     }
 }

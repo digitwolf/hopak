@@ -238,6 +238,29 @@ impl EdgeRuntime {
         })
     }
 
+    /// Returns the earliest deadline at which [`Self::on_tick`] must run (`EXIT_PROBE_INTERVAL`
+    /// health polling or active DNS ad-block pause expiry), or `None` when Edge Shield is off.
+    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+        if self.settings.mode == EdgeMode::Off {
+            return None;
+        }
+        let mut wake = self
+            .last_hopak_probe
+            .map(|prev| prev + EXIT_PROBE_INTERVAL)
+            .unwrap_or(now);
+        if !self.settings.ext_exits.is_empty() {
+            let ext_due = self
+                .last_ext_probe
+                .map(|prev| prev + EXIT_PROBE_INTERVAL)
+                .unwrap_or(now);
+            wake = wake.min(ext_due);
+        }
+        if let Some(until) = self.pause_until {
+            wake = wake.min(until);
+        }
+        Some(wake)
+    }
+
     /// Returns `true` and records `now` when the periodic 5-second Hopak exit handshake probe is due
     /// (`CORE-01`).
     pub fn take_hopak_probe_due(&mut self, now: Instant) -> bool {
@@ -498,7 +521,8 @@ impl EdgeRuntime {
 
     async fn sync_ext_wg(&mut self, host: &LinuxHost) {
         // Bring up `hpk-ext0` for the active external exit, or for the highest-priority external exit
-        // while no exit is active yet so `probe_external_exit_healthy` can observe live handshakes (`CORE-01`).
+        // while no exit is active yet so `probe_external_exit_healthy` can observe live handshakes
+        // (`CORE-01`).
         let desired_ext = match self.router.state().active_target() {
             Some(ExitTarget::External(name)) => Some(name.clone()),
             Some(ExitTarget::Hopak(_)) => None,
@@ -591,7 +615,8 @@ impl EdgeRuntime {
     }
 
     /// Feeds a periodic tick into [`EdgeRouter`] and [`ThreatMonitor`], probes external WireGuard exits
-    /// every `5 s` (`CORE-01`), expires ad-block pause timers, and polls `NFT_MSG_GETOBJ` counters when active.
+    /// every `5 s` (`CORE-01`), expires ad-block pause timers, and polls `NFT_MSG_GETOBJ` counters when
+    /// active.
     pub async fn on_tick(&mut self, mono_now: hopak_core::Mono, wall_inst: Instant) {
         if let Some(until) = self.pause_until
             && wall_inst >= until
@@ -801,11 +826,8 @@ impl EdgeRuntime {
             .clients_snapshot(now, limit)
             .into_iter()
             .map(|c| {
-                let mac = c.mac.map(|m| {
-                    format!(
-                        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                        m[0], m[1], m[2], m[3], m[4], m[5]
-                    )
+                let mac = c.mac.map(|[b0, b1, b2, b3, b4, b5]| {
+                    format!("{b0:02x}:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:{b5:02x}")
                 });
                 json!({
                     "ip": c.ip.to_string(),
@@ -867,13 +889,21 @@ impl EdgeRuntime {
     ) -> wire::LocalReply {
         let event = match req.mode.as_str() {
             "open" => {
+                let prev = self.settings.fail_mode;
                 self.settings.fail_mode = FailMode::Open;
-                let _ignored = self.settings.save(&self.state_dir);
+                if let Err(msg) = self.save_settings_async().await {
+                    self.settings.fail_mode = prev;
+                    return notice(&msg);
+                }
                 EdgeEvent::OperatorSetFailMode(FailMode::Open)
             }
             "closed" => {
+                let prev = self.settings.fail_mode;
                 self.settings.fail_mode = FailMode::Closed;
-                let _ignored = self.settings.save(&self.state_dir);
+                if let Err(msg) = self.save_settings_async().await {
+                    self.settings.fail_mode = prev;
+                    return notice(&msg);
+                }
                 EdgeEvent::OperatorSetFailMode(FailMode::Closed)
             }
             "emergency_open" => {
@@ -896,7 +926,7 @@ impl EdgeRuntime {
     }
 
     /// Handles `Req::EdgeDnsCmd`.
-    pub fn handle_dns_cmd(&mut self, wall_inst: Instant, req: &wire::EdgeDnsCmd) -> wire::LocalReply {
+    pub async fn handle_dns_cmd(&mut self, wall_inst: Instant, req: &wire::EdgeDnsCmd) -> wire::LocalReply {
         match req.action.as_str() {
             "stats" => {
                 let stats = self.monitor.dns_stats();
@@ -943,8 +973,10 @@ impl EdgeRuntime {
                 if !self.settings.allowlist_domains.contains(&dom) {
                     self.settings.allowlist_domains.push(dom.clone());
                 }
-                self.reload_filter();
-                let _ignored = self.settings.save(&self.state_dir);
+                if let Err(msg) = self.save_settings_async().await {
+                    return notice(&msg);
+                }
+                self.reload_filter_async().await;
                 json_reply(&json!({ "ok": true, "allowed": dom }))
             }
             "block" => {
@@ -955,22 +987,28 @@ impl EdgeRuntime {
                 if !self.settings.blocklist_domains.contains(&dom) {
                     self.settings.blocklist_domains.push(dom.clone());
                 }
-                self.reload_filter();
-                let _ignored = self.settings.save(&self.state_dir);
+                if let Err(msg) = self.save_settings_async().await {
+                    return notice(&msg);
+                }
+                self.reload_filter_async().await;
                 json_reply(&json!({ "ok": true, "blocked": dom }))
             }
             "unallow" => {
                 let dom = req.domain.trim().to_ascii_lowercase();
                 self.settings.allowlist_domains.retain(|d| d != &dom);
-                self.reload_filter();
-                let _ignored = self.settings.save(&self.state_dir);
+                if let Err(msg) = self.save_settings_async().await {
+                    return notice(&msg);
+                }
+                self.reload_filter_async().await;
                 json_reply(&json!({ "ok": true, "removed": dom }))
             }
             "unblock" => {
                 let dom = req.domain.trim().to_ascii_lowercase();
                 self.settings.blocklist_domains.retain(|d| d != &dom);
-                self.reload_filter();
-                let _ignored = self.settings.save(&self.state_dir);
+                if let Err(msg) = self.save_settings_async().await {
+                    return notice(&msg);
+                }
+                self.reload_filter_async().await;
                 json_reply(&json!({ "ok": true, "removed": dom }))
             }
             _ => notice("unknown dns action (expected stats, pause, resume, allow, block, unallow, unblock)"),
@@ -988,7 +1026,8 @@ impl EdgeRuntime {
         };
         if req.active && self.settings.lan_topology == LanTopology::NatDownstream {
             return notice(
-                "refusing LAN source quarantine in Eero Router Mode (nat_downstream) to avoid blackholing the home network",
+                "refusing LAN source quarantine in Eero Router Mode (nat_downstream) \
+                 to avoid blackholing the home network",
             );
         }
         let actions = if req.active {
@@ -1015,7 +1054,7 @@ impl EdgeRuntime {
     }
 
     /// Handles `Req::EdgeBypass`.
-    pub fn handle_bypass(&mut self, req: &wire::EdgeBypass) -> wire::LocalReply {
+    pub async fn handle_bypass(&mut self, req: &wire::EdgeBypass) -> wire::LocalReply {
         match req.action.as_str() {
             "ls" => json_reply(&json!({
                 "bypass_v4": self.settings.bypass_v4.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -1025,24 +1064,37 @@ impl EdgeRuntime {
                 let Some(net) = net else {
                     return notice("invalid IPv4 address or CIDR");
                 };
-                if !self.settings.bypass_v4.contains(&net) {
+                let added = if self.settings.bypass_v4.contains(&net) {
+                    false
+                } else {
                     self.settings.bypass_v4.push(net);
+                    true
+                };
+                if let Err(msg) = self.save_settings_async().await {
+                    if added {
+                        self.settings.bypass_v4.retain(|x| x != &net);
+                    }
+                    return notice(&msg);
+                }
+                if added {
                     self.flags.host_dirty = true;
                 }
-                let _ignored = self.settings.save(&self.state_dir);
                 json_reply(&json!({ "ok": true, "added": net.to_string() }))
             }
             "rm" => {
                 let Some(net) = parse_v4_or_cidr(&req.target) else {
                     return notice("invalid IPv4 address or CIDR");
                 };
-                let before = self.settings.bypass_v4.len();
+                let prev = self.settings.bypass_v4.clone();
                 self.settings.bypass_v4.retain(|x| x != &net);
-                let removed = self.settings.bypass_v4.len() < before;
+                let removed = self.settings.bypass_v4.len() < prev.len();
+                if let Err(msg) = self.save_settings_async().await {
+                    self.settings.bypass_v4 = prev;
+                    return notice(&msg);
+                }
                 if removed {
                     self.flags.host_dirty = true;
                 }
-                let _ignored = self.settings.save(&self.state_dir);
                 json_reply(&json!({
                     "ok": true,
                     "removed": removed,
@@ -1054,7 +1106,7 @@ impl EdgeRuntime {
     }
 
     /// Handles `Req::EdgeFeedsCmd`.
-    pub fn handle_feeds(&mut self, req: &wire::EdgeFeedsCmd) -> wire::LocalReply {
+    pub async fn handle_feeds(&mut self, req: &wire::EdgeFeedsCmd) -> wire::LocalReply {
         match req.action.as_str() {
             "status" => {
                 let any_stale = self.feed_statuses.iter().any(|f| f.stale);
@@ -1087,8 +1139,7 @@ impl EdgeRuntime {
                 }))
             }
             "reload" => {
-                self.refresh_feeds_from_disk();
-                self.reload_filter();
+                self.refresh_and_reload_async().await;
                 self.flags.host_dirty = true;
                 let any_stale = self.feed_statuses.iter().any(|f| f.stale);
                 json_reply(&json!({
@@ -1104,26 +1155,63 @@ impl EdgeRuntime {
         }
     }
 
-    fn refresh_feeds_from_disk(&mut self) {
-        if let Ok(disk) = EdgeSettings::load(&self.state_dir) {
-            self.settings.feeds = disk.feeds;
+    async fn save_settings_async(&self) -> Result<(), String> {
+        let state_dir = self.state_dir.clone();
+        let settings = self.settings.clone();
+        let res = tokio::task::spawn_blocking(move || settings.save(&state_dir)).await;
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failed persisting edge.json");
+                Err(format!("failed saving edge.json: {err}"))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "blocking save task failed for edge.json");
+                Err("failed saving edge.json".to_owned())
+            }
         }
     }
 
-    fn reload_filter(&mut self) {
-        let (filter, count, mem) = compile_filter(&self.settings);
-        self.loaded_domains = count;
-        self.filter_memory_bytes = mem;
-        self.dns_shared.swap_filter(filter);
-        let wall_now = SystemTime::now();
-        let (raw_v4, raw_v6, statuses) = load_threat_ip_feeds(&self.settings, wall_now);
-        let (prot_v4, prot_v6) = collect_protected_prefixes(&self.settings, None, None, &self.protected_ips);
-        let compiled = compile_threat_cidrs(&raw_v4, &raw_v6, &prot_v4, &prot_v6);
-        let changed = compiled != self.compiled_threat_cidrs;
-        self.raw_threat_cidr_v4 = raw_v4;
-        self.raw_threat_cidr_v6 = raw_v6;
-        self.compiled_threat_cidrs = compiled;
-        self.feed_statuses = statuses;
+    async fn reload_filter_async(&mut self) {
+        let settings = self.settings.clone();
+        let protected = self.protected_ips.clone();
+        if let Ok(reloaded) =
+            tokio::task::spawn_blocking(move || build_reloaded_feeds(&settings, &protected)).await
+        {
+            self.apply_reloaded_feeds(reloaded);
+        }
+    }
+
+    async fn refresh_and_reload_async(&mut self) {
+        let state_dir = self.state_dir.clone();
+        let mut settings = self.settings.clone();
+        let protected = self.protected_ips.clone();
+        if let Ok((disk_feeds, reloaded)) = tokio::task::spawn_blocking(move || {
+            let disk_feeds = EdgeSettings::load(&state_dir).ok().map(|d| d.feeds);
+            if let Some(ref f) = disk_feeds {
+                settings.feeds.clone_from(f);
+            }
+            let reloaded = build_reloaded_feeds(&settings, &protected);
+            (disk_feeds, reloaded)
+        })
+        .await
+        {
+            if let Some(feeds) = disk_feeds {
+                self.settings.feeds = feeds;
+            }
+            self.apply_reloaded_feeds(reloaded);
+        }
+    }
+
+    fn apply_reloaded_feeds(&mut self, reloaded: ReloadedFeeds) {
+        self.loaded_domains = reloaded.loaded_domains;
+        self.filter_memory_bytes = reloaded.filter_memory_bytes;
+        self.dns_shared.swap_filter(reloaded.filter);
+        let changed = reloaded.compiled != self.compiled_threat_cidrs;
+        self.raw_threat_cidr_v4 = reloaded.raw_v4;
+        self.raw_threat_cidr_v6 = reloaded.raw_v6;
+        self.compiled_threat_cidrs = reloaded.compiled;
+        self.feed_statuses = reloaded.statuses;
         if changed {
             self.flags.host_dirty = true;
         }
@@ -1173,7 +1261,13 @@ impl EdgeRuntime {
                 EdgeAction::StateChanged { from, to, reason } => {
                     let degraded = to.active_target().is_none();
                     let summary = format!("{from:?} -> {to:?} ({reason})");
-                    tracing::info!(from = ?from, to = ?to, reason = %reason, degraded, "edge exit state changed");
+                    tracing::info!(
+                        from = ?from,
+                        to = ?to,
+                        reason = %reason,
+                        degraded,
+                        "edge exit state changed"
+                    );
                     let t_acts = self
                         .monitor
                         .step(now, ThreatInput::ExitStateChanged { summary, degraded });
@@ -1206,7 +1300,10 @@ impl EdgeRuntime {
                 }
                 ThreatAction::TempBlockDestination { ip, ttl, .. } => {
                     if self.is_protected_ip(*ip) {
-                        tracing::debug!(dst = %ip, "skipping @edge_threat_* insertion for protected infrastructure IP");
+                        tracing::debug!(
+                            dst = %ip,
+                            "skipping @edge_threat_* insertion for protected infrastructure IP"
+                        );
                         continue;
                     }
                     if self.settings.mode == EdgeMode::Enforce
@@ -1248,6 +1345,33 @@ fn parse_v4_or_cidr(s: &str) -> Option<IpNet> {
     s.parse::<Ipv4Addr>().ok().map(IpNet::from)
 }
 
+struct ReloadedFeeds {
+    filter: Arc<DomainFilter>,
+    loaded_domains: usize,
+    filter_memory_bytes: usize,
+    raw_v4: Vec<IpNet>,
+    raw_v6: Vec<IpNet>,
+    compiled: CompiledThreatCidrs,
+    statuses: Vec<FeedFileStatus>,
+}
+
+fn build_reloaded_feeds(settings: &EdgeSettings, protected_ips: &BTreeSet<IpAddr>) -> ReloadedFeeds {
+    let (filter, loaded_domains, filter_memory_bytes) = compile_filter(settings);
+    let wall_now = SystemTime::now();
+    let (raw_v4, raw_v6, statuses) = load_threat_ip_feeds(settings, wall_now);
+    let (prot_v4, prot_v6) = collect_protected_prefixes(settings, None, None, protected_ips);
+    let compiled = compile_threat_cidrs(&raw_v4, &raw_v6, &prot_v4, &prot_v6);
+    ReloadedFeeds {
+        filter,
+        loaded_domains,
+        filter_memory_bytes,
+        raw_v4,
+        raw_v6,
+        compiled,
+        statuses,
+    }
+}
+
 fn compile_filter(settings: &EdgeSettings) -> (Arc<DomainFilter>, usize, usize) {
     let mut builder = DomainFilterBuilder::new();
     for dom in &settings.allowlist_domains {
@@ -1269,20 +1393,21 @@ fn compile_filter(settings: &EdgeSettings) -> (Arc<DomainFilter>, usize, usize) 
             "cryptominer" => CategoryBits::CRYPTOMINER,
             _ => continue,
         };
-        let Ok(meta) = std::fs::metadata(&feed.path) else {
-            continue;
+        let read = match files::read_bounded_regular(&feed.path, MAX_FEED_FILE_BYTES) {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    feed = %feed.name,
+                    path = %feed.path.display(),
+                    error = %err,
+                    "skipping unreadable, symlinked, or oversized Edge Shield DNS feed file"
+                );
+                continue;
+            }
         };
-        if meta.len() > MAX_FEED_FILE_BYTES {
-            tracing::warn!(
-                feed = %feed.name,
-                bytes = meta.len(),
-                max = MAX_FEED_FILE_BYTES,
-                "skipping oversized Edge Shield feed file"
-            );
-            continue;
-        }
-        if let Ok(text) = std::fs::read_to_string(&feed.path) {
-            builder.parse_list(&text, cats);
+        if let Ok(text) = std::str::from_utf8(&read.bytes) {
+            builder.parse_list(text, cats);
         }
     }
     let filter = builder.build();
@@ -1543,7 +1668,8 @@ mod tests {
         );
         assert_eq!(closed["fail_mode"], "closed");
 
-        // Hard safety guard: NatDownstream MUST refuse LAN source-IP quarantine so Eero's NAT IP is never blackholed.
+        // Hard safety guard: NatDownstream MUST refuse LAN source-IP quarantine so Eero's NAT IP is
+        // never blackholed.
         let quar_reply = rt
             .handle_quarantine(
                 now,
@@ -1561,46 +1687,62 @@ mod tests {
         );
 
         // DNS ad-block pause sets paused_privacy while leaving filter active; allow/block mutate overrides.
-        let paused = decode_json(rt.handle_dns_cmd(
-            wall,
-            &wire::EdgeDnsCmd {
-                action: String::from("pause"),
-                domain: String::new(),
-                pause_s: 300,
-            },
-        ));
+        let paused = decode_json(
+            rt.handle_dns_cmd(
+                wall,
+                &wire::EdgeDnsCmd {
+                    action: String::from("pause"),
+                    domain: String::new(),
+                    pause_s: 300,
+                },
+            )
+            .await,
+        );
         assert_eq!(paused["paused_s"], 300);
         assert!(rt.dns_shared().is_privacy_paused());
+        assert_eq!(rt.next_wake(wall), Some(wall));
 
-        let resumed = decode_json(rt.handle_dns_cmd(
-            wall,
-            &wire::EdgeDnsCmd {
-                action: String::from("resume"),
-                domain: String::new(),
-                pause_s: 0,
-            },
-        ));
+        let resumed = decode_json(
+            rt.handle_dns_cmd(
+                wall,
+                &wire::EdgeDnsCmd {
+                    action: String::from("resume"),
+                    domain: String::new(),
+                    pause_s: 0,
+                },
+            )
+            .await,
+        );
         assert_eq!(resumed["paused_s"], 0);
         assert!(!rt.dns_shared().is_privacy_paused());
 
         // Bypass add/ls/rm roundtrip.
-        let added = decode_json(rt.handle_bypass(&wire::EdgeBypass {
-            action: String::from("add"),
-            target: String::from("192.168.50.25"),
-            reason: String::from("apple tv"),
-        }));
+        let added = decode_json(
+            rt.handle_bypass(&wire::EdgeBypass {
+                action: String::from("add"),
+                target: String::from("192.168.50.25"),
+                reason: String::from("apple tv"),
+            })
+            .await,
+        );
         assert_eq!(added["ok"], true);
-        let listed = decode_json(rt.handle_bypass(&wire::EdgeBypass {
-            action: String::from("ls"),
-            target: String::new(),
-            reason: String::new(),
-        }));
+        let listed = decode_json(
+            rt.handle_bypass(&wire::EdgeBypass {
+                action: String::from("ls"),
+                target: String::new(),
+                reason: String::new(),
+            })
+            .await,
+        );
         assert_eq!(listed["bypass_v4"], json!(["192.168.50.25/32"]));
-        let removed = decode_json(rt.handle_bypass(&wire::EdgeBypass {
-            action: String::from("rm"),
-            target: String::from("192.168.50.25"),
-            reason: String::new(),
-        }));
+        let removed = decode_json(
+            rt.handle_bypass(&wire::EdgeBypass {
+                action: String::from("rm"),
+                target: String::from("192.168.50.25"),
+                reason: String::new(),
+            })
+            .await,
+        );
         assert_eq!(removed["removed"], true);
     }
 
@@ -1679,9 +1821,12 @@ mod tests {
         assert!(!rt.is_protected_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44))));
 
         // Enriched feeds status JSON exposes cidr_v4, cidr_v6, and stale flags.
-        let feeds_status = decode_json(rt.handle_feeds(&wire::EdgeFeedsCmd {
-            action: String::from("status"),
-        }));
+        let feeds_status = decode_json(
+            rt.handle_feeds(&wire::EdgeFeedsCmd {
+                action: String::from("status"),
+            })
+            .await,
+        );
         assert_eq!(feeds_status["cidr_v4"], 1); // 198.51.100.44 and .45 coalesce into 198.51.100.44/31!
         assert_eq!(feeds_status["cidr_v6"], 1);
         assert_eq!(feeds_status["stale"], false);
@@ -1700,8 +1845,8 @@ mod tests {
         assert!(rt.edge_forward_config().is_some());
     }
 
-    #[test]
-    fn threat_ip_feed_loader_rejects_symlinks_detects_staleness_and_reloads_from_disk() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn threat_ip_feed_loader_rejects_symlinks_detects_staleness_and_reloads_from_disk() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1728,9 +1873,12 @@ mod tests {
             "{:?}",
             rt.compiled_threat_cidrs.v4
         );
-        let st = decode_json(rt.handle_feeds(&wire::EdgeFeedsCmd {
-            action: String::from("status"),
-        }));
+        let st = decode_json(
+            rt.handle_feeds(&wire::EdgeFeedsCmd {
+                action: String::from("status"),
+            })
+            .await,
+        );
         assert_eq!(st["feeds"][0]["readable"], false);
 
         // Staleness detection when wall_now is > 7 days after file mtime.
@@ -1750,9 +1898,12 @@ mod tests {
         assert!(statuses[0].stale, "expected feed > 7d old to be stale");
 
         // Live reload refreshes feeds from edge.json on disk and marks host_dirty.
-        let reloaded = decode_json(rt.handle_feeds(&wire::EdgeFeedsCmd {
-            action: String::from("reload"),
-        }));
+        let reloaded = decode_json(
+            rt.handle_feeds(&wire::EdgeFeedsCmd {
+                action: String::from("reload"),
+            })
+            .await,
+        );
         assert_eq!(reloaded["ok"], true);
         assert_eq!(reloaded["cidr_v4"], 1);
         assert!(rt.take_host_dirty());

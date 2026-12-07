@@ -446,7 +446,7 @@ pub struct ControlStats {
 }
 
 /// The form an admitted stream has, by what its node is in the roster in force.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamForm {
     /// A member: it signs with its identity key and reconciles both ways.
     Member {
@@ -461,7 +461,7 @@ pub enum StreamForm {
 }
 
 /// What [`admit`] found a `Hello` to be.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admission {
     /// The mesh.
     pub mesh: MeshId,
@@ -479,8 +479,8 @@ pub struct Admission {
 
 impl Admission {
     /// The key the client's `Auth` must verify under.
-    pub fn signer(&self) -> SigPublicKey {
-        match self.form {
+    pub fn signer(&self) -> &SigPublicKey {
+        match &self.form {
             StreamForm::Member { identity } => identity,
             StreamForm::Enrolment { credential } => credential,
         }
@@ -503,13 +503,13 @@ impl Admission {
         let Some(state) = state else {
             return false;
         };
-        match self.form {
+        match &self.form {
             StreamForm::Member { identity } => state
                 .member(self.node)
-                .is_some_and(|member| member.identity_key() == identity),
+                .is_some_and(|member| member.identity_key() == *identity),
             StreamForm::Enrolment { credential } => state
                 .invite(self.node)
-                .is_some_and(|invite| invite.cred_key() == credential),
+                .is_some_and(|invite| invite.cred_key() == *credential),
         }
     }
 }
@@ -591,6 +591,8 @@ pub async fn serve_handed_over(listener: oneshot::Receiver<std::net::TcpListener
     if *stop.borrow_and_update() {
         return;
     }
+    // Cancel-safe: `watch::Receiver::changed` and `oneshot::Receiver` are both cancel-safe;
+    // if `stop` resolves first, dropping `listener` cleanly abandons the unaccepted handover slot.
     let listener = tokio::select! {
         biased;
         _ = stop.changed() => return,
@@ -622,6 +624,8 @@ pub async fn accept(listener: TcpListener, ctx: ControlContext) {
     }
     if !*stop.borrow_and_update() {
         loop {
+            // Cancel-safe: `stop.changed()`, `JoinSet::join_next()`, and `TcpListener::accept()`
+            // are all cancel-safe; non-accepted sockets remain in the kernel listen queue.
             tokio::select! {
                 biased;
                 _ = stop.changed() => break,
@@ -798,6 +802,8 @@ where
         } else {
             handshake_ends.min(last_read + limits.idle)
         };
+        // Cancel-safe: `stop.changed()`, `evicted()`, `snapshots.changed()`, `sleep_until()`,
+        // and `Framed::next()` (via `read_frame`) are cancel-safe; buffered partial bytes stay in the reader.
         tokio::select! {
             biased;
             _ = stop.changed() => return Ok((ControlEnd::Stopped, session.stats)),
@@ -1008,7 +1014,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         else {
             return Ok(Step::Go);
         };
-        let (admission, nonce_s, heads) = (*admission, *nonce_s, heads.take());
+        let (admission, nonce_s, heads) = (admission.clone(), *nonce_s, heads.take());
         let signer = admission.signer();
         let verified = Signature::from_wire(signer.alg(), &auth.sig).is_ok_and(|signature| {
             let hello = admission.hello_auth(nonce_s);
@@ -1045,7 +1051,12 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             _present: present,
             evicted,
         };
-        tracing::info!(node = %admission.node, member, peer = %self.peer, "control stream authenticated");
+        tracing::info!(
+            node = %open.admission.node,
+            member,
+            peer = %self.peer,
+            "control stream authenticated"
+        );
         self.push(&mut open, &snapshot, true).await?;
         *phase = Phase::Open(open);
         Ok(Step::Go)
@@ -1295,7 +1306,7 @@ impl<W: AsyncWrite + Unpin> Session<W> {
     /// the `Auth` (`always`) at least one `Update` goes out, empty if the client lacks nothing.
     async fn push(&mut self, open: &mut Open, snapshot: &Snapshot, always: bool) -> Result<(), SessionError> {
         let node = open.admission.node;
-        let (difference, online) = match open.admission.form {
+        let (difference, online) = match &open.admission.form {
             StreamForm::Member { .. } => {
                 let online = Arc::new(self.presence.online());
                 let changed = open.presence_sent.as_ref() != Some(&online);

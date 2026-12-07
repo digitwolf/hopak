@@ -20,7 +20,7 @@ use crate::doctor::{
 };
 use crate::error::{NftError, ProbeError};
 use crate::nflog::{NFLOG_GROUP, NFLOG_SNAPLEN};
-use crate::nft::Nft;
+use crate::nft::{Nft, spawn_command};
 use crate::uplink::{EXIT_TABLE, IfName};
 
 /// How long `ufw status` may take before it is killed.
@@ -186,15 +186,19 @@ impl Default for Proc {
 pub async fn read_ufw_status(program: &Path) -> Result<UfwStatus, ProbeError> {
     // ufw translates its output through Python's gettext, which reads `LANGUAGE` before `LC_ALL`: the
     // untranslated text is the one parsed here.
-    let run = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg("status")
         .env("LC_ALL", "C")
         .env_remove("LANGUAGE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    let run = async {
+        let child = spawn_command(&mut command).await?;
+        child.wait_with_output().await
+    };
     let output = match tokio::time::timeout(UFW_TIMEOUT, run).await {
         Err(_) => {
             return Err(ProbeError::TimedOut {

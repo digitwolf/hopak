@@ -561,7 +561,8 @@ impl PeerMuxState {
         } else {
             // Keep an established peer's confirmed endpoint sticky for 1-RTT traffic, while allowing
             // a cold inbound responder (`endpoint == None`) to send `HANDSHAKE_DONE` / `NEW_CONNECTION_ID`
-            // Short-Header packets to the static-DH-authenticated handshake peer before `on_handshake_complete` runs.
+            // Short-Header packets to the static-DH-authenticated handshake peer before
+            // `on_handshake_complete` runs.
             peer.endpoint.or(peer.pending_handshake)?
         };
         if tcp_mode.is_enabled() {
@@ -702,7 +703,7 @@ impl PeerMuxState {
             peer.tcp_session = None;
             peer.carrier = PeerCarrier::Udp;
             peer.saw_udp_rx_since_poll = false;
-            peer.tcp_next_dial_at = Some(now + Duration::from_secs(1));
+            peer.tcp_next_dial_at = Some(now.checked_add(Duration::from_secs(1)).unwrap_or(now));
         }
     }
 
@@ -717,7 +718,7 @@ impl PeerMuxState {
             .unwrap_or(15);
         let delay = Duration::from_secs(secs).min(MAX_TCP_BACKOFF);
         peer.tcp_backoff_exp = peer.tcp_backoff_exp.saturating_add(1).min(MAX_TCP_BACKOFF_EXP);
-        peer.tcp_next_dial_at = Some(now + delay);
+        peer.tcp_next_dial_at = Some(now.checked_add(delay).unwrap_or(now));
     }
 
     /// Returns live connections for peers that currently have a pending UDP liveness check or

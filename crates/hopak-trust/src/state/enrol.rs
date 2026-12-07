@@ -118,7 +118,7 @@ impl TrustState {
             return Err(EnrolRejection::InviteLapsed { node, not_after });
         }
         let identity = object.identity_key();
-        check_signature_key(identity).map_err(|source| EnrolRejection::IdentityKey { node, source })?;
+        check_signature_key(&identity).map_err(|source| EnrolRejection::IdentityKey { node, source })?;
         if self.is_sig_key_revoked(identity.key_id()) {
             return Err(EnrolRejection::IdentityKey {
                 node,

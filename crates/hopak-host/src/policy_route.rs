@@ -11,10 +11,12 @@
 //! Host-originated outer WireGuard/QUIC sockets (`51820`–`51823`, `hpk-ext0`) are unmarked and never
 //! arrive on `lan_if`, so they stay in `main` and exit cleanly through the ISP WAN interface.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use futures_util::TryStreamExt as _;
+use hopak_core::{DeviceId, IpNet};
 use rtnetlink::packet_route::AddressFamily;
+use rtnetlink::packet_route::address::{AddressAttribute, AddressFlags, AddressHeaderFlags};
 use rtnetlink::packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteMetric, RouteProtocol, RouteScope,
     RouteType,
@@ -22,8 +24,8 @@ use rtnetlink::packet_route::route::{
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute, RuleHeader, RuleMessage};
 use rtnetlink::{Handle, RouteMessageBuilder};
 
-use crate::error::{HostError, NetlinkError, Step};
-use crate::netlink::{NETLINK_TIMEOUT, ROUTE_PROTOCOL};
+use crate::error::{EEXIST, ENODEV, ENOENT, EPERM, ESRCH, HostError, NetlinkError, Step};
+use crate::netlink::{NETLINK_TIMEOUT, ROUTE_PROTOCOL, ip_of};
 use crate::uplink::IfName;
 
 /// Dedicated Linux routing table id for Home Edge Shield exit routing (`table 87`).
@@ -54,6 +56,8 @@ const EDGE_EXIT_MTU: u32 = 1280;
 const EDGE_EXIT_ADVMSS_V4: u32 = 1160;
 /// Default IPv6 TCP `advmss` written into `table 87` (`1280 - 60 - 80` = `1140`).
 const EDGE_EXIT_ADVMSS_V6: u32 = 1140;
+/// Default IPv6 route metric assigned by Linux (`IP6_RT_PRIO_USER = 1024`) when `RTA_PRIORITY` is unset.
+const IPV6_DEFAULT_ROUTE_METRIC: u32 = 1024;
 
 /// Desired default-route state of routing table `87`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,10 +127,12 @@ pub fn desired_policy_rules(lan_if: IfName) -> [PolicyRuleSpec; 4] {
     ]
 }
 
-fn nl_err(step: Step, source: rtnetlink::Error) -> HostError {
-    HostError::Netlink {
-        step,
-        source: NetlinkError::new(source),
+fn classify_nl(step: Step, source: rtnetlink::Error) -> HostError {
+    let nl = NetlinkError::new(source);
+    if nl.errno() == Some(EPERM) {
+        HostError::Permission { step }
+    } else {
+        HostError::Netlink { step, source: nl }
     }
 }
 
@@ -159,12 +165,7 @@ pub async fn teardown_edge_policy_routes(handle: &Handle) -> Result<(), HostErro
         let existing = list_rules(handle, family).await?;
         for rule in existing {
             if is_edge_rule(&rule) {
-                tokio::time::timeout(NETLINK_TIMEOUT, handle.rule().del(rule).execute())
-                    .await
-                    .map_err(|_elapsed| HostError::NetlinkTimeout {
-                        step: Step::ReadRoutes,
-                    })?
-                    .map_err(|source| nl_err(Step::ReadRoutes, source))?;
+                del_rule_checked(handle, rule).await?;
             }
         }
     }
@@ -183,35 +184,55 @@ pub(crate) async fn configure_ext_link_addrs(
     v4: Ipv4Addr,
     v6: Option<Ipv6Addr>,
 ) -> Result<(), HostError> {
-    let ifindex = resolve_ifindex(handle, ifname).await?;
+    let ifindex = require_ifindex(handle, ifname).await?;
     let up = rtnetlink::LinkUnspec::new_with_index(ifindex).up().build();
     tokio::time::timeout(NETLINK_TIMEOUT, handle.link().set(up).execute())
         .await
         .map_err(|_elapsed| HostError::NetlinkTimeout {
             step: Step::ReadLinks,
         })?
-        .map_err(|source| nl_err(Step::ReadLinks, source))?;
-    let _ignored = tokio::time::timeout(
-        NETLINK_TIMEOUT,
-        handle
-            .address()
-            .add(ifindex, std::net::IpAddr::V4(v4), 32)
-            .replace()
-            .execute(),
-    )
-    .await;
+        .map_err(|source| classify_nl(Step::ReadLinks, source))?;
+
+    let req4 = handle.address().add(ifindex, IpAddr::V4(v4), 32).replace();
+    add_ext_address_checked(req4.execute()).await?;
+
     if let Some(addr6) = v6 {
-        let _ignored = tokio::time::timeout(
-            NETLINK_TIMEOUT,
-            handle
-                .address()
-                .add(ifindex, std::net::IpAddr::V6(addr6), 128)
-                .replace()
-                .execute(),
-        )
-        .await;
+        let mut req6 = handle.address().add(ifindex, IpAddr::V6(addr6), 128).replace();
+        // WireGuard has no neighbour discovery; `IFA_F_NODAD` avoids holding the IPv6 address tentative.
+        let message = req6.message_mut();
+        message.header.flags |= AddressHeaderFlags::Nodad;
+        message
+            .attributes
+            .push(AddressAttribute::Flags(AddressFlags::Nodad));
+        add_ext_address_checked(req6.execute()).await?;
     }
     Ok(())
+}
+
+async fn add_ext_address_checked(
+    fut: impl Future<Output = Result<(), rtnetlink::Error>>,
+) -> Result<(), HostError> {
+    let res = tokio::time::timeout(NETLINK_TIMEOUT, fut)
+        .await
+        .map_err(|_elapsed| HostError::NetlinkTimeout {
+            step: Step::ReadAddresses,
+        })?;
+    match res {
+        Ok(()) => Ok(()),
+        Err(source) => {
+            let nl = NetlinkError::new(source);
+            match nl.errno() {
+                Some(EEXIST) => Ok(()),
+                Some(EPERM) => Err(HostError::Permission {
+                    step: Step::ReadAddresses,
+                }),
+                _ => Err(HostError::Netlink {
+                    step: Step::ReadAddresses,
+                    source: nl,
+                }),
+            }
+        }
+    }
 }
 
 /// Deletes an isolated external WireGuard interface (e.g., `hpk-ext0`) if present.
@@ -220,15 +241,30 @@ pub(crate) async fn configure_ext_link_addrs(
 ///
 /// Returns [`HostError`] if deleting an existing link fails.
 pub(crate) async fn delete_link_by_name(handle: &Handle, ifname: &str) -> Result<(), HostError> {
-    let Ok(ifindex) = resolve_ifindex(handle, ifname).await else {
+    let Some(ifindex) = resolve_ifindex(handle, ifname).await? else {
         return Ok(());
     };
-    tokio::time::timeout(NETLINK_TIMEOUT, handle.link().del(ifindex).execute())
+    let res = tokio::time::timeout(NETLINK_TIMEOUT, handle.link().del(ifindex).execute())
         .await
         .map_err(|_elapsed| HostError::NetlinkTimeout {
             step: Step::ReadLinks,
-        })?
-        .map_err(|source| nl_err(Step::ReadLinks, source))
+        })?;
+    match res {
+        Ok(()) => Ok(()),
+        Err(source) => {
+            let nl = NetlinkError::new(source);
+            match nl.errno() {
+                Some(ENODEV) => Ok(()),
+                Some(EPERM) => Err(HostError::Permission {
+                    step: Step::ReadLinks,
+                }),
+                _ => Err(HostError::Netlink {
+                    step: Step::ReadLinks,
+                    source: nl,
+                }),
+            }
+        }
+    }
 }
 
 fn is_edge_rule(msg: &RuleMessage) -> bool {
@@ -255,11 +291,35 @@ async fn list_rules(handle: &Handle, family: AddressFamily) -> Result<Vec<RuleMe
         .map_err(|_elapsed| HostError::NetlinkTimeout {
             step: Step::ReadRoutes,
         })?
-        .map_err(|source| nl_err(Step::ReadRoutes, source))?
+        .map_err(|source| classify_nl(Step::ReadRoutes, source))?
     {
         out.push(rule);
     }
     Ok(out)
+}
+
+async fn del_rule_checked(handle: &Handle, rule: RuleMessage) -> Result<(), HostError> {
+    let res = tokio::time::timeout(NETLINK_TIMEOUT, handle.rule().del(rule).execute())
+        .await
+        .map_err(|_elapsed| HostError::NetlinkTimeout {
+            step: Step::ReadRoutes,
+        })?;
+    match res {
+        Ok(()) => Ok(()),
+        Err(source) => {
+            let nl = NetlinkError::new(source);
+            match nl.errno() {
+                Some(ENOENT | ESRCH) => Ok(()),
+                Some(EPERM) => Err(HostError::Permission {
+                    step: Step::ReadRoutes,
+                }),
+                _ => Err(HostError::Netlink {
+                    step: Step::ReadRoutes,
+                    source: nl,
+                }),
+            }
+        }
+    }
 }
 
 async fn reconcile_rules(
@@ -273,14 +333,8 @@ async fn reconcile_rules(
         if already {
             continue;
         }
-        for old in existing.iter().filter(|msg| {
-            msg.attributes
-                .iter()
-                .any(|a| matches!(a, RuleAttribute::Priority(p) if *p == spec.priority))
-        }) {
-            let _ignored =
-                tokio::time::timeout(NETLINK_TIMEOUT, handle.rule().del(old.clone()).execute()).await;
-        }
+        // Install the replacement rule before deleting stale entries at the same priority so lookup
+        // never transiently drops through during updates.
         let msg = build_rule_message(family, spec);
         let res = if family == AddressFamily::Inet {
             let mut r = handle.rule().add().v4();
@@ -291,10 +345,35 @@ async fn reconcile_rules(
             *r.message_mut() = msg;
             tokio::time::timeout(NETLINK_TIMEOUT, r.execute()).await
         };
-        res.map_err(|_elapsed| HostError::NetlinkTimeout {
+        let add_res = res.map_err(|_elapsed| HostError::NetlinkTimeout {
             step: Step::ReadRoutes,
-        })?
-        .map_err(|source| nl_err(Step::ReadRoutes, source))?;
+        })?;
+        if let Err(source) = add_res {
+            let nl = NetlinkError::new(source);
+            match nl.errno() {
+                Some(EEXIST) => {}
+                Some(EPERM) => {
+                    return Err(HostError::Permission {
+                        step: Step::ReadRoutes,
+                    });
+                }
+                _ => {
+                    return Err(HostError::Netlink {
+                        step: Step::ReadRoutes,
+                        source: nl,
+                    });
+                }
+            }
+        }
+
+        for old in existing.iter().filter(|msg| {
+            msg.attributes
+                .iter()
+                .any(|a| matches!(a, RuleAttribute::Priority(p) if *p == spec.priority))
+                && !rule_matches(msg, spec)
+        }) {
+            del_rule_checked(handle, old.clone()).await?;
+        }
     }
     Ok(())
 }
@@ -341,10 +420,11 @@ fn rule_matches(msg: &RuleMessage, spec: &PolicyRuleSpec) -> bool {
             .attributes
             .iter()
             .any(|a| matches!(a, RuleAttribute::SuppressPrefixLen(got) if *got == want)),
+        // Linux `fib_nl_fill_rule` always emits `FRA_SUPPRESS_PREFIXLEN = -1` (`u32::MAX`) when unset.
         None => !msg
             .attributes
             .iter()
-            .any(|a| matches!(a, RuleAttribute::SuppressPrefixLen(_))),
+            .any(|a| matches!(a, RuleAttribute::SuppressPrefixLen(got) if *got != u32::MAX)),
     };
     prio_ok && table_ok && iif_ok && mark_ok && suppress_ok
 }
@@ -372,65 +452,273 @@ fn build_rule_message(family: AddressFamily, spec: &PolicyRuleSpec) -> RuleMessa
     msg
 }
 
-async fn resolve_ifindex(handle: &Handle, name: &str) -> Result<u32, HostError> {
+async fn resolve_ifindex(handle: &Handle, name: &str) -> Result<Option<u32>, HostError> {
     let mut links = handle.link().get().match_name(name.to_owned()).execute();
-    let link = tokio::time::timeout(NETLINK_TIMEOUT, links.try_next())
+    let res = tokio::time::timeout(NETLINK_TIMEOUT, links.try_next())
         .await
         .map_err(|_elapsed| HostError::NetlinkTimeout {
             step: Step::ReadLinks,
-        })?
-        .map_err(|source| nl_err(Step::ReadLinks, source))?;
-    link.map(|l| l.header.index).ok_or(HostError::NetlinkTimeout {
+        })?;
+    match res {
+        Ok(Some(link)) => Ok(Some(link.header.index)),
+        Ok(None) => Ok(None),
+        Err(source) => {
+            let nl = NetlinkError::new(source);
+            match nl.errno() {
+                Some(ENODEV) => Ok(None),
+                Some(EPERM) => Err(HostError::Permission {
+                    step: Step::ReadLinks,
+                }),
+                _ => Err(HostError::Netlink {
+                    step: Step::ReadLinks,
+                    source: nl,
+                }),
+            }
+        }
+    }
+}
+
+async fn require_ifindex(handle: &Handle, name: &str) -> Result<u32, HostError> {
+    if let Some(ifindex) = resolve_ifindex(handle, name).await? {
+        return Ok(ifindex);
+    }
+    if name == DeviceId::Mesh.interface() {
+        return Err(HostError::LinkMissing {
+            device: DeviceId::Mesh,
+        });
+    }
+    if name == DeviceId::Gateway.interface() {
+        return Err(HostError::LinkMissing {
+            device: DeviceId::Gateway,
+        });
+    }
+    Err(HostError::Netlink {
         step: Step::ReadLinks,
+        source: NetlinkError::from_errno(ENODEV),
     })
+}
+
+/// Desired default route shape in `table 87` for one address family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesiredDefault {
+    /// `unreachable default` (`RTN_UNREACHABLE`).
+    Unreachable,
+    /// `default dev <ifindex> mtu <mtu> advmss <advmss>` (`RTN_UNICAST`).
+    Dev { ifindex: u32, mtu: u32, advmss: u32 },
+}
+
+fn is_table_87_ours(route: &RouteMessage) -> bool {
+    let in_table_87 = u32::from(route.header.table) == EDGE_ROUTE_TABLE
+        || route
+            .attributes
+            .iter()
+            .any(|a| matches!(a, RouteAttribute::Table(EDGE_ROUTE_TABLE)));
+    in_table_87 && route.header.protocol == RouteProtocol::from(ROUTE_PROTOCOL)
+}
+
+fn is_default_priority_slot(route: &RouteMessage, family: AddressFamily) -> bool {
+    if route.header.destination_prefix_length != 0 {
+        return false;
+    }
+    let dst_ok = route.attributes.iter().all(|attr| match attr {
+        RouteAttribute::Destination(addr) => ip_of(addr).is_some_and(|ip| ip.is_unspecified()),
+        _ => true,
+    });
+    if !dst_ok {
+        return false;
+    }
+    let prio = route.attributes.iter().find_map(|attr| match attr {
+        RouteAttribute::Priority(p) => Some(*p),
+        _ => None,
+    });
+    match family {
+        AddressFamily::Inet => prio.is_none_or(|p| p == 0),
+        _ => prio.is_none_or(|p| p == 0 || p == IPV6_DEFAULT_ROUTE_METRIC),
+    }
+}
+
+fn route_matches_desired(route: &RouteMessage, family: AddressFamily, desired: DesiredDefault) -> bool {
+    if !is_table_87_ours(route) || !is_default_priority_slot(route, family) {
+        return false;
+    }
+    match desired {
+        DesiredDefault::Unreachable => route.header.kind == RouteType::Unreachable,
+        DesiredDefault::Dev { ifindex, mtu, advmss } => {
+            if route.header.kind != RouteType::Unicast {
+                return false;
+            }
+            let oif_ok = route
+                .attributes
+                .iter()
+                .any(|a| matches!(a, RouteAttribute::Oif(idx) if *idx == ifindex));
+            let metrics_ok = route.attributes.iter().any(|a| match a {
+                RouteAttribute::Metrics(metrics) => {
+                    metrics.contains(&RouteMetric::Mtu(mtu)) && metrics.contains(&RouteMetric::Advmss(advmss))
+                }
+                _ => false,
+            });
+            oif_ok && metrics_ok
+        }
+    }
+}
+
+fn routes_match_desired(
+    existing: &[RouteMessage],
+    family: AddressFamily,
+    desired: Option<DesiredDefault>,
+) -> bool {
+    match desired {
+        None => existing.is_empty(),
+        Some(want) => {
+            let [only] = existing else {
+                return false;
+            };
+            route_matches_desired(only, family, want)
+        }
+    }
+}
+
+fn route_dst_net(route: &RouteMessage) -> IpNet {
+    for attr in &route.attributes {
+        if let RouteAttribute::Destination(addr) = attr
+            && let Some(ip) = ip_of(addr)
+            && let Ok(net) = IpNet::new(ip, route.header.destination_prefix_length)
+        {
+            return net;
+        }
+    }
+    match route.header.address_family {
+        AddressFamily::Inet => IpNet::DEFAULT_V4,
+        _ => IpNet::DEFAULT_V6,
+    }
+}
+
+async fn list_table_87_routes(
+    handle: &Handle,
+    family: AddressFamily,
+) -> Result<Vec<RouteMessage>, HostError> {
+    let mut filter = RouteMessage::default();
+    filter.header.address_family = family;
+    let mut stream = handle.route().get(filter).execute();
+    let mut out = Vec::new();
+    while let Some(route) = tokio::time::timeout(NETLINK_TIMEOUT, stream.try_next())
+        .await
+        .map_err(|_elapsed| HostError::NetlinkTimeout {
+            step: Step::ReadRoutes,
+        })?
+        .map_err(|source| classify_nl(Step::ReadRoutes, source))?
+    {
+        if is_table_87_ours(&route) {
+            out.push(route);
+        }
+    }
+    Ok(out)
+}
+
+async fn del_route_checked(handle: &Handle, route: RouteMessage) -> Result<(), HostError> {
+    let step = Step::DeleteRoute(route_dst_net(&route));
+    let res = tokio::time::timeout(NETLINK_TIMEOUT, handle.route().del(route).execute())
+        .await
+        .map_err(|_elapsed| HostError::NetlinkTimeout { step })?;
+    match res {
+        Ok(()) => Ok(()),
+        Err(source) => {
+            let nl = NetlinkError::new(source);
+            match nl.errno() {
+                Some(ENOENT | ESRCH) => Ok(()),
+                Some(EPERM) => Err(HostError::Permission { step }),
+                _ => Err(HostError::Netlink { step, source: nl }),
+            }
+        }
+    }
 }
 
 async fn clear_table_87(handle: &Handle) -> Result<(), HostError> {
     for family in [AddressFamily::Inet, AddressFamily::Inet6] {
-        let mut filter = RouteMessage::default();
-        filter.header.address_family = family;
-        let mut stream = handle.route().get(filter).execute();
-        let mut to_del = Vec::new();
-        while let Some(route) = tokio::time::timeout(NETLINK_TIMEOUT, stream.try_next())
-            .await
-            .map_err(|_elapsed| HostError::NetlinkTimeout {
-                step: Step::ReadRoutes,
-            })?
-            .map_err(|source| nl_err(Step::ReadRoutes, source))?
-        {
-            let in_table_87 = u32::from(route.header.table) == EDGE_ROUTE_TABLE
-                || route
-                    .attributes
-                    .iter()
-                    .any(|a| matches!(a, RouteAttribute::Table(t) if *t == EDGE_ROUTE_TABLE));
-            if in_table_87 && route.header.protocol == RouteProtocol::Other(ROUTE_PROTOCOL) {
-                to_del.push(route);
-            }
-        }
-        for route in to_del {
-            let _ignored = tokio::time::timeout(NETLINK_TIMEOUT, handle.route().del(route).execute()).await;
+        let existing = list_table_87_routes(handle, family).await?;
+        for route in existing {
+            del_route_checked(handle, route).await?;
         }
     }
     Ok(())
 }
 
-async fn reconcile_table_87(handle: &Handle, target: &EdgeRouteTarget) -> Result<(), HostError> {
-    clear_table_87(handle).await?;
-    match target {
-        EdgeRouteTarget::FailOpenMain => Ok(()),
-        EdgeRouteTarget::FailClosedUnreachable => {
-            add_unreachable_default(handle, AddressFamily::Inet).await?;
-            add_unreachable_default(handle, AddressFamily::Inet6).await
-        }
-        EdgeRouteTarget::Interface { iface, tunnel_ipv6 } => {
-            let ifindex = resolve_ifindex(handle, iface).await?;
+async fn reconcile_family_87(
+    handle: &Handle,
+    family: AddressFamily,
+    existing: Vec<RouteMessage>,
+    desired: DesiredDefault,
+) -> Result<(), HostError> {
+    if routes_match_desired(&existing, family, Some(desired)) {
+        return Ok(());
+    }
+    // Atomically replace (`NLM_F_CREATE | NLM_F_REPLACE`) the default route slot in `table 87` first so
+    // the table is never transiently empty (`FailOpenMain`) during reconciles or on netlink errors.
+    match (family, desired) {
+        (_, DesiredDefault::Unreachable) => add_unreachable_default(handle, family).await?,
+        (AddressFamily::Inet, DesiredDefault::Dev { ifindex, .. }) => {
             add_dev_default_v4(handle, ifindex).await?;
-            if *tunnel_ipv6 {
-                add_dev_default_v6(handle, ifindex).await?;
-            } else {
-                add_unreachable_default(handle, AddressFamily::Inet6).await?;
+        }
+        (_, DesiredDefault::Dev { ifindex, .. }) => {
+            add_dev_default_v6(handle, ifindex).await?;
+        }
+    }
+    // Remove only stale `proto 87` entries outside the default-priority slot that `NLM_F_REPLACE`
+    // overwrote in place.
+    for stale in existing
+        .into_iter()
+        .filter(|r| !is_default_priority_slot(r, family))
+    {
+        del_route_checked(handle, stale).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_table_87(handle: &Handle, target: &EdgeRouteTarget) -> Result<(), HostError> {
+    let v4_existing = list_table_87_routes(handle, AddressFamily::Inet).await?;
+    let v6_existing = list_table_87_routes(handle, AddressFamily::Inet6).await?;
+    match target {
+        EdgeRouteTarget::FailOpenMain => {
+            for route in v4_existing.into_iter().chain(v6_existing) {
+                del_route_checked(handle, route).await?;
             }
             Ok(())
+        }
+        EdgeRouteTarget::FailClosedUnreachable => {
+            reconcile_family_87(
+                handle,
+                AddressFamily::Inet,
+                v4_existing,
+                DesiredDefault::Unreachable,
+            )
+            .await?;
+            reconcile_family_87(
+                handle,
+                AddressFamily::Inet6,
+                v6_existing,
+                DesiredDefault::Unreachable,
+            )
+            .await
+        }
+        EdgeRouteTarget::Interface { iface, tunnel_ipv6 } => {
+            // Resolve before mutating routes so a missing interface never clears `table 87`.
+            let ifindex = require_ifindex(handle, iface).await?;
+            let desired_v4 = DesiredDefault::Dev {
+                ifindex,
+                mtu: EDGE_EXIT_MTU,
+                advmss: EDGE_EXIT_ADVMSS_V4,
+            };
+            let desired_v6 = if *tunnel_ipv6 {
+                DesiredDefault::Dev {
+                    ifindex,
+                    mtu: EDGE_EXIT_MTU,
+                    advmss: EDGE_EXIT_ADVMSS_V6,
+                }
+            } else {
+                DesiredDefault::Unreachable
+            };
+            reconcile_family_87(handle, AddressFamily::Inet, v4_existing, desired_v4).await?;
+            reconcile_family_87(handle, AddressFamily::Inet6, v6_existing, desired_v6).await
         }
     }
 }
@@ -440,7 +728,7 @@ async fn add_dev_default_v4(handle: &Handle, ifindex: u32) -> Result<(), HostErr
         .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
         .output_interface(ifindex)
         .table_id(EDGE_ROUTE_TABLE)
-        .protocol(RouteProtocol::Other(ROUTE_PROTOCOL))
+        .protocol(RouteProtocol::from(ROUTE_PROTOCOL))
         .scope(RouteScope::Link)
         .build();
     msg.attributes.push(RouteAttribute::Metrics(vec![
@@ -450,9 +738,9 @@ async fn add_dev_default_v4(handle: &Handle, ifindex: u32) -> Result<(), HostErr
     tokio::time::timeout(NETLINK_TIMEOUT, handle.route().add(msg).replace().execute())
         .await
         .map_err(|_elapsed| HostError::NetlinkTimeout {
-            step: Step::AddRoute(hopak_core::IpNet::DEFAULT_V4),
+            step: Step::ReplaceRoute(IpNet::DEFAULT_V4),
         })?
-        .map_err(|source| nl_err(Step::AddRoute(hopak_core::IpNet::DEFAULT_V4), source))
+        .map_err(|source| classify_nl(Step::ReplaceRoute(IpNet::DEFAULT_V4), source))
 }
 
 async fn add_dev_default_v6(handle: &Handle, ifindex: u32) -> Result<(), HostError> {
@@ -460,7 +748,7 @@ async fn add_dev_default_v6(handle: &Handle, ifindex: u32) -> Result<(), HostErr
         .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
         .output_interface(ifindex)
         .table_id(EDGE_ROUTE_TABLE)
-        .protocol(RouteProtocol::Other(ROUTE_PROTOCOL))
+        .protocol(RouteProtocol::from(ROUTE_PROTOCOL))
         .scope(RouteScope::Universe)
         .build();
     msg.attributes.push(RouteAttribute::Metrics(vec![
@@ -470,22 +758,22 @@ async fn add_dev_default_v6(handle: &Handle, ifindex: u32) -> Result<(), HostErr
     tokio::time::timeout(NETLINK_TIMEOUT, handle.route().add(msg).replace().execute())
         .await
         .map_err(|_elapsed| HostError::NetlinkTimeout {
-            step: Step::AddRoute(hopak_core::IpNet::DEFAULT_V6),
+            step: Step::ReplaceRoute(IpNet::DEFAULT_V6),
         })?
-        .map_err(|source| nl_err(Step::AddRoute(hopak_core::IpNet::DEFAULT_V6), source))
+        .map_err(|source| classify_nl(Step::ReplaceRoute(IpNet::DEFAULT_V6), source))
 }
 
 async fn add_unreachable_default(handle: &Handle, family: AddressFamily) -> Result<(), HostError> {
     let dst_net = match family {
-        AddressFamily::Inet => hopak_core::IpNet::DEFAULT_V4,
-        _ => hopak_core::IpNet::DEFAULT_V6,
+        AddressFamily::Inet => IpNet::DEFAULT_V4,
+        _ => IpNet::DEFAULT_V6,
     };
     let mut msg = RouteMessage::default();
     msg.header = RouteHeader {
         address_family: family,
         destination_prefix_length: 0,
         table: u8::try_from(EDGE_ROUTE_TABLE).unwrap_or(0),
-        protocol: RouteProtocol::Other(ROUTE_PROTOCOL),
+        protocol: RouteProtocol::from(ROUTE_PROTOCOL),
         scope: RouteScope::Universe,
         kind: RouteType::Unreachable,
         ..Default::default()
@@ -498,9 +786,9 @@ async fn add_unreachable_default(handle: &Handle, family: AddressFamily) -> Resu
     tokio::time::timeout(NETLINK_TIMEOUT, handle.route().add(msg).replace().execute())
         .await
         .map_err(|_elapsed| HostError::NetlinkTimeout {
-            step: Step::AddRoute(dst_net),
+            step: Step::ReplaceRoute(dst_net),
         })?
-        .map_err(|source| nl_err(Step::AddRoute(dst_net), source))
+        .map_err(|source| classify_nl(Step::ReplaceRoute(dst_net), source))
 }
 
 #[cfg(test)]
@@ -521,12 +809,107 @@ mod tests {
     fn rule_message_roundtrip_matches_spec() {
         let lan = IfName::new("eth1").unwrap();
         for spec in desired_policy_rules(lan) {
-            let msg = build_rule_message(AddressFamily::Inet, &spec);
+            let mut msg = build_rule_message(AddressFamily::Inet, &spec);
             assert!(
                 rule_matches(&msg, &spec),
                 "spec did not match built message: {spec:?}"
             );
             assert!(is_edge_rule(&msg));
+            if spec.suppress_prefixlen.is_none() {
+                // Kernel dumps include `FRA_SUPPRESS_PREFIXLEN = -1` (`u32::MAX`) on rules without
+                // `suppress_prefixlength`; reconcile must still treat them as matching.
+                msg.attributes.push(RuleAttribute::SuppressPrefixLen(u32::MAX));
+                assert!(
+                    rule_matches(&msg, &spec),
+                    "kernel-dumped FRA_SUPPRESS_PREFIXLEN=-1 broke match: {spec:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn table_87_route_matching_detects_idempotent_states_and_stale_entries() {
+        let mut v4_dev = RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
+            .output_interface(7)
+            .table_id(EDGE_ROUTE_TABLE)
+            .protocol(RouteProtocol::from(ROUTE_PROTOCOL))
+            .scope(RouteScope::Link)
+            .build();
+        // Kernel dumps omit `RTA_DST` on `/0` routes; simulate that exact layout.
+        v4_dev
+            .attributes
+            .retain(|a| !matches!(a, RouteAttribute::Destination(_)));
+        v4_dev.attributes.push(RouteAttribute::Metrics(vec![
+            RouteMetric::Mtu(EDGE_EXIT_MTU),
+            RouteMetric::Advmss(EDGE_EXIT_ADVMSS_V4),
+        ]));
+
+        let want_v4 = DesiredDefault::Dev {
+            ifindex: 7,
+            mtu: EDGE_EXIT_MTU,
+            advmss: EDGE_EXIT_ADVMSS_V4,
+        };
+        assert!(routes_match_desired(
+            std::slice::from_ref(&v4_dev),
+            AddressFamily::Inet,
+            Some(want_v4),
+        ));
+        // Different egress interface or FailOpenMain does not match.
+        assert!(!routes_match_desired(
+            std::slice::from_ref(&v4_dev),
+            AddressFamily::Inet,
+            Some(DesiredDefault::Dev {
+                ifindex: 8,
+                mtu: EDGE_EXIT_MTU,
+                advmss: EDGE_EXIT_ADVMSS_V4,
+            }),
+        ));
+        assert!(!routes_match_desired(
+            std::slice::from_ref(&v4_dev),
+            AddressFamily::Inet,
+            None,
+        ));
+        assert!(routes_match_desired(&[], AddressFamily::Inet, None));
+
+        // Linux IPv6 unreachable default carries kernel-assigned `Oif(1)` and `Priority(1024)`.
+        let mut v6_unreach = RouteMessage::default();
+        v6_unreach.header = RouteHeader {
+            address_family: AddressFamily::Inet6,
+            destination_prefix_length: 0,
+            table: u8::try_from(EDGE_ROUTE_TABLE).unwrap(),
+            protocol: RouteProtocol::from(ROUTE_PROTOCOL),
+            scope: RouteScope::Universe,
+            kind: RouteType::Unreachable,
+            ..Default::default()
+        };
+        v6_unreach
+            .attributes
+            .push(RouteAttribute::Table(EDGE_ROUTE_TABLE));
+        v6_unreach.attributes.push(RouteAttribute::Oif(1));
+        v6_unreach
+            .attributes
+            .push(RouteAttribute::Priority(IPV6_DEFAULT_ROUTE_METRIC));
+        assert!(routes_match_desired(
+            std::slice::from_ref(&v6_unreach),
+            AddressFamily::Inet6,
+            Some(DesiredDefault::Unreachable),
+        ));
+
+        // A stale non-default `/32` route in table 87 prevents an idempotent skip and is flagged outside
+        // the default-priority slot so post-replace cleanup deletes it without touching `0.0.0.0/0`.
+        let mut stale_host = v4_dev.clone();
+        stale_host.header.destination_prefix_length = 32;
+        stale_host
+            .attributes
+            .push(RouteAttribute::Destination(RouteAddress::Inet(Ipv4Addr::new(
+                198, 51, 100, 1,
+            ))));
+        assert!(!is_default_priority_slot(&stale_host, AddressFamily::Inet));
+        assert!(!routes_match_desired(
+            &[v4_dev, stale_host],
+            AddressFamily::Inet,
+            Some(want_v4),
+        ));
     }
 }

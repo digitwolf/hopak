@@ -173,9 +173,9 @@ pub use outcome::{
     Alarm, Applied, CrlChange, CrlOutcome, DroppedRecord, FreshnessChange, FreshnessOutcome, KeyHolder,
     RecordChange, RecordDrop, RecordOutcome, RosterChange, RosterOutcome, RosterStep,
 };
-pub use seal::{Passphrase, SealParams, Unsealed};
-pub use sig::{Signature, check_signature_key};
-pub use signed::{IdentitySigned, Signed, Verified};
+pub use seal::{KdfMode, Passphrase, SealParams, SealPurpose, SealV2Context, Unsealed, V2HeaderInfo};
+pub use sig::{PQ_SIGNING_INPUT_LEN, Signature, check_signature_key, normalize_p256_low_s};
+pub use signed::{AuthoritySignable, IdentitySigned, SignTranscript, Signed, Verified};
 pub use state::{
     Batch, BatchReport, Confirmation, Enrolment, Freshness, FreshnessVerdict, MAX_BRIDGES, MAX_CONTENDERS,
     MAX_FRESHNESS_FUTURE_SKEW_SECS, PeerDrop, PeerStanding, SpokeStanding, TrustState,

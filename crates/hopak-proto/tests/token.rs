@@ -48,6 +48,7 @@ fn sample() -> wire::Token {
         invite_seed: SEED.to_vec(),
         not_after: 1_800_000_900,
         dial_out: false,
+        authority_pub_sha384: Vec::new(),
     }
 }
 
@@ -161,13 +162,36 @@ fn a_text_is_accepted_at_1371_characters_and_refused_one_past_it() {
 
 #[test]
 fn a_text_without_the_version_prefix_is_no_token() {
-    for text in ["", "OAM", "hpk1", "hpk2.OAM", "HPK1.OAM", " hpk1.OAM", "hpk1:OAM"] {
+    for text in ["", "OAM", "hpk1", "hpk3.OAM", "HPK1.OAM", " hpk1.OAM", "hpk1:OAM"] {
         assert_eq!(decoded(text), Err(TokenError::Prefix), "{text:?}");
     }
     assert_eq!(
         TokenError::Prefix.to_string(),
-        "join token does not start with \"hpk1.\""
+        "join token does not start with \"hpk1.\" or \"hpk2.\""
     );
+    // An `hpk2.` prefix over a v1 message (no `authority_pub_sha384`) is rejected as malformed.
+    assert_eq!(decoded("hpk2.OAM"), Err(TokenError::Malformed));
+}
+
+#[test]
+fn an_hpk2_token_carries_the_sha384_commitment_and_round_trips() -> TestResult {
+    let mut v2 = sample();
+    v2.authority_pub.clear();
+    v2.authority_pub_sha384 = vec![0x5C; 48];
+    let text = token::encode(&v2)?;
+    assert!(text.expose_str().starts_with(token::PREFIX_V2));
+    assert!(
+        (350..=440).contains(&text.expose_str().len()),
+        "{}",
+        text.expose_str().len()
+    );
+    assert_eq!(decoded(text.expose_str())?, v2.encode_to_vec());
+
+    // Setting both `authority_pub` and `authority_pub_sha384` is refused.
+    let mut both = sample();
+    both.authority_pub_sha384 = vec![0x5C; 48];
+    assert_eq!(token::encode(&both).unwrap_err(), TokenError::Malformed);
+    Ok(())
 }
 
 #[test]
@@ -378,10 +402,17 @@ proptest! {
     #[test]
     fn any_text_is_a_token_or_an_error(text in common::text(80)) {
         match token::decode(&text) {
-            Ok(token) => prop_assert!(text.starts_with(PREFIX) && token.encoded_len() <= MAX_TOKEN_LEN),
-            Err(TokenError::Prefix) => prop_assert!(!text.starts_with(PREFIX)),
+            Ok(token) => prop_assert!(
+                (text.starts_with(PREFIX) || text.starts_with(token::PREFIX_V2))
+                    && token.encoded_len() <= MAX_TOKEN_LEN
+            ),
+            Err(TokenError::Prefix) => {
+                prop_assert!(!text.starts_with(PREFIX) && !text.starts_with(token::PREFIX_V2));
+            }
             Err(TokenError::Symbol { index }) => prop_assert!((PREFIX.len()..text.len()).contains(&index)),
-            Err(TokenError::Encoding | TokenError::Malformed) => prop_assert!(text.starts_with(PREFIX)),
+            Err(TokenError::Encoding | TokenError::Malformed) => {
+                prop_assert!(text.starts_with(PREFIX) || text.starts_with(token::PREFIX_V2));
+            }
             Err(other) => prop_assert!(false, "{other:?}"),
         }
     }

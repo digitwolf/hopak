@@ -1,0 +1,27 @@
+[package]
+name = "hopak-keystore"
+description = "Hardware-backed (TPM 2.0), Shamir-split, and hpkseal v2 authority keystore for Hopak"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+ed25519-dalek.workspace = true
+hopak-proto.workspace = true
+hopak-trust.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tss-esapi.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -65,6 +65,7 @@ fn sample_join_token(seed_byte: u8, not_after: u64) -> String {
         invite_seed: vec![seed_byte; 32],
         not_after,
         dial_out: false,
+        authority_pub_sha384: Vec::new(),
     };
     token::encode(&wire_token)
         .expect("encode join token")

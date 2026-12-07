@@ -140,7 +140,7 @@ fn verify_collected(
     collected: Vec<(&'static str, wire::Signed)>,
 ) -> (Vec<LogEntry>, usize) {
     let mut trusted_keys: BTreeSet<SigPublicKey> = BTreeSet::new();
-    trusted_keys.insert(anchor);
+    trusted_keys.insert(anchor.clone());
 
     let mut remaining: Vec<(&'static str, Signed<Roster>)> = Vec::with_capacity(collected.len());
     let mut unverified = 0_usize;
@@ -159,8 +159,8 @@ fn verify_collected(
         for (source, signed) in remaining {
             let key = trusted_keys
                 .iter()
-                .copied()
-                .find(|candidate| candidate.key_id() == signed.key_id());
+                .find(|candidate| candidate.key_id() == signed.key_id())
+                .cloned();
             let Some(signer_key) = key else {
                 next_remaining.push((source, signed));
                 continue;
@@ -189,12 +189,12 @@ fn verify_collected(
             freshness: Vec::new(),
             crls: Vec::new(),
         };
-        let (state, report) = TrustState::restore(mesh, trust_anchor, batch);
+        let (state, report) = TrustState::restore(mesh, trust_anchor.clone(), batch);
 
         let mut discovered_new_key = false;
         for roster in state.rosters_since(Serial::from(0)) {
-            for &authority in roster.object().authorities() {
-                if trusted_keys.insert(authority) {
+            for authority in roster.object().authorities() {
+                if trusted_keys.insert(authority.clone()) {
                     discovered_new_key = true;
                 }
             }
@@ -450,10 +450,10 @@ mod tests {
         let endpoint = Endpoint::from_str("hub.example.net:51820").unwrap();
         let mut msg = crate::roster::init_roster(
             mesh,
-            signer.public_key(),
+            &signer.public_key(),
             mesh4,
             "hub",
-            member_id.public_key(),
+            &member_id.public_key(),
             &endpoint,
             WallTime::from(1_800_000_000 + serial),
         );

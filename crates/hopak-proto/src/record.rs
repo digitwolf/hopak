@@ -413,7 +413,7 @@ impl Redemption {
     /// The signature public key the newcomer generated as its identity.
     #[inline]
     pub fn identity_key(&self) -> SigPublicKey {
-        self.identity_key
+        self.identity_key.clone()
     }
 
     /// When the newcomer signed the redemption, by its own clock.

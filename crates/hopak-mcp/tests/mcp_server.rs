@@ -21,7 +21,8 @@ use hopak_mcp::backend::{
 };
 use hopak_mcp::error::McpError;
 use hopak_mcp::http::{
-    HttpMcpState, MCP_SESSION_HEADER, build_http_router, serve_http_listener, validate_loopback,
+    HttpMcpState, MAX_HTTP_SESSIONS, MCP_SESSION_HEADER, build_http_router, serve_http_listener,
+    validate_loopback,
 };
 use hopak_mcp::protocol::{
     ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, MAX_MCP_MESSAGE_BYTES,
@@ -849,12 +850,18 @@ async fn opt_in_authority_unlock_enforces_rate_limiting_and_unseals() {
             shared_vault_scope: None,
         },
     );
+    let unlock_good = json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "name": "hopak_authority_unlock",
+            "arguments": { "passphrase": "correct-horse-battery-staple" }
+        }
+    })
+    .to_string();
     let ok = fresh
-        .handle_raw(
-            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"hopak_authority_unlock","arguments":{"passphrase":"correct-horse-battery-staple"}}}"#,
-            &session,
-            "actor-good",
-        )
+        .handle_raw(&unlock_good, &session, "actor-good")
         .await
         .unwrap();
     assert!(ok.result.unwrap().get("isError").is_none());
@@ -941,14 +948,17 @@ async fn resources_prompts_and_protocol_error_codes() {
         .unwrap();
     assert_eq!(plist.result.unwrap()["prompts"].as_array().unwrap().len(), 4);
 
-    let pget = server
-        .handle_raw(
-            r#"{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"safe-policy-change","arguments":{"goal":"allow phone to nas:443"}}}"#,
-            &s,
-            "test",
-        )
-        .await
-        .unwrap();
+    let pget_req = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "prompts/get",
+        "params": {
+            "name": "safe-policy-change",
+            "arguments": { "goal": "allow phone to nas:443" }
+        }
+    })
+    .to_string();
+    let pget = server.handle_raw(&pget_req, &s, "test").await.unwrap();
     let msg = pget.result.unwrap()["messages"][0]["content"]["text"]
         .as_str()
         .unwrap()
@@ -1001,7 +1011,8 @@ async fn stdio_transport_handles_requests_notifications_oversized_lines_and_vaul
     // 1. Initialize + notification (notification must produce NO response).
     client_in
         .write_all(
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n\
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\
+              \"params\":{\"protocolVersion\":\"2024-11-05\"}}\n\
               {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
         )
         .await
@@ -1024,7 +1035,8 @@ async fn stdio_transport_handles_requests_notifications_oversized_lines_and_vaul
     // 3. Subsequent valid tool call still works cleanly.
     client_in
         .write_all(
-            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hopak_status\",\"arguments\":{}}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\
+              \"params\":{\"name\":\"hopak_status\",\"arguments\":{}}}\n",
         )
         .await
         .unwrap();
@@ -1245,7 +1257,11 @@ async fn live_loopback_http_listener_roundtrip_and_graceful_shutdown() {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let body = r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
     let req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).await.unwrap();
@@ -1314,7 +1330,10 @@ async fn full_tool_catalog_dispatch_and_input_validation() {
             "hopak_invite_confirm",
             json!({ "name": "box2", "fingerprint": "ABCD-EFGH-1234-5678" }),
         ),
-        ("hopak_node_set", json!({ "name": "box2", "add_tags": ["prod"] })),
+        (
+            "hopak_node_set",
+            json!({ "name": "box2", "add_tags": ["prod"], "allow_exits": ["exit1"] }),
+        ),
         ("hopak_revoke", json!({ "names": ["box2"] })),
         ("hopak_edge_status", json!({})),
         (
@@ -1400,4 +1419,240 @@ async fn invalid_tool_arguments_and_bounds_return_tool_errors() {
             "tool {tool} should fail: {res}"
         );
     }
+}
+
+#[tokio::test]
+async fn http_eviction_locks_vault_and_blocks_host_and_multi_origin_rebinding() {
+    let backend = Arc::new(MockBackend::new());
+    let server = Arc::new(McpServer::new(
+        Arc::clone(&backend),
+        McpConfig {
+            permissions: PermissionSet::FULL,
+            allow_passphrase_tool: true,
+            shared_vault_scope: None,
+        },
+    ));
+    let token = "mcp-secret-token";
+    let state = Arc::new(HttpMcpState::new(
+        Arc::clone(&server),
+        Some(Zeroizing::new(token.to_owned())),
+    ));
+    let app = build_http_router(state);
+
+    // 1. Non-loopback Host header on /health and /mcp must be rejected with 403.
+    let bad_host_health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("host", "attacker.example:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_host_health.status(), StatusCode::FORBIDDEN);
+
+    // 2. Duplicate Origin header smuggling (loopback first, attacker second) must be rejected.
+    let smuggled_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("origin", "http://127.0.0.1:8765")
+                .header("origin", "http://attacker.example")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(smuggled_origin.status(), StatusCode::FORBIDDEN);
+
+    // 3. Allocate a session, unlock its authority vault, then allocate MAX_HTTP_SESSIONS more
+    //    sessions to evict the oldest session and verify its vault scope was automatically locked.
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26" }
+    })
+    .to_string();
+    let first_resp = app
+        .clone()
+        .oneshot(mcp_post(token, None, init_body.clone()))
+        .await
+        .unwrap();
+    let first_sid = first_resp
+        .headers()
+        .get(MCP_SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let unlock_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "hopak_authority_unlock",
+            "arguments": { "passphrase": TEST_PASSPHRASE }
+        }
+    })
+    .to_string();
+    let _unlocked = app
+        .clone()
+        .oneshot(mcp_post(token, Some(&first_sid), unlock_body))
+        .await
+        .unwrap();
+    assert!(backend.is_unlocked(&VaultScope::Mcp(first_sid.clone())));
+
+    for _ in 0..MAX_HTTP_SESSIONS {
+        let resp = app
+            .clone()
+            .oneshot(mcp_post(token, None, init_body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert!(
+        !backend.is_unlocked(&VaultScope::Mcp(first_sid)),
+        "evicted HTTP MCP session must lock its AuthorityVault scope"
+    );
+}
+
+#[tokio::test]
+async fn http_stateless_isolates_vault_and_session_churn_shares_rate_limiter() {
+    let backend = Arc::new(MockBackend::new());
+    let server = Arc::new(McpServer::new(
+        Arc::clone(&backend),
+        McpConfig {
+            permissions: PermissionSet::FULL,
+            allow_passphrase_tool: true,
+            shared_vault_scope: None,
+        },
+    ));
+    let token = "mcp-secret-token";
+    let state = Arc::new(HttpMcpState::new(
+        Arc::clone(&server),
+        Some(Zeroizing::new(token.to_owned())),
+    ));
+    let app = build_http_router(state);
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26" }
+    })
+    .to_string();
+
+    // Stateless POST /mcp calls leave zero unlocked scopes behind, and churning session IDs
+    // cannot bypass VaultUnlockRateLimiter backoff on failed passphrase attempts.
+    let stateless_unlock = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "hopak_authority_unlock",
+            "arguments": { "passphrase": TEST_PASSPHRASE }
+        }
+    })
+    .to_string();
+    let stateless_resp = app
+        .clone()
+        .oneshot(mcp_post(token, None, stateless_unlock))
+        .await
+        .unwrap();
+    assert_eq!(stateless_resp.status(), StatusCode::OK);
+    assert!(
+        backend.state.lock().unwrap().unlocked_scopes.is_empty(),
+        "stateless HTTP MCP request must lock its unique ephemeral scope before returning"
+    );
+
+    let wrong_unlock = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "hopak_authority_unlock",
+            "arguments": { "passphrase": "wrong-passphrase" }
+        }
+    })
+    .to_string();
+    let s_a = app
+        .clone()
+        .oneshot(mcp_post(token, None, init_body.clone()))
+        .await
+        .unwrap()
+        .headers()
+        .get(MCP_SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _fail_a = app
+        .clone()
+        .oneshot(mcp_post(token, Some(&s_a), wrong_unlock.clone()))
+        .await
+        .unwrap();
+    // Minting a brand-new session ID s_b must still hit the shared HTTP rate-limit backoff.
+    let s_b = app
+        .clone()
+        .oneshot(mcp_post(token, None, init_body))
+        .await
+        .unwrap()
+        .headers()
+        .get(MCP_SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let blocked_b = app
+        .oneshot(mcp_post(token, Some(&s_b), wrong_unlock))
+        .await
+        .unwrap();
+    let blocked_bytes = axum::body::to_bytes(blocked_b.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let blocked_json: Value = serde_json::from_slice(&blocked_bytes).unwrap();
+    assert_eq!(blocked_json["result"]["isError"], Value::Bool(true));
+    assert!(
+        blocked_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("retry"),
+        "expected backoff on churned session: {blocked_json}"
+    );
+}
+
+#[tokio::test]
+async fn node_set_schema_exposes_allow_exits() {
+    let backend = Arc::new(MockBackend::new());
+    let server = McpServer::new(
+        backend,
+        McpConfig {
+            permissions: PermissionSet::FULL,
+            allow_passphrase_tool: false,
+            shared_vault_scope: None,
+        },
+    );
+    let resp = server
+        .handle_raw(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            &scope("schema"),
+            "test",
+        )
+        .await
+        .unwrap();
+    let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
+    let node_set = tools
+        .iter()
+        .find(|t| t["name"] == "hopak_node_set")
+        .expect("hopak_node_set present");
+    assert_eq!(
+        node_set["inputSchema"]["properties"]["allow_exits"]["type"],
+        "array"
+    );
 }

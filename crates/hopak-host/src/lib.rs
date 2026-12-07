@@ -19,7 +19,7 @@
 //! | The forwarding flags a state wants | [`HostState::forwarding`], each a [`ForwardFlag`] |
 //! | How they stand: kept, faults, refusal, resets | [`LinuxHost::forwarding`], a [`Forwarding`] |
 //! | The uplinks of an exit | [`LinuxHost::default_route_interfaces`], [`HostState::with_uplinks`] |
-//! | Blocked public prefixes for exits | [`LinuxHost::connected_ipv4_prefixes`], [`HostState::with_exit_blocked`] |
+//! | Blocked public prefixes | [`LinuxHost::connected_ipv4_prefixes`], [`HostState::with_exit_blocked`] |
 //! | Their flags: owned, found on, faults, resets | [`LinuxHost::uplinks`], an [`Uplinks`] |
 //! | Their ownership across a restart | [`LinuxHost::with_uplink_record`], an [`UplinkRecord`] |
 //! | Clear them for a node that is no member | [`LinuxHost::clear_uplinks`] |
@@ -104,6 +104,16 @@
 //!   anything.
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        reason = "unit tests may panic to pinpoint assertion failures"
+    )
+)]
 
 pub mod doctor;
 mod edge_nflog;

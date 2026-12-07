@@ -161,7 +161,7 @@ fn each_payload_has_the_kind_and_the_limit_of_the_design() {
             MAX_FRESHNESS_LEN,
             MAX_SIGNED_LEN
         ),
-        (131_072, 4096, 256, 256, 131_200)
+        (131_072, 4096, 256, 256, 136_192)
     );
 }
 
@@ -202,7 +202,7 @@ fn a_signed_object_is_accepted_at_its_limit_and_refused_one_byte_past_it() -> Te
     );
     assert_eq!(
         error.to_string(),
-        "signed object is 131201 bytes long, the limit is 131200"
+        "signed object is 136193 bytes long, the limit is 136192"
     );
     Ok(())
 }
@@ -220,6 +220,41 @@ fn the_largest_roster_fits_a_signed_object() -> TestResult {
     let bytes = signed::encode(&signed)?;
     assert!(bytes.len() <= MAX_SIGNED_LEN, "{}", bytes.len());
     assert_eq!(signed::decode(&bytes)?.payload.len(), MAX_ROSTER_LEN);
+
+    // Also fits when signed with a 4691-byte hybrid post-quantum signature (`HybridP256MlDsa87`).
+    let pq_signed = wire::Signed {
+        kind: 1,
+        payload: signed::encode_payload(&roster_of_len(MAX_ROSTER_LEN))?,
+        key_id: vec![2; 8],
+        alg: 5,
+        sig: vec![4; 4691],
+    };
+    let pq_bytes = signed::encode(&pq_signed)?;
+    assert!(pq_bytes.len() <= MAX_SIGNED_LEN, "{}", pq_bytes.len());
+    assert_eq!(signed::decode(&pq_bytes)?.sig.len(), 4691);
+
+    // Pre-decode commitment scanner resolves a hybrid authority key from `Roster.authorities` without full
+    // message decoding.
+    let hyb_auth = hopak_proto::SigPublicKey::hybrid_p256_mldsa87([0x02; 33], &[0x7A; 2592]);
+    let scan_roster = wire::Roster {
+        format: 1,
+        mesh_id: vec![7; 32],
+        serial: 1,
+        authorities: vec![vec![1; 33], hyb_auth.to_wire()],
+        ..Default::default()
+    };
+    let scan_payload = signed::encode_payload(&scan_roster)?;
+    assert_eq!(
+        signed::scan_roster_authority_by_commit(&scan_payload, &hyb_auth.commit())?,
+        Some(hyb_auth)
+    );
+    assert_eq!(
+        signed::scan_roster_authority_by_commit(
+            &scan_payload,
+            &hopak_proto::AuthorityKeyCommit::from_bytes([0xEE; 48]),
+        )?,
+        None
+    );
     Ok(())
 }
 

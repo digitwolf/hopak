@@ -17,7 +17,7 @@ use hopak_trust::AuthoritySecretKey;
 use zeroize::Zeroizing;
 
 use crate::backend::AuthorityStatus;
-use crate::error::{BackendError, WebError};
+use crate::error::{BackendError, RateLimitKind, WebError};
 use crate::perms::{PermissionSet, VaultScope};
 
 /// Default web login session idle timeout (30 minutes).
@@ -71,6 +71,9 @@ pub struct SessionInfo {
     pub permissions: PermissionSet,
     /// Session-bound CSRF token required on mutating web requests.
     pub csrf_token: String,
+    /// Snapshot of `web_users.updated_at` at login time so out-of-process CLI changes invalidate
+    /// stale cookies.
+    pub user_updated_at: u64,
     created_at: Instant,
     last_seen: Instant,
 }
@@ -101,44 +104,70 @@ impl SessionManager {
         permissions: PermissionSet,
         now: Instant,
     ) -> Result<(Zeroizing<String>, SessionInfo), WebError> {
+        let (cookie, info, _evicted) = self.create_evicting(username, permissions, 0, now)?;
+        Ok((cookie, info))
+    }
+
+    /// Issues a fresh session bound to `user_updated_at`, returning any expired or LRU-evicted
+    /// `session_id`s so callers can immediately lock their [`AuthorityVault`] scopes.
+    pub fn create_evicting(
+        &self,
+        username: String,
+        permissions: PermissionSet,
+        user_updated_at: u64,
+        now: Instant,
+    ) -> Result<(Zeroizing<String>, SessionInfo, Vec<String>), WebError> {
         let cookie_token = random_token()?;
         let session_id = random_session_id()?;
         let csrf_token = random_token()?.to_string();
         let mut guard = self.sessions.lock().map_err(|_err| WebError::Crypto {
             what: "locking session store",
         })?;
-        self.prune_locked(&mut guard, now);
+        let mut evicted_ids = self.prune_locked(&mut guard, now);
         if guard.len() >= MAX_SESSIONS
             && let Some(oldest_key) = guard
                 .iter()
                 .min_by_key(|(_, v)| v.last_seen)
                 .map(|(k, _)| k.clone())
+            && let Some(removed) = guard.remove(&oldest_key)
         {
-            guard.remove(&oldest_key);
+            evicted_ids.push(removed.session_id);
         }
         let info = SessionInfo {
             session_id,
             username,
             permissions,
             csrf_token,
+            user_updated_at,
             created_at: now,
             last_seen: now,
         };
         guard.insert(cookie_token.to_string(), info.clone());
-        Ok((cookie_token, info))
+        Ok((cookie_token, info, evicted_ids))
     }
 
     /// Validates a session cookie token, refreshes `last_seen`, and returns the session info.
     pub fn validate(&self, token: &str, now: Instant) -> Option<SessionInfo> {
-        let mut guard = self.sessions.lock().ok()?;
+        self.validate_evicting(token, now).0
+    }
+
+    /// Validates `token` at `now`, returning `(Some(info), None)` when valid or
+    /// `(None, Some(expired_session_id))` when an expired session was removed so its vault scope
+    /// can be locked.
+    pub fn validate_evicting(&self, token: &str, now: Instant) -> (Option<SessionInfo>, Option<String>) {
+        let Ok(mut guard) = self.sessions.lock() else {
+            return (None, None);
+        };
         let expired = guard.get(token).is_some_and(|s| self.is_expired(s, now));
         if expired {
-            guard.remove(token);
-            return None;
+            let removed_sid = guard.remove(token).map(|info| info.session_id);
+            return (None, removed_sid);
         }
-        let session = guard.get_mut(token)?;
+        let Some(session) = guard.get_mut(token) else {
+            return (None, None);
+        };
         session.last_seen = now;
-        Some(session.clone())
+        (Some(session.clone()), None)
     }
 
     /// Revokes all sessions for `username` after admin modification and returns their opaque
@@ -158,8 +187,13 @@ impl SessionManager {
 
     /// Removes one session on logout and returns its opaque `session_id` if present.
     pub fn revoke(&self, token: &str) -> Option<String> {
+        self.revoke_session(token).map(|info| info.session_id)
+    }
+
+    /// Removes one session (whether active or expired) and returns its full [`SessionInfo`].
+    pub fn revoke_session(&self, token: &str) -> Option<SessionInfo> {
         let mut guard = self.sessions.lock().ok()?;
-        guard.remove(token).map(|info| info.session_id)
+        guard.remove(token)
     }
 
     fn is_expired(&self, info: &SessionInfo, now: Instant) -> bool {
@@ -167,8 +201,17 @@ impl SessionManager {
             || now.saturating_duration_since(info.created_at) >= self.max_age
     }
 
-    fn prune_locked(&self, map: &mut BTreeMap<String, SessionInfo>, now: Instant) {
-        map.retain(|_, info| !self.is_expired(info, now));
+    fn prune_locked(&self, map: &mut BTreeMap<String, SessionInfo>, now: Instant) -> Vec<String> {
+        let mut expired_ids = Vec::new();
+        map.retain(|_, info| {
+            if self.is_expired(info, now) {
+                expired_ids.push(info.session_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired_ids
     }
 }
 
@@ -313,6 +356,7 @@ fn check_bucket<K: Ord>(map: &mut BTreeMap<K, FailureBucket>, key: &K, now: Inst
         if until > now {
             let remaining = until.saturating_duration_since(now).as_secs().max(1);
             return Err(WebError::RateLimited {
+                kind: RateLimitKind::Login,
                 retry_after_secs: remaining,
             });
         }
@@ -413,6 +457,7 @@ impl VaultUnlockRateLimiter {
                 .as_secs()
                 .max(1);
             return Err(WebError::RateLimited {
+                kind: RateLimitKind::AuthorityUnlock,
                 retry_after_secs: remaining,
             });
         }
@@ -424,6 +469,7 @@ impl VaultUnlockRateLimiter {
                     .as_secs()
                     .max(1);
                 return Err(WebError::RateLimited {
+                    kind: RateLimitKind::AuthorityUnlock,
                     retry_after_secs: remaining,
                 });
             }
@@ -807,5 +853,77 @@ mod tests {
 
         rl.record_success("web:admin");
         rl.check("web:admin", t0 + Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn evicting_session_lifecycle_returns_expired_and_lru_evicted_ids() {
+        let mgr = SessionManager::new(Duration::from_secs(60), Duration::from_secs(300));
+        let t0 = Instant::now();
+        let (first_cookie, first_info, evicted) = mgr
+            .create_evicting("alice".to_owned(), PermissionSet::OPERATOR, 1_700_000_100, t0)
+            .expect("first session created");
+        assert_eq!(evicted, Vec::<String>::new());
+        assert_eq!(first_info.user_updated_at, 1_700_000_100);
+
+        let (validated, expired_sid) = mgr.validate_evicting(&first_cookie, t0 + Duration::from_secs(10));
+        assert_eq!(expired_sid, None);
+        assert_eq!(
+            validated.expect("session still active").user_updated_at,
+            1_700_000_100
+        );
+
+        // Probing after idle timeout removes the session and returns its opaque session_id once.
+        let (after_idle, expired_sid) = mgr.validate_evicting(&first_cookie, t0 + Duration::from_secs(71));
+        assert!(after_idle.is_none());
+        assert_eq!(expired_sid.as_deref(), Some(first_info.session_id.as_str()));
+        assert!(matches!(
+            mgr.validate_evicting(&first_cookie, t0 + Duration::from_secs(72)),
+            (None, None)
+        ));
+
+        // Fill MAX_SESSIONS and verify creating one more evicts the oldest `last_seen` session
+        // and reports its `session_id` so the caller locks its AuthorityVault scope.
+        let mut oldest_sid = String::new();
+        for idx in 0..MAX_SESSIONS {
+            let ts = t0 + Duration::from_secs(100) + Duration::from_millis(100 * idx as u64);
+            let (_tok, info, ev) = mgr
+                .create_evicting(format!("u{idx}"), PermissionSet::VIEWER, 1, ts)
+                .expect("session within cap");
+            assert_eq!(ev, Vec::<String>::new());
+            if idx == 0 {
+                oldest_sid = info.session_id;
+            }
+        }
+        let (_extra_tok, _extra_info, lru_evicted) = mgr
+            .create_evicting(
+                "overflow".to_owned(),
+                PermissionSet::VIEWER,
+                1,
+                t0 + Duration::from_secs(120),
+            )
+            .expect("65th session evicts LRU");
+        assert_eq!(lru_evicted, vec![oldest_sid]);
+    }
+
+    #[test]
+    fn rate_limit_kind_formats_distinct_non_secret_messages() {
+        let login = WebError::RateLimited {
+            kind: RateLimitKind::Login,
+            retry_after_secs: 12,
+        };
+        let unlock = WebError::RateLimited {
+            kind: RateLimitKind::AuthorityUnlock,
+            retry_after_secs: 4,
+        };
+        let busy = WebError::RateLimited {
+            kind: RateLimitKind::KeyDerivationBusy,
+            retry_after_secs: 3,
+        };
+        assert_eq!(login.to_string(), "too many login attempts; retry in 12s");
+        assert_eq!(
+            unlock.to_string(),
+            "too many authority unlock attempts; retry in 4s"
+        );
+        assert_eq!(busy.to_string(), "key derivation is busy; retry in 3s");
     }
 }

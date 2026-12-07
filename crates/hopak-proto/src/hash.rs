@@ -1,7 +1,8 @@
-//! SHA-256, where an identifier is defined as the start of a hash: the key id (DESIGN.md section 2.3) and
-//! the global id of the ULA prefix (section 7.1).
+//! SHA-256 and SHA-384 helpers where an identifier or commitment is defined as a hash: the key id
+//! (DESIGN.md section 2.3), the global id of the ULA prefix (section 7.1), and the `hpk2.` authority key
+//! commitment (section 3.3, row 171).
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
 /// The first `N` bytes of SHA-256 over the parts, one after another.
 pub(crate) fn sha256_prefix<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
@@ -15,6 +16,15 @@ pub(crate) fn sha256_prefix<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
         *to = from;
     }
     prefix
+}
+
+/// Full 48-byte SHA-384 digest over `parts`, concatenated in order.
+pub(crate) fn sha384(parts: &[&[u8]]) -> [u8; 48] {
+    let mut hasher = Sha384::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
 }
 
 #[cfg(test)]

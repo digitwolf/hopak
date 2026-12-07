@@ -203,6 +203,7 @@ fn token_message(seed: [u8; 32]) -> wire::Token {
         invite_seed: seed.to_vec(),
         not_after: NOT_AFTER,
         dial_out: false,
+        authority_pub_sha384: Vec::new(),
     }
 }
 
@@ -495,7 +496,7 @@ async fn play_enrolment(
     };
     let key = credential().public_key();
     let signature = Signature::from_wire(key.alg(), &auth.sig).unwrap();
-    signed.verify(mesh(), key, &signature).unwrap();
+    signed.verify(mesh(), &key, &signature).unwrap();
 
     // The newcomer holds no roster: it starts from the one its token pins.
     server
@@ -562,7 +563,7 @@ async fn play_member(
         binding: ChannelBinding::from_wg_keys(&hub_key(), &target.device_key()),
     };
     let signature = Signature::from_wire(identity.alg(), &auth.sig).unwrap();
-    signed.verify(mesh(), *identity, &signature).unwrap();
+    signed.verify(mesh(), identity, &signature).unwrap();
     server.send(Msg::Update(update)).await;
 }
 
@@ -901,7 +902,10 @@ async fn the_keys_and_the_join_file_are_written_and_nothing_of_the_invite_is_any
     let anchor = JoinAnchor::load(&state).unwrap().unwrap();
     assert_eq!(anchor.mesh, mesh());
     assert_eq!(anchor.node, node(NEW));
-    assert_eq!(anchor.signer, authority().public_key());
+    assert_eq!(
+        anchor.signer,
+        hopak_proto::TokenAuthority::Key(authority().public_key())
+    );
     assert_eq!(anchor.serial.get(), 2);
     assert_eq!(anchor.hash.as_bytes().to_vec(), token_message(SEED).roster_hash);
     assert_eq!(anchor.coordinator, node(1));

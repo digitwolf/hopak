@@ -19,7 +19,9 @@ hopak-trust = { path = "crates/hopak-trust", version = "0.4.0" }
 hopak-policy = { path = "crates/hopak-policy", version = "0.4.0" }
 hopak-core = { path = "crates/hopak-core", version = "0.4.0" }
 hopak-kernel = { path = "crates/hopak-kernel", version = "0.4.0" }
+hopak-keystore = { path = "crates/hopak-keystore", version = "0.4.0" }
 hopak-host = { path = "crates/hopak-host", version = "0.4.0" }
+hopak-pki = { path = "crates/hopak-pki", version = "0.4.0" }
 hopak-quinn = { path = "crates/hopak-quinn", version = "0.4.0" }
 hopak-engine = { path = "crates/hopak-engine", version = "0.4.0" }
 hopak-coord = { path = "crates/hopak-coord", version = "0.4.0" }
@@ -37,7 +39,7 @@ hopakd = { path = "bin/hopakd", version = "0.4.0", default-features = false }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 # MIT OR Apache-2.0. Argon2id, the passphrase hash of sealed files (DESIGN.md section 13.1).
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
-# ISC AND (Apache-2.0 OR ISC). Post-quantum ML-KEM and ML-DSA primitives for the QUIC backend.
+# ISC AND (Apache-2.0 OR ISC). Post-quantum ML-KEM/ML-DSA and ECDSA P-256 primitives (`hopak-trust`, `hopak-quinn`).
 aws-lc-rs = { version = "1.18", default-features = false, features = ["alloc", "aws-lc-sys"] }
 # MIT. HTTP router and JSON extractors for the router-style admin web server (`hopak-web`, ring 3).
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
@@ -140,6 +142,8 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # MIT. The binaries' log subscriber, which writes to standard error for journald (section 11.1).
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# Apache-2.0. TPM 2.0 Enhanced System API bindings for hardware-bound authority keys (`hopak-keystore`, row 171).
+tss-esapi = { version = "7.7", default-features = false }
 # BSD-3-Clause. X25519: the public key of a WireGuard private key (DESIGN.md section 3.1).
 x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 # MIT OR Apache-2.0. Wipes secret bytes on drop (DESIGN.md section 12.1).

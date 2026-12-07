@@ -9,6 +9,8 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
+use crate::error::truncate_error_got;
+
 /// Default dedicated UDP port for the post-quantum QUIC mesh tunnel (`hpk0`), kept separate from the
 /// WireGuard mesh port (`51821`) and spoke gateway port (`51820`) to avoid protocol ambiguity on dual-stack
 /// hosts.
@@ -32,23 +34,27 @@ pub const DEFAULT_TCP_FALLBACK_SNI: &str = "relay.hopak.internal";
 pub struct TunnelSettingError {
     /// Which setting was being parsed.
     pub what: &'static str,
-    /// The rejected text.
+    /// The rejected text (truncated to at most 64 characters).
     pub got: String,
 }
 
 const _: () = {
     const fn is_std_error<T: std::error::Error + Send + Sync + 'static>() {}
     is_std_error::<TunnelSettingError>();
+    assert!(size_of::<TunnelSettingError>() <= 64, "keep the Err side small");
 };
 
-/// Which tunnel backend drives the mesh interface (`hpk0`).
+/// Which tunnel backend drives a tunnel interface (`hpk0` or `hpk-gw0`).
+///
+/// Post-quantum QUIC + X.509 mTLS (`Quinn`) is the primary default transport; in-kernel WireGuard
+/// (`Kernel`) remains selectable as a classical fallback and stock-app compatibility path.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {
-    /// In-kernel WireGuard over netlink (`hopak-kernel`).
+    /// Userspace QUIC over UDP with `rustls` + `aws-lc-rs` PQC mTLS (`hopak-quinn`, primary default).
     #[default]
-    Kernel,
-    /// Userspace QUIC over UDP with `rustls` + `aws-lc-rs` PQC mTLS (`hopak-quinn`).
     Quinn,
+    /// In-kernel WireGuard over netlink (`hopak-kernel`, selectable fallback).
+    Kernel,
 }
 
 impl BackendKind {
@@ -76,7 +82,7 @@ impl FromStr for BackendKind {
             "quinn" | "quic" => Ok(Self::Quinn),
             other => Err(TunnelSettingError {
                 what: "backend",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }
@@ -85,11 +91,11 @@ impl FromStr for BackendKind {
 /// Which mesh transport protocols a hub or device declares it supports in settings (or was compiled with).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SupportedProtocols {
-    /// Classical kernel WireGuard (`hopak-kernel`) only.
-    WireGuard,
     /// Post-quantum QUIC + `rustls` mTLS (`hopak-quinn`) only.
     Quinn,
-    /// Both WireGuard (on `wg_port`) and post-quantum QUIC (on `quic_port`).
+    /// Classical kernel WireGuard (`hopak-kernel`) fallback only.
+    WireGuard,
+    /// Both post-quantum QUIC (primary, on `quic_port`) and WireGuard (fallback, on `wg_port`).
     #[default]
     Both,
 }
@@ -147,7 +153,7 @@ impl FromStr for SupportedProtocols {
             }
             other => Err(TunnelSettingError {
                 what: "supported protocols",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }
@@ -189,7 +195,7 @@ impl FromStr for CertMode {
             "owner-ca" | "ca" => Ok(Self::OwnerCa),
             other => Err(TunnelSettingError {
                 what: "certificate mode",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }
@@ -230,7 +236,7 @@ impl FromStr for PqKem {
             "mlkem1024" | "cnsa2" => Ok(Self::MlKem1024),
             other => Err(TunnelSettingError {
                 what: "PQC KEM group",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }
@@ -271,7 +277,7 @@ impl FromStr for PqSig {
             "mldsa65" => Ok(Self::MlDsa65),
             other => Err(TunnelSettingError {
                 what: "PQC signature algorithm",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }
@@ -313,7 +319,7 @@ impl FromStr for CongestionKind {
             "bbr" => Ok(Self::Bbr),
             other => Err(TunnelSettingError {
                 what: "QUIC congestion controller",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }
@@ -364,7 +370,7 @@ impl FromStr for TcpFallbackMode {
             "force" | "tcp" | "always" => Ok(Self::Force),
             other => Err(TunnelSettingError {
                 what: "TCP fallback mode",
-                got: other.to_owned(),
+                got: truncate_error_got(other),
             }),
         }
     }
@@ -386,6 +392,9 @@ mod tests {
         assert!(TcpFallbackMode::Force.is_enabled());
         assert!(!TcpFallbackMode::Off.is_enabled());
         let _err = "invalid".parse::<TcpFallbackMode>().unwrap_err();
+        let huge = "x".repeat(1024);
+        let truncated = huge.parse::<TcpFallbackMode>().unwrap_err();
+        assert_eq!(truncated.got.len(), 64);
     }
 
     #[test]
@@ -413,5 +422,16 @@ mod tests {
         assert!(!SupportedProtocols::Quinn.contains_all(SupportedProtocols::WireGuard));
         assert!(SupportedProtocols::Quinn.supports(BackendKind::Quinn));
         assert!(!SupportedProtocols::Quinn.supports(BackendKind::Kernel));
+    }
+
+    #[test]
+    fn defaults_prefer_quic_pqc_cert_identity_with_wg_fallback_enabled() {
+        assert_eq!(BackendKind::default(), BackendKind::Quinn);
+        assert_eq!(SupportedProtocols::default(), SupportedProtocols::Both);
+        assert_eq!(CertMode::default(), CertMode::SelfIssued);
+        assert_eq!(PqKem::default(), PqKem::MlKem1024);
+        assert_eq!(PqSig::default(), PqSig::MlDsa87);
+        assert_eq!(CongestionKind::default(), CongestionKind::Unconstrained);
+        assert_eq!(TcpFallbackMode::default(), TcpFallbackMode::Auto);
     }
 }

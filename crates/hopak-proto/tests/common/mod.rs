@@ -320,6 +320,7 @@ pub(crate) fn token() -> impl Strategy<Value = wire::Token> {
                 invite_seed,
                 not_after,
                 dial_out,
+                authority_pub_sha384: Vec::new(),
             }
         })
 }

@@ -7,9 +7,9 @@
 //!   higher-ranked authority (e.g. rank 0 overriding rank 1) may replace the held CRL even at an equal or
 //!   lower `crl_number`, resetting the sequence floor.
 //! - **Deterministic tie-breaking.** At equal rank and equal `crl_number` with different payloads, the CRL
-//!   with the lexicographically smaller SHA-256 payload digest wins regardless of arrival order; the losing
-//!   CRL is refused with [`CrlRejection::NumberConflict`] and raises
-//!   [`Alarm::CrlConflict`](crate::Alarm::CrlConflict).
+//!   with the lexicographically smaller SHA-256 payload digest wins regardless of arrival order, raising
+//!   [`Alarm::CrlConflict`](crate::Alarm::CrlConflict) either on [`CrlChange::alarm`] (when replacing a
+//!   higher-hash CRL) or via [`CrlRejection::NumberConflict`] (when refused against a lower-hash CRL).
 //! - **Enforcement.** Once applied, the active CRL immediately affects [`TrustState::peer_standing`],
 //!   [`TrustState::spoke_standing`], [`TrustState::admit_spoke`], [`TrustState::open_invites`],
 //!   [`TrustState::verify_redemption`], [`TrustState::verify_enrolment`], non-rank-0 rosters, and new
@@ -22,7 +22,7 @@ use hopak_proto::{CrlNumber, KeyId, RevocationList, WgPublicKey};
 use super::{Mode, TrustState};
 use crate::error::CrlRejection;
 use crate::hash;
-use crate::outcome::{Applied, CrlChange, CrlOutcome};
+use crate::outcome::{Alarm, Applied, CrlChange, CrlOutcome};
 use crate::signed::{Signed, Verified};
 
 impl TrustState {
@@ -50,7 +50,7 @@ impl TrustState {
             .view
             .authorities
             .iter()
-            .copied()
+            .cloned()
             .enumerate()
             .find(|(_, authority)| authority.key_id() == key_id)
             .ok_or(CrlRejection::UnknownSigner { key_id })?;
@@ -65,7 +65,7 @@ impl TrustState {
         let object = verified.object();
         let number = object.crl_number();
 
-        let replaced = match &self.crl {
+        let (replaced, alarm) = match &self.crl {
             None => {
                 if mode == Mode::Live && !CrlNumber::from(0).accepts_successor(number) {
                     return Err(CrlRejection::NumberJump {
@@ -73,7 +73,7 @@ impl TrustState {
                         got: number,
                     });
                 }
-                None
+                (None, None)
             }
             Some(current) => {
                 let held_number = current.object().crl_number();
@@ -92,7 +92,7 @@ impl TrustState {
                             got: number,
                         });
                     }
-                    Some(held_number)
+                    (Some(held_number), None)
                 } else {
                     match number.cmp(&held_number) {
                         Ordering::Less => {
@@ -113,11 +113,12 @@ impl TrustState {
                                 });
                             }
                             // Equal rank, equal number, distinct payloads: converge deterministically to the
-                            // lower SHA-256 payload digest so all nodes agree regardless of arrival order.
+                            // lower SHA-256 payload digest so all nodes agree regardless of arrival order,
+                            // raising `Alarm::CrlConflict` in both directions.
                             let held_hash = hash::sha256(&[current.object().payload()]);
                             let new_hash = hash::sha256(&[object.payload()]);
                             if new_hash < held_hash {
-                                Some(held_number)
+                                (Some(held_number), Some(Alarm::CrlConflict { number }))
                             } else {
                                 return Err(CrlRejection::NumberConflict { number });
                             }
@@ -129,7 +130,7 @@ impl TrustState {
                                     got: number,
                                 });
                             }
-                            Some(held_number)
+                            (Some(held_number), None)
                         }
                     }
                 }
@@ -142,6 +143,7 @@ impl TrustState {
             number,
             replaced,
             entries,
+            alarm,
         }))
     }
 

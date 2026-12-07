@@ -724,7 +724,8 @@ fn defense_wg_v4(out: &mut Out, plan: &DefensePlan) {
     out.line(2, "udp length >= 40 @th,64,32 0x04000000 return");
     out.line(
         2,
-        "update @udp_strict_v4 { ip saddr limit rate over 6/second burst 12 packets } goto defense_autoban_v4",
+        "update @udp_strict_v4 { ip saddr limit rate over 6/second burst 12 packets } \
+         goto defense_autoban_v4",
     );
     out.line(2, verdict);
     out.line(1, "}");
@@ -757,7 +758,8 @@ fn defense_wg_v6(out: &mut Out, plan: &DefensePlan) {
     );
     out.line(
         2,
-        "update @udp_strict_v6 { ip6 saddr limit rate over 6/second burst 12 packets } goto defense_autoban_v6",
+        "update @udp_strict_v6 { ip6 saddr limit rate over 6/second burst 12 packets } \
+         goto defense_autoban_v6",
     );
     out.line(
         2,

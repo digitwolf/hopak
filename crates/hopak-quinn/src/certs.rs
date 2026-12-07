@@ -6,7 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{self, EcdsaKeyPair, KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm};
 use hkdf::Hkdf;
-use hopak_proto::WgPublicKey;
+use hopak_pki::{
+    ChainVerifyError, LeafUsage, PkiError, PkiKeyPair, PkiSigAlg, SignedCsr, SubjectAltName, TrustPolicy,
+    TrustStore, build_csr, peer_mesh_dns_name,
+};
+use hopak_proto::{MeshId, WgPublicKey};
 use hopak_trust::WgSecretKey;
 use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime, alg_id,
@@ -127,11 +131,13 @@ pub struct SignedQuicCrl {
 pub(crate) static WEBPKI_PQ_ALGS: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm] =
     &[webpki::aws_lc_rs::ML_DSA_87, webpki::aws_lc_rs::ML_DSA_65];
 
-/// A node's ready-to-use TLS 1.3 X.509 certificate, PKCS#8 v1 private key, and SPKI commitment.
+/// A node's ready-to-use TLS 1.3 X.509 certificate chain, PKCS#8 v1 private key, and SPKI commitment.
 #[derive(Debug)]
 pub struct NodeCertBundle {
-    /// DER-encoded X.509 v3 leaf certificate presented in TLS 1.3 handshakes.
+    /// DER-encoded X.509 v3 leaf certificate presented first in TLS 1.3 handshakes.
     pub cert_der: CertificateDer<'static>,
+    /// Full ordered DER chain (`[leaf, intermediates...]`) transmitted in TLS 1.3 `Certificate`.
+    pub chain_der: Vec<CertificateDer<'static>>,
     /// Seed-form PKCS#8 v1 private key handed to `rustls`.
     pub pkcs8_der: PrivatePkcs8KeyDer<'static>,
     /// DER-encoded `SubjectPublicKeyInfo` of the node's `ML-DSA` keypair.
@@ -445,19 +451,147 @@ pub fn build_node_cert(secret: &WgSecretKey, settings: &QuinnSettings) -> Result
     build_node_cert_from_key_pair(peer_key, &key_pair, settings)
 }
 
+fn node_pqdsa_seed(
+    identity_seed: &QuicIdentitySeed,
+    peer_key: WgPublicKey,
+    sig_alg: PqSig,
+) -> Result<Zeroizing<[u8; SECRET_LEN]>, QuinnError> {
+    let sig_label = sig_alg.as_str().as_bytes();
+    let mut info = Vec::with_capacity(32 + sig_label.len());
+    info.extend_from_slice(peer_key.as_bytes());
+    info.extend_from_slice(sig_label);
+    derive_seed_sha384(identity_seed.expose_bytes(), NODE_PQDSA_V2_SALT, &info)
+}
+
 fn node_key_pair_from_seed(
     identity_seed: &QuicIdentitySeed,
     peer_key: WgPublicKey,
     sig_alg: PqSig,
 ) -> Result<PqdsaKeyPair, QuinnError> {
-    let sig_label = sig_alg.as_str().as_bytes();
-    let mut info = Vec::with_capacity(32 + sig_label.len());
-    info.extend_from_slice(peer_key.as_bytes());
-    info.extend_from_slice(sig_label);
-    let derived = derive_seed_sha384(identity_seed.expose_bytes(), NODE_PQDSA_V2_SALT, &info)?;
+    let derived = node_pqdsa_seed(identity_seed, peer_key, sig_alg)?;
     PqdsaKeyPair::from_seed(signing_alg(sig_alg), derived.as_slice()).map_err(|_err| QuinnError::Crypto {
         what: "node ML-DSA keypair",
     })
+}
+
+/// Builds a self-signed RFC 2986 PKCS#10 CSR (`CertificationRequest`) for `peer_key` from its
+/// local [`QuicIdentitySeed`] without exposing any private key material.
+///
+/// When `mesh_id` is `Some(mid)`, the CSR requests
+/// `<peer_hi>.<peer_lo>.m-<mesh_hi>.<mesh_lo>.mesh.hopak.internal` so a Name-Constrained Mesh
+/// Sub-CA (`Option C`) can issue a mesh-isolated leaf certificate.
+///
+/// # Errors
+///
+/// Returns [`QuinnError::Crypto`] or [`QuinnError::Certificate`] if key derivation or CSR signing fails.
+pub fn build_participant_csr(
+    identity_seed: &QuicIdentitySeed,
+    peer_key: WgPublicKey,
+    sig_alg: PqSig,
+    mesh_id: Option<MeshId>,
+) -> Result<SignedCsr, QuinnError> {
+    let derived = node_pqdsa_seed(identity_seed, peer_key, sig_alg)?;
+    let pki_alg = match sig_alg {
+        PqSig::MlDsa87 => PkiSigAlg::MlDsa87,
+        PqSig::MlDsa65 => PkiSigAlg::MlDsa65,
+    };
+    let kp = PkiKeyPair::from_mldsa_seed(pki_alg, &derived).map_err(|_err| QuinnError::Crypto {
+        what: "CSR ML-DSA keypair",
+    })?;
+    let dns = match mesh_id {
+        Some(mid) => peer_mesh_dns_name(peer_key, mid),
+        None => PEER_SAN_DNS.to_owned(),
+    };
+    let sans = [SubjectAltName::Dns(dns), SubjectAltName::Uri(peer_uri(peer_key))];
+    build_csr(&kp, &peer_cn(peer_key), &sans).map_err(|_err| QuinnError::Certificate {
+        what: "building participant PKCS#10 CSR",
+    })
+}
+
+/// Resolves the effective plural [`TrustStore`] for `CertMode::OwnerCa` from `settings`.
+pub(crate) fn resolve_owner_ca_trust_store(settings: &QuinnSettings) -> Result<TrustStore, QuinnError> {
+    if matches!(settings.ca_trust, TrustPolicy::OfficialOnly)
+        && let Some(mat) = settings.owner_ca.as_ref()
+        && !mat.root_ca_cert_der.is_empty()
+    {
+        return TrustStore::from_policy(&TrustPolicy::Explicit {
+            roots_der: vec![mat.root_ca_cert_der.clone()],
+        })
+        .map_err(|_err| QuinnError::Certificate {
+            what: "owner-CA root certificate failed trust-anchor parsing",
+        });
+    }
+    TrustStore::from_policy(&settings.ca_trust).map_err(|_err| QuinnError::Certificate {
+        what: "loading multi-root CA trust store failed",
+    })
+}
+
+fn verify_local_owner_ca_chain(
+    store: &TrustStore,
+    leaf: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    crl_ders: &[Vec<u8>],
+    expected_mesh: Option<(WgPublicKey, MeshId)>,
+    now: UnixTime,
+) -> Result<(), QuinnError> {
+    verify_cert_validity_window(leaf.as_ref(), now.as_secs(), CERT_MAX_LIFETIME_SECS).map_err(
+        |err| match err {
+            CertValidityError::Malformed => QuinnError::Certificate {
+                what: "owner-CA certificate validity window is malformed",
+            },
+            CertValidityError::ExceedsMaxLifetime => QuinnError::Certificate {
+                what: "owner-CA certificate validity exceeds 360-day maximum",
+            },
+            CertValidityError::NotValidYet => QuinnError::Certificate {
+                what: "owner-CA certificate not valid yet",
+            },
+            CertValidityError::Expired => QuinnError::Certificate {
+                what: "owner-CA certificate expired",
+            },
+        },
+    )?;
+    let mesh_sn = match expected_mesh {
+        Some((pk, mid)) => Some(ServerName::try_from(peer_mesh_dns_name(pk, mid)).map_err(|_err| {
+            QuinnError::Certificate {
+                what: "invalid mesh DNS name",
+            }
+        })?),
+        None => None,
+    };
+    store
+        .verify_chain(
+            leaf,
+            intermediates,
+            crl_ders,
+            LeafUsage::MutualPeerAuth,
+            mesh_sn.as_ref(),
+            now,
+        )
+        .map_err(|err| match err {
+            PkiError::Chain {
+                kind: ChainVerifyError::Revoked,
+            } => QuinnError::Certificate {
+                what: "owner-CA certificate or intermediate CA revoked by CRL",
+            },
+            PkiError::Chain {
+                kind: ChainVerifyError::CertExpired,
+            } => QuinnError::Certificate {
+                what: "owner-CA certificate expired",
+            },
+            PkiError::Chain {
+                kind: ChainVerifyError::CrlExpired,
+            } => QuinnError::Certificate {
+                what: "owner-CA CRL expired",
+            },
+            PkiError::Chain {
+                kind: ChainVerifyError::NameConstraintViolation,
+            } => QuinnError::Certificate {
+                what: "owner-CA certificate violated Sub-CA NameConstraints",
+            },
+            _ => QuinnError::Certificate {
+                what: "owner-CA chain or CRL verification failed",
+            },
+        })
 }
 
 fn build_node_cert_from_key_pair(
@@ -473,7 +607,7 @@ fn build_node_cert_from_key_pair(
     let spki_der = encode_spki(alg, key_pair.public_key().as_ref());
     let spki_commit = QuicSpkiCommit::compute(&spki_der);
 
-    let cert_der = match settings.cert_mode {
+    let (cert_der, chain_der) = match settings.cert_mode {
         CertMode::SelfIssued => {
             let not_before = current_unix_secs().saturating_sub(LEAF_CLOCK_SKEW_GRACE_SECS);
             let not_after = not_before
@@ -491,7 +625,6 @@ fn build_node_cert_from_key_pair(
             let extensions = encode_leaf_extensions(peer_key);
             let tbs = encode_tbs(&serial, alg, &dn, &validity, &dn, &spki_der, &extensions);
             let cert = CertificateDer::from(sign_tbs(key_pair, alg, &tbs)?);
-            // Parse once with webpki to guarantee strict RFC 5280 structural validity.
             let parsed = EndEntityCert::try_from(&cert).map_err(|_err| QuinnError::Certificate {
                 what: "self-issued X.509 DER failed webpki parsing",
             })?;
@@ -500,15 +633,23 @@ fn build_node_cert_from_key_pair(
                     what: "self-issued SPKI roundtrip mismatch",
                 });
             }
-            cert
+            let chain = vec![cert.clone()];
+            (cert, chain)
         }
         CertMode::OwnerCa => {
-            let material = settings
-                .owner_ca
-                .as_ref()
-                .ok_or(QuinnError::MissingOwnerCaMaterial)?;
-            let leaf = CertificateDer::from(material.participant_cert_der.clone());
-            let root = CertificateDer::from(material.root_ca_cert_der.clone());
+            let (leaf, intermediates) =
+                if let Some((first, rest)) = settings.participant_chain_der.split_first() {
+                    let inter: Vec<CertificateDer<'static>> =
+                        rest.iter().map(|d| CertificateDer::from(d.clone())).collect();
+                    (CertificateDer::from(first.clone()), inter)
+                } else if let Some(material) = settings.owner_ca.as_ref() {
+                    (
+                        CertificateDer::from(material.participant_cert_der.clone()),
+                        Vec::new(),
+                    )
+                } else {
+                    return Err(QuinnError::MissingOwnerCaMaterial);
+                };
             let parsed = EndEntityCert::try_from(&leaf).map_err(|_err| QuinnError::Certificate {
                 what: "participant certificate DER is malformed",
             })?;
@@ -526,13 +667,26 @@ fn build_node_cert_from_key_pair(
                     found: extracted,
                 });
             }
-            verify_owner_ca_chain_with_crls(&leaf, &root, &settings.owner_ca_crls, UnixTime::now())?;
-            leaf
+            let store = resolve_owner_ca_trust_store(settings)?;
+            let expected_mesh = settings.mesh_id.map(|mid| (peer_key, mid));
+            verify_local_owner_ca_chain(
+                &store,
+                &leaf,
+                &intermediates,
+                &settings.owner_ca_crls,
+                expected_mesh,
+                UnixTime::now(),
+            )?;
+            let mut chain = Vec::with_capacity(1 + intermediates.len());
+            chain.push(leaf.clone());
+            chain.extend(intermediates);
+            (leaf, chain)
         }
     };
 
     Ok(NodeCertBundle {
         cert_der,
+        chain_der,
         pkcs8_der,
         spki_der,
         spki_commit,
@@ -857,8 +1011,16 @@ pub(crate) fn verify_cert_validity_window(
     Ok(())
 }
 
-/// Formats a target-bound RFC 1035 DNS `ServerName` (`<hex[0..32]>.<hex[32..64]>.peer.hopak.internal`)
-/// binding an outbound QUIC TLS 1.3 handshake to the exact target `WgPublicKey` (`CRYPTO-02`).
+/// Formats a target-bound RFC 1035 DNS `ServerName` binding an outbound QUIC TLS 1.3 handshake to
+/// the exact target `WgPublicKey` (and optional `MeshId` for Name-Constrained Mesh Sub-CAs).
+pub(crate) fn peer_server_name_for(key: WgPublicKey, mesh_id: Option<MeshId>) -> String {
+    match mesh_id {
+        Some(mid) => peer_mesh_dns_name(key, mid),
+        None => peer_server_name(key),
+    }
+}
+
+/// Formats `<hex[0..32]>.<hex[32..64]>.peer.hopak.internal` (`CRYPTO-02`).
 pub(crate) fn peer_server_name(key: WgPublicKey) -> String {
     use std::fmt::Write as _;
 
@@ -876,22 +1038,62 @@ pub(crate) fn peer_server_name(key: WgPublicKey) -> String {
     out
 }
 
-/// Extracts the target `WgPublicKey` from a `ServerName` produced by [`peer_server_name`] (`CRYPTO-02`).
-pub(crate) fn parse_peer_server_name(server_name: &ServerName<'_>) -> Option<WgPublicKey> {
+/// Extracts `(WgPublicKey, Option<MeshId>)` from a `ServerName` produced by [`peer_server_name`] or
+/// [`peer_server_name_for`] (`CRYPTO-02`).
+pub(crate) fn parse_peer_server_name_with_mesh(
+    server_name: &ServerName<'_>,
+) -> Option<(WgPublicKey, Option<MeshId>)> {
     let ServerName::DnsName(dns) = server_name else {
         return None;
     };
     let host = dns.as_ref();
-    let prefix = host.strip_suffix(PEER_SAN_DNS)?.strip_suffix('.')?;
-    let (hi_hex, lo_hex) = prefix.split_once('.')?;
-    if hi_hex.len() != 32 || lo_hex.len() != 32 {
-        return None;
+    if let Some(prefix) = host.strip_suffix(PEER_SAN_DNS).and_then(|s| s.strip_suffix('.')) {
+        let (hi_hex, lo_hex) = prefix.split_once('.')?;
+        if hi_hex.len() != 32 || lo_hex.len() != 32 {
+            return None;
+        }
+        let mut combined = String::with_capacity(64);
+        combined.push_str(hi_hex);
+        combined.push_str(lo_hex);
+        let bytes = decode_hex_32(&combined)?;
+        return Some((WgPublicKey::from_bytes(bytes), None));
     }
-    let mut combined = String::with_capacity(64);
-    combined.push_str(hi_hex);
-    combined.push_str(lo_hex);
-    let bytes = decode_hex_32(&combined)?;
-    Some(WgPublicKey::from_bytes(bytes))
+    if let Some(prefix) = host
+        .strip_suffix(hopak_pki::MESH_DNS_ZONE_SUFFIX)
+        .and_then(|s| s.strip_suffix('.'))
+    {
+        let mut parts = prefix.split('.');
+        let peer_hi = parts.next()?;
+        let peer_lo = parts.next()?;
+        let mesh_hi_prefixed = parts.next()?;
+        let mesh_lo = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let mesh_hi = mesh_hi_prefixed.strip_prefix("m-")?;
+        if peer_hi.len() != 32 || peer_lo.len() != 32 || mesh_hi.len() != 32 || mesh_lo.len() != 32 {
+            return None;
+        }
+        let mut peer_hex = String::with_capacity(64);
+        peer_hex.push_str(peer_hi);
+        peer_hex.push_str(peer_lo);
+        let mut mesh_hex = String::with_capacity(64);
+        mesh_hex.push_str(mesh_hi);
+        mesh_hex.push_str(mesh_lo);
+        let peer_bytes = decode_hex_32(&peer_hex)?;
+        let mesh_bytes = decode_hex_32(&mesh_hex)?;
+        return Some((
+            WgPublicKey::from_bytes(peer_bytes),
+            Some(MeshId::from_bytes(mesh_bytes)),
+        ));
+    }
+    None
+}
+
+/// Extracts the target `WgPublicKey` from a `ServerName` produced by [`peer_server_name`] (`CRYPTO-02`).
+#[cfg(test)]
+pub(crate) fn parse_peer_server_name(server_name: &ServerName<'_>) -> Option<WgPublicKey> {
+    parse_peer_server_name_with_mesh(server_name).map(|(pk, _mesh)| pk)
 }
 
 /// Extracts the `WgPublicKey` encoded in `urn:hopak:peer:<HEX64>` of `cert`'s SAN URI list.

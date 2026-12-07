@@ -36,7 +36,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -527,7 +527,11 @@ pub(crate) fn bind_tcp_listener(bind_addr: SocketAddr) -> io::Result<TcpListener
         && v6.ip().is_unspecified()
         && let Err(err) = sockopt::set_ipv6_v6only(&fd, false)
     {
-        tracing::warn!(%bind_addr, error = %err, "failed to disable IPV6_V6ONLY on dual-stack TCP fallback socket");
+        tracing::warn!(
+            %bind_addr,
+            error = %err,
+            "failed to disable IPV6_V6ONLY on dual-stack TCP fallback socket"
+        );
     }
     match bind_addr {
         SocketAddr::V4(v4) => {
@@ -643,60 +647,72 @@ pub(crate) fn spawn_tcp_listener(
     ctx.rx_queue.increment_active();
 
     handle.spawn(async move {
+        let mut sessions = JoinSet::new();
         loop {
-            let Ok((stream, raw_peer)) = listener.accept().await else {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            };
-            let peer_addr = normalize_addr(raw_peer);
-            if ctx.fast_drop.contains(peer_addr.ip()) {
-                ctx.fast_drop.record_drops(1);
-                drop(stream);
-                continue;
-            }
-            if active_sessions.load(Ordering::Acquire) >= MAX_ACTIVE_TCP_SESSIONS {
-                ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
-                drop(stream);
-                continue;
-            }
-            let Some(source_guard) =
-                source_limiter.try_acquire(peer_addr.ip(), MAX_PER_SOURCE_TCP_HANDSHAKES)
-            else {
-                ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
-                if let Some(telemetry) = &ctx.telemetry {
-                    telemetry.emit_reject(
-                        peer_addr.ip(),
-                        peer_addr.port(),
-                        ctx.local_tcp_port,
-                        RejectReason::MalformedInitial,
-                        1,
+            // CANCELLATION SAFETY: `listener.accept()` and `sessions.join_next()` are cancel-safe;
+            // neither loses an accepted stream or completed task result when the other branch wins.
+            tokio::select! {
+                accept_res = listener.accept() => {
+                    let Ok((stream, raw_peer)) = accept_res else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let peer_addr = normalize_addr(raw_peer);
+                    if ctx.fast_drop.contains(peer_addr.ip()) {
+                        ctx.fast_drop.record_drops(1);
+                        drop(stream);
+                        continue;
+                    }
+                    if active_sessions.load(Ordering::Acquire) >= MAX_ACTIVE_TCP_SESSIONS {
+                        ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
+                        drop(stream);
+                        continue;
+                    }
+                    let Some(source_guard) =
+                        source_limiter.try_acquire(peer_addr.ip(), MAX_PER_SOURCE_TCP_HANDSHAKES)
+                    else {
+                        ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
+                        if let Some(telemetry) = &ctx.telemetry {
+                            telemetry.emit_reject(
+                                peer_addr.ip(),
+                                peer_addr.port(),
+                                ctx.local_tcp_port,
+                                RejectReason::MalformedInitial,
+                                1,
+                            );
+                        }
+                        drop(stream);
+                        continue;
+                    };
+                    let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+                        ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
+                        drop(source_guard);
+                        drop(stream);
+                        continue;
+                    };
+                    let _best_effort = stream.set_nodelay(true);
+                    let acceptor = acceptor.clone();
+                    let conn_ctx = ctx.clone();
+                    let active_ref = Arc::clone(&active_sessions);
+                    let spawn_rt = ctx.runtime.clone();
+                    sessions.spawn_on(
+                        async move {
+                            handle_inbound_tcp(
+                                conn_ctx,
+                                acceptor,
+                                stream,
+                                peer_addr,
+                                permit,
+                                source_guard,
+                                active_ref,
+                            )
+                            .await;
+                        },
+                        &spawn_rt,
                     );
                 }
-                drop(stream);
-                continue;
-            };
-            let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
-                ctx.counters.rejected_upgrades.fetch_add(1, Ordering::Relaxed);
-                drop(source_guard);
-                drop(stream);
-                continue;
-            };
-            let _best_effort = stream.set_nodelay(true);
-            let acceptor = acceptor.clone();
-            let conn_ctx = ctx.clone();
-            let active_ref = Arc::clone(&active_sessions);
-            ctx.runtime.spawn(async move {
-                handle_inbound_tcp(
-                    conn_ctx,
-                    acceptor,
-                    stream,
-                    peer_addr,
-                    permit,
-                    source_guard,
-                    active_ref,
-                )
-                .await;
-            });
+                Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
+            }
         }
     })
 }
@@ -842,33 +858,47 @@ pub(crate) fn spawn_tcp_supervisor(ctx: TcpFallbackRuntime) -> JoinHandle<()> {
         let mut tick = tokio::time::interval(TCP_SUPERVISOR_TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let dial_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_HANDSHAKES));
+        let mut dials = JoinSet::new();
 
         loop {
-            tick.tick().await;
-            let now = Instant::now();
-            let to_sample = {
-                let guard = ctx.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.peers_needing_udp_confirm()
-            };
-            let rx_samples: Vec<(WgPublicKey, u64)> = to_sample
-                .into_iter()
-                .map(|(key, conn)| (key, crate::mux::authenticated_rx_frames(&conn.stats())))
-                .collect();
-            let plans = {
-                let mut guard = ctx.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.poll_tcp_actions(now, &ctx.settings, &rx_samples)
-            };
+            // CANCELLATION SAFETY: `tick.tick()` and `dials.join_next()` are cancel-safe;
+            // interval state and completed dial outcomes are preserved across `select!` iterations.
+            tokio::select! {
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    let to_sample = {
+                        let guard = ctx.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.peers_needing_udp_confirm()
+                    };
+                    let rx_samples: Vec<(WgPublicKey, u64)> = to_sample
+                        .into_iter()
+                        .map(|(key, conn)| (key, crate::mux::authenticated_rx_frames(&conn.stats())))
+                        .collect();
+                    let plans = {
+                        let mut guard = ctx.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.poll_tcp_actions(now, &ctx.settings, &rx_samples)
+                    };
 
-            for plan in plans {
-                let Ok(permit) = Arc::clone(&dial_sem).try_acquire_owned() else {
-                    let mut guard = ctx.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.on_tcp_dial_failed(plan.peer_key, Instant::now());
-                    continue;
-                };
-                let dial_ctx = ctx.clone();
-                ctx.runtime.spawn(async move {
-                    run_outbound_tcp_dial(dial_ctx, plan, permit).await;
-                });
+                    for plan in plans {
+                        let Ok(permit) = Arc::clone(&dial_sem).try_acquire_owned() else {
+                            let mut guard = ctx
+                                .mux
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.on_tcp_dial_failed(plan.peer_key, Instant::now());
+                            continue;
+                        };
+                        let dial_ctx = ctx.clone();
+                        let spawn_rt = ctx.runtime.clone();
+                        dials.spawn_on(
+                            async move {
+                                run_outbound_tcp_dial(dial_ctx, plan, permit).await;
+                            },
+                            &spawn_rt,
+                        );
+                    }
+                }
+                Some(_) = dials.join_next(), if !dials.is_empty() => {}
             }
         }
     })
@@ -1006,8 +1036,8 @@ async fn run_tcp_session<S>(
     let mut read_pos = 0_usize;
     let mut tmp = [0_u8; 4096];
     let mut keepalive = tokio::time::interval(TCP_KEEPALIVE_INTERVAL);
-    keepalive.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut idle_deadline = tokio::time::Instant::now() + TCP_IDLE_READ_TIMEOUT;
+    keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut idle_deadline = next_tcp_idle_deadline();
 
     // Drain any complete frames already buffered right after the HTTP/1.1 headers.
     if !drain_buffered_frames(&mut read_buf, &mut read_pos, peer_key, remote_addr, &ctx.rx_queue) {
@@ -1016,6 +1046,9 @@ async fn run_tcp_session<S>(
     }
 
     loop {
+        // CANCELLATION SAFETY: `tx_rx.recv()`, `reader.read(&mut tmp)`, `keepalive.tick()`, and
+        // `sleep_until(idle_deadline)` are all cancel-safe; non-cancel-safe `write_all` and `flush`
+        // calls execute strictly inside branch bodies after a branch wins.
         tokio::select! {
             maybe_frame = tx_rx.recv() => {
                 let Some(frame) = maybe_frame else {
@@ -1048,7 +1081,7 @@ async fn run_tcp_session<S>(
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        idle_deadline = tokio::time::Instant::now() + TCP_IDLE_READ_TIMEOUT;
+                        idle_deadline = next_tcp_idle_deadline();
                         if let Some(slice) = tmp.get(..n) {
                             read_buf.extend_from_slice(slice);
                         }
@@ -1070,13 +1103,22 @@ async fn run_tcp_session<S>(
                 }
             }
             () = tokio::time::sleep_until(idle_deadline) => {
-                tracing::debug!(peer = %peer_key, remote = %remote_addr, "TCP/443 fallback session idle timeout");
+                tracing::debug!(
+                    peer = %peer_key,
+                    remote = %remote_addr,
+                    "TCP/443 fallback session idle timeout"
+                );
                 break;
             }
         }
     }
 
     cleanup_session(&ctx, peer_key, session.id);
+}
+
+fn next_tcp_idle_deadline() -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(TCP_IDLE_READ_TIMEOUT).unwrap_or(now)
 }
 
 fn cleanup_session(ctx: &TcpFallbackRuntime, peer_key: WgPublicKey, session_id: u64) {

@@ -530,9 +530,10 @@ pub(crate) fn reverify(
         .ok_or(RowFault::NodeId { got: node_id })?;
     let not_verified = |source| RowFault::Enrol(EnrolRejection::NotVerified { source });
     let redemption = Signed::<Redemption>::decode(redemption).map_err(not_verified)?;
-    let credential = *credentials
+    let credential = credentials
         .get(&(node, redemption.key_id()))
-        .ok_or(RowFault::NoInvite { node })?;
+        .ok_or(RowFault::NoInvite { node })?
+        .clone();
     let redemption = redemption.verify(mesh, credential).map_err(not_verified)?;
     let got = redemption.object().node_id();
     if got != node {

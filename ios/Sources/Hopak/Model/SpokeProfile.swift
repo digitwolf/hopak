@@ -289,11 +289,12 @@ enum ProfileParser {
     static func parse(_ text: String) -> Result<SpokeProfile, ProfileProblem> {
         let trimmedWhole = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedWhole.hasPrefix("hpkadm1.")
+            || trimmedWhole.hasPrefix("hpkadm2.")
             || (trimmedWhole.hasPrefix("{") && trimmedWhole.contains("\"hub_url\"")
-                && trimmedWhole.contains("\"client_cert_der\"")) {
+                && (trimmedWhole.contains("\"client_cert_der\"") || trimmedWhole.contains("\"invite_id\""))) {
             return .failure(ProfileProblem(
-                "This is a Hub Admin Certificate (hpkadm1), not a VPN device profile. Add your VPN profile here "
-                    + "first, then import this admin certificate on the Admin tab."
+                "This is a Hub Admin Certificate or Enrollment Token, not a VPN device profile. Add your VPN "
+                    + "profile here first, then import this admin credential on the Admin tab."
             ))
         }
         if trimmedWhole.hasPrefix("hpk1.") {

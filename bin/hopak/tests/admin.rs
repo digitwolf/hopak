@@ -315,10 +315,10 @@ async fn a_roster_the_agent_refuses_never_reaches_the_coordinator() {
     let endpoint: hopak_proto::Endpoint = "home.example.net:51820".parse().unwrap();
     let message = hopak::roster::init_roster(
         mesh,
-        authority.public_key(),
+        &authority.public_key(),
         "100.80.7.0/24".parse().unwrap(),
         "hub",
-        identity,
+        &identity,
         &endpoint,
         hopakd::wall_now(),
     );
@@ -804,7 +804,7 @@ fn authority(rig: &Rig) -> SigPublicKey {
 }
 
 /// The roster the local agent holds, verified under `authority` and decoded into its wire message.
-async fn held_roster(rig: &Rig, authority: SigPublicKey) -> wire::Roster {
+async fn held_roster(rig: &Rig, authority: &SigPublicKey) -> wire::Roster {
     use hopak_proto::wire::{local_reply::Reply, local_request::Req};
 
     let mut client = hopakd::LocalClient::connect(&rig.paths.agent_socket)
@@ -818,7 +818,7 @@ async fn held_roster(rig: &Rig, authority: SigPublicKey) -> wire::Roster {
         panic!("a state, not {reply:?}");
     };
     let mesh = hopak_proto::MeshId::try_from(state.mesh_id.as_slice()).unwrap();
-    let base = hopak::roster::Base::verify(mesh, authority, state.update.unwrap()).unwrap();
+    let base = hopak::roster::Base::verify(mesh, authority.clone(), state.update.unwrap()).unwrap();
     base.message().unwrap()
 }
 
@@ -859,7 +859,7 @@ async fn node_set_moves_the_spoke_endpoint_that_spoke_add_prints_and_nothing_els
         ("2001:db8::7", "[2001:db8::7]:51820"),
         ("[2001:db8::7]:4500", "[2001:db8::7]:4500"),
     ]) {
-        let before = held_roster(&rig, authority).await;
+        let before = held_roster(&rig, &authority).await;
         let out = node_set(&rig, "hub", given, false).await.unwrap();
         assert!(
             out.contains(&format!("device address of \"hub\": {old} -> {set}\n")),
@@ -881,7 +881,7 @@ async fn node_set_moves_the_spoke_endpoint_that_spoke_add_prints_and_nothing_els
         assert_eq!(status["roster"]["serial"], serial, "{status}");
         assert_eq!(status["node"]["spoke_endpoint"], set, "{status}");
         assert_eq!(rig.coordinator_serial().await, serial);
-        let after = held_roster(&rig, authority).await;
+        let after = held_roster(&rig, &authority).await;
         only_the_spoke_endpoint_changed(before, &after, 1, set);
         set.clone_into(&mut old);
     }
@@ -1085,21 +1085,21 @@ async fn node_set_changes_the_spoke_endpoint_of_a_gateway_member_alone() {
 
     // With --force: the second gateway's endpoint, then the hub's, and nothing else in the roster.
     let authority = authority(&rig);
-    let before = held_roster(&rig, authority).await;
+    let before = held_roster(&rig, &authority).await;
     let out = node_set(&rig, "vps", "198.51.100.9:51820", true).await.unwrap();
     assert!(
         out.contains("device address of \"vps\": none -> 198.51.100.9:51820\n"),
         "{out}"
     );
     assert!(out.contains("(0 device(s) of \"vps\""), "{out}");
-    let after = held_roster(&rig, authority).await;
+    let after = held_roster(&rig, &authority).await;
     only_the_spoke_endpoint_changed(before, &after, 6, "198.51.100.9:51820");
     let out = node_set(&rig, "hub", "hub.example.org", true).await.unwrap();
     assert!(
         out.contains("device address of \"hub\": home.example.net:51820 -> hub.example.org:51820\n"),
         "{out}"
     );
-    let latest = held_roster(&rig, authority).await;
+    let latest = held_roster(&rig, &authority).await;
     only_the_spoke_endpoint_changed(after, &latest, 1, "hub.example.org:51820");
     assert_eq!(rig.status().await["roster"]["serial"], 5);
     agent.stop().await;
@@ -1235,7 +1235,7 @@ async fn device_add_with_the_exit_grants_it_and_prints_a_full_tunnel_configurati
     );
 
     // The grant is in the signed roster, for this device alone, and the agent shows it.
-    let held = held_roster(&rig, authority(&rig)).await;
+    let held = held_roster(&rig, &authority(&rig)).await;
     let exits: Vec<(&str, bool)> = held
         .spokes
         .iter()
@@ -1412,14 +1412,14 @@ async fn exit_on_and_off_sign_the_grant_alone_and_a_value_held_signs_nothing() {
     assert_eq!(last(), before);
 
     // On, signed at the runner's clock: the grant and nothing else, then the two lines to set.
-    let before = held_roster(&rig, authority).await;
+    let before = held_roster(&rig, &authority).await;
     let at = hopakd::wall_now().checked_add_secs(30).unwrap();
     let clock = Clock::from_fn(move || at);
     let out = device_exit(&rig, "phone", true, &[RESOLVER], rig.sign(), clock)
         .await
         .unwrap();
     assert_reports_the_lines_to_set(&out, &mesh);
-    let after = held_roster(&rig, authority).await;
+    let after = held_roster(&rig, &authority).await;
     assert_eq!(after.issued_at, at.as_secs(), "signed at the runner's clock");
     only_the_exit_changed(before, &after, "phone", true);
     assert_eq!(rig.status().await["spokes"][0]["exit"], true);
@@ -1444,7 +1444,7 @@ async fn exit_on_and_off_sign_the_grant_alone_and_a_value_held_signs_nothing() {
     admin::spoke_renew(&rig.paths, &args, &mut Vec::new())
         .await
         .unwrap();
-    let renewed = held_roster(&rig, authority).await;
+    let renewed = held_roster(&rig, &authority).await;
     assert_eq!((renewed.serial, renewed.spokes[0].exit), (4, true));
 
     // Off: the grant and nothing else, and the lines that end the full tunnel.
@@ -1462,7 +1462,7 @@ async fn exit_on_and_off_sign_the_grant_alone_and_a_value_held_signs_nothing() {
         out.contains(&format!("  in [Peer]:       AllowedIPs = {mesh}\n")),
         "{out}"
     );
-    let withdrawn = held_roster(&rig, authority).await;
+    let withdrawn = held_roster(&rig, &authority).await;
     only_the_exit_changed(renewed, &withdrawn, "phone", false);
     assert_eq!(rig.status().await["spokes"][0]["exit"], false);
     let before = last();
@@ -1488,8 +1488,9 @@ fn record_of(
     node: u16,
     cap: u32,
     seq: u64,
+    key_issued_at: u64,
 ) -> wire::Signed {
-    let issued_at = hopakd::wall_now().as_secs();
+    let issued_at = hopakd::wall_now().as_secs().max(key_issued_at);
     let message = wire::NodeRecord {
         mesh_id: mesh.into(),
         node_id: node.into(),
@@ -1505,6 +1506,7 @@ fn record_of(
         cap,
         issued_at,
         not_after: issued_at + 7 * common::DAY,
+        key_issued_at,
         ..wire::NodeRecord::default()
     };
     let payload = hopak_proto::signed::encode_payload(&message).unwrap();
@@ -1613,7 +1615,7 @@ async fn exit_on_wants_the_devices_gateway_to_know_the_exit() {
     );
     assert_eq!(fs::read(rig.paths.admin_dir.join("last-signed")).unwrap(), last);
     let seq = hopakd::wall_now().as_secs();
-    publish_record(&rig, record_of(&vps, mesh, 6, 1, seq), 6, seq).await;
+    publish_record(&rig, record_of(&vps, mesh, 6, 1, seq, seq), 6, seq).await;
     let err = device_exit(&rig, "tab", true, &[RESOLVER], unread, Clock::system())
         .await
         .unwrap_err();
@@ -1625,7 +1627,7 @@ async fn exit_on_wants_the_devices_gateway_to_know_the_exit() {
     );
     assert_eq!(rig.status().await["roster"]["serial"], 2, "nothing was signed");
 
-    publish_record(&rig, record_of(&vps, mesh, 6, 2, seq + 1), 6, seq + 1).await;
+    publish_record(&rig, record_of(&vps, mesh, 6, 2, seq + 1, seq), 6, seq + 1).await;
     let out = device_exit(&rig, "tab", true, &[RESOLVER], sign, Clock::system())
         .await
         .unwrap();

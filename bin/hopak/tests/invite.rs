@@ -489,7 +489,7 @@ async fn invite_prints_the_token_on_one_line_and_shows_the_redemption_and_a_riva
     assert_eq!(token.mesh_id(), mesh);
     assert_eq!(token.roster_serial().get(), 2);
     assert_eq!(token.roster_hash(), hopak_trust::roster_hash(base.roster()));
-    assert_eq!(token.authority_key(), authority(&rig).public_key());
+    assert_eq!(token.authority_key(), Some(&authority(&rig).public_key()));
     let hub_key: WgPublicKey = status["node"]["mesh_key"].as_str().unwrap().parse().unwrap();
     let wg_port = u16::try_from(status["node"]["wg_port"].as_u64().unwrap()).unwrap();
     let introducer = token.introducer();

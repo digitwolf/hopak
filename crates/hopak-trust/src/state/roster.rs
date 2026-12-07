@@ -40,7 +40,7 @@ struct Taken {
 /// The key with this key id among `keys`, with its rank.
 fn find(keys: &[SigPublicKey], key_id: KeyId) -> Option<(usize, SigPublicKey)> {
     keys.iter()
-        .copied()
+        .cloned()
         .enumerate()
         .find(|(_, key)| key.key_id() == key_id)
 }
@@ -91,16 +91,6 @@ fn drop_old_bridges(path: &mut Vec<Kept>) {
     }
 }
 
-impl Judges {
-    /// What judges the first roster of a state.
-    fn of_anchor(anchor: &Anchor) -> Self {
-        Self {
-            keys: vec![anchor.key()],
-            pin: anchor.pin().map(|(_, hash)| hash),
-        }
-    }
-}
-
 impl View {
     /// What `base` and the other rosters of its serial have in common. `base` is the one with the lowest
     /// hash, so the result does not depend on the order in which the rosters arrived.
@@ -110,7 +100,7 @@ impl View {
     /// A spoke goes with its gateway, without which it has no address to reach.
     fn of(base: &Roster, rivals: &[Held]) -> Self {
         let others = || rivals.iter().map(|held| held.roster.object());
-        let authorities = base.authorities().iter().copied();
+        let authorities = base.authorities().iter().cloned();
         let authorities = authorities
             .filter(|key| others().all(|other| other.authorities().contains(key)))
             .collect();
@@ -148,10 +138,51 @@ impl Head {
         roster: Signed<Roster>,
         mesh: MeshId,
     ) -> Result<(Self, Taken), RosterRejection> {
-        let judges = Judges::of_anchor(anchor);
         let key_id = roster.key_id();
-        let Some((rank, key)) = find(&judges.keys, key_id) else {
-            return Err(RosterRejection::UnknownSigner { key_id });
+        let (judges, rank, key) = match anchor {
+            Anchor::AuthorityKey { key } => {
+                let keys = vec![key.clone()];
+                let Some((rank, found)) = find(&keys, key_id) else {
+                    return Err(RosterRejection::UnknownSigner { key_id });
+                };
+                (Judges { keys, pin: None }, rank, found)
+            }
+            Anchor::PinnedRoster { signer, hash, .. } => {
+                let keys = vec![signer.clone()];
+                let Some((rank, found)) = find(&keys, key_id) else {
+                    return Err(RosterRejection::UnknownSigner { key_id });
+                };
+                (
+                    Judges {
+                        keys,
+                        pin: Some(*hash),
+                    },
+                    rank,
+                    found,
+                )
+            }
+            Anchor::PinnedRosterCommit {
+                signer_commit, hash, ..
+            } => {
+                // Locate the committed `SigPublicKey` inside `Roster.authorities` without decoding the rest
+                // of the unverified payload, then verify `Signed<Roster>` before `Roster::from_payload` runs.
+                let resolved =
+                    hopak_proto::signed::scan_roster_authority_by_commit(roster.raw_payload(), signer_commit)
+                        .map_err(|err| RosterRejection::NotVerified {
+                            source: SignedError::Decode(err),
+                        })?;
+                let Some(found) = resolved.filter(|candidate| candidate.key_id() == key_id) else {
+                    return Err(RosterRejection::UnknownSigner { key_id });
+                };
+                (
+                    Judges {
+                        keys: vec![found.clone()],
+                        pin: Some(*hash),
+                    },
+                    0,
+                    found,
+                )
+            }
         };
         let roster = verify(roster, mesh, key)?;
         let serial = roster.object().serial();
@@ -192,10 +223,11 @@ impl Head {
         // revoked by the active mesh CRL are excluded in live mode (rank 0 is never blocked by a CRL).
         let as_successor = revoked_non_root(find(&self.view.authorities, key_id));
         let as_rival = revoked_non_root(find(&self.judges.keys, key_id));
-        let Some((_, key)) = as_successor.or(as_rival) else {
+        let Some((_, key)) = as_successor.as_ref().or(as_rival.as_ref()) else {
             return Err(RosterRejection::UnknownSigner { key_id });
         };
-        let roster = verify(roster, mesh, key)?;
+        let key = key.clone();
+        let roster = verify(roster, mesh, key.clone())?;
         let (held, serial) = (self.serial(), roster.object().serial());
         // A key id names one key in each list; should two lists ever name different keys by one id, only
         // the key the signature was checked against has a rank.

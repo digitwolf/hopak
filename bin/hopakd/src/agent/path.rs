@@ -64,6 +64,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     fn own_path(&self) -> OwnPath {
         let statics = self
             .anchor
+            .as_ref()
             .and_then(|anchor| self.state.as_ref()?.member(anchor.node))
             .map(|member| {
                 member

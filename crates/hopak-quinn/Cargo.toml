@@ -13,6 +13,7 @@ base64.workspace = true
 bytes.workspace = true
 hkdf.workspace = true
 hopak-core.workspace = true
+hopak-pki.workspace = true
 hopak-proto.workspace = true
 hopak-trust.workspace = true
 quinn.workspace = true

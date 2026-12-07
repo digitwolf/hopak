@@ -291,6 +291,7 @@ fn build_test_invite_token(
         invite_seed: invite_seed_bytes.to_vec(),
         not_after: T0 + 3600,
         dial_out: false,
+        authority_pub_sha384: Vec::new(),
     };
     let token_text = token::encode(&wire_token).expect("encode token");
     (pinned_roster, signed_pinned, invite_wg, token_text)

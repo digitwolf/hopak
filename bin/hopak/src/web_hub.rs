@@ -630,6 +630,8 @@ fn build_tunnel_overrides(
         ),
         owner_ca_cert: ca_path,
         participant_cert: leaf_path,
+        ca_trust: None,
+        trusted_roots_dir: None,
         defense: build_defense_overrides(base, &req, allow_entries)?,
         tcp_fallback: Some(
             pick(&req.tcp_fallback, base.tcp_fallback.to_string())

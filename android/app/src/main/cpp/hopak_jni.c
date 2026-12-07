@@ -30,7 +30,16 @@
 
 #define LOG_TAG "HopakEngine"
 #define MAX_JNI_SECRET_BYTES 131072U
-#define FATAL_BUF_CAP 512U
+/* Exceeds Rust `logging::MAX_LINE` (512 bytes) so fatal log lines are never truncated mid-UTF-8. */
+#define FATAL_BUF_CAP 520U
+
+typedef enum {
+    COPY_OK = 0,
+    COPY_NULL = 1,
+    COPY_OVERSIZE = 2,
+    COPY_OOM = 3,
+    COPY_JNI_EXC = 4,
+} CopyStatus;
 
 static pthread_mutex_t g_fatal_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_fatal_msg[FATAL_BUF_CAP];
@@ -47,33 +56,51 @@ static void secure_wipe(void *ptr, size_t len) {
 }
 
 /* Copies a Java `byte[]` into a newly allocated NUL-terminated buffer of `len + 1` bytes.
- * Writes `*out_len = len`. Returns NULL on NULL input, oversize input, or OOM. */
-static char *copy_byte_array_cstr(JNIEnv *env, jbyteArray arr, size_t max_bytes, size_t *out_len) {
+ * Sets `*out_buf` and `*out_len` on `COPY_OK`, or clears both on failure. Never invokes
+ * further JNI functions once `ExceptionCheck` is true (`COPY_JNI_EXC`). */
+static CopyStatus copy_byte_array_cstr(
+    JNIEnv *env,
+    jbyteArray arr,
+    size_t max_bytes,
+    char **out_buf,
+    size_t *out_len
+) {
+    *out_buf = NULL;
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        return COPY_JNI_EXC;
+    }
     if (arr == NULL) {
-        return NULL;
+        return COPY_NULL;
     }
     jsize raw_len = (*env)->GetArrayLength(env, arr);
-    if (raw_len < 0 || (size_t)raw_len > max_bytes) {
-        return NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        return COPY_JNI_EXC;
+    }
+    if (raw_len < 0 || (size_t)raw_len > max_bytes || (size_t)raw_len == SIZE_MAX) {
+        return COPY_OVERSIZE;
     }
     size_t len = (size_t)raw_len;
     char *buf = (char *)malloc(len + 1U);
     if (buf == NULL) {
-        return NULL;
+        return COPY_OOM;
     }
     if (len > 0) {
         (*env)->GetByteArrayRegion(env, arr, 0, raw_len, (jbyte *)buf);
         if ((*env)->ExceptionCheck(env)) {
             secure_wipe(buf, len + 1U);
             free(buf);
-            return NULL;
+            return COPY_JNI_EXC;
         }
     }
     buf[len] = '\0';
+    *out_buf = buf;
     if (out_len != NULL) {
         *out_len = len;
     }
-    return buf;
+    return COPY_OK;
 }
 
 static void free_wiped_cstr(char *buf, size_t len) {
@@ -83,19 +110,80 @@ static void free_wiped_cstr(char *buf, size_t len) {
     }
 }
 
+/* Converts a NUL-terminated UTF-8 C string to `jstring` safely under Android ART CheckJNI.
+ * Pure non-NUL ASCII (`0x01..=0x7F`) fast-paths directly into `NewStringUTF`; any non-ASCII,
+ * 4-byte supplementary, or truncated/ill-formed UTF-8 bytes are sanitized to `'?'` in a
+ * temporary buffer first so `NewStringUTF` never aborts on Modified UTF-8. */
+static jstring new_safe_jstring_utf8(JNIEnv *env, const char *utf8) {
+    if (utf8 == NULL || (*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    size_t len = 0;
+    int pure_ascii = 1;
+    while (utf8[len] != '\0') {
+        if ((unsigned char)utf8[len] > 0x7FU) {
+            pure_ascii = 0;
+        }
+        len++;
+    }
+    if (pure_ascii) {
+        return (*env)->NewStringUTF(env, utf8);
+    }
+    char *clean = (char *)malloc(len + 1U);
+    if (clean == NULL) {
+        return NULL;
+    }
+    size_t i = 0;
+    size_t out = 0;
+    while (i < len) {
+        unsigned char b = (unsigned char)utf8[i];
+        if (b <= 0x7FU) {
+            clean[out++] = (char)b;
+            i++;
+        } else if (b >= 0xC2U && b <= 0xDFU && i + 1U < len &&
+                   ((unsigned char)utf8[i + 1U] & 0xC0U) == 0x80U) {
+            clean[out++] = '?';
+            i += 2U;
+        } else if (b >= 0xE0U && b <= 0xEFU && i + 2U < len &&
+                   ((unsigned char)utf8[i + 1U] & 0xC0U) == 0x80U &&
+                   ((unsigned char)utf8[i + 2U] & 0xC0U) == 0x80U) {
+            clean[out++] = '?';
+            i += 3U;
+        } else if (b >= 0xF0U && b <= 0xF4U && i + 3U < len &&
+                   ((unsigned char)utf8[i + 1U] & 0xC0U) == 0x80U &&
+                   ((unsigned char)utf8[i + 2U] & 0xC0U) == 0x80U &&
+                   ((unsigned char)utf8[i + 3U] & 0xC0U) == 0x80U) {
+            clean[out++] = '?';
+            i += 4U;
+        } else {
+            clean[out++] = '?';
+            i++;
+        }
+    }
+    clean[out] = '\0';
+    jstring jstr = (*env)->NewStringUTF(env, clean);
+    free(clean);
+    return jstr;
+}
+
 static void android_spoke_log_cb(void *ctx, int32_t level, const char *line) {
     (void)ctx;
     const char *safe_line = (line != NULL) ? line : "";
     int prio = ANDROID_LOG_INFO;
     switch (level) {
-        case HPK_LOG_FATAL:
+        case HPK_LOG_FATAL: {
             prio = ANDROID_LOG_FATAL;
             pthread_mutex_lock(&g_fatal_mu);
-            strncpy(g_fatal_msg, safe_line, FATAL_BUF_CAP - 1U);
-            g_fatal_msg[FATAL_BUF_CAP - 1U] = '\0';
+            size_t n = 0;
+            while (n < FATAL_BUF_CAP - 1U && safe_line[n] != '\0') {
+                g_fatal_msg[n] = safe_line[n];
+                n++;
+            }
+            g_fatal_msg[n] = '\0';
             g_has_fatal = 1;
             pthread_mutex_unlock(&g_fatal_mu);
             break;
+        }
         case HPK_LOG_ERROR:
             prio = ANDROID_LOG_ERROR;
             break;
@@ -115,22 +203,33 @@ static void android_spoke_log_cb(void *ctx, int32_t level, const char *line) {
 JNIEXPORT jstring JNICALL
 Java_org_hopak_app_jni_HopakNative_spokeSummary(JNIEnv *env, jobject thiz, jbyteArray config_utf8) {
     (void)thiz;
-    if (config_utf8 == NULL) {
+    if (config_utf8 == NULL || (*env)->ExceptionCheck(env)) {
         return NULL;
     }
+    char *cfg = NULL;
     size_t cfg_len = 0;
     /* Allow slightly over 4096 so Rust's own line/length error JSON path can report oversize text. */
-    char *cfg = copy_byte_array_cstr(env, config_utf8, MAX_JNI_SECRET_BYTES, &cfg_len);
-    if (cfg == NULL) {
-        return (*env)->NewStringUTF(
-            env, "{\"error\":\"the configuration exceeds maximum buffer size\",\"code\":-2}");
+    CopyStatus st = copy_byte_array_cstr(env, config_utf8, MAX_JNI_SECRET_BYTES, &cfg, &cfg_len);
+    switch (st) {
+        case COPY_OK:
+            break;
+        case COPY_OVERSIZE:
+            return new_safe_jstring_utf8(
+                env, "{\"error\":\"the configuration exceeds maximum buffer size\",\"code\":-2}");
+        case COPY_OOM:
+            return new_safe_jstring_utf8(
+                env, "{\"error\":\"native memory allocation failed\",\"code\":-12}");
+        case COPY_NULL:
+        case COPY_JNI_EXC:
+        default:
+            return NULL;
     }
     char *json = hpk_spoke_summary(cfg);
     free_wiped_cstr(cfg, cfg_len);
     if (json == NULL) {
         return NULL;
     }
-    jstring out = (*env)->NewStringUTF(env, json);
+    jstring out = new_safe_jstring_utf8(env, json);
     hpk_free(json);
     return out;
 }
@@ -145,22 +244,29 @@ Java_org_hopak_app_jni_HopakNative_spokeStart(
     jbyteArray options_utf8
 ) {
     (void)thiz;
-    if (config_utf8 == NULL) {
+    if ((*env)->ExceptionCheck(env) || config_utf8 == NULL) {
         return -1; /* HPK_ERR_NULL_ARGUMENT */
     }
+    char *cfg = NULL;
     size_t cfg_len = 0;
-    char *cfg = copy_byte_array_cstr(env, config_utf8, MAX_JNI_SECRET_BYTES, &cfg_len);
-    if (cfg == NULL) {
-        return -2; /* HPK_ERR_INVALID_STRING */
+    CopyStatus cfg_st = copy_byte_array_cstr(env, config_utf8, MAX_JNI_SECRET_BYTES, &cfg, &cfg_len);
+    if (cfg_st != COPY_OK) {
+        if (cfg_st == COPY_OOM) {
+            return -9; /* HPK_ERR_RUNTIME */
+        }
+        return (cfg_st == COPY_JNI_EXC) ? -1 : -2; /* HPK_ERR_INVALID_STRING */
     }
 
-    size_t opt_len = 0;
     char *opt = NULL;
+    size_t opt_len = 0;
     if (options_utf8 != NULL) {
-        opt = copy_byte_array_cstr(env, options_utf8, MAX_JNI_SECRET_BYTES, &opt_len);
-        if (opt == NULL) {
+        CopyStatus opt_st = copy_byte_array_cstr(env, options_utf8, MAX_JNI_SECRET_BYTES, &opt, &opt_len);
+        if (opt_st != COPY_OK) {
             free_wiped_cstr(cfg, cfg_len);
-            return -13; /* HPK_ERR_INVALID_OPTIONS */
+            if (opt_st == COPY_OOM) {
+                return -9; /* HPK_ERR_RUNTIME */
+            }
+            return (opt_st == COPY_JNI_EXC) ? -1 : -13; /* HPK_ERR_INVALID_OPTIONS */
         }
     }
 
@@ -193,7 +299,7 @@ Java_org_hopak_app_jni_HopakNative_spokeStart(
 JNIEXPORT jint JNICALL
 Java_org_hopak_app_jni_HopakNative_spokeSetEndpoint(JNIEnv *env, jobject thiz, jstring endpoint) {
     (void)thiz;
-    if (endpoint == NULL) {
+    if (endpoint == NULL || (*env)->ExceptionCheck(env)) {
         return -1;
     }
     const char *ep_cstr = (*env)->GetStringUTFChars(env, endpoint, NULL);
@@ -229,11 +335,14 @@ Java_org_hopak_app_jni_HopakNative_spokeWake(JNIEnv *env, jobject thiz) {
 JNIEXPORT jstring JNICALL
 Java_org_hopak_app_jni_HopakNative_spokeStatus(JNIEnv *env, jobject thiz) {
     (void)thiz;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
     char *json = hpk_spoke_status();
     if (json == NULL) {
         return NULL;
     }
-    jstring out = (*env)->NewStringUTF(env, json);
+    jstring out = new_safe_jstring_utf8(env, json);
     hpk_free(json);
     return out;
 }
@@ -248,6 +357,9 @@ Java_org_hopak_app_jni_HopakNative_spokeStop(JNIEnv *env, jobject thiz) {
 JNIEXPORT jstring JNICALL
 Java_org_hopak_app_jni_HopakNative_spokeTakeFatalError(JNIEnv *env, jobject thiz) {
     (void)thiz;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
     char copy[FATAL_BUF_CAP];
     int had_fatal = 0;
     pthread_mutex_lock(&g_fatal_mu);
@@ -261,27 +373,38 @@ Java_org_hopak_app_jni_HopakNative_spokeTakeFatalError(JNIEnv *env, jobject thiz
     if (!had_fatal) {
         return NULL;
     }
-    return (*env)->NewStringUTF(env, copy);
+    return new_safe_jstring_utf8(env, copy);
 }
 
 JNIEXPORT jstring JNICALL
 Java_org_hopak_app_jni_HopakNative_joinTokenSummary(JNIEnv *env, jobject thiz, jbyteArray token_utf8) {
     (void)thiz;
-    if (token_utf8 == NULL) {
+    if (token_utf8 == NULL || (*env)->ExceptionCheck(env)) {
         return NULL;
     }
+    char *tok = NULL;
     size_t tok_len = 0;
-    char *tok = copy_byte_array_cstr(env, token_utf8, MAX_JNI_SECRET_BYTES, &tok_len);
-    if (tok == NULL) {
-        return (*env)->NewStringUTF(
-            env, "{\"ok\":false,\"code\":-3,\"error\":\"join token exceeds maximum length\"}");
+    CopyStatus st = copy_byte_array_cstr(env, token_utf8, MAX_JNI_SECRET_BYTES, &tok, &tok_len);
+    switch (st) {
+        case COPY_OK:
+            break;
+        case COPY_OVERSIZE:
+            return new_safe_jstring_utf8(
+                env, "{\"ok\":false,\"code\":-3,\"error\":\"join token exceeds maximum length\"}");
+        case COPY_OOM:
+            return new_safe_jstring_utf8(
+                env, "{\"ok\":false,\"code\":-12,\"error\":\"native memory allocation failed\"}");
+        case COPY_NULL:
+        case COPY_JNI_EXC:
+        default:
+            return NULL;
     }
     char *json = hpk_member_join_token_summary(tok);
     free_wiped_cstr(tok, tok_len);
     if (json == NULL) {
         return NULL;
     }
-    jstring out = (*env)->NewStringUTF(env, json);
+    jstring out = new_safe_jstring_utf8(env, json);
     hpk_member_free_string(json);
     return out;
 }
@@ -294,19 +417,36 @@ Java_org_hopak_app_jni_HopakNative_memberCreate(
     jlongArray out_handle
 ) {
     (void)thiz;
+    if ((*env)->ExceptionCheck(env)) {
+        return HPK_ERR_NULL_ARGUMENT;
+    }
     if (config_json_utf8 == NULL || out_handle == NULL) {
         return HPK_ERR_NULL_ARGUMENT;
     }
-    if ((*env)->GetArrayLength(env, out_handle) < 1) {
+    jsize out_len = (*env)->GetArrayLength(env, out_handle);
+    if ((*env)->ExceptionCheck(env) || out_len < 1) {
         return HPK_ERR_NULL_ARGUMENT;
     }
     jlong zero = 0;
     (*env)->SetLongArrayRegion(env, out_handle, 0, 1, &zero);
+    if ((*env)->ExceptionCheck(env)) {
+        return HPK_ERR_NULL_ARGUMENT;
+    }
 
+    char *cfg = NULL;
     size_t cfg_len = 0;
-    char *cfg = copy_byte_array_cstr(env, config_json_utf8, MAX_JNI_SECRET_BYTES, &cfg_len);
-    if (cfg == NULL) {
-        return HPK_ERR_INPUT_TOO_LONG;
+    CopyStatus st = copy_byte_array_cstr(env, config_json_utf8, MAX_JNI_SECRET_BYTES, &cfg, &cfg_len);
+    switch (st) {
+        case COPY_OK:
+            break;
+        case COPY_OVERSIZE:
+            return HPK_ERR_INPUT_TOO_LONG;
+        case COPY_OOM:
+            return HPK_ERR_ALLOCATION;
+        case COPY_NULL:
+        case COPY_JNI_EXC:
+        default:
+            return HPK_ERR_NULL_ARGUMENT;
     }
 
     HpkMember *member = NULL;
@@ -316,6 +456,10 @@ Java_org_hopak_app_jni_HopakNative_memberCreate(
     if (rc == HPK_OK && member != NULL) {
         jlong raw_ptr = (jlong)(uintptr_t)member;
         (*env)->SetLongArrayRegion(env, out_handle, 0, 1, &raw_ptr);
+        if ((*env)->ExceptionCheck(env)) {
+            hpk_member_destroy(member);
+            return HPK_ERR_INTERNAL_PANIC;
+        }
     }
     return (jint)rc;
 }
@@ -338,7 +482,7 @@ Java_org_hopak_app_jni_HopakNative_memberNetworkChanged(
     jstring path_json
 ) {
     (void)thiz;
-    if (handle == 0) {
+    if (handle == 0 || (*env)->ExceptionCheck(env)) {
         return HPK_ERR_NULL_ARGUMENT;
     }
     const char *path_cstr = NULL;
@@ -379,14 +523,14 @@ Java_org_hopak_app_jni_HopakNative_memberWake(JNIEnv *env, jobject thiz, jlong h
 JNIEXPORT jstring JNICALL
 Java_org_hopak_app_jni_HopakNative_memberStatusJson(JNIEnv *env, jobject thiz, jlong handle) {
     (void)thiz;
-    if (handle == 0) {
+    if (handle == 0 || (*env)->ExceptionCheck(env)) {
         return NULL;
     }
     char *json = hpk_member_status_json((HpkMember *)(uintptr_t)handle);
     if (json == NULL) {
         return NULL;
     }
-    jstring out = (*env)->NewStringUTF(env, json);
+    jstring out = new_safe_jstring_utf8(env, json);
     hpk_member_free_string(json);
     return out;
 }

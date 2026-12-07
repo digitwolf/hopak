@@ -3,7 +3,6 @@
 //! `.conf` importer (`DESIGN.md` section 5.10, `designs/home-edge-shield.md` §1, §3.2).
 
 use std::fmt;
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -247,19 +246,17 @@ impl EdgeSettings {
     /// Returns [`EdgeFilesError`] if the file exists but cannot be read or parsed cleanly.
     pub fn load(state_dir: &Path) -> Result<Self, EdgeFilesError> {
         let path = state_dir.join(EDGE_CONFIG_FILE);
-        let meta = match fs::metadata(&path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => return Err(EdgeFilesError::Io { path, source }),
-        };
-        if meta.len() > MAX_CONFIG_FILE_BYTES {
-            return Err(EdgeFilesError::TooLarge { path });
-        }
-        let text = fs::read_to_string(&path).map_err(|source| EdgeFilesError::Io {
+        let cap = usize::try_from(MAX_CONFIG_FILE_BYTES).unwrap_or(256 * 1024);
+        let read = files::read_bounded_secret(&path, cap).map_err(|source| EdgeFilesError::Io {
             path: path.clone(),
             source,
         })?;
-        let val: Value = serde_json::from_str(&text).map_err(|_err| EdgeFilesError::Parse {
+        let bytes = match read {
+            None => return Ok(Self::default()),
+            Some(Bounded::TooLong(_)) => return Err(EdgeFilesError::TooLarge { path }),
+            Some(Bounded::Read(raw)) => raw,
+        };
+        let val: Value = serde_json::from_slice(&bytes).map_err(|_err| EdgeFilesError::Parse {
             reason: "malformed JSON",
         })?;
         Self::from_json(&val)
@@ -670,11 +667,7 @@ pub fn delete_external_wg_secret(state_dir: &Path, name: &str) -> Result<(), Edg
         });
     }
     let path = state_dir.join(EXT_EXITS_DIR).join(format!("{name}.key"));
-    if !path.exists() {
-        return Ok(());
-    }
-    let _ignored = fs::write(&path, [0_u8; 64]);
-    fs::remove_file(&path).map_err(|source| EdgeFilesError::Io { path, source })
+    files::wipe_and_remove_secret(&path, 64).map_err(|source| EdgeFilesError::Io { path, source })
 }
 
 /// Parses a standard WireGuard `.conf` file (`[Interface]` + `[Peer]`) into public

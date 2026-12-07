@@ -567,7 +567,7 @@ fn carriers(signed: &wire::Signed) -> [wire::Envelope; 6] {
 #[test]
 fn a_signed_object_in_a_frame_is_held_to_the_limit_of_a_signed_object() -> TestResult {
     let limit = hopak_proto::signed::MAX_SIGNED_LEN;
-    assert_eq!(limit, 131_200);
+    assert_eq!(limit, 136_192);
     for at_limit in carriers(&signed_of_len(limit)) {
         let mut out = Vec::new();
         frame::encode(&at_limit, &mut out)?;
@@ -590,7 +590,7 @@ fn a_signed_object_in_a_frame_is_held_to_the_limit_of_a_signed_object() -> TestR
     }
     assert_eq!(
         error.to_string(),
-        "signed object in the frame is 131201 bytes long, the limit is 131200"
+        "signed object in the frame is 136193 bytes long, the limit is 136192"
     );
     Ok(())
 }

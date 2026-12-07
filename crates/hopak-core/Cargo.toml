@@ -8,10 +8,12 @@ publish.workspace = true
 description = "hopak: sans-IO core (backend contract, netmap and differ, candidate sanitiser)"
 
 [dependencies]
-thiserror.workspace = true
 hopak-policy.workspace = true
 hopak-proto.workspace = true
 hopak-trust.workspace = true
+# MIT OR Apache-2.0.
+sha2.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -29,7 +29,8 @@ impl Roles {
     pub const EDGE: Self = Self(32);
     /// All four hub roles: coordinator, relay, gateway and witness (a home-only hub).
     pub const ALL: Self = Self(15);
-    /// Every defined role bit recognized by this version (`coordinator | relay | gateway | witness | exit | edge`).
+    /// Every defined role bit recognized by this version
+    /// (`coordinator | relay | gateway | witness | exit | edge`).
     pub const KNOWN: Self = Self(63);
 
     /// Each single role with its name, in bit order.

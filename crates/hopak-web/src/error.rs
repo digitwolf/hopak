@@ -13,6 +13,27 @@ use crate::perms::Permission;
 /// Boxed cause for dependency errors that stay private to `hopak-web`.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// Category of rate limit or concurrency cap that rejected a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitKind {
+    /// Login password brute-force limiter (`/api/v1/auth/login`).
+    Login,
+    /// Authority vault passphrase backoff limiter (`/api/v1/authority/unlock`).
+    AuthorityUnlock,
+    /// Bounded Argon2id concurrency semaphore (`MAX_CONCURRENT_ARGON2`).
+    KeyDerivationBusy,
+}
+
+impl fmt::Display for RateLimitKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Login => f.write_str("too many login attempts"),
+            Self::AuthorityUnlock => f.write_str("too many authority unlock attempts"),
+            Self::KeyDerivationBusy => f.write_str("key derivation is busy"),
+        }
+    }
+}
+
 /// Errors returned by `hopak-web` subsystems (PKI, persistence, authentication, and server setup).
 #[derive(Debug, Error)]
 pub enum WebError {
@@ -84,10 +105,12 @@ pub enum WebError {
         required: Permission,
     },
 
-    /// Too many failed login attempts for this client/account.
-    #[error("too many login attempts; retry in {retry_after_secs}s")]
+    /// Request rejected by brute-force rate limiting or Argon2id concurrency cap.
+    #[error("{kind}; retry in {retry_after_secs}s")]
     RateLimited {
-        /// Seconds remaining until login retries are allowed.
+        /// Rate-limited operation category.
+        kind: RateLimitKind,
+        /// Seconds remaining until retries are allowed.
         retry_after_secs: u64,
     },
 

@@ -26,6 +26,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::error::ResolvectlError;
+use crate::nft::spawn_command;
 
 /// How long one run of `resolvectl` may take before it is killed. It waits on D-Bus and systemd-resolved,
 /// and the agent's one thread waits on it.
@@ -124,15 +125,16 @@ impl Resolvectl {
 
     async fn run(&self, command: &'static str, link: &str, args: &[String]) -> Result<(), ResolvectlError> {
         let program = || self.program.clone();
-        let child = Command::new(&self.program)
-            .arg(command)
+        let mut cmd = Command::new(&self.program);
+        cmd.arg(command)
             .arg(link)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let child = spawn_command(&mut cmd)
+            .await
             .map_err(|source| ResolvectlError::Spawn {
                 program: program(),
                 source,

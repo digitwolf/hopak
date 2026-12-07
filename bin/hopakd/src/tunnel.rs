@@ -16,6 +16,7 @@ use hopak_core::{
     DEFAULT_TCP_FALLBACK_PORT, DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
     TunnelSettingError,
 };
+use hopak_pki::{DEFAULT_CUSTOM_ROOTS_DIR, TrustPolicy, decode_pem_cert_chain_or_der};
 
 use crate::defense::{DefenseOverrides, DefenseSettings, parse_allow_list, resolve_defense_settings};
 use crate::error::StateError;
@@ -42,11 +43,14 @@ pub const fn compiled_backends() -> SupportedProtocols {
 }
 
 /// Returns the default active mesh tunnel backend for this binary's compiled feature set.
+///
+/// Post-quantum QUIC + X.509 mTLS (`BackendKind::Quinn`) is the primary default whenever
+/// `backend-quinn` is compiled in; in-kernel WireGuard (`BackendKind::Kernel`) is the fallback.
 pub const fn default_backend() -> BackendKind {
-    if cfg!(feature = "backend-kernel") {
-        BackendKind::Kernel
-    } else {
+    if cfg!(feature = "backend-quinn") {
         BackendKind::Quinn
+    } else {
+        BackendKind::Kernel
     }
 }
 
@@ -72,10 +76,16 @@ pub struct TunnelSettings {
     pub pq_sig: PqSig,
     /// Outer QUIC congestion controller (`unconstrained` or `bbr`).
     pub congestion: CongestionKind,
-    /// DER-encoded Owner Root CA certificate (`owner-ca` mode).
+    /// DER-encoded Owner Root CA certificate (`owner-ca` mode, optional when chaining to
+    /// compiled-in `OFFICIAL_ROOT_CAS` or `ca_trust`).
     pub owner_ca_cert_der: Option<Vec<u8>>,
-    /// DER-encoded participant leaf certificate signed by the Owner Root CA (`owner-ca` mode).
+    /// DER-encoded participant leaf certificate signed by the Owner CA (`owner-ca` mode).
     pub participant_cert_der: Option<Vec<u8>>,
+    /// Ordered DER certificate chain `[leaf_der, intermediate_der, ...]` loaded from PEM/DER.
+    pub participant_chain_der: Vec<Vec<u8>>,
+    /// Multi-root CA trust policy (`official-only` by default; `official+custom` or `custom-only`
+    /// when opted in).
+    pub ca_trust: TrustPolicy,
     /// Adaptive UDP port defense firewall settings (`designs/udp-port-defense-firewall.md` §3.3).
     pub defense: DefenseSettings,
     /// Automatic UDP-to-TCP/443 TLS 1.3 fallback policy (`auto`, `off`, or `force`).
@@ -103,6 +113,8 @@ impl Default for TunnelSettings {
             congestion: CongestionKind::Unconstrained,
             owner_ca_cert_der: None,
             participant_cert_der: None,
+            participant_chain_der: Vec::new(),
+            ca_trust: TrustPolicy::OfficialOnly,
             defense: DefenseSettings::default(),
             tcp_fallback: TcpFallbackMode::Auto,
             tcp_fallback_port: DEFAULT_TCP_FALLBACK_PORT,
@@ -133,10 +145,14 @@ pub struct TunnelOverrides {
     pub pq_sig: Option<PqSig>,
     /// Override for the outer QUIC congestion controller.
     pub congestion: Option<CongestionKind>,
-    /// Path to the DER-encoded Owner Root CA certificate (`owner-ca` mode).
+    /// Path to the DER/PEM Owner Root CA certificate (`owner-ca` mode, optional with official roots).
     pub owner_ca_cert: Option<PathBuf>,
-    /// Path to this node's DER-encoded participant certificate (`owner-ca` mode).
+    /// Path to this node's DER or multi-cert PEM participant chain (`owner-ca` mode).
     pub participant_cert: Option<PathBuf>,
+    /// Override for Root CA trust policy (`official-only`, `official+custom`, or `custom-only`).
+    pub ca_trust: Option<String>,
+    /// Directory containing guarded custom Root CA `.crt`/`.pem` files (`/etc/hopak/trusted-roots.d`).
+    pub trusted_roots_dir: Option<PathBuf>,
     /// Overrides for adaptive UDP port defense settings.
     pub defense: DefenseOverrides,
     /// Override for the TCP/443 fallback mode (`auto`, `off`, or `force`).
@@ -150,9 +166,10 @@ pub struct TunnelOverrides {
 }
 
 impl TunnelSettings {
-    /// Returns `true` if Owner Root CA + participant DER material has been loaded.
+    /// Returns `true` if `OwnerCa` participant chain or root + leaf DER material has been loaded.
     pub const fn owner_ca_configured(&self) -> bool {
-        self.owner_ca_cert_der.is_some() && self.participant_cert_der.is_some()
+        !self.participant_chain_der.is_empty()
+            || (self.owner_ca_cert_der.is_some() && self.participant_cert_der.is_some())
     }
 
     /// Converts into [`hopak_quinn::QuinnSettings`] for `device` when compiled with `backend-quinn`.
@@ -184,6 +201,8 @@ impl TunnelSettings {
             pq_sig: self.pq_sig,
             congestion: self.congestion,
             owner_ca,
+            participant_chain_der: self.participant_chain_der.clone(),
+            ca_trust: self.ca_trust.clone(),
             tcp_fallback: hopak_quinn::TcpFallbackSettings {
                 mode: self.tcp_fallback,
                 port: self.tcp_fallback_port,
@@ -238,6 +257,15 @@ impl TunnelSettings {
         let _infallible = writeln!(text, "pq_kem = {}", self.pq_kem);
         let _infallible = writeln!(text, "pq_sig = {}", self.pq_sig);
         let _infallible = writeln!(text, "congestion = {}", self.congestion);
+        if self.ca_trust != TrustPolicy::OfficialOnly {
+            let _infallible = writeln!(text, "ca_trust = {}", self.ca_trust.mode_name());
+            if let TrustPolicy::OfficialPlusCustom { dir, .. } | TrustPolicy::CustomOnly { dir, .. } =
+                &self.ca_trust
+                && dir != Path::new(DEFAULT_CUSTOM_ROOTS_DIR)
+            {
+                let _infallible = writeln!(text, "trusted_roots_dir = {}", dir.display());
+            }
+        }
         if let Some((ca, leaf)) = cert_paths {
             let _infallible = writeln!(text, "owner_ca_cert = {}", ca.display());
             let _infallible = writeln!(text, "participant_cert = {}", leaf.display());
@@ -300,6 +328,8 @@ fn merge_overrides(base: TunnelOverrides, high: &TunnelOverrides) -> TunnelOverr
         congestion: high.congestion.or(base.congestion),
         owner_ca_cert: high.owner_ca_cert.clone().or(base.owner_ca_cert),
         participant_cert: high.participant_cert.clone().or(base.participant_cert),
+        ca_trust: high.ca_trust.clone().or(base.ca_trust),
+        trusted_roots_dir: high.trusted_roots_dir.clone().or(base.trusted_roots_dir),
         defense: high.defense.clone(),
         tcp_fallback: high.tcp_fallback.or(base.tcp_fallback),
         tcp_fallback_port: high.tcp_fallback_port.or(base.tcp_fallback_port),
@@ -447,23 +477,62 @@ fn load_owner_ca_material(
     merged: &TunnelOverrides,
     settings_path: &Path,
 ) -> Result<(), StateError> {
+    if let Some(raw_trust) = merged.ca_trust.as_deref() {
+        let dir = merged
+            .trusted_roots_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CUSTOM_ROOTS_DIR));
+        out.ca_trust = match raw_trust {
+            "official-only" => TrustPolicy::OfficialOnly,
+            "official+custom" => TrustPolicy::OfficialPlusCustom {
+                dir,
+                require_root_owner: true,
+            },
+            "custom-only" => TrustPolicy::CustomOnly {
+                dir,
+                require_root_owner: true,
+            },
+            other => {
+                return Err(StateError::SettingsSyntax {
+                    path: settings_path.to_owned(),
+                    line: 0,
+                    detail: format!(
+                        "invalid ca_trust `{other}` (expected official-only, official+custom, or custom-only)"
+                    ),
+                });
+            }
+        };
+    }
+
     let uses_quinn = out.backend == BackendKind::Quinn || out.gw_backend == BackendKind::Quinn;
-    if merged.owner_ca_cert.is_some() || merged.participant_cert.is_some() {
-        let (Some(ca_path), Some(leaf_path)) = (&merged.owner_ca_cert, &merged.participant_cert) else {
+    match (&merged.owner_ca_cert, &merged.participant_cert) {
+        (Some(ca_path), Some(leaf_path)) => {
+            let ca_chain = read_cert_chain(ca_path)?;
+            let leaf_chain = read_cert_chain(leaf_path)?;
+            out.owner_ca_cert_der = ca_chain.into_iter().next();
+            out.participant_cert_der = leaf_chain.first().cloned();
+            out.participant_chain_der = leaf_chain;
+        }
+        (None, Some(leaf_path)) => {
+            let leaf_chain = read_cert_chain(leaf_path)?;
+            out.participant_cert_der = leaf_chain.first().cloned();
+            out.participant_chain_der = leaf_chain;
+        }
+        (Some(_ca_only), None) => {
             return Err(StateError::SettingsSyntax {
                 path: settings_path.to_owned(),
                 line: 0,
                 detail: "both owner_ca_cert and participant_cert must be set together".to_owned(),
             });
-        };
-        out.owner_ca_cert_der = Some(read_cert_der(ca_path)?);
-        out.participant_cert_der = Some(read_cert_der(leaf_path)?);
-    } else if uses_quinn && out.cert_mode == CertMode::OwnerCa {
-        return Err(StateError::SettingsSyntax {
-            path: settings_path.to_owned(),
-            line: 0,
-            detail: "owner-CA mode requires root CA and participant certificate material".to_owned(),
-        });
+        }
+        (None, None) if uses_quinn && out.cert_mode == CertMode::OwnerCa => {
+            return Err(StateError::SettingsSyntax {
+                path: settings_path.to_owned(),
+                line: 0,
+                detail: "owner-CA mode requires root CA and participant certificate material".to_owned(),
+            });
+        }
+        (None, None) => {}
     }
     Ok(())
 }
@@ -526,6 +595,8 @@ fn parse_overrides_text(path: &Path, text: &str) -> Result<TunnelOverrides, Stat
             "congestion" => out.congestion = Some(val.parse().map_err(bad)?),
             "owner_ca_cert" => out.owner_ca_cert = Some(PathBuf::from(val)),
             "participant_cert" => out.participant_cert = Some(PathBuf::from(val)),
+            "ca_trust" => out.ca_trust = Some(val.to_owned()),
+            "trusted_roots_dir" => out.trusted_roots_dir = Some(PathBuf::from(val)),
             "tcp_fallback" => out.tcp_fallback = Some(val.parse().map_err(bad)?),
             "tcp_fallback_port" => {
                 out.tcp_fallback_port = Some(parse_u16_setting(path, line_no, "tcp_fallback_port", val)?);
@@ -608,29 +679,43 @@ fn parse_defense_key(
     Ok(true)
 }
 
-fn read_cert_der(path: &Path) -> Result<Vec<u8>, StateError> {
-    match files::read_bounded(path, MAX_CERT_DER_LEN).map_err(|source| StateError::Io {
+fn read_cert_chain(path: &Path) -> Result<Vec<Vec<u8>>, StateError> {
+    let raw = match files::read_bounded(path, MAX_CERT_DER_LEN * 2).map_err(|source| StateError::Io {
         action: "reading",
         path: path.to_owned(),
         source,
     })? {
-        None => Err(StateError::Io {
-            action: "reading",
-            path: path.to_owned(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "certificate DER file not found"),
-        }),
-        Some(Bounded::TooLong(_)) => Err(StateError::SettingsSyntax {
-            path: path.to_owned(),
-            line: 0,
-            detail: "certificate DER exceeds 32 KiB limit".to_owned(),
-        }),
-        Some(Bounded::Read(bytes)) if bytes.is_empty() => Err(StateError::SettingsSyntax {
-            path: path.to_owned(),
-            line: 0,
-            detail: "certificate DER file is empty".to_owned(),
-        }),
-        Some(Bounded::Read(bytes)) => Ok(bytes.to_vec()),
-    }
+        None => {
+            return Err(StateError::Io {
+                action: "reading",
+                path: path.to_owned(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "certificate PEM/DER file not found",
+                ),
+            });
+        }
+        Some(Bounded::TooLong(_)) => {
+            return Err(StateError::SettingsSyntax {
+                path: path.to_owned(),
+                line: 0,
+                detail: "certificate PEM/DER exceeds 64 KiB limit".to_owned(),
+            });
+        }
+        Some(Bounded::Read(bytes)) if bytes.is_empty() => {
+            return Err(StateError::SettingsSyntax {
+                path: path.to_owned(),
+                line: 0,
+                detail: "certificate PEM/DER file is empty".to_owned(),
+            });
+        }
+        Some(Bounded::Read(bytes)) => bytes,
+    };
+    decode_pem_cert_chain_or_der(&raw).map_err(|err| StateError::SettingsSyntax {
+        path: path.to_owned(),
+        line: 0,
+        detail: format!("invalid certificate PEM/DER: {err}"),
+    })
 }
 
 #[cfg(test)]
@@ -643,9 +728,14 @@ mod tests {
         let dir = StateDir::new(tmp.path());
         dir.ensure().expect("ensure dir");
 
-        // Default matches this build's compiled features.
+        // Default matches this build's compiled features (QUIC PQC primary, WireGuard fallback).
         let def = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).expect("default");
         assert_eq!(def.backend, default_backend());
+        #[cfg(feature = "backend-quinn")]
+        {
+            assert_eq!(def.backend, BackendKind::Quinn);
+            assert_eq!(def.gw_backend, BackendKind::Quinn);
+        }
         assert_eq!(def.protocols, compiled_backends());
         assert_eq!(def.quic_port, DEFAULT_QUIC_PORT);
         assert_eq!(def.cert_mode, CertMode::SelfIssued);
@@ -664,6 +754,8 @@ mod tests {
                 congestion: CongestionKind::Bbr,
                 owner_ca_cert_der: None,
                 participant_cert_der: None,
+                participant_chain_der: Vec::new(),
+                ca_trust: TrustPolicy::OfficialOnly,
                 defense: DefenseSettings::default(),
                 tcp_fallback: TcpFallbackMode::Force,
                 tcp_fallback_port: 8443,

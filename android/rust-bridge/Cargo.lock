@@ -734,6 +734,7 @@ dependencies = [
  "hopak-policy",
  "hopak-proto",
  "hopak-trust",
+ "sha2",
  "thiserror 2.0.21",
 ]
 
@@ -760,6 +761,22 @@ dependencies = [
  "hopak-proto",
  "hopak-trust",
  "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "hopak-pki"
+version = "0.4.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "hkdf",
+ "hopak-proto",
+ "hopak-trust",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "sha2",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
@@ -792,6 +809,7 @@ dependencies = [
  "bytes",
  "hkdf",
  "hopak-core",
+ "hopak-pki",
  "hopak-proto",
  "hopak-trust",
  "quinn",
@@ -833,6 +851,7 @@ name = "hopak-trust"
 version = "0.4.0"
 dependencies = [
  "argon2",
+ "aws-lc-rs",
  "chacha20poly1305 0.11.0",
  "ed25519-dalek",
  "hkdf",

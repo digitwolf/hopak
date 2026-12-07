@@ -434,7 +434,17 @@ impl PacketFilter {
             return drop_stat(stats, DropReason::WrongDestination);
         }
 
-        // 3. Reply-direction stateful shortcut (DESIGN.md sections 8.1 and 8.3): ONLY replies to locally
+        // 3. DNS responder port isolation (DESIGN.md sections 7.4 and 8.3, decision-log row 147):
+        //    the local DNS responder answers the local resolver alone, so inbound TCP/UDP targeting
+        //    port 53 is dropped before the stateful reply shortcut (matching `hopak-host/src/filter.rs`).
+        if matches!(
+            parsed.l4,
+            L4Info::Tcp { dst_port, .. } | L4Info::Udp { dst_port, .. } if dst_port == dns::PORT
+        ) {
+            return drop_stat(stats, DropReason::InboundInfraPort);
+        }
+
+        // 4. Reply-direction stateful shortcut (DESIGN.md sections 8.1 and 8.3): ONLY replies to locally
         //    initiated outbound flows bypass policy rules; inbound-originated flows never use this.
         if let Some(reply_key) = reverse_flow_key(parsed.src, parsed.dst, parsed.l4)
             && is_live_flow(flows, stats, &reply_key, now)
@@ -444,7 +454,7 @@ impl PacketFilter {
             return FilterDecision::AcceptReply;
         }
 
-        // 4. Implicit infrastructure rules (DESIGN.md sections 8.1 and 8.3).
+        // 5. Implicit infrastructure rules (DESIGN.md sections 8.1 and 8.3).
         if let Some(decision) = check_infra_rules(view, parsed.src, parsed.l4) {
             if let FilterDecision::Drop(reason) = decision {
                 return drop_stat(stats, reason);
@@ -453,13 +463,13 @@ impl PacketFilter {
             return decision;
         }
 
-        // 5. Implicit echo request from visible member peers (DESIGN.md section 8.1).
+        // 6. Implicit echo request from visible member peers (DESIGN.md section 8.1).
         if is_icmp_echo_request(parsed.l4) && view.visible_members.contains(&parsed.src) {
             stats.accepted = stats.accepted.saturating_add(1);
             return FilterDecision::Accept;
         }
 
-        // 6. Compiled ingress rules (`hopak_policy::Compiled`).
+        // 7. Compiled ingress rules (`hopak_policy::Compiled`).
         if let Some(ports) = view.ingress_by_ip.get(&parsed.src)
             && l4_matches_ports(parsed.l4, ports)
         {
@@ -630,7 +640,7 @@ fn inbound_spoke_flow_key(src: IpAddr, dst: IpAddr, l4: L4Info<'_>) -> Option<Fl
                 remote_port: 0,
             })
         }
-        _ => None,
+        L4Info::IcmpV4 { .. } | L4Info::IcmpV6 { .. } | L4Info::Other(_) => None,
     }
 }
 
@@ -668,7 +678,7 @@ fn outbound_spoke_reply_key(src: IpAddr, dst: IpAddr, l4: L4Info<'_>) -> Option<
             local_port: id,
             remote_port: 0,
         }),
-        _ => None,
+        L4Info::IcmpV4 { .. } | L4Info::IcmpV6 { .. } | L4Info::Other(_) => None,
     }
 }
 
@@ -744,7 +754,7 @@ fn reverse_flow_key(src: IpAddr, dst: IpAddr, l4: L4Info<'_>) -> Option<FlowKey>
             local_port: id,
             remote_port: 0,
         }),
-        _ => None,
+        L4Info::IcmpV4 { .. } | L4Info::IcmpV6 { .. } | L4Info::Other(_) => None,
     }
 }
 
@@ -802,7 +812,11 @@ fn check_infra_rules(view: &PolicyView, src: IpAddr, l4: L4Info<'_>) -> Option<F
                 Some(FilterDecision::Drop(DropReason::InboundInfraPort))
             }
         }
-        _ => Some(FilterDecision::Drop(DropReason::InboundInfraPort)),
+        L4Info::Tcp { .. }
+        | L4Info::Udp { .. }
+        | L4Info::IcmpV4 { .. }
+        | L4Info::IcmpV6 { .. }
+        | L4Info::Other(_) => Some(FilterDecision::Drop(DropReason::InboundInfraPort)),
     }
 }
 
@@ -810,7 +824,7 @@ const fn is_icmp_echo_request(l4: L4Info<'_>) -> bool {
     match l4 {
         L4Info::IcmpV4 { icmp_type, .. } => icmp_type == IcmpMessage::EchoRequest.v4_type(),
         L4Info::IcmpV6 { icmp_type, .. } => icmp_type == IcmpMessage::EchoRequest.v6_type(),
-        _ => false,
+        L4Info::Tcp { .. } | L4Info::Udp { .. } | L4Info::Other(_) => false,
     }
 }
 
@@ -1124,5 +1138,58 @@ ports = ["tcp/443"]
             filter.filter_inbound(&v4_tcp(spoke_v4, 51000, gw_v4, 443, 0), t),
             FilterDecision::Drop(DropReason::PolicyDenied)
         );
+    }
+
+    #[test]
+    fn inbound_dns_port_53_is_dropped_before_stateful_reply_shortcut() {
+        use crate::packet::build_udp_ip_packet;
+
+        let (netmap, plan, gw, peer, _spoke) = gateway_netmap("version = 1\n");
+        let (gw_v4, gw_v6) = plan.app(gw).expect("gw");
+        let (peer_v4, peer_v6) = plan.app(peer).expect("peer");
+
+        let mut filter = PacketFilter::new();
+        filter.apply_netmap(&netmap, 8765, 8767, 51_821);
+        let t = Mono::ZERO;
+
+        // 1. Outbound TCP and UDP flows originating from local port 53 to remote port 54000 are
+        //    recorded in `flows`.
+        assert_eq!(
+            filter.filter_outbound(&v4_tcp(gw_v4, 53, peer_v4, 54_000, 0), t),
+            OutboundFilterDecision::Allow
+        );
+        let out_udp_v4 = build_udp_ip_packet(IpAddr::V4(gw_v4), 53, IpAddr::V4(peer_v4), 54_000, b"probe")
+            .expect("out v4 udp");
+        assert_eq!(
+            filter.filter_outbound(&out_udp_v4, t),
+            OutboundFilterDecision::Allow
+        );
+        let out_udp_v6 = build_udp_ip_packet(IpAddr::V6(gw_v6), 53, IpAddr::V6(peer_v6), 54_000, b"probe6")
+            .expect("out v6 udp");
+        assert_eq!(
+            filter.filter_outbound(&out_udp_v6, t),
+            OutboundFilterDecision::Allow
+        );
+        assert_eq!(filter.stats().active_flows, 3);
+
+        // 2. Inbound packets matching those reverse 5-tuples (`peer:54000 -> gw:53`) MUST still be
+        //    dropped as `InboundInfraPort` before the stateful reply shortcut runs.
+        assert_eq!(
+            filter.filter_inbound(&v4_tcp(peer_v4, 54_000, gw_v4, 53, 0), t),
+            FilterDecision::Drop(DropReason::InboundInfraPort)
+        );
+        let in_udp_v4 = build_udp_ip_packet(IpAddr::V4(peer_v4), 54_000, IpAddr::V4(gw_v4), 53, b"reply")
+            .expect("in v4 udp");
+        assert_eq!(
+            filter.filter_inbound(&in_udp_v4, t),
+            FilterDecision::Drop(DropReason::InboundInfraPort)
+        );
+        let in_udp_v6 = build_udp_ip_packet(IpAddr::V6(peer_v6), 54_000, IpAddr::V6(gw_v6), 53, b"reply6")
+            .expect("in v6 udp");
+        assert_eq!(
+            filter.filter_inbound(&in_udp_v6, t),
+            FilterDecision::Drop(DropReason::InboundInfraPort)
+        );
+        assert_eq!(filter.stats().accepted_reply, 0);
     }
 }

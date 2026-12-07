@@ -41,6 +41,7 @@ use crate::args::{
 use crate::authority::AdminDir;
 use crate::policy::{self, PlanHash, Proposal};
 use crate::runner::{Clock, SystemConsole};
+use crate::signerd::{DEFAULT_SIGNER_SOCKET, SignerClient, SignerdClientError};
 use crate::stock::{self, StockConfig};
 use crate::{defense, doctor, enrol, log, metrics, roster, status};
 
@@ -49,6 +50,7 @@ use crate::{defense, doctor, enrol, log, metrics, roster, status};
 pub struct HopakAdminBackend {
     paths: Paths,
     state_dir: PathBuf,
+    signer_socket: Option<PathBuf>,
     vault: AuthorityVault,
 }
 
@@ -58,6 +60,7 @@ impl HopakAdminBackend {
         Self {
             paths,
             state_dir: PathBuf::from("/var/lib/hopak"),
+            signer_socket: None,
             vault: AuthorityVault::new(vault_idle),
         }
     }
@@ -66,6 +69,14 @@ impl HopakAdminBackend {
     #[must_use]
     pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
         self.state_dir = state_dir;
+        self
+    }
+
+    /// Routes all authority unlock/lock/signing calls through `hopak-signerd` at `signer_socket` so
+    /// this process never loads `authority.key` into memory.
+    #[must_use]
+    pub fn with_signer_socket(mut self, signer_socket: PathBuf) -> Self {
+        self.signer_socket = Some(signer_socket);
         self
     }
 
@@ -84,6 +95,12 @@ impl HopakAdminBackend {
         &self.vault
     }
 
+    /// Returns `true` if the local in-process [`AuthorityVault`] currently holds an unsealed key
+    /// for `scope` (always `false` when `hopak-signerd` is active).
+    pub fn has_local_vault_key(&self, scope: &VaultScope) -> bool {
+        self.vault.status(scope, None, Instant::now()).unlocked
+    }
+
     async fn authority_pub_fingerprint(&self) -> Option<String> {
         let dir = self.paths.admin_dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -98,6 +115,41 @@ impl HopakAdminBackend {
         .flatten()
     }
 
+    /// Returns a [`SignerClient`] when configured explicitly via [`Self::with_signer_socket`] or
+    /// when a live `signer.sock` is present in `<admin_dir>/signer.sock` (or the default production
+    /// `/run/hopak-signer/signer.sock` for `/var/lib/hopak-admin`).
+    fn signer_client(&self) -> Option<SignerClient> {
+        if let Some(ref explicit) = self.signer_socket {
+            return Some(SignerClient::new(explicit));
+        }
+        let dir_sock = AdminDir::new(&self.paths.admin_dir).signer_socket_path();
+        if dir_sock.exists() {
+            return Some(SignerClient::new(dir_sock));
+        }
+        if self.paths.admin_dir == Path::new("/var/lib/hopak-admin")
+            && Path::new(DEFAULT_SIGNER_SOCKET).exists()
+        {
+            return Some(SignerClient::new(DEFAULT_SIGNER_SOCKET));
+        }
+        None
+    }
+
+    fn remote_scope_id(scope: &VaultScope) -> String {
+        match scope {
+            VaultScope::Session(id) => format!("web:session:{id}"),
+            VaultScope::ClientCert(id) => format!("web:cert:{id}"),
+            VaultScope::Mcp(id) => format!("mcp:{id}"),
+        }
+    }
+
+    async fn current_mesh_id(&self) -> Option<MeshId> {
+        let mut agent = hopakd::LocalClient::connect(&self.paths.agent_socket)
+            .await
+            .ok()?;
+        let (mesh, _) = admin::fetch(&mut agent).await.ok()?;
+        mesh.map(|(mid, _)| mid)
+    }
+
     /// Borrows a short-lived zeroize-on-drop copy of `scope`'s unlocked authority key for one signing call.
     fn borrow_authority_key(&self, scope: &VaultScope) -> Result<AuthoritySecretKey, BackendError> {
         self.vault.with_key(scope, Instant::now(), |k| {
@@ -106,6 +158,28 @@ impl HopakAdminBackend {
     }
 
     async fn open_session(&self, scope: &VaultScope, out: &mut Vec<u8>) -> Result<Session, BackendError> {
+        if let Some(client) = self.signer_client() {
+            let scope_str = Self::remote_scope_id(scope);
+            let (status, pub_opt) = client.status(&scope_str).await?;
+            if !status.unlocked {
+                return Err(BackendError::AuthorityLocked);
+            }
+            let pub_key = if let Some(pk) = pub_opt {
+                pk
+            } else {
+                let dir = self.paths.admin_dir.clone();
+                tokio::task::spawn_blocking(move || AdminDir::new(&dir).public_key())
+                    .await
+                    .map_err(|err| BackendError::Internal {
+                        message: err.to_string(),
+                    })?
+                    .map_err(map_anyhow)?
+                    .ok_or(BackendError::AuthorityLocked)?
+            };
+            return Session::open_with_remote(&self.paths, client, scope_str, pub_key, out, Clock::system())
+                .await
+                .map_err(map_anyhow);
+        }
         let key = self.borrow_authority_key(scope)?;
         Session::open_with_unsealed(&self.paths, key, out, Clock::system())
             .await
@@ -262,6 +336,10 @@ impl AdminBackend for HopakAdminBackend {
     }
 
     async fn authority_status(&self, scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
+        if let Some(client) = self.signer_client() {
+            let (st, _pk) = client.status(&Self::remote_scope_id(scope)).await?;
+            return Ok(st);
+        }
         let fp = self.authority_pub_fingerprint().await;
         Ok(self.vault.status(scope, fp, Instant::now()))
     }
@@ -271,10 +349,17 @@ impl AdminBackend for HopakAdminBackend {
         scope: &VaultScope,
         passphrase: Passphrase,
     ) -> Result<AuthorityStatus, BackendError> {
+        if let Some(client) = self.signer_client() {
+            let expected_mesh = self.current_mesh_id().await;
+            let st = client
+                .unlock(&Self::remote_scope_id(scope), &passphrase, expected_mesh)
+                .await?;
+            return Ok(st);
+        }
         let admin_dir = AdminDir::new(&self.paths.admin_dir);
         let opened = tokio::task::spawn_blocking(move || {
             let key = admin_dir.open_key(&passphrase)?;
-            let _kept = admin_dir.keep_public_key(key.public_key());
+            let _kept = admin_dir.keep_public_key(&key.public_key());
             Ok::<_, anyhow::Error>(key)
         })
         .await
@@ -286,6 +371,9 @@ impl AdminBackend for HopakAdminBackend {
     }
 
     async fn authority_lock(&self, scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
+        if let Some(client) = self.signer_client() {
+            return Ok(client.lock(&Self::remote_scope_id(scope)).await?);
+        }
         let fp = self.authority_pub_fingerprint().await;
         Ok(self.vault.lock(scope, fp))
     }
@@ -885,7 +973,9 @@ impl AdminBackend for HopakAdminBackend {
             let mut nonce = [0_u8; 8];
             let _ok = getrandom::fill(&mut nonce);
             let dir = std::env::temp_dir().join(format!("hopak-web-update-dryrun-{}", hex(&nonce)));
-            let _created = std::fs::create_dir_all(&dir);
+            let dir_for_create = dir.clone();
+            let _created =
+                tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir_for_create)).await;
             cfg.state_dir.clone_from(&dir);
             Some(TempDirGuard(dir))
         } else {
@@ -1229,6 +1319,19 @@ fn render_spoke_configs(
     reason = "signature matches `.map_err(map_anyhow)` conversion sites cleanly"
 )]
 pub(crate) fn map_anyhow(err: anyhow::Error) -> BackendError {
+    for cause in err.chain() {
+        if let Some(signerd_err) = cause.downcast_ref::<SignerdClientError>() {
+            return match signerd_err {
+                SignerdClientError::AuthorityLocked => BackendError::AuthorityLocked,
+                SignerdClientError::InvalidPassphrase => BackendError::InvalidPassphrase,
+                SignerdClientError::PolicyDenied(msg) => {
+                    BackendError::InvalidRequest { message: msg.clone() }
+                }
+                SignerdClientError::Unavailable(msg) => BackendError::Unavailable { message: msg.clone() },
+                SignerdClientError::Rejected(msg) => BackendError::Internal { message: msg.clone() },
+            };
+        }
+    }
     let text = format!("{err:#}");
     let lower = text.to_ascii_lowercase();
     if lower.contains("not found") || lower.contains("no device") || lower.contains("no open invite") {

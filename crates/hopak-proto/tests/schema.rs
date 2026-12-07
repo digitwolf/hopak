@@ -445,6 +445,7 @@ fn a_token_has_the_layout_of_section_13_2() {
         invite_seed: vec![8; 32],
         not_after: WIDE + 9,
         dial_out: true,
+        authority_pub_sha384: vec![11; 48],
     };
     let expected = [
         delimited(1, &[1; 32]),
@@ -457,6 +458,7 @@ fn a_token_has_the_layout_of_section_13_2() {
         delimited(8, &[8; 32]),
         varint(9, WIDE + 9),
         varint(10, 1),
+        delimited(11, &[11; 48]),
     ]
     .concat();
     // The message is written by hand and can be neither compared nor cloned, so its bytes are compared.

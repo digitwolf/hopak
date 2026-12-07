@@ -246,7 +246,8 @@ fn the_exit_table_drops_ipv4_entering_an_owned_uplink_unless_it_leaves_through_h
     assert_eq!(
         rules,
         [
-            "\t\tmeta nfproto ipv4 iifname \"eth0.100\" oifname != { \"eth0.100\", \"hpk-gw0\", \"hpk0\" } drop",
+            "\t\tmeta nfproto ipv4 iifname \"eth0.100\" \
+             oifname != { \"eth0.100\", \"hpk-gw0\", \"hpk0\" } drop",
             "\t\tmeta nfproto ipv4 iifname \"up0\" oifname != { \"hpk-gw0\", \"hpk0\", \"up0\" } drop",
             "\t\tmeta nfproto ipv4 iifname \"wlan0\" oifname != { \"hpk-gw0\", \"hpk0\", \"wlan0\" } drop",
         ],

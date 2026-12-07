@@ -32,7 +32,8 @@ pub const MAX_INFLIGHT_DNS_QUERIES: usize = 128;
 /// Maximum mismatched UDP datagrams ignored on one connected upstream socket before giving up.
 const MAX_SPOOFED_UDP_DROPS: usize = 8;
 
-/// Upstream DNS query timeout (`2 s`). Long enough for tunneled high-RTT exits, short enough for client retry.
+/// Upstream DNS query timeout (`2 s`). Long enough for tunneled high-RTT exits, short enough for
+/// client retry.
 const UPSTREAM_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fixed cache TTL applied to clean upstream responses (`120 s` clamped ceiling).

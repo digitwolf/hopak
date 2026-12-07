@@ -73,6 +73,10 @@ const IPPROTO_FRAGMENT: u8 = 44;
 const IPPROTO_DSTOPTS: u8 = 60;
 /// Maximum IPv6 extension headers walked inside a 64-byte snaplen before bailing out.
 const MAX_V6_EXT_HEADERS: usize = 4;
+/// IPv4 13-bit fragment offset mask in bytes 6..8 (`Flags | Fragment Offset`, RFC 791).
+const IPV4_FRAG_OFFSET_MASK: u16 = 0x1FFF;
+/// IPv6 13-bit fragment offset mask in bytes 2..4 of a Fragment Header (RFC 8200 §4.5).
+const IPV6_FRAG_OFFSET_MASK: u16 = 0xFFF8;
 
 /// Linux errno `EOPNOTSUPP` (95) / `EPROTONOSUPPORT` (93) when `nfnetlink_log` is absent.
 const EPROTONOSUPPORT: i32 = 93;
@@ -574,6 +578,10 @@ fn parse_ipv4_udp(pkt: &[u8]) -> Option<(IpAddr, u16, u16)> {
     if ihl < 20 {
         return None;
     }
+    let frag_bytes: [u8; 2] = pkt.get(6..8)?.try_into().ok()?;
+    if (u16::from_be_bytes(frag_bytes) & IPV4_FRAG_OFFSET_MASK) != 0 {
+        return None;
+    }
     let proto = *pkt.get(9)?;
     if proto != IPPROTO_UDP {
         return None;
@@ -609,7 +617,12 @@ fn parse_ipv6_udp(pkt: &[u8]) -> Option<(IpAddr, u16, u16)> {
                 offset = offset.checked_add(ext_bytes)?;
             }
             IPPROTO_FRAGMENT => {
-                next_hdr = *pkt.get(offset)?;
+                let frag_hdr = pkt.get(offset..offset.checked_add(8)?)?;
+                let frag_off_flags = u16::from_be_bytes(frag_hdr.get(2..4)?.try_into().ok()?);
+                if (frag_off_flags & IPV6_FRAG_OFFSET_MASK) != 0 {
+                    return None;
+                }
+                next_hdr = *frag_hdr.first()?;
                 offset = offset.checked_add(8)?;
             }
             _ => return None,
@@ -787,6 +800,50 @@ mod tests {
         // Family mismatch (IPv6 packet under hpk:ban4) is ignored.
         let mismatch = craft_nflog_msg("hpk:ban4 ", &pkt);
         assert_eq!(parse_nflog_packet(&mismatch).unwrap(), []);
+    }
+
+    #[test]
+    fn rejects_non_initial_ipv4_and_ipv6_fragments_while_accepting_initial_fragments() {
+        let v4 = Ipv4Addr::new(198, 51, 100, 88);
+        let mut v4_first_frag = craft_ipv4_udp(v4, 45_000, 51_821);
+        // MF = 1 (0x2000), fragment offset = 0: carries UDP header and must decode.
+        v4_first_frag[6..8].copy_from_slice(&0x2000_u16.to_be_bytes());
+        assert_eq!(
+            parse_nflog_packet(&craft_nflog_msg("hpk:ban4 ", &v4_first_frag))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Non-zero fragment offset (185 * 8 = 1480 B): payload bytes are not a UDP header.
+        let mut v4_mid_frag = craft_ipv4_udp(v4, 0xDEAD, 0xBEEF);
+        v4_mid_frag[6..8].copy_from_slice(&(0x2000_u16 | 0x00B9).to_be_bytes());
+        assert_eq!(
+            parse_nflog_packet(&craft_nflog_msg("hpk:ban4 ", &v4_mid_frag)).unwrap(),
+            []
+        );
+
+        let v6: Ipv6Addr = "2001:db8:cafe:3::7".parse().unwrap();
+        let mut v6_first_frag = vec![0_u8; 56];
+        v6_first_frag[0] = 0x60;
+        v6_first_frag[6] = IPPROTO_FRAGMENT;
+        v6_first_frag[8..24].copy_from_slice(&v6.octets());
+        // Fragment header at 40..48: next_hdr = UDP, offset = 0, M = 1 (0x0001).
+        v6_first_frag[40] = IPPROTO_UDP;
+        v6_first_frag[42..44].copy_from_slice(&0x0001_u16.to_be_bytes());
+        v6_first_frag[48..50].copy_from_slice(&50_001_u16.to_be_bytes());
+        v6_first_frag[50..52].copy_from_slice(&51_821_u16.to_be_bytes());
+        let events = parse_nflog_packet(&craft_nflog_msg("hpk:ban6 ", &v6_first_frag)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].src_port, events[0].dst_port), (50_001, 51_821));
+
+        // Non-zero IPv6 fragment offset (`(185 << 3) | 1`): rejected cleanly.
+        let mut v6_mid_frag = v6_first_frag;
+        v6_mid_frag[42..44].copy_from_slice(&((185_u16 << 3) | 1).to_be_bytes());
+        assert_eq!(
+            parse_nflog_packet(&craft_nflog_msg("hpk:ban6 ", &v6_mid_frag)).unwrap(),
+            []
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use std::fmt;
 
 use crate::error::ValueError;
+use crate::hash::sha384;
 use crate::text::write_hex;
 
 /// Defines a fixed-size byte string with a private field: the constructor from an array, the checked
@@ -176,6 +177,29 @@ byte_newtype! {
     /// `hopak/v1/quic-spki` and the DER-encoded SPKI bytes (DESIGN.md section 10.4). Binds a peer's
     /// self-issued post-quantum QUIC identity to its signed `NodeRecord` or `Spoke` entry without TOFU.
     QuicSpkiCommit, 32, "QUIC SPKI commitment", write_hex
+}
+
+byte_newtype! {
+    /// The 48-byte commitment to an authority's signature public key carried in an `hpk2.` join token:
+    /// SHA-384 over the domain label `hopak/v2/token-auth` and the key's wire form (`type_byte || key_bytes`)
+    /// (DESIGN.md section 3.3, row 171). Keeps post-quantum authority join tokens compact enough for QR codes
+    /// while preserving 192-bit quantum preimage security.
+    AuthorityKeyCommit, 48, "authority key commitment", write_hex
+}
+
+impl AuthorityKeyCommit {
+    /// Domain-separation label hashed ahead of the authority public key's wire bytes.
+    pub const LABEL: &'static [u8] = b"hopak/v2/token-auth";
+
+    /// Computes the commitment over an encoded wire public key (`type_byte || key_bytes`).
+    pub fn of_wire(wire_pub: &[u8]) -> Self {
+        Self(sha384(&[Self::LABEL, wire_pub]))
+    }
+
+    /// Computes the commitment over `alg_byte || key_bytes` without allocating a wire buffer.
+    pub(crate) fn of_parts(alg_byte: u8, key_bytes: &[u8]) -> Self {
+        Self(sha384(&[Self::LABEL, &[alg_byte], key_bytes]))
+    }
 }
 
 /// The serial number of a roster (DESIGN.md section 3.2).

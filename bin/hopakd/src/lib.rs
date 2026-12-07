@@ -73,6 +73,16 @@
 //!   off `hpk0`. A text a peer sent is kept cut short and cleaned ([`text`]).
 //! - **Panic-free and unsafe-free.**
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        reason = "unit tests may panic to pinpoint assertion failures"
+    )
+)]
 
 #[cfg(not(any(feature = "backend-kernel", feature = "backend-quinn")))]
 compile_error!(

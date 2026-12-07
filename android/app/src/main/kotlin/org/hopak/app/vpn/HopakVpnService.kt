@@ -20,12 +20,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.hopak.app.MainActivity
 import org.hopak.app.R
 import org.hopak.app.crypto.KeystoreSeal
@@ -65,7 +68,10 @@ class HopakVpnService : VpnService() {
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val tunnelMutex = Mutex()
+    private val vpnInterfaceLock = Any()
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var isDestroyed: Boolean = false
     private var monitorJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
@@ -115,21 +121,40 @@ class HopakVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        val existing = synchronized(vpnInterfaceLock) {
+            isDestroyed = true
+            val pfd = vpnInterface
+            vpnInterface = null
+            pfd
+        }
         unregisterPhysicalNetworkCallback()
         HopakNative.spokeStop()
-        runCatching { vpnInterface?.close() }
-        vpnInterface = null
+        runCatching { existing?.close() }
         _state.value = _state.value.copy(phase = TunnelPhase.DISCONNECTED, connectedSinceEpochMs = null)
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private suspend fun startTunnelInternal() {
+    private fun closeVpnInterface() {
+        val existing = synchronized(vpnInterfaceLock) {
+            val pfd = vpnInterface
+            vpnInterface = null
+            pfd
+        }
+        runCatching { existing?.close() }
+    }
+
+    private suspend fun startTunnelInternal() = tunnelMutex.withLock {
+        if (synchronized(vpnInterfaceLock) { isDestroyed }) {
+            return@withLock
+        }
+
         val currentPhase = _state.value.phase
         if (currentPhase == TunnelPhase.CONNECTING || currentPhase == TunnelPhase.CONNECTED) {
+            monitorJob?.cancel()
+            monitorJob = null
             HopakNative.spokeStop()
-            runCatching { vpnInterface?.close() }
-            vpnInterface = null
+            closeVpnInterface()
         }
 
         _state.value = _state.value.copy(
@@ -140,27 +165,28 @@ class HopakVpnService : VpnService() {
 
         if (!HopakNative.isLoaded) {
             failStart("Native Rust library failed to load: ${HopakNative.loadError ?: "unknown error"}")
-            return
+            return@withLock
         }
 
         val profileSecret = KeystoreSeal.openSlot(applicationContext, SLOT_SPOKE_PROFILE).getOrElse { err ->
             failStart("Could not unwrap profile from Android Hardware Keystore: ${err.message}")
-            return
+            return@withLock
         }
         if (profileSecret == null) {
             failStart("No spoke profile is stored. Import a profile from your Hopak hub first.")
-            return
+            return@withLock
         }
 
         var quicSeed: ByteArray? = null
         var optionsBytes: ByteArray? = null
+        var pendingPfd: ParcelFileDescriptor? = null
         try {
             val summaryJson = HopakNative.spokeSummary(profileSecret)
             val summary = when (val res = NativeJson.parseSpokeSummary(summaryJson)) {
                 is NativeSpokeSummaryResult.Success -> res.summary
                 is NativeSpokeSummaryResult.Failure -> {
                     failStart("Profile rejected by Rust engine: ${res.reason}")
-                    return
+                    return@withLock
                 }
             }
 
@@ -169,7 +195,7 @@ class HopakVpnService : VpnService() {
                 ?: summary.endpoint?.let { IpText.EndpointParts(it.host, it.port, it.isIp) }
             if (effectiveEp == null) {
                 failStart("The spoke profile has no hub Endpoint.")
-                return
+                return@withLock
             }
 
             val targetPort = if (settings.isQuinn && settings.endpointOverride == null) {
@@ -178,11 +204,19 @@ class HopakVpnService : VpnService() {
                 effectiveEp.port
             }
 
+            if (settings.isQuinn) {
+                quicSeed = loadOrCreateQuicSeed(applicationContext).getOrElse { err ->
+                    failStart("Could not load post-quantum QUIC identity seed: ${err.message}")
+                    return@withLock
+                }
+            }
+            optionsBytes = settings.toWipableOptionsBytes(quicSeed)
+
             registerPhysicalNetworkCallback()
             val resolvedIp = resolveHostOnPhysicalNetwork(effectiveEp.host)
             if (resolvedIp == null) {
                 failStart("Could not resolve hub endpoint '${effectiveEp.host}' on the active network.")
-                return
+                return@withLock
             }
             val resolvedInet = resolvedIp.first
             val resolvedEndpointText = IpText.endpointText(resolvedIp.second, targetPort)
@@ -191,20 +225,14 @@ class HopakVpnService : VpnService() {
             activeEndpointPort = targetPort
             activeFullTunnel = summary.fullTunnel
 
+            // Keep `pfd` local until `spokeStart` returns so a concurrent `onDestroy()` can never
+            // close `pfd.fd` while Rust executes `BorrowedFd::borrow_raw(tun_fd).try_clone_to_owned()`.
             val pfd = establishAndroidTun(summary, resolvedInet, resolvedIp.second)
             if (pfd == null) {
                 failStart("Android refused to establish the VPN TUN interface (check VPN permission).")
-                return
+                return@withLock
             }
-            vpnInterface = pfd
-
-            if (settings.isQuinn) {
-                quicSeed = loadOrCreateQuicSeed(applicationContext).getOrElse { err ->
-                    failStart("Could not load post-quantum QUIC identity seed: ${err.message}")
-                    return
-                }
-            }
-            optionsBytes = settings.toWipableOptionsBytes(quicSeed)
+            pendingPfd = pfd
 
             val rc = HopakNative.spokeStart(
                 configUtf8 = profileSecret,
@@ -213,10 +241,25 @@ class HopakVpnService : VpnService() {
                 optionsUtf8 = optionsBytes,
             )
             if (rc != HopakNative.HPK_OK) {
-                runCatching { pfd.close() }
-                vpnInterface = null
                 failStart("Rust tunnel engine failed to start: ${HopakNative.describeSpokeCode(rc)}.")
-                return
+                return@withLock
+            }
+
+            var stalePfd: ParcelFileDescriptor? = null
+            val installed = synchronized(vpnInterfaceLock) {
+                if (isDestroyed) {
+                    false
+                } else {
+                    stalePfd = vpnInterface
+                    vpnInterface = pfd
+                    pendingPfd = null
+                    true
+                }
+            }
+            runCatching { stalePfd?.close() }
+            if (!installed) {
+                HopakNative.spokeStop()
+                return@withLock
             }
 
             val protoLabel = if (settings.isQuinn) "QUIC PQC" else "WireGuard"
@@ -236,6 +279,7 @@ class HopakVpnService : VpnService() {
 
             startStatusMonitorLoop()
         } finally {
+            runCatching { pendingPfd?.close() }
             KeystoreSeal.wipe(profileSecret)
             KeystoreSeal.wipe(quicSeed)
             KeystoreSeal.wipe(optionsBytes)
@@ -348,14 +392,17 @@ class HopakVpnService : VpnService() {
         }
     }
 
-    private fun stopTunnelInternal(userInitiated: Boolean, failure: String?) {
+    private suspend fun stopTunnelInternal(userInitiated: Boolean, failure: String?) = tunnelMutex.withLock {
         _state.value = _state.value.copy(phase = TunnelPhase.DISCONNECTING)
-        monitorJob?.cancel()
+        val currentJob = currentCoroutineContext()[Job]
+        val jobToCancel = monitorJob
         monitorJob = null
+        if (jobToCancel !== currentJob) {
+            jobToCancel?.cancel()
+        }
         unregisterPhysicalNetworkCallback()
         HopakNative.spokeStop()
-        runCatching { vpnInterface?.close() }
-        vpnInterface = null
+        closeVpnInterface()
 
         val prev = _state.value
         _state.value = LiveTunnelSnapshot(
@@ -374,8 +421,7 @@ class HopakVpnService : VpnService() {
 
     private fun failStart(message: String) {
         unregisterPhysicalNetworkCallback()
-        runCatching { vpnInterface?.close() }
-        vpnInterface = null
+        closeVpnInterface()
         _state.value = LiveTunnelSnapshot(
             phase = TunnelPhase.DISCONNECTED,
             lastFailure = message,

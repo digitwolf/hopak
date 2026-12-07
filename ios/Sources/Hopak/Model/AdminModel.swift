@@ -65,11 +65,11 @@ final class AdminModel: ObservableObject {
     }
 
     func importBundle(_ text: String) async throws {
-        let meta = try AdminIdentityStore.importBundle(text)
+        let meta = try await AdminIdentityStore.importOrEnroll(text)
         credential = meta
         liveAuth = nil
         errorMessage = nil
-        noticeMessage = "Imported admin certificate \"\(meta.name)\"."
+        noticeMessage = "Configured admin certificate \"\(meta.name)\"."
         rebuildClient()
         await refreshAll()
     }

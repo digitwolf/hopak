@@ -497,7 +497,7 @@ async fn handshake_publishing(server: &mut Server, update: wire::Update, local: 
     };
     let key = box_identity().public_key();
     let signature = Signature::from_wire(key.alg(), &auth.sig).unwrap();
-    signed.verify(mesh(), key, &signature).unwrap();
+    signed.verify(mesh(), &key, &signature).unwrap();
 
     // The coordinator's heads lack the box's record: it comes with the auth.
     let Msg::PublishRecord(publish) = server.next().await else {

@@ -35,7 +35,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// belongs to a mesh, is answered with a `Notice`.
     pub(super) async fn join(&mut self, request: wire::LocalJoin) -> wire::LocalReply {
         // A node that belongs to a mesh and runs no join reads no token.
-        if let (Some(anchor), None) = (self.anchor, &self.enrolment) {
+        if let (Some(anchor), None) = (self.anchor.as_ref(), &self.enrolment) {
             return already(anchor);
         }
         let parsed = request.token.parse::<JoinToken>();
@@ -57,14 +57,14 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if self
             .join_anchor
             .as_ref()
-            .is_some_and(|join| join.is_token(mesh, node, invite.public()))
+            .is_some_and(|join| join.is_token(mesh, node, &invite.public()))
         {
             if !token.is_expired(now) {
                 self.resume_join(invite, now);
             }
             return started(&self.keys);
         }
-        if let Some(anchor) = self.anchor {
+        if let Some(anchor) = self.anchor.as_ref() {
             return already(anchor);
         }
         let token = match join::check_token_fields(token, now) {
@@ -146,13 +146,13 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// enrolment attempt, at once. A second `Enrol` of the same identity key is acknowledged again (decision-
     /// log row 106).
     fn resume_join(&mut self, invite: InviteKeys, now: WallTime) {
-        let Some(anchor) = self.anchor else {
+        let Some((mesh, node)) = self.anchor.as_ref().map(|a| (a.mesh, a.node)) else {
             return;
         };
         if !self.enrolment.as_ref().is_some_and(Enrolment::can_resume) {
             return;
         }
-        let first = match self.sign_initial_record(None, anchor.mesh, anchor.node, now) {
+        let first = match self.sign_initial_record(None, mesh, node, now) {
             Ok(signed) => signed,
             Err(error) => {
                 tracing::error!(error = %chain(&error), "first node record not signed again");
@@ -165,7 +165,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if !enrolment.resume(invite, first.clone()) {
             return;
         }
-        tracing::info!(node = %anchor.node, "the token was given again: enrolling with the invite's keys");
+        tracing::info!(%node, "the token was given again: enrolling with the invite's keys");
         self.own_record = Some(first);
         if matches!(self.upstream, Upstream::Joining { .. }) {
             let target = self.join_target();
@@ -344,14 +344,14 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             return None;
         }
         let (generation, now) = (self.control.generation(), self.wall());
-        let anchor = self.anchor?;
+        let (mesh, node) = self.anchor.as_ref().map(|a| (a.mesh, a.node))?;
         let enrolment = self.enrolment.as_mut()?;
         if !enrolment.enrol_due(generation) {
             return None;
         }
         let invite = enrolment.invite()?;
         let public = invite.public();
-        let listed = self.state.as_ref()?.invite(anchor.node)?;
+        let listed = self.state.as_ref()?.invite(node)?;
         if listed.cred_key() != public.credential || listed.wg_key() != public.wg || listed.is_expired(now) {
             return None;
         }
@@ -360,8 +360,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             return None;
         }
         let message = wire::Redemption {
-            mesh_id: anchor.mesh.into(),
-            node_id: anchor.node.into(),
+            mesh_id: mesh.into(),
+            node_id: node.into(),
             identity_pub: self.keys.identity.public_key().to_wire(),
             time: now.as_secs(),
         };
@@ -390,7 +390,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         match session.client.enrol(redemption, record) {
             Ok(outs) => {
                 enrolment.enrol_sent(generation);
-                tracing::info!(node = %anchor.node, "enrolment sent");
+                tracing::info!(%node, "enrolment sent");
                 Some(outs)
             }
             Err(error) => {
@@ -453,10 +453,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// whichever stream it came (DESIGN.md section 3.4): the invite's keys are dropped, and a session of the
     /// enrolment form gives way at once to a member attempt.
     pub(super) fn check_confirmation(&mut self) {
-        let Some(anchor) = self.anchor else {
+        let Some(node) = self.anchor.as_ref().map(|a| a.node) else {
             return;
         };
-        if !lists_member(self.state.as_ref(), anchor.node, self.keys.identity.public_key()) {
+        if !lists_member(self.state.as_ref(), node, &self.keys.identity.public_key()) {
             return;
         }
         let Some(enrolment) = self.enrolment.as_mut() else {
@@ -465,7 +465,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         if !enrolment.confirm() {
             return;
         }
-        tracing::info!(node = %anchor.node, "a roster lists this node as a member: the enrolment is over");
+        tracing::info!(%node, "a roster lists this node as a member: the enrolment is over");
         if matches!(self.upstream, Upstream::Joining { .. }) {
             // The same member target leaves a member session that runs as it is.
             let target = self.join_target();
@@ -478,7 +478,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 }
 
 /// The answer to a `LocalJoin` on a node that belongs to a mesh (decision-log row 106).
-fn already(anchor: Anchored) -> wire::LocalReply {
+fn already(anchor: &Anchored) -> wire::LocalReply {
     notice(&format!(
         "this node is already initialised as node {} of mesh {}",
         anchor.node, anchor.mesh

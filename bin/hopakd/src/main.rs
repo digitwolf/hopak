@@ -38,7 +38,8 @@ const BLOCKING_THREADS: usize = 4;
 /// How long the accept loop gets to end once the driver has stopped.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-/// The hopak agent: WireGuard / post-quantum QUIC devices, host state and the signed state of the mesh.
+/// The hopak agent: post-quantum QUIC (X.509 mTLS primary) and WireGuard (fallback) devices, host state
+/// and the signed state of the mesh.
 #[derive(Debug, Parser)]
 #[command(name = "hopakd", version, about)]
 struct Args {
@@ -78,19 +79,20 @@ struct Args {
     /// (default: 51823, or `gw_quic_port` in `<state_dir>/settings`).
     #[arg(long, value_name = "PORT", value_parser = port())]
     gw_quic_port: Option<u16>,
-    /// Mesh tunnel backend for `hpk0`: `kernel` (WireGuard) or `quinn` (PQC QUIC + rustls mTLS).
-    /// Overrides `backend` in `<state_dir>/settings`.
+    /// Mesh tunnel backend for `hpk0`: `quinn` (PQC QUIC + X.509 mTLS, default) or `kernel`
+    /// (WireGuard fallback). Overrides `backend` in `<state_dir>/settings`.
     #[arg(long, value_name = "BACKEND")]
     backend: Option<BackendKind>,
-    /// Spoke-gateway tunnel backend for `hpk-gw0`: `kernel` (WireGuard) or `quinn` (PQC QUIC for iOS spokes).
-    /// Overrides `gw_backend` in `<state_dir>/settings`.
+    /// Spoke-gateway tunnel backend for `hpk-gw0`: `quinn` (PQC QUIC + X.509 mTLS, default) or `kernel`
+    /// (WireGuard fallback for stock WireGuard apps). Overrides `gw_backend` in `<state_dir>/settings`.
     #[arg(long, value_name = "BACKEND")]
     gw_backend: Option<BackendKind>,
-    /// Tunnel protocols supported by this hub or device: `wireguard`, `quinn`, or `both`.
-    /// Overrides `protocols` in `<state_dir>/settings`.
+    /// Tunnel protocols supported by this hub or device: `both` (default: QUIC PQC + WireGuard fallback),
+    /// `quinn`, or `wireguard`. Overrides `protocols` in `<state_dir>/settings`.
     #[arg(long, value_name = "PROTOCOLS")]
     protocols: Option<SupportedProtocols>,
-    /// QUIC X.509 certificate mode: `self-issued` (Roster SPKI) or `owner-ca` (offline Owner Root CA).
+    /// QUIC X.509 certificate identity mode: `self-issued` (default, Roster SPKI-pinned ML-DSA X.509) or
+    /// `owner-ca` (Multi-Root / offline Owner CA ML-DSA chain).
     #[arg(long, value_name = "MODE")]
     cert_mode: Option<CertMode>,
     /// Post-quantum TLS 1.3 KEM group for `--backend quinn`: `mlkem1024` (default) or `x25519-mlkem768`.
@@ -117,12 +119,18 @@ struct Args {
     /// TLS SNI and HTTP `Host` header presented on TCP/443 fallback connections.
     #[arg(long, value_name = "HOST")]
     tcp_fallback_sni: Option<String>,
-    /// Path to DER-encoded Owner Root CA certificate (required when `--cert-mode owner-ca`).
+    /// Path to DER-encoded Owner Root CA certificate (optional when trusting hardcoded official roots).
     #[arg(long, value_name = "PATH")]
     owner_ca_cert: Option<PathBuf>,
-    /// Path to DER-encoded participant certificate signed by Owner Root CA (`--cert-mode owner-ca`).
+    /// Path to DER or multi-cert PEM participant chain signed by Owner/Sub CA (`--cert-mode owner-ca`).
     #[arg(long, value_name = "PATH")]
     participant_cert: Option<PathBuf>,
+    /// Root CA trust policy (`official-only`, `official+custom`, or `custom-only`).
+    #[arg(long, value_name = "POLICY")]
+    ca_trust: Option<String>,
+    /// Guarded directory of custom Root CA `.crt`/`.pem` files (`/etc/hopak/trusted-roots.d`).
+    #[arg(long, value_name = "DIR")]
+    trusted_roots_dir: Option<PathBuf>,
     /// Adaptive UDP port defense posture: `enforce` (default), `monitor`, or `off`.
     /// Overrides `defense` in `<state_dir>/settings`.
     #[arg(long, value_name = "MODE")]
@@ -203,6 +211,8 @@ fn main() -> ExitCode {
         congestion: args.quic_congestion,
         owner_ca_cert: args.owner_ca_cert,
         participant_cert: args.participant_cert,
+        ca_trust: args.ca_trust,
+        trusted_roots_dir: args.trusted_roots_dir,
         defense: DefenseOverrides {
             mode: args.defense,
             notrack: args.defense_notrack,

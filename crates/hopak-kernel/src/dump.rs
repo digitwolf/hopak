@@ -340,8 +340,9 @@ mod tests {
     fn roundtrips_multi_peer_dump_and_retains_no_secret_key_bytes() {
         let device_secret = [0xA5_u8; 32];
         let psk_secret = [0x5A_u8; 32];
+        let peer_count: u8 = if cfg!(miri) { 2 } else { 20 };
         let mut peers = Vec::new();
-        for idx in 1_u8..=20 {
+        for idx in 1_u8..=peer_count {
             let endpoint = if idx % 2 == 0 {
                 SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, idx), 51821))
             } else {
@@ -393,7 +394,7 @@ mod tests {
             panic!("expected inner generic netlink message");
         };
         let dump = genl.payload;
-        assert_eq!(dump.peers.len(), 20);
+        assert_eq!(dump.peers.len(), usize::from(peer_count));
         // Debug output of parsed dump carries zero secret key material.
         let dbg = format!("{dump:?}");
         assert!(!dbg.contains("165, 165, 165"), "{dbg}");

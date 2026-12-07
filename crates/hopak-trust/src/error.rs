@@ -10,7 +10,7 @@ use hopak_proto::{
 };
 
 use crate::outcome::{Alarm, KeyHolder};
-use crate::seal::VERSION;
+use crate::seal::{KdfMode, SealPurpose, VERSION, VERSION_V2};
 use crate::state::MAX_CONTENDERS;
 
 /// A cause from a dependency whose type is kept out of this crate's interface.
@@ -220,6 +220,55 @@ pub enum SealError {
     /// header was changed. Nothing can tell the two apart.
     #[error("wrong passphrase, or the sealed content was changed")]
     WrongPassphrase,
+    /// `open_v2` was given a version byte other than `VERSION_V2`.
+    #[error("sealed file has version {got} and v2 opener reads version {known}", known = VERSION_V2)]
+    UnknownV2Version {
+        /// The version found.
+        got: u8,
+    },
+    /// The v2 header carries an unknown `SealPurpose` code.
+    #[error("sealed file carries unknown purpose code {got}")]
+    UnknownPurpose {
+        /// Raw purpose byte.
+        got: u8,
+    },
+    /// The v2 header carries an unknown `KdfMode` code.
+    #[error("sealed file carries unknown KDF mode {got}")]
+    UnknownKdfMode {
+        /// Raw KDF mode byte.
+        got: u8,
+    },
+    /// Reserved v2 header flags are non-zero.
+    #[error("sealed file carries unsupported header flags {flags:#06X}")]
+    NonZeroFlags {
+        /// Raw big-endian flags word.
+        flags: u16,
+    },
+    /// The sealed file's purpose tag does not match what the caller asked to open (cross-file substitution).
+    #[error("sealed file purpose is {got}, expected {expected}")]
+    PurposeMismatch {
+        /// Expected purpose.
+        expected: SealPurpose,
+        /// Purpose recorded in the header.
+        got: SealPurpose,
+    },
+    /// Hardware secret presence did not match the header's `KdfMode`.
+    #[error("sealed file KDF mode is {got}, expected {expected}")]
+    KdfModeMismatch {
+        /// Expected KDF mode.
+        expected: KdfMode,
+        /// KDF mode recorded in the header.
+        got: KdfMode,
+    },
+    /// The sealed file is bound to a different `mesh_id` than the caller's mesh.
+    #[error("sealed file belongs to a different mesh id")]
+    MeshMismatch,
+    /// Passphrase failed length or entropy policy checks before sealing.
+    #[error("passphrase rejected by strength policy: {reason}")]
+    WeakPassphrase {
+        /// Static explanation without quoting any passphrase characters.
+        reason: &'static str,
+    },
 }
 
 /// Why a roster was not applied (DESIGN.md section 3.2). The state is as it was before.

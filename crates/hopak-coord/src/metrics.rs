@@ -6,7 +6,8 @@
 //!   from 1 µs to 2^24 µs plus `+Inf`, matching `hopakd::metrics`), max duration, and error count.
 //! - **Store queue wait**: latency histogram of time requests spend queued before the store owner runs
 //!   them.
-//! - **Snapshot publishes**: counter incremented whenever the store owner publishes a new [`crate::Snapshot`].
+//! - **Snapshot publishes**: counter incremented whenever the store owner publishes a new
+//!   [`crate::Snapshot`].
 //! - **Sessions** ([`SessionKind`]): active gauge (maintained via RAII [`SessionGuard`]) and total started
 //!   counter across `admin`, `agent`, and `control` sessions.
 //! - **Stored state gauges**: current roster serial (0 before the first roster), records in force, freshness

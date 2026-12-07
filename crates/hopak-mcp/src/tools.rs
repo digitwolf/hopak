@@ -10,8 +10,9 @@ use hopak_web::backend::{
 use hopak_web::error::BackendError;
 use hopak_web::perms::{PermissionSet, VaultScope};
 use hopak_web::session::VaultUnlockRateLimiter;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::backend::{
@@ -46,10 +47,14 @@ pub struct ToolCallContext<'a> {
     pub allow_passphrase_tool: bool,
     /// Exponential-backoff rate limiter guarding `hopak_authority_unlock`.
     pub vault_rate_limiter: &'a VaultUnlockRateLimiter,
+    /// Bounded concurrency semaphore guarding `2 GiB` Argon2id authority unsealing.
+    pub argon2_permits: &'a Semaphore,
     /// Authority vault scope owning any unsealed key for this invocation.
     pub scope: &'a VaultScope,
-    /// Actor identifier recorded in structured logs and rate-limit buckets.
+    /// Actor identifier recorded in structured audit logs.
     pub actor_label: &'a str,
+    /// Stable principal identifier used as the `VaultUnlockRateLimiter` bucket key.
+    pub rate_limit_key: &'a str,
 }
 
 /// Validates permissions and executes a single MCP `tools/call` invocation.
@@ -82,8 +87,9 @@ pub async fn call_tool<B: McpBackend>(
     let result = dispatch(
         backend,
         ctx.vault_rate_limiter,
+        ctx.argon2_permits,
         ctx.scope,
-        ctx.actor_label,
+        ctx.rate_limit_key,
         name,
         args,
     )
@@ -98,8 +104,9 @@ pub async fn call_tool<B: McpBackend>(
 async fn dispatch<B: McpBackend>(
     backend: &B,
     vault_rate_limiter: &VaultUnlockRateLimiter,
+    argon2_permits: &Semaphore,
     scope: &VaultScope,
-    actor_label: &str,
+    rate_limit_key: &str,
     name: &str,
     args: Value,
 ) -> ToolCallResult {
@@ -185,22 +192,25 @@ async fn dispatch<B: McpBackend>(
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let passphrase = Zeroizing::new(input.passphrase);
+            let mut passphrase = input.passphrase;
             if passphrase.is_empty() {
                 return ToolCallResult::error("passphrase must not be empty");
             }
             let now = Instant::now();
-            if let Err(rate_err) = vault_rate_limiter.check(actor_label, now) {
+            if let Err(rate_err) = vault_rate_limiter.check(rate_limit_key, now) {
                 return ToolCallResult::error(rate_err.to_string());
             }
-            let secret = Passphrase::from_bytes(passphrase.as_bytes().to_vec());
+            let Ok(_permit) = argon2_permits.try_acquire() else {
+                return ToolCallResult::error("key derivation is busy; retry in 2s");
+            };
+            let secret = Passphrase::from_bytes(std::mem::take(&mut *passphrase).into_bytes());
             match backend.authority_unlock(scope, secret).await {
                 Ok(status) => {
-                    vault_rate_limiter.record_success(actor_label);
+                    vault_rate_limiter.record_success(rate_limit_key);
                     ToolCallResult::json(&status)
                 }
                 Err(BackendError::InvalidPassphrase) => {
-                    vault_rate_limiter.record_failure(actor_label, Instant::now());
+                    vault_rate_limiter.record_failure(rate_limit_key, Instant::now());
                     ToolCallResult::error("invalid authority key passphrase")
                 }
                 Err(err) => backend_err(&err),
@@ -649,7 +659,7 @@ fn map_json<T: serde::Serialize>(res: Result<T, BackendError>) -> ToolCallResult
 }
 
 fn backend_err(err: &BackendError) -> ToolCallResult {
-    ToolCallResult::error(err.to_string())
+    ToolCallResult::error(hopak_web::error::format_chain(err))
 }
 
 #[derive(Deserialize)]
@@ -679,10 +689,18 @@ struct NetcheckInput {
     probes: Vec<String>,
 }
 
+fn deserialize_zeroizing_string<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthorityUnlockInput {
-    passphrase: String,
+    #[serde(deserialize_with = "deserialize_zeroizing_string")]
+    passphrase: Zeroizing<String>,
 }
 
 #[derive(Deserialize)]

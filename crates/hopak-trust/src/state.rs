@@ -76,7 +76,7 @@ struct Kept {
 
 /// Whose records the state keeps in force for a node id: the identity key that signs them and the lowest
 /// sequence number taken (DESIGN.md sections 3.2 and 10.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordSigner {
     node: NodeId,
     key: SigPublicKey,
@@ -321,10 +321,11 @@ impl BatchReport {
             .records
             .iter()
             .filter_map(|outcome| outcome.as_ref().err().and_then(RecordRejection::alarm));
-        let crls = self
-            .crls
-            .iter()
-            .filter_map(|outcome| outcome.as_ref().err().and_then(CrlRejection::alarm));
+        let crls = self.crls.iter().filter_map(|outcome| match outcome {
+            Ok(Applied::Changed(change)) => change.alarm,
+            Ok(Applied::Unchanged) => None,
+            Err(rejection) => rejection.alarm(),
+        });
         rosters.chain(records).chain(crls)
     }
 }
@@ -466,7 +467,7 @@ impl TrustState {
     /// The anchor the state was created with.
     #[inline]
     pub fn anchor(&self) -> Anchor {
-        self.anchor
+        self.anchor.clone()
     }
 
     /// The roster the node acts on, or `None` before the first one.
@@ -683,11 +684,11 @@ impl TrustState {
     /// may be one that lacks the member, or sets a minimum above the record, which leaves the record
     /// nothing to be held by. Asking all of them gives the same answer in every order, because each roster
     /// that arrives can only narrow it.
-    fn lists(&self, node: NodeId, key: SigPublicKey, seq: RecordSeq) -> bool {
+    fn lists(&self, node: NodeId, key: &SigPublicKey, seq: RecordSeq) -> bool {
         self.head.as_ref().is_some_and(|head| {
             head.held().all(|held| {
                 let member = held.roster.object().member(node);
-                member.is_some_and(|member| member.identity_key() == key && member.min_record_seq() <= seq)
+                member.is_some_and(|member| member.identity_key() == *key && member.min_record_seq() <= seq)
             })
         })
     }
@@ -703,7 +704,7 @@ impl TrustState {
     /// member's minimum is not: the roster is the floor then.
     fn holds_back(&self, record: &Verified<NodeRecord>) -> bool {
         let object = record.object();
-        self.lists(object.node_id(), record.signer(), object.seq())
+        self.lists(object.node_id(), &record.signer(), object.seq())
     }
 
     /// Judges again what the state holds after the rosters changed (DESIGN.md section 3.2). A record in

@@ -58,6 +58,7 @@ fn token_text() -> TokenText {
         invite_seed: vec![0x5E; 32],
         not_after: NOT_AFTER,
         dial_out: false,
+        authority_pub_sha384: Vec::new(),
     };
     token::encode(&message).unwrap()
 }

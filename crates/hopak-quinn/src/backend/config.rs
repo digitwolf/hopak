@@ -9,14 +9,14 @@ use quinn::{
     AckFrequencyConfig, ClientConfig, EndpointConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt,
 };
 use rustls::version::TLS13;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::PrivateKeyDer;
 use zeroize::Zeroizing;
 
-use crate::certs::NodeCertBundle;
+use crate::certs::{NodeCertBundle, resolve_owner_ca_trust_store};
 use crate::congestion::UnconstrainedTunnelConfig;
 use crate::error::QuinnError;
 use crate::mux::{MAX_UDP_DATAGRAM, MacCidGenerator};
-use crate::settings::{CongestionKind, PqKem, QuinnSettings, SECRET_LEN};
+use crate::settings::{CertMode, CongestionKind, PqKem, QuinnSettings, SECRET_LEN};
 use crate::verify::{AuthorizedPeers, HopakVerifier};
 
 /// Worst-case QUIC 1-RTT header + AEAD + `DATAGRAM` frame headroom (`1` flags + up to `20` CID + `4`
@@ -36,6 +36,9 @@ const TUNNEL_ACK_ELICITING_THRESHOLD: u32 = 31;
 
 /// QUIC idle timeout matching WireGuard's 180 s session-reject horizon (`DESIGN.md` section 5.7).
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Maximum concurrent pending [`quinn::Incoming`] connection attempts buffered by `ServerConfig`
+/// (replaces `quinn`'s 65,536 default; `DESIGN.md` section 11.2 bounds an engine to 64 peers).
+pub(crate) const MAX_CONCURRENT_SERVER_CONNECTIONS: usize = 256;
 
 pub(crate) fn build_quic_configs(
     bundle: &NodeCertBundle,
@@ -52,14 +55,15 @@ pub(crate) fn build_quic_configs(
     provider.cipher_suites = vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
     let provider = Arc::new(provider);
 
-    let root_ca = settings
-        .owner_ca
-        .as_ref()
-        .map(|mat| CertificateDer::from(mat.root_ca_cert_der.clone()));
+    let trust_store = match settings.cert_mode {
+        CertMode::SelfIssued => None,
+        CertMode::OwnerCa => Some(Arc::new(resolve_owner_ca_trust_store(settings)?)),
+    };
     let verifier = Arc::new(HopakVerifier::new(
         settings.cert_mode,
         settings.pq_sig,
-        root_ca,
+        trust_store,
+        settings.mesh_id,
         crls,
         authorized,
         Arc::clone(&provider),
@@ -73,7 +77,7 @@ pub(crate) fn build_quic_configs(
         .dangerous()
         .with_custom_certificate_verifier(Arc::<HopakVerifier>::clone(&verifier))
         .with_client_auth_cert(
-            vec![bundle.cert_der.clone()],
+            bundle.chain_der.clone(),
             PrivateKeyDer::Pkcs8(bundle.pkcs8_der.clone_key()),
         )
         .map_err(|source| QuinnError::Tls {
@@ -90,7 +94,7 @@ pub(crate) fn build_quic_configs(
         })?
         .with_client_cert_verifier(Arc::<HopakVerifier>::clone(&verifier))
         .with_single_cert(
-            vec![bundle.cert_der.clone()],
+            bundle.chain_der.clone(),
             PrivateKeyDer::Pkcs8(bundle.pkcs8_der.clone_key()),
         )
         .map_err(|source| QuinnError::Tls {
@@ -127,6 +131,7 @@ pub(crate) fn build_quic_configs(
         })?;
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server));
     server_cfg.transport_config(transport);
+    server_cfg.max_incoming(MAX_CONCURRENT_SERVER_CONNECTIONS);
 
     Ok((client_cfg, server_cfg, verifier))
 }

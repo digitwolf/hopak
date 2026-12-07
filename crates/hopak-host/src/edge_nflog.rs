@@ -26,8 +26,18 @@ const EDGE_NFLOG_RCVBUF_BYTES: usize = 256 * 1024;
 const EDGE_NFLOG_FLUSHTIMEOUT_CENTISECS: u32 = 10;
 const EDGE_NFLOG_QTHRESHOLD: u32 = 16;
 
+const IPPROTO_HOPOPTS: u8 = 0;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
+const IPPROTO_ROUTING: u8 = 43;
+const IPPROTO_FRAGMENT: u8 = 44;
+const IPPROTO_DSTOPTS: u8 = 60;
+/// Maximum IPv6 extension headers walked inside the 128-byte Edge Shield snaplen.
+const MAX_EDGE_V6_EXT_HEADERS: usize = 8;
+/// IPv4 13-bit fragment offset mask in bytes 6..8 (`Flags | Fragment Offset`, RFC 791).
+const IPV4_FRAG_OFFSET_MASK: u16 = 0x1FFF;
+/// IPv6 13-bit fragment offset mask in bytes 2..4 of a Fragment Header (RFC 8200 §4.5).
+const IPV6_FRAG_OFFSET_MASK: u16 = 0xFFF8;
 
 /// One decoded Edge Shield telemetry event from `nfnetlink_log` group `89`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -251,6 +261,10 @@ fn parse_ip_l4(pkt: &[u8]) -> Option<(IpAddr, IpAddr, u16)> {
             if ihl < 20 || ihl > pkt.len() {
                 return None;
             }
+            let frag_bytes: [u8; 2] = pkt.get(6..8)?.try_into().ok()?;
+            if (u16::from_be_bytes(frag_bytes) & IPV4_FRAG_OFFSET_MASK) != 0 {
+                return None;
+            }
             let proto = *pkt.get(9)?;
             let src_b: [u8; 4] = pkt.get(12..16)?.try_into().ok()?;
             let dst_b: [u8; 4] = pkt.get(16..20)?.try_into().ok()?;
@@ -261,22 +275,65 @@ fn parse_ip_l4(pkt: &[u8]) -> Option<(IpAddr, IpAddr, u16)> {
                 dst_port,
             ))
         }
-        6 => {
-            if pkt.len() < 40 {
-                return None;
-            }
-            let next_hdr = *pkt.get(6)?;
-            let src_b: [u8; 16] = pkt.get(8..24)?.try_into().ok()?;
-            let dst_b: [u8; 16] = pkt.get(24..40)?.try_into().ok()?;
-            let dst_port = extract_l4_dport(next_hdr, pkt.get(40..)?);
-            Some((
-                IpAddr::V6(Ipv6Addr::from(src_b)),
-                IpAddr::V6(Ipv6Addr::from(dst_b)),
-                dst_port,
-            ))
-        }
+        6 => parse_ipv6_l4(pkt),
         _ => None,
     }
+}
+
+fn parse_ipv6_l4(pkt: &[u8]) -> Option<(IpAddr, IpAddr, u16)> {
+    if pkt.len() < 40 {
+        return None;
+    }
+    let src_b: [u8; 16] = pkt.get(8..24)?.try_into().ok()?;
+    let dst_b: [u8; 16] = pkt.get(24..40)?.try_into().ok()?;
+    let mut next_hdr = *pkt.get(6)?;
+    let mut offset: usize = 40;
+
+    for _ in 0..MAX_EDGE_V6_EXT_HEADERS {
+        match next_hdr {
+            IPPROTO_HOPOPTS | IPPROTO_ROUTING | IPPROTO_DSTOPTS => {
+                let ext = pkt.get(offset..offset.checked_add(2)?)?;
+                next_hdr = *ext.first()?;
+                let hdr_ext_len = usize::from(*ext.get(1)?);
+                let ext_bytes = hdr_ext_len.checked_add(1)?.checked_mul(8)?;
+                let next_offset = offset.checked_add(ext_bytes)?;
+                if next_offset > pkt.len() {
+                    return None;
+                }
+                offset = next_offset;
+            }
+            IPPROTO_FRAGMENT => {
+                let frag_hdr = pkt.get(offset..offset.checked_add(8)?)?;
+                let frag_off_flags = u16::from_be_bytes(frag_hdr.get(2..4)?.try_into().ok()?);
+                if (frag_off_flags & IPV6_FRAG_OFFSET_MASK) != 0 {
+                    return None;
+                }
+                next_hdr = *frag_hdr.first()?;
+                offset = offset.checked_add(8)?;
+            }
+            _ => {
+                let dst_port = extract_l4_dport(next_hdr, pkt.get(offset..)?);
+                return Some((
+                    IpAddr::V6(Ipv6Addr::from(src_b)),
+                    IpAddr::V6(Ipv6Addr::from(dst_b)),
+                    dst_port,
+                ));
+            }
+        }
+    }
+
+    if matches!(
+        next_hdr,
+        IPPROTO_HOPOPTS | IPPROTO_ROUTING | IPPROTO_FRAGMENT | IPPROTO_DSTOPTS
+    ) {
+        return None;
+    }
+    let dst_port = extract_l4_dport(next_hdr, pkt.get(offset..)?);
+    Some((
+        IpAddr::V6(Ipv6Addr::from(src_b)),
+        IpAddr::V6(Ipv6Addr::from(dst_b)),
+        dst_port,
+    ))
 }
 
 fn extract_l4_dport(proto: u8, l4: &[u8]) -> u16 {
@@ -328,6 +385,101 @@ mod tests {
                 dst: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
                 dst_port: 443,
             }]
+        );
+    }
+
+    fn wrap_edge_nflog(prefix: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        push_nla(&mut attrs, NFULA_PREFIX, prefix).unwrap();
+        push_nla(&mut attrs, NFULA_PAYLOAD, payload).unwrap();
+
+        let msg_type = (u16::from(NFNL_SUBSYS_ULOG) << 8) | NFULNL_MSG_PACKET;
+        let total_len = u32::try_from(NLMSG_HDRLEN + NFGENMSG_LEN + attrs.len()).unwrap();
+        let mut nl = Vec::new();
+        nl.extend_from_slice(&total_len.to_ne_bytes());
+        nl.extend_from_slice(&msg_type.to_ne_bytes());
+        nl.extend_from_slice(&0_u16.to_ne_bytes());
+        nl.extend_from_slice(&1_u32.to_ne_bytes());
+        nl.extend_from_slice(&0_u32.to_ne_bytes());
+        nl.extend_from_slice(&[2, 0, 0, 89]);
+        nl.extend_from_slice(&attrs);
+        nl
+    }
+
+    #[test]
+    fn walks_ipv6_extension_headers_and_rejects_non_initial_fragments() {
+        // Non-initial IPv4 fragment (offset = 185) is rejected so payload bytes are not misread as ports.
+        let mut v4_mid = vec![0_u8; 24];
+        v4_mid[0] = 0x45;
+        v4_mid[6..8].copy_from_slice(&(0x2000_u16 | 0x00B9).to_be_bytes());
+        v4_mid[9] = IPPROTO_TCP;
+        v4_mid[12..16].copy_from_slice(&[192, 168, 50, 42]);
+        v4_mid[16..20].copy_from_slice(&[198, 51, 100, 99]);
+        v4_mid[22..24].copy_from_slice(&8443_u16.to_be_bytes());
+        assert_eq!(
+            parse_edge_nflog_packet(&wrap_edge_nflog(b"hpk:edge-threat \0", &v4_mid)).unwrap(),
+            []
+        );
+
+        // IPv6 packet with Hop-by-Hop (8 B) -> Routing (8 B) -> DestOpts (8 B) -> initial Fragment (8 B)
+        // -> UDP dst_port 853.
+        let src6: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+        let dst6: Ipv6Addr = "2001:db8:2::53".parse().unwrap();
+        let mut v6_ext = vec![0_u8; 40 + 32 + 8];
+        v6_ext[0] = 0x60;
+        v6_ext[6] = IPPROTO_HOPOPTS;
+        v6_ext[8..24].copy_from_slice(&src6.octets());
+        v6_ext[24..40].copy_from_slice(&dst6.octets());
+        // HopOpts at 40..48 -> Routing
+        v6_ext[40] = IPPROTO_ROUTING;
+        v6_ext[41] = 0;
+        // Routing at 48..56 -> DestOpts
+        v6_ext[48] = IPPROTO_DSTOPTS;
+        v6_ext[49] = 0;
+        // DestOpts at 56..64 -> Fragment
+        v6_ext[56] = IPPROTO_FRAGMENT;
+        v6_ext[57] = 0;
+        // Fragment at 64..72 -> UDP, offset = 0, M = 1 (0x0001)
+        v6_ext[64] = IPPROTO_UDP;
+        v6_ext[66..68].copy_from_slice(&0x0001_u16.to_be_bytes());
+        // UDP at 72..80 -> dport = 853
+        v6_ext[74..76].copy_from_slice(&853_u16.to_be_bytes());
+
+        let events = parse_edge_nflog_packet(&wrap_edge_nflog(b"hpk:edge-egress \0", &v6_ext)).unwrap();
+        assert_eq!(
+            events,
+            vec![EdgeNflogEvent {
+                signal: EdgeKernelSignal::EgressDrop,
+                monitor: false,
+                src: IpAddr::V6(src6),
+                dst: IpAddr::V6(dst6),
+                dst_port: 853,
+            }]
+        );
+
+        // Non-initial IPv6 fragment (`(185 << 3) | 1`) is rejected.
+        let mut v6_mid = v6_ext;
+        v6_mid[66..68].copy_from_slice(&((185_u16 << 3) | 1).to_be_bytes());
+        assert_eq!(
+            parse_edge_nflog_packet(&wrap_edge_nflog(b"hpk:edge-egress \0", &v6_mid)).unwrap(),
+            []
+        );
+
+        // Chained extension headers exceeding MAX_EDGE_V6_EXT_HEADERS (9 DestOpts headers) are rejected.
+        let mut too_many = vec![0_u8; 40 + 9 * 8 + 8];
+        too_many[0] = 0x60;
+        too_many[6] = IPPROTO_DSTOPTS;
+        too_many[8..24].copy_from_slice(&src6.octets());
+        too_many[24..40].copy_from_slice(&dst6.octets());
+        for idx in 0..9 {
+            let base = 40 + idx * 8;
+            too_many[base] = if idx == 8 { IPPROTO_TCP } else { IPPROTO_DSTOPTS };
+            too_many[base + 1] = 0;
+        }
+        too_many[40 + 9 * 8 + 2..40 + 9 * 8 + 4].copy_from_slice(&443_u16.to_be_bytes());
+        assert_eq!(
+            parse_edge_nflog_packet(&wrap_edge_nflog(b"hpk:edge-threat \0", &too_many)).unwrap(),
+            []
         );
     }
 

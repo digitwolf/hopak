@@ -70,7 +70,11 @@ for p in sorted(json.load(sys.stdin)["packages"], key=lambda p: p["name"]):
         lib |= bool(kinds & LIB)
         if kinds & (LIB | {"bin"}):
             try:
-                unsafe |= "#![forbid(unsafe_code)]" not in open(t["src_path"], encoding="utf-8").read()
+                has_forbid = any(
+                    line.strip().startswith("#![forbid(unsafe_code)]")
+                    for line in open(t["src_path"], encoding="utf-8")
+                )
+                unsafe |= not has_forbid
             except OSError:
                 pass
     print(p["name"], int(unsafe), int(lib))
@@ -126,13 +130,21 @@ else
     skip "doctests ($what)" "no library target: nothing to run"
 fi
 run "rustdoc ($what, -D warnings)" env RUSTDOCFLAGS="-D warnings" cargo doc "${offline[@]}" "${scope[@]}" --no-deps
-# ISSUES #60: ios/spoke-engine is a standalone Cargo project outside the root workspace, so gate it on --workspace.
+# ISSUES #60: ios/spoke-engine and android/rust-bridge are standalone Cargo projects outside the root workspace.
 if [[ $workspace == 1 && -f ios/spoke-engine/Cargo.toml ]]; then
     run "rustfmt (ios/spoke-engine)" cargo fmt --manifest-path ios/spoke-engine/Cargo.toml -- --check --color never
     run "clippy (ios/spoke-engine, all targets, -D warnings)" \
         cargo clippy "${offline[@]}" --manifest-path ios/spoke-engine/Cargo.toml --all-targets -- -D warnings
     run "tests (ios/spoke-engine)" \
         cargo test "${offline[@]}" --manifest-path ios/spoke-engine/Cargo.toml --lib --tests
+fi
+if [[ $workspace == 1 && -f android/rust-bridge/Cargo.toml ]]; then
+    run "rustfmt (android/rust-bridge)" \
+        cargo fmt --manifest-path android/rust-bridge/Cargo.toml -- --check --color never
+    run "clippy (android/rust-bridge, all targets, -D warnings)" \
+        cargo clippy "${offline[@]}" --manifest-path android/rust-bridge/Cargo.toml --all-targets -- -D warnings
+    run "tests (android/rust-bridge)" \
+        cargo test "${offline[@]}" --manifest-path android/rust-bridge/Cargo.toml --lib --tests
 fi
 # Licences and advisories are workspace-wide and quick, so a new dependency cannot slip by a per-crate run.
 if command -v cargo-deny >/dev/null 2>&1; then
@@ -141,18 +153,23 @@ if command -v cargo-deny >/dev/null 2>&1; then
         run "cargo-deny (ios/spoke-engine)" \
             cargo deny "${offline[@]}" --config "$root/deny.toml" --manifest-path "$root/ios/spoke-engine/Cargo.toml" check
     fi
+    if [[ -f android/rust-bridge/Cargo.toml ]]; then
+        run "cargo-deny (android/rust-bridge)" \
+            cargo deny "${offline[@]}" --config "$root/deny.toml" --manifest-path "$root/android/rust-bridge/Cargo.toml" check
+    fi
 else
     skip "cargo-deny (licences, advisories, bans, sources)" "not installed: cargo install cargo-deny --locked"
 fi
 
-# C ABI header parity check for crates/hopak-ffi and ios/spoke-engine (plus cbindgen --verify when configured).
-run "C ABI header parity (hopak-ffi, ios/spoke-engine)" python3 -c '
+# C ABI header parity check for crates/hopak-ffi, ios/spoke-engine, and android/rust-bridge.
+run "C ABI header parity (hopak-ffi, ios/spoke-engine, android/rust-bridge)" python3 -c '
 import pathlib, re, sys
 pairs = [
     ("crates/hopak-ffi/src/ffi.rs", "crates/hopak-ffi/include/hopak_ffi.h", r"\bhpk_member_[a-z_]+\b"),
     ("ios/spoke-engine/src/ffi.rs", "ios/spoke-engine/include/hpk_spoke.h", r"\bhpk_[a-z_]+\b"),
 ]
 ok = True
+bridge_src = pathlib.Path("android/rust-bridge/src/lib.rs").read_text(encoding="utf-8")
 for rs_path, h_path, pat in pairs:
     rs_src = pathlib.Path(rs_path).read_text(encoding="utf-8")
     h_src = pathlib.Path(h_path).read_text(encoding="utf-8")
@@ -160,6 +177,10 @@ for rs_path, h_path, pat in pairs:
     declared = sorted(set(re.findall(r"(?:int32_t|void|char\s*\*)\s*(" + pat + r")\s*\(", h_src)))
     if exported != declared:
         print(f"mismatch between {rs_path} ({exported}) and {h_path} ({declared})", file=sys.stderr)
+        ok = False
+    reexported = sorted(set(re.findall(pat, bridge_src)) & set(declared))
+    if reexported != declared:
+        print(f"android/rust-bridge/src/lib.rs missing re-exports for {h_path}: have {reexported}, want {declared}", file=sys.stderr)
         ok = False
 sys.exit(0 if ok else 1)
 '
@@ -182,6 +203,14 @@ if [[ $msrv == 1 ]]; then
             "toolchain not installed: rustup toolchain install $ver --profile minimal"
     else
         run "MSRV $ver (cargo +$ver check: $what, all targets)" cargo "+$ver" check "${offline[@]}" "${scope[@]}" --all-targets
+        if [[ $workspace == 1 && -f ios/spoke-engine/Cargo.toml ]]; then
+            run "MSRV $ver (ios/spoke-engine)" \
+                cargo "+$ver" check "${offline[@]}" --manifest-path ios/spoke-engine/Cargo.toml --all-targets
+        fi
+        if [[ $workspace == 1 && -f android/rust-bridge/Cargo.toml ]]; then
+            run "MSRV $ver (android/rust-bridge)" \
+                cargo "+$ver" check "${offline[@]}" --manifest-path android/rust-bridge/Cargo.toml --all-targets
+        fi
     fi
 fi
 

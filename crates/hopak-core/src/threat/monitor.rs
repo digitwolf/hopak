@@ -34,6 +34,8 @@ pub const DEFAULT_SCORE_HALFLIFE: Duration = Duration::from_mins(5);
 pub const DEFAULT_QUARANTINE_THRESHOLD: u32 = 80;
 /// Default automatic quarantine duration (`1 h`).
 pub const DEFAULT_QUARANTINE_TTL: Duration = Duration::from_hours(1);
+/// Hard upper bound on a single quarantine TTL (`24 h`) so no client quarantine is permanent.
+pub const MAX_QUARANTINE_TTL: Duration = Duration::from_hours(24);
 /// Default temporary destination block TTL when `LanTopology::NatDownstream` avoids LAN IP quarantine.
 pub const DEFAULT_TEMP_DST_BLOCK_TTL: Duration = Duration::from_mins(30);
 
@@ -599,7 +601,8 @@ impl ThreatMonitor {
     }
 
     /// Manually quarantines a LAN IPv4 client (honored regardless of score; still obeys `NatDownstream`
-    /// protection unless the operator explicitly targets a Bridge LAN IP).
+    /// and LAN/gateway/admin scope protection, clamps `ttl` to `1 s ..= MAX_QUARANTINE_TTL`, and refuses
+    /// untracked quarantines when all [`MAX_CLIENT_PROFILES`] slots already hold active quarantines).
     pub fn manual_quarantine(
         &mut self,
         now: Mono,
@@ -607,22 +610,28 @@ impl ThreatMonitor {
         ttl: Duration,
         reason: &str,
     ) -> Vec<ThreatAction> {
-        let mut actions = Vec::new();
-        if let Some(profile) = self.ensure_client(now, IpAddr::V4(ip)) {
-            profile.quarantined_until = Some(now.saturating_add(ttl));
+        let client = IpAddr::V4(ip);
+        if self.config.lan_topology == LanTopology::NatDownstream || self.is_ignored_client(client) {
+            return Vec::new();
         }
-        actions.push(ThreatAction::QuarantineClient {
+        let ttl = ttl.clamp(Duration::from_secs(1), MAX_QUARANTINE_TTL);
+        let Some(profile) = self.ensure_client(now, client) else {
+            return Vec::new();
+        };
+        profile.quarantined_until = Some(now.saturating_add(ttl));
+        let mut actions = vec![ThreatAction::QuarantineClient {
             ip,
             ttl,
             reason: ThreatKind::ThreatIpHit,
-        });
+        }];
+        let bounded_reason = truncate_target(reason);
         self.emit_event(
             now,
             ThreatSeverity::Critical,
             ThreatKind::ThreatIpHit,
-            Some(IpAddr::V4(ip)),
+            Some(client),
             ip.to_string(),
-            format!("manual quarantine: {reason}"),
+            format!("manual quarantine: {bounded_reason}"),
             "quarantined",
             &mut actions,
         );
@@ -978,10 +987,8 @@ impl ThreatMonitor {
         };
         profile.mac = Some(mac);
         if is_new && self.config.lan_topology == LanTopology::Bridge {
-            let mac_str = format!(
-                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-            );
+            let [m0, m1, m2, m3, m4, m5] = mac;
+            let mac_str = format!("{m0:02x}:{m1:02x}:{m2:02x}:{m3:02x}:{m4:02x}:{m5:02x}");
             self.emit_event(
                 now,
                 ThreatSeverity::Low,
@@ -1131,9 +1138,13 @@ impl ThreatMonitor {
         let key = (client, base.to_owned());
         if !self.beacons.contains_key(&key)
             && self.beacons.len() >= MAX_BEACON_TRACKERS
-            && let Some(first_key) = self.beacons.keys().next().cloned()
+            && let Some(evict_key) = self
+                .beacons
+                .iter()
+                .min_by_key(|&(k, b)| (b.samples.back().copied().unwrap_or(Mono::ZERO), k))
+                .map(|(k, _)| k.clone())
         {
-            self.beacons.remove(&first_key);
+            self.beacons.remove(&evict_key);
         }
         let fired = self
             .beacons
@@ -1271,7 +1282,8 @@ impl ThreatMonitor {
                         Some(client),
                         target,
                         String::from(
-                            "critical threat score behind Eero Router Mode NAT (IP quarantine skipped to protect home Wi-Fi)",
+                            "critical threat score behind Eero Router Mode NAT \
+                             (IP quarantine skipped to protect home Wi-Fi)",
                         ),
                         "alerted",
                         actions,
@@ -1358,7 +1370,8 @@ impl ThreatMonitor {
     }
 
     /// Returns a mutable reference to `ip`'s profile, hard-capped at [`MAX_CLIENT_PROFILES`] (`512`).
-    /// When all `512` slots hold actively quarantined clients, refuses insertion and returns `None` (`CORE-05`).
+    /// When all `512` slots hold actively quarantined clients, refuses insertion and returns `None`
+    /// (`CORE-05`).
     fn ensure_client(&mut self, now: Mono, ip: IpAddr) -> Option<&mut ClientProfile> {
         if !self.clients.contains_key(&ip) {
             if self.clients.len() >= MAX_CLIENT_PROFILES {
@@ -1534,7 +1547,8 @@ mod tests {
         }
         assert_eq!(mon.client_count(), 0);
 
-        // Fill all 512 slots with actively quarantined clients; further clients MUST NOT grow the map.
+        // Fill all 512 slots with actively quarantined clients; further clients MUST NOT grow the map
+        // or emit untracked `QuarantineClient` actions.
         for idx in 0..600_u16 {
             let ip = Ipv4Addr::new(
                 10,
@@ -1542,7 +1556,19 @@ mod tests {
                 u8::try_from((idx / 250) + 1).unwrap(),
                 u8::try_from((idx % 250) + 1).unwrap(),
             );
-            let _ = mon.manual_quarantine(t(100), ip, Duration::from_hours(1), "test");
+            let acts = mon.manual_quarantine(t(100), ip, Duration::from_hours(1), "test");
+            if usize::from(idx) < MAX_CLIENT_PROFILES {
+                assert!(
+                    acts.iter()
+                        .any(|a| matches!(a, ThreatAction::QuarantineClient { .. }))
+                );
+            } else {
+                assert_eq!(
+                    acts,
+                    [],
+                    "table-full manual quarantine must not emit untracked action"
+                );
+            }
         }
         assert_eq!(mon.client_count(), MAX_CLIENT_PROFILES);
 
@@ -1694,6 +1720,135 @@ mod tests {
         assert!(
             saw_beacon,
             "expected SuspectedBeacon alert after 8 periodic check-ins"
+        );
+    }
+
+    #[test]
+    fn manual_quarantine_respects_nat_downstream_scope_and_clamps_ttl() {
+        let mut nat_mon = ThreatMonitor::new(ThreatMonitorConfig {
+            lan_topology: LanTopology::NatDownstream,
+            ..Default::default()
+        });
+        assert_eq!(
+            nat_mon.manual_quarantine(
+                t(10),
+                Ipv4Addr::new(172, 16, 87, 2),
+                Duration::from_mins(10),
+                "operator"
+            ),
+            []
+        );
+
+        let lan_cidr = IpNet::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 16).unwrap();
+        let gw = Ipv4Addr::new(10, 0, 0, 1);
+        let admin = Ipv4Addr::new(10, 0, 0, 10);
+        let mut mon = ThreatMonitor::new(ThreatMonitorConfig {
+            lan_cidr: Some(lan_cidr),
+            lan_gw_ip: Some(gw),
+            admin_v4: vec![IpNet::from(admin)],
+            ..Default::default()
+        });
+        for protected in [gw, admin, Ipv4Addr::new(198, 51, 100, 9)] {
+            assert_eq!(
+                mon.manual_quarantine(t(10), protected, Duration::from_mins(10), "operator"),
+                []
+            );
+        }
+
+        let min_acts = mon.manual_quarantine(t(10), Ipv4Addr::new(10, 0, 1, 5), Duration::ZERO, "zero");
+        assert!(min_acts.contains(&ThreatAction::QuarantineClient {
+            ip: Ipv4Addr::new(10, 0, 1, 5),
+            ttl: Duration::from_secs(1),
+            reason: ThreatKind::ThreatIpHit,
+        }));
+
+        let max_acts = mon.manual_quarantine(
+            t(10),
+            Ipv4Addr::new(10, 0, 1, 6),
+            Duration::from_hours(72),
+            "oversized",
+        );
+        assert!(max_acts.contains(&ThreatAction::QuarantineClient {
+            ip: Ipv4Addr::new(10, 0, 1, 6),
+            ttl: MAX_QUARANTINE_TTL,
+            reason: ThreatKind::ThreatIpHit,
+        }));
+    }
+
+    #[test]
+    fn beacon_tracker_evicts_stalest_entry_not_lowest_ip() {
+        let mut mon = ThreatMonitor::new(ThreatMonitorConfig::default());
+        // Lowest-IP LAN client starts periodic C2 beaconing.
+        let low_client = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let high_client = IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1));
+
+        // Seed 1020 stale one-shot queries from a higher IP at t = 10s.
+        for idx in 0..1020_u16 {
+            let _ = mon.step(
+                t(10),
+                ThreatInput::DnsQuery {
+                    client: high_client,
+                    qname: format!("stale-{idx}.noise.example"),
+                    qtype: QTYPE_A,
+                    verdict: DnsVerdict::Allow,
+                },
+            );
+        }
+
+        // Low-IP client sends 4 periodic beacons at t = 100, 130, 160, 190s.
+        for step_idx in 0..4_u64 {
+            let _ = mon.step(
+                t(100 + step_idx * 30),
+                ThreatInput::DnsQuery {
+                    client: low_client,
+                    qname: String::from("checkin.c2-low.example"),
+                    qtype: QTYPE_A,
+                    verdict: DnsVerdict::Allow,
+                },
+            );
+        }
+
+        // Push 50 more distinct high-IP queries at t = 195s, forcing > 45 tracker evictions.
+        // Stalest-sample eviction removes the t = 10s noise entries and preserves `low_client`!
+        for idx in 1020..1070_u16 {
+            let _ = mon.step(
+                t(195),
+                ThreatInput::DnsQuery {
+                    client: high_client,
+                    qname: format!("fresh-{idx}.noise.example"),
+                    qtype: QTYPE_A,
+                    verdict: DnsVerdict::Allow,
+                },
+            );
+        }
+
+        // Remaining 4 periodic check-ins at t = 220, 250, 280, 310s must trigger `SuspectedBeacon`.
+        let mut saw_beacon = false;
+        for step_idx in 4..8_u64 {
+            let acts = mon.step(
+                t(100 + step_idx * 30),
+                ThreatInput::DnsQuery {
+                    client: low_client,
+                    qname: String::from("checkin.c2-low.example"),
+                    qtype: QTYPE_A,
+                    verdict: DnsVerdict::Allow,
+                },
+            );
+            if acts.iter().any(|a| {
+                matches!(
+                    a,
+                    ThreatAction::RecordAudit(ThreatEvent {
+                        kind: ThreatKind::SuspectedBeacon,
+                        ..
+                    })
+                )
+            }) {
+                saw_beacon = true;
+            }
+        }
+        assert!(
+            saw_beacon,
+            "lowest-IP active beacon tracker must not be evicted ahead of stale noise entries"
         );
     }
 }

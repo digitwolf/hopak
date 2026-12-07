@@ -11,8 +11,9 @@
 use hopak_proto::signed::encode_payload;
 use hopak_proto::{
     CrlNumber, KEY_MAX_LIFETIME_SECS, KEY_ROTATION_SECS, KeyId, KeyLifecycle, MAX_CRL_ENTRIES,
-    MAX_CRL_VALIDITY_SECS, MeshId, NodeId, NodeRecord, RevocationList, RevocationReason, RevocationTarget,
-    RevocationTargetKind, Rule, ValidationError, WallTime, WgPublicKey, wire,
+    MAX_CRL_VALIDITY_SECS, MeshId, NodeId, NodeRecord, RevocationList, RevocationReason,
+    RevocationReasonError, RevocationTarget, RevocationTargetKind, Rule, ValidationError, WallTime,
+    WgPublicKey, wire,
 };
 
 const T0: u64 = 1_800_000_000;
@@ -582,5 +583,14 @@ fn crypto_15_asn1_der_21_byte_high_bit_serial_normalizes_and_21_byte_non_padded_
             }
         ),
         "{err:?}"
+    );
+
+    assert_eq!(
+        "key-compromise".parse::<RevocationReason>(),
+        Ok(RevocationReason::KeyCompromise)
+    );
+    assert_eq!(
+        "not-a-reason".parse::<RevocationReason>(),
+        Err(RevocationReasonError)
     );
 }

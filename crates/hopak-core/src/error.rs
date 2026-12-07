@@ -9,6 +9,23 @@ use hopak_proto::{AddressError, CandidateClass, FrameError, NodeId, Serial};
 use hopak_trust::SignedError;
 
 use crate::control::{MessageKind, Phase};
+use crate::defense::{BanKeyParseError, DefenseSettingError};
+use crate::edge::EdgeConfigError;
+use crate::edge_dns::EdgeDnsError;
+use crate::tunnel::TunnelSettingError;
+
+/// Maximum number of characters from a rejected untrusted setting or target text kept in an error.
+pub(crate) const MAX_ERROR_GOT_CHARS: usize = 64;
+
+/// Truncates an untrusted rejected text snippet to [`MAX_ERROR_GOT_CHARS`] scalar values without
+/// cloning oversized inputs onto the heap.
+pub(crate) fn truncate_error_got(raw: &str) -> String {
+    if raw.len() <= MAX_ERROR_GOT_CHARS {
+        raw.to_owned()
+    } else {
+        raw.chars().take(MAX_ERROR_GOT_CHARS).collect()
+    }
+}
 
 /// Why a WireGuard backend could not do what it was asked (DESIGN.md section 5.2).
 ///
@@ -399,6 +416,14 @@ const _: () = {
     is_error::<Violation>();
     is_error::<CloseReason>();
     is_error::<ServerClose>();
+    is_error::<DefenseSettingError>();
+    is_error::<BanKeyParseError>();
+    is_error::<TunnelSettingError>();
+    is_error::<EdgeConfigError>();
+    is_error::<EdgeDnsError>();
+    assert!(size_of::<WgError>() <= 64, "keep the Err side small");
+    assert!(size_of::<ControlError>() <= 128, "keep the Err side small");
+    assert!(size_of::<Violation>() <= 24, "keep the Err side small");
     assert!(size_of::<CloseReason>() <= 24, "a close reason is plain data");
     assert!(size_of::<ServerClose>() <= 24, "a close reason is plain data");
     // The sanitiser runs for every candidate of every offer, and the prefix check for every allowed
@@ -409,4 +434,9 @@ const _: () = {
     );
     assert!(size_of::<IpNetError>() <= 24, "keep the Err side small");
     assert!(size_of::<NetmapError>() <= 48, "keep the Err side small");
+    assert!(size_of::<DefenseSettingError>() <= 64, "keep the Err side small");
+    assert!(size_of::<BanKeyParseError>() <= 64, "keep the Err side small");
+    assert!(size_of::<TunnelSettingError>() <= 64, "keep the Err side small");
+    assert!(size_of::<EdgeConfigError>() <= 64, "keep the Err side small");
+    assert!(size_of::<EdgeDnsError>() <= 64, "keep the Err side small");
 };

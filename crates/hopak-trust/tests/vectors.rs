@@ -128,7 +128,7 @@ fn the_public_keys_of_rfc_8032_follow_from_its_private_keys() {
     for (private, public) in pairs {
         let key = IdentitySecretKey::from_bytes(&hex_array(private));
         assert_eq!(key.public_key(), SigPublicKey::ed25519(hex_array(public)));
-        assert_eq!(check_signature_key(key.public_key()), Ok(()));
+        assert_eq!(check_signature_key(&key.public_key()), Ok(()));
     }
 }
 
@@ -363,7 +363,7 @@ fn a_key_of_small_order_is_refused_whatever_the_signature() {
     for encoded in SMALL_ORDER {
         let key = SigPublicKey::ed25519(hex_array(encoded));
         let key_id = key.key_id();
-        assert_eq!(check_signature_key(key), Err(KeyError::SmallOrder { key_id }));
+        assert_eq!(check_signature_key(&key), Err(KeyError::SmallOrder { key_id }));
 
         let error = freshness_envelope(&key, &forged)
             .verify(mesh(), key)
@@ -405,7 +405,7 @@ fn a_key_in_another_encoding_than_the_canonical_one_is_refused() {
                 _ => KeyError::NotAPoint { key_id },
             };
             assert_eq!(
-                check_signature_key(key),
+                check_signature_key(&key),
                 Err(expected),
                 "y = p + {y}, sign bit {sign}"
             );
@@ -426,7 +426,7 @@ fn a_key_in_another_encoding_than_the_canonical_one_is_refused() {
     ] {
         let key = SigPublicKey::ed25519(hex_array(encoded));
         let key_id = key.key_id();
-        assert_eq!(check_signature_key(key), Err(KeyError::SmallOrder { key_id }));
+        assert_eq!(check_signature_key(&key), Err(KeyError::SmallOrder { key_id }));
     }
     // The same ten points in their canonical encoding are keys like any other: what is refused above is
     // the encoding, not the point.
@@ -434,7 +434,7 @@ fn a_key_in_another_encoding_than_the_canonical_one_is_refused() {
         let mut encoded = [0_u8; 32];
         encoded[0] = y;
         assert_eq!(
-            check_signature_key(SigPublicKey::ed25519(encoded)),
+            check_signature_key(&SigPublicKey::ed25519(encoded)),
             Ok(()),
             "y = {y}"
         );
@@ -501,7 +501,7 @@ fn a_hello_signature_is_the_vector() -> TestResult {
     assert_eq!(signer().sign_hello(mesh(), &hello), expected);
     // On an enrolment stream the credential key signs the same construction.
     assert_eq!(credential().sign_hello(mesh(), &hello), expected);
-    hello.verify(mesh(), signer().public_key(), &expected)?;
+    hello.verify(mesh(), &signer().public_key(), &expected)?;
     Ok(())
 }
 

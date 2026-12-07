@@ -1,8 +1,10 @@
-//! Pure-Rust ECDSA P-256 X.509 v3 PKI for `hopak-web` HTTPS and iOS mTLS admin certificates.
+//! Pure-Rust ECDSA P-521 + SHA-512 (with legacy P-256 read compatibility) X.509 v3 PKI for
+//! `hopak-web` HTTPS, `hpkadm2.` CSR enrollment, and iOS mTLS admin certificates.
 //!
-//! ECDSA P-256 (`secp256r1` / `ecdsa-with-SHA256`) is chosen intentionally because both `rustls`
-//! (`aws-lc-rs`) and Apple's iOS `Security.framework` (`SecKeyCreateWithData` + `SecIdentity` +
-//! `URLSession` mTLS) support it natively without external Swift cryptographic dependencies.
+//! ECDSA P-521 (`secp521r1` / `ecdsa-with-SHA512`) is the classical anchor tier alongside Hopak's
+//! hardcoded `HOPAK_ROOT_E1_P521_DER` Root CA, supported natively by both `rustls` (`aws-lc-rs`)
+//! and Apple's iOS `Security.framework` (`SecKeyCreateRandomKey` / `SecKeyCreateWithData` +
+//! `SecIdentity` + `URLSession` mTLS).
 //!
 //! Every issued server and client certificate is immediately self-verified with `rustls-webpki`
 //! against the Hub Admin CA before being returned or persisted.
@@ -11,9 +13,13 @@ use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P521_SHA512_ASN1_SIGNING, EcdsaKeyPair, EcdsaSigningAlgorithm,
+    KeyPair,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
+use hopak_pki::{OFFICIAL_ROOT_CAS, PkiSigAlg, VerifiedCsr};
 use qrcode::{Color as QrColor, QrCode};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
@@ -27,8 +33,11 @@ use zeroize::Zeroizing;
 use crate::error::WebError;
 use crate::perms::PermissionSet;
 
-/// Prefix for portable iOS/CLI admin certificate bundles (`hpkadm1.<base64url(json)>`).
+/// Prefix for legacy portable iOS/CLI admin certificate bundles (`hpkadm1.<base64url(json)>`).
 pub const ADMIN_BUNDLE_PREFIX: &str = "hpkadm1.";
+
+/// Prefix for private-key-free CSR enrollment tokens (`hpkadm2.<base64url(json)>`).
+pub const ADMIN_ENROLL_PREFIX: &str = "hpkadm2.";
 
 /// Common Name of the Hub Admin CA.
 const ADMIN_CA_CN: &str = "hopak-admin-ca";
@@ -52,8 +61,11 @@ const UNCOMPRESSED_P256_PUB_LEN: usize = 65;
 /// Expected byte length of an ECDSA P-256 private scalar `D`.
 const P256_SCALAR_LEN: usize = 32;
 
-/// Expected byte length of Apple's `SecKeyCreateWithData` P-256 private key (`0x04 || X || Y || D`).
-const APPLE_P256_SEC_KEY_LEN: usize = UNCOMPRESSED_P256_PUB_LEN + P256_SCALAR_LEN;
+/// Expected byte length of an uncompressed SEC1 ECDSA P-521 public key (`0x04 || X(66) || Y(66)`).
+const UNCOMPRESSED_P521_PUB_LEN: usize = 133;
+
+/// Expected byte length of an ECDSA P-521 private scalar `D`.
+const P521_SCALAR_LEN: usize = 66;
 
 /// CA validity lifetime (10 years in seconds).
 const CA_LIFETIME_SECS: u64 = 10 * 365 * 86_400;
@@ -90,10 +102,14 @@ const MAX_CERT_SERIAL_LEN: usize = 20;
 
 /// OID `1.2.840.10045.4.3.2` (`ecdsa-with-SHA256`).
 const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+/// OID `1.2.840.10045.4.3.4` (`ecdsa-with-SHA512`).
+const OID_ECDSA_WITH_SHA512: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04];
 /// OID `1.2.840.10045.2.1` (`id-ecPublicKey`).
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
 /// OID `1.2.840.10045.3.1.7` (`prime256v1` / `secp256r1`).
 const OID_PRIME256V1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+/// OID `1.3.132.0.35` (`secp521r1` / NIST P-521).
+const OID_SECP521R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x23];
 /// OID `2.5.4.3` (`id-at-commonName`).
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 /// OID `2.5.29.14` (`id-ce-subjectKeyIdentifier`).
@@ -115,16 +131,67 @@ const OID_EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0
 /// OID `1.3.6.1.5.5.7.3.2` (`id-kp-clientAuth`).
 const OID_EKU_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 
-/// Supported `webpki` verification algorithms for the Hub Admin PKI.
-static WEBPKI_ECDSA_ALGS: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm] =
-    &[webpki::aws_lc_rs::ECDSA_P256_SHA256];
+/// Supported `webpki` verification algorithms for the Hub Admin PKI (`ECDSA P-521` primary +
+/// `ECDSA P-256` compatibility for Secure Enclave CSRs and pre-upgrade databases).
+static WEBPKI_ECDSA_ALGS: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm] = &[
+    webpki::aws_lc_rs::ECDSA_P521_SHA512,
+    webpki::aws_lc_rs::ECDSA_P256_SHA256,
+];
 
-/// Hub Admin CA certificate and private key (ECDSA P-256).
+/// Elliptic curve used by an [`AdminCa`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminCurve {
+    /// Primary NIST `secp521r1` (`ECDSA P-521 + SHA-512`).
+    P521,
+    /// Legacy compatibility `secp256r1` (`ECDSA P-256 + SHA-256`) for pre-upgrade stores.
+    P256,
+}
+
+impl AdminCurve {
+    const fn signing_alg(self) -> &'static EcdsaSigningAlgorithm {
+        match self {
+            Self::P521 => &ECDSA_P521_SHA512_ASN1_SIGNING,
+            Self::P256 => &ECDSA_P256_SHA256_ASN1_SIGNING,
+        }
+    }
+
+    const fn curve_oid(self) -> &'static [u8] {
+        match self {
+            Self::P521 => OID_SECP521R1,
+            Self::P256 => OID_PRIME256V1,
+        }
+    }
+
+    const fn sig_oid(self) -> &'static [u8] {
+        match self {
+            Self::P521 => OID_ECDSA_WITH_SHA512,
+            Self::P256 => OID_ECDSA_WITH_SHA256,
+        }
+    }
+
+    const fn uncompressed_pub_len(self) -> usize {
+        match self {
+            Self::P521 => UNCOMPRESSED_P521_PUB_LEN,
+            Self::P256 => UNCOMPRESSED_P256_PUB_LEN,
+        }
+    }
+
+    const fn scalar_len(self) -> usize {
+        match self {
+            Self::P521 => P521_SCALAR_LEN,
+            Self::P256 => P256_SCALAR_LEN,
+        }
+    }
+}
+
+/// Hub Admin CA certificate and private key (`ECDSA P-521 + SHA-512` by default).
 pub struct AdminCa {
-    /// DER-encoded self-signed X.509 v3 Root CA certificate.
+    /// DER-encoded X.509 v3 Hub Admin CA certificate.
     pub cert_der: Vec<u8>,
     /// DER-encoded PKCS#8 private key (wiped on drop).
     pub key_pkcs8: Zeroizing<Vec<u8>>,
+    /// Elliptic curve of `key_pkcs8` (`P521` for all newly generated CAs).
+    pub curve: AdminCurve,
 }
 
 impl std::fmt::Debug for AdminCa {
@@ -219,8 +286,8 @@ pub struct IssuedClientCert {
     pub key_pem: Zeroizing<String>,
     /// PEM-encoded Hub Admin CA certificate.
     pub ca_pem: String,
-    /// SVG QR code of `ios_bundle`.
-    pub qr_svg: String,
+    /// SVG QR code of `ios_bundle` (wiped on drop because it encodes the secret client key).
+    pub qr_svg: Zeroizing<String>,
 }
 
 impl std::fmt::Debug for IssuedClientCert {
@@ -235,7 +302,7 @@ impl std::fmt::Debug for IssuedClientCert {
 }
 
 /// Wire JSON schema embedded inside an `hpkadm1.<base64url>` iOS admin certificate bundle.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct IosAdminBundlePayload {
     /// Schema version (`1`).
     pub v: u32,
@@ -252,16 +319,110 @@ pub struct IosAdminBundlePayload {
     pub permissions: Vec<String>,
     /// Expiration timestamp (Unix seconds).
     pub not_after: u64,
-    /// Hub Admin CA certificate SHA-256 fingerprint (uppercase hex).
+    /// Hub Admin CA certificate SHA-256 fingerprint (uppercase hex; derived from `ca_cert_der`
+    /// when omitted on the wire to keep `ECDSA P-521` QR codes compact).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ca_fingerprint: String,
-    /// Client certificate SHA-256 fingerprint (uppercase hex).
+    /// Client certificate SHA-256 fingerprint (uppercase hex; derived from `client_cert_der`
+    /// when omitted on the wire to keep `ECDSA P-521` QR codes compact).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert_fingerprint: String,
     /// Standard base64 of the Hub Admin CA X.509 DER bytes (for server trust pinning).
     pub ca_cert_der: String,
     /// Standard base64 of the client X.509 DER bytes.
     pub client_cert_der: String,
-    /// Standard base64 of the 97-byte Apple `SecKeyCreateWithData` P-256 private key.
-    pub client_key_sec: String,
+    /// Standard base64 of the 97-byte Apple `SecKeyCreateWithData` P-256 private key (wiped on drop).
+    #[serde(with = "crate::backend::serde_zeroizing")]
+    pub client_key_sec: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for IosAdminBundlePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IosAdminBundlePayload")
+            .field("v", &self.v)
+            .field("hub_url", &self.hub_url)
+            .field("cert_id", &self.cert_id)
+            .field("name", &self.name)
+            .field("spoke_name", &self.spoke_name)
+            .field("permissions", &self.permissions)
+            .field("not_after", &self.not_after)
+            .field("ca_fingerprint", &self.ca_fingerprint)
+            .field("cert_fingerprint", &self.cert_fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wire JSON schema embedded inside a private-key-free `hpkadm2.<base64url>` CSR enrollment token.
+///
+/// The mobile/CLI client generates its own non-exportable `ECDSA P-521` keypair locally in Keychain,
+/// signs a PKCS#10 CSR, and exchanges this one-time token for a signed client certificate over
+/// `POST /api/v1/admin/certs/enroll`. Zero private keys ever cross the network or QR code.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IosEnrollTokenPayload {
+    /// Schema version (`2`).
+    pub v: u32,
+    /// Hub HTTPS base URL (e.g. `https://100.80.7.1:8443`).
+    pub hub_url: String,
+    /// One-time enrollment invite identifier (`inv-...`).
+    pub invite_id: String,
+    /// One-time 32-byte base64url enrollment secret (hashed with SHA-256 in `web.db`; wiped on drop).
+    #[serde(with = "crate::backend::serde_zeroizing")]
+    pub secret: Zeroizing<String>,
+    /// Human-readable device label.
+    pub name: String,
+    /// Optional mesh spoke name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spoke_name: Option<String>,
+    /// Granted permissions encoded into the issued certificate.
+    pub permissions: Vec<String>,
+    /// One-time invite expiration timestamp (Unix seconds).
+    pub expires_at: u64,
+    /// Hub Admin CA certificate SHA-256 fingerprint (uppercase hex).
+    pub ca_fingerprint: String,
+    /// Standard base64 of the Hub Admin CA X.509 DER bytes (for TLS bootstrap pinning).
+    pub ca_cert_der: String,
+}
+
+impl std::fmt::Debug for IosEnrollTokenPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IosEnrollTokenPayload")
+            .field("v", &self.v)
+            .field("hub_url", &self.hub_url)
+            .field("invite_id", &self.invite_id)
+            .field("name", &self.name)
+            .field("expires_at", &self.expires_at)
+            .field("ca_fingerprint", &self.ca_fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Client mTLS certificate signed from a client-generated PKCS#10 CSR (contains zero private keys).
+#[derive(Debug, Clone)]
+pub struct EnrolledCertArtifact {
+    /// Unique hub-assigned certificate identifier (`adm-...`).
+    pub cert_id: String,
+    /// Human-readable device label.
+    pub name: String,
+    /// Optional spoke/device name on the mesh.
+    pub spoke_name: Option<String>,
+    /// Granted permissions.
+    pub permissions: PermissionSet,
+    /// Unix timestamp when issued.
+    pub issued_at: u64,
+    /// Unix timestamp when the certificate expires.
+    pub not_after: u64,
+    /// SHA-256 uppercase hex fingerprint of `cert_der`.
+    pub fingerprint: String,
+    /// Positive big-endian X.509 certificate serial number bytes.
+    pub cert_serial: Vec<u8>,
+    /// DER-encoded X.509 v3 client leaf certificate.
+    pub cert_der: Vec<u8>,
+    /// PEM-encoded client certificate.
+    pub cert_pem: String,
+    /// PEM-encoded Hub Admin CA certificate.
+    pub ca_pem: String,
+    /// PEM bundle of Hopak's compiled-in classical Root CA trust anchors (`E1`).
+    pub official_roots_pem: String,
 }
 
 /// Subject Alternative Name entry for a server or client certificate.
@@ -272,44 +433,66 @@ enum SanEntry<'a> {
 }
 
 impl AdminCa {
-    /// Generates a fresh ECDSA P-256 Hub Admin CA certificate and private key.
+    /// Generates a fresh `ECDSA P-521 + SHA-512` Hub Admin CA certificate and private key.
     pub fn generate(now_unix: u64) -> Result<Self, WebError> {
+        let curve = AdminCurve::P521;
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(|_err| {
-            WebError::Crypto {
-                what: "generating Hub Admin CA P-256 keypair",
-            }
-        })?;
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(curve.signing_alg(), &rng).map_err(|_err| WebError::Crypto {
+                what: "generating Hub Admin CA P-521 keypair",
+            })?;
         let key_pkcs8 = Zeroizing::new(pkcs8.as_ref().to_vec());
         let key_pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8).map_err(|_err| {
-                WebError::Crypto {
-                    what: "loading Hub Admin CA P-256 keypair",
-                }
+            EcdsaKeyPair::from_pkcs8(curve.signing_alg(), &key_pkcs8).map_err(|_err| WebError::Crypto {
+                what: "loading Hub Admin CA P-521 keypair",
             })?;
 
-        let spki = encode_p256_spki(key_pair.public_key().as_ref());
+        let spki = encode_ecdsa_spki(curve, key_pair.public_key().as_ref());
         let serial = random_serial()?;
         let dn = encode_common_name(ADMIN_CA_CN);
         let not_before = now_unix.saturating_sub(CERT_CLOCK_SKEW_SECS);
         let not_after = now_unix.saturating_add(CA_LIFETIME_SECS);
         let extensions = encode_ca_extensions(key_pair.public_key().as_ref());
-        let tbs = encode_tbs(&serial, &dn, &dn, not_before, not_after, &spki, &extensions)?;
-        let cert_der = sign_ecdsa_tbs(&key_pair, &rng, &tbs)?;
+        let tbs = encode_tbs(
+            curve,
+            &serial,
+            &dn,
+            &dn,
+            not_before,
+            not_after,
+            &spki,
+            &extensions,
+        )?;
+        let cert_der = sign_ecdsa_tbs(curve, &key_pair, &rng, &tbs)?;
 
-        Ok(Self { cert_der, key_pkcs8 })
+        Ok(Self {
+            cert_der,
+            key_pkcs8,
+            curve,
+        })
     }
 
-    /// Reconstructs an [`AdminCa`] from persisted DER bytes and verifies key consistency.
+    /// Reconstructs an [`AdminCa`] from persisted DER bytes (`ECDSA P-521` primary or legacy `P-256`).
     pub fn from_der(cert_der: Vec<u8>, key_pkcs8: Vec<u8>) -> Result<Self, WebError> {
         let key_pkcs8 = Zeroizing::new(key_pkcs8);
-        let _key_pair =
+        if EcdsaKeyPair::from_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, &key_pkcs8).is_ok() {
+            return Ok(Self {
+                cert_der,
+                key_pkcs8,
+                curve: AdminCurve::P521,
+            });
+        }
+        let _legacy =
             EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8).map_err(|_err| {
                 WebError::Crypto {
                     what: "loading persisted Hub Admin CA key",
                 }
             })?;
-        Ok(Self { cert_der, key_pkcs8 })
+        Ok(Self {
+            cert_der,
+            key_pkcs8,
+            curve: AdminCurve::P256,
+        })
     }
 
     /// SHA-256 uppercase hex fingerprint of the CA certificate.
@@ -327,19 +510,17 @@ impl AdminCa {
         let rng = SystemRandom::new();
         let ca_pair = self.ca_key_pair()?;
 
-        let leaf_pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(|_err| {
-                WebError::Crypto {
-                    what: "generating server TLS P-256 keypair",
-                }
-            })?;
+        let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(self.curve.signing_alg(), &rng).map_err(|_err| {
+            WebError::Crypto {
+                what: "generating server TLS ECDSA keypair",
+            }
+        })?;
         let key_pkcs8 = Zeroizing::new(leaf_pkcs8.as_ref().to_vec());
-        let leaf_pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8).map_err(|_err| {
-                WebError::Crypto {
-                    what: "loading server TLS P-256 keypair",
-                }
-            })?;
+        let leaf_pair = EcdsaKeyPair::from_pkcs8(self.curve.signing_alg(), &key_pkcs8).map_err(|_err| {
+            WebError::Crypto {
+                what: "loading server TLS ECDSA keypair",
+            }
+        })?;
 
         let mut normalized_sans = Vec::new();
         for raw in sans {
@@ -367,7 +548,7 @@ impl AdminCa {
             }
         }
 
-        let spki = encode_p256_spki(leaf_pair.public_key().as_ref());
+        let spki = encode_ecdsa_spki(self.curve, leaf_pair.public_key().as_ref());
         let serial = random_serial()?;
         let issuer_dn = encode_common_name(ADMIN_CA_CN);
         let subject_dn = encode_common_name(SERVER_CERT_CN);
@@ -375,6 +556,7 @@ impl AdminCa {
         let not_after = now_unix.saturating_add(SERVER_LIFETIME_SECS);
         let extensions = encode_leaf_extensions(OID_EKU_SERVER_AUTH, &san_entries);
         let tbs = encode_tbs(
+            self.curve,
             &serial,
             &issuer_dn,
             &subject_dn,
@@ -383,7 +565,7 @@ impl AdminCa {
             &spki,
             &extensions,
         )?;
-        let cert_der = sign_ecdsa_tbs(&ca_pair, &rng, &tbs)?;
+        let cert_der = sign_ecdsa_tbs(self.curve, &ca_pair, &rng, &tbs)?;
 
         verify_leaf_cert(&cert_der, &self.cert_der, KeyUsage::server_auth(), now_unix)?;
         // Verify DNS SAN check for localhost to ensure SAN extension encoding is accepted by webpki.
@@ -435,7 +617,7 @@ impl AdminCa {
         let mut tbs_body = Vec::with_capacity(256 + entries.len() * 48);
         // TBSCertList.version = v2 (INTEGER 1)
         tbs_body.extend_from_slice(&der_integer(&[0x01]));
-        tbs_body.extend_from_slice(&encode_ecdsa_sha256_alg_id());
+        tbs_body.extend_from_slice(&encode_ecdsa_sig_alg_id(self.curve));
         tbs_body.extend_from_slice(&issuer_dn);
         tbs_body.extend_from_slice(&this_update_der);
         tbs_body.extend_from_slice(&next_update_der);
@@ -472,7 +654,7 @@ impl AdminCa {
         tbs_body.extend_from_slice(&der_explicit_context(0, &der_sequence(&crl_num_ext)));
 
         let tbs = der_sequence(&tbs_body);
-        let crl_der = sign_ecdsa_tbs(&ca_pair, &rng, &tbs)?;
+        let crl_der = sign_ecdsa_tbs(self.curve, &ca_pair, &rng, &tbs)?;
         // Self-check DER structure with rustls-webpki.
         let _parsed = BorrowedCertRevocationList::from_der(&crl_der).map_err(|_err| WebError::Crypto {
             what: "generated Admin-CA X.509 v2 CRL failed webpki parsing",
@@ -504,27 +686,26 @@ impl AdminCa {
         let rng = SystemRandom::new();
         let ca_pair = self.ca_key_pair()?;
 
-        let leaf_pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(|_err| {
-                WebError::Crypto {
-                    what: "generating client mTLS P-256 keypair",
-                }
-            })?;
+        let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(self.curve.signing_alg(), &rng).map_err(|_err| {
+            WebError::Crypto {
+                what: "generating client mTLS ECDSA keypair",
+            }
+        })?;
         let key_pkcs8 = Zeroizing::new(leaf_pkcs8.as_ref().to_vec());
-        let leaf_pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8).map_err(|_err| {
-                WebError::Crypto {
-                    what: "loading client mTLS P-256 keypair",
-                }
-            })?;
+        let leaf_pair = EcdsaKeyPair::from_pkcs8(self.curve.signing_alg(), &key_pkcs8).map_err(|_err| {
+            WebError::Crypto {
+                what: "loading client mTLS ECDSA keypair",
+            }
+        })?;
 
-        let sec_key_raw = extract_apple_p256_sec_key(&key_pkcs8, leaf_pair.public_key().as_ref())?;
+        let sec_key_raw =
+            extract_apple_ecdsa_sec_key(self.curve, &key_pkcs8, leaf_pair.public_key().as_ref())?;
         let cert_id = random_cert_id()?;
         let id_uri = format!("{ADMIN_CERT_URI_PREFIX}{cert_id}");
         let perms_uri = format!("{ADMIN_PERMS_URI_PREFIX}{}", permissions.to_csv());
         let cn = format!("hopak-admin:{trimmed_name}");
 
-        let spki = encode_p256_spki(leaf_pair.public_key().as_ref());
+        let spki = encode_ecdsa_spki(self.curve, leaf_pair.public_key().as_ref());
         let serial = random_serial()?;
         let issuer_dn = encode_common_name(ADMIN_CA_CN);
         let subject_dn = encode_common_name(&cn);
@@ -533,6 +714,7 @@ impl AdminCa {
         let san_entries = [SanEntry::Uri(&id_uri), SanEntry::Uri(&perms_uri)];
         let extensions = encode_leaf_extensions(OID_EKU_CLIENT_AUTH, &san_entries);
         let tbs = encode_tbs(
+            self.curve,
             &serial,
             &issuer_dn,
             &subject_dn,
@@ -541,7 +723,7 @@ impl AdminCa {
             &spki,
             &extensions,
         )?;
-        let cert_der = sign_ecdsa_tbs(&ca_pair, &rng, &tbs)?;
+        let cert_der = sign_ecdsa_tbs(self.curve, &ca_pair, &rng, &tbs)?;
         verify_leaf_cert(&cert_der, &self.cert_der, KeyUsage::client_auth(), now_unix)?;
 
         let fingerprint = cert_fingerprint(&cert_der);
@@ -561,11 +743,11 @@ impl AdminCa {
                 .map(|p| p.as_str().to_owned())
                 .collect(),
             not_after,
-            ca_fingerprint: self.fingerprint(),
-            cert_fingerprint: fingerprint.clone(),
+            ca_fingerprint: String::new(),
+            cert_fingerprint: String::new(),
             ca_cert_der: B64_STD.encode(&self.cert_der),
             client_cert_der: B64_STD.encode(&cert_der),
-            client_key_sec: B64_STD.encode(sec_key_raw.as_slice()),
+            client_key_sec: Zeroizing::new(B64_STD.encode(sec_key_raw.as_slice())),
         };
         let payload_json = Zeroizing::new(serde_json::to_vec(&payload).map_err(|_err| WebError::Crypto {
             what: "serializing iOS admin bundle",
@@ -574,7 +756,7 @@ impl AdminCa {
             "{ADMIN_BUNDLE_PREFIX}{}",
             B64_URL.encode(payload_json.as_slice())
         ));
-        let qr_svg = render_qr_svg(&ios_bundle)?;
+        let qr_svg = Zeroizing::new(render_qr_svg(&ios_bundle)?);
 
         Ok(IssuedClientCert {
             cert_id,
@@ -596,11 +778,76 @@ impl AdminCa {
         })
     }
 
+    /// Verifies cryptographic Proof-of-Possession on a client-generated PKCS#10 CSR (`ECDSA P-521`
+    /// or hardware-enclave `ECDSA P-256`) and signs a client mTLS certificate without ever seeing
+    /// or handling a client private key (`hpkadm2.` enrollment flow).
+    pub fn issue_client_cert_from_csr(
+        &self,
+        csr_pem_or_der: &[u8],
+        name: &str,
+        spoke_name: Option<&str>,
+        permissions: PermissionSet,
+        valid_days: u32,
+        now_unix: u64,
+    ) -> Result<EnrolledCertArtifact, WebError> {
+        let (trimmed_name, _) =
+            validate_client_cert_request(name, permissions, "https://localhost", valid_days)?;
+        let verified_csr =
+            VerifiedCsr::parse_and_verify(csr_pem_or_der).map_err(|err| WebError::InvalidInput {
+                message: format!("invalid PKCS#10 CSR: {err}"),
+            })?;
+
+        let rng = SystemRandom::new();
+        let ca_pair = self.ca_key_pair()?;
+        let cert_id = random_cert_id()?;
+        let id_uri = format!("{ADMIN_CERT_URI_PREFIX}{cert_id}");
+        let perms_uri = format!("{ADMIN_PERMS_URI_PREFIX}{}", permissions.to_csv());
+        let cn = format!("hopak-admin:{trimmed_name}");
+
+        let serial = random_serial()?;
+        let issuer_dn = encode_common_name(ADMIN_CA_CN);
+        let subject_dn = encode_common_name(&cn);
+        let not_before = now_unix.saturating_sub(CERT_CLOCK_SKEW_SECS);
+        let not_after = now_unix.saturating_add(u64::from(valid_days).saturating_mul(86_400));
+        let san_entries = [SanEntry::Uri(&id_uri), SanEntry::Uri(&perms_uri)];
+        let extensions = encode_leaf_extensions(OID_EKU_CLIENT_AUTH, &san_entries);
+        let tbs = encode_tbs(
+            self.curve,
+            &serial,
+            &issuer_dn,
+            &subject_dn,
+            not_before,
+            not_after,
+            verified_csr.spki_der(),
+            &extensions,
+        )?;
+        let cert_der = sign_ecdsa_tbs(self.curve, &ca_pair, &rng, &tbs)?;
+        verify_leaf_cert(&cert_der, &self.cert_der, KeyUsage::client_auth(), now_unix)?;
+
+        let fingerprint = cert_fingerprint(&cert_der);
+        let spoke_opt = spoke_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(EnrolledCertArtifact {
+            cert_id,
+            name: trimmed_name.to_owned(),
+            spoke_name: spoke_opt,
+            permissions,
+            issued_at: now_unix,
+            not_after,
+            fingerprint,
+            cert_serial: serial.to_vec(),
+            cert_pem: encode_pem("CERTIFICATE", &cert_der),
+            ca_pem: self.cert_pem(),
+            official_roots_pem: official_classical_roots_pem(),
+            cert_der,
+        })
+    }
+
     fn ca_key_pair(&self) -> Result<EcdsaKeyPair, WebError> {
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.key_pkcs8).map_err(|_err| {
-            WebError::Crypto {
-                what: "loading Hub Admin CA P-256 keypair",
-            }
+        EcdsaKeyPair::from_pkcs8(self.curve.signing_alg(), &self.key_pkcs8).map_err(|_err| WebError::Crypto {
+            what: "loading Hub Admin CA ECDSA keypair",
         })
     }
 }
@@ -646,6 +893,51 @@ fn validate_client_cert_request<'a>(
     Ok((trimmed_name, hub_url_trimmed))
 }
 
+/// Encodes a private-key-free `hpkadm2.<base64url(json)>` CSR enrollment token.
+pub fn encode_enroll_token(payload: &IosEnrollTokenPayload) -> Result<Zeroizing<String>, WebError> {
+    let json_bytes = Zeroizing::new(serde_json::to_vec(payload).map_err(|_err| WebError::Crypto {
+        what: "serializing hpkadm2 enrollment token",
+    })?);
+    Ok(Zeroizing::new(format!(
+        "{ADMIN_ENROLL_PREFIX}{}",
+        B64_URL.encode(json_bytes.as_slice())
+    )))
+}
+
+/// Decodes and validates an `hpkadm2.<base64url(json)>` CSR enrollment token.
+pub fn parse_enroll_token(text: &str) -> Result<IosEnrollTokenPayload, WebError> {
+    let trimmed = text.trim();
+    let encoded = trimmed
+        .strip_prefix(ADMIN_ENROLL_PREFIX)
+        .ok_or_else(|| WebError::InvalidInput {
+            message: format!("enrollment token must start with {ADMIN_ENROLL_PREFIX}"),
+        })?;
+    let bytes = Zeroizing::new(B64_URL.decode(encoded).map_err(|_err| WebError::InvalidInput {
+        message: "enrollment token is not valid base64url".to_owned(),
+    })?);
+    let payload: IosEnrollTokenPayload =
+        serde_json::from_slice(&bytes).map_err(|_err| WebError::InvalidInput {
+            message: "enrollment token JSON is malformed".to_owned(),
+        })?;
+    if payload.v != 2 {
+        return Err(WebError::InvalidInput {
+            message: format!("unsupported enrollment token version {}", payload.v),
+        });
+    }
+    Ok(payload)
+}
+
+/// Returns PEM blocks for Hopak's compiled-in classical `ECDSA P-521` Root CA trust anchor(s).
+pub fn official_classical_roots_pem() -> String {
+    let mut out = String::new();
+    for root in OFFICIAL_ROOT_CAS {
+        if root.alg == PkiSigAlg::EcdsaP521Sha512 {
+            out.push_str(&encode_pem("CERTIFICATE", root.cert_der));
+        }
+    }
+    out
+}
+
 /// Decodes and validates an `hpkadm1.<base64url(json)>` iOS admin bundle.
 pub fn parse_ios_bundle(text: &str) -> Result<IosAdminBundlePayload, WebError> {
     let trimmed = text.trim();
@@ -654,10 +946,10 @@ pub fn parse_ios_bundle(text: &str) -> Result<IosAdminBundlePayload, WebError> {
         .ok_or_else(|| WebError::InvalidInput {
             message: format!("bundle must start with {ADMIN_BUNDLE_PREFIX}"),
         })?;
-    let bytes = B64_URL.decode(encoded).map_err(|_err| WebError::InvalidInput {
+    let bytes = Zeroizing::new(B64_URL.decode(encoded).map_err(|_err| WebError::InvalidInput {
         message: "bundle is not valid base64url".to_owned(),
-    })?;
-    let payload: IosAdminBundlePayload =
+    })?);
+    let mut payload: IosAdminBundlePayload =
         serde_json::from_slice(&bytes).map_err(|_err| WebError::InvalidInput {
             message: "bundle JSON is malformed".to_owned(),
         })?;
@@ -665,6 +957,22 @@ pub fn parse_ios_bundle(text: &str) -> Result<IosAdminBundlePayload, WebError> {
         return Err(WebError::InvalidInput {
             message: format!("unsupported bundle version {}", payload.v),
         });
+    }
+    if payload.ca_fingerprint.is_empty() {
+        let ca_der = B64_STD
+            .decode(&payload.ca_cert_der)
+            .map_err(|_err| WebError::InvalidInput {
+                message: "bundle ca_cert_der is not valid base64".to_owned(),
+            })?;
+        payload.ca_fingerprint = cert_fingerprint(&ca_der);
+    }
+    if payload.cert_fingerprint.is_empty() {
+        let client_der = B64_STD
+            .decode(&payload.client_cert_der)
+            .map_err(|_err| WebError::InvalidInput {
+                message: "bundle client_cert_der is not valid base64".to_owned(),
+            })?;
+        payload.cert_fingerprint = cert_fingerprint(&client_der);
     }
     Ok(payload)
 }
@@ -849,17 +1157,18 @@ pub fn encode_serial_hex(serial: &[u8]) -> String {
     out
 }
 
-/// Extracts Apple's 97-byte `SecKeyCreateWithData` ECDSA P-256 private key (`0x04 || X || Y || D`)
-/// from PKCS#8 DER and verifies the public coordinates match `expected_uncompressed_pub`.
-fn extract_apple_p256_sec_key(
+/// Extracts Apple's `SecKeyCreateWithData` ECDSA private key (`0x04 || X || Y || D`: 199 bytes for
+/// `P-521`, 97 bytes for legacy `P-256`) from PKCS#8 DER.
+fn extract_apple_ecdsa_sec_key(
+    curve: AdminCurve,
     pkcs8_der: &[u8],
     expected_uncompressed_pub: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, WebError> {
-    if expected_uncompressed_pub.len() != UNCOMPRESSED_P256_PUB_LEN
-        || expected_uncompressed_pub.first() != Some(&0x04)
-    {
+    let pub_len = curve.uncompressed_pub_len();
+    let scalar_len = curve.scalar_len();
+    if expected_uncompressed_pub.len() != pub_len || expected_uncompressed_pub.first() != Some(&0x04) {
         return Err(WebError::Crypto {
-            what: "unexpected P-256 uncompressed public key length",
+            what: "unexpected ECDSA uncompressed public key length",
         });
     }
     let (_, outer_body) = read_der_tlv(pkcs8_der, 0x30)?;
@@ -869,13 +1178,16 @@ fn extract_apple_p256_sec_key(
     let (_, ec_priv_seq) = read_der_tlv(ec_priv_octet, 0x30)?;
     let (rest, _ec_ver) = read_der_tlv(ec_priv_seq, 0x02)?;
     let (_, scalar_d) = read_der_tlv(rest, 0x04)?;
-    if scalar_d.len() != P256_SCALAR_LEN {
+    if scalar_d.is_empty() || scalar_d.len() > scalar_len {
         return Err(WebError::Crypto {
-            what: "unexpected P-256 private scalar length",
+            what: "unexpected ECDSA private scalar length",
         });
     }
-    let mut raw = Zeroizing::new(Vec::with_capacity(APPLE_P256_SEC_KEY_LEN));
+    let mut raw = Zeroizing::new(Vec::with_capacity(pub_len + scalar_len));
     raw.extend_from_slice(expected_uncompressed_pub);
+    for _ in 0..scalar_len.saturating_sub(scalar_d.len()) {
+        raw.push(0x00);
+    }
     raw.extend_from_slice(scalar_d);
     Ok(raw)
 }
@@ -923,7 +1235,8 @@ fn random_serial() -> Result<[u8; 16], WebError> {
         what: "generating X.509 serial number",
     })?;
     // Ensure strictly positive ASN.1 INTEGER with MSB bit 7 = 0 and bit 6 = 1.
-    serial[0] = (serial[0] & 0x3F) | 0x40;
+    let [first, ..] = &mut serial;
+    *first = (*first & 0x3F) | 0x40;
     Ok(serial)
 }
 
@@ -940,11 +1253,16 @@ fn random_cert_id() -> Result<String, WebError> {
     Ok(out)
 }
 
-fn sign_ecdsa_tbs(key_pair: &EcdsaKeyPair, rng: &SystemRandom, tbs: &[u8]) -> Result<Vec<u8>, WebError> {
+fn sign_ecdsa_tbs(
+    curve: AdminCurve,
+    key_pair: &EcdsaKeyPair,
+    rng: &SystemRandom,
+    tbs: &[u8],
+) -> Result<Vec<u8>, WebError> {
     let sig = key_pair.sign(rng, tbs).map_err(|_err| WebError::Crypto {
-        what: "signing X.509 certificate with ECDSA P-256",
+        what: "signing X.509 certificate with ECDSA",
     })?;
-    let alg = encode_ecdsa_sha256_alg_id();
+    let alg = encode_ecdsa_sig_alg_id(curve);
     let mut cert_body = Vec::with_capacity(tbs.len() + alg.len() + sig.as_ref().len() + 16);
     cert_body.extend_from_slice(tbs);
     cert_body.extend_from_slice(&alg);
@@ -952,20 +1270,25 @@ fn sign_ecdsa_tbs(key_pair: &EcdsaKeyPair, rng: &SystemRandom, tbs: &[u8]) -> Re
     Ok(der_sequence(&cert_body))
 }
 
-fn encode_ecdsa_sha256_alg_id() -> Vec<u8> {
-    // RFC 5758: ECDSA with SHA-256 AlgorithmIdentifier MUST omit parameters (no NULL).
-    der_sequence(&der_oid(OID_ECDSA_WITH_SHA256))
+fn encode_ecdsa_sig_alg_id(curve: AdminCurve) -> Vec<u8> {
+    // RFC 5758: ECDSA with SHA-256/SHA-512 AlgorithmIdentifier MUST omit parameters (no NULL).
+    der_sequence(&der_oid(curve.sig_oid()))
 }
 
-fn encode_p256_spki(uncompressed_pub: &[u8]) -> Vec<u8> {
+fn encode_ecdsa_spki(curve: AdminCurve, uncompressed_pub: &[u8]) -> Vec<u8> {
     let mut alg_body = der_oid(OID_EC_PUBLIC_KEY);
-    alg_body.extend_from_slice(&der_oid(OID_PRIME256V1));
+    alg_body.extend_from_slice(&der_oid(curve.curve_oid()));
     let mut spki_body = der_sequence(&alg_body);
     spki_body.extend_from_slice(&der_bit_string(uncompressed_pub));
     der_sequence(&spki_body)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal TBSCertificate encoder binds curve + 7 X.509 fields explicitly"
+)]
 fn encode_tbs(
+    curve: AdminCurve,
     serial: &[u8],
     issuer_dn: &[u8],
     subject_dn: &[u8],
@@ -978,7 +1301,7 @@ fn encode_tbs(
     // [0] EXPLICIT Version ::= INTEGER { v3(2) }
     body.extend_from_slice(&der_explicit_context(0, &der_integer(&[0x02])));
     body.extend_from_slice(&der_integer(serial));
-    body.extend_from_slice(&encode_ecdsa_sha256_alg_id());
+    body.extend_from_slice(&encode_ecdsa_sig_alg_id(curve));
     body.extend_from_slice(issuer_dn);
     let mut validity = encode_x509_time(not_before_unix)?;
     validity.extend_from_slice(&encode_x509_time(not_after_unix)?);
@@ -1226,7 +1549,8 @@ mod tests {
             )
             .unwrap();
         verify_leaf_cert(&issued.cert_der, &ca.cert_der, KeyUsage::client_auth(), now).unwrap();
-        assert_eq!(issued.sec_key_raw.len(), 97);
+        assert_eq!(ca.curve, AdminCurve::P521);
+        assert_eq!(issued.sec_key_raw.len(), 199);
         assert_eq!(issued.sec_key_raw[0], 0x04);
         assert!(issued.ios_bundle.starts_with(ADMIN_BUNDLE_PREFIX));
         assert!(issued.qr_svg.contains("<svg"));
@@ -1240,6 +1564,18 @@ mod tests {
         assert_eq!(parsed.permissions, vec!["read", "devices", "defense"]);
         assert_eq!(parsed.cert_fingerprint, issued.fingerprint);
         assert_eq!(parsed.ca_fingerprint, ca.fingerprint());
+
+        let full_issued = ca
+            .issue_client_cert(
+                "owner-full-cert",
+                Some("phone-stock-pro"),
+                PermissionSet::FULL,
+                "https://hub.example.net:8443",
+                90,
+                now,
+            )
+            .unwrap();
+        assert!(full_issued.qr_svg.contains("<svg"));
     }
 
     #[test]

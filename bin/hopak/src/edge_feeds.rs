@@ -416,10 +416,31 @@ async fn run_update(
 /// parsed, or atomic disk persistence fails.
 pub async fn update_preset_with_client(
     client: &FeedHttpClient,
-    preset: &ThreatFeedPreset,
+    preset: &'static ThreatFeedPreset,
     url: &str,
     state_dir: &Path,
 ) -> anyhow::Result<FeedUpdateOutcome> {
+    let dir_buf = state_dir.to_path_buf();
+    let (netset_path, meta_path, cached_etag) =
+        tokio::task::spawn_blocking(move || prepare_preset_paths(&dir_buf, preset))
+            .await
+            .context("joining preset preparation task")??;
+
+    let max_bytes = usize::try_from(MAX_THREAT_FEED_FILE_BYTES).unwrap_or(16 * 1024 * 1024);
+    let fetched = client
+        .get_conditional(url, cached_etag.as_deref(), max_bytes, FEED_FETCH_TIMEOUT)
+        .await
+        .with_context(|| format!("fetching {} from {}", preset.id, preset.host))?;
+
+    tokio::task::spawn_blocking(move || commit_fetched_preset(preset, &netset_path, &meta_path, fetched))
+        .await
+        .context("joining preset persistence task")?
+}
+
+fn prepare_preset_paths(
+    state_dir: &Path,
+    preset: &ThreatFeedPreset,
+) -> anyhow::Result<(PathBuf, PathBuf, Option<String>)> {
     let feeds_dir = state_dir.join(FEEDS_DIR);
     ensure_feeds_dir(&feeds_dir)
         .with_context(|| format!("preparing feeds directory {}", feeds_dir.display()))?;
@@ -454,20 +475,22 @@ pub async fn update_preset_with_client(
     } else {
         None
     };
+    Ok((netset_path, meta_path, cached_etag))
+}
 
-    let max_bytes = usize::try_from(MAX_THREAT_FEED_FILE_BYTES).unwrap_or(16 * 1024 * 1024);
-    let fetched = client
-        .get_conditional(url, cached_etag.as_deref(), max_bytes, FEED_FETCH_TIMEOUT)
-        .await
-        .with_context(|| format!("fetching {} from {}", preset.id, preset.host))?;
-
+fn commit_fetched_preset(
+    preset: &ThreatFeedPreset,
+    netset_path: &Path,
+    meta_path: &Path,
+    fetched: ConditionalFetch,
+) -> anyhow::Result<FeedUpdateOutcome> {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
 
     match fetched {
         ConditionalFetch::NotModified { etag, tls_posture } => {
-            refresh_netset_mtime(&netset_path);
+            refresh_netset_mtime(netset_path);
             let meta_json = json!({
                 "preset": preset.id,
                 "url": preset.url,
@@ -476,7 +499,7 @@ pub async fn update_preset_with_client(
                 "tls_posture": tls_posture,
             });
             let bytes = serde_json::to_vec_pretty(&meta_json)?;
-            write_atomic_0644(&meta_path, &bytes)
+            write_atomic_0644(meta_path, &bytes)
                 .with_context(|| format!("writing metadata {}", meta_path.display()))?;
             Ok(FeedUpdateOutcome::NotModified { tls_posture })
         }
@@ -495,7 +518,7 @@ pub async fn update_preset_with_client(
                     parsed.rejected_lines
                 );
             }
-            write_atomic_0644(&netset_path, &bytes)
+            write_atomic_0644(netset_path, &bytes)
                 .with_context(|| format!("writing feed {}", netset_path.display()))?;
             let meta_json = json!({
                 "preset": preset.id,
@@ -510,7 +533,7 @@ pub async fn update_preset_with_client(
                 "tls_posture": tls_posture,
             });
             let meta_bytes = serde_json::to_vec_pretty(&meta_json)?;
-            write_atomic_0644(&meta_path, &meta_bytes)
+            write_atomic_0644(meta_path, &meta_bytes)
                 .with_context(|| format!("writing metadata {}", meta_path.display()))?;
             Ok(FeedUpdateOutcome::Updated {
                 cidr_v4: parsed.v4.len(),

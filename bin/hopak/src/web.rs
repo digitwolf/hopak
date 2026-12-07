@@ -9,21 +9,23 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use hopak_pki::{OFFICIAL_ROOT_CAS, cert_sha256_hex};
 use hopak_proto::{AddressPlan, Mesh4, MeshId, NodeId};
-use hopak_web::api::{AppState, build_router};
+use hopak_web::acme::{AcmeChallengeRegistry, AcmeConfig, order_acme_certificate};
+use hopak_web::api::{AppState, build_router_with_acme};
 use hopak_web::perms::PermissionSet;
 use hopak_web::pki::{DEFAULT_CRL_VALIDITY_SECS, unix_now};
 use hopak_web::session::{LoginRateLimiter, SessionManager, VaultUnlockRateLimiter};
 use hopak_web::store::WebStore;
-use hopak_web::tls::{build_tls_acceptor_live, run_maintenance_loop, serve_https_listeners};
+use hopak_web::tls::{build_tls_acceptor_live_with_acme, run_maintenance_loop, serve_https_listeners};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
 use crate::args::{
-    Paths, WebCaCommand, WebCertCommand, WebCertIssueArgs, WebCertPermsArgs, WebCertRevokeArgs,
-    WebCertRotateArgs, WebCommand, WebCrlArgs, WebCrlFormat, WebInitArgs, WebServeArgs, WebUserAddArgs,
-    WebUserCommand, WebUserPasswdArgs, WebUserRmArgs,
+    Paths, WebCaCommand, WebCertCommand, WebCertInviteArgs, WebCertIssueArgs, WebCertPermsArgs,
+    WebCertRevokeArgs, WebCertRotateArgs, WebCommand, WebCrlArgs, WebCrlFormat, WebInitArgs, WebServeArgs,
+    WebUserAddArgs, WebUserCommand, WebUserPasswdArgs, WebUserRmArgs,
 };
 use crate::authority::read_terminal;
 use crate::secret_file::write_atomic_0600;
@@ -38,6 +40,10 @@ pub async fn run(paths: &Paths, command: WebCommand, out: &mut impl Write) -> an
         WebCommand::User(cmd) => user_cmd(cmd, out),
         WebCommand::Cert(cmd) => cert_cmd(paths, cmd, out).await,
         WebCommand::Ca(WebCaCommand::Show { web_dir }) => ca_show(&web_dir, out),
+        WebCommand::Ca(WebCaCommand::Seal {
+            web_dir,
+            passphrase_file,
+        }) => ca_seal(&web_dir, passphrase_file, out),
         WebCommand::Crl(args) => crl_cmd(&args, out),
     }
 }
@@ -125,8 +131,13 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
         .ensure_crl(&ca)
         .context("initializing Hub Admin CA RFC 5280 CRL")?;
     let live_crl = Arc::new(RwLock::new(Some(initial_crl.crl_der)));
-    let (acceptor, live_cert) = build_tls_acceptor_live(&ca, &server, Arc::clone(&live_crl))
-        .context("building HTTPS/mTLS TLS acceptor")?;
+    let acme_challenges = AcmeChallengeRegistry::new();
+    if let Ok(Some(cached_acme)) = store.load_acme_cert() {
+        let _installed = acme_challenges.install_acme_bundle_default(&cached_acme);
+    }
+    let (acceptor, live_cert) =
+        build_tls_acceptor_live_with_acme(&ca, &server, Arc::clone(&live_crl), acme_challenges.clone())
+            .context("building HTTPS/mTLS TLS acceptor")?;
 
     let default_hub_url = match &args.hub_url {
         Some(url) => url.clone(),
@@ -134,8 +145,12 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
     };
 
     let vault_idle = Duration::from_secs(args.vault_timeout_mins.saturating_mul(60));
-    let backend =
-        Arc::new(HopakAdminBackend::new(paths.clone(), vault_idle).with_state_dir(args.state_dir.clone()));
+    let mut backend_builder =
+        HopakAdminBackend::new(paths.clone(), vault_idle).with_state_dir(args.state_dir.clone());
+    if let Some(ref sock) = args.signer_socket {
+        backend_builder = backend_builder.with_signer_socket(sock.clone());
+    }
+    let backend = Arc::new(backend_builder);
     let state = Arc::new(AppState {
         store: Arc::clone(&store),
         ca: Arc::clone(&ca),
@@ -147,7 +162,7 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
         default_hub_url: default_hub_url.clone(),
         live_crl: Arc::clone(&live_crl),
     });
-    let router = build_router(state);
+    let router = build_router_with_acme(state, acme_challenges.clone());
 
     let (listeners, bound_addrs) = bind_web_listeners(args, agent_doc.as_ref()).await?;
     let bound_list: Vec<String> = bound_addrs.iter().map(|addr| format!("https://{addr}")).collect();
@@ -162,6 +177,24 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
     // WEB-05: background task reloads revocations from web.db every 60s, re-signs the CRL every
     // 24h, and auto-renews the server TLS certificate 30 days before expiry without restarts.
     let (maint_stop_tx, maint_stop_rx) = tokio::sync::watch::channel(false);
+    let acme_handle = if args.acme_domains.is_empty() {
+        None
+    } else {
+        let store_acme = Arc::clone(&store);
+        let acme_cfg = AcmeConfig {
+            directory_url: args.acme_directory.clone(),
+            domains: args.acme_domains.clone(),
+            contact_email: args.acme_email.clone(),
+            extra_roots_der: Vec::new(),
+        };
+        let acme_stop = maint_stop_rx.clone();
+        Some(tokio::spawn(run_acme_supervisor(
+            store_acme,
+            acme_cfg,
+            acme_challenges,
+            acme_stop,
+        )))
+    };
     let maint_handle = tokio::spawn(run_maintenance_loop(
         store,
         ca,
@@ -176,8 +209,65 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
         .context("running HTTPS/mTLS server");
     let _sent = maint_stop_tx.send(true);
     let _joined = maint_handle.await;
+    if let Some(h) = acme_handle {
+        let _acme_done = h.await;
+    }
     serve_res?;
     Ok(())
+}
+
+async fn run_acme_supervisor(
+    store: Arc<WebStore>,
+    cfg: AcmeConfig,
+    registry: AcmeChallengeRegistry,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_hours(12));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                let now = unix_now();
+                let fresh = store
+                    .load_acme_cert()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| b.is_fresh_for(&cfg.domains, now));
+                if fresh {
+                    continue;
+                }
+                let Ok(acct) = store.load_or_create_acme_account_key() else {
+                    continue;
+                };
+                match order_acme_certificate(&acct, &cfg, &registry, now).await {
+                    Ok(bundle) => {
+                        if acme_challenges_or_reg(&registry, &bundle) {
+                            let _saved = store.save_acme_cert(&bundle);
+                            tracing::info!(
+                                domains = ?bundle.domains,
+                                "installed renewed ACME TLS certificate"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "ACME certificate order/renewal attempt failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn acme_challenges_or_reg(
+    registry: &AcmeChallengeRegistry,
+    bundle: &hopak_web::acme::AcmeCertBundle,
+) -> bool {
+    registry.install_acme_bundle_default(bundle).is_ok()
 }
 
 /// Binds the primary `--listen` socket plus the optional `--listen-mesh` IPv4 socket.
@@ -296,6 +386,7 @@ fn user_cmd(cmd: WebUserCommand, out: &mut impl Write) -> anyhow::Result<()> {
 
 async fn cert_cmd(paths: &Paths, cmd: WebCertCommand, out: &mut impl Write) -> anyhow::Result<()> {
     match cmd {
+        WebCertCommand::Invite(args) => cert_invite(paths, args, out).await?,
         WebCertCommand::Issue(args) => cert_issue(paths, args, out).await?,
         WebCertCommand::Perms(WebCertPermsArgs { web_dir, id, perms }) => {
             let store = WebStore::open_dir(&web_dir)?;
@@ -415,14 +506,94 @@ async fn cert_issue(paths: &Paths, args: WebCertIssueArgs, out: &mut impl Write)
     Ok(())
 }
 
+async fn cert_invite(paths: &Paths, args: WebCertInviteArgs, out: &mut impl Write) -> anyhow::Result<()> {
+    let store = WebStore::open_dir(&args.web_dir)?;
+    let sans = collect_server_sans(paths, &[]).await;
+    let (ca, _server) = store.ensure_pki(&sans)?;
+    let permissions = PermissionSet::parse_spec(&args.perms)?;
+    let url = match args.hub_url {
+        Some(u) => u,
+        None => infer_hub_url(paths, SocketAddr::from(([0, 0, 0, 0], 8443))).await,
+    };
+    let invite = store.create_cert_invite(
+        &ca,
+        &args.name,
+        args.spoke.as_deref(),
+        permissions,
+        args.days,
+        args.ttl_mins.saturating_mul(60),
+        &url,
+        unix_now(),
+    )?;
+    store.record_audit(
+        "cli",
+        "cli",
+        "cert.invite",
+        &invite.invite_id,
+        "ok",
+        &format!("name={} perms={}", invite.name, invite.permissions.to_csv()),
+    );
+    writeln!(out, "created private-key-free CSR enrollment invite:")?;
+    writeln!(out, "  invite id:   {}", invite.invite_id)?;
+    writeln!(out, "  name:        {}", invite.name)?;
+    writeln!(out, "  hub url:     {url}")?;
+    writeln!(out, "  permissions: {}", invite.permissions.to_csv())?;
+    writeln!(out, "  expires at:  {} (unix)", invite.expires_at)?;
+    if let Some(file_path) = &args.out_file {
+        write_atomic_0600(file_path, invite.enroll_token.as_bytes())?;
+        writeln!(out, "  token file:  {} (mode 0600)", file_path.display())?;
+    }
+    if args.qr {
+        let rendered = crate::stock::qr_or_dense(invite.enroll_token.as_str())
+            .context("rendering CSR enrollment QR code")?;
+        writeln!(out, "\nScan in the Hopak mobile app (Admin tab):\n{}", *rendered)?;
+    }
+    writeln!(
+        out,
+        "\nCSR enrollment token (one-time; device generates its own ECDSA P-521 key in Keychain):\n{}",
+        invite.enroll_token.as_str()
+    )?;
+    Ok(())
+}
+
 fn ca_show(web_dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
     let store = WebStore::open_dir(web_dir)?;
     let Some((ca, server)) = store.load_pki()? else {
         bail!("hopak-web PKI is not initialized yet (run `hopak web init`)");
     };
-    writeln!(out, "Hub Admin CA SHA-256: {}", ca.fingerprint())?;
+    writeln!(out, "Hub Admin CA SHA-256: {} ({:?})", ca.fingerprint(), ca.curve)?;
     writeln!(out, "Server TLS SANs:      {}", server.sans.join(", "))?;
+    writeln!(out, "Hardcoded Hopak Root CAs:")?;
+    for root in OFFICIAL_ROOT_CAS {
+        writeln!(
+            out,
+            "  - {} ({}): {}",
+            root.id,
+            root.alg,
+            cert_sha256_hex(root.cert_der)
+        )?;
+    }
     writeln!(out, "\n{}", ca.cert_pem())?;
+    Ok(())
+}
+
+fn ca_seal(
+    web_dir: &Path,
+    passphrase_file: Option<std::path::PathBuf>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let store = WebStore::open_dir(web_dir).context("opening hopak-web store")?;
+    let source = crate::authority::PassphraseSource::from_option(passphrase_file);
+    let pass = source.read_for_software_seal("passphrase for Hub Admin CA key (min 16 chars): ", true)?;
+    let params = crate::authority::adaptive_seal_params(&source);
+    store
+        .seal_admin_ca_key(&pass, params)
+        .context("sealing Hub Admin CA private key in hpkseal v2")?;
+    writeln!(
+        out,
+        "sealed Hub Admin CA key {} in hpkseal v2 (SealPurpose::WebAdminCa)",
+        store.ca_key_path().display()
+    )?;
     Ok(())
 }
 
@@ -626,10 +797,7 @@ fn infer_hub_url_from_doc(doc: Option<&Value>, listen: SocketAddr) -> String {
 
 fn read_password(file: Option<&Path>, prompt: &str, confirm: bool) -> anyhow::Result<Zeroizing<String>> {
     let bytes = if let Some(path) = file {
-        let mut handle =
-            std::fs::File::open(path).with_context(|| format!("opening password file {}", path.display()))?;
-        let raw = crate::runner::read_bounded(&mut handle, 4096)
-            .with_context(|| format!("reading password file {}", path.display()))?;
+        let raw = crate::secret_file::read_bounded_0600(path, 4096, "web admin password")?;
         let first_line = raw
             .split(|b| *b == b'\n')
             .next()
@@ -650,8 +818,8 @@ fn read_password(file: Option<&Path>, prompt: &str, confirm: bool) -> anyhow::Re
         }
         first
     };
-    let text = String::from_utf8(bytes.to_vec()).context("password must be valid UTF-8")?;
-    Ok(Zeroizing::new(text))
+    let text_ref = std::str::from_utf8(&bytes).context("password must be valid UTF-8")?;
+    Ok(Zeroizing::new(text_ref.to_owned()))
 }
 
 #[cfg(test)]

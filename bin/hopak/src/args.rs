@@ -371,7 +371,8 @@ pub struct DefenseUnbanArgs {
 pub enum EdgeCommand {
     /// Write or update `/var/lib/hopak/edge.json` for Home Edge Shield (upstream WAN <-> downstream LAN).
     Setup(EdgeSetupArgs),
-    /// Show Home Edge Shield status, active exit, failover counts, DNS ad/threat totals, and firewall counters.
+    /// Show Home Edge Shield status, active exit, failover counts, DNS ad/threat totals, and firewall
+    /// counters.
     Status(EdgeStatusArgs),
     /// List or select the active encrypted exit endpoint (Hopak exit node or `ext:<profile>`).
     #[command(subcommand)]
@@ -779,9 +780,11 @@ pub enum AdminCommand {
     /// Create or restore an encrypted backup archive of the authority key and hub state.
     #[command(subcommand, next_help_heading = "Keys, Backups & PKI")]
     Backup(BackupCommand),
-    /// Manage the authority signing keys listed in the roster (add, remove, list).
+    /// Manage the authority signing keys listed in the roster (add, remove, list, custody, PQC, TPM).
     #[command(subcommand)]
     Authority(AuthorityCommand),
+    /// Run the privilege-separated `AF_UNIX` authority signing daemon (`hopak-signerd`).
+    Signerd(SignerdArgs),
     /// Inspect, publish, or export the authority-signed mesh Certificate Revocation List (`RevocationList`).
     #[command(subcommand)]
     Crl(CrlCommand),
@@ -846,31 +849,115 @@ pub struct CrlExportArgs {
     pub out: Option<PathBuf>,
 }
 
-/// `admin quic-ca`: offline Owner Root CA initialization and participant certificate issuance.
+/// `admin quic-ca`: offline Multi-Root / Intermediate CA initialization, CSR generation, and issuance.
 #[cfg(feature = "backend-quinn")]
 #[derive(Debug, Clone, Subcommand)]
 pub enum QuicCaCommand {
-    /// Generate a new 32-byte Owner Root CA seed (`0600`) and self-signed `ML-DSA` Root CA DER cert.
+    /// Generate a new Owner Root CA key (`0600`, optionally Argon2id `hpkseal`-sealed) and Root CA cert.
     Init(QuicCaInitArgs),
+    /// Mint a 3-tier Intermediate Issuing CA (`pathLen=0`, optional critical mesh `NameConstraints`).
+    InitIntermediate(QuicCaInitIntermediateArgs),
+    /// Generate a signed PKCS#10 CSR from `<state_dir>` without exposing private keys.
+    Csr(QuicCaCsrArgs),
     /// Export a node's deterministic `ML-DSA` SPKI DER from its `<state_dir>` without copying its secret.
     ExportSpki(QuicCaExportArgs),
-    /// Sign a participant X.509 v3 DER certificate using the offline Owner Root CA seed.
+    /// Sign a participant X.509 v3 certificate or `[leaf, intermediate]` chain from a CSR or SPKI.
     Issue(QuicCaIssueArgs),
-    /// Sign an RFC 5280 X.509 v2 `ML-DSA` CRL revoking one or more participant certificates.
+    /// Sign an RFC 5280 X.509 v2 CRL revoking participant leaves or Intermediate CAs.
     Crl(QuicCaCrlArgs),
+    /// Show or export Hopak's compiled-in official Root CA trust anchors (`G1`, `G2`, `E1`).
+    Roots(QuicCaRootsArgs),
 }
 
 /// `admin quic-ca init`.
 #[cfg(feature = "backend-quinn")]
 #[derive(Debug, Clone, Args)]
 pub struct QuicCaInitArgs {
-    /// Output path for the 32-byte Owner Root CA secret seed (written with mode `0600`).
+    /// Output path for the Root CA private key or seed (`0600`; Argon2id-sealed when
+    /// `--passphrase-file` is set).
     #[arg(long, value_name = "PATH")]
     pub ca_seed: PathBuf,
-    /// Output path for the self-signed DER-encoded Owner Root CA certificate.
+    /// Output path for the self-signed Owner Root CA certificate (DER, or PEM with `--pem`).
     #[arg(long, value_name = "PATH")]
     pub ca_cert: PathBuf,
+    /// Optional passphrase file sealing `--ca-seed` with Argon2id (`hpkseal`).
+    #[arg(long, value_name = "PATH")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Optional Root CA Common Name (defaults to `hopak-mesh-root-ca`).
+    #[arg(long, value_name = "CN")]
+    pub cn: Option<String>,
+    /// Write PEM (`-----BEGIN CERTIFICATE-----`) instead of raw DER.
+    #[arg(long)]
+    pub pem: bool,
     /// Post-quantum signature algorithm (`mldsa87` default CNSA 2.0, or `mldsa65`).
+    #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
+    pub sig: PqSig,
+}
+
+/// `admin quic-ca init-intermediate`.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Args)]
+pub struct QuicCaInitIntermediateArgs {
+    /// Path to the offline Root CA private key or seed.
+    #[arg(long, value_name = "PATH")]
+    pub root_key: PathBuf,
+    /// Path to the offline Root CA certificate (PEM or DER).
+    #[arg(long, value_name = "PATH")]
+    pub root_cert: PathBuf,
+    /// Optional passphrase file decrypting `--root-key` (`hpkseal`).
+    #[arg(long, value_name = "PATH")]
+    pub root_passphrase_file: Option<PathBuf>,
+    /// Output path for the new Intermediate CA private key (`0600`).
+    #[arg(long, value_name = "PATH")]
+    pub out_key: PathBuf,
+    /// Optional passphrase file sealing `--out-key` with Argon2id (`hpkseal`).
+    #[arg(long, value_name = "PATH")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Output path for the signed Intermediate CA certificate (PEM with `--pem`, otherwise DER).
+    #[arg(long, value_name = "PATH")]
+    pub out_cert: PathBuf,
+    /// Intermediate CA Common Name.
+    #[arg(long, value_name = "CN", default_value = "Hopak Mesh Issuing CA")]
+    pub cn: String,
+    /// Optional 64-hex `MeshId` adding critical `NameConstraints` (`Option C` Delegated Mesh Sub-CA).
+    #[arg(long, value_name = "HEX64")]
+    pub mesh_id: Option<String>,
+    /// Optional IPv4/IPv6 CIDR subtree (`100.80.7.0/24`, `fd5e:1c2b:3a49::/48`) permitted under `--mesh-id`.
+    #[arg(long = "subnet", value_name = "CIDR")]
+    pub subnets: Vec<String>,
+    /// Intermediate CA lifetime in days (`1..=3650`, default 1095 = 3 years).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 1095,
+        value_parser = clap::value_parser!(u64).range(1..=3650)
+    )]
+    pub lifetime_days: u64,
+    /// Write PEM (`-----BEGIN CERTIFICATE-----`) instead of raw DER.
+    #[arg(long)]
+    pub pem: bool,
+    /// Post-quantum signature algorithm (`mldsa87` default CNSA 2.0, or `mldsa65`).
+    #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
+    pub sig: PqSig,
+}
+
+/// `admin quic-ca csr`.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Args)]
+pub struct QuicCaCsrArgs {
+    /// Node state directory holding `mesh.key` and `quic.seed` (`/var/lib/hopak`).
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak")]
+    pub state_dir: PathBuf,
+    /// Output path for the signed PKCS#10 CSR (PEM by default, or DER with `--der`).
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Optional 64-hex `MeshId` requesting mesh-scoped SANs for a Name-Constrained Mesh Sub-CA.
+    #[arg(long, value_name = "HEX64")]
+    pub mesh_id: Option<String>,
+    /// Write raw DER instead of PEM (`-----BEGIN CERTIFICATE REQUEST-----`).
+    #[arg(long)]
+    pub der: bool,
+    /// Post-quantum signature algorithm (`mldsa87` or `mldsa65`).
     #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
     pub sig: PqSig,
 }
@@ -894,21 +981,36 @@ pub struct QuicCaExportArgs {
 #[cfg(feature = "backend-quinn")]
 #[derive(Debug, Clone, Args)]
 pub struct QuicCaIssueArgs {
-    /// Path to the 32-byte Owner Root CA secret seed created by `admin quic-ca init`.
+    /// Path to the Issuing CA or Root CA private key/seed.
     #[arg(long, value_name = "PATH")]
     pub ca_seed: PathBuf,
-    /// Optional local node state directory holding `mesh.key` (alternative to `--spki` + `--peer-key`).
+    /// Optional Issuing CA or Root CA certificate (required for 3-tier Intermediate CA issuance).
+    #[arg(long, value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
+    /// Optional passphrase file decrypting `--ca-seed` (`hpkseal`).
+    #[arg(long, value_name = "PATH")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Optional signed PKCS#10 CSR file generated by `admin quic-ca csr` (Proof-of-Possession verified).
+    #[arg(long, value_name = "PATH")]
+    pub csr: Option<PathBuf>,
+    /// Optional local node state directory holding `mesh.key` (alternative to `--csr` or `--spki`).
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
     /// Optional exported participant `SubjectPublicKeyInfo` DER (paired with `--peer-key`).
     #[arg(long, value_name = "PATH")]
     pub spki: Option<PathBuf>,
-    /// Optional participant WireGuard public key (base64, paired with `--spki`).
+    /// Optional participant WireGuard public key (base64, paired with `--spki` or checked with `--csr`).
     #[arg(long, value_name = "PUB")]
     pub peer_key: Option<WgPublicKey>,
-    /// Output path for the signed DER-encoded participant X.509 v3 certificate.
+    /// Optional 64-hex `MeshId` embedding `<peer>.<mesh>.mesh.hopak.internal` DNS SAN.
+    #[arg(long, value_name = "HEX64")]
+    pub mesh_id: Option<String>,
+    /// Output path for the signed participant certificate (or full PEM chain with `--pem-chain`).
     #[arg(long, value_name = "PATH")]
     pub out: PathBuf,
+    /// Write PEM bundle `[leaf, ca_cert]` instead of single raw DER.
+    #[arg(long)]
+    pub pem_chain: bool,
     /// Certificate lifetime in days (`1..=360`, default 90).
     #[arg(
         long,
@@ -926,9 +1028,15 @@ pub struct QuicCaIssueArgs {
 #[cfg(feature = "backend-quinn")]
 #[derive(Debug, Clone, Args)]
 pub struct QuicCaCrlArgs {
-    /// Path to the 32-byte Owner Root CA secret seed created by `admin quic-ca init`.
+    /// Path to the Issuing CA or Root CA private key/seed.
     #[arg(long, value_name = "PATH")]
     pub ca_seed: PathBuf,
+    /// Optional Issuing CA or Root CA certificate (PEM or DER, used with sealed/intermediate CAs).
+    #[arg(long, value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
+    /// Optional passphrase file decrypting `--ca-seed` (`hpkseal`).
+    #[arg(long, value_name = "PATH")]
+    pub passphrase_file: Option<PathBuf>,
     /// Output path for the signed RFC 5280 X.509 v2 CRL (DER by default, or PEM with `--pem`).
     #[arg(long, value_name = "PATH")]
     pub out: PathBuf,
@@ -943,13 +1051,13 @@ pub struct QuicCaCrlArgs {
         value_parser = clap::value_parser!(u64).range(1..=360)
     )]
     pub validity_days: u64,
-    /// Path to a DER-encoded participant certificate to revoke (repeatable).
+    /// Path to a DER/PEM participant or Intermediate CA certificate to revoke (repeatable).
     #[arg(long = "revoke-cert", value_name = "PATH")]
     pub revoke_certs: Vec<PathBuf>,
     /// Hexadecimal certificate serial number (1..=20 positive bytes) to revoke (repeatable).
     #[arg(long = "revoke-serial", value_name = "HEX")]
     pub revoke_serials: Vec<String>,
-    /// Optional RFC 5280 `CRLReason` (`key-compromise`, `superseded`, etc.).
+    /// Optional RFC 5280 `CRLReason` (`key-compromise`, `ca-compromise`, `superseded`, etc.).
     #[arg(long, value_name = "REASON")]
     pub reason: Option<String>,
     /// Write PEM (`-----BEGIN X509 CRL-----`) instead of raw DER.
@@ -958,6 +1066,18 @@ pub struct QuicCaCrlArgs {
     /// Post-quantum signature algorithm (`mldsa87` or `mldsa65`).
     #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
     pub sig: PqSig,
+}
+
+/// `admin quic-ca roots`.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Args)]
+pub struct QuicCaRootsArgs {
+    /// Optional directory where each compiled-in official Root CA PEM file will be written.
+    #[arg(long, value_name = "DIR")]
+    pub export_dir: Option<PathBuf>,
+    /// Print compiled-in Root CA metadata as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// `admin init`.
@@ -1386,21 +1506,32 @@ pub struct PolicyApplyArgs {
     pub sign: SignArgs,
 }
 
-/// `admin authority` (DESIGN.md sections 3.6 and 4.6): manage the authority signing keys in the roster.
+/// `admin authority` (DESIGN.md sections 3.6, 4.6, 13.1 and row 171): manage authority signing keys,
+/// passphrase sealing (`hpkseal` v2), TPM 2.0 custody, Shamir $k$-of-$n$ recovery, and PQC migration.
 #[derive(Debug, Clone, Subcommand)]
 pub enum AuthorityCommand {
-    /// Add an authority key to the roster (with `--offline`, generates a new rank-1 offline root key).
+    /// Add an authority key to the roster (with `--offline`, generates a new rank-0 offline root key).
     Add(AuthorityAddArgs),
     /// Remove an authority key from the roster by its public key or 16-hex key id.
     Rm(AuthorityRmArgs),
     /// List the authorities in the current roster, in rank order.
     Ls(AuthorityLsArgs),
+    /// Rotate the passphrase protecting `authority.key` and upgrade it to `hpkseal` v2.
+    Passwd(AuthorityPasswdArgs),
+    /// Provision a non-exportable `HybridP256MlDsa87` authority key inside TPM 2.0 (`authority.tpm`).
+    InitTpm(AuthorityInitTpmArgs),
+    /// Split an offline/software authority key into $k$-of-$n$ `SHA-384`-committed Shamir shares.
+    SplitRecovery(AuthoritySplitRecoveryArgs),
+    /// Reconstruct and re-seal an authority key from $\ge k$ Shamir recovery shares.
+    Recover(AuthorityRecoverArgs),
+    /// Live-migrate the mesh Rank-0 authority key to post-quantum `HybridEd25519MlDsa87` or `MlDsa87`.
+    MigratePq(AuthorityMigratePqArgs),
 }
 
 /// Identifies an authority key in `admin authority rm`, by full public key or by key id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthoritySelector {
-    /// Full signature public key (`Ed25519:<64 hex>`).
+    /// Full signature public key (`<Alg>:<HEX>`).
     PublicKey(SigPublicKey),
     /// Key id (16 hex digits, as printed by `admin authority ls`).
     KeyId(KeyId),
@@ -1408,38 +1539,27 @@ pub enum AuthoritySelector {
 
 impl AuthoritySelector {
     /// Whether `key` matches this selector.
-    pub fn matches(self, key: SigPublicKey) -> bool {
+    pub fn matches(&self, key: &SigPublicKey) -> bool {
         match self {
             Self::PublicKey(wanted) => key == wanted,
-            Self::KeyId(wanted) => key.key_id() == wanted,
+            Self::KeyId(wanted) => key.key_id() == *wanted,
         }
     }
 }
 
-/// Parses a signature public key written as `Ed25519:<64 hex>` (case-insensitive) and checks canonical form.
+/// Parses a signature public key written as `<Alg>:<HEX>` (any supported classical, PQC, or hybrid
+/// algorithm) and verifies canonical cryptographic key validity.
 pub fn parse_sig_public_key(text: &str) -> Result<SigPublicKey, String> {
     let trimmed = text.trim();
-    let Some((alg, hex_key)) = trimmed.split_once(':') else {
-        return Err(format!(
-            "{text:?} is no authority public key: expected Ed25519:<64 hex digits>"
-        ));
-    };
-    if !alg.eq_ignore_ascii_case("ed25519") {
-        return Err(format!(
-            "unknown signature algorithm {alg:?}: only Ed25519 is supported"
-        ));
-    }
-    let bytes = hopakd::text::parse_hex(hex_key)
-        .filter(|bytes| bytes.len() == 32)
-        .ok_or_else(|| format!("{text:?} is no Ed25519 public key: expected 64 hex digits after Ed25519:"))?;
-    let mut raw = [0_u8; 32];
-    raw.copy_from_slice(&bytes);
-    let key = SigPublicKey::ed25519(raw);
-    hopak_trust::check_signature_key(key).map_err(|error| format!("invalid Ed25519 public key: {error}"))?;
+    let key = trimmed
+        .parse::<SigPublicKey>()
+        .map_err(|err| format!("{text:?} is no authority public key: {err}"))?;
+    hopak_trust::check_signature_key(&key)
+        .map_err(|error| format!("invalid authority public key: {error}"))?;
     Ok(key)
 }
 
-/// Parses an authority key selector: either `Ed25519:<64 hex>` or a 16-hex-digit key id.
+/// Parses an authority key selector: either `<Alg>:<HEX>` or a 16-hex-digit key id.
 pub fn parse_authority_selector(text: &str) -> Result<AuthoritySelector, String> {
     let trimmed = text.trim();
     if trimmed.contains(':') {
@@ -1448,7 +1568,7 @@ pub fn parse_authority_selector(text: &str) -> Result<AuthoritySelector, String>
     let bytes = hopakd::text::parse_hex(trimmed)
         .and_then(|bytes| KeyId::try_from(bytes.as_slice()).ok())
         .ok_or_else(|| {
-            format!("{text:?} is neither an authority key (Ed25519:<64 hex>) nor a key id (16 hex digits)")
+            format!("{text:?} is neither an authority key (<Alg>:<HEX>) nor a key id (16 hex digits)")
         })?;
     Ok(AuthoritySelector::KeyId(bytes))
 }
@@ -1505,6 +1625,132 @@ pub struct AuthorityLsArgs {
     /// Read the passphrase from this file if `authority.pub` is absent. For tests only.
     #[arg(long, value_name = "PATH", hide = true)]
     pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin authority passwd`: rotate `authority.key` passphrase and upgrade to `hpkseal` v2.
+#[derive(Debug, Clone, Args)]
+pub struct AuthorityPasswdArgs {
+    /// Optional explicit authority key file path (defaults to `<admin-dir>/authority.key`).
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    /// Read the current passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub old_passphrase_file: Option<PathBuf>,
+    /// Read the new passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub new_passphrase_file: Option<PathBuf>,
+}
+
+/// `admin authority init-tpm`: provision a `HybridP256MlDsa87` TPM 2.0 authority bundle.
+#[derive(Debug, Clone, Args)]
+pub struct AuthorityInitTpmArgs {
+    /// Optional output path for the TPM authority bundle (defaults to `<admin-dir>/authority.tpm`).
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+    /// Replace an existing TPM authority bundle at `--out` / `authority.tpm`.
+    #[arg(long)]
+    pub force: bool,
+    /// Use an in-process mock TPM 2.0 state in `<admin-dir>/mock-tpm.srk`. For tests only.
+    #[arg(long, hide = true)]
+    pub mock_tpm_state: bool,
+    /// Read the TPM owner PIN from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin authority split-recovery`: split a software authority key into Shamir $k$-of-$n$ shares.
+#[derive(Debug, Clone, Args)]
+pub struct AuthoritySplitRecoveryArgs {
+    /// Minimum number of shares $k$ (`2..=16`) required to reconstruct the authority key.
+    #[arg(
+        long,
+        value_name = "K",
+        default_value_t = 3,
+        value_parser = clap::value_parser!(u8).range(2..=16)
+    )]
+    pub threshold: u8,
+    /// Total number of shares $n$ (`2..=16`) to generate.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u8).range(2..=16)
+    )]
+    pub shares: u8,
+    /// Output directory where `share-<i>-of-<n>.txt` files (`0600`) will be written.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: PathBuf,
+    /// Optional explicit software authority key file (defaults to `<admin-dir>/authority.key`).
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    /// Overwrite existing share files in `--out-dir`.
+    #[arg(long)]
+    pub force: bool,
+    /// Read the passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub passphrase_file: Option<PathBuf>,
+}
+
+/// `admin authority recover`: reconstruct an authority key from $\ge k$ Shamir shares.
+#[derive(Debug, Clone, Args)]
+pub struct AuthorityRecoverArgs {
+    /// Path to an armored `hpkshare1:...` share file; repeat for at least $k$ shares.
+    #[arg(long = "share-file", value_name = "FILE", required = true)]
+    pub share_files: Vec<PathBuf>,
+    /// Destination path for the recovered `hpkseal` v2 authority key (defaults to `<admin-dir>/authority.key`).
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+    /// Overwrite an existing destination key file.
+    #[arg(long)]
+    pub force: bool,
+    /// Read the new passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub new_passphrase_file: Option<PathBuf>,
+}
+
+/// Post-quantum signature algorithm selectable for `admin authority migrate-pq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum AuthorityPqAlgArg {
+    /// Composite `Ed25519 + ML-DSA-87` (`SigAlg::HybridEd25519MlDsa87`, recommended default).
+    #[default]
+    #[value(name = "hybrid", alias = "hybrid-ed25519-mldsa87")]
+    HybridEd25519MlDsa87,
+    /// Pure CNSA 2.0 `ML-DSA-87` (`SigAlg::MlDsa87`).
+    #[value(name = "mldsa87")]
+    MlDsa87,
+}
+
+/// `admin authority migrate-pq`: live-migrate the mesh Rank-0 authority key to post-quantum security.
+#[derive(Debug, Clone, Args)]
+pub struct AuthorityMigratePqArgs {
+    /// Post-quantum signature algorithm (`hybrid` default = `Ed25519 + ML-DSA-87`, or `mldsa87`).
+    #[arg(long, value_enum, default_value_t = AuthorityPqAlgArg::HybridEd25519MlDsa87)]
+    pub alg: AuthorityPqAlgArg,
+    /// Also sign a second roster immediately retiring the old classical `Ed25519` authority key.
+    #[arg(long)]
+    pub retire_old: bool,
+    /// Read the new passphrase from this file instead of the terminal. For tests only.
+    #[arg(long, value_name = "PATH", hide = true)]
+    pub new_passphrase_file: Option<PathBuf>,
+    /// Common signing options (`--force`, `--passphrase-file`).
+    #[command(flatten)]
+    pub sign: SignArgs,
+}
+
+/// `admin signerd`: privilege-separated `AF_UNIX` authority signing daemon.
+#[derive(Debug, Clone, Args)]
+pub struct SignerdArgs {
+    /// `AF_UNIX` socket path to bind (`0660`).
+    #[arg(long, value_name = "PATH", default_value = "/run/hopak-signer/signer.sock")]
+    pub socket: PathBuf,
+    /// Idle timeout in minutes before an unlocked principal lease expires and wipes the signer.
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        default_value_t = 15,
+        value_parser = clap::value_parser!(u64).range(1..=60)
+    )]
+    pub idle_timeout_mins: u64,
 }
 
 /// Parses a positive non-zero count for `--limit`.
@@ -1696,6 +1942,23 @@ pub struct WebServeArgs {
         value_parser = clap::value_parser!(u64).range(1..=60)
     )]
     pub vault_timeout_mins: u64,
+    /// Optional `AF_UNIX` socket of `hopak-signerd` so `hopak-web` delegates signing without ever
+    /// loading `authority.key` into memory.
+    #[arg(long, value_name = "PATH")]
+    pub signer_socket: Option<PathBuf>,
+    /// Optional public DNS domain(s) to provision via RFC 8555 `ACMEv2` (`TLS-ALPN-01` / `HTTP-01`).
+    #[arg(long = "acme-domain", value_name = "FQDN")]
+    pub acme_domains: Vec<String>,
+    /// Optional ACME account contact email (`mailto:<email>`).
+    #[arg(long, value_name = "EMAIL")]
+    pub acme_email: Option<String>,
+    /// `ACMEv2` directory URL (defaults to Let's Encrypt v2 production directory).
+    #[arg(
+        long,
+        value_name = "URL",
+        default_value = "https://acme-v02.api.letsencrypt.org/directory"
+    )]
+    pub acme_directory: String,
 }
 
 /// `hopak web user`.
@@ -1723,7 +1986,8 @@ pub struct WebUserAddArgs {
     pub web_dir: PathBuf,
     /// Username to create.
     pub username: String,
-    /// Permissions (`viewer`, `operator`, `full`, or comma list: `read,devices,invites,nodes,policy,defense,certs`).
+    /// Permissions (`viewer`, `operator`, `full`, or comma list:
+    /// `read,devices,invites,nodes,policy,defense,certs`).
     #[arg(long, value_name = "PERMS", default_value = "operator")]
     pub perms: String,
     /// Read password from this file instead of the terminal.
@@ -1757,7 +2021,9 @@ pub struct WebUserRmArgs {
 /// `hopak web cert`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum WebCertCommand {
-    /// Issue a scoped ECDSA P-256 mTLS client certificate and `hpkadm1` iOS admin bundle.
+    /// Create a private-key-free `hpkadm2.` CSR enrollment token (client generates P-521 key in Keychain).
+    Invite(WebCertInviteArgs),
+    /// Issue a scoped ECDSA P-521 mTLS client certificate and legacy `hpkadm1` iOS admin bundle.
     Issue(WebCertIssueArgs),
     /// Update an active client certificate's granted permissions live.
     Perms(WebCertPermsArgs),
@@ -1771,6 +2037,47 @@ pub enum WebCertCommand {
         #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
         web_dir: PathBuf,
     },
+}
+
+/// `hopak web cert invite`.
+#[derive(Debug, Clone, Args)]
+pub struct WebCertInviteArgs {
+    /// Directory storing `web.db`.
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+    pub web_dir: PathBuf,
+    /// Human-readable label for the admin device (e.g. `owner-iphone`).
+    pub name: String,
+    /// Optional mesh spoke name this iOS device connects as.
+    #[arg(long, value_name = "SPOKE")]
+    pub spoke: Option<String>,
+    /// Granted permissions (`full`, `operator`, `viewer`, or comma-separated list).
+    #[arg(long, value_name = "PERMS", default_value = "full")]
+    pub perms: String,
+    /// Resulting client certificate validity in days (`1..=360`, default 90).
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u32).range(1..=360)
+    )]
+    pub days: u32,
+    /// One-time enrollment invite TTL in minutes (`1..=1440`, default 15).
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        default_value_t = 15,
+        value_parser = clap::value_parser!(u64).range(1..=1440)
+    )]
+    pub ttl_mins: u64,
+    /// Explicit Hub HTTPS URL embedded into the enrollment token (`https://...`).
+    #[arg(long, value_name = "URL")]
+    pub hub_url: Option<String>,
+    /// Render a terminal QR code of the `hpkadm2.` enrollment token.
+    #[arg(long)]
+    pub qr: bool,
+    /// Write the `hpkadm2.` token to this file (`0600`).
+    #[arg(long, value_name = "PATH")]
+    pub out_file: Option<PathBuf>,
 }
 
 /// `hopak web cert issue`.
@@ -1892,6 +2199,15 @@ pub enum WebCaCommand {
         /// Directory storing `web.db`.
         #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
         web_dir: PathBuf,
+    },
+    /// Seal `<web_dir>/admin-ca.key` at rest in `hpkseal` v2 (`SealPurpose::WebAdminCa`).
+    Seal {
+        /// Directory storing `web.db` and `admin-ca.key`.
+        #[arg(long, value_name = "DIR", default_value = "/var/lib/hopak-web")]
+        web_dir: PathBuf,
+        /// Read the CA passphrase from this file instead of the terminal. For tests only.
+        #[arg(long, value_name = "PATH", hide = true)]
+        passphrase_file: Option<PathBuf>,
     },
 }
 
@@ -2675,7 +2991,7 @@ mod tests {
         let AdminCommand::Authority(AuthorityCommand::Add(add)) = admin(cli.command) else {
             panic!("authority add --key");
         };
-        assert!(!add.offline && add.first && add.key == Some(sample));
+        assert!(!add.offline && add.first && add.key == Some(sample.clone()));
         let _err = parse(&["admin", "authority", "add"]).unwrap_err();
         let _err = parse(&["admin", "authority", "add", "--offline", "--key", &sample_text]).unwrap_err();
 

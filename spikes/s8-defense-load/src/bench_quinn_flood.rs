@@ -130,11 +130,10 @@ pub(crate) fn cnsa_settings(bind_ip: IpAddr) -> QuinnSettings {
         pq_kem: PqKem::MlKem1024,
         pq_sig: PqSig::MlDsa87,
         congestion: CongestionKind::Unconstrained,
-        owner_ca: None,
-        owner_ca_crls: Vec::new(),
         bind_ip,
         tcp_fallback: TcpFallbackSettings::default(),
         allow_unpinned_self_issued_tofu: false,
+        ..QuinnSettings::default()
     }
 }
 

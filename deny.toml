@@ -17,7 +17,18 @@ targets = [
 private = { ignore = true }
 # The allow-list of DESIGN.md section 12.3. No GPL, LGPL or AGPL code is linked. A licence that is not listed
 # fails the check; allowing another one is a design change with a decision-log row (DESIGN.md section 18).
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Zlib", "Unicode-3.0", "NCSA"]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "Zlib",
+    "Unicode-3.0",
+    "NCSA",
+]
 confidence-threshold = 0.9
 # MPL-2.0 is allowed for these two crates and no other: gotatun is the iOS WireGuard engine, and cbindgen is a
 # build tool that is not shipped.

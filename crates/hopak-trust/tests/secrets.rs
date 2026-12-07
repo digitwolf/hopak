@@ -178,7 +178,7 @@ proptest! {
 
     #[test]
     fn every_honest_signing_key_has_a_public_key_that_passes_the_check(bytes in any::<[u8; 32]>()) {
-        prop_assert_eq!(check_signature_key(IdentitySecretKey::from_bytes(&bytes).public_key()), Ok(()));
+        prop_assert_eq!(check_signature_key(&IdentitySecretKey::from_bytes(&bytes).public_key()), Ok(()));
     }
 
     #[test]
@@ -281,7 +281,7 @@ fn bytes_that_are_no_point_of_the_curve_are_no_signature_key() {
     encoded[0] = 2;
     let key = SigPublicKey::ed25519(encoded);
     assert_eq!(
-        check_signature_key(key),
+        check_signature_key(&key),
         Err(KeyError::NotAPoint { key_id: key.key_id() })
     );
 }
@@ -289,7 +289,7 @@ fn bytes_that_are_no_point_of_the_curve_are_no_signature_key() {
 #[test]
 fn a_key_error_names_the_key_by_its_id() {
     let key = SigPublicKey::ed25519([0; 32]);
-    let error = check_signature_key(key).expect_err("the point (x, 0) has order 4");
+    let error = check_signature_key(&key).expect_err("the point (x, 0) has order 4");
     assert_eq!(error, KeyError::SmallOrder { key_id: key.key_id() });
     assert_eq!(
         error.to_string(),
@@ -299,7 +299,7 @@ fn a_key_error_names_the_key_by_its_id() {
     encoded[0] = 2;
     let key = SigPublicKey::ed25519(encoded);
     assert_eq!(
-        check_signature_key(key).expect_err("no point").to_string(),
+        check_signature_key(&key).expect_err("no point").to_string(),
         format!("signature key {} is not a point of the curve", key.key_id())
     );
     // y = 3 belongs to a point of large order; with the field prime added it is the same point in an
@@ -308,7 +308,7 @@ fn a_key_error_names_the_key_by_its_id() {
     encoded[0] = 0xED + 3;
     encoded[31] = 0x7F;
     let key = SigPublicKey::ed25519(encoded);
-    let error = check_signature_key(key).expect_err("not canonical");
+    let error = check_signature_key(&key).expect_err("not canonical");
     assert_eq!(error, KeyError::NotCanonical { key_id: key.key_id() });
     assert_eq!(
         error.to_string(),

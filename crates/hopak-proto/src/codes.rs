@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::error::ValueError;
+use crate::error::{RevocationReasonError, SigAlgTextError, ValueError};
 
 /// Defines one closed set: the enum, its number, the checked conversion from the wire and its name.
 macro_rules! wire_enum {
@@ -84,25 +84,81 @@ wire_enum! {
 
 wire_enum! {
     /// A signature algorithm: the `alg` of a `Signed` and the type byte of a signature public key, which
-    /// are one numbering, so the algorithm always comes from the key (DESIGN.md section 3.1).
+    /// are one numbering, so the algorithm always comes from the key (DESIGN.md section 3.1, row 171).
     SigAlg, "signature algorithm" {
         /// Ed25519, verified strictly.
         Ed25519 = 1, "Ed25519";
+        /// ECDSA over NIST P-256 with SHA-256 and low-S normalization (compressed SEC1 public key).
+        EcdsaP256 = 2, "EcdsaP256";
+        /// ML-DSA-87 (FIPS 204 security category 5).
+        MlDsa87 = 3, "MlDsa87";
+        /// Composite Ed25519 + ML-DSA-87 hybrid signature (both halves must verify).
+        HybridEd25519MlDsa87 = 4, "HybridEd25519MlDsa87";
+        /// Composite ECDSA P-256 + ML-DSA-87 hybrid signature (both halves must verify).
+        HybridP256MlDsa87 = 5, "HybridP256MlDsa87";
     }
 }
 
 impl SigAlg {
+    /// Compressed SEC1 NIST P-256 public key length in bytes (`0x02`/`0x03` || 32-byte X).
+    pub const P256_KEY_LEN: usize = 33;
+    /// FIPS 204 ML-DSA-87 public key length in bytes.
+    pub const MLDSA87_KEY_LEN: usize = 2592;
+    /// FIPS 204 ML-DSA-87 signature length in bytes.
+    pub const MLDSA87_SIG_LEN: usize = 4627;
+    /// Composite Ed25519 + ML-DSA-87 public key length in bytes (`32 + 2592`).
+    pub const HYBRID_ED25519_MLDSA87_KEY_LEN: usize = 32 + Self::MLDSA87_KEY_LEN;
+    /// Composite ECDSA P-256 + ML-DSA-87 public key length in bytes (`33 + 2592`).
+    pub const HYBRID_P256_MLDSA87_KEY_LEN: usize = Self::P256_KEY_LEN + Self::MLDSA87_KEY_LEN;
+    /// Composite classical + ML-DSA-87 signature length in bytes (`64 + 4627`).
+    pub const HYBRID_MLDSA87_SIG_LEN: usize = 64 + Self::MLDSA87_SIG_LEN;
+
     /// The length of a public key of this algorithm, without its type byte.
     pub const fn key_len(self) -> usize {
         match self {
             Self::Ed25519 => 32,
+            Self::EcdsaP256 => Self::P256_KEY_LEN,
+            Self::MlDsa87 => Self::MLDSA87_KEY_LEN,
+            Self::HybridEd25519MlDsa87 => Self::HYBRID_ED25519_MLDSA87_KEY_LEN,
+            Self::HybridP256MlDsa87 => Self::HYBRID_P256_MLDSA87_KEY_LEN,
         }
     }
 
     /// The length of a signature of this algorithm.
     pub const fn sig_len(self) -> usize {
         match self {
-            Self::Ed25519 => 64,
+            Self::Ed25519 | Self::EcdsaP256 => 64,
+            Self::MlDsa87 => Self::MLDSA87_SIG_LEN,
+            Self::HybridEd25519MlDsa87 | Self::HybridP256MlDsa87 => Self::HYBRID_MLDSA87_SIG_LEN,
+        }
+    }
+
+    /// Whether this algorithm includes post-quantum ML-DSA-87 protection.
+    pub const fn is_post_quantum(self) -> bool {
+        matches!(
+            self,
+            Self::MlDsa87 | Self::HybridEd25519MlDsa87 | Self::HybridP256MlDsa87
+        )
+    }
+
+    /// Whether join tokens for an authority using this algorithm pin a 48-byte `SHA-384` commitment (`hpk2.`)
+    /// rather than embedding the full public key (`hpk1.`).
+    pub const fn uses_token_commit(self) -> bool {
+        self.is_post_quantum()
+    }
+}
+
+impl std::str::FromStr for SigAlg {
+    type Err = SigAlgTextError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        match input.trim() {
+            "Ed25519" | "ed25519" => Ok(Self::Ed25519),
+            "EcdsaP256" | "ecdsa-p256" | "p256" => Ok(Self::EcdsaP256),
+            "MlDsa87" | "mldsa87" | "ml-dsa-87" => Ok(Self::MlDsa87),
+            "HybridEd25519MlDsa87" | "hybrid-ed25519-mldsa87" => Ok(Self::HybridEd25519MlDsa87),
+            "HybridP256MlDsa87" | "hybrid-p256-mldsa87" => Ok(Self::HybridP256MlDsa87),
+            _ => Err(SigAlgTextError),
         }
     }
 }
@@ -200,7 +256,7 @@ wire_enum! {
 }
 
 impl std::str::FromStr for RevocationReason {
-    type Err = &'static str;
+    type Err = RevocationReasonError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         match input.trim().to_ascii_lowercase().as_str() {
@@ -213,10 +269,7 @@ impl std::str::FromStr for RevocationReason {
                 Ok(Self::CessationOfOperation)
             }
             "certificate_hold" | "certificate-hold" | "hold" => Ok(Self::CertificateHold),
-            _ => Err(
-                "unknown revocation reason (expected unspecified, key-compromise, ca-compromise, \
-                 affiliation-changed, superseded, cessation-of-operation, or certificate-hold)",
-            ),
+            _ => Err(RevocationReasonError),
         }
     }
 }

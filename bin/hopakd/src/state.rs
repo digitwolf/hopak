@@ -29,7 +29,8 @@ use std::sync::Arc;
 
 use hopak_proto::token::IntroducerEndpoint;
 use hopak_proto::{
-    JoinToken, MAX_ENDPOINTS, MeshId, NodeId, RosterHash, Serial, SigPublicKey, WallTime, WgPublicKey,
+    AuthorityKeyCommit, JoinToken, MAX_ENDPOINTS, MeshId, NodeId, RosterHash, Serial, SigPublicKey,
+    TokenAuthority, WallTime, WgPublicKey,
 };
 use hopak_trust::{Anchor, IdentitySecretKey, WgSecretKey};
 use zeroize::Zeroizing;
@@ -43,11 +44,11 @@ use crate::text::{hex, parse_hex};
 /// The length of every key file.
 const KEY_LEN: usize = 32;
 /// The largest anchor file the agent reads.
-const MAX_ANCHOR_LEN: usize = 1024;
+const MAX_ANCHOR_LEN: usize = 8192;
 /// The first line of the anchor file: its format and version.
 const ANCHOR_HEADER: &str = "hopak-anchor 1";
 /// The largest join file the agent reads: eight endpoints of the longest spelling and the fixed lines.
-const MAX_JOIN_LEN: usize = 4096;
+const MAX_JOIN_LEN: usize = 8192;
 /// The first line of the join file: its format and version.
 const JOIN_HEADER: &str = "hopak-join 1";
 /// The first line of the mesh key metadata file.
@@ -487,7 +488,7 @@ fn load_or_create_key(
 
 /// What the agent believes without a signature: the mesh it belongs to, its node id there and the authority
 /// key the first roster is judged by (DESIGN.md sections 3.2 and 4.4). `hopak admin init` gives it once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalAnchor {
     /// The mesh.
     pub mesh: MeshId,
@@ -625,8 +626,8 @@ pub struct JoinAnchor {
     pub mesh: MeshId,
     /// This node's id in it: the invite's.
     pub node: NodeId,
-    /// The key that signed the roster the token pins: the token's `authority_pub`.
-    pub signer: SigPublicKey,
+    /// The authority key or `SHA-384` commitment that signed the roster the token pins.
+    pub signer: TokenAuthority,
     /// The serial of that roster.
     pub serial: Serial,
     /// The hash of that roster.
@@ -664,7 +665,7 @@ impl JoinAnchor {
         Ok(Self {
             mesh: token.mesh_id(),
             node: token.node_id(),
-            signer: token.authority_key(),
+            signer: token.authority().clone(),
             serial: token.roster_serial(),
             hash: token.roster_hash(),
             coordinator: coordinator.node_id(),
@@ -679,10 +680,17 @@ impl JoinAnchor {
 
     /// The anchor the node's state is judged from: the roster the token pins (`Anchor::from_token`).
     pub fn trust(&self) -> Anchor {
-        Anchor::PinnedRoster {
-            signer: self.signer,
-            serial: self.serial,
-            hash: self.hash,
+        match &self.signer {
+            TokenAuthority::Key(key) => Anchor::PinnedRoster {
+                signer: key.clone(),
+                serial: self.serial,
+                hash: self.hash,
+            },
+            TokenAuthority::Commit(commit) => Anchor::PinnedRosterCommit {
+                signer_commit: *commit,
+                serial: self.serial,
+                hash: self.hash,
+            },
         }
     }
 
@@ -701,15 +709,15 @@ impl JoinAnchor {
     /// The public halves of the invite's keys.
     pub(crate) fn invite(&self) -> InvitePublic {
         InvitePublic {
-            credential: self.credential,
+            credential: self.credential.clone(),
             wg: self.invite_key,
         }
     }
 
     /// Whether a token of mesh `mesh` and node `node`, whose seed gives the keys `invite`, is the token of
     /// this join.
-    pub(crate) fn is_token(&self, mesh: MeshId, node: NodeId, invite: InvitePublic) -> bool {
-        self.mesh == mesh && self.node == node && self.invite() == invite
+    pub(crate) fn is_token(&self, mesh: MeshId, node: NodeId, invite: &InvitePublic) -> bool {
+        self.mesh == mesh && self.node == node && self.invite() == *invite
     }
 
     /// The endpoint the bootstrap tunnel's peer starts at: the first of the introducer's endpoints that is
@@ -765,12 +773,16 @@ impl JoinAnchor {
             JoinProgress::Joined { since } => ("joined", since),
             JoinProgress::Failed { since } => ("failed", since),
         };
+        let signer_text = match &self.signer {
+            TokenAuthority::Key(key) => hex(&key.to_wire()),
+            TokenAuthority::Commit(commit) => format!("commit:{}", hex(commit.as_bytes())),
+        };
         let mut text = format!(
             "{JOIN_HEADER}\nmesh {}\nnode {}\nsigner {}\nserial {}\nhash {}\ncoordinator {} {}\n\
              invite {} {}\nnot_after {}\nprogress {stage} {}\n",
             hex(self.mesh.as_bytes()),
             self.node,
-            hex(&self.signer.to_wire()),
+            signer_text,
             self.serial.get(),
             hex(self.hash.as_bytes()),
             self.coordinator,
@@ -809,7 +821,16 @@ impl JoinAnchor {
             |number: usize, key: &str| value(number, key).and_then(|text| parse_hex(text).ok_or(number));
         let mesh = MeshId::try_from(bytes(2, "mesh")?.as_slice()).map_err(|_err| 2_usize)?;
         let node = node_id(value(3, "node")?).ok_or(3_usize)?;
-        let signer = SigPublicKey::try_from(bytes(4, "signer")?.as_slice()).map_err(|_err| 4_usize)?;
+        let signer_raw = value(4, "signer")?;
+        let signer = if let Some(commit_hex) = signer_raw.strip_prefix("commit:") {
+            let raw = parse_hex(commit_hex).ok_or(4_usize)?;
+            let commit = AuthorityKeyCommit::try_from(raw.as_slice()).map_err(|_err| 4_usize)?;
+            TokenAuthority::Commit(commit)
+        } else {
+            let raw = parse_hex(signer_raw).ok_or(4_usize)?;
+            let key = SigPublicKey::try_from(raw.as_slice()).map_err(|_err| 4_usize)?;
+            TokenAuthority::Key(key)
+        };
         let serial = decimal(value(5, "serial")?)
             .filter(|serial| *serial > 0)
             .ok_or(5_usize)?;
@@ -1030,7 +1051,7 @@ mod tests {
         JoinAnchor {
             mesh: MeshId::from_bytes([0x4D; 32]),
             node: NodeId::new(5).unwrap(),
-            signer: SigPublicKey::ed25519([0xA0; 32]),
+            signer: TokenAuthority::Key(SigPublicKey::ed25519([0xA0; 32])),
             serial: Serial::from(2),
             hash: RosterHash::try_from([0x11_u8; 32].as_slice()).unwrap(),
             coordinator: NodeId::new(1).unwrap(),

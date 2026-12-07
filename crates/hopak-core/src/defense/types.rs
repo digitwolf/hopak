@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use super::score::ipv6_net64;
 use crate::IpNet;
+use crate::error::{MAX_ERROR_GOT_CHARS, truncate_error_got};
 
 /// Cryptographic or structural rejection class reported by `PeerMuxSocket`, `hopak-engine`, or
 /// `NflogReader` (`designs/udp-port-defense-firewall.md` §2.3, §3.1).
@@ -68,13 +69,14 @@ impl fmt::Display for RejectReason {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid ban target `{got}`: expected an IPv4 address, IPv6 address, or IPv6 /64 prefix")]
 pub struct BanKeyParseError {
-    /// The rejected text.
+    /// The rejected text (truncated to at most 64 characters).
     pub got: String,
 }
 
 const _: () = {
     const fn is_std_error<T: std::error::Error + Send + Sync + 'static>() {}
     is_std_error::<BanKeyParseError>();
+    assert!(size_of::<BanKeyParseError>() <= 64, "keep the Err side small");
 };
 
 /// Scope of a ban entry (`@udp_ban_v4`, `@udp_ban_v6`, or `@udp_ban_v6_net`).
@@ -153,10 +155,15 @@ impl FromStr for BanKey {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
+        if trimmed.len() > MAX_ERROR_GOT_CHARS {
+            return Err(BanKeyParseError {
+                got: truncate_error_got(trimmed),
+            });
+        }
         if let Some((addr_str, len_str)) = trimmed.split_once('/') {
             let Ok(prefix_len) = len_str.parse::<u8>() else {
                 return Err(BanKeyParseError {
-                    got: trimmed.to_owned(),
+                    got: truncate_error_got(trimmed),
                 });
             };
             return match (addr_str.parse::<IpAddr>(), prefix_len) {
@@ -164,7 +171,7 @@ impl FromStr for BanKey {
                 (Ok(IpAddr::V6(v6)), 128) => Ok(Self::V6(v6)),
                 (Ok(IpAddr::V6(v6)), 64) => Ok(Self::v6_net(v6)),
                 _ => Err(BanKeyParseError {
-                    got: trimmed.to_owned(),
+                    got: truncate_error_got(trimmed),
                 }),
             };
         }
@@ -172,7 +179,7 @@ impl FromStr for BanKey {
             Ok(Self::from_ip(ip))
         } else {
             Err(BanKeyParseError {
-                got: trimmed.to_owned(),
+                got: truncate_error_got(trimmed),
             })
         }
     }

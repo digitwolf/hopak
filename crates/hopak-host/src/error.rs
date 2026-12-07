@@ -9,6 +9,10 @@ use hopak_core::{DeviceId, IpNet};
 
 use crate::plan::InterfaceAddress;
 
+/// The errno a kernel answers when a requested table, rule, or route entry does not exist.
+pub(crate) const ENOENT: i32 = 2;
+/// The errno a kernel answers when a route or rule being deleted is absent from the FIB.
+pub(crate) const ESRCH: i32 = 3;
 /// The errno a kernel answers when the interface does not exist.
 pub(crate) const ENODEV: i32 = 19;
 /// The errno a kernel answers when an object of that key exists already.
@@ -132,6 +136,12 @@ impl NetlinkError {
         Self(Box::new(error))
     }
 
+    pub(crate) fn from_errno(errno: i32) -> Self {
+        let mut message = rtnetlink::packet_core::ErrorMessage::default();
+        message.code = std::num::NonZeroI32::new(errno.saturating_neg());
+        Self::new(rtnetlink::Error::NetlinkError(message))
+    }
+
     /// The errno of the kernel's answer, positive, if the kernel refused the request.
     pub fn errno(&self) -> Option<i32> {
         match &*self.0 {
@@ -160,7 +170,11 @@ impl fmt::Display for NetlinkError {
     }
 }
 
-impl std::error::Error for NetlinkError {}
+impl std::error::Error for NetlinkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
 
 /// Why `nft` could not do what it was asked (DESIGN.md section 11.1).
 #[derive(Debug, thiserror::Error)]
@@ -302,3 +316,28 @@ const _: () = {
     assert!(size_of::<HostError>() <= 128, "keep the Err side small");
     assert!(size_of::<NftError>() <= 128, "keep the Err side small");
 };
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn netlink_error_preserves_display_source_on_host_error_and_kernel_errno() {
+        let wrapped = NetlinkError::new(rtnetlink::Error::RequestFailed);
+        assert_eq!(wrapped.errno(), None);
+        let host_err = HostError::Netlink {
+            step: Step::ReadRoutes,
+            source: wrapped,
+        };
+        let src = host_err
+            .source()
+            .expect("HostError::Netlink must expose NetlinkError as source");
+        assert!(src.to_string().contains("netlink request failed"), "{src}");
+
+        let errno_err = NetlinkError::from_errno(ENODEV);
+        assert_eq!(errno_err.errno(), Some(ENODEV));
+        assert!(errno_err.source().is_none());
+    }
+}

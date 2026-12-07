@@ -7,10 +7,10 @@
 //! real key signed.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
 use hopak_proto::signed::Validated;
 use hopak_proto::{FreshnessStmt, MeshId, NodeRecord, Redemption, Roster, SigPublicKey};
 use hopak_trust::Signed;
+use libfuzzer_sys::fuzz_target;
 
 /// The public half of the test vectors' signing key, whose private bytes are 0x20 to 0x3F.
 const KEY: [u8; 32] = [
@@ -31,25 +31,29 @@ fuzz_target!(|data: &[u8]| {
     check::<FreshnessStmt>(data);
 });
 
+fn key() -> SigPublicKey {
+    SigPublicKey::ed25519(KEY)
+}
+
 /// Reads the bytes as the envelope of one kind of object, verifies it and checks what came out.
 fn check<T: Validated>(data: &[u8]) {
-    let (mesh, key) = (MeshId::from_bytes(MESH), SigPublicKey::ed25519(KEY));
+    let mesh = MeshId::from_bytes(MESH);
     let Ok(envelope) = Signed::<T>::decode(data) else {
         return;
     };
     let named = envelope.key_id();
-    let Ok(verified) = envelope.verify(mesh, key) else {
+    let Ok(verified) = envelope.verify(mesh, key()) else {
         return;
     };
-    assert_eq!(named, key.key_id());
-    assert_eq!(verified.signer(), key);
+    assert_eq!(named, key().key_id());
+    assert_eq!(verified.signer(), key());
     assert_eq!(verified.object().mesh_id(), mesh);
     let stored = verified
         .encode()
         .expect("a verified object is within the limit of a `Signed`");
     let again = Signed::<T>::decode(&stored)
         .expect("the stored form decodes")
-        .verify(mesh, key)
+        .verify(mesh, key())
         .expect("the stored form verifies");
     assert_eq!(again.object().payload(), verified.object().payload());
 }

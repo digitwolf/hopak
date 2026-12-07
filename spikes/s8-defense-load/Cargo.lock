@@ -430,17 +430,34 @@ dependencies = [
 
 [[package]]
 name = "hopak-core"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "hopak-policy",
  "hopak-proto",
  "hopak-trust",
+ "sha2",
  "thiserror",
 ]
 
 [[package]]
+name = "hopak-pki"
+version = "0.4.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "hkdf",
+ "hopak-proto",
+ "hopak-trust",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "sha2",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "hopak-policy"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "hopak-proto",
  "thiserror",
@@ -449,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-proto"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -460,13 +477,14 @@ dependencies = [
 
 [[package]]
 name = "hopak-quinn"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
  "bytes",
  "hkdf",
  "hopak-core",
+ "hopak-pki",
  "hopak-proto",
  "hopak-trust",
  "quinn",
@@ -486,9 +504,10 @@ dependencies = [
 
 [[package]]
 name = "hopak-trust"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
+ "aws-lc-rs",
  "chacha20poly1305",
  "ed25519-dalek",
  "hkdf",

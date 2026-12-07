@@ -88,6 +88,12 @@ pub enum EdgeDnsError {
     TooManyRecords,
 }
 
+const _: () = {
+    const fn is_error<T: std::error::Error + Send + Sync + 'static>() {}
+    is_error::<EdgeDnsError>();
+    assert!(size_of::<EdgeDnsError>() <= 64, "keep the Err side small");
+};
+
 /// Result of inspecting an upstream DNS response for CNAME cloaking and DNS rebinding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseInspection {
@@ -132,7 +138,7 @@ pub fn parse_query(packet: &[u8]) -> Result<DnsQueryInfo, EdgeDnsError> {
     if qdcount != 1 {
         return Err(EdgeDnsError::BadQuestionCount);
     }
-    let (qname, offset) = decode_name(packet, DNS_HEADER_LEN)?;
+    let (qname, offset) = decode_uncompressed_name(packet, DNS_HEADER_LEN)?;
     let qtype = read_u16(packet, offset).ok_or(EdgeDnsError::MalformedName)?;
     let qclass = read_u16(packet, offset.saturating_add(2)).ok_or(EdgeDnsError::MalformedName)?;
     let question_end = offset.checked_add(4).ok_or(EdgeDnsError::MalformedName)?;
@@ -481,7 +487,8 @@ fn inspect_svcb_rdata(
     Ok(None)
 }
 
-/// Decodes an uncompressed RFC 1035 wire name inside `buf` starting at `start` (used by RFC 9460
+/// Decodes an uncompressed RFC 1035 wire name inside `buf` starting at `start` (used by
+/// [`parse_query`] QNAME so [`build_sinkhole_reply`] never echoes a dangling pointer, and by RFC 9460
 /// `SVCB`/`HTTPS` `TargetName`, which forbids compression pointers).
 fn decode_uncompressed_name(buf: &[u8], start: usize) -> Result<(String, usize), EdgeDnsError> {
     let mut name = String::new();
@@ -546,8 +553,9 @@ fn read_u16(buf: &[u8], offset: usize) -> Option<u16> {
 
 /// Decodes a RFC 1035 wire name starting at `start`, returning `(lowercase_name, next_offset_after_start)`.
 ///
-/// Enforces [`MAX_POINTER_HOPS`] and [`MAX_DOMAIN_LEN`] so hostile compression pointers can never loop
-/// or allocate unbounded memory.
+/// Enforces RFC 1035 §4.1.4 backward-only pointers (`DNS_HEADER_LEN <= target < pos`),
+/// [`MAX_POINTER_HOPS`], and [`MAX_DOMAIN_LEN`] so hostile compression pointers can never jump
+/// forward, cycle, or allocate unbounded memory.
 fn decode_name(packet: &[u8], start: usize) -> Result<(String, usize), EdgeDnsError> {
     let mut name = String::new();
     let mut pos = start;
@@ -570,7 +578,7 @@ fn decode_name(packet: &[u8], start: usize) -> Result<(String, usize), EdgeDnsEr
                 .get(pos.checked_add(1).ok_or(EdgeDnsError::MalformedName)?)
                 .ok_or(EdgeDnsError::MalformedName)?;
             let target = usize::from(u16::from_be_bytes([len_byte & 0x3F, second]));
-            if target >= packet.len() {
+            if target < DNS_HEADER_LEN || target >= pos {
                 return Err(EdgeDnsError::MalformedName);
             }
             if end_pos.is_none() {
@@ -895,6 +903,80 @@ mod tests {
             ResponseInspection::DnsRebinding {
                 offending_ip: IpAddr::V4(Ipv4Addr::new(100, 80, 7, 1)),
             }
+        );
+    }
+
+    #[test]
+    fn rejects_compressed_qname_and_forward_or_header_pointers() {
+        // Query with QNAME pointer into the 12-byte header (offset 4 = 0x00,0x01) must be rejected.
+        let mut hdr_ptr_query = vec![0_u8; 18];
+        hdr_ptr_query[0..2].copy_from_slice(&0x1234_u16.to_be_bytes());
+        hdr_ptr_query[4..6].copy_from_slice(&1_u16.to_be_bytes()); // QDCOUNT=1
+        hdr_ptr_query[12..14].copy_from_slice(&[0xC0, 0x04]); // pointer into header
+        hdr_ptr_query[14..16].copy_from_slice(&QTYPE_A.to_be_bytes());
+        hdr_ptr_query[16..18].copy_from_slice(&QCLASS_IN.to_be_bytes());
+        assert_eq!(parse_query(&hdr_ptr_query), Err(EdgeDnsError::MalformedName));
+
+        // Query with QNAME pointer jumping forward into trailing EDNS0/additional bytes must be rejected
+        // so `build_sinkhole_reply` can never echo a dangling pointer with ARCOUNT=0.
+        let mut fwd_qname_query = Vec::new();
+        fwd_qname_query.extend_from_slice(&0x5678_u16.to_be_bytes());
+        fwd_qname_query.extend_from_slice(&0x0100_u16.to_be_bytes());
+        fwd_qname_query.extend_from_slice(&1_u16.to_be_bytes()); // QDCOUNT=1
+        fwd_qname_query.extend_from_slice(&0_u16.to_be_bytes());
+        fwd_qname_query.extend_from_slice(&0_u16.to_be_bytes());
+        fwd_qname_query.extend_from_slice(&1_u16.to_be_bytes()); // ARCOUNT=1
+        fwd_qname_query.extend_from_slice(b"\x03ads\xC0\x16"); // offset 12..18, points forward to 22
+        fwd_qname_query.extend_from_slice(&QTYPE_A.to_be_bytes()); // 18..20
+        fwd_qname_query.extend_from_slice(&QCLASS_IN.to_be_bytes()); // 20..22
+        fwd_qname_query.extend_from_slice(b"\x07example\x03com\x00"); // 22..35
+        assert_eq!(parse_query(&fwd_qname_query), Err(EdgeDnsError::MalformedName));
+
+        // `decode_name` directly rejects forward pointers (`target > pos`), self pointers (`target == pos`),
+        // and pointers into the 12-byte header (`target < 12`), while accepting backward pointers.
+        assert_eq!(
+            decode_name(&fwd_qname_query, DNS_HEADER_LEN),
+            Err(EdgeDnsError::MalformedName)
+        );
+        assert_eq!(
+            decode_name(&hdr_ptr_query, DNS_HEADER_LEN),
+            Err(EdgeDnsError::MalformedName)
+        );
+
+        let filter = DomainFilterBuilder::new().build();
+        let ctx = InspectContext {
+            filter: &filter,
+            enabled_mask: CategoryBits::PRIVACY_MASK.union(CategoryBits::SECURITY_MASK),
+            paused_privacy: false,
+            mesh4: IpNet::new(IpAddr::V4(Ipv4Addr::new(100, 80, 7, 0)), 24).unwrap(),
+            mesh6_ula: IpNet::new(IpAddr::V6("fd5e:1c2b:3a49::".parse().unwrap()), 48).unwrap(),
+            rebind_allow_suffixes: &[],
+        };
+
+        // Upstream response whose CNAME RDATA uses a forward compression pointer must be rejected.
+        let mut fwd_resp = make_query(0x8888, &[b"alias", b"example"], QTYPE_A);
+        fwd_resp[2..4].copy_from_slice(&[0x81, 0x80]);
+        fwd_resp[7] = 1; // ANCOUNT=1
+        // Answer RR starts at `fwd_resp.len()`; RDATA starts 12 B later
+        // (`owner(2) + type(2) + class(2) + ttl(4) + rdlen(2)`).
+        let rdata_pos = fwd_resp.len() + 12;
+        let forward_target = u16::try_from(rdata_pos + 2).unwrap();
+        let ptr_bytes = (0xC000_u16 | forward_target).to_be_bytes();
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&ptr_bytes); // at `rdata_pos`, points forward to `rdata_pos + 2`!
+        rdata.extend_from_slice(b"\x06target\x07example\x00");
+        append_rr(&mut fwd_resp, QTYPE_CNAME, &rdata);
+        assert_eq!(
+            inspect_upstream_response(
+                &fwd_resp,
+                ExpectedResponse {
+                    txid: 0x8888,
+                    qname: "alias.example",
+                    qtype: QTYPE_A,
+                },
+                &ctx,
+            ),
+            Err(EdgeDnsError::MalformedName)
         );
     }
 

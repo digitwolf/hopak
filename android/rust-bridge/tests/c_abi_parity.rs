@@ -33,7 +33,15 @@ fn spoke_and_member_c_abis_coexist_and_return_bounded_json() {
     assert_eq!(status["state"], "stopped");
     assert_eq!(status["compiled_backends"], "both");
 
-    let valid_profile = c"[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 100.80.7.20/32\nMTU = 1380\n[Peer]\nPublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nEndpoint = 203.0.113.10:51820\nAllowedIPs = 100.80.7.0/24\nPersistentKeepalive = 25\n";
+    let valid_profile = c"[Interface]\n\
+        PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
+        Address = 100.80.7.20/32\n\
+        MTU = 1380\n\
+        [Peer]\n\
+        PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n\
+        Endpoint = 203.0.113.10:51820\n\
+        AllowedIPs = 100.80.7.0/24\n\
+        PersistentKeepalive = 25\n";
     // SAFETY: static NUL-terminated UTF-8 profile text.
     let summary_ptr = unsafe { hpk_spoke_summary(valid_profile.as_ptr()) };
     assert!(!summary_ptr.is_null());

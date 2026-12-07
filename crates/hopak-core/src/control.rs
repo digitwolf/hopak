@@ -177,7 +177,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REMEMBERED: usize = 4 * frame::MAX_UPDATE_OBJECTS;
 
 /// What the client proves in its `Auth`, and to whom (DESIGN.md sections 4.2 and 13.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthParams {
     /// The node id of the coordinator host, the member that serves the stream.
     pub coordinator: NodeId,
@@ -192,7 +192,7 @@ pub struct AuthParams {
 }
 
 /// Which stream a session is, and so what it may send and take (see the [module documentation](self)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Form {
     /// The control stream of a member: `Auth` with the identity key, then reconciliation both ways.
     Member(AuthParams),
@@ -205,7 +205,7 @@ pub enum Form {
 }
 
 /// What a session is opened with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
     /// The mesh.
     pub mesh: MeshId,
@@ -463,14 +463,14 @@ impl ControlClient {
             enrolled: false,
             stats: ClientStats::default(),
         };
-        let heads = match config.form {
+        let heads = match client.config.form {
             Form::Enrolment(_) => roster_heads(state),
             Form::Member(_) | Form::Unauthenticated => heads(state),
         };
         let hello = wire::Hello {
-            cap: config.cap,
-            mesh_id: config.mesh.into(),
-            node_id: u32::from(config.node),
+            cap: client.config.cap,
+            mesh_id: client.config.mesh.into(),
+            node_id: u32::from(client.config.node),
             heads: Some(heads),
             nonce_c: nonce_c.into(),
         };
@@ -560,11 +560,11 @@ impl ControlClient {
             return Err(ControlError::NoSignatureAsked { phase });
         };
         hello
-            .verify(self.config.mesh, auth.signer, &signature)
+            .verify(self.config.mesh, &auth.signer, &signature)
             .map_err(|source| ControlError::Signature { source })?;
         let mut out = Outputs::default();
         self.phase = Phase::Authenticating;
-        let sig = signature.to_wire();
+        let sig = Vec::from(signature);
         self.send(Msg::Auth(wire::Auth { sig }), &mut out);
         self.reconcile(state, &mut out);
         Ok(out.finish())
@@ -603,8 +603,8 @@ impl ControlClient {
     }
 
     /// The parameters of the `Auth`, on a form that has one.
-    fn auth(&self) -> Option<AuthParams> {
-        match self.config.form {
+    fn auth(&self) -> Option<&AuthParams> {
+        match &self.config.form {
             Form::Member(auth) | Form::Enrolment(auth) => Some(auth),
             Form::Unauthenticated => None,
         }
@@ -1036,6 +1036,7 @@ mod tests {
     }
 
     fn established(form: Form, key: &CredentialSecretKey, state: &TrustState) -> ControlClient {
+        let is_unauth = matches!(form, Form::Unauthenticated);
         let config = ClientConfig {
             mesh: MeshId::from_bytes([7; 32]),
             node: NodeId::try_from(30_u32).unwrap(),
@@ -1043,12 +1044,13 @@ mod tests {
             form,
         };
         let (mut client, _) = ControlClient::new(config, HelloNonce::from_bytes([1; 32]), Mono::ZERO, state);
-        let answer = match form {
-            Form::Unauthenticated => framed(Msg::Hello(wire::Hello::default())),
-            Form::Member(_) | Form::Enrolment(_) => framed(Msg::Challenge(wire::Challenge {
+        let answer = if is_unauth {
+            framed(Msg::Hello(wire::Hello::default()))
+        } else {
+            framed(Msg::Challenge(wire::Challenge {
                 nonce_s: vec![2; 32],
                 ..wire::Challenge::default()
-            })),
+            }))
         };
         let out = client.step(Mono::ZERO, ControlIn::Received(&answer), state);
         if let [ControlOut::SignHello(hello)] = out.as_slice() {

@@ -311,7 +311,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ControlLink<S> {
 
     /// The stream to open, if the agent has one.
     pub(crate) fn target(&self) -> Option<RemoteTarget> {
-        self.target
+        self.target.clone()
     }
 
     /// Points the stream at `target`: any session or attempt ends, and the first attempt at the new target
@@ -337,7 +337,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ControlLink<S> {
     /// running: the alternation of a newcomer between its member and its enrolment attempts (DESIGN.md
     /// section 3.4). Unlike [`Self::retarget`] it keeps the back-off and the time of the next attempt.
     pub(crate) fn alternate(&mut self, target: RemoteTarget) {
-        if matches!(self.state, LinkState::Idle) && self.target != Some(target) {
+        if matches!(self.state, LinkState::Idle) && self.target.as_ref() != Some(&target) {
             self.target = Some(target);
             self.generation = self.generation.wrapping_add(1);
         }
@@ -455,7 +455,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ControlLink<S> {
     /// instant counted from `origin`, the instant of [`Mono::ZERO`].
     pub(crate) fn wake(&self, origin: Instant) -> Option<Instant> {
         match &self.state {
-            LinkState::Idle => self.target.map(|_| self.retry_at),
+            LinkState::Idle => self.target.as_ref().map(|_| self.retry_at),
             LinkState::Connecting(_) => None,
             LinkState::Open(session) => session
                 .client

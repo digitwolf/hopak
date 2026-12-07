@@ -91,7 +91,8 @@ fn install_logging(level: LogLevel) {
 /// `hopak-coord init`: records the mesh and its authority key.
 fn run_init(init: &InitConfig) -> ExitCode {
     let now = system_clock();
-    let done = Store::open(&init.db, now).and_then(|mut store| store.init_mesh(init.mesh, init.anchor, now));
+    let done =
+        Store::open(&init.db, now).and_then(|mut store| store.init_mesh(init.mesh, init.anchor.clone(), now));
     match done {
         Ok(()) => {
             tracing::info!(path = %init.db.display(), mesh = %init.mesh, "mesh recorded");
@@ -134,11 +135,16 @@ fn run_restore(cfg: &RestoreConfig) -> ExitCode {
     };
     let result = match &cfg.source {
         RestoreSource::Cache(path) => {
-            backup::restore_from_cache_with_options(path, &cfg.db, cfg.mesh, cfg.anchor, now, options)
+            backup::restore_from_cache_with_options(path, &cfg.db, cfg.mesh, cfg.anchor.clone(), now, options)
         }
-        RestoreSource::Backup(path) => {
-            backup::restore_from_backup_with_options(path, &cfg.db, cfg.mesh, cfg.anchor, now, options)
-        }
+        RestoreSource::Backup(path) => backup::restore_from_backup_with_options(
+            path,
+            &cfg.db,
+            cfg.mesh,
+            cfg.anchor.clone(),
+            now,
+            options,
+        ),
     };
     match result {
         Ok(report) => {
@@ -240,6 +246,8 @@ fn run_daemon(run: RunConfig) -> ExitCode {
         let mut terminate = signal(SignalKind::terminate()).map_err(|source| RunError::Signal { source })?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(|source| RunError::Signal { source })?;
         let shutdown = async move {
+            // Cancel-safe: `Signal::recv()` is cancel-safe; whichever OS signal arrives first
+            // triggers graceful daemon shutdown.
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}

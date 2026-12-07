@@ -444,6 +444,13 @@ fn is_from_the_header(error: &SealError) -> bool {
         SealError::NotSealed
         | SealError::Truncated { .. }
         | SealError::UnknownVersion { .. }
+        | SealError::UnknownV2Version { .. }
+        | SealError::UnknownPurpose { .. }
+        | SealError::UnknownKdfMode { .. }
+        | SealError::NonZeroFlags { .. }
+        | SealError::PurposeMismatch { .. }
+        | SealError::KdfModeMismatch { .. }
+        | SealError::MeshMismatch
         | SealError::HeaderChanged
         | SealError::WeakParams { .. }
         | SealError::HeavyParams { .. }
@@ -451,7 +458,8 @@ fn is_from_the_header(error: &SealError) -> bool {
         SealError::TooLong { .. }
         | SealError::OutOfMemory { .. }
         | SealError::Kdf { .. }
-        | SealError::WrongPassphrase => false,
+        | SealError::WrongPassphrase
+        | SealError::WeakPassphrase { .. } => false,
     }
 }
 

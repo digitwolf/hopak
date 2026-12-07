@@ -52,10 +52,10 @@ pub fn mesh4_from(random: [u8; 2]) -> anyhow::Result<Mesh4> {
 /// Roster 1, which `init` signs: one member, the hub, with all four roles and the policy `init` writes.
 pub fn init_roster(
     mesh: MeshId,
-    authority: SigPublicKey,
+    authority: &SigPublicKey,
     mesh4: Mesh4,
     name: &str,
-    identity: SigPublicKey,
+    identity: &SigPublicKey,
     spoke_endpoint: &Endpoint,
     now: WallTime,
 ) -> wire::Roster {
@@ -275,7 +275,7 @@ pub fn add_invite(message: &mut wire::Roster, invite: &NewInvite<'_>) {
 pub fn confirm_invite(
     message: &mut wire::Roster,
     node: NodeId,
-    identity: SigPublicKey,
+    identity: &SigPublicKey,
 ) -> anyhow::Result<String> {
     let position = message
         .invites
@@ -488,7 +488,7 @@ pub fn edit_member(
 ///
 /// When `first` is true, the key is placed at rank 0 (first in rank, demoting existing keys by one);
 /// otherwise it is appended at the end. Returns the new key's 0-based rank. Refuses duplicates.
-pub fn add_authority(message: &mut wire::Roster, key: SigPublicKey, first: bool) -> anyhow::Result<usize> {
+pub fn add_authority(message: &mut wire::Roster, key: &SigPublicKey, first: bool) -> anyhow::Result<usize> {
     let wire_key = key.to_wire();
     if message.authorities.iter().any(|existing| existing == &wire_key) {
         bail!(
@@ -512,12 +512,12 @@ pub fn add_authority(message: &mut wire::Roster, key: SigPublicKey, first: bool)
 /// Refuses to remove the last remaining authority key. Returns `(old_rank, removed_key)`.
 pub fn remove_authority(
     message: &mut wire::Roster,
-    selector: AuthoritySelector,
+    selector: &AuthoritySelector,
 ) -> anyhow::Result<(usize, SigPublicKey)> {
     let mut found: Option<(usize, SigPublicKey)> = None;
     for (rank, raw) in message.authorities.iter().enumerate() {
         let parsed = SigPublicKey::try_from(raw.as_slice()).context("an authority key in the roster")?;
-        if selector.matches(parsed) {
+        if selector.matches(&parsed) {
             found = Some((rank, parsed));
             break;
         }
@@ -610,10 +610,10 @@ mod tests {
         let mesh4: Mesh4 = "100.80.7.0/24".parse().unwrap();
         let message = init_roster(
             mesh(),
-            authority().public_key(),
+            &authority().public_key(),
             mesh4,
             "hub",
-            identity.public_key(),
+            &identity.public_key(),
             &endpoint,
             WallTime::from(T0),
         );
@@ -928,20 +928,23 @@ mod tests {
         // Removing the only authority fails.
         let _err = remove_authority(
             &mut message,
-            AuthoritySelector::PublicKey(authority().public_key()),
+            &AuthoritySelector::PublicKey(authority().public_key()),
         )
         .unwrap_err();
 
-        assert_eq!(add_authority(&mut message, offline, true).unwrap(), 0);
-        assert_eq!(add_authority(&mut message, backup, false).unwrap(), 2);
+        assert_eq!(add_authority(&mut message, &offline, true).unwrap(), 0);
+        assert_eq!(add_authority(&mut message, &backup, false).unwrap(), 2);
         // Duplicate is refused.
-        let _err = add_authority(&mut message, offline, false).unwrap_err();
+        let _err = add_authority(&mut message, &offline, false).unwrap_err();
 
         let next = successor(plain.roster(), message.clone(), WallTime::from(T0 + 1)).unwrap();
-        assert_eq!(next.authorities(), [offline, authority().public_key(), backup]);
+        assert_eq!(
+            next.authorities(),
+            [offline.clone(), authority().public_key(), backup.clone()]
+        );
 
         let (rank, removed) =
-            remove_authority(&mut message, AuthoritySelector::KeyId(backup.key_id())).unwrap();
+            remove_authority(&mut message, &AuthoritySelector::KeyId(backup.key_id())).unwrap();
         assert_eq!((rank, removed), (2, backup));
         let after = successor(plain.roster(), message, WallTime::from(T0 + 2)).unwrap();
         assert_eq!(after.authorities(), [offline, authority().public_key()]);

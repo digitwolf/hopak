@@ -447,6 +447,11 @@ fn schema_node_set() -> Value {
                 "type": "string",
                 "description": "Gateway spoke endpoint (host[:port])."
             },
+            "allow_exits": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Replacement list of allowed exit member names for this node."
+            },
             "force": {
                 "type": "boolean",
                 "description": "Bypass stale-base warning (default false)."
@@ -878,8 +883,8 @@ pub(crate) const ALL_TOOLS: &[ToolSpec] = &[
     // --- Mesh member & revocation management (`Permission::Nodes`) ---
     ToolSpec {
         name: "hopak_node_set",
-        description: "Update a mesh member's roles, tags, static endpoints, or gateway spoke \
-                      endpoint (requires unlocked authority key).",
+        description: "Update a mesh member's roles, tags, static endpoints, gateway spoke \
+                      endpoint, or allowed exits (requires unlocked authority key).",
         access: ToolAccess::Perm(Permission::Nodes),
         annotations: ToolAnnotations::MUTATING,
         schema: schema_node_set,

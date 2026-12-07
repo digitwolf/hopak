@@ -139,7 +139,7 @@ pub enum EngineError {
     #[error("the tunnel backend failed to configure")]
     Backend(#[source] hopak_core::WgError),
     /// The supplied tunnel options were invalid.
-    #[error("invalid tunnel options: {0}")]
+    #[error("invalid tunnel options")]
     Options(#[from] OptionsError),
     /// The requested backend was not compiled into this binary.
     #[error("tunnel backend `{0}` is not compiled into this library")]
@@ -411,8 +411,11 @@ impl Engine {
         let canonical_endpoint = endpoint.map(|ep| SocketAddr::new(canonical_ip(ep.ip()), ep.port()));
         tun::set_nonblocking(&tun_fd).map_err(EngineError::Tun)?;
 
+        // Cap Tokio's blocking pool at 4 threads alongside the 2 async workers so the 50 MiB iOS
+        // Packet Tunnel Extension can never spawn Tokio's default 512 blocking threads.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(4)
             .thread_name("hpk-spoke")
             .enable_io()
             .enable_time()
@@ -475,7 +478,7 @@ impl Engine {
             ready_tx,
         };
         if let Err(err) = spawn_backend(&runtime, launch) {
-            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            shutdown_runtime(runtime);
             return Err(err);
         }
 
@@ -484,7 +487,7 @@ impl Engine {
             Err(_) => Err(EngineError::Timeout),
         };
         if let Err(err) = started {
-            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            shutdown_runtime(runtime);
             return Err(err);
         }
         Ok(Engine {
@@ -554,13 +557,17 @@ impl Engine {
             // A timeout is not an error here: shutting the runtime down drops the device all the same.
             let _ = done_rx.recv_timeout(STOP_TIMEOUT);
         }
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // Blocking inside a runtime would panic; let the runtime wind down on its own.
-            runtime.shutdown_background();
-        } else {
-            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
-        }
+        shutdown_runtime(runtime);
         self.shared.update(|status| status.state = State::Stopped);
+    }
+}
+
+fn shutdown_runtime(runtime: Runtime) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        // Blocking inside an active runtime context panics; let the runtime wind down in the background.
+        runtime.shutdown_background();
+    } else {
+        runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
     }
 }
 
@@ -1242,6 +1249,38 @@ mod tests {
         assert_eq!(after.state, State::Failed);
         assert_eq!(after.local_port, None);
         engine.stop();
+    }
+
+    #[test]
+    fn options_error_chain_is_not_duplicated() {
+        let opt_err = TunnelOptions::from_json(r#"{"quic_port": 0}"#).unwrap_err();
+        let opt_msg = opt_err.to_string();
+        let engine_err = EngineError::from(opt_err);
+        assert_eq!(engine_err.to_string(), "invalid tunnel options");
+        assert_eq!(chain(&engine_err), format!("invalid tunnel options: {opt_msg}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn failed_start_inside_active_tokio_runtime_does_not_panic() {
+        let _serial = crate::logging::tests::SINK_TESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let text = Zeroizing::new(format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 100.80.7.20/32\n[Peer]\nPublicKey = {}\n\
+             AllowedIPs = 100.80.7.0/24\n",
+            random_key().as_str(),
+            random_key().as_str()
+        ));
+        let cfg = config::parse(&text).unwrap();
+        // Regular files pass `fcntl(O_NONBLOCK)` in `Engine::start_with_options` after the inner
+        // runtime is built, then fail `epoll_ctl` (`AsyncFd::new`) inside the spawned task,
+        // exercising `shutdown_runtime` on the failure path while a Tokio runtime is active.
+        let regular_file = std::fs::File::open("Cargo.toml").unwrap();
+        let res = Engine::start(&cfg, None, OwnedFd::from(regular_file), Framing::Plain);
+        match res {
+            Err(err) => assert!(matches!(err, EngineError::Tun(_)), "{err:?}"),
+            Ok(engine) => engine.stop(),
+        }
     }
 
     #[cfg(feature = "backend-quinn")]

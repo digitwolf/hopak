@@ -6,10 +6,12 @@
 
 use std::sync::Arc;
 
+use hopak_web::error::ErrorChain;
 use hopak_web::perms::{PermissionSet, VaultScope};
-use hopak_web::session::VaultUnlockRateLimiter;
+use hopak_web::session::{MAX_CONCURRENT_ARGON2, VaultUnlockRateLimiter};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
 
 use crate::backend::McpBackend;
 use crate::protocol::{
@@ -49,6 +51,7 @@ pub struct McpServer<B: McpBackend> {
     backend: Arc<B>,
     config: McpConfig,
     vault_rate_limiter: VaultUnlockRateLimiter,
+    argon2_permits: Semaphore,
 }
 
 impl<B: McpBackend> std::fmt::Debug for McpServer<B> {
@@ -71,6 +74,7 @@ impl<B: McpBackend> McpServer<B> {
             backend,
             config,
             vault_rate_limiter: VaultUnlockRateLimiter::new(),
+            argon2_permits: Semaphore::new(MAX_CONCURRENT_ARGON2),
         }
     }
 
@@ -92,7 +96,10 @@ impl<B: McpBackend> McpServer<B> {
     /// Immediately locks and zeroizes the authority key cached under `scope`.
     pub async fn lock_vault_scope(&self, scope: &VaultScope) {
         if let Err(err) = self.backend.authority_lock(scope).await {
-            tracing::warn!(error = %err, "failed to lock MCP authority vault scope on shutdown");
+            tracing::warn!(
+                error = %ErrorChain(&err),
+                "failed to lock MCP authority vault scope on shutdown"
+            );
         }
     }
 
@@ -140,6 +147,20 @@ impl<B: McpBackend> McpServer<B> {
         session_scope: &VaultScope,
         actor_label: &str,
     ) -> Option<JsonRpcResponse> {
+        self.handle_request_for_principal(req, session_scope, actor_label, actor_label)
+            .await
+    }
+
+    /// Handles a parsed JSON-RPC 2.0 request with a stable `rate_limit_key` distinct from the
+    /// per-session audit `actor_label` (used by Streamable HTTP to prevent session-ID churn from
+    /// bypassing `VaultUnlockRateLimiter`).
+    pub(crate) async fn handle_request_for_principal(
+        &self,
+        req: JsonRpcRequest,
+        session_scope: &VaultScope,
+        actor_label: &str,
+        rate_limit_key: &str,
+    ) -> Option<JsonRpcResponse> {
         if req.jsonrpc != "2.0" {
             let id = req.id.unwrap_or(Value::Null);
             return Some(JsonRpcResponse::err(
@@ -163,7 +184,7 @@ impl<B: McpBackend> McpServer<B> {
                 JsonRpcResponse::ok(id, json!({ "tools": list }))
             }
             "tools/call" => {
-                self.handle_tools_call(id, req.params, session_scope, actor_label)
+                self.handle_tools_call(id, req.params, session_scope, actor_label, rate_limit_key)
                     .await
             }
             "resources/list" => {
@@ -217,6 +238,7 @@ impl<B: McpBackend> McpServer<B> {
         params: Option<Value>,
         session_scope: &VaultScope,
         actor_label: &str,
+        rate_limit_key: &str,
     ) -> JsonRpcResponse {
         let Some(params_val) = params else {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "missing tools/call params");
@@ -236,8 +258,10 @@ impl<B: McpBackend> McpServer<B> {
             permissions: self.config.permissions,
             allow_passphrase_tool: self.config.allow_passphrase_tool,
             vault_rate_limiter: &self.vault_rate_limiter,
+            argon2_permits: &self.argon2_permits,
             scope: vault_scope,
             actor_label,
+            rate_limit_key,
         };
         let Some(result) = tools::call_tool(
             self.backend.as_ref(),

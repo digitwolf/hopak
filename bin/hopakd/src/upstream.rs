@@ -17,7 +17,7 @@ use crate::join::{DEFAULT_CONTROL_PORT, KeyInUse};
 use crate::state::JoinAnchor;
 
 /// The coordinator the agent's state points it to, or why there is none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Upstream {
     /// The agent holds no roster yet: it has no mesh, or `init` has not given it the first roster.
     NoRoster,
@@ -86,7 +86,7 @@ impl fmt::Display for Upstream {
 }
 
 /// A TCP control stream to open: where to, and the form of its session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteTarget {
     /// The addresses of the stream.
     pub(crate) target: ControlTarget,

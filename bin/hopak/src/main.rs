@@ -21,8 +21,8 @@ use hopak::quic_ca;
 use hopak::runner::{self, Clock, Random, Runner, SystemConsole};
 use hopak::untrusted::printable;
 use hopak::{
-    admin, authority_ops, backup, bugreport, crl, dash, defense, device, doctor, edge, enrol, join, log, mcp,
-    metrics, netcheck, policy, rekey, status, update, web,
+    admin, authority_custody, authority_ops, backup, bugreport, crl, dash, defense, device, doctor, edge,
+    enrol, join, log, mcp, metrics, netcheck, policy, rekey, status, update, web,
 };
 
 fn main() -> ExitCode {
@@ -216,6 +216,22 @@ async fn admin_command(
             Box::pin(authority_ops::rm(paths, &args, runner, out)).await
         }
         AdminCommand::Authority(AuthorityCommand::Ls(args)) => authority_ops::ls(paths, &args, out).await,
+        AdminCommand::Authority(AuthorityCommand::Passwd(args)) => {
+            authority_custody::passwd(paths, &args, out).await
+        }
+        AdminCommand::Authority(AuthorityCommand::InitTpm(args)) => {
+            authority_custody::init_tpm(paths, &args, runner, out).await
+        }
+        AdminCommand::Authority(AuthorityCommand::SplitRecovery(args)) => {
+            authority_custody::split_recovery(paths, &args, runner, out)
+        }
+        AdminCommand::Authority(AuthorityCommand::Recover(args)) => {
+            authority_custody::recover(paths, &args, out).await
+        }
+        AdminCommand::Authority(AuthorityCommand::MigratePq(args)) => {
+            Box::pin(authority_custody::migrate_pq(paths, &args, runner, out)).await
+        }
+        AdminCommand::Signerd(args) => authority_custody::signerd(paths, &args, out).await,
         AdminCommand::Log(args) => log::run(paths, &args, out).await,
         AdminCommand::Backup(BackupCommand::Create(args)) => {
             backup::create(paths, &args, &runner.clock, out).await
@@ -225,10 +241,16 @@ async fn admin_command(
         #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::Init(args)) => quic_ca::init(&args, out),
         #[cfg(feature = "backend-quinn")]
+        AdminCommand::QuicCa(QuicCaCommand::InitIntermediate(args)) => quic_ca::init_intermediate(&args, out),
+        #[cfg(feature = "backend-quinn")]
+        AdminCommand::QuicCa(QuicCaCommand::Csr(args)) => quic_ca::csr(&args, out),
+        #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::ExportSpki(args)) => quic_ca::export_spki(&args, out),
         #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::Issue(args)) => quic_ca::issue(&args, out),
         #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::Crl(args)) => quic_ca::crl(&args, out),
+        #[cfg(feature = "backend-quinn")]
+        AdminCommand::QuicCa(QuicCaCommand::Roots(args)) => quic_ca::roots(&args, out),
     }
 }

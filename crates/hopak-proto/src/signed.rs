@@ -12,11 +12,13 @@
 //! they have in common, for code that handles any of them.
 
 use prost::Message;
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 
 use crate::codes::SignedKind;
 use crate::crl::RevocationList;
 use crate::error::{ObjectError, ValidationError};
-use crate::ids::MeshId;
+use crate::ids::{AuthorityKeyCommit, MeshId};
+use crate::keys::SigPublicKey;
 use crate::record::{FreshnessStmt, NodeRecord, Redemption};
 use crate::roster::Roster;
 use crate::wire;
@@ -32,9 +34,9 @@ pub const MAX_REDEMPTION_LEN: usize = 256;
 pub const MAX_FRESHNESS_LEN: usize = 256;
 /// The longest revocation list (CRL) payload, in bytes: 64 KiB, comfortably holding 1024 entries.
 pub const MAX_CRL_LEN: usize = 64 * 1024;
-/// The longest encoded `Signed`, in bytes: the longest payload and 128 bytes for the other fields, which
-/// take 84 with an Ed25519 signature.
-pub const MAX_SIGNED_LEN: usize = MAX_ROSTER_LEN + 128;
+/// The longest encoded `Signed`, in bytes: the longest payload (`128` KiB) plus `5120` bytes for the
+/// envelope header and a hybrid post-quantum signature (`4691` bytes for `HybridP256MlDsa87`, row 171).
+pub const MAX_SIGNED_LEN: usize = MAX_ROSTER_LEN + 5120;
 
 mod sealed {
     /// Keeps [`Payload`](super::Payload) and [`Validated`](super::Validated) to the four objects the design
@@ -239,4 +241,52 @@ pub fn encode_payload<T: Payload>(payload: &T) -> Result<Vec<u8>, ObjectError> {
         });
     }
     Ok(payload.encode_to_vec())
+}
+
+/// Scans field 5 (`repeated bytes authorities`) of an unverified roster payload (at most [`MAX_ROSTER_LEN`]
+/// bytes) without decoding any other field, returning the [`SigPublicKey`] whose [`AuthorityKeyCommit`]
+/// matches `commit` when present.
+///
+/// Used when verifying the initial pinned roster under an `hpk2.` join token (`DESIGN.md` row 171): the
+/// newcomer resolves the committed authority key from the candidate payload, verifies the `Signed<Roster>`
+/// cryptographic signature first, and only then runs `Roster::from_payload`.
+pub fn scan_roster_authority_by_commit(
+    payload: &[u8],
+    commit: &AuthorityKeyCommit,
+) -> Result<Option<SigPublicKey>, ObjectError> {
+    if payload.len() > MAX_ROSTER_LEN {
+        return Err(ObjectError::PayloadTooLong {
+            kind: SignedKind::Roster,
+            len: payload.len(),
+            max: MAX_ROSTER_LEN,
+        });
+    }
+    let malformed = |source| ObjectError::PayloadMalformed {
+        kind: SignedKind::Roster,
+        source,
+    };
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let field_start = rest;
+        let (number, wire_type) = decode_key(&mut rest).map_err(malformed)?;
+        if number == 5 && wire_type == WireType::LengthDelimited {
+            let raw_len = decode_varint(&mut rest).map_err(malformed)?;
+            let Some(entry) = usize::try_from(raw_len)
+                .ok()
+                .and_then(|len| rest.split_off(..len))
+            else {
+                // Delegate truncated length-delimited field reporting to `prost::encoding::skip_field`.
+                let mut cursor = field_start;
+                let (_num, wt) = decode_key(&mut cursor).map_err(malformed)?;
+                skip_field(wt, 5, &mut cursor, DecodeContext::default()).map_err(malformed)?;
+                return Ok(None);
+            };
+            if &AuthorityKeyCommit::of_wire(entry) == commit {
+                return Ok(SigPublicKey::try_from(entry).ok());
+            }
+        } else {
+            skip_field(wire_type, number, &mut rest, DecodeContext::default()).map_err(malformed)?;
+        }
+    }
+    Ok(None)
 }

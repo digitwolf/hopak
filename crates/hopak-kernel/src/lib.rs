@@ -14,9 +14,10 @@
 //!
 //! # How the port's rules are kept on the kernel
 //!
-//! - **`configure`** creates the link with the MTU of the spec when it is absent, or sets that MTU on the link
-//!   that is there, and sets the private key and the listen port. It sends neither the replace-peers flag nor any peer, and the kernel changes neither key
-//!   nor port when they are unchanged, so an agent that restarts beside a live device keeps its sessions.
+//! - **`configure`** creates the link with the MTU of the spec when it is absent, or sets that MTU on the
+//!   link that is there, and sets the private key and the listen port. It sends neither the replace-peers
+//!   flag nor any peer, and the kernel changes neither key nor port when they are unchanged, so an agent
+//!   that restarts beside a live device keeps its sessions.
 //! - **`Upsert`** of a peer the device lacks creates it in one message with its keepalive, preshared key,
 //!   allowed addresses and `initial_endpoint`. Of a peer the device holds, it sends the preshared key (32
 //!   zero bytes clear it), the keepalive only if it changed, and the difference of the allowed addresses:
@@ -67,6 +68,16 @@
 //! ```
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        reason = "unit tests may panic to pinpoint assertion failures"
+    )
+)]
 
 mod backend;
 mod device;

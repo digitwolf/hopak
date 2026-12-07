@@ -110,6 +110,8 @@ pub async fn run(daemon: Daemon, shutdown: impl Future<Output = ()>) -> Result<(
 
     let mut result = Ok(());
     let mut owner_done = false;
+    // Cancel-safe: `shutdown` is a one-shot signal future and `&mut owner` polls the pinned
+    // `JoinHandle`; if `shutdown` wins, `owner` is still awaited cleanly during graceful teardown below.
     tokio::select! {
         () = shutdown => tracing::info!("stopping"),
         ended = &mut owner => {

@@ -576,10 +576,10 @@ mod tests {
         let mesh4: Mesh4 = "100.80.7.0/24".parse().unwrap();
         let mut message = roster::init_roster(
             mesh(),
-            authority().public_key(),
+            &authority().public_key(),
             mesh4,
             "hub",
-            identity.public_key(),
+            &identity.public_key(),
             &endpoint,
             WallTime::from(T0),
         );

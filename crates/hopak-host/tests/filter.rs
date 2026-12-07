@@ -1303,7 +1303,10 @@ fn defense_enforce_dual_backend_hub_emits_full_pre_conntrack_ruleset() {
     }
     // Set-level timeout stays fixed at 60s while per-element timeout uses configured 120s.
     assert!(
-        text.contains("add set inet hopak udp_ban_v4 { type ipv4_addr; size 4096; flags dynamic, timeout; timeout 60s; }"),
+        text.contains(
+            "add set inet hopak udp_ban_v4 { type ipv4_addr; size 4096; flags dynamic, timeout; \
+             timeout 60s; }"
+        ),
         "{text}"
     );
     assert!(

@@ -280,7 +280,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// The address, the port and the device of [`Self::peer_binding`], without `hpk0`'s index.
     fn peer_address(&self) -> Option<Binding> {
-        let anchor = self.anchor?;
+        let anchor = self.anchor.as_ref()?;
         let sync_port = self.state.as_ref()?.roster()?.object().params().sync_port();
         self.netmap.as_ref()?;
         let app = Ula::from_mesh_id(&anchor.mesh).app(anchor.node);
@@ -537,7 +537,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// Sends one datagram to `to`'s app address and port 8766.
     pub(super) fn send_in_band(&mut self, to: NodeId, msg: &InBand) {
-        let (Some(anchor), Some((socket, _))) = (self.anchor, self.peers.in_band.as_ref()) else {
+        let (Some(anchor), Some((socket, _))) = (self.anchor.as_ref(), self.peers.in_band.as_ref()) else {
             return;
         };
         let mut datagram = Vec::new();
@@ -649,7 +649,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// The member peer whose app address is `addr`, with its access.
     fn member_at(&self, addr: Ipv6Addr) -> Option<(NodeId, Access)> {
-        let anchor = self.anchor?;
+        let anchor = self.anchor.as_ref()?;
         let node = node_of(Ula::from_mesh_id(&anchor.mesh), addr)?;
         match self.netmap.as_ref()?.mesh().peer_of(node)?.kind() {
             PeerKind::Member(member) => Some((node, member.access())),
@@ -679,7 +679,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             tracing::warn!(%peer, "sync stream closed: {MAX_INBOUND} sessions run");
             return;
         }
-        let Some(anchor) = self.anchor else {
+        let Some(anchor) = self.anchor.as_ref() else {
             return;
         };
         let config = ServerConfig {
@@ -700,19 +700,21 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
 
     /// Opens a sync stream to `peer`, as the gossip asked.
     fn spawn_client(&mut self, peer: NodeId) {
-        let (Some(anchor), Some(binding)) = (self.anchor, self.peers.binding) else {
+        let (Some((mesh, node)), Some(binding)) =
+            (self.anchor.as_ref().map(|a| (a.mesh, a.node)), self.peers.binding)
+        else {
             self.sync_ended_now(peer, false);
             return;
         };
         if let Some(older) = self.peers.sessions.remove(&(peer, Dir::Out)) {
             older.task.abort();
         }
-        let ula = Ula::from_mesh_id(&anchor.mesh);
+        let ula = Ula::from_mesh_id(&mesh);
         let destination = SocketAddrV6::new(ula.app(peer), binding.sync_port, 0, 0);
         let target = SyncTarget::new(peer, binding.app, destination, binding.device);
         let config = ClientConfig {
-            mesh: anchor.mesh,
-            node: anchor.node,
+            mesh,
+            node,
             cap: record::CAP,
             form: Form::Unauthenticated,
         };
