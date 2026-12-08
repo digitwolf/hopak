@@ -1,0 +1,99 @@
+name: iOS TestFlight
+
+# Builds the Rust spoke engine (aarch64-apple-ios) + Swift app & Packet Tunnel extension
+# on macOS and uploads a signed build to TestFlight via Xcode cloud signing.
+#
+# Required repository secrets:
+#   ASC_KEY_ID       App Store Connect API Key ID (App Manager or Admin role)
+#   ASC_ISSUER_ID    App Store Connect API Issuer ID
+#   ASC_KEY_CONTENT  Base64-encoded AuthKey_<ASC_KEY_ID>.p8 contents
+#   APPLE_TEAM_ID    10-character Apple Developer Team ID
+on:
+  push:
+    tags: ["ios-v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Optional git ref/branch to build (defaults to workflow branch)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    runs-on: macos-26
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_CONTENT: ${{ secrets.ASC_KEY_CONTENT }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify required secrets
+        run: |
+          missing=0
+          for var in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_CONTENT APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required GitHub secret: $var"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Select newest Xcode
+        run: |
+          x=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Using $x"
+          sudo xcode-select -s "$x"
+          xcodebuild -version
+
+      - name: Install build dependencies (xcodegen, protobuf, cmake)
+        run: brew install xcodegen protobuf cmake
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust spoke-engine build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "ios/spoke-engine -> ios/spoke-engine/target"
+          key: ios-spoke-engine
+
+      - name: Build CHopakSpoke.xcframework
+        run: ./ios/spoke-engine/build-ios-macos.sh
+
+      - name: Set up Ruby and Fastlane
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: ios
+
+      - name: Build, sign, and upload to TestFlight
+        working-directory: ios
+        run: bundle exec fastlane ios beta
+
+      - name: Upload IPA artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hopak-iOS-IPA
+          path: |
+            ios/Hopak.ipa
+            ios/Hopak.app.dSYM.zip
+          if-no-files-found: ignore
+          retention-days: 7

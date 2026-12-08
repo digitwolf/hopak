@@ -7,16 +7,23 @@
 **/fuzz/artifacts/
 **/fuzz/coverage/
 
-# iOS (SwiftPM and xtool build output, signing material)
+# iOS (SwiftPM, xtool, XcodeGen, and Fastlane build output / signing material)
 .build/
 /ios/xtool/
 /ios/.bsp/
+/ios/Hopak.xcodeproj/
+/ios/Generated/
+/ios/fastlane/report.xml
+/ios/fastlane/README.md
+/ios/AuthKey_*.p8
 *.xcframework/
 /ios/.swiftpm/
 /ios/rust-probe/target/
 *.ipa
+*.dSYM.zip
 *.mobileprovision
 *.p12
+*.p8
 
 # Keys and secrets must never be committed: keys, PSKs, join tokens, environment files.
 *.key

@@ -1,0 +1,85 @@
+# TestFlight / App Store delivery for Hopak iOS (Hopak + HopakTunnel),
+# executed on a macOS GitHub Actions runner (.github/workflows/ios-release.yml).
+#
+# Signing uses Xcode cloud signing with an App Store Connect API key (Admin or
+# App Manager role) so no distribution certificates or profiles are stored in git.
+#
+# Required environment variables (GitHub Actions Secrets):
+#   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_CONTENT (base64-encoded AuthKey_*.p8),
+#   APPLE_TEAM_ID
+require "base64"
+
+default_platform(:ios)
+
+SCHEME = "Hopak"
+PROJECT = "Hopak.xcodeproj"
+
+platform :ios do
+  before_all do
+    setup_ci if ENV["CI"]
+  end
+
+  desc "Regenerate Hopak.xcodeproj from project.yml"
+  lane :generate do
+    sh("cd .. && xcodegen generate")
+  end
+
+  # Monotonic build number derived from commit count (applied to both Hopak and HopakTunnel).
+  private_lane :stamp_build do
+    build = sh("git rev-list --count HEAD").strip
+    increment_build_number(build_number: build, xcodeproj: PROJECT)
+    build
+  end
+
+  private_lane :api_key do
+    app_store_connect_api_key(
+      key_id: ENV.fetch("ASC_KEY_ID"),
+      issuer_id: ENV.fetch("ASC_ISSUER_ID"),
+      key_content: ENV.fetch("ASC_KEY_CONTENT"),
+      is_key_content_base64: true,
+      in_house: false
+    )
+  end
+
+  private_lane :archive do
+    team_id = ENV.fetch("APPLE_TEAM_ID")
+    key_id = ENV.fetch("ASC_KEY_ID")
+    issuer_id = ENV.fetch("ASC_ISSUER_ID")
+    key_path = File.expand_path("AuthKey_#{key_id}.p8")
+    File.write(key_path, Base64.decode64(ENV.fetch("ASC_KEY_CONTENT")))
+    File.chmod(0o600, key_path)
+
+    auth_args = "-allowProvisioningUpdates " \
+                "-authenticationKeyPath #{key_path} " \
+                "-authenticationKeyID #{key_id} " \
+                "-authenticationKeyIssuerID #{issuer_id}"
+
+    build_app(
+      project: PROJECT,
+      scheme: SCHEME,
+      configuration: "Release",
+      export_method: "app-store",
+      xcargs: auth_args,
+      export_xcargs: auth_args,
+      export_options: {
+        signingStyle: "automatic",
+        teamID: team_id,
+        uploadSymbols: true
+      }
+    )
+  ensure
+    File.delete(key_path) if key_path && File.exist?(key_path)
+  end
+
+  desc "Build, sign, and upload Hopak + HopakTunnel to TestFlight"
+  lane :beta do
+    generate
+    build = stamp_build
+    archive
+    upload_to_testflight(
+      api_key: api_key,
+      skip_waiting_for_build_processing: true,
+      changelog: "Build #{build}: #{last_git_commit[:message].lines.first.strip}"
+    )
+  end
+end
