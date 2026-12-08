@@ -87,6 +87,21 @@ jobs:
         working-directory: ios
         run: bundle exec fastlane ios beta
 
+      - name: Dump Xcode distribution logs on failure
+        if: failure()
+        run: |
+          for d in "$TMPDIR"/*.xcdistributionlogs /var/folders/*/*/T/*.xcdistributionlogs; do
+            if [ -d "$d" ]; then
+              echo "=== $d ==="
+              for f in "$d"/IDEDistribution.critical.log "$d"/IDEDistribution.standard.log; do
+                if [ -f "$f" ]; then
+                  echo "--- $(basename "$f") ---"
+                  tail -n 120 "$f"
+                fi
+              done
+            fi
+          done
+
       - name: Upload IPA artifact
         if: always()
         uses: actions/upload-artifact@v4
