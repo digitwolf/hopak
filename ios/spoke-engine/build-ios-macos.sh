@@ -27,13 +27,18 @@ sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 rustup target list --installed | grep -qx "$target" || die "run: rustup target add $target"
 echo "iPhoneOS SDK: $sdk"
 
-read -r -a feature_args <<<"${CARGO_FEATURES:-}"
-
 step "Build static library for $target (release, LTO)"
 cd "$crate"
-SDKROOT="$sdk" \
-IPHONEOS_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET" \
-    cargo rustc --lib --release --locked --target "$target" --crate-type staticlib "${feature_args[@]}"
+# Do not override SDKROOT globally: host build.rs / proc-macro crates compile for macOS
+# while cc-rs and clang select iPhoneOS.sdk automatically for aarch64-apple-ios via xcrun.
+if [[ -n "${CARGO_FEATURES:-}" ]]; then
+    read -r -a feature_args <<<"$CARGO_FEATURES"
+    IPHONEOS_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET" \
+        cargo rustc --lib --release --locked --target "$target" --crate-type staticlib "${feature_args[@]}"
+else
+    IPHONEOS_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET" \
+        cargo rustc --lib --release --locked --target "$target" --crate-type staticlib
+fi
 
 step "Verify Mach-O architecture and exported C ABI symbols"
 lipo -info "$lib" | grep -q "arm64" || die "$lib is not arm64"
