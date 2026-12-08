@@ -60,7 +60,6 @@ platform :ios do
       configuration: "Release",
       export_method: "app-store",
       xcargs: auth_args,
-      export_xcargs: auth_args,
       export_options: {
         signingStyle: "automatic",
         teamID: team_id,
