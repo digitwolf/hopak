@@ -49,6 +49,7 @@ fn base_token() -> wire::Token {
                     endpoint: "192.0.2.10:51821".into(),
                 },
             ],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: 1,
@@ -681,4 +682,26 @@ proptest! {
             prop_assert!(token.node_id() != token.introducer().node_id());
         }
     }
+}
+
+#[test]
+fn introducer_quic_spki_commit_validates_length_and_round_trips() {
+    let mut wire = base_token();
+    introducer(&mut wire).quic_spki_commit = vec![0x9A; 32];
+    let text = token::encode(&wire).expect("token with SPKI commit encodes");
+    let parsed: JoinToken = text.expose_str().parse().expect("token parses");
+    assert_eq!(
+        parsed.introducer().quic_spki_commit(),
+        Some(hopak_proto::QuicSpkiCommit::from_bytes([0x9A; 32]))
+    );
+
+    introducer(&mut wire).quic_spki_commit = vec![0x9A; 31];
+    let err = JoinToken::try_from(&wire).expect_err("31-byte SPKI commit must be rejected");
+    assert_eq!(
+        err,
+        TokenError::Invalid {
+            field: TokenField::IntroducerQuicSpkiCommit,
+            rule: TokenRule::Length,
+        }
+    );
 }

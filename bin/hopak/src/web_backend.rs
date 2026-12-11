@@ -1,20 +1,26 @@
 //! Live [`AdminBackend`] implementation wiring `hopak-web` to `hopakd` (`agent.sock`),
 //! `hopak-coord` (`admin.sock`), and `/var/lib/hopak-admin/authority.key`.
 //!
-//! Roster-mutating operations borrow the unsealed authority key from the zeroized
-//! [`AuthorityVault`] and run the exact same verified-base, anti-equivocation (`last-signed`),
+//! Roster-mutating operations check out an unlocked signer from the per-scope local vault
+//! (or delegate over `AF_UNIX` to `hopak-signerd`) and run the exact same verified-base, anti-equivocation
 //! policy safety, PSK hand-off, and coordinator submission sequence as `hopak admin`.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hopak_core::defense::BanKey;
 use hopak_host::doctor::Status as HostStatus;
+use hopak_keystore::{AuthoritySigner, KeystoreError};
 use hopak_policy::Policy;
-use hopak_proto::{AddressPlan, Mesh4, MeshId, NodeId};
-use hopak_trust::{AuthoritySecretKey, Passphrase};
+use hopak_proto::{
+    AddressPlan, Mesh4, MeshId, NodeId, QuicSpkiCommit, RevocationList, Roles, Roster, SigPublicKey,
+    WgPublicKey,
+};
+use hopak_trust::{Passphrase, Signed};
 use hopak_web::backend::{
     ActionOutcome, AdminBackend, AuthorityStatus, DefenseBanRequest, DeviceAddRequest, DeviceAddResult,
     DeviceExitRequest, DeviceRenewRequest, DoctorCheck, DoctorReport, EdgeBypassActionRequest,
@@ -28,7 +34,6 @@ use hopak_web::backend::{
 use hopak_web::error::BackendError;
 use hopak_web::perms::VaultScope;
 use hopak_web::pki::render_qr_svg;
-use hopak_web::session::AuthorityVault;
 use hopakd::text::hex;
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -36,14 +41,267 @@ use zeroize::Zeroizing;
 use crate::admin::{self, Session};
 use crate::args::{
     BanTtl, DefenseBanArgs, DefenseUnbanArgs, Expiry, InviteArgs, InviteExpiry, NodeSetArgs, Paths,
-    RevokeArgs, RoleName, SignArgs, SpokeAddArgs, SpokeRmArgs,
+    RevokeArgs, RoleName, SignArgs, SpokeRmArgs,
 };
-use crate::authority::AdminDir;
+use crate::authority::{AdminDir, CustodyInfo, CustodyMode, LocalAuthoritySigner};
 use crate::policy::{self, PlanHash, Proposal};
 use crate::runner::{Clock, SystemConsole};
 use crate::signerd::{DEFAULT_SIGNER_SOCKET, SignerClient, SignerdClientError};
 use crate::stock::{self, StockConfig};
 use crate::{defense, doctor, enrol, log, metrics, roster, status};
+
+/// Maximum concurrent principal-scoped local authority signers kept in RAM.
+const MAX_LOCAL_VAULT_ENTRIES: usize = 64;
+
+struct LocalVaultEntry {
+    generation: u64,
+    signer: Option<LocalAuthoritySigner>,
+    public_key: SigPublicKey,
+    custody_mode: CustodyMode,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct LocalVaultState {
+    next_gen: u64,
+    entries: BTreeMap<VaultScope, LocalVaultEntry>,
+}
+
+/// Per-scope zeroized in-memory cache of [`LocalAuthoritySigner`] (Ed25519, hybrid PQC software, or
+/// TPM 2.0) used when `hopak-signerd` is not configured.
+pub(crate) struct LocalSignerVault {
+    idle_timeout: Duration,
+    state: Mutex<LocalVaultState>,
+}
+
+impl std::fmt::Debug for LocalSignerVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalSignerVault")
+            .field("idle_timeout_secs", &self.idle_timeout.as_secs())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Checked-out [`LocalAuthoritySigner`] lease that returns to [`LocalSignerVault`] on drop unless the
+/// scope was locked or replaced in the meantime (generation check).
+pub(crate) struct LocalSignerLease {
+    vault: Arc<LocalSignerVault>,
+    scope: VaultScope,
+    generation: u64,
+    signer: Option<LocalAuthoritySigner>,
+    public_key: SigPublicKey,
+}
+
+impl AuthoritySigner for LocalSignerLease {
+    fn public_key(&self) -> &SigPublicKey {
+        &self.public_key
+    }
+
+    fn sign_roster(&mut self, roster: &Roster) -> Result<Signed<Roster>, KeystoreError> {
+        let Some(ref mut signer) = self.signer else {
+            return Err(KeystoreError::CryptoPrimitive {
+                what: "leased signer already returned",
+            });
+        };
+        signer.sign_roster(roster)
+    }
+
+    fn sign_crl(&mut self, crl: &RevocationList) -> Result<Signed<RevocationList>, KeystoreError> {
+        let Some(ref mut signer) = self.signer else {
+            return Err(KeystoreError::CryptoPrimitive {
+                what: "leased signer already returned",
+            });
+        };
+        signer.sign_crl(crl)
+    }
+}
+
+impl Drop for LocalSignerLease {
+    fn drop(&mut self) {
+        if let Some(signer) = self.signer.take() {
+            self.vault
+                .return_leased(&self.scope, self.generation, signer, Instant::now());
+        }
+    }
+}
+
+impl LocalSignerVault {
+    fn new(idle_timeout: Duration) -> Self {
+        Self {
+            idle_timeout,
+            state: Mutex::new(LocalVaultState::default()),
+        }
+    }
+
+    fn prune_locked(&self, state: &mut LocalVaultState, now: Instant) {
+        let timeout = self.idle_timeout;
+        state
+            .entries
+            .retain(|_, entry| now.saturating_duration_since(entry.last_used) < timeout);
+    }
+
+    pub(crate) fn unlock(
+        &self,
+        scope: &VaultScope,
+        signer: LocalAuthoritySigner,
+        custody: CustodyInfo,
+        now: Instant,
+    ) -> AuthorityStatus {
+        let public_key = signer.public_key().clone();
+        let fp = public_key.key_id().to_string();
+        let alg_name = Some(format!("{:?}", public_key.alg()));
+        let effective_mode = if custody.mode == CustodyMode::None {
+            signer.custody_mode()
+        } else {
+            custody.mode
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            self.prune_locked(&mut guard, now);
+            if !guard.entries.contains_key(scope)
+                && guard.entries.len() >= MAX_LOCAL_VAULT_ENTRIES
+                && let Some(oldest) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest);
+            }
+            guard.next_gen = guard.next_gen.saturating_add(1);
+            let generation = guard.next_gen;
+            guard.entries.insert(
+                scope.clone(),
+                LocalVaultEntry {
+                    generation,
+                    signer: Some(signer),
+                    public_key,
+                    custody_mode: effective_mode,
+                    last_used: now,
+                },
+            );
+        }
+        AuthorityStatus {
+            unlocked: true,
+            remaining_secs: self.idle_timeout.as_secs(),
+            idle_timeout_secs: self.idle_timeout.as_secs(),
+            key_fingerprint: Some(fp),
+            custody_mode: effective_mode.as_str().to_owned(),
+            algorithm: alg_name,
+            via_signerd: false,
+            requires_secret: effective_mode.requires_secret(),
+        }
+    }
+
+    fn lock(
+        &self,
+        scope: &VaultScope,
+        pub_fingerprint: Option<String>,
+        custody: CustodyInfo,
+    ) -> AuthorityStatus {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.entries.remove(scope);
+        }
+        AuthorityStatus {
+            unlocked: false,
+            remaining_secs: 0,
+            idle_timeout_secs: self.idle_timeout.as_secs(),
+            key_fingerprint: pub_fingerprint,
+            custody_mode: custody.mode.as_str().to_owned(),
+            algorithm: custody.algorithm_name(),
+            via_signerd: false,
+            requires_secret: custody.requires_secret(),
+        }
+    }
+
+    fn status(
+        &self,
+        scope: &VaultScope,
+        pub_fingerprint: Option<String>,
+        custody: CustodyInfo,
+        now: Instant,
+    ) -> AuthorityStatus {
+        let Ok(mut guard) = self.state.lock() else {
+            return AuthorityStatus {
+                unlocked: false,
+                remaining_secs: 0,
+                idle_timeout_secs: self.idle_timeout.as_secs(),
+                key_fingerprint: pub_fingerprint,
+                custody_mode: custody.mode.as_str().to_owned(),
+                algorithm: custody.algorithm_name(),
+                via_signerd: false,
+                requires_secret: custody.requires_secret(),
+            };
+        };
+        if let Some(entry) = guard.entries.get(scope) {
+            let elapsed = now.saturating_duration_since(entry.last_used);
+            if elapsed >= self.idle_timeout {
+                guard.entries.remove(scope);
+            } else {
+                let remaining = self.idle_timeout.saturating_sub(elapsed).as_secs();
+                return AuthorityStatus {
+                    unlocked: true,
+                    remaining_secs: remaining,
+                    idle_timeout_secs: self.idle_timeout.as_secs(),
+                    key_fingerprint: Some(entry.public_key.key_id().to_string()),
+                    custody_mode: entry.custody_mode.as_str().to_owned(),
+                    algorithm: Some(format!("{:?}", entry.public_key.alg())),
+                    via_signerd: false,
+                    requires_secret: entry.custody_mode.requires_secret(),
+                };
+            }
+        }
+        AuthorityStatus {
+            unlocked: false,
+            remaining_secs: 0,
+            idle_timeout_secs: self.idle_timeout.as_secs(),
+            key_fingerprint: pub_fingerprint,
+            custody_mode: custody.mode.as_str().to_owned(),
+            algorithm: custody.algorithm_name(),
+            via_signerd: false,
+            requires_secret: custody.requires_secret(),
+        }
+    }
+
+    fn checkout(
+        self: &Arc<Self>,
+        scope: &VaultScope,
+        now: Instant,
+    ) -> Result<LocalSignerLease, BackendError> {
+        let mut guard = self.state.lock().map_err(|_err| BackendError::Internal {
+            message: "local authority vault lock poisoned".to_owned(),
+        })?;
+        let Some(entry) = guard.entries.get_mut(scope) else {
+            return Err(BackendError::AuthorityLocked);
+        };
+        if now.saturating_duration_since(entry.last_used) >= self.idle_timeout {
+            guard.entries.remove(scope);
+            return Err(BackendError::AuthorityLocked);
+        }
+        let Some(signer) = entry.signer.take() else {
+            return Err(BackendError::Unavailable {
+                message: "another signing operation is currently in progress for this session".to_owned(),
+            });
+        };
+        entry.last_used = now;
+        Ok(LocalSignerLease {
+            vault: Arc::clone(self),
+            scope: scope.clone(),
+            generation: entry.generation,
+            signer: Some(signer),
+            public_key: entry.public_key.clone(),
+        })
+    }
+
+    fn return_leased(&self, scope: &VaultScope, generation: u64, signer: LocalAuthoritySigner, now: Instant) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(entry) = guard.entries.get_mut(scope)
+            && entry.generation == generation
+        {
+            entry.signer = Some(signer);
+            entry.last_used = now;
+        }
+    }
+}
 
 /// Live administration backend driving a local Hopak hub.
 #[derive(Debug)]
@@ -51,7 +309,7 @@ pub struct HopakAdminBackend {
     paths: Paths,
     state_dir: PathBuf,
     signer_socket: Option<PathBuf>,
-    vault: AuthorityVault,
+    local_vault: Arc<LocalSignerVault>,
 }
 
 impl HopakAdminBackend {
@@ -61,7 +319,7 @@ impl HopakAdminBackend {
             paths,
             state_dir: PathBuf::from("/var/lib/hopak"),
             signer_socket: None,
-            vault: AuthorityVault::new(vault_idle),
+            local_vault: Arc::new(LocalSignerVault::new(vault_idle)),
         }
     }
 
@@ -90,35 +348,45 @@ impl HopakAdminBackend {
         &self.state_dir
     }
 
-    /// Returns the session-scoped authority key vault.
-    pub(crate) const fn vault(&self) -> &AuthorityVault {
-        &self.vault
+    /// Returns the session-scoped local authority signer vault.
+    pub(crate) const fn local_vault(&self) -> &Arc<LocalSignerVault> {
+        &self.local_vault
     }
 
-    /// Returns `true` if the local in-process [`AuthorityVault`] currently holds an unsealed key
-    /// for `scope` (always `false` when `hopak-signerd` is active).
+    /// Returns `true` if the local in-process vault currently holds an unsealed signer for `scope`
+    /// (always `false` when `hopak-signerd` is active).
     pub fn has_local_vault_key(&self, scope: &VaultScope) -> bool {
-        self.vault.status(scope, None, Instant::now()).unlocked
+        let empty = CustodyInfo {
+            mode: CustodyMode::None,
+            algorithm: None,
+        };
+        self.local_vault
+            .status(scope, None, empty, Instant::now())
+            .unlocked
     }
 
-    async fn authority_pub_fingerprint(&self) -> Option<String> {
+    async fn read_admin_meta(&self) -> (Option<String>, CustodyInfo) {
         let dir = self.paths.admin_dir.clone();
         tokio::task::spawn_blocking(move || {
-            AdminDir::new(&dir)
-                .public_key()
-                .ok()
-                .flatten()
-                .map(|k| k.key_id().to_string())
+            let admin = AdminDir::new(&dir);
+            let fp = admin.public_key().ok().flatten().map(|k| k.key_id().to_string());
+            let custody = admin.custody_info();
+            (fp, custody)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or((
+            None,
+            CustodyInfo {
+                mode: CustodyMode::None,
+                algorithm: None,
+            },
+        ))
     }
 
     /// Returns a [`SignerClient`] when configured explicitly via [`Self::with_signer_socket`] or
     /// when a live `signer.sock` is present in `<admin_dir>/signer.sock` (or the default production
     /// `/run/hopak-signer/signer.sock` for `/var/lib/hopak-admin`).
-    fn signer_client(&self) -> Option<SignerClient> {
+    pub(crate) fn signer_client(&self) -> Option<SignerClient> {
         if let Some(ref explicit) = self.signer_socket {
             return Some(SignerClient::new(explicit));
         }
@@ -150,17 +418,18 @@ impl HopakAdminBackend {
         mesh.map(|(mid, _)| mid)
     }
 
-    /// Borrows a short-lived zeroize-on-drop copy of `scope`'s unlocked authority key for one signing call.
-    fn borrow_authority_key(&self, scope: &VaultScope) -> Result<AuthoritySecretKey, BackendError> {
-        self.vault.with_key(scope, Instant::now(), |k| {
-            AuthoritySecretKey::from_bytes(k.expose_bytes())
-        })
-    }
-
     async fn open_session(&self, scope: &VaultScope, out: &mut Vec<u8>) -> Result<Session, BackendError> {
         if let Some(client) = self.signer_client() {
             let scope_str = Self::remote_scope_id(scope);
-            let (status, pub_opt) = client.status(&scope_str).await?;
+            let (mut status, mut pub_opt) = client.status(&scope_str).await?;
+            if !status.unlocked && !status.requires_secret {
+                let expected_mesh = self.current_mesh_id().await;
+                let empty = Passphrase::from_bytes(Vec::new());
+                let _ = client.unlock(&scope_str, &empty, expected_mesh).await?;
+                let refreshed = client.status(&scope_str).await?;
+                status = refreshed.0;
+                pub_opt = refreshed.1;
+            }
             if !status.unlocked {
                 return Err(BackendError::AuthorityLocked);
             }
@@ -180,8 +449,22 @@ impl HopakAdminBackend {
                 .await
                 .map_err(map_anyhow);
         }
-        let key = self.borrow_authority_key(scope)?;
-        Session::open_with_unsealed(&self.paths, key, out, Clock::system())
+        let lease = match self.local_vault.checkout(scope, Instant::now()) {
+            Ok(lease) => lease,
+            Err(BackendError::AuthorityLocked) => {
+                let (_, custody) = self.read_admin_meta().await;
+                if custody.mode == CustodyMode::TpmPcrOnly {
+                    let _ = self
+                        .authority_unlock(scope, Passphrase::from_bytes(Vec::new()))
+                        .await?;
+                    self.local_vault.checkout(scope, Instant::now())?
+                } else {
+                    return Err(BackendError::AuthorityLocked);
+                }
+            }
+            Err(other) => return Err(other),
+        };
+        Session::open_with_leased_signer(&self.paths, lease, out, Clock::system())
             .await
             .map_err(map_anyhow)
     }
@@ -189,16 +472,25 @@ impl HopakAdminBackend {
     pub(crate) async fn read_verified_base(
         &self,
     ) -> Result<(roster::Base, hopak_proto::NodeId), BackendError> {
-        let dir = self.paths.admin_dir.clone();
-        let pub_key = tokio::task::spawn_blocking(move || AdminDir::new(&dir).public_key())
-            .await
-            .map_err(|err| BackendError::Internal {
-                message: err.to_string(),
-            })?
-            .map_err(map_anyhow)?
-            .ok_or_else(|| BackendError::Unavailable {
-                message: "authority.pub is missing; unlock the authority key once first".to_owned(),
-            })?;
+        let signer_pk = if let Some(client) = self.signer_client() {
+            client.status("web:read-base").await.ok().and_then(|(_, pk)| pk)
+        } else {
+            None
+        };
+        let pub_key = if let Some(pk) = signer_pk {
+            pk
+        } else {
+            let dir = self.paths.admin_dir.clone();
+            tokio::task::spawn_blocking(move || AdminDir::new(&dir).public_key())
+                .await
+                .map_err(|err| BackendError::Internal {
+                    message: err.to_string(),
+                })?
+                .map_err(map_anyhow)?
+                .ok_or_else(|| BackendError::Unavailable {
+                    message: "authority.pub is missing; unlock the authority key once first".to_owned(),
+                })?
+        };
         let mut agent = hopakd::LocalClient::connect(&self.paths.agent_socket)
             .await
             .map_err(|err| BackendError::Unavailable {
@@ -340,8 +632,8 @@ impl AdminBackend for HopakAdminBackend {
             let (st, _pk) = client.status(&Self::remote_scope_id(scope)).await?;
             return Ok(st);
         }
-        let fp = self.authority_pub_fingerprint().await;
-        Ok(self.vault.status(scope, fp, Instant::now()))
+        let (fp, custody) = self.read_admin_meta().await;
+        Ok(self.local_vault.status(scope, fp, custody, Instant::now()))
     }
 
     async fn authority_unlock(
@@ -356,26 +648,31 @@ impl AdminBackend for HopakAdminBackend {
                 .await?;
             return Ok(st);
         }
+        let expected_mesh = self.current_mesh_id().await;
         let admin_dir = AdminDir::new(&self.paths.admin_dir);
-        let opened = tokio::task::spawn_blocking(move || {
-            let key = admin_dir.open_key(&passphrase)?;
-            let _kept = admin_dir.keep_public_key(&key.public_key());
-            Ok::<_, anyhow::Error>(key)
+        let pass_opt = (!passphrase.is_empty()).then_some(passphrase);
+        let (opened, custody) = tokio::task::spawn_blocking(move || {
+            let custody = admin_dir.custody_info();
+            let signer = admin_dir.open_signer(pass_opt.as_ref(), expected_mesh)?;
+            if admin_dir.public_key().ok().flatten().is_none() {
+                let _kept = admin_dir.keep_public_key(signer.public_key());
+            }
+            Ok::<_, anyhow::Error>((signer, custody))
         })
         .await
         .map_err(|err| BackendError::Internal {
             message: err.to_string(),
         })?
         .map_err(|_err| BackendError::InvalidPassphrase)?;
-        Ok(self.vault.unlock(scope, opened, Instant::now()))
+        Ok(self.local_vault.unlock(scope, opened, custody, Instant::now()))
     }
 
     async fn authority_lock(&self, scope: &VaultScope) -> Result<AuthorityStatus, BackendError> {
         if let Some(client) = self.signer_client() {
             return Ok(client.lock(&Self::remote_scope_id(scope)).await?);
         }
-        let fp = self.authority_pub_fingerprint().await;
-        Ok(self.vault.lock(scope, fp))
+        let (fp, custody) = self.read_admin_meta().await;
+        Ok(self.local_vault.lock(scope, fp, custody))
     }
 
     async fn defense_status(&self) -> Result<Value, BackendError> {
@@ -453,11 +750,7 @@ impl AdminBackend for HopakAdminBackend {
         req: DeviceAddRequest,
     ) -> Result<DeviceAddResult, BackendError> {
         let (dns, expires, exit) = parse_device_add_inputs(&req)?;
-        if exit.is_some() {
-            admin::exit_preflight(&self.paths, None)
-                .await
-                .map_err(map_anyhow)?;
-        }
+        let _ = &dns;
 
         let mut out = Vec::new();
         let mut session = self.open_session(scope, &mut out).await?;
@@ -466,56 +759,57 @@ impl AdminBackend for HopakAdminBackend {
             .fresh_enough(&sign, &mut SystemConsole::new(), &mut out)
             .map_err(map_anyhow)?;
 
-        let cli_args = SpokeAddArgs {
-            name: req.name.clone(),
-            pubkey: None,
-            expires,
-            lan_endpoint: req.lan_endpoint.clone(),
-            exit: req.exit,
-            dns,
-            gateway: req.gateway.clone(),
-            psk_commit: None,
-            sign,
-        };
+        let target = resolve_device_add_target(&session, &req, exit.is_some())?;
+        if target.is_local_gateway && exit.is_some() {
+            admin::exit_preflight(&self.paths, None)
+                .await
+                .map_err(map_anyhow)?;
+        }
 
-        let (spoke_endpoint, gw_key, gw_port, node, v4, v6, mtu, plan) =
-            resolve_device_add_target(&session, &req, &cli_args, exit.is_some())?;
         let private_key = admin::new_wg_key().map_err(map_anyhow)?;
         let psk = admin::new_psk().map_err(map_anyhow)?;
+        let pq_sig = self.configured_pq_sig().await;
+        let quic_identity = generate_spoke_quic_identity(private_key.public_key(), pq_sig)?;
+        if !target.is_local_gateway && quic_identity.is_none() {
+            return Err(BackendError::Unavailable {
+                message: "remote entry-point provisioning requires PQC QUIC (backend-quinn) support"
+                    .to_owned(),
+            });
+        }
         let not_after = roster::not_after(expires, session.clock.now()).map_err(map_anyhow)?;
         let lan = req
             .lan_endpoint
             .as_deref()
-            .map(|text| admin::endpoint_with_default(text, gw_port))
+            .map(|text| admin::endpoint_with_default(text, target.gw_port))
             .transpose()
             .map_err(map_anyhow)?;
 
         let mut message = session.base.message().map_err(map_anyhow)?;
-        let commit = psk.commit(session.mesh, node);
         roster::add_spoke(
             &mut message,
-            node,
+            target.node,
             &req.name,
             private_key.public_key(),
-            session.me,
-            commit,
+            target.gateway_id,
+            psk.commit(session.mesh, target.node),
             not_after,
         );
-        if !req.tags.is_empty()
-            && let Some(sp) = message.spokes.iter_mut().find(|s| s.name == req.name)
-        {
-            sp.tags = req.tags;
-        }
-        if exit.is_some() {
-            roster::set_spoke_exit(&mut message, &req.name, true).map_err(map_anyhow)?;
-        }
+        apply_spoke_metadata(
+            &mut message,
+            &req.name,
+            req.tags,
+            quic_identity.as_ref().map(|q| q.commit),
+            exit.is_some(),
+        )?;
         let (new_roster, signed) = session
             .sign_and_hand(message, &mut out)
             .await
             .map_err(map_anyhow)?;
-        admin::hand_psk(&mut session.agent, node, &psk)
-            .await
-            .map_err(map_anyhow)?;
+        if target.is_local_gateway {
+            admin::hand_psk(&mut session.agent, target.node, &psk)
+                .await
+                .map_err(map_anyhow)?;
+        }
         session
             .finish(&self.paths, &signed, new_roster.serial(), &mut out)
             .await
@@ -524,17 +818,29 @@ impl AdminBackend for HopakAdminBackend {
         let (config_str, qr_svg, lan_config, lan_qr_svg) = render_spoke_configs(
             &StockConfig {
                 private_key: Some(&private_key),
-                v4,
-                v6,
-                mtu,
-                gateway_key: gw_key,
-                psk: &psk,
-                endpoint: &spoke_endpoint,
-                plan,
+                v4: target.v4,
+                v6: target.v6,
+                mtu: target.mtu,
+                gateway_key: target.gw_key,
+                psk: target.is_local_gateway.then_some(&psk),
+                quic_seed: quic_identity.as_ref().map(|q| &*q.seed),
+                gateway_spki: target.gw_quic_spki,
+                endpoint: &target.spoke_endpoint,
+                plan: target.plan,
                 exit: exit.as_ref(),
             },
             lan.as_ref(),
         )?;
+
+        let mut details = split_lines(&out);
+        if !target.is_local_gateway {
+            details.push(format!(
+                "entry point: {} (node {}) admits this device from roster #{} via its box-signed X.509 ML-DSA certificate",
+                target.gateway_name,
+                target.gateway_id,
+                new_roster.serial().get(),
+            ));
+        }
 
         Ok(DeviceAddResult {
             name: req.name,
@@ -543,7 +849,9 @@ impl AdminBackend for HopakAdminBackend {
             qr_svg,
             lan_config,
             lan_qr_svg,
-            details: split_lines(&out),
+            details,
+            gateway: Some(target.gateway_name),
+            x509_authenticated: quic_identity.is_some(),
         })
     }
 
@@ -1211,21 +1519,73 @@ fn parse_device_add_inputs(
     Ok((dns, expires, exit))
 }
 
-type DeviceAddTarget = (
-    hopak_proto::Endpoint,
-    hopak_proto::WgPublicKey,
-    u16,
-    hopak_proto::NodeId,
-    Ipv4Addr,
-    std::net::Ipv6Addr,
-    u16,
-    hopak_proto::AddressPlan,
-);
+struct DeviceAddTarget {
+    gateway_id: NodeId,
+    gateway_name: String,
+    is_local_gateway: bool,
+    spoke_endpoint: hopak_proto::Endpoint,
+    gw_key: WgPublicKey,
+    gw_port: u16,
+    gw_quic_spki: Option<QuicSpkiCommit>,
+    node: NodeId,
+    v4: Ipv4Addr,
+    v6: std::net::Ipv6Addr,
+    mtu: u16,
+    plan: AddressPlan,
+}
+
+fn apply_spoke_metadata(
+    message: &mut hopak_proto::wire::Roster,
+    name: &str,
+    tags: Vec<String>,
+    quic_commit: Option<QuicSpkiCommit>,
+    exit: bool,
+) -> Result<(), BackendError> {
+    if let Some(sp) = message.spokes.iter_mut().find(|s| s.name == name) {
+        if !tags.is_empty() {
+            sp.tags = tags;
+        }
+        if let Some(commit) = quic_commit {
+            sp.quic_spki_commit = commit.as_bytes().to_vec();
+        }
+    }
+    if exit {
+        roster::set_spoke_exit(message, name, true).map_err(map_anyhow)?;
+    }
+    Ok(())
+}
+
+fn lookup_target_gateway_member<'a>(
+    base: &'a hopak_proto::Roster,
+    me: NodeId,
+    requested_gateway: Option<&str>,
+) -> Result<&'a hopak_proto::Member, BackendError> {
+    let Some(named) = requested_gateway else {
+        return base.member(me).ok_or_else(|| BackendError::Unavailable {
+            message: "this hub is not listed as a member in the current roster".to_owned(),
+        });
+    };
+    if let Some(member) = base.member_by_name(named) {
+        return Ok(member);
+    }
+    if base.spoke_by_name(named).is_some() {
+        return Err(BackendError::InvalidRequest {
+            message: format!("{named:?} is a device, not a server: pick a mesh server with the gateway role"),
+        });
+    }
+    if base.invite_by_name(named).is_some() {
+        return Err(BackendError::InvalidRequest {
+            message: format!("{named:?} is a pending invite, not an active server yet: confirm it first"),
+        });
+    }
+    Err(BackendError::InvalidRequest {
+        message: format!("no mesh server named {named:?} exists in the current roster"),
+    })
+}
 
 fn resolve_device_add_target(
     session: &Session,
     req: &DeviceAddRequest,
-    cli_args: &SpokeAddArgs,
     wants_exit: bool,
 ) -> Result<DeviceAddTarget, BackendError> {
     let base = session.base.roster();
@@ -1235,38 +1595,128 @@ fn resolve_device_add_target(
             message: format!("device or member name {:?} is already taken", req.name),
         });
     }
-    let (_gw_name, spoke_endpoint) = admin::this_gateway(base, me, cli_args).map_err(map_anyhow)?;
+    let requested_gateway = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let target_member = lookup_target_gateway_member(base, me, requested_gateway)?;
+    let gateway_id = target_member.node_id();
+    let gateway_name = target_member.name().to_string();
+    let is_local_gateway = gateway_id == me;
+
+    if !target_member.roles().contains(Roles::GATEWAY) {
+        return Err(BackendError::InvalidRequest {
+            message: format!(
+                "{gateway_name:?} does not have the `gateway` role; enable `gateway` on {gateway_name:?} \
+                 under Hub & Connections first"
+            ),
+        });
+    }
+    let spoke_endpoint =
+        target_member
+            .spoke_endpoint()
+            .cloned()
+            .ok_or_else(|| BackendError::InvalidRequest {
+                message: format!(
+                    "entry point {gateway_name:?} has no device endpoint configured; set its device endpoint \
+                 under Hub & Connections first"
+                ),
+            })?;
     if wants_exit {
-        admin::gateway_knows_the_exit(&session.base, me).map_err(map_anyhow)?;
+        admin::gateway_knows_the_exit(&session.base, gateway_id).map_err(map_anyhow)?;
     }
     let record = session
         .base
         .state()
-        .record(me)
+        .record(gateway_id)
         .ok_or_else(|| BackendError::Unavailable {
-            message: "gateway has not published a node record yet".to_owned(),
+            message: format!(
+                "entry point {gateway_name:?} has not published a node record yet; ensure hopakd is running \
+                 on {gateway_name:?}"
+            ),
         })?;
     let gw = record
         .object()
         .gateway()
         .ok_or_else(|| BackendError::Unavailable {
-            message: "gateway record has no gateway key".to_owned(),
+            message: format!("entry point {gateway_name:?}'s node record has no gateway key"),
         })?;
+    let gw_quic_spki = record.object().gw_quic_spki_commit();
+    if !is_local_gateway && gw_quic_spki.is_none() {
+        return Err(BackendError::Unavailable {
+            message: format!(
+                "entry point {gateway_name:?} has not published its post-quantum X.509 gateway SPKI \
+                 commitment yet; upgrade/restart hopakd on {gateway_name:?} with PQC QUIC enabled"
+            ),
+        });
+    }
     let node = roster::next_node_id(base).map_err(map_anyhow)?;
     let plan = base.address_plan();
     let (v4, v6) = plan.app(node).map_err(|err| BackendError::Internal {
         message: err.to_string(),
     })?;
-    Ok((
+    Ok(DeviceAddTarget {
+        gateway_id,
+        gateway_name,
+        is_local_gateway,
         spoke_endpoint,
-        gw.key(),
-        gw.port(),
+        gw_key: gw.key(),
+        gw_port: gw.port(),
+        gw_quic_spki,
         node,
         v4,
         v6,
-        base.params().mtu(),
+        mtu: base.params().mtu(),
         plan,
-    ))
+    })
+}
+
+struct SpokeQuicIdentity {
+    seed: Zeroizing<[u8; 32]>,
+    commit: QuicSpkiCommit,
+}
+
+impl HopakAdminBackend {
+    async fn configured_pq_sig(&self) -> hopak_core::PqSig {
+        let state_dir = self.state_dir().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            hopakd::TunnelSettings::resolve(
+                &hopakd::StateDir::new(&state_dir),
+                &hopakd::TunnelOverrides::default(),
+            )
+            .map(|ts| ts.pq_sig)
+            .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    }
+}
+
+#[cfg(feature = "backend-quinn")]
+fn generate_spoke_quic_identity(
+    wg_pub: WgPublicKey,
+    pq_sig: hopak_core::PqSig,
+) -> Result<Option<SpokeQuicIdentity>, BackendError> {
+    let mut seed_bytes = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(seed_bytes.as_mut_slice()).map_err(|err| BackendError::Internal {
+        message: format!("failed to draw OS entropy for spoke QUIC identity: {err}"),
+    })?;
+    let quic_seed = hopak_quinn::QuicIdentitySeed::from_bytes(&seed_bytes);
+    let spki = hopak_quinn::derive_participant_spki_from_seed(&quic_seed, wg_pub, pq_sig).map_err(|err| {
+        BackendError::Internal {
+            message: format!("failed to derive spoke ML-DSA X.509 SPKI: {err}"),
+        }
+    })?;
+    let commit = QuicSpkiCommit::from(hopak_quinn::QuicSpkiCommit::compute(&spki));
+    Ok(Some(SpokeQuicIdentity {
+        seed: seed_bytes,
+        commit,
+    }))
+}
+
+#[cfg(not(feature = "backend-quinn"))]
+fn generate_spoke_quic_identity(
+    _wg_pub: WgPublicKey,
+    _pq_sig: hopak_core::PqSig,
+) -> Result<Option<SpokeQuicIdentity>, BackendError> {
+    Ok(None)
 }
 
 struct TempDirGuard(std::path::PathBuf);
@@ -1300,6 +1750,8 @@ fn render_spoke_configs(
             mtu: primary.mtu,
             gateway_key: primary.gateway_key,
             psk: primary.psk,
+            quic_seed: primary.quic_seed,
+            gateway_spki: primary.gateway_spki,
             endpoint: lan_ep,
             plan: primary.plan,
             exit: primary.exit,
@@ -1347,6 +1799,26 @@ pub(crate) fn map_anyhow(err: anyhow::Error) -> BackendError {
 
 fn split_role_list(val: Option<&Value>) -> Vec<Value> {
     match val {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .flat_map(|s| s.split([',', '+']))
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && *part != "-" && *part != "none")
+            .map(|part| Value::String(part.to_owned()))
+            .collect(),
+        Some(Value::String(s)) => s
+            .split([',', '+'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && *part != "-" && *part != "none")
+            .map(|part| Value::String(part.to_owned()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn split_csv_list(val: Option<&Value>) -> Vec<Value> {
+    match val {
         Some(Value::Array(items)) => items.clone(),
         Some(Value::String(s)) => s
             .split(',')
@@ -1384,9 +1856,50 @@ pub(crate) fn app_ips_for(
     (Some(v4.to_string()), Some(v6.to_string()))
 }
 
+fn live_device_peers(doc: &Value, device_name: &str) -> Vec<Value> {
+    doc.get("devices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|dev| dev.get("device").and_then(Value::as_str) == Some(device_name))
+        .flat_map(|dev| dev.get("peers").and_then(Value::as_array).into_iter().flatten())
+        .cloned()
+        .collect()
+}
+
+fn netmap_allowed_ips(doc: &Value, device_name: &str, key: &str) -> Vec<Value> {
+    doc.pointer("/netmap/peers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|peer| {
+            peer.get("device").and_then(Value::as_str) == Some(device_name)
+                && peer.get("key").and_then(Value::as_str) == Some(key)
+        })
+        .flat_map(|peer| {
+            peer.get("allowed_ips")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .cloned()
+        .collect()
+}
+
 fn enrich_node_and_spokes(doc: &mut Value, plan: Option<&AddressPlan>, mesh4: Option<String>) {
     let hub_id = doc.pointer("/node/node_id").and_then(Value::as_u64);
     let (hub_v4, hub_v6) = app_ips_for(plan, hub_id);
+    let live_gw = live_device_peers(doc, "hpk-gw0");
+    let spoke_allowed: Vec<(String, Vec<Value>)> = doc
+        .get("spokes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|spoke| {
+            let key = spoke.get("key").and_then(Value::as_str)?;
+            Some((key.to_owned(), netmap_allowed_ips(doc, "hpk-gw0", key)))
+        })
+        .collect();
     if let Some(node_obj) = doc.get_mut("node").and_then(Value::as_object_mut) {
         let roles = split_role_list(node_obj.get("roles"));
         node_obj.insert("roles".to_owned(), Value::Array(roles));
@@ -1410,6 +1923,18 @@ fn enrich_node_and_spokes(doc: &mut Value, plan: Option<&AddressPlan>, mesh4: Op
         for spoke in spokes {
             let sid = spoke.get("node_id").and_then(Value::as_u64);
             let (sv4, sv6) = app_ips_for(plan, sid);
+            let key = spoke.get("key").and_then(Value::as_str).map(str::to_owned);
+            let live = key.as_deref().and_then(|k| {
+                live_gw
+                    .iter()
+                    .find(|lp| lp.get("key").and_then(Value::as_str) == Some(k))
+            });
+            let allowed = key.as_deref().and_then(|k| {
+                spoke_allowed
+                    .iter()
+                    .find(|(sk, _)| sk == k)
+                    .map(|(_, ips)| ips.clone())
+            });
             if let Some(obj) = spoke.as_object_mut() {
                 if !obj.contains_key("app4")
                     && let Some(v4) = sv4
@@ -1421,9 +1946,87 @@ fn enrich_node_and_spokes(doc: &mut Value, plan: Option<&AddressPlan>, mesh4: Op
                 {
                     obj.insert("app6".to_owned(), Value::String(v6));
                 }
+                if let Some(lp) = live {
+                    for field in ["endpoint", "handshake_age_s", "rx_bytes", "tx_bytes"] {
+                        if !obj.contains_key(field)
+                            && let Some(val) = lp.get(field)
+                            && !val.is_null()
+                        {
+                            obj.insert(field.to_owned(), val.clone());
+                        }
+                    }
+                }
+                if !obj.contains_key("allowed_ips")
+                    && let Some(ips) = allowed
+                    && !ips.is_empty()
+                {
+                    obj.insert("allowed_ips".to_owned(), Value::Array(ips));
+                }
             }
         }
     }
+}
+
+fn first_non_null(live: Option<&Value>, peer: &Value, field: &str) -> Value {
+    live.and_then(|lp| lp.get(field))
+        .filter(|v| !v.is_null())
+        .or_else(|| peer.get(field))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn build_web_member_entry(
+    peer: &Value,
+    plan: Option<&AddressPlan>,
+    live_hpk0: &[Value],
+    gossip_peers: &[Value],
+) -> Value {
+    let pid = peer.get("node_id").and_then(Value::as_u64);
+    let (pv4, pv6) = app_ips_for(plan, pid);
+    let key = peer.get("key").and_then(Value::as_str);
+    let live = key.and_then(|k| {
+        live_hpk0
+            .iter()
+            .find(|lp| lp.get("key").and_then(Value::as_str) == Some(k))
+    });
+    let sync = pid.and_then(|id| {
+        gossip_peers
+            .iter()
+            .find(|gp| gp.get("node_id").and_then(Value::as_u64) == Some(id))
+    });
+    let endpoint = live
+        .and_then(|lp| lp.get("endpoint"))
+        .filter(|v| !v.is_null())
+        .or_else(|| peer.get("first_endpoint"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let live_field = |name: &str| live.and_then(|lp| lp.get(name)).cloned().unwrap_or(Value::Null);
+    let allowed_ips = peer
+        .get("allowed_ips")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    serde_json::json!({
+        "name": peer.get("name").cloned().unwrap_or(Value::Null),
+        "node_id": peer.get("node_id").cloned().unwrap_or(Value::Null),
+        "key": peer.get("key").cloned().unwrap_or(Value::Null),
+        "app4": pv4,
+        "app6": pv6,
+        "allowed_ips": allowed_ips,
+        "endpoint": endpoint,
+        "path": first_non_null(live, peer, "path"),
+        "path_detail": first_non_null(live, peer, "path_detail"),
+        "relay": first_non_null(live, peer, "relay"),
+        "handshake_age_s": live_field("handshake_age_s"),
+        "rx_bytes": live_field("rx_bytes"),
+        "tx_bytes": live_field("tx_bytes"),
+        "gossip_live": sync.and_then(|s| s.get("live")).cloned().unwrap_or(Value::Null),
+        "head_serial": sync.and_then(|s| s.get("serial")).cloned().unwrap_or(Value::Null),
+        "roles": split_role_list(peer.get("roles")),
+        "tags": split_csv_list(peer.get("tags")),
+        "static_endpoints": split_csv_list(peer.get("static_endpoints")),
+        "spoke_endpoint": peer.get("spoke_endpoint").cloned().unwrap_or(Value::Null),
+        "allowed_exits": split_csv_list(peer.get("allowed_exits")),
+    })
 }
 
 /// Enriches `hopakd`'s raw status JSON with normalized `roles` arrays, derived `AddressPlan`
@@ -1439,58 +2042,23 @@ fn enrich_status_for_web(doc: &mut Value) {
 
     let mut members = Vec::new();
     let mut invites = Vec::new();
-    let live_hpk0: Vec<Value> = doc
-        .get("devices")
+    let live_hpk0 = live_device_peers(doc, "hpk0");
+    let gossip_peers: Vec<Value> = doc
+        .pointer("/gossip/peers")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|dev| dev.get("device").and_then(Value::as_str) == Some("hpk0"))
-        .flat_map(|dev| dev.get("peers").and_then(Value::as_array).into_iter().flatten())
         .cloned()
-        .collect();
+        .unwrap_or_default();
 
     if let Some(netmap_peers) = doc.pointer("/netmap/peers").and_then(Value::as_array) {
         for peer in netmap_peers {
             let kind = peer.get("kind").and_then(Value::as_str);
             if kind == Some("member") {
-                let pid = peer.get("node_id").and_then(Value::as_u64);
-                let (pv4, pv6) = app_ips_for(plan.as_ref(), pid);
-                let key = peer.get("key").and_then(Value::as_str);
-                let live = key.and_then(|k| {
-                    live_hpk0
-                        .iter()
-                        .find(|lp| lp.get("key").and_then(Value::as_str) == Some(k))
-                });
-                let endpoint = live
-                    .and_then(|lp| lp.get("endpoint"))
-                    .filter(|v| !v.is_null())
-                    .or_else(|| peer.get("first_endpoint"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let hs_age = live
-                    .and_then(|lp| lp.get("handshake_age_s"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let rx = live
-                    .and_then(|lp| lp.get("rx_bytes"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let tx = live
-                    .and_then(|lp| lp.get("tx_bytes"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                members.push(serde_json::json!({
-                    "name": peer.get("name").cloned().unwrap_or(Value::Null),
-                    "node_id": peer.get("node_id").cloned().unwrap_or(Value::Null),
-                    "app4": pv4,
-                    "app6": pv6,
-                    "endpoint": endpoint,
-                    "handshake_age_s": hs_age,
-                    "rx_bytes": rx,
-                    "tx_bytes": tx,
-                    "roles": split_role_list(peer.get("roles")),
-                    "tags": split_role_list(peer.get("tags")),
-                }));
+                members.push(build_web_member_entry(
+                    peer,
+                    plan.as_ref(),
+                    &live_hpk0,
+                    &gossip_peers,
+                ));
             } else if kind == Some("invite") {
                 invites.push(serde_json::json!({
                     "name": peer.get("name").cloned().unwrap_or(Value::Null),
@@ -1514,15 +2082,14 @@ fn enrich_status_for_web(doc: &mut Value) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn enrich_status_populates_mesh_ips_roles_peers_and_invites() {
+    fn sample_status_doc() -> Value {
         let mesh_id = MeshId::from_bytes([0x42_u8; 32]);
-        let mut doc = serde_json::json!({
+        serde_json::json!({
             "node": {
                 "initialised": true,
                 "name": "hub",
                 "node_id": 1,
-                "roles": "coordinator, gateway",
+                "roles": "coordinator+relay+gateway",
                 "mesh_id": hex(mesh_id.as_bytes()),
             },
             "roster": { "serial": 3, "mesh4": "100.80.7.0/24" },
@@ -1535,7 +2102,16 @@ mod tests {
                         "name": "box2",
                         "key": "k-box2",
                         "roles": "relay, witness",
+                        "allowed_ips": ["100.80.7.2/32"],
                         "first_endpoint": "198.51.100.7:51821",
+                    },
+                    {
+                        "device": "hpk-gw0",
+                        "kind": "spoke",
+                        "node_id": 4,
+                        "name": "my-phone",
+                        "key": "k-phone",
+                        "allowed_ips": ["100.80.7.4/32"],
                     },
                     {
                         "device": "hpk0",
@@ -1546,23 +2122,44 @@ mod tests {
                     }
                 ]
             },
-            "devices": [{
-                "device": "hpk0",
-                "peers": [{
-                    "key": "k-box2",
-                    "endpoint": "203.0.113.9:51821",
-                    "handshake_age_s": 12,
-                    "rx_bytes": 4096,
-                    "tx_bytes": 8192,
-                }]
-            }],
+            "gossip": { "peers": [{ "node_id": 2, "live": true, "serial": 3 }] },
+            "devices": [
+                {
+                    "device": "hpk0",
+                    "peers": [{
+                        "key": "k-box2",
+                        "endpoint": "203.0.113.9:51821",
+                        "path": "direct",
+                        "handshake_age_s": 12,
+                        "rx_bytes": 4096,
+                        "tx_bytes": 8192,
+                    }]
+                },
+                {
+                    "device": "hpk-gw0",
+                    "peers": [{
+                        "key": "k-phone",
+                        "endpoint": "198.51.100.44:41000",
+                        "handshake_age_s": 25,
+                        "rx_bytes": 1024,
+                        "tx_bytes": 2048,
+                    }]
+                }
+            ],
             "spokes": [{
                 "node_id": 4,
                 "name": "my-phone",
+                "gateway": 1,
+                "key": "k-phone",
                 "standing": "active",
                 "exit": false,
             }]
-        });
+        })
+    }
+
+    #[test]
+    fn enrich_status_populates_mesh_ips_roles_peers_and_invites() {
+        let mut doc = sample_status_doc();
 
         enrich_status_for_web(&mut doc);
 
@@ -1570,12 +2167,28 @@ mod tests {
         assert_eq!(doc["node"]["mesh4"], "100.80.7.0/24");
         assert_eq!(
             doc["node"]["roles"],
-            serde_json::json!(["coordinator", "gateway"])
+            serde_json::json!(["coordinator", "relay", "gateway"])
         );
         assert_eq!(doc["spokes"][0]["app4"], "100.80.7.4");
+        assert_eq!(doc["spokes"][0]["endpoint"], "198.51.100.44:41000");
+        assert_eq!(doc["spokes"][0]["handshake_age_s"], 25);
+        assert_eq!(doc["spokes"][0]["rx_bytes"], 1024);
+        assert_eq!(doc["spokes"][0]["tx_bytes"], 2048);
+        assert_eq!(
+            doc["spokes"][0]["allowed_ips"],
+            serde_json::json!(["100.80.7.4/32"])
+        );
         assert_eq!(doc["peers"][0]["name"], "box2");
+        assert_eq!(doc["peers"][0]["key"], "k-box2");
         assert_eq!(doc["peers"][0]["app4"], "100.80.7.2");
         assert_eq!(doc["peers"][0]["endpoint"], "203.0.113.9:51821");
+        assert_eq!(doc["peers"][0]["path"], "direct");
+        assert_eq!(doc["peers"][0]["gossip_live"], true);
+        assert_eq!(doc["peers"][0]["head_serial"], 3);
+        assert_eq!(
+            doc["peers"][0]["allowed_ips"],
+            serde_json::json!(["100.80.7.2/32"])
+        );
         assert_eq!(doc["peers"][0]["roles"], serde_json::json!(["relay", "witness"]));
         assert_eq!(doc["invites"][0]["name"], "laptop-linux");
     }

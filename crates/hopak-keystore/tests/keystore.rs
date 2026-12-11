@@ -9,7 +9,7 @@
 
 use hopak_keystore::{
     AuthoritySigner, DEFAULT_PCR_SLOTS, KeystoreError, MockTpmBackend, RecoveryShare,
-    SoftwareAuthoritySigner, TpmAuthorityBundle, TpmHybridAuthoritySigner, TpmProvisionEntropy,
+    SoftwareAuthoritySigner, TpmAuthMode, TpmAuthorityBundle, TpmHybridAuthoritySigner, TpmProvisionEntropy,
     combine_shares, required_split_entropy_len, split_secret,
 };
 use hopak_proto::signed::encode_payload;
@@ -91,6 +91,7 @@ fn make_hpk2_join_token(
                 class: 2,
                 endpoint: "home.example.net:51821".into(),
             }],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: 1,
@@ -261,13 +262,15 @@ fn tpm_hybrid_signer_enforces_pcr_policy_pin_auth_and_da_lockout() -> TestResult
     };
     let (mut signer, bundle) = TpmHybridAuthoritySigner::provision(
         mock_tpm,
-        pin,
+        Some(pin),
         Some(mesh),
         DEFAULT_PCR_SLOTS,
         SealParams::RFC9106_SECOND,
         &entropy,
     )?;
     assert_eq!(signer.public_key().alg(), SigAlg::HybridP256MlDsa87);
+    assert_eq!(bundle.auth_mode, TpmAuthMode::PcrAndPin);
+    assert!(bundle.requires_pin());
 
     // Bundle round-trips cleanly through binary encoding.
     let encoded_bundle = bundle.encode()?;
@@ -301,7 +304,8 @@ fn tpm_hybrid_signer_enforces_pcr_policy_pin_auth_and_da_lockout() -> TestResult
     for attempt in 1..=4 {
         let err = hopak_keystore::TpmBackend::unseal_kek(
             &mut rebooted_tpm,
-            &wrong_pin,
+            TpmAuthMode::PcrAndPin,
+            Some(&wrong_pin),
             decoded_bundle.pcr_slots,
             &decoded_bundle.kek_public_blob,
             &decoded_bundle.kek_private_blob,
@@ -310,7 +314,8 @@ fn tpm_hybrid_signer_enforces_pcr_policy_pin_auth_and_da_lockout() -> TestResult
     }
     let fifth = hopak_keystore::TpmBackend::unseal_kek(
         &mut rebooted_tpm,
-        &wrong_pin,
+        TpmAuthMode::PcrAndPin,
+        Some(&wrong_pin),
         decoded_bundle.pcr_slots,
         &decoded_bundle.kek_public_blob,
         &decoded_bundle.kek_private_blob,
@@ -326,16 +331,78 @@ fn tpm_hybrid_signer_enforces_pcr_policy_pin_auth_and_da_lockout() -> TestResult
     // Even the valid PIN is rejected while dictionary-attack lockout is active!
     let valid_pin = Passphrase::from("tpm-pin-739182".to_owned());
     assert!(matches!(
-        TpmHybridAuthoritySigner::unlock(rebooted_tpm, valid_pin, Some(mesh), &decoded_bundle),
+        TpmHybridAuthoritySigner::unlock(rebooted_tpm, Some(valid_pin), Some(mesh), &decoded_bundle),
         Err(KeystoreError::TpmLockedOut { .. })
+    ));
+
+    // Clean TPM + empty/missing PIN is rejected for a PcrAndPin bundle.
+    assert!(matches!(
+        TpmHybridAuthoritySigner::unlock(make_clean_tpm()?, None, Some(mesh), &decoded_bundle),
+        Err(KeystoreError::TpmAuthFailed)
     ));
 
     // Clean TPM + valid PIN unlocks and signs CRL cleanly.
     let valid_pin_2 = Passphrase::from("tpm-pin-739182".to_owned());
     let mut unlocked =
-        TpmHybridAuthoritySigner::unlock(make_clean_tpm()?, valid_pin_2, Some(mesh), &decoded_bundle)?;
+        TpmHybridAuthoritySigner::unlock(make_clean_tpm()?, Some(valid_pin_2), Some(mesh), &decoded_bundle)?;
     let signed_crl = unlocked.sign_crl(&sample_crl(mesh, 1))?;
     assert!(matches!(state.apply_crl(signed_crl)?, Applied::Changed(_)));
+    Ok(())
+}
+
+#[test]
+fn tpm_hybrid_signer_supports_pinless_pcr_only_unlock_and_refuses_pcr_tamper() -> TestResult {
+    let mesh = MeshId::from_bytes([0x79; 32]);
+    let make_tpm = || -> Result<MockTpmBackend, KeystoreError> {
+        let mut tpm = MockTpmBackend::new([0x99; 32]);
+        tpm.extend_pcr(0, b"uefi-firmware-v2")?;
+        tpm.extend_pcr(2, b"option-rom-clean")?;
+        tpm.extend_pcr(7, b"secure-boot-enabled")?;
+        Ok(tpm)
+    };
+    let entropy = TpmProvisionEntropy {
+        kek: [0xB1; 32],
+        mldsa87_seed: [0xB2; 32],
+        seal_salt: [0xB3; SALT_LEN],
+        seal_nonce: [0xB4; NONCE_LEN],
+    };
+
+    let (mut signer, bundle) = TpmHybridAuthoritySigner::provision(
+        make_tpm()?,
+        None,
+        Some(mesh),
+        DEFAULT_PCR_SLOTS,
+        SealParams::RFC9106_SECOND,
+        &entropy,
+    )?;
+    assert_eq!(signer.public_key().alg(), SigAlg::HybridP256MlDsa87);
+    assert_eq!(bundle.auth_mode, TpmAuthMode::PcrOnly);
+    assert!(!bundle.requires_pin());
+
+    // Encodes and decodes preserving `PcrOnly`.
+    let decoded = TpmAuthorityBundle::decode(&bundle.encode()?)?;
+    assert_eq!(decoded.auth_mode, TpmAuthMode::PcrOnly);
+    assert_eq!(decoded, bundle);
+
+    // Signs and verifies under `hpk2.` join token without any PIN.
+    let roster = sample_roster(mesh, 1, std::slice::from_ref(signer.public_key()));
+    let signed_roster = signer.sign_roster(&roster)?;
+    let join_token = make_hpk2_join_token(mesh, &roster, signer.public_key())?;
+    let mut state = TrustState::new(mesh, Anchor::from_token(&join_token));
+    assert!(matches!(state.apply_roster(signed_roster)?, Applied::Changed(_)));
+
+    // Unlocks cleanly on a fresh TPM session with `None` PIN.
+    let mut unlocked = TpmHybridAuthoritySigner::unlock(make_tpm()?, None, Some(mesh), &decoded)?;
+    let signed_crl = unlocked.sign_crl(&sample_crl(mesh, 1))?;
+    assert!(matches!(state.apply_crl(signed_crl)?, Applied::Changed(_)));
+
+    // Tampered PCR 7 refuses unlock AND signing even in PIN-less mode!
+    let mut tampered = make_tpm()?;
+    tampered.extend_pcr(7, b"evil-bootloader")?;
+    assert!(matches!(
+        TpmHybridAuthoritySigner::unlock(tampered, None, Some(mesh), &decoded),
+        Err(KeystoreError::TpmPcrMismatch)
+    ));
     Ok(())
 }
 

@@ -30,8 +30,42 @@ pub const MAX_TPM_BUNDLE_LEN: usize = 32_768;
 pub const MAX_TPM_BLOB_LEN: usize = 4_096;
 
 const BUNDLE_MAGIC: [u8; 8] = *b"hpktpm01";
-const BUNDLE_VERSION: u8 = 1;
+const BUNDLE_VERSION_V1: u8 = 1;
+const BUNDLE_VERSION_V2: u8 = 2;
 const MOCK_NONCE: [u8; 12] = *b"hpkmocktpm01";
+
+/// Authorization policy mode bound into a TPM 2.0 authority bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TpmAuthMode {
+    /// PIN-less unattended unlock authorized strictly by TPM 2.0 SRK + PCR `[0, 2, 7]` policy.
+    PcrOnly,
+    /// Two-factor unlock authorized by TPM 2.0 SRK + PCR `[0, 2, 7]` policy AND a TPM-throttled
+    /// owner PIN (`>= 8` bytes).
+    PcrAndPin,
+}
+
+impl TpmAuthMode {
+    const fn code(self) -> u8 {
+        match self {
+            Self::PcrOnly => 0,
+            Self::PcrAndPin => 1,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::PcrOnly),
+            1 => Some(Self::PcrAndPin),
+            _ => None,
+        }
+    }
+
+    /// Whether unlocking or signing with this bundle requires an interactive owner PIN.
+    #[inline]
+    pub const fn requires_pin(self) -> bool {
+        matches!(self, Self::PcrAndPin)
+    }
+}
 
 /// Caller-supplied random material for provisioning a new [`TpmHybridAuthoritySigner`].
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -69,29 +103,34 @@ pub struct ProvisionedTpmObjects {
 
 /// Port abstracting a hardware TPM 2.0 (`TssTpmBackend`) or deterministic test TPM (`MockTpmBackend`).
 pub trait TpmBackend {
-    /// Generates a non-exportable NIST P-256 signing key and seals `kek` under `pcr_slots` + `pin`.
+    /// Generates a non-exportable NIST P-256 signing key and seals `kek` under `pcr_slots` (and `pin`
+    /// when `auth_mode == TpmAuthMode::PcrAndPin`).
     fn provision_p256_and_kek(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         kek: &[u8; 32],
         pcr_slots: [u8; 3],
     ) -> Result<ProvisionedTpmObjects, KeystoreError>;
 
-    /// Authorizes the P-256 signing key under `pcr_slots` + `pin` and signs `SHA-256(message)`, returning
-    /// raw 64-byte `(r || s)` coordinates.
+    /// Authorizes the P-256 signing key under `pcr_slots` (and `pin` when `PcrAndPin`) and signs
+    /// `SHA-256(message)`, returning raw 64-byte `(r || s)` coordinates.
     fn sign_p256_sha256(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         pcr_slots: [u8; 3],
         p256_public_blob: &[u8],
         p256_private_blob: &[u8],
         message: &[u8],
     ) -> Result<[u8; 64], KeystoreError>;
 
-    /// Authorizes the `KEYEDHASH` object under `pcr_slots` + `pin` and unseals the 32-byte KEK.
+    /// Authorizes the `KEYEDHASH` object under `pcr_slots` (and `pin` when `PcrAndPin`) and unseals
+    /// the 32-byte KEK.
     fn unseal_kek(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         pcr_slots: [u8; 3],
         kek_public_blob: &[u8],
         kek_private_blob: &[u8],
@@ -102,6 +141,8 @@ pub trait TpmBackend {
 /// `ML-DSA-87` seed (`DESIGN.md` row 171).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TpmAuthorityBundle {
+    /// Authorization mode (`PcrOnly` for PIN-less PCR unlock or `PcrAndPin` for 2FA PIN + PCR).
+    pub auth_mode: TpmAuthMode,
     /// Optional mesh bound into the `hpkseal` v2 header AAD.
     pub mesh_id: Option<MeshId>,
     /// Three PCR indices bound into the TPM policy (default `[0, 2, 7]`).
@@ -128,7 +169,13 @@ impl TpmAuthorityBundle {
         SigPublicKey::hybrid_p256_mldsa87(self.p256_compressed_pub, &self.mldsa87_pub)
     }
 
-    /// Encodes this bundle into its bounded binary wire representation (`hpktpm01`).
+    /// Whether unlocking or signing with this bundle requires a TPM owner PIN.
+    #[inline]
+    pub const fn requires_pin(&self) -> bool {
+        self.auth_mode.requires_pin()
+    }
+
+    /// Encodes this bundle into its bounded binary wire representation (`hpktpm01` v2).
     pub fn encode(&self) -> Result<Vec<u8>, KeystoreError> {
         let blobs = [
             &self.p256_public_blob,
@@ -146,7 +193,8 @@ impl TpmAuthorityBundle {
         }
         let mut out = Vec::with_capacity(2700 + 512);
         out.extend_from_slice(&BUNDLE_MAGIC);
-        out.push(BUNDLE_VERSION);
+        out.push(BUNDLE_VERSION_V2);
+        out.push(self.auth_mode.code());
         if let Some(mesh) = self.mesh_id {
             out.push(1);
             out.extend_from_slice(mesh.as_bytes());
@@ -167,63 +215,10 @@ impl TpmAuthorityBundle {
         Ok(out)
     }
 
-    /// Decodes and validates a [`TpmAuthorityBundle`] from untrusted file bytes.
+    /// Decodes and validates a [`TpmAuthorityBundle`] (`hpktpm01` v1 or v2) from untrusted file bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, KeystoreError> {
-        if bytes.len() > MAX_TPM_BUNDLE_LEN {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "bundle exceeds 32 KiB limit",
-            });
-        }
-        let Some((magic, rest)) = bytes.split_first_chunk::<8>() else {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "truncated magic",
-            });
-        };
-        if *magic != BUNDLE_MAGIC {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "not an hpktpm01 bundle",
-            });
-        }
-        let Some((&version, rest)) = rest.split_first() else {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "truncated version",
-            });
-        };
-        if version != BUNDLE_VERSION {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "unsupported bundle version",
-            });
-        }
-        let Some((&mesh_flag, rest)) = rest.split_first() else {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "truncated mesh flag",
-            });
-        };
-        let Some((mesh_raw, rest)) = rest.split_first_chunk::<32>() else {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "truncated mesh id",
-            });
-        };
-        let mesh_id = match mesh_flag {
-            0 => None,
-            1 => Some(MeshId::from_bytes(*mesh_raw)),
-            _ => {
-                return Err(KeystoreError::TpmBundleMalformed {
-                    reason: "invalid mesh flag",
-                });
-            }
-        };
-        let Some((pcr_slots, rest)) = rest.split_first_chunk::<3>() else {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "truncated PCR slots",
-            });
-        };
-        if pcr_slots.iter().any(|&slot| slot >= 24) {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "PCR slot index >= 24",
-            });
-        }
-        let Some((p256_pub, rest)) = rest.split_first_chunk::<33>() else {
+        let prefix = parse_bundle_prefix(bytes)?;
+        let Some((p256_pub, rest)) = prefix.rest.split_first_chunk::<33>() else {
             return Err(KeystoreError::TpmBundleMalformed {
                 reason: "truncated P-256 public key",
             });
@@ -244,8 +239,9 @@ impl TpmAuthorityBundle {
             });
         }
         let bundle = Self {
-            mesh_id,
-            pcr_slots: *pcr_slots,
+            auth_mode: prefix.auth_mode,
+            mesh_id: prefix.mesh_id,
+            pcr_slots: prefix.pcr_slots,
             p256_compressed_pub: *p256_pub,
             mldsa87_pub: Box::new(*pq_pub),
             p256_public_blob,
@@ -257,6 +253,92 @@ impl TpmAuthorityBundle {
         check_signature_key(&bundle.public_key())?;
         Ok(bundle)
     }
+}
+
+struct BundlePrefix<'a> {
+    auth_mode: TpmAuthMode,
+    mesh_id: Option<MeshId>,
+    pcr_slots: [u8; 3],
+    rest: &'a [u8],
+}
+
+fn parse_bundle_prefix(bytes: &[u8]) -> Result<BundlePrefix<'_>, KeystoreError> {
+    if bytes.len() > MAX_TPM_BUNDLE_LEN {
+        return Err(KeystoreError::TpmBundleMalformed {
+            reason: "bundle exceeds 32 KiB limit",
+        });
+    }
+    let Some((magic, rest)) = bytes.split_first_chunk::<8>() else {
+        return Err(KeystoreError::TpmBundleMalformed {
+            reason: "truncated magic",
+        });
+    };
+    if *magic != BUNDLE_MAGIC {
+        return Err(KeystoreError::TpmBundleMalformed {
+            reason: "not an hpktpm01 bundle",
+        });
+    }
+    let Some((&version, rest)) = rest.split_first() else {
+        return Err(KeystoreError::TpmBundleMalformed {
+            reason: "truncated version",
+        });
+    };
+    let (auth_mode, rest) = match version {
+        BUNDLE_VERSION_V1 => (TpmAuthMode::PcrAndPin, rest),
+        BUNDLE_VERSION_V2 => {
+            let Some((&mode_code, tail)) = rest.split_first() else {
+                return Err(KeystoreError::TpmBundleMalformed {
+                    reason: "truncated auth mode",
+                });
+            };
+            let Some(mode) = TpmAuthMode::from_code(mode_code) else {
+                return Err(KeystoreError::TpmBundleMalformed {
+                    reason: "invalid auth mode",
+                });
+            };
+            (mode, tail)
+        }
+        _ => {
+            return Err(KeystoreError::TpmBundleMalformed {
+                reason: "unsupported bundle version",
+            });
+        }
+    };
+    let Some((&mesh_flag, rest)) = rest.split_first() else {
+        return Err(KeystoreError::TpmBundleMalformed {
+            reason: "truncated mesh flag",
+        });
+    };
+    let Some((mesh_raw, rest)) = rest.split_first_chunk::<32>() else {
+        return Err(KeystoreError::TpmBundleMalformed {
+            reason: "truncated mesh id",
+        });
+    };
+    let mesh_id = match mesh_flag {
+        0 => None,
+        1 => Some(MeshId::from_bytes(*mesh_raw)),
+        _ => {
+            return Err(KeystoreError::TpmBundleMalformed {
+                reason: "invalid mesh flag",
+            });
+        }
+    };
+    let Some((pcr_slots, rest)) = rest.split_first_chunk::<3>() else {
+        return Err(KeystoreError::TpmBundleMalformed {
+            reason: "truncated PCR slots",
+        });
+    };
+    if pcr_slots.iter().any(|&slot| slot >= 24) {
+        return Err(KeystoreError::TpmBundleMalformed {
+            reason: "PCR slot index >= 24",
+        });
+    }
+    Ok(BundlePrefix {
+        auth_mode,
+        mesh_id,
+        pcr_slots: *pcr_slots,
+        rest,
+    })
 }
 
 fn read_len_prefixed_blob(cursor: &mut &[u8]) -> Result<Vec<u8>, KeystoreError> {
@@ -283,7 +365,8 @@ fn read_len_prefixed_blob(cursor: &mut &[u8]) -> Result<Vec<u8>, KeystoreError> 
 /// TPM-unsealed 32-byte KEK.
 pub struct TpmHybridAuthoritySigner<B> {
     backend: B,
-    pin: Passphrase,
+    auth_mode: TpmAuthMode,
+    pin: Option<Passphrase>,
     pcr_slots: [u8; 3],
     p256_public_blob: Vec<u8>,
     p256_private_blob: Vec<u8>,
@@ -295,6 +378,7 @@ impl<B> fmt::Debug for TpmHybridAuthoritySigner<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TpmHybridAuthoritySigner")
             .field("key_id", &self.public_key.key_id())
+            .field("auth_mode", &self.auth_mode)
             .field("pcr_slots", &self.pcr_slots)
             .finish_non_exhaustive()
     }
@@ -303,21 +387,29 @@ impl<B> fmt::Debug for TpmHybridAuthoritySigner<B> {
 impl<B: TpmBackend> TpmHybridAuthoritySigner<B> {
     /// Provisions a new TPM-bound `HybridP256MlDsa87` authority key and returns the unlocked signer plus
     /// its persistent [`TpmAuthorityBundle`].
+    ///
+    /// Pass `pin = None` for PIN-less PCR-only custody (`TpmAuthMode::PcrOnly`), or `Some(pin)` (`>= 8`
+    /// bytes) for two-factor PCR + PIN custody (`TpmAuthMode::PcrAndPin`).
     pub fn provision(
         mut backend: B,
-        pin: Passphrase,
+        pin: Option<Passphrase>,
         mesh_id: Option<MeshId>,
         pcr_slots: [u8; 3],
         params: SealParams,
         entropy: &TpmProvisionEntropy,
     ) -> Result<(Self, TpmAuthorityBundle), KeystoreError> {
-        pin.validate_hardware_pin()?;
+        let auth_mode = if let Some(ref p) = pin {
+            p.validate_hardware_pin()?;
+            TpmAuthMode::PcrAndPin
+        } else {
+            TpmAuthMode::PcrOnly
+        };
         if pcr_slots.iter().any(|&slot| slot >= 24) {
             return Err(KeystoreError::TpmBundleMalformed {
                 reason: "PCR slot index >= 24",
             });
         }
-        let objects = backend.provision_p256_and_kek(&pin, &entropy.kek, pcr_slots)?;
+        let objects = backend.provision_p256_and_kek(auth_mode, pin.as_ref(), &entropy.kek, pcr_slots)?;
         let pq_pair = PqdsaKeyPair::from_seed(&signature::ML_DSA_87_SIGNING, &entropy.mldsa87_seed).map_err(
             |_err| KeystoreError::CryptoPrimitive {
                 what: "expanding ML-DSA-87 keypair for TPM provisioning",
@@ -335,8 +427,10 @@ impl<B: TpmBackend> TpmHybridAuthoritySigner<B> {
         check_signature_key(&public_key)?;
 
         let seal_ctx = SealV2Context::hardware(SealPurpose::AuthorityKey, mesh_id, &entropy.kek);
+        let empty_pass = Passphrase::from_bytes(Vec::new());
+        let seal_pass = pin.as_ref().unwrap_or(&empty_pass);
         let sealed_mldsa87_seed = seal::seal_v2(
-            &pin,
+            seal_pass,
             seal_ctx,
             &entropy.mldsa87_seed,
             params,
@@ -345,6 +439,7 @@ impl<B: TpmBackend> TpmHybridAuthoritySigner<B> {
         )?;
 
         let bundle = TpmAuthorityBundle {
+            auth_mode,
             mesh_id,
             pcr_slots,
             p256_compressed_pub: objects.p256_compressed_pub,
@@ -357,6 +452,7 @@ impl<B: TpmBackend> TpmHybridAuthoritySigner<B> {
         };
         let signer = Self {
             backend,
+            auth_mode,
             pin,
             pcr_slots,
             p256_public_blob: objects.p256_public_blob,
@@ -367,24 +463,36 @@ impl<B: TpmBackend> TpmHybridAuthoritySigner<B> {
         Ok((signer, bundle))
     }
 
-    /// Unseals the TPM KEK under `pin` + `bundle.pcr_slots`, decrypts the `hpkseal` v2 ML-DSA-87 seed, and
-    /// verifies the composite public key matches `bundle`.
+    /// Unseals the TPM KEK under `bundle.pcr_slots` (and `pin` when `bundle.auth_mode == PcrAndPin`),
+    /// decrypts the `hpkseal` v2 ML-DSA-87 seed, and verifies the composite public key matches `bundle`.
     pub fn unlock(
         mut backend: B,
-        pin: Passphrase,
+        pin: Option<Passphrase>,
         expected_mesh: Option<MeshId>,
         bundle: &TpmAuthorityBundle,
     ) -> Result<Self, KeystoreError> {
         let public_key = bundle.public_key();
         check_signature_key(&public_key)?;
+        let effective_pin = match bundle.auth_mode {
+            TpmAuthMode::PcrOnly => None,
+            TpmAuthMode::PcrAndPin => {
+                let Some(p) = pin.filter(|p| !p.is_empty()) else {
+                    return Err(KeystoreError::TpmAuthFailed);
+                };
+                Some(p)
+            }
+        };
         let kek = backend.unseal_kek(
-            &pin,
+            bundle.auth_mode,
+            effective_pin.as_ref(),
             bundle.pcr_slots,
             &bundle.kek_public_blob,
             &bundle.kek_private_blob,
         )?;
         let seal_ctx = SealV2Context::hardware(SealPurpose::AuthorityKey, expected_mesh, &kek);
-        let opened = seal::open_v2(&pin, seal_ctx, &bundle.sealed_mldsa87_seed)?;
+        let empty_pass = Passphrase::from_bytes(Vec::new());
+        let seal_pass = effective_pin.as_ref().unwrap_or(&empty_pass);
+        let opened = seal::open_v2(seal_pass, seal_ctx, &bundle.sealed_mldsa87_seed)?;
         let seed_arr: [u8; 32] =
             opened
                 .expose_bytes()
@@ -406,13 +514,20 @@ impl<B: TpmBackend> TpmHybridAuthoritySigner<B> {
         }
         Ok(Self {
             backend,
-            pin,
+            auth_mode: bundle.auth_mode,
+            pin: effective_pin,
             pcr_slots: bundle.pcr_slots,
             p256_public_blob: bundle.p256_public_blob.clone(),
             p256_private_blob: bundle.p256_private_blob.clone(),
             mldsa87_seed: seed,
             public_key,
         })
+    }
+
+    /// Returns this signer's TPM authorization mode (`PcrOnly` or `PcrAndPin`).
+    #[inline]
+    pub const fn auth_mode(&self) -> TpmAuthMode {
+        self.auth_mode
     }
 
     /// Borrows the underlying [`TpmBackend`] (for inspection in tests).
@@ -428,7 +543,8 @@ impl<B: TpmBackend> TpmHybridAuthoritySigner<B> {
     fn sign_object<T: AuthoritySignable>(&mut self, object: &T) -> Result<Signed<T>, KeystoreError> {
         let tx = SignTranscript::prepare(object, &self.public_key)?;
         let mut p256_sig = self.backend.sign_p256_sha256(
-            &self.pin,
+            self.auth_mode,
+            self.pin.as_ref(),
             self.pcr_slots,
             &self.p256_public_blob,
             &self.p256_private_blob,
@@ -551,13 +667,25 @@ impl MockTpmBackend {
         Ok(hasher.finalize().into())
     }
 
-    fn pin_digest(pin: &Passphrase) -> Zeroizing<[u8; 32]> {
-        pin.tpm_auth_digest()
+    fn pin_digest(
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
+    ) -> Result<Zeroizing<[u8; 32]>, KeystoreError> {
+        match auth_mode {
+            TpmAuthMode::PcrOnly => Ok(Zeroizing::new([0_u8; 32])),
+            TpmAuthMode::PcrAndPin => {
+                let Some(p) = pin else {
+                    return Err(KeystoreError::TpmAuthFailed);
+                };
+                Ok(p.tpm_auth_digest())
+            }
+        }
     }
 
     fn wrap_private(
         &self,
         tag: u8,
+        auth_mode: TpmAuthMode,
         pcr_digest: &[u8; 32],
         pin_digest: &[u8; 32],
         plaintext: &[u8],
@@ -568,14 +696,17 @@ impl MockTpmBackend {
             }
         })?;
         let key = LessSafeKey::new(unbound);
-        let mut aad = [0_u8; 65];
+        let mut aad = [0_u8; 66];
         if let Some(first) = aad.first_mut() {
             *first = tag;
         }
-        if let Some(pcr_dst) = aad.get_mut(1..33) {
+        if let Some(mode_dst) = aad.get_mut(1) {
+            *mode_dst = auth_mode.code();
+        }
+        if let Some(pcr_dst) = aad.get_mut(2..34) {
             pcr_dst.copy_from_slice(pcr_digest);
         }
-        if let Some(pin_dst) = aad.get_mut(33..65) {
+        if let Some(pin_dst) = aad.get_mut(34..66) {
             pin_dst.copy_from_slice(pin_digest);
         }
         let mut body = plaintext.to_vec();
@@ -587,7 +718,7 @@ impl MockTpmBackend {
         .map_err(|_err| KeystoreError::CryptoPrimitive {
             what: "wrapping mock TPM private object",
         })?;
-        let mut blob = Vec::with_capacity(65 + body.len());
+        let mut blob = Vec::with_capacity(66 + body.len());
         blob.extend_from_slice(&aad);
         blob.extend_from_slice(&body);
         Ok(blob)
@@ -596,7 +727,8 @@ impl MockTpmBackend {
     fn authorize_and_unwrap(
         &mut self,
         expected_tag: u8,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         pcr_slots: [u8; 3],
         private_blob: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
@@ -606,7 +738,7 @@ impl MockTpmBackend {
                 max_tries: self.max_tries,
             });
         }
-        let Some((header, ciphertext)) = private_blob.split_first_chunk::<65>() else {
+        let Some((header, ciphertext)) = private_blob.split_first_chunk::<66>() else {
             return Err(KeystoreError::TpmBundleMalformed {
                 reason: "truncated mock TPM private blob",
             });
@@ -616,8 +748,13 @@ impl MockTpmBackend {
                 reason: "mock TPM object type tag mismatch",
             });
         }
+        if header.get(1).copied() != Some(auth_mode.code()) {
+            return Err(KeystoreError::TpmBundleMalformed {
+                reason: "mock TPM auth mode mismatch",
+            });
+        }
         let live_pcr = self.pcr_digest(pcr_slots)?;
-        let Some(recorded_pcr) = header.get(1..33) else {
+        let Some(recorded_pcr) = header.get(2..34) else {
             return Err(KeystoreError::TpmBundleMalformed {
                 reason: "truncated PCR policy header",
             });
@@ -625,27 +762,29 @@ impl MockTpmBackend {
         if live_pcr.as_slice() != recorded_pcr {
             return Err(KeystoreError::TpmPcrMismatch);
         }
-        let candidate_pin = Self::pin_digest(pin);
-        let Some(recorded_pin) = header.get(33..65) else {
-            return Err(KeystoreError::TpmBundleMalformed {
-                reason: "truncated PIN auth header",
-            });
-        };
-        let mut diff = 0_u8;
-        for (&a, &b) in candidate_pin.iter().zip(recorded_pin.iter()) {
-            diff |= a ^ b;
-        }
-        if diff != 0 {
-            self.failed_tries = self.failed_tries.saturating_add(1);
-            if self.failed_tries >= self.max_tries {
-                return Err(KeystoreError::TpmLockedOut {
-                    failures: self.failed_tries,
-                    max_tries: self.max_tries,
+        if auth_mode.requires_pin() {
+            let candidate_pin = Self::pin_digest(auth_mode, pin)?;
+            let Some(recorded_pin) = header.get(34..66) else {
+                return Err(KeystoreError::TpmBundleMalformed {
+                    reason: "truncated PIN auth header",
                 });
+            };
+            let mut diff = 0_u8;
+            for (&a, &b) in candidate_pin.iter().zip(recorded_pin.iter()) {
+                diff |= a ^ b;
             }
-            return Err(KeystoreError::TpmAuthFailed);
+            if diff != 0 {
+                self.failed_tries = self.failed_tries.saturating_add(1);
+                if self.failed_tries >= self.max_tries {
+                    return Err(KeystoreError::TpmLockedOut {
+                        failures: self.failed_tries,
+                        max_tries: self.max_tries,
+                    });
+                }
+                return Err(KeystoreError::TpmAuthFailed);
+            }
+            self.failed_tries = 0;
         }
-        self.failed_tries = 0;
 
         let unbound = UnboundKey::new(&AES_256_GCM, self.srk_key.as_slice()).map_err(|_err| {
             KeystoreError::CryptoPrimitive {
@@ -672,7 +811,8 @@ impl MockTpmBackend {
 impl TpmBackend for MockTpmBackend {
     fn provision_p256_and_kek(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         kek: &[u8; 32],
         pcr_slots: [u8; 3],
     ) -> Result<ProvisionedTpmObjects, KeystoreError> {
@@ -708,9 +848,10 @@ impl TpmBackend for MockTpmBackend {
                     what: "sizing 33-byte compressed SEC1 P-256 public key",
                 })?;
         let pcr_digest = self.pcr_digest(pcr_slots)?;
-        let pin_digest = Self::pin_digest(pin);
-        let p256_private_blob = self.wrap_private(0x01, &pcr_digest, &pin_digest, pkcs8.as_ref())?;
-        let kek_private_blob = self.wrap_private(0x02, &pcr_digest, &pin_digest, kek)?;
+        let pin_digest = Self::pin_digest(auth_mode, pin)?;
+        let p256_private_blob =
+            self.wrap_private(0x01, auth_mode, &pcr_digest, &pin_digest, pkcs8.as_ref())?;
+        let kek_private_blob = self.wrap_private(0x02, auth_mode, &pcr_digest, &pin_digest, kek)?;
         Ok(ProvisionedTpmObjects {
             p256_compressed_pub,
             p256_public_blob: p256_compressed_pub.to_vec(),
@@ -722,13 +863,14 @@ impl TpmBackend for MockTpmBackend {
 
     fn sign_p256_sha256(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         pcr_slots: [u8; 3],
         p256_public_blob: &[u8],
         p256_private_blob: &[u8],
         message: &[u8],
     ) -> Result<[u8; 64], KeystoreError> {
-        let pkcs8 = self.authorize_and_unwrap(0x01, pin, pcr_slots, p256_private_blob)?;
+        let pkcs8 = self.authorize_and_unwrap(0x01, auth_mode, pin, pcr_slots, p256_private_blob)?;
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8).map_err(|_err| {
             KeystoreError::TpmBundleMalformed {
                 reason: "stored P-256 PKCS#8 key is invalid",
@@ -760,12 +902,13 @@ impl TpmBackend for MockTpmBackend {
 
     fn unseal_kek(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         pcr_slots: [u8; 3],
         _kek_public_blob: &[u8],
         kek_private_blob: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, KeystoreError> {
-        let plain = self.authorize_and_unwrap(0x02, pin, pcr_slots, kek_private_blob)?;
+        let plain = self.authorize_and_unwrap(0x02, auth_mode, pin, pcr_slots, kek_private_blob)?;
         let arr: [u8; 32] =
             plain
                 .as_slice()

@@ -67,8 +67,12 @@ use std::time::Duration;
 
 use hopak_core::{IpNet, KEEPALIVE_S, PeerOp};
 use hopak_host::BootstrapHost;
-use hopak_proto::{JoinToken, NodeId, Params, SigPublicKey, Ula, WallTime, WgPublicKey, wire};
-use hopak_trust::{CredentialSecretKey, EnrolFingerprint, InviteSeed, TrustState, WgSecretKey};
+use hopak_proto::{
+    JoinToken, NodeId, Params, QuicSpkiCommit, SigPublicKey, Ula, WallTime, WgPublicKey, wire,
+};
+use hopak_trust::{
+    CredentialSecretKey, EnrolFingerprint, InviteQuicSeed, InviteSeed, TrustState, WgSecretKey,
+};
 
 use crate::error::JoinError;
 use crate::state::{JoinAnchor, JoinProgress};
@@ -168,6 +172,7 @@ pub(crate) fn check_token_fields(token: JoinToken, now: WallTime) -> Result<Join
 pub(crate) struct InviteKeys {
     credential: CredentialSecretKey,
     wg: WgSecretKey,
+    quic_seed: InviteQuicSeed,
 }
 
 impl InviteKeys {
@@ -181,7 +186,14 @@ impl InviteKeys {
         let wg = seed
             .wg_key(mesh, node)
             .map_err(|source| JoinError::Keys { source })?;
-        Ok(Self { credential, wg })
+        let quic_seed = seed
+            .quic_identity_seed(mesh, node)
+            .map_err(|source| JoinError::Keys { source })?;
+        Ok(Self {
+            credential,
+            wg,
+            quic_seed,
+        })
     }
 
     /// The credential key.
@@ -192,6 +204,12 @@ impl InviteKeys {
     /// The invite's WireGuard key.
     pub(crate) fn wg(&self) -> &WgSecretKey {
         &self.wg
+    }
+
+    /// The invite's deterministic bootstrap QUIC identity seed (DESIGN.md section 10.4).
+    #[cfg(feature = "backend-quinn")]
+    pub(crate) fn quic_seed(&self) -> &InviteQuicSeed {
+        &self.quic_seed
     }
 
     /// The two public keys: the credential key and the WireGuard key, as the roster's `Invite` entry lists
@@ -715,6 +733,8 @@ pub(crate) fn device_mtu(mtu: Option<u16>) -> u16 {
 pub(crate) struct BootstrapPeer {
     /// The coordinator host's WireGuard key.
     pub(crate) key: WgPublicKey,
+    /// Optional 32-byte commitment to the coordinator host's QUIC TLS SPKI from the join token.
+    pub(crate) spki_commit: Option<QuicSpkiCommit>,
     /// The coordinator host's app IPv6 address, as a /128: its only allowed address.
     pub(crate) allowed: IpNet,
     /// The first introducer endpoint that is an address.
@@ -794,6 +814,7 @@ impl Bootstrap {
             mtu: device_mtu(params.map(Params::mtu)),
             peer: BootstrapPeer {
                 key,
+                spki_commit: anchor.coordinator_spki,
                 allowed: IpNet::from(ula.app(anchor.coordinator)),
                 endpoint: anchor.first_endpoint(),
                 keepalive_s: KEEPALIVE_S,
@@ -848,6 +869,7 @@ mod tests {
                         endpoint: "192.0.2.1:51821".into(),
                     },
                 ],
+                quic_spki_commit: Vec::new(),
             }),
             coordinator: Some(wire::token::Coordinator {
                 node_id: 1,
@@ -886,6 +908,7 @@ mod tests {
                 class: 2,
                 endpoint: "relay.example.net:51821".into(),
             }],
+            quic_spki_commit: Vec::new(),
         });
         let error = check_token(&text(&relay), at(T0)).unwrap_err();
         assert!(matches!(error, JoinError::Introducer { .. }), "{error:?}");

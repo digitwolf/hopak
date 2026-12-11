@@ -1,4 +1,5 @@
 import CoreImage
+import HopakShared
 import SwiftUI
 import UIKit
 import Vision
@@ -6,7 +7,7 @@ import VisionKit
 
 // MARK: - QR Scanner for Admin Bundle
 
-/// VisionKit QR code scanner that delivers scanned `hpkadm1.` admin bundle strings.
+/// VisionKit QR code scanner that delivers scanned `hpkadm2.` or `hpkadm1.` strings.
 struct AdminQRScannerRepresentable: UIViewControllerRepresentable {
     var onScan: @MainActor (String) -> Void
 
@@ -60,7 +61,7 @@ struct AdminQRScannerRepresentable: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - Authority Unlock Sheet
+// MARK: - Custody-Aware Authority Unlock Sheet
 
 @MainActor
 private final class UnlockFormState: ObservableObject {
@@ -73,17 +74,35 @@ struct AdminUnlockSheet: View {
     @StateObject private var form = UnlockFormState()
     @Environment(\.dismiss) private var dismiss
 
+    private var custody: AdminAuthorityCustodyView {
+        admin.authority?.custodyView ?? AdminAuthorityCustodyView.derive(
+            custodyMode: nil, algorithm: nil, viaSignerd: nil, requiresSecret: true
+        )
+    }
+
+    private var canSubmit: Bool {
+        guard !form.busy else { return false }
+        if !custody.requires_secret { return true }
+        return form.passphrase.count >= max(1, custody.min_secret_len)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    SecureField("Authority key passphrase", text: $form.passphrase)
-                        .textContentType(.password)
-                        .autocorrectionDisabled()
+                    KeyValueRow("Custody", custody.custody_badge)
+                    Text(custody.custody_summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if custody.requires_secret {
+                        SecureField(custody.secret_label ?? "Authority key passphrase", text: $form.passphrase)
+                            .textContentType(.password)
+                            .autocorrectionDisabled()
+                    }
                 } header: {
-                    Text("Unlock Hub Authority Key")
+                    Text(custody.unlock_title)
                 } footer: {
-                    Text("Unseals the hub's authority key in zeroized memory for the configured idle window so you can sign roster changes.")
+                    Text(custody.unlock_description)
                 }
 
                 if let err = admin.errorMessage {
@@ -96,7 +115,8 @@ struct AdminUnlockSheet: View {
                     Button {
                         Task {
                             form.busy = true
-                            let ok = await admin.unlockAuthority(passphrase: form.passphrase)
+                            let secret = custody.requires_secret ? form.passphrase : ""
+                            let ok = await admin.unlockAuthority(passphrase: secret)
                             form.passphrase = ""
                             form.busy = false
                             if ok { dismiss() }
@@ -104,11 +124,11 @@ struct AdminUnlockSheet: View {
                     } label: {
                         HStack {
                             Spacer()
-                            if form.busy { ProgressView() } else { Text("Unlock Authority Key") }
+                            if form.busy { ProgressView() } else { Text(custody.submit_label) }
                             Spacer()
                         }
                     }
-                    .disabled(form.passphrase.isEmpty || form.busy)
+                    .disabled(!canSubmit)
 
                     if admin.authority?.unlocked == true {
                         Button("Lock & Wipe Immediately", role: .destructive) {
@@ -131,7 +151,7 @@ struct AdminUnlockSheet: View {
     }
 }
 
-// MARK: - One-time Secret Sheet
+// MARK: - One-Time Secret Sheet (Supports Optional Secondary LAN QR)
 
 struct AdminSecretSheetView: View {
     let secret: AdminSecretPresentation
@@ -155,47 +175,20 @@ struct AdminSecretSheetView: View {
     var body: some View {
         NavigationStack {
             List {
-                if let qrImage = Self.makeQRImage(from: secret.payload) {
-                    Section("Scan QR Code") {
-                        HStack {
-                            Spacer()
-                            Image(uiImage: qrImage)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxWidth: 220, maxHeight: 220)
-                                .padding(12)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .accessibilityLabel("QR code for \(secret.title)")
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-                Section {
-                    Text(secret.subtitle)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Text(secret.payload)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                }
-                Section {
-                    Button {
-                        // Local-only + 60s expiry prevents Universal Clipboard sync of raw keys/tokens.
-                        UIPasteboard.general.setItems(
-                            [[UIPasteboard.typeAutomatic: secret.payload]],
-                            options: [
-                                .localOnly: true,
-                                .expirationDate: Date().addingTimeInterval(60),
-                            ]
-                        )
-                    } label: {
-                        Label("Copy to Clipboard (Local, 60s)", systemImage: "doc.on.doc")
-                    }
-                    ShareLink(item: secret.payload) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                    }
+                secretBlock(
+                    qrHeader: "Scan QR Code",
+                    subtitle: secret.subtitle,
+                    payload: secret.payload,
+                    label: secret.title
+                )
+
+                if let secPayload = secret.secondaryPayload, !secPayload.isEmpty {
+                    secretBlock(
+                        qrHeader: secret.secondaryTitle ?? "Secondary Profile",
+                        subtitle: "Local LAN profile for Home Wi-Fi without hair-pinning through WAN.",
+                        payload: secPayload,
+                        label: secret.secondaryTitle ?? "LAN Profile"
+                    )
                 }
             }
             .navigationTitle(secret.title)
@@ -207,19 +200,67 @@ struct AdminSecretSheetView: View {
             }
         }
     }
+
+    @ViewBuilder
+    private func secretBlock(qrHeader: String, subtitle: String, payload: String, label: String) -> some View {
+        if let qrImage = Self.makeQRImage(from: payload) {
+            Section(qrHeader) {
+                HStack {
+                    Spacer()
+                    Image(uiImage: qrImage)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 220, maxHeight: 220)
+                        .padding(12)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .accessibilityLabel("QR code for \(label)")
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        Section {
+            Text(subtitle)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text(payload)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+            Button {
+                // Local-only + 60s expiry prevents Universal Clipboard sync of raw keys/tokens.
+                UIPasteboard.general.setItems(
+                    [[UIPasteboard.typeAutomatic: payload]],
+                    options: [
+                        .localOnly: true,
+                        .expirationDate: Date().addingTimeInterval(60),
+                    ]
+                )
+            } label: {
+                Label("Copy to Clipboard (Local, 60s)", systemImage: "doc.on.doc")
+            }
+            ShareLink(item: payload) {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }
+        }
+    }
 }
 
-// MARK: - Devices / Spokes Management
+// MARK: - Section 4: Devices / Spokes Management
 
 @MainActor
 private final class DeviceFormState: ObservableObject {
     @Published var name = ""
     @Published var tags = ""
     @Published var days = "180"
+    @Published var gateway = ""
+    @Published var lanEndpoint = ""
     @Published var exitEnabled = false
     @Published var dns = "1.1.1.1"
     @Published var busy = false
     @Published var pendingRevoke: String?
+    @Published var renewTarget: String?
+    @Published var renewDays = "180"
 }
 
 struct AdminDevicesView: View {
@@ -229,7 +270,7 @@ struct AdminDevicesView: View {
     var body: some View {
         List {
             if admin.has(.devices) {
-                Section("Add WireGuard / iOS Spoke") {
+                Section("Add WireGuard / Mobile Spoke") {
                     TextField("Device name (e.g. ipad-pro)", text: $form.name)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -238,6 +279,12 @@ struct AdminDevicesView: View {
                         .autocorrectionDisabled()
                     TextField("Validity days", text: $form.days)
                         .keyboardType(.numberPad)
+                    TextField("Gateway hub (optional)", text: $form.gateway)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Home Wi-Fi LAN endpoint (optional host:port)", text: $form.lanEndpoint)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                     Toggle("Allow IPv4 Internet Exit", isOn: $form.exitEnabled)
                     if form.exitEnabled {
                         TextField("Exit DNS IPv4 (comma separated)", text: $form.dns)
@@ -247,20 +294,24 @@ struct AdminDevicesView: View {
                     Button {
                         Task {
                             form.busy = true
-                            let tagList = form.tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                            let dnsList = form.exitEnabled ? form.dns.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } : []
+                            let tagList = AdminContractHelpers.parseCSV(form.tags)
+                            let dnsList = form.exitEnabled ? AdminContractHelpers.parseCSV(form.dns) : []
+                            let gw = form.gateway.trimmingCharacters(in: .whitespaces)
+                            let lan = form.lanEndpoint.trimmingCharacters(in: .whitespaces)
                             await admin.addDevice(
                                 name: form.name.trimmingCharacters(in: .whitespaces),
                                 tags: tagList,
                                 days: Int(form.days) ?? 180,
                                 exit: form.exitEnabled,
-                                dns: dnsList
+                                dns: dnsList,
+                                lanEndpoint: lan.isEmpty ? nil : lan,
+                                gateway: gw.isEmpty ? nil : gw
                             )
                             form.name = ""
                             form.busy = false
                         }
                     } label: {
-                        Label("Add Device", systemImage: "plus.circle.fill")
+                        Label("Add Device & Generate QR", systemImage: "plus.circle.fill")
                     }
                     .disabled(form.name.trimmingCharacters(in: .whitespaces).isEmpty || form.busy)
                 }
@@ -286,6 +337,11 @@ struct AdminDevicesView: View {
                             }
                             HStack(spacing: 8) {
                                 Text("Gateway: \(spoke.gateway)").font(.caption).foregroundStyle(.secondary)
+                                if let daysLeft = spoke.daysLeft {
+                                    Text("\(daysLeft)d left")
+                                        .font(.caption)
+                                        .foregroundStyle(daysLeft < 14 ? .orange : .secondary)
+                                }
                                 if spoke.exitEnabled {
                                     Text("Exit ON")
                                         .font(.caption2.weight(.semibold))
@@ -295,9 +351,10 @@ struct AdminDevicesView: View {
                                 }
                             }
                             if admin.has(.devices) {
-                                HStack(spacing: 12) {
+                                HStack(spacing: 10) {
                                     Button("Renew") {
-                                        Task { await admin.renewDevice(name: spoke.name) }
+                                        form.renewDays = "180"
+                                        form.renewTarget = spoke.name
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
@@ -322,8 +379,35 @@ struct AdminDevicesView: View {
                 }
             }
         }
-        .navigationTitle("Devices & Spokes")
+        .navigationTitle("Phones & Laptops")
         .refreshable { await admin.refreshAll() }
+        .sheet(isPresented: Binding(
+            get: { form.renewTarget != nil },
+            set: { if !$0 { form.renewTarget = nil } }
+        )) {
+            if let target = form.renewTarget {
+                NavigationStack {
+                    Form {
+                        Section("Extend Lease for \(target)") {
+                            TextField("Days to extend", text: $form.renewDays)
+                                .keyboardType(.numberPad)
+                            Button("Sign & Renew Device") {
+                                let days = Int(form.renewDays) ?? 180
+                                form.renewTarget = nil
+                                Task { await admin.renewDevice(name: target, days: days) }
+                            }
+                        }
+                    }
+                    .navigationTitle("Renew Device")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") { form.renewTarget = nil }
+                        }
+                    }
+                }
+            }
+        }
         .confirmationDialog(
             "Revoke device \(form.pendingRevoke ?? "")?",
             isPresented: Binding(
@@ -345,69 +429,55 @@ struct AdminDevicesView: View {
     }
 }
 
-// MARK: - Members & Invites Management
+// MARK: - Section 5: Members & Invites Management
 
 @MainActor
 private final class InviteFormState: ObservableObject {
     @Published var name = ""
     @Published var tags = ""
-    @Published var roles = ""
+    @Published var selectedRoles: Set<String> = []
     @Published var expires = "15m"
     @Published var busy = false
     /// Out-of-band fingerprint confirmation inputs keyed by `AdminPendingRedemption.id`.
     @Published var confirmInputs: [String: String] = [:]
     @Published var pendingRevokeMember: String?
-
-    /// Returns true only when the operator entered either the full fingerprint or its final 2
-    /// groups matching the out-of-band device display (DESIGN.md sections 3.4 and 13.1;
-    /// `EnrolFingerprint` formats as space-separated base32 groups, and hyphen-separated input
-    /// is also accepted).
-    static func matchesFingerprint(input: String, expected: String) -> Bool {
-        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-"))
-        let inputGroups = input
-            .lowercased()
-            .components(separatedBy: separators)
-            .filter { !$0.isEmpty }
-        let expectedGroups = expected
-            .lowercased()
-            .components(separatedBy: separators)
-            .filter { !$0.isEmpty }
-        guard !inputGroups.isEmpty, !expectedGroups.isEmpty else { return false }
-        if inputGroups == expectedGroups {
-            return true
-        }
-        if expectedGroups.count >= 2 && inputGroups.count == 2 {
-            return Array(expectedGroups.suffix(2)) == inputGroups
-        }
-        return false
-    }
+    @Published var editingMember: AdminHubMemberConfig?
 }
 
 struct AdminMembersView: View {
     @EnvironmentObject private var admin: AdminModel
     @StateObject private var form = InviteFormState()
 
+    private let inviteRoles = ["relay", "gateway", "witness", "exit", "edge"]
+
     var body: some View {
         List {
             if admin.has(.invites) {
-                Section("Invite Mesh Member") {
+                Section("Invite Mesh Server") {
                     TextField("Member name (e.g. server-2)", text: $form.name)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     TextField("Tags (comma separated)", text: $form.tags)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("Roles (relay, gateway, witness)", text: $form.roles)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
                     TextField("Expires (e.g. 15m, 2h)", text: $form.expires)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                    ForEach(inviteRoles, id: \.self) { role in
+                        Toggle("Role: \(role)", isOn: Binding(
+                            get: { form.selectedRoles.contains(role) },
+                            set: { on in
+                                if on { form.selectedRoles.insert(role) } else { form.selectedRoles.remove(role) }
+                            }
+                        ))
+                    }
+
                     Button {
                         Task {
                             form.busy = true
-                            let tagList = form.tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                            let roleList = form.roles.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                            let tagList = AdminContractHelpers.parseCSV(form.tags)
+                            let roleList = inviteRoles.filter { form.selectedRoles.contains($0) }
                             await admin.createInvite(
                                 name: form.name.trimmingCharacters(in: .whitespaces),
                                 tags: tagList,
@@ -428,12 +498,18 @@ struct AdminMembersView: View {
                 Section("Pending Enrolments") {
                     ForEach(admin.pendingInvites) { red in
                         let entered = form.confirmInputs[red.id] ?? ""
-                        let matched = InviteFormState.matchesFingerprint(
+                        let matched = AdminContractHelpers.matchesFingerprint(
                             input: entered,
                             expected: red.fingerprint
                         )
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(red.name).font(.headline)
+                            HStack {
+                                Text(red.name).font(.headline)
+                                Spacer()
+                                if red.lapsed {
+                                    Text("Lapsed").font(.caption2).foregroundStyle(.red)
+                                }
+                            }
                             Text("Verify the fingerprint shown on the enrolling device out-of-band before confirming.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -465,27 +541,22 @@ struct AdminMembersView: View {
                 }
             }
 
-            Section("Mesh Members") {
-                if let snap = admin.snapshot {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(snap.hubName).font(.headline)
-                            Text("Hub").font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(Color.wgAccent.opacity(0.2), in: Capsule())
-                        }
-                        Text(snap.hubApp4).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-                    }
-                    ForEach(snap.peers) { peer in
+            if let invites = admin.snapshot?.invites, !invites.isEmpty {
+                Section("Open Invites") {
+                    ForEach(invites) { inv in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(peer.name).font(.headline)
-                                Text(peer.app4).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                                Text(inv.name).font(.headline)
+                                if let exp = inv.notAfter {
+                                    Text("Expires \(AdminContractHelpers.formatUnixTime(exp))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
-                            if admin.has(.nodes) {
-                                Button("Revoke", role: .destructive) {
-                                    form.pendingRevokeMember = peer.name
+                            if admin.has(.nodes) || admin.has(.invites) {
+                                Button("Withdraw", role: .destructive) {
+                                    form.pendingRevokeMember = inv.name
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -494,11 +565,72 @@ struct AdminMembersView: View {
                     }
                 }
             }
+
+            Section("Mesh Members") {
+                if let snap = admin.snapshot {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(snap.hubName).font(.headline)
+                            Text("Hub").font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.wgAccent.opacity(0.2), in: Capsule())
+                            Spacer()
+                            if admin.has(.nodes),
+                               let selfMember = admin.hubConfig?.members.first(where: { $0.is_self || $0.name == snap.hubName }) {
+                                Button("Edit") {
+                                    form.editingMember = selfMember
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        Text(snap.hubApp4).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                    }
+                    ForEach(snap.peers) { peer in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(peer.name).font(.headline)
+                                    Text("\(peer.app4) · \(peer.endpoint)")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            if !peer.roles.isEmpty {
+                                Text("Roles: \(peer.roles.joined(separator: ", "))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if admin.has(.nodes) {
+                                HStack(spacing: 10) {
+                                    if let full = admin.hubConfig?.members.first(where: { $0.name == peer.name }) {
+                                        Button("Edit") {
+                                            form.editingMember = full
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                    Button("Revoke", role: .destructive) {
+                                        form.pendingRevokeMember = peer.name
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
         }
-        .navigationTitle("Members & Invites")
+        .navigationTitle("Linux Servers")
         .refreshable { await admin.refreshAll() }
+        .sheet(item: $form.editingMember) { member in
+            AdminMemberEditorSheet(member: member).environmentObject(admin)
+        }
         .confirmationDialog(
-            "Revoke mesh member \(form.pendingRevokeMember ?? "")?",
+            "Revoke \(form.pendingRevokeMember ?? "")?",
             isPresented: Binding(
                 get: { form.pendingRevokeMember != nil },
                 set: { if !$0 { form.pendingRevokeMember = nil } }
@@ -513,12 +645,12 @@ struct AdminMembersView: View {
             }
             Button("Cancel", role: .cancel) { form.pendingRevokeMember = nil }
         } message: {
-            Text("Revoking a mesh member permanently invalidates its node identity in the signed roster.")
+            Text("Revoking a mesh member or open invite permanently invalidates it in the signed roster.")
         }
     }
 }
 
-// MARK: - Policy Management
+// MARK: - Section 6: Policy Management
 
 @MainActor
 private final class PolicyEditorState: ObservableObject {
@@ -613,7 +745,7 @@ struct AdminPolicyView: View {
     }
 }
 
-// MARK: - UDP Port Defense Management
+// MARK: - Section 7: UDP Port Defense Management
 
 @MainActor
 private final class DefenseFormState: ObservableObject {
@@ -691,118 +823,7 @@ struct AdminDefenseView: View {
                 }
             }
         }
-        .navigationTitle("UDP Port Defense")
+        .navigationTitle("UDP Flood Shield")
         .refreshable { await admin.refreshAll() }
-    }
-}
-
-// MARK: - Issued Admin Certificates Management
-
-@MainActor
-private final class CertIssueFormState: ObservableObject {
-    @Published var name = ""
-    @Published var spoke = ""
-    @Published var days = "90"
-    @Published var selected: Set<AdminPermission> = [.read, .devices, .defense]
-    @Published var busy = false
-    @Published var pendingRevokeCertID: String?
-}
-
-struct AdminCertsView: View {
-    @EnvironmentObject private var admin: AdminModel
-    @StateObject private var form = CertIssueFormState()
-
-    var body: some View {
-        List {
-            Section("Issue iOS Spoke Admin Certificate") {
-                TextField("Device label (e.g. backup-iphone)", text: $form.name)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("Spoke name (optional)", text: $form.spoke)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("Validity days (1-365)", text: $form.days)
-                    .keyboardType(.numberPad)
-
-                ForEach(AdminPermission.allCases) { perm in
-                    Toggle(isOn: Binding(
-                        get: { form.selected.contains(perm) },
-                        set: { on in
-                            if on { form.selected.insert(perm) } else { form.selected.remove(perm) }
-                        }
-                    )) {
-                        Label(perm.title, systemImage: perm.symbol)
-                    }
-                }
-
-                Button("Issue Certificate & Bundle") {
-                    Task {
-                        form.busy = true
-                        let perms = AdminPermission.allCases.filter { form.selected.contains($0) }
-                        let sp = form.spoke.trimmingCharacters(in: .whitespaces)
-                        await admin.issueCert(
-                            name: form.name.trimmingCharacters(in: .whitespaces),
-                            spokeName: sp.isEmpty ? nil : sp,
-                            permissions: perms,
-                            days: Int(form.days) ?? 90
-                        )
-                        form.name = ""
-                        form.spoke = ""
-                        form.busy = false
-                    }
-                }
-                .disabled(form.name.trimmingCharacters(in: .whitespaces).isEmpty || form.selected.isEmpty || form.busy)
-            }
-
-            Section("Issued Admin Certificates") {
-                if admin.certs.isEmpty {
-                    Text("No certificates found.").foregroundStyle(.secondary)
-                } else {
-                    ForEach(admin.certs) { cert in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(cert.name).font(.headline)
-                                Spacer()
-                                Text(cert.revoked_at == nil ? "Active" : "Revoked")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(cert.revoked_at == nil ? .green : .red)
-                            }
-                            Text(cert.cert_id).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-                            Text("Permissions: \(cert.permissions.map(\.rawValue).joined(separator: ", "))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if cert.revoked_at == nil {
-                                Button("Revoke Immediately", role: .destructive) {
-                                    form.pendingRevokeCertID = cert.cert_id
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-            }
-        }
-        .navigationTitle("Admin Certificates")
-        .refreshable { await admin.refreshAll() }
-        .confirmationDialog(
-            "Revoke admin certificate?",
-            isPresented: Binding(
-                get: { form.pendingRevokeCertID != nil },
-                set: { if !$0 { form.pendingRevokeCertID = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let certID = form.pendingRevokeCertID {
-                Button("Revoke Certificate", role: .destructive) {
-                    form.pendingRevokeCertID = nil
-                    Task { await admin.revokeCert(certID: certID) }
-                }
-            }
-            Button("Cancel", role: .cancel) { form.pendingRevokeCertID = nil }
-        } message: {
-            Text("Active mTLS sessions using this certificate will be terminated immediately.")
-        }
     }
 }

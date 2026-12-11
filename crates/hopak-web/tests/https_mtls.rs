@@ -170,6 +170,8 @@ impl AdminBackend for FakeBackend {
             lan_config: None,
             lan_qr_svg: None,
             details: vec!["agent: holds roster 8".to_owned()],
+            gateway: req.gateway.or_else(|| Some("hub".to_owned())),
+            x509_authenticated: true,
         })
     }
 
@@ -382,6 +384,8 @@ impl AdminBackend for FakeBackend {
             tx_bytes: None,
             gossip_live: true,
             gossip_serial: Some(7),
+            has_gateway_record: true,
+            has_gw_quic_spki: true,
         });
         snap.members.push(HubMemberConfig {
             node_id: 2,
@@ -402,6 +406,8 @@ impl AdminBackend for FakeBackend {
             tx_bytes: Some(8192),
             gossip_live: true,
             gossip_serial: Some(7),
+            has_gateway_record: true,
+            has_gw_quic_spki: true,
         });
         Ok(snap)
     }
@@ -637,6 +643,10 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
     assert!(html.contains("id=\"nav-tab-hub\""));
     assert!(html.contains("id=\"tab-hub\""));
     assert!(html.contains("id=\"node-edit-modal\""));
+    assert!(html.contains("id=\"node-edit-editor\""));
+    assert!(html.contains("id=\"node-edit-error\""));
+    assert!(html.contains("id=\"node-edit-changes\""));
+    assert!(html.contains("id=\"hub-self-editor\""));
     assert!(head.to_ascii_lowercase().contains("x-frame-options: deny"));
 
     let (st, _, _) = https_request(addr, &browser, "GET", "/api/v1/status", &[], None).await;
@@ -1617,6 +1627,148 @@ async fn hub_config_peer_hubs_onboarding_tunnel_and_edge_end_to_end() {
     assert!(!audit_body.contains("UltraSecretInitPassphrase-77"));
     assert!(!audit_body.contains("UltraSecretJoinTokenValue999"));
     assert!(!audit_body.contains("UltraSecretWireGuardPrivKey888"));
+
+    let _sent = tx.send(());
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn network_graph_ui_assets_are_served_with_csp() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let (ca, server_cert) = store.ensure_pki(&["127.0.0.1".to_owned()]).unwrap();
+    let ca = Arc::new(ca);
+
+    let acceptor = build_tls_acceptor(&ca, &server_cert).unwrap();
+    let app_state = Arc::new(AppState {
+        store,
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<FakeBackend>::default_argon2_semaphore(),
+        backend: Arc::new(FakeBackend::new("graph-test-pass-99")),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl: Arc::new(std::sync::RwLock::new(None)),
+    });
+    let router = build_router(app_state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_https(listener, acceptor, router, async {
+            let _closed = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let browser = tls_client(&ca, None);
+
+    let (st, hdrs, index_body) = https_request(addr, &browser, "GET", "/", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("content-security-policy:"));
+    assert!(index_body.contains("id=\"nav-tab-graph\""));
+    assert!(index_body.contains("id=\"tab-graph\""));
+    assert!(index_body.contains("id=\"overview-graph-canvas\""));
+    assert!(index_body.contains("src=\"/assets/graph.js\""));
+
+    let (st, hdrs, graph_js) = https_request(addr, &browser, "GET", "/assets/graph.js", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("application/javascript"));
+    assert!(graph_js.contains("window.HopakGraph"));
+    assert!(graph_js.contains("buildGraph"));
+    assert!(graph_js.contains("layoutGraph"));
+
+    let _sent = tx.send(());
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn unified_admin_common_module_endpoints_serve_catalog_graph_and_overview_over_mtls() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let (ca, server_cert) = store.ensure_pki(&["127.0.0.1".to_owned()]).unwrap();
+    let ca = Arc::new(ca);
+
+    let issued = ca
+        .issue_client_cert(
+            "mobile-operator",
+            Some("my-phone"),
+            PermissionSet::OPERATOR,
+            "https://127.0.0.1:8443",
+            90,
+            unix_now(),
+        )
+        .unwrap();
+    let _rec = store.record_client_cert(&issued).unwrap();
+
+    let acceptor = build_tls_acceptor(&ca, &server_cert).unwrap();
+    let app_state = Arc::new(AppState {
+        store,
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<FakeBackend>::default_argon2_semaphore(),
+        backend: Arc::new(FakeBackend::new("common-admin-pass-42")),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl: Arc::new(std::sync::RwLock::new(None)),
+    });
+    let router = build_router(app_state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_https(listener, acceptor, router, async {
+            let _closed = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let client = tls_client(&ca, Some((&issued.cert_der, &issued.key_pkcs8)));
+
+    let (st, _, cat_body) = https_request(addr, &client, "GET", "/api/v1/admin/catalog", &[], None).await;
+    assert_eq!(st, 200, "{cat_body}");
+    let cat: Value = serde_json::from_str(&cat_body).unwrap();
+    assert_eq!(cat["sections"].as_array().unwrap().len(), 9);
+    assert_eq!(cat["can_sign_authority"], Value::Bool(true));
+    let access_sec = cat["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "access")
+        .unwrap();
+    assert_eq!(access_sec["accessible"], Value::Bool(false));
+
+    let (st, _, graph_body) = https_request(addr, &client, "GET", "/api/v1/admin/graph", &[], None).await;
+    assert_eq!(st, 200, "{graph_body}");
+    let graph: Value = serde_json::from_str(&graph_body).unwrap();
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["nodes"][0]["label"], "hub");
+
+    let (st, _, ov_body) = https_request(addr, &client, "GET", "/api/v1/admin/overview", &[], None).await;
+    assert_eq!(st, 200, "{ov_body}");
+    let ov: Value = serde_json::from_str(&ov_body).unwrap();
+    assert_eq!(ov["snapshot"]["hub_name"], "hub");
+    assert_eq!(ov["snapshot"]["roster_serial"], 7);
+    assert_eq!(ov["catalog"]["sections"].as_array().unwrap().len(), 9);
+    assert!(ov["custody"]["custody_badge"].is_string());
+
+    // Embedded Web UI includes the first-class Entry Point (Gateway) <select id="dev-gateway">.
+    let (st, _, html) = https_request(addr, &client, "GET", "/", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(html.contains("<select id=\"dev-gateway\" name=\"gateway\""));
+
+    // Hub config surfaces gateway record and X.509 SPKI readiness for entry-point selection.
+    let (st, _, cfg_body) = https_request(addr, &client, "GET", "/api/v1/hub/config", &[], None).await;
+    assert_eq!(st, 200, "{cfg_body}");
+    let cfg: Value = serde_json::from_str(&cfg_body).unwrap();
+    assert_eq!(cfg["members"][0]["has_gateway_record"], Value::Bool(true));
+    assert_eq!(cfg["members"][0]["has_gw_quic_spki"], Value::Bool(true));
 
     let _sent = tx.send(());
     srv_handle.await.unwrap();

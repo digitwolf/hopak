@@ -763,6 +763,12 @@ pub enum SpokeRefusal {
         /// The spoke.
         spoke: NodeId,
     },
+    /// The spoke entry carries no authority-signed QUIC X.509 SPKI commitment.
+    #[error("spoke {spoke} has no authority-signed QUIC X.509 SPKI commitment in the roster")]
+    MissingQuicSpkiCommit {
+        /// The spoke.
+        spoke: NodeId,
+    },
 }
 
 const _: () = {

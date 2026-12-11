@@ -320,10 +320,12 @@ async fn dispatch<B: McpBackend>(
                     let mut payload = json!({
                         "name": res.name,
                         "roster_serial": res.roster_serial,
+                        "gateway": res.gateway,
+                        "x509_authenticated": res.x509_authenticated,
                         "config": res.config.as_str(),
                         "details": res.details,
-                        "warning": "One-time secret: contains WireGuard PrivateKey and PresharedKey; \
-                                    store safely and do not share."
+                        "warning": "One-time secret: contains device PrivateKey (and QUIC identity seed / \
+                                    optional PresharedKey); store safely and do not share."
                     });
                     if let Some(obj) = payload.as_object_mut() {
                         if let Some(lan) = &res.lan_config {

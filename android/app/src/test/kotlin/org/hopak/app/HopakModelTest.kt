@@ -161,6 +161,10 @@ class HopakModelTest {
         assertTrue(adminOnStatus is ProfileParser.Outcome.Invalid)
         assertTrue((adminOnStatus as ProfileParser.Outcome.Invalid).message.contains("Admin tab"))
 
+        val enrollOnStatus = ProfileParser.parse("hpkadm2.eyJ2IjoyfQ")
+        assertTrue(enrollOnStatus is ProfileParser.Outcome.Invalid)
+        assertTrue((enrollOnStatus as ProfileParser.Outcome.Invalid).message.contains("Admin tab"))
+
         val joinOnStatus = ProfileParser.parse("hpk1.abcdef")
         assertTrue(joinOnStatus is ProfileParser.Outcome.Invalid)
         assertTrue((joinOnStatus as ProfileParser.Outcome.Invalid).message.contains("hopak join"))
@@ -174,6 +178,37 @@ class HopakModelTest {
         assertTrue(joinOnAdmin.exceptionOrNull()!!.message!!.contains("hopak join"))
 
         assertEquals(AdminPermission.UPDATES, AdminPermission.fromWire("updates"))
+    }
+
+    @Test
+    fun compactHpkadm2EnrollTokenParsesWithoutCaCertDerAndBuildsP521Csr() {
+        val fp = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+        val json = """{"v":2,"hub_url":"https://100.80.7.1:8443","invite_id":"inv-0123456789abcdef","secret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","name":"pixel-admin","ca_fingerprint":"$fp"}"""
+        val tok = "hpkadm2." + Base64.getUrlEncoder().withoutPadding().encodeToString(json.encodeToByteArray())
+        assertTrue(AdminBundleParser.isEnrollToken(tok))
+        val parsed = AdminBundleParser.parseEnrollToken(tok).getOrThrow()
+        assertEquals(tok, parsed.first)
+        assertEquals(2, parsed.second.v)
+        assertEquals("inv-0123456789abcdef", parsed.second.inviteId)
+        assertEquals(fp, parsed.second.caFingerprint)
+        assertEquals("", parsed.second.caCertDerBase64)
+
+        // Token missing both ca_fingerprint and ca_cert_der must be rejected.
+        val unpinnedJson = """{"v":2,"hub_url":"https://100.80.7.1:8443","invite_id":"inv-1","secret":"abc"}"""
+        val unpinnedTok = "hpkadm2." + Base64.getUrlEncoder().withoutPadding().encodeToString(unpinnedJson.encodeToByteArray())
+        assertTrue(AdminBundleParser.parseEnrollToken(unpinnedTok).isFailure)
+
+        // Verify local ECDSA P-521 CSR builder emits a valid PEM block.
+        val kpg = java.security.KeyPairGenerator.getInstance("EC")
+        kpg.initialize(java.security.spec.ECGenParameterSpec("secp521r1"))
+        val kp = kpg.generateKeyPair()
+        val csrPem = AdminBundleParser.buildP521CsrPem(
+            kp.private as java.security.interfaces.ECPrivateKey,
+            kp.public as java.security.interfaces.ECPublicKey,
+            "hopak-admin:pixel-admin",
+        )
+        assertTrue(csrPem.startsWith("-----BEGIN CERTIFICATE REQUEST-----\n"))
+        assertTrue(csrPem.trimEnd().endsWith("-----END CERTIFICATE REQUEST-----"))
     }
 
     @Test

@@ -365,8 +365,12 @@ impl Prepared {
                 Err(SpokeRefusal::KeyRevoked { .. }) => Stage::Gone(format!(
                     "the WireGuard key of {name:?} (node {node}) is revoked by the mesh CRL"
                 )),
-                // The entry was just found, so neither of these can be.
-                Err(SpokeRefusal::NoRoster | SpokeRefusal::NotASpoke { .. }) => continue,
+                // The entry was just found and `admit_spoke` checks PSK commitments, not QUIC SPKI.
+                Err(
+                    SpokeRefusal::NoRoster
+                    | SpokeRefusal::NotASpoke { .. }
+                    | SpokeRefusal::MissingQuicSpkiCommit { .. },
+                ) => continue,
             };
             let Stage::Waiting(psk) = std::mem::replace(&mut entry.stage, next) else {
                 continue;

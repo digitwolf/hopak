@@ -1084,6 +1084,10 @@ pub struct QuicCaRootsArgs {
 
 /// `admin init`.
 #[derive(Debug, Clone, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags for independent init custody overrides"
+)]
 pub struct InitArgs {
     /// The hub's name in the mesh.
     #[arg(long, value_name = "NAME")]
@@ -1092,7 +1096,20 @@ pub struct InitArgs {
     /// is that of hpk-gw0 (51820) unless given.
     #[arg(long, value_name = "HOST[:PORT]")]
     pub endpoint: String,
-    /// Read the passphrase from this file instead of the terminal. For tests only.
+    /// Force software post-quantum (`HybridEd25519MlDsa87`, `hpkseal` v2) instead of auto-detecting TPM 2.0.
+    #[arg(long)]
+    pub software: bool,
+    /// Require an interactive 8+ character TPM 2.0 owner PIN in addition to PCR `[0, 2, 7]` (by default
+    /// TPM 2.0 initialization uses PIN-less PCR-only unlock).
+    #[arg(long)]
+    pub tpm_pin: bool,
+    /// Generate a legacy `Ed25519` authority key instead of post-quantum hybrid (for compatibility/tests).
+    #[arg(long, hide = true)]
+    pub legacy_ed25519: bool,
+    /// Use an in-process mock TPM 2.0 state in `<admin-dir>/mock-tpm.srk`. For tests only.
+    #[arg(long, hide = true)]
+    pub mock_tpm_state: bool,
+    /// Read the passphrase or TPM PIN from this file instead of the terminal. For tests only.
     #[arg(long, value_name = "PATH", hide = true)]
     pub passphrase_file: Option<PathBuf>,
 }
@@ -1652,10 +1669,14 @@ pub struct AuthorityInitTpmArgs {
     /// Replace an existing TPM authority bundle at `--out` / `authority.tpm`.
     #[arg(long)]
     pub force: bool,
+    /// Require an interactive 8+ character TPM 2.0 owner PIN in addition to PCR `[0, 2, 7]` (default is
+    /// PIN-less PCR-only unlock).
+    #[arg(long)]
+    pub pin: bool,
     /// Use an in-process mock TPM 2.0 state in `<admin-dir>/mock-tpm.srk`. For tests only.
     #[arg(long, hide = true)]
     pub mock_tpm_state: bool,
-    /// Read the TPM owner PIN from this file instead of the terminal. For tests only.
+    /// Read the TPM owner PIN from this file instead of the terminal (implies `--pin`). For tests only.
     #[arg(long, value_name = "PATH", hide = true)]
     pub passphrase_file: Option<PathBuf>,
 }

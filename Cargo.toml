@@ -18,6 +18,7 @@ hopak-proto = { path = "crates/hopak-proto", version = "0.5.0" }
 hopak-trust = { path = "crates/hopak-trust", version = "0.5.0" }
 hopak-policy = { path = "crates/hopak-policy", version = "0.5.0" }
 hopak-core = { path = "crates/hopak-core", version = "0.5.0" }
+hopak-admin = { path = "crates/hopak-admin", version = "0.5.0" }
 hopak-kernel = { path = "crates/hopak-kernel", version = "0.5.0" }
 hopak-keystore = { path = "crates/hopak-keystore", version = "0.5.0" }
 hopak-host = { path = "crates/hopak-host", version = "0.5.0" }

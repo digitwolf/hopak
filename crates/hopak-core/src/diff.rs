@@ -73,7 +73,9 @@ pub fn diff(dev: DeviceId, old: Option<&Netmap>, new: &Netmap) -> Vec<PeerOp> {
             ops.push(upsert(peer, peer.allowed_ips().to_vec(), true));
             continue;
         };
-        if gains(before, peer) || (!loses(before, peer) && before.psk_commit() != peer.psk_commit()) {
+        if gains(before, peer)
+            || (!loses(before, peer) && before.spoke_auth_state() != peer.spoke_auth_state())
+        {
             ops.push(upsert(peer, peer.allowed_ips().to_vec(), false));
         } else if !loses(before, peer) && writes_keepalive(before.keepalive(), peer.keepalive()) {
             ops.push(PeerOp::SetKeepalive {

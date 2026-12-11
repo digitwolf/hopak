@@ -28,10 +28,10 @@ use anyhow::{Context, bail};
 #[cfg(target_os = "linux")]
 use hopak_keystore::TssTpmBackend;
 use hopak_keystore::{
-    AuthoritySigner, KeystoreError, MockTpmBackend, SoftwareAuthoritySigner, TpmAuthorityBundle,
-    TpmHybridAuthoritySigner,
+    AuthoritySigner, DEFAULT_PCR_SLOTS, KeystoreError, MockTpmBackend, SoftwareAuthoritySigner, TpmAuthMode,
+    TpmAuthorityBundle, TpmHybridAuthoritySigner, TpmProvisionEntropy,
 };
-use hopak_proto::{MeshId, RevocationList, Roster, RosterHash, Serial, SigPublicKey, wire};
+use hopak_proto::{MeshId, RevocationList, Roster, RosterHash, Serial, SigAlg, SigPublicKey, wire};
 use hopak_trust::seal::{self, NONCE_LEN, SALT_LEN, SealPurpose, SealV2Context};
 use hopak_trust::{AuthoritySecretKey, Passphrase, SealParams, Signed};
 use hopakd::random;
@@ -148,6 +148,74 @@ pub fn adaptive_seal_params(source: &PassphraseSource) -> SealParams {
     }
 }
 
+/// Authority key custody mode reported to CLI prompts, `hopak-signerd`, and `hopak-web`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustodyMode {
+    /// Hardware TPM 2.0 `HybridP256MlDsa87` bound to PCR `[0, 2, 7]` only (no PIN/passphrase).
+    TpmPcrOnly,
+    /// Hardware TPM 2.0 `HybridP256MlDsa87` bound to PCR `[0, 2, 7]` plus TPM-throttled owner PIN.
+    TpmPin,
+    /// Software authority key sealed in `hpkseal` v2 (`SealPurpose::AuthorityKey`).
+    SoftwareV2,
+    /// Legacy software `Ed25519` authority key sealed in `hpkseal` v1.
+    SoftwareV1,
+    /// No authority key or TPM bundle exists in this admin directory yet.
+    None,
+}
+
+impl CustodyMode {
+    /// Wire identifier used by `hopak-signerd` and `hopak-web` JSON DTOs.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TpmPcrOnly => "tpm_pcr_only",
+            Self::TpmPin => "tpm_pin",
+            Self::SoftwareV2 => "software_v2",
+            Self::SoftwareV1 => "software_v1",
+            Self::None => "none",
+        }
+    }
+
+    /// Whether unlocking this authority key requires a human secret (PIN or passphrase).
+    #[inline]
+    pub const fn requires_secret(self) -> bool {
+        matches!(self, Self::TpmPin | Self::SoftwareV2 | Self::SoftwareV1)
+    }
+
+    /// Interactive terminal prompt tailored to the custody mode.
+    #[inline]
+    pub const fn unlock_prompt(self) -> &'static str {
+        match self {
+            Self::TpmPin => "TPM 2.0 owner PIN for the authority key: ",
+            Self::TpmPcrOnly | Self::SoftwareV2 | Self::SoftwareV1 | Self::None => {
+                "passphrase of the authority key: "
+            }
+        }
+    }
+}
+
+/// Non-secret custody metadata inspected from `<admin-dir>` without unlocking the authority key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustodyInfo {
+    /// Active custody backend and unlock requirement.
+    pub mode: CustodyMode,
+    /// Signature algorithm of the active authority key, if readable without unsealing.
+    pub algorithm: Option<SigAlg>,
+}
+
+impl CustodyInfo {
+    /// Whether unlocking requires a secret (PIN or passphrase).
+    #[inline]
+    pub const fn requires_secret(self) -> bool {
+        self.mode.requires_secret()
+    }
+
+    /// Algorithm display name for JSON DTOs (`"HybridP256MlDsa87"`, `"HybridEd25519MlDsa87"`, etc.).
+    pub fn algorithm_name(self) -> Option<String> {
+        self.algorithm.map(|a| format!("{a:?}"))
+    }
+}
+
 /// Local authority signing backend held in-process by `hopak admin` or `hopak-signerd`.
 pub enum LocalAuthoritySigner {
     /// Passphrase-sealed software authority key (`Ed25519`, `MlDsa87`, or `HybridEd25519MlDsa87`).
@@ -157,6 +225,24 @@ pub enum LocalAuthoritySigner {
     Tpm(Box<TpmHybridAuthoritySigner<TssTpmBackend>>),
     /// Deterministic mock TPM 2.0 `HybridP256MlDsa87` authority key (unprivileged tests).
     MockTpm(Box<TpmHybridAuthoritySigner<MockTpmBackend>>),
+}
+
+impl LocalAuthoritySigner {
+    /// Returns the custody mode represented by this unlocked signer.
+    pub const fn custody_mode(&self) -> CustodyMode {
+        match self {
+            Self::Software(_) => CustodyMode::SoftwareV2,
+            #[cfg(target_os = "linux")]
+            Self::Tpm(s) => match s.auth_mode() {
+                TpmAuthMode::PcrOnly => CustodyMode::TpmPcrOnly,
+                TpmAuthMode::PcrAndPin => CustodyMode::TpmPin,
+            },
+            Self::MockTpm(s) => match s.auth_mode() {
+                TpmAuthMode::PcrOnly => CustodyMode::TpmPcrOnly,
+                TpmAuthMode::PcrAndPin => CustodyMode::TpmPin,
+            },
+        }
+    }
 }
 
 impl fmt::Debug for LocalAuthoritySigner {
@@ -299,6 +385,49 @@ impl AdminDir {
         self.tpm_bundle_path().exists()
     }
 
+    /// Inspects custody mode and signature algorithm from disk headers without unsealing any secret.
+    pub fn custody_info(&self) -> CustodyInfo {
+        let tpm_path = self.tpm_bundle_path();
+        if tpm_path.exists() {
+            if let Ok(raw) = fs::read(&tpm_path)
+                && let Ok(bundle) = TpmAuthorityBundle::decode(&raw)
+            {
+                let mode = match bundle.auth_mode {
+                    TpmAuthMode::PcrOnly => CustodyMode::TpmPcrOnly,
+                    TpmAuthMode::PcrAndPin => CustodyMode::TpmPin,
+                };
+                return CustodyInfo {
+                    mode,
+                    algorithm: Some(SigAlg::HybridP256MlDsa87),
+                };
+            }
+            return CustodyInfo {
+                mode: CustodyMode::TpmPin,
+                algorithm: Some(SigAlg::HybridP256MlDsa87),
+            };
+        }
+        let key_path = self.key_path();
+        if key_path.exists() {
+            let mode = fs::read(&key_path)
+                .ok()
+                .and_then(|raw| seal::peek_v2_header(&raw).ok())
+                .map(|v2| {
+                    if v2.is_some() {
+                        CustodyMode::SoftwareV2
+                    } else {
+                        CustodyMode::SoftwareV1
+                    }
+                })
+                .unwrap_or(CustodyMode::SoftwareV2);
+            let algorithm = self.public_key().ok().flatten().map(|pk| pk.alg());
+            return CustodyInfo { mode, algorithm };
+        }
+        CustodyInfo {
+            mode: CustodyMode::None,
+            algorithm: None,
+        }
+    }
+
     /// Creates the directory with mode 0700 if it is absent and checks that a file can be created in it,
     /// so that `init` learns of a directory it cannot write before the agent is given its mesh.
     pub fn prepare(&self) -> anyhow::Result<()> {
@@ -328,10 +457,11 @@ impl AdminDir {
         self.create_key_for_mesh(key, passphrase, None, SealParams::RFC9106_SECOND)
     }
 
-    /// Seals `key` under `passphrase` in `hpkseal` v2 bound to `mesh_id` and `params`.
-    pub fn create_key_for_mesh(
+    /// Seals `signer` (`Ed25519`, `MlDsa87`, or `HybridEd25519MlDsa87`) into `<admin-dir>/authority.key`
+    /// in `hpkseal` v2 (`SealPurpose::AuthorityKey`), refusing to overwrite an existing key file.
+    pub fn create_software_signer(
         &self,
-        key: &AuthoritySecretKey,
+        signer: &SoftwareAuthoritySigner,
         passphrase: &Passphrase,
         mesh_id: Option<MeshId>,
         params: SealParams,
@@ -341,9 +471,20 @@ impl AdminDir {
             .mode(0o700)
             .create(&self.root)
             .with_context(|| format!("creating {}", self.root.display()))?;
+        seal_software_signer_to(&self.key_path(), signer, passphrase, mesh_id, params, false)
+    }
+
+    /// Seals `key` under `passphrase` in `hpkseal` v2 bound to `mesh_id` and `params`.
+    pub fn create_key_for_mesh(
+        &self,
+        key: &AuthoritySecretKey,
+        passphrase: &Passphrase,
+        mesh_id: Option<MeshId>,
+        params: SealParams,
+    ) -> anyhow::Result<()> {
         let signer = SoftwareAuthoritySigner::from_ed25519_seed(*key.expose_bytes())
             .context("preparing Ed25519 authority signer")?;
-        seal_software_signer_to(&self.key_path(), &signer, passphrase, mesh_id, params, false)
+        self.create_software_signer(&signer, passphrase, mesh_id, params)
     }
 
     /// Opens a legacy or v2 `Ed25519` authority key file with `passphrase`.
@@ -359,14 +500,19 @@ impl AdminDir {
 
     /// Opens the authority signer stored in this admin directory (`authority.tpm` when present,
     /// otherwise `authority.key`), verifying `expected_mesh` against the `hpkseal` v2 header.
+    ///
+    /// Pass `passphrase = None` when unlocking a PIN-less PCR-only TPM bundle.
     pub fn open_signer(
         &self,
-        passphrase: &Passphrase,
+        passphrase: Option<&Passphrase>,
         expected_mesh: Option<MeshId>,
     ) -> anyhow::Result<LocalAuthoritySigner> {
         let tpm_path = self.tpm_bundle_path();
         if tpm_path.exists() {
-            return self.open_tpm_signer(passphrase.clone_passphrase_via_expose(), expected_mesh);
+            let pin = passphrase
+                .filter(|p| !p.is_empty())
+                .map(PassphraseCloneExt::clone_passphrase_via_expose);
+            return self.open_tpm_signer(pin, expected_mesh);
         }
         let path = self.key_path();
         open_signer_file(&path, passphrase, expected_mesh).with_context(|| {
@@ -379,7 +525,7 @@ impl AdminDir {
 
     fn open_tpm_signer(
         &self,
-        pin: Passphrase,
+        pin: Option<Passphrase>,
         expected_mesh: Option<MeshId>,
     ) -> anyhow::Result<LocalAuthoritySigner> {
         let bundle_path = self.tpm_bundle_path();
@@ -560,31 +706,129 @@ pub fn seal_key_to(path: &Path, key: &AuthoritySecretKey, passphrase: &Passphras
     seal_software_signer_to(path, &signer, passphrase, None, SealParams::RFC9106_SECOND, false)
 }
 
+/// Inspects a single sealed authority file (`authority.tpm` or `authority.key`) without unlocking it.
+pub fn inspect_signer_file(path: &Path) -> CustodyInfo {
+    let Ok(raw) = fs::read(path) else {
+        return CustodyInfo {
+            mode: CustodyMode::None,
+            algorithm: None,
+        };
+    };
+    if raw.starts_with(b"hpktpm01") {
+        let mode = TpmAuthorityBundle::decode(&raw).map_or(CustodyMode::TpmPin, |b| match b.auth_mode {
+            TpmAuthMode::PcrOnly => CustodyMode::TpmPcrOnly,
+            TpmAuthMode::PcrAndPin => CustodyMode::TpmPin,
+        });
+        return CustodyInfo {
+            mode,
+            algorithm: Some(SigAlg::HybridP256MlDsa87),
+        };
+    }
+    let mode = seal::peek_v2_header(&raw)
+        .ok()
+        .map(|v2| {
+            if v2.is_some() {
+                CustodyMode::SoftwareV2
+            } else {
+                CustodyMode::SoftwareV1
+            }
+        })
+        .unwrap_or(CustodyMode::SoftwareV2);
+    CustodyInfo {
+        mode,
+        algorithm: None,
+    }
+}
+
+/// Provisions a new TPM 2.0 `HybridP256MlDsa87` authority signer (hardware `/dev/tpmrm0`, or in-process
+/// mock TPM when `mock_tpm_state` is `true`) and returns `(unlocked_signer, encoded_bundle)`.
+pub fn provision_tpm_signer(
+    admin: &AdminDir,
+    pin: Option<Passphrase>,
+    mesh_id: Option<MeshId>,
+    params: SealParams,
+    mock_tpm_state: bool,
+) -> anyhow::Result<(LocalAuthoritySigner, Vec<u8>)> {
+    let mut kek = Zeroizing::new([0_u8; 32]);
+    let mut pq_seed = Zeroizing::new([0_u8; 32]);
+    let mut salt = [0_u8; SALT_LEN];
+    let mut nonce = [0_u8; NONCE_LEN];
+    random(kek.as_mut_slice(), "TPM KEK")?;
+    random(pq_seed.as_mut_slice(), "TPM ML-DSA-87 seed")?;
+    random(&mut salt, "hpkseal v2 salt")?;
+    random(&mut nonce, "hpkseal v2 nonce")?;
+    let entropy = TpmProvisionEntropy {
+        kek: *kek,
+        mldsa87_seed: *pq_seed,
+        seal_salt: salt,
+        seal_nonce: nonce,
+    };
+    if mock_tpm_state {
+        let srk_path = admin.mock_tpm_srk_path();
+        let srk: [u8; 32] = if srk_path.exists() {
+            let raw = Zeroizing::new(fs::read(&srk_path).context("reading mock-tpm.srk")?);
+            raw.as_slice()
+                .try_into()
+                .map_err(|_err| anyhow::anyhow!("mock-tpm.srk must be 32 bytes"))?
+        } else {
+            let mut fresh = [0_u8; 32];
+            random(&mut fresh, "mock TPM SRK")?;
+            write_atomic_0600(&srk_path, &fresh)?;
+            fresh
+        };
+        let backend = MockTpmBackend::new(srk);
+        let (signer, bundle) =
+            TpmHybridAuthoritySigner::provision(backend, pin, mesh_id, DEFAULT_PCR_SLOTS, params, &entropy)
+                .context("provisioning mock-TPM HybridP256MlDsa87 authority key")?;
+        let encoded = bundle.encode().context("encoding TPM authority bundle")?;
+        return Ok((LocalAuthoritySigner::MockTpm(Box::new(signer)), encoded));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let backend = TssTpmBackend::from_env_or_default().context("opening /dev/tpmrm0")?;
+        let (signer, bundle) =
+            TpmHybridAuthoritySigner::provision(backend, pin, mesh_id, DEFAULT_PCR_SLOTS, params, &entropy)
+                .context("provisioning TPM 2.0 HybridP256MlDsa87 authority key")?;
+        let encoded = bundle.encode().context("encoding TPM authority bundle")?;
+        Ok((LocalAuthoritySigner::Tpm(Box::new(signer)), encoded))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _unused = (admin, pin, mesh_id, params, entropy);
+        bail!("hardware TPM 2.0 provisioning requires Linux (/dev/tpmrm0)")
+    }
+}
+
 /// Opens a sealed authority signer file (`authority.key` or `authority.tpm`) at `path`.
 pub fn open_signer_file(
     path: &Path,
-    passphrase: &Passphrase,
+    passphrase: Option<&Passphrase>,
     expected_mesh: Option<MeshId>,
 ) -> anyhow::Result<LocalAuthoritySigner> {
     let raw = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if raw.starts_with(b"hpktpm01") {
         let bundle = TpmAuthorityBundle::decode(&raw)
             .with_context(|| format!("decoding TPM bundle {}", path.display()))?;
+        let pin = passphrase
+            .filter(|p| !p.is_empty())
+            .map(PassphraseCloneExt::clone_passphrase_via_expose);
         #[cfg(target_os = "linux")]
         {
             let backend = TssTpmBackend::from_env_or_default().context("opening /dev/tpmrm0")?;
-            let pin = passphrase.clone_passphrase_via_expose();
             let signer = TpmHybridAuthoritySigner::unlock(backend, pin, expected_mesh, &bundle)
                 .with_context(|| format!("unlocking TPM bundle {}", path.display()))?;
             return Ok(LocalAuthoritySigner::Tpm(Box::new(signer)));
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _unused = (expected_mesh, bundle);
+            let _unused = (expected_mesh, bundle, pin);
             bail!("TPM bundle {} requires Linux (/dev/tpmrm0)", path.display());
         }
     }
-    let signer = SoftwareAuthoritySigner::open(passphrase, expected_mesh, &raw)
+    let Some(pass) = passphrase else {
+        bail!("{} requires a passphrase to unlock", path.display());
+    };
+    let signer = SoftwareAuthoritySigner::open(pass, expected_mesh, &raw)
         .with_context(|| format!("opening {}", path.display()))?;
     Ok(LocalAuthoritySigner::Software(signer))
 }

@@ -282,6 +282,7 @@ fn build_test_invite_token(
                 class: 2,
                 endpoint: "192.0.2.1:51821".to_owned(),
             }],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: 1,

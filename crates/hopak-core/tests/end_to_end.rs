@@ -206,6 +206,7 @@ fn record(keys: &Keys) -> NodeRecord {
         next_wg_pub: Vec::new(),
         key_issued_at: 0,
         quic_spki_commit: Vec::new(),
+        gw_quic_spki_commit: Vec::new(),
     };
     let payload = encode_payload(&message).expect("the record is far below its size limit");
     NodeRecord::from_payload(payload).expect("the agent signs valid records only")
@@ -452,7 +453,10 @@ fn check_netmap(keys: &Keys, state: &TrustState, netmap: &Netmap) -> TestResult 
     let PeerKind::Spoke(spoke) = phone.kind() else {
         return Err(format!("the peer is a spoke: {:?}", phone.kind()).into());
     };
-    assert_eq!(spoke.psk().expose_bytes(), keys.psk.expose_bytes());
+    assert_eq!(
+        spoke.psk().expect("spoke psk").expose_bytes(),
+        keys.psk.expose_bytes()
+    );
     assert_eq!(spoke.psk_commit(), keys.psk.commit(mesh(), node(PHONE)));
 
     // The listing of section 7.3 for this mesh. The hub routes its own transport prefix, as a relay does.

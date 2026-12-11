@@ -114,6 +114,10 @@ pub mod token {
         /// The introducer's static and local endpoints.
         #[prost(message, repeated, tag = "3")]
         pub endpoints: Vec<Endpoint>,
+        /// Optional 32-byte commitment to the introducer's QUIC TLS SPKI from its verified `NodeRecord`
+        /// (DESIGN.md section 10.4). Empty when unused.
+        #[prost(bytes = "vec", tag = "4")]
+        pub quic_spki_commit: Vec<u8>,
     }
 
     /// The member with the coordinator role.

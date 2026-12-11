@@ -131,7 +131,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let trust = anchor.trust();
         self.anchor = Some(Anchored::of_join(&anchor));
         self.state = Some(TrustState::new(mesh, trust));
-        self.builder = Some(NetmapBuilder::new(node));
+        self.builder = Some(NetmapBuilder::new(node).with_gateway_backend(self.tunnel.gw_backend));
         self.own_record = Some(first.clone());
         self.enrolment = Some(Enrolment::start(&anchor, &identity, invite, first, now));
         self.join_anchor = Some(anchor);
@@ -182,7 +182,9 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         now: WallTime,
     ) -> Result<wire::Signed, hopak_proto::ValidationError> {
         let wg_pub = override_keys.unwrap_or(&self.keys).mesh.public_key();
+        let gw_pub = override_keys.unwrap_or(&self.keys).gateway.public_key();
         let quic_spki_commit = self.local_quic_spki_commit(wg_pub);
+        let gw_quic_spki_commit = self.local_gw_quic_spki_commit(gw_pub);
         let advertised = self.advertised_ports();
         let keys = override_keys.unwrap_or(&self.keys);
         record::sign_with_lifecycle(
@@ -196,6 +198,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             Some(now),
             None,
             quic_spki_commit,
+            gw_quic_spki_commit,
         )
         .map(hopak_trust::Signed::into_wire)
     }

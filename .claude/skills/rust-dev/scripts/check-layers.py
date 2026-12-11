@@ -30,8 +30,8 @@ from pathlib import Path
 RING = {
     # 0 kernel: wire formats, signed state, policy. Pure functions of their inputs.
     "hopak-proto": 0, "hopak-trust": 0, "hopak-policy": 0,
-    # 1 use cases and their ports: the sans-IO core.
-    "hopak-core": 1,
+    # 1 use cases and their ports: the sans-IO core and common admin domain module.
+    "hopak-core": 1, "hopak-admin": 1,
     # 2 adapters that own a platform or a framework: netlink, the Linux host, TPM/keystore, PKI/CSR codecs, the userspace engines.
     "hopak-kernel": 2, "hopak-keystore": 2, "hopak-host": 2, "hopak-pki": 2, "hopak-engine": 2, "hopak-quinn": 2,
     # 3 composition and delivery: the coordinator, the C ABI, the simulator, the updater, the web/MCP admin servers and the binaries.
@@ -62,8 +62,8 @@ FEATURES = {
     # rand_core is traits only until one of these lets it reach the operating system.
     ("rand_core", "os_rng"): 2, ("rand_core", "getrandom"): 2,
 }
-# The engines and the C ABI are built for Apple targets, where the netlink crates do not build.
-APPLE = {"hopak-engine", "hopak-ffi", "hopak-pki", "hopak-quinn"}
+# The engines, common admin module, and C ABI are built for Apple targets, where netlink crates do not build.
+APPLE = {"hopak-admin", "hopak-engine", "hopak-ffi", "hopak-pki", "hopak-quinn"}
 LINUX_ONLY = {"hopak-kernel", "hopak-host", "netlink-packet-wireguard", "nl-wireguard", "rtnetlink", "tss-esapi"}
 
 # Rings whose crates are sans-IO, and what each one's clippy.toml must forbid: std is no dependency, so the

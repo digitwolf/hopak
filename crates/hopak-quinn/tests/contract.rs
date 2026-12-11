@@ -17,7 +17,7 @@ use hopak_proto::WgPublicKey;
 use hopak_quinn::{
     BackendKind, CERT_ROTATION_SECS, CaSecretSeed, CertMode, CongestionKind, OwnerCaMaterial, OwnerCaSigner,
     PacketTap, PqKem, PqSig, QuicIdentitySeed, QuicSpkiCommit, QuinnBackend, QuinnSettings,
-    build_node_cert_with_seed, derive_participant_spki_from_seed, peer_uri,
+    UnconstrainedTunnelConfig, build_node_cert_with_seed, derive_participant_spki_from_seed, peer_uri,
 };
 use hopak_trust::WgSecretKey;
 use sha2::{Digest as _, Sha256};
@@ -992,4 +992,91 @@ async fn simultaneous_open_and_key_rotation_preserve_peers() {
     let rotated = find_peer(&mut back_a, pk_b).await;
     assert_eq!(rotated.handshake_age, None);
     assert_eq!(rotated.endpoint, Some(addr_b));
+}
+
+#[tokio::test]
+async fn unconstrained_tunnel_caps_in_flight_on_blackhole_and_recovers() {
+    use std::sync::atomic::AtomicU64;
+
+    let (mut back_a, pipe_a, back_b, mut pipe_b, pk_b) = setup_live_pair(0x81, 0x82).await;
+    let addr_b = back_b.local_udp_addr().expect("addr B");
+
+    // Redirect Peer A's endpoint to a silent sink that drains UDP packets continuously so OS socket
+    // drops cannot mask an uncapped sender.
+    let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind blackhole sink");
+    let sink_addr = sink.local_addr().expect("sink addr");
+    let sink_bytes = Arc::new(AtomicU64::new(0));
+    let sink_bytes_task = Arc::clone(&sink_bytes);
+    let sink_task = tokio::spawn(async move {
+        let mut buf = [0_u8; 2048];
+        while let Ok(n) = sink.recv(&mut buf).await {
+            sink_bytes_task.fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
+        }
+    });
+
+    back_a
+        .apply(&[PeerOp::SetEndpoint {
+            key: pk_b,
+            endpoint: sink_addr,
+        }])
+        .await
+        .expect("redirect to blackhole");
+
+    // Flood 50% more payload bytes than the configured tunnel window ceiling.
+    let window_cap = UnconstrainedTunnelConfig::DEFAULT_WINDOW_BYTES;
+    let payload_unit = vec![0x5A_u8; 1280];
+    let flood_pkt = make_ipv6_packet(IPV6_A, IPV6_B, &payload_unit);
+    let pkt_len = u64::try_from(flood_pkt.len()).expect("pkt len");
+    let target_flood_bytes = window_cap + (window_cap / 2);
+    let packets_to_send = usize::try_from(target_flood_bytes / pkt_len).expect("packet count");
+
+    for i in 0..packets_to_send {
+        pipe_a.send_ip(flood_pkt.clone()).await.expect("send flood");
+        if i % 64 == 63 {
+            tokio::task::yield_now().await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    sink_task.abort();
+
+    let observed_bytes = sink_bytes.load(Ordering::Relaxed);
+    // Outer stealth + QUIC 1-RTT framing adds ~53 B per ~1320 B packet (~4%); allow 15% headroom
+    // for framing + PTO probes while still proving the sender stopped well short of the 1.5x flood.
+    let max_expected_wire = window_cap + (window_cap * 15 / 100);
+    assert!(
+        observed_bytes >= window_cap / 2,
+        "blackhole sink should observe real traffic before the cap trips (got {observed_bytes} B)"
+    );
+    assert!(
+        observed_bytes <= max_expected_wire,
+        "unconstrained tunnel exceeded blackhole cap: observed {observed_bytes} B > {max_expected_wire} B \
+         (flooded {target_flood_bytes} B, window_cap {window_cap} B)"
+    );
+
+    // Restore Peer B's real endpoint and verify the connection recovers cleanly once PTO elicits ACKs.
+    back_a
+        .apply(&[PeerOp::SetEndpoint {
+            key: pk_b,
+            endpoint: addr_b,
+        }])
+        .await
+        .expect("restore endpoint");
+
+    let recovery_pkt = make_ipv6_packet(IPV6_A, IPV6_B, b"recovered after blackhole");
+    let mut recovered = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        pipe_a.send_ip(recovery_pkt.clone()).await.expect("send recovery");
+        match timeout(Duration::from_millis(150), pipe_b.recv_ip()).await {
+            Ok(Some(pkt)) if pkt == recovery_pkt => {
+                recovered = true;
+                break;
+            }
+            Ok(Some(_stale_queued_flood)) => {}
+            Ok(None) | Err(_) => {}
+        }
+    }
+    assert!(recovered, "peer tunnel did not recover after blackhole cleared");
 }

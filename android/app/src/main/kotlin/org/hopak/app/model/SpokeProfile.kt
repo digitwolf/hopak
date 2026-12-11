@@ -96,10 +96,12 @@ object ProfileParser {
         }
         val trimmedWhole = text.trim()
         if (trimmedWhole.startsWith("hpkadm1.") ||
-            (trimmedWhole.startsWith("{") && trimmedWhole.contains("\"hub_url\"") && trimmedWhole.contains("\"client_cert_der\""))
+            trimmedWhole.startsWith("hpkadm2.") ||
+            (trimmedWhole.startsWith("{") && trimmedWhole.contains("\"hub_url\"") &&
+                (trimmedWhole.contains("\"client_cert_der\"") || trimmedWhole.contains("\"invite_id\"")))
         ) {
             return Outcome.Invalid(
-                "This is a Hub Admin Certificate (hpkadm1), not a VPN spoke profile. Import your VPN profile here first, then scan or paste this certificate on the Admin tab.",
+                "This is a Hub Admin enrollment token/certificate (hpkadm2/hpkadm1), not a VPN spoke profile. Import your VPN profile here first, then scan or paste this code on the Admin tab.",
             )
         }
         if (trimmedWhole.startsWith("hpk1.")) {

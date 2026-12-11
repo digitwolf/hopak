@@ -225,6 +225,7 @@ fn hybrid_p256_mldsa87_anchors_trust_state_via_hpk2_token_commit() -> TestResult
                 class: 2,
                 endpoint: "home.example.net:51821".into(),
             }],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: 1,

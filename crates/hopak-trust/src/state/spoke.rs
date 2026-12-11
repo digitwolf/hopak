@@ -101,4 +101,44 @@ impl TrustState {
         }
         Ok(entry)
     }
+
+    /// Whether gateway `gateway` may install spoke `spoke` on its PQC QUIC X.509 gateway interface
+    /// (`hpk-gw0` with `QuinnBackend`) at `now` using the authority-signed `quic_spki_commit` in the
+    /// verified roster (DESIGN.md sections 9.1 and 10.4).
+    ///
+    /// Unlike stock WireGuard spokes (which require a gateway-local preshared key verified by
+    /// [`Self::admit_spoke`]), a PQC QUIC spoke authenticates via TLS 1.3 mutual X.509 `ML-DSA`
+    /// certificates whose SPKI commitment is signed by the mesh authority in the roster. Any gateway
+    /// member named as `entry.gateway()` can therefore admit the spoke directly from the signed roster
+    /// without out-of-band PSK transport.
+    ///
+    /// # Errors
+    ///
+    /// A [`SpokeRefusal`]: no roster, no such spoke, a spoke of another gateway, a lapsed entry, a
+    /// CRL-revoked key, or an entry lacking `quic_spki_commit`.
+    pub fn admit_quic_spoke(
+        &self,
+        gateway: NodeId,
+        spoke: NodeId,
+        now: WallTime,
+    ) -> Result<&Spoke, SpokeRefusal> {
+        if self.head.is_none() {
+            return Err(SpokeRefusal::NoRoster);
+        }
+        let entry = self.spoke(spoke).ok_or(SpokeRefusal::NotASpoke { node: spoke })?;
+        if entry.gateway() != gateway {
+            let gateway = entry.gateway();
+            return Err(SpokeRefusal::OtherGateway { spoke, gateway });
+        }
+        if let Some(not_after) = lapsed_at(entry, now) {
+            return Err(SpokeRefusal::Lapsed { spoke, not_after });
+        }
+        if self.is_wg_key_revoked(entry.wg_key()) {
+            return Err(SpokeRefusal::KeyRevoked { spoke });
+        }
+        if entry.quic_spki_commit().is_none() {
+            return Err(SpokeRefusal::MissingQuicSpkiCommit { spoke });
+        }
+        Ok(entry)
+    }
 }

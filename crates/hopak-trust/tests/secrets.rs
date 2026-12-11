@@ -341,6 +341,7 @@ fn an_invite_seed_moves_out_of_a_join_token() -> TestResult {
             class: 2,
             endpoint: "home.example.net:51821".into(),
         }],
+        quic_spki_commit: Vec::new(),
     });
     message.coordinator = Some(wire::token::Coordinator {
         node_id: 1,

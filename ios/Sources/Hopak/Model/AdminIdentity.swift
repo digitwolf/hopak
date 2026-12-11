@@ -1,49 +1,10 @@
 import CryptoKit
 import Foundation
+import HopakShared
 import Security
 #if canImport(UIKit)
 import UIKit
 #endif
-
-/// Scoped administrative permissions granted to an iOS mTLS admin certificate by the Hopak hub.
-enum AdminPermission: String, Codable, CaseIterable, Sendable, Hashable, Identifiable {
-    case read
-    case devices
-    case invites
-    case nodes
-    case policy
-    case defense
-    case certs
-    case updates
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .read: "Read & Monitor"
-        case .devices: "Devices & Spokes"
-        case .invites: "Invites & Enrolment"
-        case .nodes: "Members & Revocation"
-        case .policy: "Access Policy"
-        case .defense: "UDP Port Defense"
-        case .certs: "Admin Certs & Users"
-        case .updates: "Software Updates"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .read: "eye"
-        case .devices: "iphone.and.arrow.forward"
-        case .invites: "person.badge.plus"
-        case .nodes: "server.rack"
-        case .policy: "checklist.checked"
-        case .defense: "shield.lefthalf.filled"
-        case .certs: "key.horizontal"
-        case .updates: "arrow.down.circle"
-        }
-    }
-}
 
 /// Wire JSON payload inside an `hpkadm1.<base64url>` bundle emitted by `hopak web cert issue`
 /// or the Hopak router web interface.
@@ -64,17 +25,21 @@ struct AdminBundlePayload: Codable, Sendable {
 
 /// Wire JSON payload inside a private-key-free `hpkadm2.<base64url>` CSR enrollment token
 /// emitted by `hopak web cert invite` or `POST /api/v1/admin/certs/invite`.
+///
+/// Compact QR tokens omit `ca_cert_der`, `spoke_name`, `permissions`, and `expires_at` and pin
+/// TLS bootstrap via the 256-bit `ca_fingerprint`; legacy tokens carrying those fields remain
+/// fully supported.
 struct AdminEnrollTokenPayload: Codable, Sendable {
     let v: Int
     let hub_url: String
     let invite_id: String
     let secret: String
-    let name: String
+    let name: String?
     let spoke_name: String?
-    let permissions: [String]
-    let expires_at: UInt64
-    let ca_fingerprint: String
-    let ca_cert_der: String
+    let permissions: [String]?
+    let expires_at: UInt64?
+    let ca_fingerprint: String?
+    let ca_cert_der: String?
 }
 
 private struct AdminCsrEnrollRequest: Encodable, Sendable {
@@ -346,9 +311,35 @@ enum AdminIdentityStore {
     /// one-time `hpkadm2.` invite over pinned TLS 1.3, and pairs the returned X.509 certificate.
     static func enrollWithToken(_ rawText: String) async throws -> AdminCredentialMeta {
         let (canonicalToken, payload) = try parseEnrollToken(rawText)
-        guard let pinnedCaDer = Data(base64Encoded: payload.ca_cert_der),
-              let pinnedCaCert = SecCertificateCreateWithData(nil, pinnedCaDer as CFData) else {
-            throw AdminIdentityError.invalidFormat("Enrollment token contains an invalid Hub CA certificate.")
+
+        var anchors: [SecCertificate] = []
+        let expectedCaFp: String
+        if let caB64 = payload.ca_cert_der, !caB64.isEmpty {
+            guard let pinnedCaDer = Data(base64Encoded: caB64),
+                  let pinnedCaCert = SecCertificateCreateWithData(nil, pinnedCaDer as CFData) else {
+                throw AdminIdentityError.invalidFormat("Enrollment token contains an invalid Hub CA certificate.")
+            }
+            let derivedFp = sha256UpperHex(pinnedCaDer)
+            if let declaredFp = payload.ca_fingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+               !declaredFp.isEmpty {
+                guard constantTimeEqualHex(declaredFp, derivedFp) else {
+                    throw AdminIdentityError.invalidFormat("Enrollment token CA fingerprint does not match CA certificate.")
+                }
+                expectedCaFp = declaredFp
+            } else {
+                expectedCaFp = derivedFp
+            }
+            anchors.append(pinnedCaCert)
+        } else {
+            let fp = (payload.ca_fingerprint ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+            guard fp.count == 64, fp.allSatisfy(\.isHexDigit) else {
+                throw AdminIdentityError.invalidFormat(
+                    "Enrollment token must include a valid 64-character SHA-256 Hub CA fingerprint."
+                )
+            }
+            expectedCaFp = fp
         }
 
         // Generate ephemeral-until-paired P-521 key in memory first, then persist atomically on success.
@@ -362,17 +353,20 @@ enum AdminIdentityStore {
             throw AdminIdentityError.invalidFormat("Failed to generate ECDSA P-521 keypair: \(reason)")
         }
 
-        let csrPem = try buildP521CsrPem(privateKey: privKey, commonName: "hopak-admin:\(payload.name)")
+        let cnLabel = (payload.name?.isEmpty == false) ? payload.name! : "mobile-admin"
+        let csrPem = try buildP521CsrPem(privateKey: privKey, commonName: "hopak-admin:\(cnLabel)")
         let hubBase = payload.hub_url.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let enrollURL = URL(string: "\(hubBase)/api/v1/admin/certs/enroll") else {
             throw AdminIdentityError.invalidFormat("Invalid Hub enrollment URL.")
         }
 
-        var anchors: [SecCertificate] = [pinnedCaCert]
         if let officialRoot = loadOfficialRootE1Certificate() {
             anchors.append(officialRoot)
         }
-        let enrollDelegate = PinnedServerTrustDelegate(anchors: anchors)
+        let enrollDelegate = PinnedServerTrustDelegate(
+            anchors: anchors,
+            pinnedCAFingerprint: expectedCaFp
+        )
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
@@ -409,6 +403,12 @@ enum AdminIdentityStore {
               let caDer = Data(base64Encoded: enrolled.ca_cert_der_b64),
               SecCertificateCreateWithData(nil, caDer as CFData) != nil else {
             throw AdminIdentityError.invalidFormat("Hub returned invalid X.509 DER during CSR enrollment.")
+        }
+        let returnedCaFp = sha256UpperHex(caDer)
+        guard constantTimeEqualHex(returnedCaFp, expectedCaFp) else {
+            throw AdminIdentityError.invalidFormat(
+                "Hub returned a CA certificate whose SHA-256 fingerprint does not match the QR code pin."
+            )
         }
 
         removeAll()
@@ -623,8 +623,19 @@ enum AdminIdentityStore {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private static func sha256UpperHex(_ data: Data) -> String {
+    static func sha256UpperHex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02X", $0) }.joined()
+    }
+
+    static func constantTimeEqualHex(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
     }
 
     /// Builds and signs a canonical RFC 2986 PKCS#10 `CertificationRequest` PEM using an on-device
@@ -701,9 +712,11 @@ enum AdminIdentityStore {
 
 private final class PinnedServerTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
     private let anchors: [SecCertificate]
+    private let pinnedCAFingerprint: String?
 
-    init(anchors: [SecCertificate]) {
+    init(anchors: [SecCertificate], pinnedCAFingerprint: String? = nil) {
         self.anchors = anchors
+        self.pinnedCAFingerprint = pinnedCAFingerprint?.uppercased()
         super.init()
     }
 
@@ -717,10 +730,22 @@ private final class PinnedServerTrustDelegate: NSObject, URLSessionDelegate, @un
             completionHandler(.performDefaultHandling, nil)
             return
         }
+        var effectiveAnchors = anchors
+        if let expectedFp = pinnedCAFingerprint,
+           let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] {
+            for cert in chain {
+                let der = SecCertificateCopyData(cert) as Data
+                let fp = AdminIdentityStore.sha256UpperHex(der)
+                if AdminIdentityStore.constantTimeEqualHex(fp, expectedFp) {
+                    effectiveAnchors.append(cert)
+                    break
+                }
+            }
+        }
         if AdminIdentityStore.evaluateServerTrust(
             trust,
             host: challenge.protectionSpace.host,
-            anchors: anchors
+            anchors: effectiveAnchors
         ) {
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {

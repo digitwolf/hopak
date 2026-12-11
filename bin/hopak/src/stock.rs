@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anyhow::bail;
 use hopak_core::exit_forwards_to;
-use hopak_proto::{AddressPlan, Endpoint, WgPublicKey, write_wg_key};
+use hopak_proto::{AddressPlan, Endpoint, QuicSpkiCommit, WgPublicKey, write_wg_key};
 use hopak_trust::{Psk, WgSecretKey};
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
@@ -110,8 +110,16 @@ pub struct StockConfig<'a> {
     pub mtu: u16,
     /// The gateway key of `hpk-gw0`, from the gateway's node record.
     pub gateway_key: WgPublicKey,
-    /// The spoke's preshared key.
-    pub psk: &'a Psk,
+    /// Optional WireGuard preshared key (`Some` on local/WireGuard gateways; `None` on remote PQC QUIC
+    /// X.509-only gateways where the gateway verifies `Spoke.quic_spki_commit` directly).
+    pub psk: Option<&'a Psk>,
+    /// Optional independent 32-byte post-quantum QUIC `ML-DSA` identity seed (`# Hopak-QuicSeed`),
+    /// deriving the X.509 certificate whose SPKI commitment was signed by the authority key into the
+    /// roster (`CRYPTO-01`, `CRYPTO-02`).
+    pub quic_seed: Option<&'a [u8; 32]>,
+    /// Optional 32-byte commitment to the gateway's `hpk-gw0` X.509 `ML-DSA` SPKI
+    /// (`# Hopak-GatewaySpki`), from the gateway's signed `NodeRecord`.
+    pub gateway_spki: Option<QuicSpkiCommit>,
     /// Where the app sends its handshakes: the gateway member's `spoke_endpoint`, or its LAN address.
     pub endpoint: &'a Endpoint,
     /// The mesh's two prefixes, the only ones routed into the tunnel without the internet exit.
@@ -123,7 +131,7 @@ pub struct StockConfig<'a> {
 
 /// The configuration text, in the form of DESIGN.md section 9.1.
 pub fn render(config: &StockConfig<'_>) -> Zeroizing<String> {
-    let mut text = Zeroizing::new(String::with_capacity(512));
+    let mut text = Zeroizing::new(String::with_capacity(640));
     let key = |bytes: &[u8; 32]| {
         let mut line = Zeroizing::new(String::with_capacity(44));
         write_wg_key(bytes, &mut line);
@@ -135,6 +143,11 @@ pub fn render(config: &StockConfig<'_>) -> Zeroizing<String> {
         text.push_str(&key(private_key.expose_bytes()));
         text.push('\n');
     }
+    if let Some(quic_seed) = config.quic_seed {
+        text.push_str("# Hopak-QuicSeed = ");
+        text.push_str(&key(quic_seed));
+        text.push('\n');
+    }
     // Writing to a `String` cannot fail.
     let _infallible = writeln!(text, "Address = {}/32, {}/128", config.v4, config.v6);
     if let Some(resolvers) = config.exit {
@@ -143,9 +156,16 @@ pub fn render(config: &StockConfig<'_>) -> Zeroizing<String> {
     let _infallible = writeln!(text, "MTU = {}", config.mtu);
     text.push_str("\n[Peer]\n");
     let _infallible = writeln!(text, "PublicKey = {}", config.gateway_key);
-    text.push_str("PresharedKey = ");
-    text.push_str(&key(config.psk.expose_bytes()));
-    text.push('\n');
+    if let Some(psk) = config.psk {
+        text.push_str("PresharedKey = ");
+        text.push_str(&key(psk.expose_bytes()));
+        text.push('\n');
+    }
+    if let Some(gateway_spki) = config.gateway_spki {
+        text.push_str("# Hopak-GatewaySpki = ");
+        text.push_str(&key(gateway_spki.as_bytes()));
+        text.push('\n');
+    }
     let _infallible = writeln!(text, "Endpoint = {}", config.endpoint);
     let _infallible = writeln!(
         text,
@@ -208,7 +228,9 @@ mod tests {
             v6,
             mtu: 1280,
             gateway_key,
-            psk: &psk,
+            psk: Some(&psk),
+            quic_seed: None,
+            gateway_spki: None,
             endpoint: &endpoint,
             plan: plan(),
             exit: None,
@@ -256,7 +278,9 @@ PersistentKeepalive = 25
             v6,
             mtu: 1280,
             gateway_key,
-            psk: &psk,
+            psk: Some(&psk),
+            quic_seed: None,
+            gateway_spki: None,
             endpoint: &endpoint,
             plan: plan(),
             exit: Some(&one),
@@ -363,5 +387,36 @@ PersistentKeepalive = 25
         let widths: Vec<usize> = image.lines().map(|line| line.chars().count()).collect();
         assert!(widths.len() > 10, "{widths:?}");
         assert!(widths.iter().all(|width| *width == widths[0]), "{widths:?}");
+    }
+
+    #[test]
+    fn remote_x509_profile_omits_preshared_key_and_emits_hopak_quic_directives() {
+        let private_key = WgSecretKey::from_bytes(&[0x11; 32]);
+        let quic_seed = [0x22_u8; 32];
+        let gw_spki = QuicSpkiCommit::from_bytes([0x33_u8; 32]);
+        let endpoint: Endpoint = "vps.example.net:51820".parse().unwrap();
+        let (v4, v6) = plan().app(NodeId::new(20).unwrap()).unwrap();
+        let gateway_key = WgPublicKey::from_bytes(std::array::from_fn(|i| u8::try_from(i).unwrap()));
+        let text = render(&StockConfig {
+            private_key: Some(&private_key),
+            v4,
+            v6,
+            mtu: 1280,
+            gateway_key,
+            psk: None,
+            quic_seed: Some(&quic_seed),
+            gateway_spki: Some(gw_spki),
+            endpoint: &endpoint,
+            plan: plan(),
+            exit: None,
+        });
+        assert!(!text.contains("PresharedKey ="), "{}", text.as_str());
+        assert!(text.contains("# Hopak-QuicSeed = "), "{}", text.as_str());
+        assert!(text.contains("# Hopak-GatewaySpki = "), "{}", text.as_str());
+        assert!(
+            text.contains("Endpoint = vps.example.net:51820\n"),
+            "{}",
+            text.as_str()
+        );
     }
 }

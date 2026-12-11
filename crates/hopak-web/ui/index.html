@@ -85,6 +85,7 @@
       <nav aria-label="Console sections">
         <div class="nav-list" id="nav-list" role="tablist" aria-label="Hub administration sections">
           <button type="button" class="nav-item active" role="tab" aria-selected="true" id="nav-tab-overview" data-tab="overview">Overview</button>
+          <button type="button" class="nav-item" role="tab" aria-selected="false" id="nav-tab-graph" data-tab="graph">Network Graph</button>
           <button type="button" class="nav-item" role="tab" aria-selected="false" id="nav-tab-hub" data-tab="hub">Hub &amp; Connections</button>
           <button type="button" class="nav-item" role="tab" aria-selected="false" id="nav-tab-devices" data-tab="devices">Phones &amp; Laptops (QR)</button>
           <button type="button" class="nav-item" role="tab" aria-selected="false" id="nav-tab-members" data-tab="members">Linux Servers (Mesh)</button>
@@ -142,10 +143,55 @@
         </div>
         <div class="card">
           <div class="card-head">
+            <div>
+              <h3>Mesh Network Graph</h3>
+              <p class="section-hint">Live topology as this hub sees it — click any node to inspect traffic, endpoints, and actions.</p>
+            </div>
+            <button type="button" class="btn ghost xs" data-jump-tab="graph">Open Full Graph</button>
+          </div>
+          <div id="overview-graph-canvas" class="mg-viewport mg-viewport-preview"></div>
+          <div id="overview-graph-legend" class="mg-legend"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
             <h3>Active Mesh Peers &amp; Paths</h3>
             <span class="muted">Linux servers running <code>hopakd</code></span>
           </div>
           <div class="table-wrap" id="overview-peers"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Network Graph -->
+      <section id="tab-graph" class="tab-panel hidden" role="tabpanel" aria-labelledby="nav-tab-graph">
+        <div class="mg-workspace">
+          <div class="card mg-canvas-card">
+            <div class="card-head">
+              <div>
+                <h3>Mesh Topology</h3>
+                <p class="section-hint">This hub at the top, its mesh peers and directly attached devices below, and other hubs' devices from the signed roster. Use clicks or arrow keys to inspect nodes.</p>
+              </div>
+              <div class="mg-toolbar" role="toolbar" aria-label="Network graph controls">
+                <span id="graph-live-pill" class="pill ok">Live · 3s</span>
+                <button id="graph-mode-btn" type="button" class="btn ghost xs" aria-pressed="true">Detailed Boxes</button>
+                <button id="graph-live-btn" type="button" class="btn ghost xs">Pause Live</button>
+              </div>
+            </div>
+            <div id="graph-canvas" class="mg-viewport"></div>
+            <div id="graph-strip" class="mg-strip" aria-live="off"></div>
+            <div id="graph-legend" class="mg-legend"></div>
+          </div>
+
+          <aside id="graph-details-panel" class="card mg-details-card" aria-label="Selected mesh node details">
+            <div class="card-head">
+              <div>
+                <h3 id="graph-details-title">Node Details</h3>
+                <p id="graph-details-sub" class="section-hint">Select a node in the graph to inspect its status and actions.</p>
+              </div>
+              <span id="graph-details-pill" class="pill neutral">-</span>
+            </div>
+            <div id="graph-details-fields" class="kv-list"></div>
+            <div id="graph-details-actions" class="btn-row"></div>
+          </aside>
         </div>
       </section>
 
@@ -157,48 +203,25 @@
         <div class="card" id="hub-identity-card">
           <div class="card-head">
             <div>
-              <h3>Local Hub Identity, Endpoints &amp; Roles</h3>
+              <h3 id="hub-self-heading">Local Hub Identity, Endpoints &amp; Roles</h3>
               <p class="section-hint">Configure how spoke devices and sibling hubs reach this hub, which roles it serves, and which Hopak exit hubs it may route internet traffic through.</p>
             </div>
             <span id="hub-self-mesh-pill" class="pill neutral">Mesh IP: -</span>
           </div>
           <div id="hub-self-kv" class="kv-list" style="margin-bottom:14px"></div>
-          <form id="hub-self-form" class="stack-form">
-            <div class="form-grid">
-              <div class="field">
-                <label for="hub-self-spoke-ep">Gateway Endpoint for QR Devices (host:port)</label>
-                <input id="hub-self-spoke-ep" name="spoke_endpoint" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="hub.example.net:51820">
-              </div>
-              <div class="field">
-                <label for="hub-self-static-eps">Static Outer Endpoints for Other Hubs (comma separated)</label>
-                <input id="hub-self-static-eps" name="static_endpoints" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="198.51.100.10:51821, [2001:db8::10]:51821">
-              </div>
-              <div class="field">
-                <label for="hub-self-exits">Authorized Hopak Exit Hubs (priority order, comma separated)</label>
-                <input id="hub-self-exits" name="allow_exits" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="hub-eu, hub-us">
-              </div>
-              <div class="field">
-                <label for="hub-self-tags">Policy Tags (comma separated)</label>
-                <input id="hub-self-tags" name="tags" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="core, home">
-              </div>
-            </div>
-            <fieldset class="role-fieldset">
-              <legend>Local Hub Roles</legend>
-              <div class="perm-checks" id="hub-self-roles">
-                <label><input type="checkbox" value="coordinator"> <code>coordinator</code></label>
-                <label><input type="checkbox" value="relay"> <code>relay</code></label>
-                <label><input type="checkbox" value="gateway"> <code>gateway</code></label>
-                <label><input type="checkbox" value="witness"> <code>witness</code></label>
-                <label><input type="checkbox" value="exit"> <code>exit</code></label>
-                <label><input type="checkbox" value="edge"> <code>edge</code></label>
-              </div>
-            </fieldset>
+          <form id="hub-self-form" class="stack-form" method="post" aria-labelledby="hub-self-heading">
+            <div id="hub-self-editor"></div>
+            <div id="hub-self-changes" class="change-summary" aria-live="polite"></div>
+            <div id="hub-self-error" class="alert error hidden" role="alert"></div>
             <div class="btn-row" style="justify-content:space-between;align-items:center">
               <label class="check-row" for="hub-self-force">
                 <input id="hub-self-force" name="force" type="checkbox">
                 <span>Force sign even if other hubs have not announced a recent gossip head (<code>--force</code>)</span>
               </label>
-              <button id="hub-self-submit" class="btn primary" type="submit">Sign &amp; Save Hub Identity</button>
+              <div class="btn-row" style="margin-top:0">
+                <button id="hub-self-reset" class="btn ghost sm" type="button" disabled>Reset</button>
+                <button id="hub-self-submit" class="btn primary" type="submit">Sign &amp; Save Hub Identity</button>
+              </div>
             </div>
           </form>
         </div>
@@ -594,26 +617,34 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h3>Add Phone, Tablet, or Laptop (QR Code)</h3>
-              <p class="section-hint">Generates a one-time QR code &amp; <code>.conf</code> profile for the Hopak app (iOS / Android) or the stock WireGuard app on any OS.</p>
+              <h3 id="device-add-heading">Add Phone, Tablet, or Laptop (QR Code)</h3>
+              <p class="section-hint">Choose which mesh server acts as the device's entry point. This hub signs the device's X.509 <code>ML-DSA</code> certificate identity into the roster and generates a one-time QR code &amp; <code>.conf</code> profile.</p>
             </div>
           </div>
-          <form id="device-add-form" class="stack-form">
+          <form id="device-add-form" class="stack-form" method="post" action="/api/v1/devices" aria-labelledby="device-add-heading">
             <div class="form-grid">
               <div class="field">
                 <label for="dev-name">Device Name</label>
-                <input id="dev-name" name="name" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="my-phone">
+                <input id="dev-name" name="name" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" placeholder="my-phone">
+              </div>
+              <div class="field">
+                <label for="dev-gateway">Entry Point (Gateway Server)</label>
+                <select id="dev-gateway" name="gateway" aria-describedby="dev-gateway-status">
+                  <option value="">This hub (default)</option>
+                </select>
               </div>
               <div class="field">
                 <label for="dev-days">Expires After (days)</label>
-                <input id="dev-days" name="days" type="number" min="1" max="3650" value="180">
+                <input id="dev-days" name="days" type="number" min="1" max="3650" value="180" inputmode="numeric">
               </div>
             </div>
+
+            <div id="dev-gateway-status" class="entry-point-status hidden" role="status" aria-live="polite"></div>
 
             <div class="exit-box">
               <label class="check-row" for="dev-exit">
                 <input id="dev-exit" name="exit" type="checkbox">
-                <span><strong>Route all IPv4 internet traffic through this hub (Internet Exit)</strong> — protects public Wi-Fi traffic; leave unchecked for private mesh access only.</span>
+                <span><strong>Route all IPv4 internet traffic through <span id="dev-exit-target-name">this hub</span> (Internet Exit)</strong> — protects public Wi-Fi traffic; leave unchecked for private mesh access only.</span>
               </label>
               <div id="dev-dns-wrap" class="field hidden" style="margin-top:10px;margin-bottom:0">
                 <label for="dev-dns">Exit DNS Resolvers (required with Internet Exit — 1 to 4 public IPv4 addresses)</label>
@@ -622,7 +653,7 @@
             </div>
 
             <details class="advanced-details">
-              <summary>Advanced options (Home Wi-Fi LAN endpoint, policy tags, alternate gateway)</summary>
+              <summary>Advanced options (Home Wi-Fi LAN endpoint, policy tags)</summary>
               <div class="form-grid" style="margin-top:12px">
                 <div class="field">
                   <label for="dev-lan">Home Wi-Fi LAN Endpoint (2nd QR code if router lacks NAT loopback)</label>
@@ -632,15 +663,11 @@
                   <label for="dev-tags">Policy Tags (comma separated)</label>
                   <input id="dev-tags" name="tags" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="phone, personal">
                 </div>
-                <div class="field">
-                  <label for="dev-gateway">Gateway Member (leave empty for this hub)</label>
-                  <input id="dev-gateway" name="gateway" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="this hub">
-                </div>
               </div>
             </details>
 
             <div class="form-actions">
-              <button class="btn primary" type="submit">Add Device &amp; Show QR Code</button>
+              <button id="dev-submit-btn" class="btn primary" type="submit">Add Device &amp; Show QR Code</button>
             </div>
           </form>
         </div>
@@ -815,47 +842,91 @@ deny = ["hub:5432"]</code></pre>
         <div class="card">
           <div class="card-head">
             <div>
-              <h3>Issue Mobile Admin Certificate (mTLS)</h3>
-              <p class="section-hint">Mints an ECDSA P-256 client certificate + Hub CA bundle (<code>hpkadm1</code>) so you can manage this hub from the Hopak iOS or Android app's <strong>Admin</strong> tab over the VPN tunnel.</p>
+              <h3>Add Mobile Admin Device (QR Code)</h3>
+              <p class="section-hint">Creates a compact, one-time QR enrollment code (valid 15 min) for the Hopak iOS or Android app. Your phone generates its own key locally — no private key ever crosses the QR code.</p>
             </div>
           </div>
-          <form id="cert-issue-form" class="form-grid">
-            <div class="field">
-              <label for="cert-name">Admin Device Label</label>
-              <input id="cert-name" name="name" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="owner-phone">
-            </div>
-            <div class="field">
-              <label for="cert-spoke">Associated VPN Device Name (optional)</label>
-              <input id="cert-spoke" name="spoke" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="my-phone">
-            </div>
-            <div class="field">
-              <label for="cert-hub-url">Hub Admin URL (reachable over mesh)</label>
-              <input id="cert-hub-url" name="hub_url" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="https://100.80.7.1:8443">
-            </div>
-            <div class="field">
-              <label for="cert-days">Validity (days, 1–365)</label>
-              <input id="cert-days" name="days" type="number" min="1" max="365" value="90">
-            </div>
-            <fieldset class="role-fieldset span-full">
-              <legend>Granted Permissions</legend>
-              <div class="preset-row">
-                <button type="button" class="btn ghost xs" data-cert-preset="viewer">Preset: Viewer</button>
-                <button type="button" class="btn ghost xs" data-cert-preset="operator">Preset: Operator</button>
-                <button type="button" class="btn ghost xs" data-cert-preset="full">Preset: Full Admin</button>
+          <form id="cert-issue-form" class="stack-form">
+            <div class="form-grid">
+              <div class="field">
+                <label for="cert-name">Device Name</label>
+                <input id="cert-name" name="name" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="owner-phone">
               </div>
-              <div class="perm-checks" id="cert-perm-checks">
-                <label><input type="checkbox" value="read" checked> read</label>
-                <label><input type="checkbox" value="devices" checked> devices</label>
-                <label><input type="checkbox" value="invites"> invites</label>
-                <label><input type="checkbox" value="nodes"> nodes</label>
-                <label><input type="checkbox" value="policy"> policy</label>
-                <label><input type="checkbox" value="defense" checked> defense</label>
-                <label><input type="checkbox" value="certs"> certs</label>
-                <label><input type="checkbox" value="updates"> updates</label>
+            </div>
+
+            <fieldset class="role-fieldset">
+              <legend>Access Level</legend>
+              <div class="role-card-grid" id="cert-role-cards">
+                <label class="role-card">
+                  <input type="radio" name="cert_role" value="operator" checked>
+                  <span class="role-card-body">
+                    <strong>Operator (Recommended)</strong>
+                    <span class="muted xs-text">View status, add/remove devices, invites, and flood defense</span>
+                  </span>
+                </label>
+                <label class="role-card">
+                  <input type="radio" name="cert_role" value="full">
+                  <span class="role-card-body">
+                    <strong>Full Admin</strong>
+                    <span class="muted xs-text">All 8 permissions including policy, hub config, updates, and certs</span>
+                  </span>
+                </label>
+                <label class="role-card">
+                  <input type="radio" name="cert_role" value="viewer">
+                  <span class="role-card-body">
+                    <strong>Viewer</strong>
+                    <span class="muted xs-text">Read-only mesh overview, status, and diagnostics</span>
+                  </span>
+                </label>
+                <label class="role-card">
+                  <input type="radio" name="cert_role" value="custom">
+                  <span class="role-card-body">
+                    <strong>Custom Permissions</strong>
+                    <span class="muted xs-text">Pick exact individual permissions below</span>
+                  </span>
+                </label>
+              </div>
+              <div id="cert-custom-perms-wrap" class="hidden" style="margin-top:10px">
+                <div class="perm-checks" id="cert-perm-checks">
+                  <label><input type="checkbox" value="read" checked> read</label>
+                  <label><input type="checkbox" value="devices" checked> devices</label>
+                  <label><input type="checkbox" value="invites" checked> invites</label>
+                  <label><input type="checkbox" value="nodes"> nodes</label>
+                  <label><input type="checkbox" value="policy"> policy</label>
+                  <label><input type="checkbox" value="defense" checked> defense</label>
+                  <label><input type="checkbox" value="certs"> certs</label>
+                  <label><input type="checkbox" value="updates"> updates</label>
+                </div>
               </div>
             </fieldset>
+
+            <details class="advanced-details">
+              <summary>Advanced options (Hub URL, VPN device link, validity, offline bundle)</summary>
+              <div class="form-grid" style="margin-top:12px">
+                <div class="field">
+                  <label for="cert-hub-url">Hub Admin URL (auto-detected if left blank)</label>
+                  <input id="cert-hub-url" name="hub_url" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="https://100.80.7.1:8443">
+                </div>
+                <div class="field">
+                  <label for="cert-spoke">Associated VPN Device Name (optional)</label>
+                  <input id="cert-spoke" name="spoke" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="my-phone">
+                </div>
+                <div class="field">
+                  <label for="cert-days">Certificate Validity (days, 1–360)</label>
+                  <input id="cert-days" name="days" type="number" min="1" max="360" value="90">
+                </div>
+                <div class="field">
+                  <label for="cert-enroll-mode">Provisioning Method</label>
+                  <select id="cert-enroll-mode" name="enroll_mode">
+                    <option value="invite" selected>Compact QR Enrollment Invite (hpkadm2 · recommended)</option>
+                    <option value="legacy">Offline Certificate Bundle (hpkadm1 · file/paste fallback)</option>
+                  </select>
+                </div>
+              </div>
+            </details>
+
             <div class="form-actions">
-              <button class="btn primary" type="submit">Issue Mobile Admin Certificate</button>
+              <button id="cert-issue-submit" class="btn primary" type="submit">Generate Enrollment QR Code</button>
             </div>
           </form>
         </div>
@@ -904,18 +975,23 @@ deny = ["hub:5432"]</code></pre>
         <h1 id="vault-modal-title" class="modal-title">Unlock Authority Signing Key</h1>
         <button class="icon-btn" id="vault-modal-close" type="button" aria-label="Close authority unlock dialog">&times;</button>
       </div>
-      <p class="muted">
-        Enter the passphrase you chose during <code>hopak admin init</code> to unseal <code>/var/lib/hopak-admin/authority.key</code>. The key stays in zeroized RAM only until the idle timer expires or you lock it.
+      <div id="vault-custody-meta" class="custody-meta-row" aria-live="polite"></div>
+      <p id="vault-modal-desc" class="muted">
+        Unseal your authority signing key in zeroized RAM until the idle timer expires or you lock it.
       </p>
-      <form id="vault-unlock-form">
-        <div class="field">
-          <label for="vault-passphrase">Authority Key Passphrase</label>
-          <input id="vault-passphrase" name="passphrase" type="password" required autocomplete="current-password" placeholder="Authority key passphrase">
+      <form id="vault-unlock-form" method="post">
+        <div id="vault-secret-field" class="field">
+          <label id="vault-secret-label" for="vault-passphrase">Authority Key Passphrase</label>
+          <div class="secret-input-row">
+            <input id="vault-passphrase" name="passphrase" type="password" required autocomplete="current-password" enterkeyhint="done" aria-describedby="vault-secret-help" placeholder="Authority key passphrase">
+            <button id="vault-toggle-secret" class="btn ghost xs" type="button" aria-pressed="false" aria-label="Show secret">Show</button>
+          </div>
+          <span id="vault-secret-help" class="muted xs-text">Stays in zeroized RAM until idle expiry or lock.</span>
         </div>
         <div id="vault-error" class="alert error hidden" role="alert"></div>
         <div class="btn-row end">
           <button id="vault-lock-now" class="btn ghost hidden" type="button">Lock &amp; Wipe Now</button>
-          <button class="btn primary" type="submit">Unlock Authority Key</button>
+          <button id="vault-submit-btn" class="btn primary" type="submit">Unlock Authority Key</button>
         </div>
       </form>
     </div>
@@ -931,14 +1007,19 @@ deny = ["hub:5432"]</code></pre>
       <p id="secret-modal-note" class="muted"></p>
       <div id="secret-steps" class="secret-steps hidden"></div>
       <div id="secret-qr-wrap" class="qr-box"></div>
-      <div class="field">
-        <label id="secret-text-label" for="secret-text">Configuration / Bundle</label>
-        <textarea id="secret-text" class="code-editor" rows="7" readonly></textarea>
+      <div class="btn-row qr-actions">
+        <button id="secret-qr-zoom-btn" class="btn ghost sm" type="button" aria-pressed="false">Enlarge QR</button>
+        <button id="secret-copy-btn" class="btn ghost sm" type="button">Copy to Clipboard</button>
+        <button id="secret-download-btn" class="btn ghost sm" type="button">Download File</button>
+        <button id="secret-done-btn" class="btn primary sm" type="button">Done</button>
       </div>
-      <div class="btn-row end">
-        <button id="secret-copy-btn" class="btn ghost" type="button">Copy to Clipboard</button>
-        <button id="secret-download-btn" class="btn primary" type="button">Download File</button>
-      </div>
+      <details id="secret-raw-details" class="advanced-details" style="margin-top:12px">
+        <summary id="secret-text-label">Show Configuration / Bundle</summary>
+        <div class="field" style="margin-top:10px;margin-bottom:0">
+          <label for="secret-text" class="visually-hidden">Configuration or token text</label>
+          <textarea id="secret-text" class="code-editor" rows="6" readonly></textarea>
+        </div>
+      </details>
 
       <!-- Optional Second QR / Config for Home Wi-Fi LAN Endpoint -->
       <div id="secret-lan-section" class="lan-qr-section hidden">
@@ -959,56 +1040,37 @@ deny = ["hub:5432"]</code></pre>
   </dialog>
 
   <!-- Edit Hub / Peer-Hub Member Modal (<dialog>) -->
-  <dialog id="node-edit-modal" class="modal-dialog wide" aria-labelledby="node-edit-modal-title">
+  <dialog id="node-edit-modal" class="modal-dialog xwide" closedby="closerequest" aria-labelledby="node-edit-modal-title">
     <div class="modal-card wide">
       <div class="modal-head">
-        <h1 id="node-edit-modal-title" class="modal-title">Configure Hub Member</h1>
+        <div>
+          <h1 id="node-edit-modal-title" class="modal-title">Configure Hub Member</h1>
+          <p id="node-edit-subtitle" class="muted xs-text" style="margin:3px 0 0"></p>
+        </div>
         <button class="icon-btn" id="node-edit-close" type="button" aria-label="Close member configuration dialog">&times;</button>
       </div>
-      <p id="node-edit-subtitle" class="muted"></p>
-      <form id="node-edit-form" class="stack-form">
+      <div id="node-edit-meta" class="member-meta-strip"></div>
+      <form id="node-edit-form" class="stack-form" method="post" aria-labelledby="node-edit-modal-title">
         <input id="node-edit-name" name="name" type="hidden">
-        <div class="form-grid">
-          <div class="field span-full">
-            <label for="node-edit-static-eps">Static Outer Endpoints (comma separated host:port — leave empty to clear)</label>
-            <input id="node-edit-static-eps" name="static_endpoints" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="203.0.113.20:51821, [2001:db8::20]:51821">
-          </div>
-          <div class="field">
-            <label for="node-edit-spoke-ep">Gateway Endpoint for QR Devices (gateway role)</label>
-            <input id="node-edit-spoke-ep" name="spoke_endpoint" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="hub2.example.net:51820">
-          </div>
-          <div class="field">
-            <label for="node-edit-exits">Authorized Exit Hubs (priority order, comma separated)</label>
-            <input id="node-edit-exits" name="allow_exits" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="hub-eu, hub-us">
-          </div>
-          <div class="field span-full">
-            <label for="node-edit-tags">Policy Tags (comma separated)</label>
-            <input id="node-edit-tags" name="tags" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="relay, eu">
-          </div>
-        </div>
-        <fieldset class="role-fieldset">
-          <legend>Member Roles</legend>
-          <div class="perm-checks" id="node-edit-roles">
-            <label><input type="checkbox" value="coordinator"> <code>coordinator</code></label>
-            <label><input type="checkbox" value="relay"> <code>relay</code></label>
-            <label><input type="checkbox" value="gateway"> <code>gateway</code></label>
-            <label><input type="checkbox" value="witness"> <code>witness</code></label>
-            <label><input type="checkbox" value="exit"> <code>exit</code></label>
-            <label><input type="checkbox" value="edge"> <code>edge</code></label>
-          </div>
-        </fieldset>
+        <div id="node-edit-editor"></div>
+        <div id="node-edit-changes" class="change-summary" aria-live="polite"></div>
+        <div id="node-edit-error" class="alert error hidden" role="alert"></div>
         <label class="check-row" for="node-edit-force">
           <input id="node-edit-force" name="force" type="checkbox">
-          <span>Force sign if other hubs are offline (<code>--force</code>)</span>
+          <span>Force sign if other hubs have not announced a recent gossip head (<code>--force</code>)</span>
         </label>
-        <div class="btn-row end">
-          <button id="node-edit-cancel" class="btn ghost" type="button">Cancel</button>
-          <button class="btn primary" type="submit">Sign &amp; Update Member</button>
+        <div class="btn-row" style="justify-content:space-between;align-items:center">
+          <button id="node-edit-reset" class="btn ghost sm" type="button" disabled>Reset to Current</button>
+          <div class="btn-row" style="margin-top:0">
+            <button id="node-edit-cancel" class="btn ghost" type="button">Cancel</button>
+            <button id="node-edit-submit" class="btn primary" type="submit">Sign &amp; Save Changes</button>
+          </div>
         </div>
       </form>
     </div>
   </dialog>
 
+  <script src="/assets/graph.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

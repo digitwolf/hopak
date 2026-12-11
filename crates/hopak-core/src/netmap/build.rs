@@ -24,6 +24,7 @@ use crate::backend::DeviceId;
 use crate::candidate::sanitise;
 use crate::error::NetmapError;
 use crate::net::IpNet;
+use crate::tunnel::BackendKind;
 
 /// What nesting adds to a packet, in bytes: the WireGuard data header and tag (32), UDP (8) and IPv6 (40)
 /// (DESIGN.md section 5.6).
@@ -80,6 +81,7 @@ pub fn build_netmap(
 #[derive(Debug, Clone)]
 pub struct NetmapBuilder {
     me: NodeId,
+    gw_backend: BackendKind,
     compiled: Option<Cached>,
 }
 
@@ -95,9 +97,30 @@ struct Cached {
 }
 
 impl NetmapBuilder {
-    /// A builder for the netmaps of node `me`.
+    /// A builder for the netmaps of node `me` (defaults to `BackendKind::Kernel` spoke admission,
+    /// requiring a local WireGuard PSK for every installed spoke).
     pub fn new(me: NodeId) -> Self {
-        Self { me, compiled: None }
+        Self {
+            me,
+            gw_backend: BackendKind::Kernel,
+            compiled: None,
+        }
+    }
+
+    /// Configures the spoke-gateway backend (`hpk-gw0`) used for spoke admission.
+    ///
+    /// When `gw_backend` is [`BackendKind::Quinn`], spokes bound to this gateway whose roster entry
+    /// carries an authority-signed `quic_spki_commit` are admitted via X.509 `ML-DSA` mTLS without
+    /// requiring a local WireGuard preshared key (`TrustState::admit_quic_spoke`).
+    #[must_use]
+    pub const fn with_gateway_backend(mut self, gw_backend: BackendKind) -> Self {
+        self.gw_backend = gw_backend;
+        self
+    }
+
+    /// Updates the spoke-gateway backend (`hpk-gw0`) used for spoke admission on subsequent builds.
+    pub const fn set_gateway_backend(&mut self, gw_backend: BackendKind) {
+        self.gw_backend = gw_backend;
     }
 
     /// The node whose netmaps this builds.
@@ -123,12 +146,13 @@ impl NetmapBuilder {
         let Some(own) = state.member(me).or_else(|| state.contested_host(me)) else {
             return Err(refusal(state, me, serial, wall_now));
         };
+        let gw_backend = self.gw_backend;
         let contested_policy = state.has_contested_policy();
         let policy = self
             .policy(roster, hash, contested_policy)
             .as_ref()
             .map_err(|error| *error)?;
-        let mut build = Build::new(state, roster, own, wall_now);
+        let mut build = Build::new(state, roster, own, gw_backend, wall_now);
         let netmap = build.netmap(psks, policy);
         let netmap = netmap.map_err(|source| NetmapError::Address { serial, source })?;
         Ok((netmap, build.soonest))
@@ -235,8 +259,9 @@ struct Spokes<'a> {
     /// The unexpired spokes of each gateway that is a peer with full access, by the gateway's node id:
     /// their addresses are allowed on that gateway's entry.
     carried: BTreeMap<NodeId, Vec<&'a Spoke>>,
-    /// The unexpired spokes of this gateway whose preshared key it holds, in the order of the roster.
-    installed: Vec<(&'a Spoke, &'a Psk)>,
+    /// The unexpired spokes of this gateway admitted by local PSK or (on a QUIC gateway) by
+    /// authority-signed `quic_spki_commit`, in the order of the roster.
+    installed: Vec<(&'a Spoke, Option<&'a Psk>)>,
 }
 
 /// One build: the inputs, and the earliest change found so far.
@@ -246,6 +271,7 @@ struct Build<'a> {
     plan: AddressPlan,
     me: NodeId,
     own: &'a Member,
+    gw_backend: BackendKind,
     now: WallTime,
     /// The first second at which the roster is stale under the `enforce` mode, if it is fresh now: from
     /// then on this node is cut down (DESIGN.md section 10.3).
@@ -260,7 +286,13 @@ struct Build<'a> {
 }
 
 impl<'a> Build<'a> {
-    fn new(state: &'a TrustState, roster: &'a Roster, own: &'a Member, now: WallTime) -> Self {
+    fn new(
+        state: &'a TrustState,
+        roster: &'a Roster,
+        own: &'a Member,
+        gw_backend: BackendKind,
+        now: WallTime,
+    ) -> Self {
         let cut_from = state.freshness(now).and_then(|freshness| {
             let cuts =
                 freshness.mode == FreshnessMode::Enforce && freshness.verdict == FreshnessVerdict::Fresh;
@@ -272,6 +304,7 @@ impl<'a> Build<'a> {
             plan: roster.address_plan(),
             me: own.node_id(),
             own,
+            gw_backend,
             now,
             cut_from,
             own_static: false,
@@ -467,13 +500,16 @@ impl<'a> Build<'a> {
         let mut spokes = Spokes::default();
         for spoke in state.spokes() {
             let (node, gateway) = (spoke.node_id(), spoke.gateway());
-            // A gateway installs a spoke only from an entry that names it, has not lapsed and commits to
-            // the key it holds (DESIGN.md section 9.2); `admit_spoke` judges all three.
-            let admitted = psks
+            // A gateway installs a spoke from an entry that names it and has not lapsed/revoked: either
+            // via a matching local preshared key (WireGuard or dual-stack, DESIGN.md section 9.2) or, on
+            // a PQC QUIC gateway, via its authority-signed `quic_spki_commit` X.509 identity.
+            let admitted_psk = psks
                 .get(&node)
                 .filter(|psk| state.admit_spoke(me, node, psk, now).is_ok());
-            if let Some(psk) = admitted {
-                spokes.installed.push((spoke, psk));
+            if let Some(psk) = admitted_psk {
+                spokes.installed.push((spoke, Some(psk)));
+            } else if self.gw_backend == BackendKind::Quinn && state.admit_quic_spoke(me, node, now).is_ok() {
+                spokes.installed.push((spoke, None));
             } else if gateway != me
                 && carriers.contains(&gateway)
                 && !spoke.is_expired(now)
@@ -590,8 +626,9 @@ impl<'a> Build<'a> {
     }
 
     /// The peers of the spoke device, in the order of their keys: each with its two app addresses and its
-    /// preshared key (DESIGN.md sections 7.2 and 9.2). The spoke dials in and sends the keepalives.
-    fn spoke_peers(&self, installed: &[(&Spoke, &Psk)]) -> Result<Vec<Peer>, AddressError> {
+    /// optional preshared key / QUIC SPKI commitment (DESIGN.md sections 7.2 and 9.2). The spoke dials in
+    /// and sends the keepalives.
+    fn spoke_peers(&self, installed: &[(&Spoke, Option<&Psk>)]) -> Result<Vec<Peer>, AddressError> {
         let mut peers = BTreeMap::new();
         for (spoke, psk) in installed {
             let key = spoke.wg_key();
@@ -601,8 +638,9 @@ impl<'a> Build<'a> {
                 kind: PeerKind::Spoke(SpokePeer {
                     // The netmap is a second owner of the key: it outlives the borrow of the caller's map
                     // and hands the key on to the backend.
-                    psk: Psk::from_bytes(psk.expose_bytes()),
+                    psk: psk.map(|p| Psk::from_bytes(p.expose_bytes())),
                     commit: spoke.psk_commit(),
+                    quic_spki_commit: spoke.quic_spki_commit(),
                 }),
                 allowed_ips: self.app(spoke.node_id())?.to_vec(),
                 keepalive: Keepalive::Fixed { keepalive_s: 0 },
@@ -616,7 +654,7 @@ impl<'a> Build<'a> {
     /// The installed spokes whose entry has the grant of the internet exit, with their app addresses, in the
     /// order of their node ids (DESIGN.md section 9.2, row 138). `installed` is in the order of the roster.
     /// Its lapses are noted already, so an exit ends when its spoke does.
-    fn exits(&self, installed: &[(&Spoke, &Psk)]) -> Result<Vec<ExitSpoke>, AddressError> {
+    fn exits(&self, installed: &[(&Spoke, Option<&Psk>)]) -> Result<Vec<ExitSpoke>, AddressError> {
         let mut exits = Vec::new();
         for (spoke, _) in installed.iter().filter(|(spoke, _)| spoke.exit()) {
             let node = spoke.node_id();
@@ -670,7 +708,7 @@ impl<'a> Build<'a> {
     fn routes(
         &self,
         relays: &[Relay],
-        installed: &[(&Spoke, &Psk)],
+        installed: &[(&Spoke, Option<&Psk>)],
         own_v4: Ipv4Addr,
         own_v6: Ipv6Addr,
     ) -> Result<Vec<Route>, AddressError> {

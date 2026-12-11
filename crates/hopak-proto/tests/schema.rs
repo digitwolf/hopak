@@ -190,7 +190,8 @@ fn spoke() -> (wire::Spoke, Vec<u8>) {
 }
 
 /// `Invite { uint32 node_id = 1; string name = 2; bytes cred_pub = 3; bytes invite_wg_pub = 4;
-/// repeated string tags = 5; uint32 roles = 6; uint64 not_after = 7; string dial_endpoint = 8; }`
+/// repeated string tags = 5; uint32 roles = 6; uint64 not_after = 7; string dial_endpoint = 8;
+/// bytes quic_spki_commit = 9; }`
 fn invite() -> (wire::Invite, Vec<u8>) {
     let value = wire::Invite {
         node_id: 101_u32,
@@ -201,6 +202,7 @@ fn invite() -> (wire::Invite, Vec<u8>) {
         roles: 106_u32,
         not_after: WIDE + 7,
         dial_endpoint: String::from("f8"),
+        quic_spki_commit: vec![9; 32],
     };
     let bytes = [
         varint(1, 101),
@@ -212,6 +214,7 @@ fn invite() -> (wire::Invite, Vec<u8>) {
         varint(6, 106),
         varint(7, WIDE + 7),
         delimited(8, b"f8"),
+        delimited(9, &[9; 32]),
     ]
     .concat();
     (value, bytes)
@@ -338,6 +341,7 @@ fn a_node_record_has_the_layout_of_section_13_2() {
         next_wg_pub: vec![13; 32],
         key_issued_at: WIDE + 14,
         quic_spki_commit: vec![15; 32],
+        gw_quic_spki_commit: vec![16; 32],
     };
     let expected = [
         delimited(1, &[1; 32]),
@@ -356,6 +360,7 @@ fn a_node_record_has_the_layout_of_section_13_2() {
         delimited(13, &[13; 32]),
         varint(14, WIDE + 14),
         delimited(15, &[15; 32]),
+        delimited(16, &[16; 32]),
     ]
     .concat();
     check(&record, &expected);
@@ -416,12 +421,14 @@ fn a_token_has_the_layout_of_section_13_2() {
         node_id: 101_u32,
         wg_pub: vec![2; 32],
         endpoints: vec![endpoint; 2],
+        quic_spki_commit: vec![4; 32],
     };
     let introducer_bytes = [
         varint(1, 101),
         delimited(2, &[2; 32]),
         delimited(3, &endpoint_bytes),
         delimited(3, &endpoint_bytes),
+        delimited(4, &[4; 32]),
     ]
     .concat();
     check(&introducer, &introducer_bytes);

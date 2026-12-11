@@ -29,8 +29,8 @@ use std::sync::Arc;
 
 use hopak_proto::token::IntroducerEndpoint;
 use hopak_proto::{
-    AuthorityKeyCommit, JoinToken, MAX_ENDPOINTS, MeshId, NodeId, RosterHash, Serial, SigPublicKey,
-    TokenAuthority, WallTime, WgPublicKey,
+    AuthorityKeyCommit, JoinToken, MAX_ENDPOINTS, MeshId, NodeId, QuicSpkiCommit, RosterHash, Serial,
+    SigPublicKey, TokenAuthority, WallTime, WgPublicKey,
 };
 use hopak_trust::{Anchor, IdentitySecretKey, WgSecretKey};
 use zeroize::Zeroizing;
@@ -638,6 +638,9 @@ pub struct JoinAnchor {
     /// peer, and of the member stream's binding, until the node holds the host's record, and never once the
     /// join is over (ISSUES #43, [`Self::token_coordinator_key`]).
     pub coordinator_key: WgPublicKey,
+    /// Optional 32-byte commitment to the coordinator host's QUIC TLS SPKI carried in the join token so
+    /// `SelfIssued` PQC QUIC bootstrap fails closed without TOFU (DESIGN.md section 10.4).
+    pub coordinator_spki: Option<QuicSpkiCommit>,
     /// The public half of the invite's credential key: the `Invite` entry's `cred_pub`. With
     /// [`Self::invite_key`] it tells the token of this join from another.
     pub credential: SigPublicKey,
@@ -670,6 +673,7 @@ impl JoinAnchor {
             hash: token.roster_hash(),
             coordinator: coordinator.node_id(),
             coordinator_key: coordinator.wg_key(),
+            coordinator_spki: token.introducer().quic_spki_commit(),
             credential: invite.credential,
             invite_key: invite.wg,
             not_after: token.not_after(),
@@ -792,6 +796,11 @@ impl JoinAnchor {
             self.not_after.as_secs(),
             since.as_secs(),
         );
+        if let Some(commit) = self.coordinator_spki {
+            text.push_str("coordinator_spki ");
+            text.push_str(&hex(commit.as_bytes()));
+            text.push('\n');
+        }
         for endpoint in &self.endpoints {
             let line = match endpoint {
                 IntroducerEndpoint::Local(addr) => format!("endpoint local {addr}\n"),
@@ -859,8 +868,19 @@ impl JoinAnchor {
             "failed" => JoinProgress::Failed { since },
             _ => return Err(10),
         };
+        let (coordinator_spki, endpoint_start) = match lines
+            .get(10)
+            .and_then(|line| line.strip_prefix("coordinator_spki "))
+        {
+            Some(spki_hex) => {
+                let raw = parse_hex(spki_hex).ok_or(11_usize)?;
+                let commit = QuicSpkiCommit::try_from(raw.as_slice()).map_err(|_err| 11_usize)?;
+                (Some(commit), 11_usize)
+            }
+            None => (None, 10_usize),
+        };
         let mut endpoints = Vec::new();
-        for (index, line) in lines.iter().enumerate().skip(10) {
+        for (index, line) in lines.iter().enumerate().skip(endpoint_start) {
             let number = index.saturating_add(1);
             if endpoints.len() >= MAX_ENDPOINTS {
                 return Err(number);
@@ -883,6 +903,7 @@ impl JoinAnchor {
             hash,
             coordinator,
             coordinator_key,
+            coordinator_spki,
             credential,
             invite_key,
             not_after: WallTime::from(not_after),
@@ -1056,6 +1077,7 @@ mod tests {
             hash: RosterHash::try_from([0x11_u8; 32].as_slice()).unwrap(),
             coordinator: NodeId::new(1).unwrap(),
             coordinator_key: WgPublicKey::try_from([0xC1_u8; 32].as_slice()).unwrap(),
+            coordinator_spki: None,
             credential: SigPublicKey::ed25519([0xE5; 32]),
             invite_key: WgPublicKey::try_from([0xE6_u8; 32].as_slice()).unwrap(),
             not_after: WallTime::from(1_800_000_900),
@@ -1118,5 +1140,18 @@ mod tests {
         let failed = join_anchor(JoinProgress::Failed { since });
         assert!(failed.to_text().contains("\nprogress failed 1800000007\n"));
         assert_eq!(failed.token_coordinator_key(), None);
+
+        let mut pinned = join_anchor(JoinProgress::Enrolling { since });
+        pinned.coordinator_spki = Some(QuicSpkiCommit::from_bytes([0x7B; 32]));
+        let pinned_text = pinned.to_text();
+        assert!(
+            pinned_text.contains(&format!("\ncoordinator_spki {}\n", hex(&[0x7B; 32]))),
+            "{pinned_text}"
+        );
+        assert_eq!(JoinAnchor::from_text(&pinned_text), Ok(pinned));
+        assert_eq!(
+            JoinAnchor::from_text(&pinned_text.replace(&hex(&[0x7B; 32]), &hex(&[0x7B; 31]))),
+            Err(11)
+        );
     }
 }

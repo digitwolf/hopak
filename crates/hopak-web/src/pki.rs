@@ -97,6 +97,27 @@ pub const DEFAULT_CRL_VALIDITY_SECS: u64 = 7 * 86_400;
 /// Maximum RFC 5280 CRL `nextUpdate` validity span (360 days in seconds).
 pub const MAX_CRL_VALIDITY_SECS: u64 = 360 * 86_400;
 
+/// Payloads above this byte threshold use `EcLevel::L` (7% recovery) instead of `EcLevel::M`
+/// (15%) so screen-rendered QR codes stay at a lower version with larger physical modules,
+/// which mobile cameras focus and decode far more reliably than dense high-ECC grids.
+const QR_LOW_ECC_THRESHOLD_BYTES: usize = 220;
+
+/// ISO/IEC 18004 minimum quiet-zone margin in modules on all four sides of the QR matrix.
+const QR_QUIET_ZONE_MODULES: usize = 4;
+
+/// Minimum intrinsic SVG size in CSS pixels so low-version QR codes remain easy to scan.
+const QR_MIN_RENDER_PX: usize = 280;
+
+/// Maximum intrinsic SVG size in CSS pixels so QR codes fit comfortably inside admin modals
+/// while choosing an exact integer pixel-per-module scale whenever possible.
+const QR_MAX_RENDER_PX: usize = 380;
+
+/// Maximum pixel-per-module multiplier for very small QR matrices.
+const QR_MAX_PX_PER_MODULE: usize = 8;
+
+/// Minimum pixel-per-module multiplier so even dense fallback QR codes stay legible.
+const QR_MIN_PX_PER_MODULE: usize = 2;
+
 /// Maximum RFC 5280 certificate serial length in bytes.
 const MAX_CERT_SERIAL_LEN: usize = 20;
 
@@ -354,9 +375,14 @@ impl std::fmt::Debug for IosAdminBundlePayload {
 
 /// Wire JSON schema embedded inside a private-key-free `hpkadm2.<base64url>` CSR enrollment token.
 ///
-/// The mobile/CLI client generates its own non-exportable `ECDSA P-521` keypair locally in Keychain,
+/// The mobile/CLI client generates its own non-exportable `ECDSA P-521` (or `P-256`) keypair locally,
 /// signs a PKCS#10 CSR, and exchanges this one-time token for a signed client certificate over
 /// `POST /api/v1/admin/certs/enroll`. Zero private keys ever cross the network or QR code.
+///
+/// Newly minted tokens omit `ca_cert_der`, `spoke_name`, `permissions`, and `expires_at` so the
+/// QR code stays compact (~340 chars, QR version ~12) while keeping full 256-bit TLS pinning via
+/// `ca_fingerprint` and server-side enforcement of permissions and expiry. Legacy tokens carrying
+/// those fields remain accepted on decode.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct IosEnrollTokenPayload {
     /// Schema version (`2`).
@@ -369,18 +395,34 @@ pub struct IosEnrollTokenPayload {
     #[serde(with = "crate::backend::serde_zeroizing")]
     pub secret: Zeroizing<String>,
     /// Human-readable device label.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// Optional mesh spoke name.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional mesh spoke name (authoritatively stored on the hub; omitted in compact QR tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoke_name: Option<String>,
-    /// Granted permissions encoded into the issued certificate.
+    /// Granted permissions encoded into the issued certificate (authoritatively enforced on the hub;
+    /// omitted in compact QR tokens).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
-    /// One-time invite expiration timestamp (Unix seconds).
+    /// Optional one-time invite expiration timestamp in Unix seconds (authoritatively enforced on the
+    /// hub; omitted when zero in compact QR tokens).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub expires_at: u64,
-    /// Hub Admin CA certificate SHA-256 fingerprint (uppercase hex).
+    /// Hub Admin CA certificate SHA-256 fingerprint (uppercase hex; pins TLS bootstrap).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ca_fingerprint: String,
-    /// Standard base64 of the Hub Admin CA X.509 DER bytes (for TLS bootstrap pinning).
+    /// Optional standard base64 of the Hub Admin CA X.509 DER bytes (omitted in compact QR tokens;
+    /// clients pin the presented TLS chain to `ca_fingerprint` and verify the returned CA DER).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ca_cert_der: String,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T"
+)]
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl std::fmt::Debug for IosEnrollTokenPayload {
@@ -915,7 +957,7 @@ pub fn parse_enroll_token(text: &str) -> Result<IosEnrollTokenPayload, WebError>
     let bytes = Zeroizing::new(B64_URL.decode(encoded).map_err(|_err| WebError::InvalidInput {
         message: "enrollment token is not valid base64url".to_owned(),
     })?);
-    let payload: IosEnrollTokenPayload =
+    let mut payload: IosEnrollTokenPayload =
         serde_json::from_slice(&bytes).map_err(|_err| WebError::InvalidInput {
             message: "enrollment token JSON is malformed".to_owned(),
         })?;
@@ -923,6 +965,19 @@ pub fn parse_enroll_token(text: &str) -> Result<IosEnrollTokenPayload, WebError>
         return Err(WebError::InvalidInput {
             message: format!("unsupported enrollment token version {}", payload.v),
         });
+    }
+    if payload.ca_fingerprint.is_empty() {
+        if payload.ca_cert_der.is_empty() {
+            return Err(WebError::InvalidInput {
+                message: "enrollment token must include ca_fingerprint or ca_cert_der".to_owned(),
+            });
+        }
+        let ca_der = B64_STD
+            .decode(&payload.ca_cert_der)
+            .map_err(|_err| WebError::InvalidInput {
+                message: "enrollment token ca_cert_der is not valid base64".to_owned(),
+            })?;
+        payload.ca_fingerprint = cert_fingerprint(&ca_der);
     }
     Ok(payload)
 }
@@ -1004,31 +1059,60 @@ pub fn encode_pem(label: &str, der: &[u8]) -> String {
     out
 }
 
-/// Renders a self-contained SVG QR code string for `text` directly from the QR matrix.
+/// Renders a self-contained high-contrast SVG QR code string for `text` directly from the QR matrix.
+///
+/// Uses `EcLevel::L` for payloads longer than 220 bytes to minimize QR version and maximize
+/// on-screen module size, merges contiguous horizontal dark runs to prevent sub-pixel seams, and
+/// chooses an exact integer pixel-per-module scale within `[280, 380]` CSS pixels.
 pub fn render_qr_svg(text: &str) -> Result<String, WebError> {
     use std::fmt::Write as _;
 
-    let code = QrCode::new(text.as_bytes())
-        .or_else(|_err| QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::L))
-        .map_err(|_err| WebError::InvalidInput {
-            message: "payload is too large for a QR code".to_owned(),
-        })?;
+    let payload = text.as_bytes();
+    let code = if payload.len() <= QR_LOW_ECC_THRESHOLD_BYTES {
+        QrCode::with_error_correction_level(payload, qrcode::EcLevel::M)
+            .or_else(|_err| QrCode::with_error_correction_level(payload, qrcode::EcLevel::L))
+    } else {
+        QrCode::with_error_correction_level(payload, qrcode::EcLevel::L)
+    }
+    .map_err(|_err| WebError::InvalidInput {
+        message: "payload is too large for a QR code".to_owned(),
+    })?;
     let width = code.width();
-    let quiet = 4_usize;
+    let quiet = QR_QUIET_ZONE_MODULES;
     let total = width.saturating_add(quiet.saturating_mul(2));
-    let mut path = String::new();
-    for (idx, color) in code.to_colors().into_iter().enumerate() {
-        if color == QrColor::Dark {
-            let x = (idx % width).saturating_add(quiet);
-            let y = (idx / width).saturating_add(quiet);
-            let _infallible = write!(path, "M{x} {y}h1v1h-1z");
+    let px_per_module = (QR_MAX_RENDER_PX / total.max(1)).clamp(QR_MIN_PX_PER_MODULE, QR_MAX_PX_PER_MODULE);
+    let render_px = total
+        .saturating_mul(px_per_module)
+        .clamp(QR_MIN_RENDER_PX, QR_MAX_RENDER_PX);
+
+    let colors = code.to_colors();
+    let mut path = String::with_capacity(colors.len().saturating_mul(3));
+    for (row_idx, row) in colors.chunks_exact(width).enumerate() {
+        let y = row_idx.saturating_add(quiet);
+        let mut run_start: Option<usize> = None;
+        for (col_idx, &color) in row.iter().enumerate() {
+            if color == QrColor::Dark {
+                if run_start.is_none() {
+                    run_start = Some(col_idx);
+                }
+            } else if let Some(start) = run_start.take() {
+                let x = start.saturating_add(quiet);
+                let run_len = col_idx.saturating_sub(start);
+                let _infallible = write!(path, "M{x} {y}h{run_len}v1h-{run_len}z");
+            }
+        }
+        if let Some(start) = run_start {
+            let x = start.saturating_add(quiet);
+            let run_len = width.saturating_sub(start);
+            let _infallible = write!(path, "M{x} {y}h{run_len}v1h-{run_len}z");
         }
     }
     Ok(format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total} {total}\" \
-         width=\"240\" height=\"240\" shape-rendering=\"crispEdges\">\
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"QR code\" \
+         viewBox=\"0 0 {total} {total}\" width=\"{render_px}\" height=\"{render_px}\" \
+         shape-rendering=\"crispEdges\">\
          <rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\
-         <path d=\"{path}\" fill=\"#0f172a\"/></svg>"
+         <path d=\"{path}\" fill=\"#000000\"/></svg>"
     ))
 }
 
@@ -1612,10 +1696,87 @@ mod tests {
         assert_eq!(civil_from_unix(1_735_689_600), (2025, 1, 1, 0, 0, 0));
     }
 
+    #[test]
+    fn compact_enroll_token_keeps_qr_low_density_and_accepts_legacy_tokens() {
+        let now = 1_780_000_000;
+        let ca = AdminCa::generate(now).unwrap();
+        let compact = IosEnrollTokenPayload {
+            v: 2,
+            hub_url: "https://100.80.7.1:8443".to_owned(),
+            invite_id: "inv-0123456789abcdef".to_owned(),
+            secret: Zeroizing::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned()),
+            name: "owner-phone".to_owned(),
+            spoke_name: None,
+            permissions: Vec::new(),
+            expires_at: 0,
+            ca_fingerprint: ca.fingerprint(),
+            ca_cert_der: String::new(),
+        };
+        let encoded = encode_enroll_token(&compact).unwrap();
+        assert!(
+            encoded.len() < 420,
+            "compact hpkadm2 token should stay under 420 chars for low-version QR, got {}",
+            encoded.len()
+        );
+        let parsed = parse_enroll_token(&encoded).unwrap();
+        assert_eq!(parsed.v, 2);
+        assert_eq!(parsed.invite_id, "inv-0123456789abcdef");
+        assert_eq!(parsed.ca_fingerprint, ca.fingerprint());
+        assert_eq!(parsed.ca_cert_der, "");
+
+        let svg = render_qr_svg(&encoded).unwrap();
+        assert!(svg.contains("fill=\"#000000\""), "{svg}");
+        assert!(svg.contains("role=\"img\""), "{svg}");
+        // Extract viewBox total dimension: "viewBox=\"0 0 N N\"".
+        let (_, after_vb) = svg.split_once("viewBox=\"0 0 ").expect("viewBox");
+        let total: usize = after_vb
+            .split_whitespace()
+            .next()
+            .expect("total modules")
+            .parse()
+            .expect("usize");
+        assert!(
+            total <= 85,
+            "compact hpkadm2 QR should stay low-density (<= 85 modules incl. quiet zone), got {total}"
+        );
+
+        // Legacy hpkadm2 token carrying ca_cert_der without ca_fingerprint still parses and derives it.
+        let legacy = IosEnrollTokenPayload {
+            v: 2,
+            hub_url: "https://100.80.7.1:8443".to_owned(),
+            invite_id: "inv-fedcba9876543210".to_owned(),
+            secret: Zeroizing::new("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned()),
+            name: "legacy-phone".to_owned(),
+            spoke_name: Some("phone-spoke".to_owned()),
+            permissions: vec!["read".to_owned(), "devices".to_owned()],
+            expires_at: now + 900,
+            ca_fingerprint: String::new(),
+            ca_cert_der: B64_STD.encode(&ca.cert_der),
+        };
+        let legacy_tok = encode_enroll_token(&legacy).unwrap();
+        let legacy_parsed = parse_enroll_token(&legacy_tok).unwrap();
+        assert_eq!(legacy_parsed.ca_fingerprint, ca.fingerprint());
+        assert_ne!(legacy_parsed.ca_cert_der, "");
+
+        // Token omitting both ca_fingerprint and ca_cert_der must be rejected.
+        let unpinned = IosEnrollTokenPayload {
+            ca_fingerprint: String::new(),
+            ca_cert_der: String::new(),
+            ..compact
+        };
+        let unpinned_tok = encode_enroll_token(&unpinned).unwrap();
+        let _err = parse_enroll_token(&unpinned_tok).unwrap_err();
+    }
+
     proptest::proptest! {
         #[test]
         fn parse_ios_bundle_never_panics_on_hostile_strings(raw in ".*") {
             let _res = parse_ios_bundle(&raw);
+        }
+
+        #[test]
+        fn parse_enroll_token_never_panics_on_hostile_strings(raw in ".*") {
+            let _res = parse_enroll_token(&raw);
         }
 
         #[test]

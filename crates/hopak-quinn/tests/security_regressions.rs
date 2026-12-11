@@ -743,3 +743,220 @@ async fn crypto_10_tcp_listener_caps_per_source_handshakes_and_emits_timeout_tel
 
     backend.close().await;
 }
+
+struct HubFixture {
+    settings: QuinnSettings,
+    backend: QuinnBackend,
+    tap: hopak_quinn::PacketTap,
+    wg_pub: hopak_proto::WgPublicKey,
+    spki_commit: hopak_quinn::QuicSpkiCommit,
+    addr: SocketAddr,
+}
+
+async fn assert_wrong_bootstrap_seed_rejected(hub: &mut HubFixture, invite_wg: &WgSecretKey) {
+    let (mut rogue, tap_rogue) = spawn_self_issued_backend(
+        hub.settings.clone(),
+        invite_wg,
+        Some(QuicIdentitySeed::from_bytes(&[0xEE; 32])),
+    )
+    .await;
+    rogue.pin_peer_spki(hub.wg_pub, hub.spki_commit);
+    rogue
+        .apply(&[PeerOp::Upsert {
+            key: hub.wg_pub,
+            psk: None,
+            allowed_ips: vec![host_v6(IPV6_A)],
+            keepalive_s: 0,
+            initial_endpoint: Some(hub.addr),
+        }])
+        .await
+        .expect("rogue upsert hub");
+    tap_rogue
+        .send_ip(make_ipv6_packet(IPV6_B, IPV6_A, b"wrong invite quic seed"))
+        .await
+        .expect("rogue send");
+    assert!(
+        timeout(Duration::from_millis(300), hub.tap.recv_ip())
+            .await
+            .is_err(),
+        "wrong bootstrap QUIC seed must fail closed"
+    );
+    rogue.close().await;
+}
+
+async fn assert_member_transition_succeeds(
+    hub: &mut HubFixture,
+    invite_wg_pub: hopak_proto::WgPublicKey,
+    member_wg: &WgSecretKey,
+    member_quic_seed: QuicIdentitySeed,
+    member_spki_commit: hopak_quinn::QuicSpkiCommit,
+) {
+    let (mut member, tap_member) =
+        spawn_self_issued_backend(hub.settings.clone(), member_wg, Some(member_quic_seed)).await;
+    assert_eq!(member.local_spki_commit(), Some(member_spki_commit));
+    member.pin_peer_spki(hub.wg_pub, hub.spki_commit);
+    member
+        .apply(&[PeerOp::Upsert {
+            key: hub.wg_pub,
+            psk: None,
+            allowed_ips: vec![host_v6(IPV6_A)],
+            keepalive_s: 0,
+            initial_endpoint: Some(hub.addr),
+        }])
+        .await
+        .expect("member upsert hub");
+
+    hub.backend
+        .pin_peer_spki(member_wg.public_key(), member_spki_commit);
+    hub.backend
+        .apply(&[
+            PeerOp::Remove { key: invite_wg_pub },
+            PeerOp::Upsert {
+                key: member_wg.public_key(),
+                psk: None,
+                allowed_ips: vec![host_v6(IPV6_B)],
+                keepalive_s: 0,
+                initial_endpoint: None,
+            },
+        ])
+        .await
+        .expect("hub switch to member");
+
+    let member_pkt = make_ipv6_packet(IPV6_B, IPV6_A, b"pqc quic confirmed member");
+    tap_member.send_ip(member_pkt.clone()).await.expect("member send");
+    let got_member = timeout(Duration::from_secs(3), hub.tap.recv_ip())
+        .await
+        .expect("member packet must arrive after switching to permanent seed")
+        .expect("tap open");
+    assert_eq!(got_member, member_pkt);
+    member.close().await;
+}
+
+async fn spawn_bootstrap_hub(
+    invite_wg_pub: hopak_proto::WgPublicKey,
+    invite_spki_commit: hopak_quinn::QuicSpkiCommit,
+) -> HubFixture {
+    let hub_wg = WgSecretKey::from_bytes(&[0x11; 32]);
+    let settings = QuinnSettings {
+        cert_mode: CertMode::SelfIssued,
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ..QuinnSettings::default()
+    };
+    assert!(!settings.allow_unpinned_self_issued_tofu);
+    let (mut backend, tap) = spawn_self_issued_backend(
+        settings.clone(),
+        &hub_wg,
+        Some(QuicIdentitySeed::from_bytes(&[0xA1; 32])),
+    )
+    .await;
+    let addr = backend.local_udp_addr().expect("hub addr");
+    let spki_commit = backend.local_spki_commit().expect("hub SPKI commit");
+    backend.pin_peer_spki(invite_wg_pub, invite_spki_commit);
+    backend
+        .apply(&[PeerOp::Upsert {
+            key: invite_wg_pub,
+            psk: None,
+            allowed_ips: vec![host_v6(IPV6_B)],
+            keepalive_s: 0,
+            initial_endpoint: None,
+        }])
+        .await
+        .expect("hub upsert invite");
+    HubFixture {
+        settings,
+        backend,
+        tap,
+        wg_pub: hub_wg.public_key(),
+        spki_commit,
+        addr,
+    }
+}
+
+#[tokio::test]
+async fn pqc_quic_bootstrap_invite_spki_pinning_works_fail_closed_and_transitions_to_member() {
+    let mesh = hopak_proto::MeshId::from_bytes([0x42; 32]);
+    let newcomer_id = hopak_proto::NodeId::new(3).expect("node 3");
+    let invite_seed = hopak_trust::InviteSeed::from_bytes(&[0x5E; 32]);
+    let invite_wg = invite_seed.wg_key(mesh, newcomer_id).expect("invite wg");
+    let invite_wg_pub = invite_wg.public_key();
+    let invite_quic_raw = invite_seed
+        .quic_identity_seed(mesh, newcomer_id)
+        .expect("invite quic seed");
+    let invite_quic_seed = QuicIdentitySeed::from_bytes(invite_quic_raw.expose_bytes());
+    let invite_spki_der = hopak_quinn::derive_participant_spki_from_seed(
+        &invite_quic_seed,
+        invite_wg_pub,
+        hopak_core::PqSig::MlDsa87,
+    )
+    .expect("derive invite SPKI");
+    let invite_spki_commit = hopak_quinn::QuicSpkiCommit::compute(&invite_spki_der);
+
+    let mut hub = spawn_bootstrap_hub(invite_wg_pub, invite_spki_commit).await;
+    assert_wrong_bootstrap_seed_rejected(&mut hub, &invite_wg).await;
+
+    let member_wg = WgSecretKey::from_bytes(&[0x22; 32]);
+    let member_quic_seed = QuicIdentitySeed::from_bytes(&[0xB2; 32]);
+    let (mut newcomer, tap_newcomer) =
+        QuinnBackend::open_in_memory(DeviceId::Mesh, hub.settings.clone()).expect("open newcomer");
+    newcomer = newcomer.with_identity_seed(member_quic_seed.clone_secret());
+    assert!(newcomer.replace_identity_seed(invite_quic_seed));
+    newcomer.pin_peer_spki(hub.wg_pub, hub.spki_commit);
+    newcomer
+        .configure(&DeviceSpec {
+            device: DeviceId::Mesh,
+            private_key: WgSecretKey::from_bytes(invite_wg.expose_bytes()),
+            listen_port: 0,
+            mtu: 1360,
+        })
+        .await
+        .expect("configure newcomer bootstrap");
+    assert_eq!(newcomer.local_spki_commit(), Some(invite_spki_commit));
+    newcomer
+        .apply(&[PeerOp::Upsert {
+            key: hub.wg_pub,
+            psk: None,
+            allowed_ips: vec![host_v6(IPV6_A)],
+            keepalive_s: 0,
+            initial_endpoint: Some(hub.addr),
+        }])
+        .await
+        .expect("newcomer upsert hub");
+
+    let boot_pkt = make_ipv6_packet(IPV6_B, IPV6_A, b"pqc quic bootstrap hello");
+    tap_newcomer
+        .send_ip(boot_pkt.clone())
+        .await
+        .expect("bootstrap send");
+    let got_boot = timeout(Duration::from_secs(3), hub.tap.recv_ip())
+        .await
+        .expect("bootstrap packet must arrive over fail-closed PQC QUIC")
+        .expect("tap open");
+    assert_eq!(got_boot, boot_pkt);
+
+    let member_wg_for_live = WgSecretKey::from_bytes(member_wg.expose_bytes());
+    let member_seed_for_live = member_quic_seed.clone_secret();
+    assert!(newcomer.replace_identity_seed(member_quic_seed));
+    assert!(!newcomer.replace_identity_seed(QuicIdentitySeed::from_bytes(&[0xB2; 32])));
+    newcomer
+        .configure(&DeviceSpec {
+            device: DeviceId::Mesh,
+            private_key: member_wg,
+            listen_port: 0,
+            mtu: 1360,
+        })
+        .await
+        .expect("configure newcomer member");
+    let member_spki_commit = newcomer.local_spki_commit().expect("member SPKI commit");
+    assert_ne!(member_spki_commit, invite_spki_commit);
+    newcomer.close().await;
+
+    assert_member_transition_succeeds(
+        &mut hub,
+        invite_wg_pub,
+        &member_wg_for_live,
+        member_seed_for_live,
+        member_spki_commit,
+    )
+    .await;
+    hub.backend.close().await;
+}

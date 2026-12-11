@@ -6,6 +6,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use hopak_admin::error::AdminError;
+pub use hopak_admin::error::BackendError;
 use thiserror::Error;
 
 use crate::perms::Permission;
@@ -125,51 +127,13 @@ pub enum WebError {
     },
 }
 
-/// Errors returned by an [`crate::backend::AdminBackend`] implementation.
-#[derive(Debug, Error)]
-pub enum BackendError {
-    /// The sealed authority key has not been unlocked in the current session vault.
-    #[error("authority key is locked; unlock with the authority passphrase first")]
-    AuthorityLocked,
-
-    /// Passphrase failed to unseal the authority key.
-    #[error("invalid authority key passphrase")]
-    InvalidPassphrase,
-
-    /// Input parameters rejected by the Hopak domain or policy validator.
-    #[error("invalid request: {message}")]
-    InvalidRequest {
-        /// Safe explanation for the caller.
-        message: String,
-    },
-
-    /// Target member, spoke, or invite was not found.
-    #[error("not found: {message}")]
-    NotFound {
-        /// Safe explanation for the caller.
-        message: String,
-    },
-
-    /// Concurrent roster conflict or duplicate entry.
-    #[error("conflict: {message}")]
-    Conflict {
-        /// Safe explanation for the caller.
-        message: String,
-    },
-
-    /// Local agent (`hopakd`) or coordinator (`hopak-coord`) is unreachable or returned an error.
-    #[error("backend unavailable: {message}")]
-    Unavailable {
-        /// Safe explanation for the caller.
-        message: String,
-    },
-
-    /// Other internal backend failure.
-    #[error("backend error: {message}")]
-    Internal {
-        /// Safe error chain summary.
-        message: String,
-    },
+impl From<AdminError> for WebError {
+    fn from(err: AdminError) -> Self {
+        match err {
+            AdminError::InvalidInput { message } => Self::InvalidInput { message },
+            AdminError::Forbidden { actor, required } => Self::Forbidden { actor, required },
+        }
+    }
 }
 
 const _: () = {

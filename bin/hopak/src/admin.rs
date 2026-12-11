@@ -24,22 +24,26 @@ use anyhow::{Context, bail};
 use hopak_keystore::{AuthoritySigner, SoftwareAuthoritySigner};
 use hopak_proto::wire::{self, envelope::Msg, local_reply::Reply, local_request::Req};
 use hopak_proto::{
-    Endpoint, MAX_ENDPOINTS, Member, MeshId, NodeId, NodeRecord, NoticeCode, PskCommit, Roles, Roster,
-    RosterHash, Serial, SigPublicKey, Tag, WallTime, WgPublicKey,
+    Endpoint, MAX_ENDPOINTS, Member, MeshId, NodeId, NodeRecord, NoticeCode, PskCommit, QuicSpkiCommit,
+    Roles, Roster, RosterHash, Serial, SigPublicKey, Tag, WallTime, WgPublicKey,
 };
-use hopak_trust::{AuthoritySecretKey, Psk, SealParams, Signed, WgSecretKey, roster_hash};
+use hopak_trust::{Psk, SealParams, Signed, WgSecretKey, roster_hash};
 use hopakd::text::hex;
 use hopakd::{LocalClient, random};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::args::{
     ExitState, InitArgs, NodeSetArgs, Paths, RevokeArgs, SignArgs, SpokeAddArgs, SpokeExitArgs,
     SpokeRenewArgs, SpokeRmArgs,
 };
-use crate::authority::{AdminDir, LocalAuthoritySigner, PassphraseSource, adaptive_seal_params};
+use crate::authority::{
+    AdminDir, CustodyMode, LocalAuthoritySigner, PassphraseSource, adaptive_seal_params, inspect_signer_file,
+    provision_tpm_signer,
+};
 use crate::coord::CoordClient;
 use crate::roster::{self, Base, Removed};
 use crate::runner::{Clock, Console, Random, Runner, SystemConsole};
+use crate::secret_file::write_atomic_0600;
 use crate::signerd::SignerClient;
 use crate::stock::{self, Resolvers, StockConfig};
 use crate::untrusted::printable;
@@ -190,6 +194,8 @@ fn report_coordinator(out: &mut impl Write, verdict: &CoordVerdict, serial: Seri
 pub(crate) enum SessionSigner {
     /// In-process software or TPM authority signer.
     Local(LocalAuthoritySigner),
+    /// In-process signer checked out from `HopakAdminBackend`'s per-scope local vault (returned on drop).
+    Leased(Box<crate::web_backend::LocalSignerLease>),
     /// Out-of-process `hopak-signerd` over `AF_UNIX`.
     Remote {
         /// IPC client connected to `signer.sock`.
@@ -206,6 +212,7 @@ impl SessionSigner {
     pub(crate) fn public_key(&self) -> &SigPublicKey {
         match self {
             Self::Local(s) => s.public_key(),
+            Self::Leased(s) => s.public_key(),
             Self::Remote { public_key, .. } => public_key,
         }
     }
@@ -279,10 +286,10 @@ impl Session {
         })
     }
 
-    /// Step 1 using an already-unsealed authority key held in memory (used by `hopak web` local vault).
-    pub(crate) async fn open_with_unsealed(
+    /// Step 1 using a leased local authority signer checked out from `hopak web`'s per-scope vault.
+    pub(crate) async fn open_with_leased_signer(
         paths: &Paths,
-        authority: AuthoritySecretKey,
+        signer: crate::web_backend::LocalSignerLease,
         out: &mut impl Write,
         clock: Clock,
     ) -> anyhow::Result<Self> {
@@ -294,9 +301,6 @@ impl Session {
             bail!("the local agent belongs to no mesh yet: run hopak admin init");
         };
         let admin = AdminDir::new(&paths.admin_dir);
-        let sw = SoftwareAuthoritySigner::from_ed25519_seed(*authority.expose_bytes())
-            .context("preparing authority signer")?;
-        let signer = LocalAuthoritySigner::Software(sw);
         let mut anchor = admin
             .public_key()
             .ok()
@@ -321,7 +325,7 @@ impl Session {
             agent,
             admin,
             anchor,
-            authority: SessionSigner::Local(signer),
+            authority: SessionSigner::Leased(Box::new(signer)),
             mesh,
             me,
             base,
@@ -478,24 +482,14 @@ impl Session {
         let signed = match &mut self.authority {
             SessionSigner::Remote { client, scope, .. } => client.sign_roster(scope, roster).await?,
             SessionSigner::Local(local_signer) => {
-                let hash = roster_hash(roster);
-                if let Some((last, last_hash)) = self.admin.last_signed()?
-                    && serial <= last
-                    && hash != last_hash
-                {
-                    bail!(
-                        "roster {last} was signed here already, and the local agent holds only {}: it is \
-                         behind; refusing to sign serial {serial} with other content (DESIGN.md section 3.2)",
-                        self.base.roster().serial()
-                    );
-                }
-                let signed = local_signer
-                    .sign_roster(roster)
-                    .context("signing roster")?
-                    .into_wire();
-                self.admin.record_signed(serial, hash, &signed)?;
-                signed
+                sign_local_and_record(&self.admin, self.base.roster().serial(), local_signer, roster)?
             }
+            SessionSigner::Leased(leased_signer) => sign_local_and_record(
+                &self.admin,
+                self.base.roster().serial(),
+                &mut **leased_signer,
+                roster,
+            )?,
         };
         writeln!(out, "signed: roster {serial}")?;
         Ok(signed)
@@ -587,6 +581,28 @@ impl Session {
 
 /// How long step 4 waits for the peers that were live to announce the new roster.
 const ANSWER_WAIT: Duration = Duration::from_secs(3);
+
+fn sign_local_and_record(
+    admin: &AdminDir,
+    base_serial: Serial,
+    signer: &mut impl AuthoritySigner,
+    roster: &Roster,
+) -> anyhow::Result<wire::Signed> {
+    let serial = roster.serial();
+    let hash = roster_hash(roster);
+    if let Some((last, last_hash)) = admin.last_signed()?
+        && serial <= last
+        && hash != last_hash
+    {
+        bail!(
+            "roster {last} was signed here already, and the local agent holds only {base_serial}: it is \
+             behind; refusing to sign serial {serial} with other content (DESIGN.md section 3.2)"
+        );
+    }
+    let signed_wire = signer.sign_roster(roster).context("signing roster")?.into_wire();
+    admin.record_signed(serial, hash, &signed_wire)?;
+    Ok(signed_wire)
+}
 /// How often it looks.
 const ANSWER_LOOK: Duration = Duration::from_millis(250);
 
@@ -613,15 +629,24 @@ async fn connect_and_unseal(
         bail!("the local agent belongs to no mesh yet: run hopak admin init");
     };
     let admin = AdminDir::new(&paths.admin_dir);
-    let passphrase = PassphraseSource::from_option(passphrase_file).read(PROMPT, false)?;
+    let custody = if let Some(path) = key_file {
+        inspect_signer_file(path)
+    } else {
+        admin.custody_info()
+    };
+    let passphrase = if custody.mode == CustodyMode::TpmPcrOnly {
+        None
+    } else {
+        Some(PassphraseSource::from_option(passphrase_file).read(custody.mode.unlock_prompt(), false)?)
+    };
     let (anchor, authority) = if let Some(path) = key_file {
-        let authority = crate::authority::open_signer_file(path, &passphrase, Some(mesh))?;
+        let authority = crate::authority::open_signer_file(path, passphrase.as_ref(), Some(mesh))?;
         let anchor = admin
             .public_key()?
             .unwrap_or_else(|| authority.public_key().clone());
         (anchor, authority)
     } else {
-        let authority = admin.open_signer(&passphrase, Some(mesh))?;
+        let authority = admin.open_signer(passphrase.as_ref(), Some(mesh))?;
         let anchor = if let Ok(Some(kept)) = admin.public_key() {
             kept
         } else {
@@ -645,8 +670,13 @@ pub(crate) fn kept_public_key(
     if let Some(key) = admin.public_key()? {
         return Ok(key);
     }
-    let passphrase = PassphraseSource::from_option(passphrase_file).read(PROMPT, false)?;
-    let key = admin.open_signer(&passphrase, None)?.public_key().clone();
+    let custody = admin.custody_info();
+    let passphrase = if custody.mode == CustodyMode::TpmPcrOnly {
+        None
+    } else {
+        Some(PassphraseSource::from_option(passphrase_file).read(custody.mode.unlock_prompt(), false)?)
+    };
+    let key = admin.open_signer(passphrase.as_ref(), None)?.public_key().clone();
     admin.keep_public_key(&key)?;
     writeln!(
         out,
@@ -1117,6 +1147,31 @@ pub fn endpoint_with_default(text: &str, default_port: u16) -> anyhow::Result<En
 /// `hopak admin init` (DESIGN.md section 15.1, step 3). Roster 1 is signed at `runner`'s clock, and the
 /// authority key, the mesh id and the mesh prefix are drawn from its random source; the salt and the nonce
 /// that seal the key in its file come from the operating system ([`AdminDir::create_key`]).
+const TPM_INIT_PIN_PROMPT: &str = "owner PIN for the TPM 2.0 authority key (min 8 chars): ";
+
+/// Desired authority key custody when initializing a new mesh (`hopak admin init` and `hopak-web`).
+pub(crate) enum InitCustody {
+    /// Hardware TPM 2.0 `HybridP256MlDsa87` bound to PCR `[0, 2, 7]` (PIN-less when `pin` is `None`).
+    Tpm {
+        pin: Option<hopak_trust::Passphrase>,
+        seal_params: SealParams,
+        mock_tpm_state: bool,
+    },
+    /// Software post-quantum `HybridEd25519MlDsa87` sealed in `hpkseal` v2 (`authority.key`).
+    SoftwareHybrid {
+        passphrase: hopak_trust::Passphrase,
+        seal_params: SealParams,
+    },
+    /// Legacy software `Ed25519` sealed in `hpkseal` v2 (`authority.key`; for compatibility/tests).
+    LegacyEd25519 {
+        passphrase: hopak_trust::Passphrase,
+        seal_params: SealParams,
+    },
+}
+
+/// `hopak admin init`: creates a new mesh and initializes its authority key (TPM 2.0 +
+/// `HybridP256MlDsa87` PCR-only by default when `/dev/tpmrm0` is available, falling back to
+/// `HybridEd25519MlDsa87` sealed in `hpkseal` v2).
 pub async fn init(
     paths: &Paths,
     args: &InitArgs,
@@ -1126,8 +1181,8 @@ pub async fn init(
     let admin = AdminDir::new(&paths.admin_dir);
     if admin.has_key() {
         bail!(
-            "an authority key exists at {}: this host has created a mesh already",
-            admin.key_path().display()
+            "an authority key exists in {}: this host has created a mesh already",
+            paths.admin_dir.display()
         );
     }
     let mut agent_precheck = LocalClient::connect(&paths.agent_socket)
@@ -1137,25 +1192,70 @@ pub async fn init(
         bail!("the local agent belongs to mesh {mesh} as node {node} already");
     }
     drop(agent_precheck);
-    let source = PassphraseSource::from_option(args.passphrase_file.clone());
-    let seal_params = adaptive_seal_params(&source);
-    let passphrase = source.read_for_software_seal(PROMPT, false)?;
-    let _created = init_with_passphrase_params(
-        paths,
-        args,
-        passphrase,
-        seal_params,
-        &runner.random,
-        &runner.clock,
-        out,
-    )
-    .await?;
-    writeln!(
-        out,
-        "\nCopy {} off this machine and write the passphrase down: without both, nothing can be signed \
-         and the only recovery is a new mesh.",
-        admin.key_path().display()
-    )?;
+
+    let use_tpm = if args.legacy_ed25519 || args.software {
+        false
+    } else if args.mock_tpm_state || args.tpm_pin {
+        true
+    } else if args.passphrase_file.is_some() {
+        false
+    } else {
+        hopak_keystore::tpm_hardware_available()
+    };
+
+    let custody = if use_tpm {
+        let want_pin = args.tpm_pin || args.passphrase_file.is_some();
+        if want_pin {
+            let source = PassphraseSource::from_option(args.passphrase_file.clone());
+            let seal_params = adaptive_seal_params(&source);
+            let pin = source.read_for_tpm_pin(TPM_INIT_PIN_PROMPT, true)?;
+            InitCustody::Tpm {
+                pin: Some(pin),
+                seal_params,
+                mock_tpm_state: args.mock_tpm_state,
+            }
+        } else {
+            InitCustody::Tpm {
+                pin: None,
+                seal_params: SealParams::RFC9106_SECOND,
+                mock_tpm_state: args.mock_tpm_state,
+            }
+        }
+    } else {
+        let source = PassphraseSource::from_option(args.passphrase_file.clone());
+        let seal_params = adaptive_seal_params(&source);
+        let passphrase = source.read_for_software_seal(PROMPT, false)?;
+        if args.legacy_ed25519 {
+            InitCustody::LegacyEd25519 {
+                passphrase,
+                seal_params,
+            }
+        } else {
+            InitCustody::SoftwareHybrid {
+                passphrase,
+                seal_params,
+            }
+        }
+    };
+
+    let is_tpm = matches!(custody, InitCustody::Tpm { .. });
+    let _created = init_with_custody(paths, args, custody, &runner.random, &runner.clock, out).await?;
+    if is_tpm {
+        writeln!(
+            out,
+            "\nTPM 2.0 hardware custody is active in {}: keep an offline backup root key via \
+             `hopak admin authority add` + `split-recovery` so hardware replacement or BIOS/PCR changes \
+             never lock you out.",
+            admin.tpm_bundle_path().display()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "\nCopy {} off this machine and write the passphrase down: without both, nothing can be signed \
+             and the only recovery is a new mesh.",
+            admin.key_path().display()
+        )?;
+    }
     writeln!(
         out,
         "\nNext steps:\n  \
@@ -1168,41 +1268,21 @@ pub async fn init(
 
 /// Core `init` workflow shared by `hopak admin init` and `hopak-web` (`POST /api/v1/hub/init`).
 ///
-/// Seals `authority.key` inside `spawn_blocking` so Argon2id + `fsync` never block Tokio workers.
-pub(crate) async fn init_with_passphrase(
+/// Seals `authority.key` or provisions `authority.tpm` inside `spawn_blocking` so Argon2id, TPM
+/// ESAPI calls, and `fsync` never block Tokio workers.
+pub(crate) async fn init_with_custody(
     paths: &Paths,
     args: &InitArgs,
-    passphrase: hopak_trust::Passphrase,
+    custody: InitCustody,
     random_src: &Random,
     clock: &Clock,
     out: &mut impl Write,
-) -> anyhow::Result<(AuthoritySecretKey, MeshId, hopak_proto::Mesh4, Endpoint, Serial)> {
-    init_with_passphrase_params(
-        paths,
-        args,
-        passphrase,
-        SealParams::RFC9106_SECOND,
-        random_src,
-        clock,
-        out,
-    )
-    .await
-}
-
-async fn init_with_passphrase_params(
-    paths: &Paths,
-    args: &InitArgs,
-    passphrase: hopak_trust::Passphrase,
-    seal_params: SealParams,
-    random_src: &Random,
-    clock: &Clock,
-    out: &mut impl Write,
-) -> anyhow::Result<(AuthoritySecretKey, MeshId, hopak_proto::Mesh4, Endpoint, Serial)> {
+) -> anyhow::Result<(LocalAuthoritySigner, MeshId, hopak_proto::Mesh4, Endpoint, Serial)> {
     let admin = AdminDir::new(&paths.admin_dir);
     if admin.has_key() {
         bail!(
-            "an authority key exists at {}: this host has created a mesh already",
-            admin.key_path().display()
+            "an authority key exists in {}: this host has created a mesh already",
+            paths.admin_dir.display()
         );
     }
     let mut agent = LocalClient::connect(&paths.agent_socket)
@@ -1212,18 +1292,18 @@ async fn init_with_passphrase_params(
         bail!("the local agent belongs to mesh {mesh} as node {node} already");
     }
 
-    let (authority, mesh, mesh4) = new_mesh(random_src)?;
+    let (mesh, mesh4) = new_mesh_ids(random_src)?;
     let now = clock.now();
-    // The agent takes its anchor once and for good, and the authority key exists only in this process
-    // until it is sealed below: whatever can refuse the arguments or the admin directory runs before the
-    // agent is told the mesh, or a typo would leave an agent bound to a mesh whose key is gone.
-    preflight(mesh, &authority, mesh4, args, now)?;
     admin.prepare()?;
+
+    let (mut signer, sealed_artifact) = prepare_init_signer(&admin, custody, mesh, random_src).await?;
+    let pub_key = signer.public_key().clone();
+    preflight(mesh, &pub_key, mesh4, args, now)?;
 
     let request = wire::LocalRequest::from(Req::Init(wire::LocalInit {
         mesh_id: mesh.into(),
         node_id: roster::HUB.into(),
-        authority_pub: authority.public_key().to_wire(),
+        authority_pub: pub_key.to_wire(),
     }));
     let reply = agent
         .request(&request)
@@ -1252,80 +1332,198 @@ async fn init_with_passphrase_params(
         identity.key_id()
     )?;
 
-    let message = roster::init_roster(
-        mesh,
-        &authority.public_key(),
-        mesh4,
-        &args.name,
-        &identity,
-        &endpoint,
-        now,
-    );
+    let message = roster::init_roster(mesh, &pub_key, mesh4, &args.name, &identity, &endpoint, now);
     let payload = hopak_proto::signed::encode_payload(&message).context("encoding roster 1")?;
     let roster = Roster::from_payload(payload).context("roster 1 breaks a rule")?;
-    let signed = authority.sign(&roster).into_wire();
+    let signed_wire = signer
+        .sign_roster(&roster)
+        .context("signing roster 1 with the new authority key")?
+        .into_wire();
     let serial = roster.serial();
     let hash = roster_hash(&roster);
-    let admin_for_seal = admin.clone();
-    let key_for_seal = AuthoritySecretKey::from_bytes(authority.expose_bytes());
-    let signed_for_seal = signed.clone();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        admin_for_seal.create_key_for_mesh(&key_for_seal, &passphrase, Some(mesh), seal_params)?;
-        admin_for_seal.keep_public_key(&key_for_seal.public_key())?;
-        admin_for_seal.record_signed(serial, hash, &signed_for_seal)?;
-        Ok(())
-    })
-    .await
-    .context("sealing authority key task panicked")??;
-
-    writeln!(out, "authority key: sealed in {}", admin.key_path().display())?;
+    persist_init_authority(
+        &admin,
+        sealed_artifact,
+        mesh,
+        &pub_key,
+        serial,
+        hash,
+        &signed_wire,
+        signer.custody_mode(),
+        out,
+    )
+    .await?;
     writeln!(
         out,
         "signed: roster {serial}: mesh4 {mesh4}, hub {:?} with every role, devices reach it at {endpoint}",
         args.name
     )?;
-    hand_to_agent(&mut agent, &signed, serial).await?;
+    hand_to_agent(&mut agent, &signed_wire, serial).await?;
     writeln!(out, "agent: holds roster {serial}")?;
 
-    give_coordinator_the_mesh(paths, mesh, &authority, &signed, &record_wire, out).await;
-    Ok((authority, mesh, mesh4, endpoint, serial))
+    give_coordinator_the_mesh(paths, mesh, &pub_key, &signed_wire, &record_wire, out).await;
+    Ok((signer, mesh, mesh4, endpoint, serial))
 }
 
-/// The authority key, the mesh id and the mesh prefix of a new mesh, drawn from `random` in that order.
-fn new_mesh(random: &Random) -> anyhow::Result<(AuthoritySecretKey, MeshId, hopak_proto::Mesh4)> {
-    let mut secret = [0_u8; 32];
-    random.fill(&mut secret, "the authority key")?;
-    let authority = AuthoritySecretKey::from_bytes(&secret);
-    secret.zeroize();
+#[expect(
+    clippy::too_many_arguments,
+    reason = "persisting init authority needs admin dir, artifact, mesh, pubkey, serial, hash, wire, mode, out"
+)]
+async fn persist_init_authority(
+    admin: &AdminDir,
+    sealed_artifact: InitSealedArtifact,
+    mesh: MeshId,
+    pub_key: &SigPublicKey,
+    serial: Serial,
+    hash: RosterHash,
+    signed_wire: &wire::Signed,
+    custody_mode: CustodyMode,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let admin_for_save = admin.clone();
+    let pub_for_save = pub_key.clone();
+    let signed_for_save = signed_wire.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        match sealed_artifact {
+            InitSealedArtifact::TpmBundle(bytes) => {
+                write_atomic_0600(&admin_for_save.tpm_bundle_path(), &bytes)?;
+            }
+            InitSealedArtifact::Software {
+                signer: sw,
+                passphrase,
+                seal_params,
+            } => {
+                admin_for_save.create_software_signer(&sw, &passphrase, Some(mesh), seal_params)?;
+            }
+        }
+        admin_for_save.keep_public_key(&pub_for_save)?;
+        admin_for_save.record_signed(serial, hash, &signed_for_save)?;
+        Ok(())
+    })
+    .await
+    .context("saving authority key task panicked")??;
+
+    match custody_mode {
+        CustodyMode::TpmPcrOnly => writeln!(
+            out,
+            "authority key: TPM 2.0 {} (PCR [0, 2, 7], PIN-less) saved in {}",
+            pub_key.alg(),
+            admin.tpm_bundle_path().display()
+        )?,
+        CustodyMode::TpmPin => writeln!(
+            out,
+            "authority key: TPM 2.0 {} (PCR [0, 2, 7] + owner PIN) saved in {}",
+            pub_key.alg(),
+            admin.tpm_bundle_path().display()
+        )?,
+        CustodyMode::SoftwareV2 | CustodyMode::SoftwareV1 | CustodyMode::None => writeln!(
+            out,
+            "authority key: sealed {} (hpkseal v2) in {}",
+            pub_key.alg(),
+            admin.key_path().display()
+        )?,
+    }
+    Ok(())
+}
+
+enum InitSealedArtifact {
+    TpmBundle(Vec<u8>),
+    Software {
+        signer: SoftwareAuthoritySigner,
+        passphrase: hopak_trust::Passphrase,
+        seal_params: SealParams,
+    },
+}
+
+async fn prepare_init_signer(
+    admin: &AdminDir,
+    custody: InitCustody,
+    mesh: MeshId,
+    random_src: &Random,
+) -> anyhow::Result<(LocalAuthoritySigner, InitSealedArtifact)> {
+    match custody {
+        InitCustody::Tpm {
+            pin,
+            seal_params,
+            mock_tpm_state,
+        } => {
+            let admin_clone = admin.clone();
+            let (signer, encoded) = tokio::task::spawn_blocking(move || {
+                provision_tpm_signer(&admin_clone, pin, Some(mesh), seal_params, mock_tpm_state)
+            })
+            .await
+            .context("TPM provisioning worker panicked")??;
+            Ok((signer, InitSealedArtifact::TpmBundle(encoded)))
+        }
+        InitCustody::SoftwareHybrid {
+            passphrase,
+            seal_params,
+        } => {
+            let mut ed_seed = [0_u8; 32];
+            let mut pq_seed = [0_u8; 32];
+            random_src.fill(&mut ed_seed, "the hybrid Ed25519 authority seed")?;
+            random_src.fill(&mut pq_seed, "the hybrid ML-DSA-87 authority seed")?;
+            let signer = SoftwareAuthoritySigner::from_hybrid_ed25519_mldsa87_seeds(ed_seed, pq_seed)
+                .context("generating HybridEd25519MlDsa87 authority key")?;
+            let signer_copy = SoftwareAuthoritySigner::from_hybrid_ed25519_mldsa87_seeds(ed_seed, pq_seed)
+                .context("cloning HybridEd25519MlDsa87 authority key for sealing")?;
+            ed_seed.zeroize();
+            pq_seed.zeroize();
+            Ok((
+                LocalAuthoritySigner::Software(signer),
+                InitSealedArtifact::Software {
+                    signer: signer_copy,
+                    passphrase,
+                    seal_params,
+                },
+            ))
+        }
+        InitCustody::LegacyEd25519 {
+            passphrase,
+            seal_params,
+        } => {
+            let mut secret = [0_u8; 32];
+            random_src.fill(&mut secret, "the authority key")?;
+            let signer = SoftwareAuthoritySigner::from_ed25519_seed(secret)
+                .context("generating Ed25519 authority key")?;
+            let signer_copy = SoftwareAuthoritySigner::from_ed25519_seed(secret)
+                .context("cloning Ed25519 authority key for sealing")?;
+            secret.zeroize();
+            Ok((
+                LocalAuthoritySigner::Software(signer),
+                InitSealedArtifact::Software {
+                    signer: signer_copy,
+                    passphrase,
+                    seal_params,
+                },
+            ))
+        }
+    }
+}
+
+/// The mesh id and the mesh prefix of a new mesh, drawn from `random` in that order.
+fn new_mesh_ids(random: &Random) -> anyhow::Result<(MeshId, hopak_proto::Mesh4)> {
     let mut mesh_id = [0_u8; 32];
     random.fill(&mut mesh_id, "the mesh id")?;
     let mesh = MeshId::from_bytes(mesh_id);
     let mut prefix = [0_u8; 2];
     random.fill(&mut prefix, "the mesh prefix")?;
     let mesh4 = roster::mesh4_from(prefix)?;
-    Ok((authority, mesh, mesh4))
+    Ok((mesh, mesh4))
 }
 
 /// Checks the arguments of `init` as roster 1 will use them at `now`, with a stand-in for the agent's
 /// identity key and the default gateway port: the name, the endpoint and the roster's rules.
 fn preflight(
     mesh: MeshId,
-    authority: &AuthoritySecretKey,
+    authority_pub: &SigPublicKey,
     mesh4: hopak_proto::Mesh4,
     args: &InitArgs,
     now: hopak_proto::WallTime,
 ) -> anyhow::Result<()> {
     let endpoint = endpoint_with_default(&args.endpoint, hopakd::record::Ports::default().gw)?;
     let stand_in = hopak_trust::IdentitySecretKey::from_bytes(&[0x01; 32]).public_key();
-    let message = roster::init_roster(
-        mesh,
-        &authority.public_key(),
-        mesh4,
-        &args.name,
-        &stand_in,
-        &endpoint,
-        now,
-    );
+    let message = roster::init_roster(mesh, authority_pub, mesh4, &args.name, &stand_in, &endpoint, now);
     let payload = hopak_proto::signed::encode_payload(&message).context("encoding roster 1")?;
     Roster::from_payload(payload).context("roster 1 breaks a rule")?;
     Ok(())
@@ -1337,7 +1535,7 @@ fn preflight(
 async fn give_coordinator_the_mesh(
     paths: &Paths,
     mesh: MeshId,
-    authority: &AuthoritySecretKey,
+    authority_pub: &SigPublicKey,
     signed: &wire::Signed,
     record: &wire::Signed,
     out: &mut impl Write,
@@ -1349,7 +1547,7 @@ async fn give_coordinator_the_mesh(
         let answer = coord
             .ask(Msg::Init(wire::Init {
                 mesh_id: mesh.into(),
-                authority_pub: authority.public_key().to_wire(),
+                authority_pub: authority_pub.to_wire(),
             }))
             .await?;
         match answer {
@@ -1363,13 +1561,12 @@ async fn give_coordinator_the_mesh(
             write(format!("coordinator: the mesh was not recorded: {error:#}"));
             write(format!(
                 "coordinator: once it runs, record the mesh as its user: runuser -u hopak-coord -- \
-                 hopak-coord init --mesh-id {mesh} --authority-key {}",
-                authority.public_key()
+                 hopak-coord init --mesh-id {mesh} --authority-key {authority_pub}"
             ));
         }
         Ok(()) => write(format!("coordinator: holds mesh {mesh} and its authority key")),
     }
-    let verdict = submit_to_coordinator(paths, signed, serial, mesh, &authority.public_key()).await;
+    let verdict = submit_to_coordinator(paths, signed, serial, mesh, authority_pub).await;
     let mut report = Vec::new();
     drop(report_coordinator(&mut report, &verdict, serial));
     write(String::from_utf8_lossy(&report).trim_end().to_owned());
@@ -1433,6 +1630,7 @@ pub async fn spoke_add_with_console(
         .object()
         .gateway()
         .context("this gateway's record has no gateway key")?;
+    let gw_quic_spki = record.object().gw_quic_spki_commit();
     let node = roster::next_node_id(base)?;
     let plan = base.address_plan();
     let (v4, v6) = plan.app(node).context("the device's addresses")?;
@@ -1448,6 +1646,12 @@ pub async fn spoke_add_with_console(
         (None, Some(key)) => key,
         (None, None) => bail!("no key for the device"),
     };
+    let pq_sig = crate::enrol::agent_pq_sig(paths).await;
+    let quic_identity = if private_key.is_some() {
+        generate_spoke_quic_identity(key, pq_sig)?
+    } else {
+        None
+    };
     let psk = new_psk()?;
     let not_after = roster::not_after(args.expires, session.clock.now())?;
     let lan = args
@@ -1459,6 +1663,11 @@ pub async fn spoke_add_with_console(
     let mut message = session.base.message()?;
     let commit = psk.commit(session.mesh, node);
     roster::add_spoke(&mut message, node, &args.name, key, me, commit, not_after);
+    if let Some(quic_commit) = quic_identity.as_ref().map(|q| q.commit)
+        && let Some(spoke) = message.spokes.iter_mut().find(|s| s.name == args.name)
+    {
+        spoke.quic_spki_commit = quic_commit.as_bytes().to_vec();
+    }
     if exit.is_some() {
         roster::set_spoke_exit(&mut message, &args.name, true)?;
     }
@@ -1480,28 +1689,48 @@ pub async fn spoke_add_with_console(
             "it reaches the internet through {gateway_name}, IPv4 only, and asks {resolvers} for names"
         )?;
     }
-    // The port the router forwards is the one in the configuration, which may differ from hpk-gw0's.
-    let outside = spoke_endpoint.port();
-    let mut endpoints = vec![("", spoke_endpoint)];
-    let home = lan.is_some();
-    endpoints.extend(lan.map(|lan| (" for the home network", lan)));
-    for (which, endpoint) in &endpoints {
-        let config = StockConfig {
-            private_key: private_key.as_ref(),
-            v4,
-            v6,
-            mtu,
-            gateway_key: gw.key(),
-            psk: &psk,
-            endpoint,
-            plan,
-            exit: exit.as_ref(),
-        };
-        print_config(&config, which, out)?;
-    }
-    print_next_steps(&args.name, (outside, gw.port()), home, exit.is_some(), out)?;
+    let primary = StockConfig {
+        private_key: private_key.as_ref(),
+        v4,
+        v6,
+        mtu,
+        gateway_key: gw.key(),
+        psk: Some(&psk),
+        quic_seed: quic_identity.as_ref().map(|q| &*q.seed),
+        gateway_spki: gw_quic_spki,
+        endpoint: &spoke_endpoint,
+        plan,
+        exit: exit.as_ref(),
+    };
+    print_spoke_configs(&args.name, &primary, lan.as_ref(), gw.port(), out)?;
     // The private key and the preshared key are wiped when they go out of scope here.
     Ok(())
+}
+
+/// Prints the primary (and optional LAN) spoke configurations and next-step instructions.
+fn print_spoke_configs(
+    name: &str,
+    primary: &StockConfig<'_>,
+    lan: Option<&Endpoint>,
+    gw_port: u16,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let outside = primary.endpoint.port();
+    print_config(primary, "", out)?;
+    if let Some(lan_ep) = lan {
+        let lan_cfg = StockConfig {
+            endpoint: lan_ep,
+            ..*primary
+        };
+        print_config(&lan_cfg, " for the home network", out)?;
+    }
+    print_next_steps(
+        name,
+        (outside, gw_port),
+        lan.is_some(),
+        primary.exit.is_some(),
+        out,
+    )
 }
 
 /// The node-record capability from which a gateway installs a device prepared on it, whose entry commits
@@ -1617,13 +1846,27 @@ pub(crate) fn prepared_gateway(
     Ok((node, member.name().to_string()))
 }
 
+/// Whether an error chain ends at an OS permission error (e.g. reading `/var/lib/hopak-admin` without
+/// `sudo`), which should fail fast rather than deferring to a passphrase prompt.
+fn is_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
 /// The base for the checks a command makes before the passphrase is asked for: the local agent's state,
-/// verified under the authority's public key kept beside the sealed key (decision-log row 121), or `None` in
-/// an admin directory that keeps none yet, where the checks wait until the key is unsealed.
+/// verified under the authority's public key kept beside the sealed key (decision-log row 121), or `None`
+/// when `authority.pub` is absent, malformed, or does not verify the agent's roster, so the signing command
+/// proceeds to [`Session::open`] to unseal the authority key and repair `authority.pub` (DESIGN.md section
+/// 3.1).
 pub(crate) async fn preflight_base(paths: &Paths) -> anyhow::Result<Option<(Base, NodeId)>> {
     let admin = AdminDir::new(&paths.admin_dir);
-    let Some(authority) = admin.public_key()? else {
-        return Ok(None);
+    let authority = match admin.public_key() {
+        Ok(Some(key)) => key,
+        Err(err) if is_permission_denied(&err) => return Err(err),
+        Ok(None) | Err(_) => return Ok(None),
     };
     let mut agent = LocalClient::connect(&paths.agent_socket)
         .await
@@ -1633,14 +1876,13 @@ pub(crate) async fn preflight_base(paths: &Paths) -> anyhow::Result<Option<(Base
     let Some((mesh, me)) = held else {
         bail!("the local agent belongs to no mesh yet: run hopak admin init");
     };
-    let base = Base::verify(mesh, authority, update).with_context(|| {
-        format!(
-            "verifying the local agent's roster under the authority key kept in {}",
-            admin.public_key_path().display()
-        )
-    })?;
+    let Ok(base) = Base::verify(mesh, authority, update) else {
+        return Ok(None);
+    };
     if admin
-        .last_signed()?
+        .last_signed()
+        .ok()
+        .flatten()
         .is_some_and(|(last, _)| base.roster().serial() < last)
     {
         return Ok(None);
@@ -1836,24 +2078,9 @@ pub(crate) async fn exit_preflight(paths: &Paths, device: Option<&str>) -> anyho
              hopakd after the upgrade"
         );
     }
-    let admin = AdminDir::new(&paths.admin_dir);
-    let Some(authority) = admin.public_key()? else {
+    let Some((base, me)) = preflight_base(paths).await? else {
         return Ok(());
     };
-    let mut agent = LocalClient::connect(&paths.agent_socket)
-        .await
-        .context("the local agent is not reachable")?;
-    let (held, update) = fetch(&mut agent).await?;
-    drop(agent);
-    let Some((mesh, me)) = held else {
-        bail!("the local agent belongs to no mesh yet: run hopak admin init");
-    };
-    let base = Base::verify(mesh, authority, update).with_context(|| {
-        format!(
-            "verifying the local agent's roster under the authority key kept in {}",
-            admin.public_key_path().display()
-        )
-    })?;
     let gateway = match device {
         None => Some(me),
         Some(name) => base.roster().spoke_by_name(name).map(hopak_proto::Spoke::gateway),
@@ -1994,6 +2221,38 @@ pub(crate) fn new_psk() -> anyhow::Result<Psk> {
     let psk = Psk::from_bytes(&bytes);
     bytes.zeroize();
     Ok(psk)
+}
+
+/// Independent 32-byte post-quantum QUIC identity seed and its derived `ML-DSA` SPKI commitment
+/// for a spoke created on this gateway (`CRYPTO-01`, `CRYPTO-02`).
+struct SpokeQuicIdentity {
+    seed: Zeroizing<[u8; 32]>,
+    commit: QuicSpkiCommit,
+}
+
+#[cfg(feature = "backend-quinn")]
+fn generate_spoke_quic_identity(
+    wg_pub: WgPublicKey,
+    pq_sig: hopak_core::PqSig,
+) -> anyhow::Result<Option<SpokeQuicIdentity>> {
+    let mut seed_bytes = Zeroizing::new([0_u8; 32]);
+    random(seed_bytes.as_mut_slice(), "the device's QUIC identity seed")?;
+    let quic_seed = hopak_quinn::QuicIdentitySeed::from_bytes(&seed_bytes);
+    let spki = hopak_quinn::derive_participant_spki_from_seed(&quic_seed, wg_pub, pq_sig)
+        .context("deriving the device's ML-DSA X.509 SPKI")?;
+    let commit = QuicSpkiCommit::from(hopak_quinn::QuicSpkiCommit::compute(&spki));
+    Ok(Some(SpokeQuicIdentity {
+        seed: seed_bytes,
+        commit,
+    }))
+}
+
+#[cfg(not(feature = "backend-quinn"))]
+fn generate_spoke_quic_identity(
+    _wg_pub: WgPublicKey,
+    _pq_sig: hopak_core::PqSig,
+) -> anyhow::Result<Option<SpokeQuicIdentity>> {
+    Ok(None)
 }
 
 /// What an entry's `not_after` means.
@@ -2696,6 +2955,8 @@ pub(crate) fn prepare_revoke(
 
 #[cfg(test)]
 mod tests {
+    use hopak_trust::AuthoritySecretKey;
+
     use super::*;
 
     #[test]
@@ -2704,20 +2965,15 @@ mod tests {
         let counting = Random::from_fn(move |bytes| {
             bytes.fill(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         });
-        let (authority, mesh, mesh4) = new_mesh(&counting).unwrap();
-        assert_eq!(
-            authority.public_key(),
-            AuthoritySecretKey::from_bytes(&[0x10; 32]).public_key()
-        );
-        assert_eq!(mesh, MeshId::from_bytes([0x11; 32]));
-        assert_eq!(mesh4, roster::mesh4_from([0x12, 0x12]).unwrap());
+        let (mesh, mesh4) = new_mesh_ids(&counting).unwrap();
+        assert_eq!(mesh, MeshId::from_bytes([0x10; 32]));
+        assert_eq!(mesh4, roster::mesh4_from([0x11, 0x11]).unwrap());
         // The system's source, which the binary gives, never makes one mesh twice.
         let (one, two) = (
-            new_mesh(&Random::system()).unwrap(),
-            new_mesh(&Random::system()).unwrap(),
+            new_mesh_ids(&Random::system()).unwrap(),
+            new_mesh_ids(&Random::system()).unwrap(),
         );
-        assert_ne!(one.1, two.1);
-        assert_ne!(one.0.public_key(), two.0.public_key());
+        assert_ne!(one.0, two.0);
     }
 
     #[test]

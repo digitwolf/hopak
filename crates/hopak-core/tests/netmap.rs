@@ -1497,3 +1497,50 @@ fn contested_policy_invalidates_cached_netmap_and_fails_closed() {
             .0
     );
 }
+
+#[test]
+fn quinn_gateway_admits_x509_spoke_without_local_psk_while_kernel_gateway_refuses() {
+    let mut scene = Scene::home();
+    let commit = [0x7E; 32];
+    scene.spoke_mut(STOCK).quic_spki_commit = commit.to_vec();
+    scene.spoke_mut(STOCK).exit = true;
+    let state = scene.state();
+    let empty_psks = psks(&[]);
+
+    // Kernel WireGuard gateway MUST NOT install a spoke without a matching local PSK.
+    let (kernel_nm, _) = NetmapBuilder::new(node(HUB))
+        .with_gateway_backend(hopak_core::BackendKind::Kernel)
+        .build(&state, &empty_psks, at(T0))
+        .expect("kernel netmap");
+    assert!(
+        kernel_nm
+            .gateway()
+            .expect("gateway device")
+            .peer_of(node(STOCK))
+            .is_none(),
+        "WireGuard gateway must not admit spoke without PSK"
+    );
+    assert_eq!(kernel_nm.exits(), []);
+
+    // PQC QUIC gateway admits the spoke via its authority-signed `quic_spki_commit`, installs it
+    // on `hpk-gw0` with `psk == None`, routes its addresses, and honors its exit grant.
+    let (quinn_nm, _) = NetmapBuilder::new(node(HUB))
+        .with_gateway_backend(hopak_core::BackendKind::Quinn)
+        .build(&state, &empty_psks, at(T0))
+        .expect("quinn netmap");
+    let peer = quinn_nm
+        .gateway()
+        .expect("gateway device")
+        .peer_of(node(STOCK))
+        .expect("quinn gateway installs X.509 spoke");
+    assert!(peer.psk().is_none(), "X.509-only spoke carries no WireGuard PSK");
+    assert!(
+        matches!(
+            peer.kind(),
+            PeerKind::Spoke(sp) if sp.quic_spki_commit().map(|c| *c.as_bytes()) == Some(commit)
+        ),
+        "{peer:?}"
+    );
+    assert_eq!(quinn_nm.exits().len(), 1);
+    assert_eq!(quinn_nm.exits()[0].node(), node(STOCK));
+}

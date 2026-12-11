@@ -19,8 +19,8 @@ use crate::doctor;
 use crate::untrusted::printable;
 
 /// The handshake age up to which a session is fresh, in seconds: WireGuard's `REJECT_AFTER_TIME`, 3
-/// minutes.
-pub const FRESH_S: u64 = 180;
+/// minutes (shared with [`hopak_admin::snapshot::FRESH_HANDSHAKE_SECS`]).
+pub const FRESH_S: u64 = hopak_admin::snapshot::FRESH_HANDSHAKE_SECS;
 
 /// How a value reads; the theme gives each tone its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

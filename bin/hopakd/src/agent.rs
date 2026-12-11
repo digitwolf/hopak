@@ -77,7 +77,7 @@ use crate::endpoints;
 use crate::error::{AgentError, CacheError, StateError};
 use crate::freshness;
 use crate::handover::{self, Bound, HandOver, Holder, ListenerBinding};
-use crate::join::{self, Bootstrap, Enrolment, InviteKeys, JoinPhase, KeyInUse};
+use crate::join::{self, Bootstrap, Enrolment, JoinPhase, KeyInUse};
 use crate::listen::{LocalCall, notice};
 use crate::metrics::{Count, Metrics, Step};
 use crate::notify::{self, Notifier};
@@ -445,6 +445,9 @@ pub struct Agent<
     /// Cached `(wg_pub, pq_sig, quic_spki_commit)` avoiding repeated ML-DSA key derivation on ticks.
     #[cfg(feature = "backend-quinn")]
     cached_spki_commit: Option<(WgPublicKey, hopak_core::PqSig, QuicSpkiCommit)>,
+    /// Cached `(gw_pub, pq_sig, gw_quic_spki_commit)` for `hpk-gw0` spoke gateway certificates.
+    #[cfg(feature = "backend-quinn")]
+    cached_gw_spki_commit: Option<(WgPublicKey, hopak_core::PqSig, QuicSpkiCommit)>,
     /// When `keys.mesh` was issued (`mesh.key.meta`), enforcing 90-day soft rotation / 360-day hard expiry.
     mesh_key_issued_at: Option<WallTime>,
     /// Optional staged next `mesh.key` (`next_mesh.key`) for two-phase (`announce` -> `commit`) rotation.
@@ -748,10 +751,14 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
             quic_seed,
             #[cfg(feature = "backend-quinn")]
             cached_spki_commit: None,
+            #[cfg(feature = "backend-quinn")]
+            cached_gw_spki_commit: None,
             mesh_key_issued_at,
             next_mesh_key,
             ports: config.ports,
-            builder: anchored.as_ref().map(|anchor| NetmapBuilder::new(anchor.node)),
+            builder: anchored.as_ref().map(|anchor| {
+                NetmapBuilder::new(anchor.node).with_gateway_backend(TunnelSettings::default().gw_backend)
+            }),
             anchor: anchored,
             join_anchor: join,
             join_saved: true,
@@ -816,6 +823,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             quic_seed: self.quic_seed,
             #[cfg(feature = "backend-quinn")]
             cached_spki_commit: self.cached_spki_commit,
+            #[cfg(feature = "backend-quinn")]
+            cached_gw_spki_commit: self.cached_gw_spki_commit,
             mesh_key_issued_at: self.mesh_key_issued_at,
             next_mesh_key: self.next_mesh_key,
             ports: self.ports,
@@ -882,6 +891,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             quic_seed: self.quic_seed,
             #[cfg(feature = "backend-quinn")]
             cached_spki_commit: self.cached_spki_commit,
+            #[cfg(feature = "backend-quinn")]
+            cached_gw_spki_commit: self.cached_gw_spki_commit,
             mesh_key_issued_at: self.mesh_key_issued_at,
             next_mesh_key: self.next_mesh_key,
             ports: self.ports,
@@ -1007,6 +1018,9 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         self.ports.quic = tunnel.quic_port;
         self.ports.gw_quic = tunnel.gw_quic_port;
         self.defense.reconfigure(tunnel.defense.clone(), now);
+        if let Some(builder) = self.builder.as_mut() {
+            builder.set_gateway_backend(tunnel.gw_backend);
+        }
         self.tunnel = tunnel;
         self
     }
@@ -1052,6 +1066,41 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// Computes this node's `ML-DSA` SPKI commitment (`None` when `backend-quinn` is not compiled in).
     #[cfg(not(feature = "backend-quinn"))]
     pub(super) const fn local_quic_spki_commit(&mut self, _wg_pub: WgPublicKey) -> Option<QuicSpkiCommit> {
+        let _ = self;
+        None
+    }
+
+    /// Computes (and caches) this node's spoke-gateway (`hpk-gw0`) `ML-DSA` SPKI commitment from its
+    /// independent `quic.key` seed (`CRYPTO-01`, `CRYPTO-02`) for inclusion in its signed `NodeRecord`.
+    #[cfg(feature = "backend-quinn")]
+    pub(super) fn local_gw_quic_spki_commit(&mut self, gw_pub: WgPublicKey) -> Option<QuicSpkiCommit> {
+        if !self.tunnel.protocols.supports_quinn() {
+            return None;
+        }
+        let quic_seed = self.quic_seed.as_ref()?;
+        let sig = self.tunnel.pq_sig;
+        if let Some((cached_pub, cached_sig, commit)) = self.cached_gw_spki_commit
+            && cached_pub == gw_pub
+            && cached_sig == sig
+        {
+            return Some(commit);
+        }
+        match hopak_quinn::derive_participant_spki_from_seed(quic_seed, gw_pub, sig) {
+            Ok(spki) => {
+                let commit = QuicSpkiCommit::from(hopak_quinn::QuicSpkiCommit::compute(&spki));
+                self.cached_gw_spki_commit = Some((gw_pub, sig, commit));
+                Some(commit)
+            }
+            Err(error) => {
+                tracing::error!(error = %chain(&error), "failed to derive gateway QUIC SPKI commitment");
+                None
+            }
+        }
+    }
+
+    /// Computes this node's spoke-gateway `ML-DSA` SPKI commitment (`None` without `backend-quinn`).
+    #[cfg(not(feature = "backend-quinn"))]
+    pub(super) const fn local_gw_quic_spki_commit(&mut self, _gw_pub: WgPublicKey) -> Option<QuicSpkiCommit> {
         let _ = self;
         None
     }
@@ -1820,8 +1869,12 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         self.reconcile(false).await;
         // A roster may move the coordinator role, and a record the coordinator host's key.
         self.follow_upstream();
-        self.hello().await;
-        self.publish_local_freshness().await;
+        // Do not push uncached state to the coordinator when persistence failed: `submit` reports
+        // `StoreUnwritable` so the CLI stops before submitting to the coordinator (DESIGN.md row 93).
+        if self.cache_error.is_none() {
+            self.hello().await;
+            self.publish_local_freshness().await;
+        }
         self.control.dirty = true;
         // The sync sessions see the new state, and a new head goes to the live peers at once (section 4.6).
         self.peers_changed();
@@ -1950,6 +2003,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         let next_pub = self.next_mesh_key.as_ref().map(WgSecretKey::public_key);
         let advertised = self.ports.advertised(self.tunnel.backend);
         let quic_spki_commit = self.local_quic_spki_commit(self.keys.mesh.public_key());
+        let gw_quic_spki_commit = self.local_gw_quic_spki_commit(self.keys.gateway.public_key());
         let (Some(state), Some(anchor)) = (self.state.as_mut(), self.anchor.as_ref()) else {
             return changed;
         };
@@ -1963,6 +2017,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             now,
             next_pub,
             quic_spki_commit,
+            gw_quic_spki_commit,
         ) {
             return changed;
         }
@@ -1979,6 +2034,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             Some(key_issued_at),
             next_pub,
             quic_spki_commit,
+            gw_quic_spki_commit,
         );
         match signed {
             Ok(signed) => changed | take_own_record(state, anchor.node, signed),
@@ -2300,7 +2356,12 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 let netmap = Arc::new(netmap);
                 self.netmap = Some(Arc::clone(&netmap));
                 let params = state.roster().map(|roster| self.filter_params(roster.object()));
-                let (mesh_spki_pins, gateway_spki_pins) = collect_spki_pins(state, &netmap);
+                let (mut mesh_spki_pins, gateway_spki_pins) = collect_spki_pins(state, &netmap);
+                if let Some(plan) = bootstrap.as_ref()
+                    && let Some(commit) = plan.peer.spki_commit
+                {
+                    mesh_spki_pins.entry(plan.peer.key).or_insert(commit);
+                }
                 self.defense_on_netmap(&netmap).await;
                 let defense_cfg = match (self.devices.is_some(), params) {
                     (true, Some(params)) => self.defense_filter_config(&netmap, params).await,
@@ -2321,6 +2382,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                     gateway_spki_pins: Some(&gateway_spki_pins),
                 };
                 if let (Some(devices), Some(params)) = (self.devices.as_mut(), params) {
+                    #[cfg(feature = "backend-quinn")]
+                    if let Some(seed) = self.quic_seed.as_ref() {
+                        devices.set_mesh_identity_seed(seed.clone_secret());
+                    }
                     let outcome = devices
                         .apply_keeping(&netmap, &self.keys, self.ports, params, snapshot, beside)
                         .await;
@@ -2478,6 +2543,10 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             return;
         };
         self.hpk0 = Hpk0::Unknown;
+        #[cfg(feature = "backend-quinn")]
+        if let Some(seed) = self.quic_seed.as_ref() {
+            devices.set_mesh_identity_seed(seed.clone_secret());
+        }
         match devices
             .retire_bootstrap(&self.keys.mesh, self.ports.mesh_port(self.tunnel.backend), mtu)
             .await
@@ -2580,19 +2649,30 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// Brings `hpk0` to the bootstrap tunnel `plan` with the key in use. An agent without devices touches
     /// nothing and reports the key in `status`.
     async fn apply_bootstrap(&mut self, plan: &Bootstrap) {
-        let invite = self
-            .enrolment
-            .as_ref()
-            .and_then(Enrolment::invite)
-            .map(InviteKeys::wg);
-        let key: &WgSecretKey = match (self.key_in_use(), invite) {
-            (KeyInUse::Invite, Some(key)) => key,
-            (KeyInUse::Invite, None) | (KeyInUse::Mesh, _) => &self.keys.mesh,
+        let invite_keys = self.enrolment.as_ref().and_then(Enrolment::invite);
+        let use_invite = self.key_in_use() == KeyInUse::Invite && invite_keys.is_some();
+        let key: &WgSecretKey = match (use_invite, invite_keys) {
+            (true, Some(keys)) => keys.wg(),
+            _ => &self.keys.mesh,
+        };
+        #[cfg(feature = "backend-quinn")]
+        let quic_seed = if let (true, Some(keys)) = (use_invite, invite_keys) {
+            Some(hopak_quinn::QuicIdentitySeed::from_bytes(
+                keys.quic_seed().expose_bytes(),
+            ))
+        } else {
+            self.quic_seed
+                .as_ref()
+                .map(hopak_quinn::QuicIdentitySeed::clone_secret)
         };
         let public = key.public_key();
         let Some(devices) = self.devices.as_mut() else {
             return;
         };
+        #[cfg(feature = "backend-quinn")]
+        if let Some(seed) = quic_seed {
+            devices.set_mesh_identity_seed(seed);
+        }
         match devices
             .bootstrap(plan, key, self.ports.mesh_port(self.tunnel.backend))
             .await
@@ -2824,7 +2904,8 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                         key: wanted.authority,
                     },
                 ));
-                self.builder = Some(NetmapBuilder::new(wanted_node));
+                self.builder =
+                    Some(NetmapBuilder::new(wanted_node).with_gateway_backend(self.tunnel.gw_backend));
                 self.follow_upstream();
             }
         }
@@ -2840,6 +2921,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         } else {
             // No roster gives the node roles yet, so the first record publishes no local endpoints.
             let quic_spki_commit = self.local_quic_spki_commit(self.keys.mesh.public_key());
+            let gw_quic_spki_commit = self.local_gw_quic_spki_commit(self.keys.gateway.public_key());
             match record::sign_with_lifecycle(
                 &self.keys,
                 wanted_mesh,
@@ -2851,6 +2933,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
                 Some(now),
                 None,
                 quic_spki_commit,
+                gw_quic_spki_commit,
             ) {
                 Ok(signed) => {
                     let signed = signed.into_wire();
@@ -3599,6 +3682,16 @@ fn collect_spki_pins(
             let wg_key = rec.wg_key();
             if netmap.mesh().peer(&wg_key).is_some() {
                 mesh_pins.insert(wg_key, commit);
+            }
+        }
+    }
+    if let Some(roster) = state.roster() {
+        for invite in roster.object().invites() {
+            if let Some(commit) = invite.quic_spki_commit() {
+                let wg_key = invite.wg_key();
+                if netmap.mesh().peer(&wg_key).is_some() {
+                    mesh_pins.insert(wg_key, commit);
+                }
             }
         }
     }

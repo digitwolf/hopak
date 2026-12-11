@@ -39,6 +39,7 @@ fn sample() -> wire::Token {
                     endpoint: "192.0.2.10:51821".into(),
                 },
             ],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: 1,

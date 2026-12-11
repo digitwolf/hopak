@@ -244,6 +244,29 @@ impl MeshBackend {
             }
         }
     }
+
+    #[cfg(feature = "backend-quinn")]
+    fn replace_identity_seed(&mut self, seed: QuicIdentitySeed) -> bool {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => {
+                drop(seed);
+                false
+            }
+            Self::Quinn(inner) => inner.replace_identity_seed(seed),
+        }
+    }
+
+    fn pin_peer_spki(&mut self, peer: WgPublicKey, commit: QuicSpkiCommit) {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => {
+                let _ = (peer, commit);
+            }
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => inner.pin_peer_spki(peer, commit.into()),
+        }
+    }
 }
 
 impl WgBackend for MeshBackend {
@@ -1113,12 +1136,25 @@ impl Devices {
     ///
     /// The step that failed: the device's, after which it is brought back from a snapshot by the next call,
     /// or the host's, which the next call continues.
+    /// Replaces the QUIC `ML-DSA` identity seed used by `hpk0` (switching between the invite's derived
+    /// bootstrap seed and the node's permanent `quic.key`), invalidating cached device configuration if
+    /// the seed changed so the next apply rebuilds the leaf certificate.
+    #[cfg(feature = "backend-quinn")]
+    pub(crate) fn set_mesh_identity_seed(&mut self, seed: QuicIdentitySeed) {
+        if self.mesh.backend.replace_identity_seed(seed) {
+            self.mesh.configured = None;
+        }
+    }
+
     pub(crate) async fn bootstrap(
         &mut self,
         plan: &Bootstrap,
         key: &WgSecretKey,
         port: u16,
     ) -> Result<Applied, DeviceError> {
+        if let Some(commit) = plan.peer.spki_commit {
+            self.mesh.backend.pin_peer_spki(plan.peer.key, commit);
+        }
         let ops = self
             .mesh
             .bootstrap(plan, key, port)
@@ -1313,6 +1349,7 @@ pub(crate) mod tests {
     fn hub_peer() -> BootstrapPeer {
         BootstrapPeer {
             key: mesh_key(1),
+            spki_commit: None,
             allowed: IpNet::from(Ula::from_mesh_id(&mesh()).app(node(1))),
             endpoint: Some("192.0.2.1:51821".parse().unwrap()),
             keepalive_s: 25,

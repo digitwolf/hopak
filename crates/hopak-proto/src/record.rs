@@ -117,6 +117,7 @@ pub struct NodeRecord {
     next_wg_key: Option<WgPublicKey>,
     key_issued_at: Option<WallTime>,
     quic_spki_commit: Option<QuicSpkiCommit>,
+    gw_quic_spki_commit: Option<QuicSpkiCommit>,
 }
 
 impl NodeRecord {
@@ -198,6 +199,11 @@ impl NodeRecord {
         } else {
             Some(at.value("quic_spki_commit", wire.quic_spki_commit.as_slice())?)
         };
+        let gw_quic_spki_commit = if wire.gw_quic_spki_commit.is_empty() {
+            None
+        } else {
+            Some(at.value("gw_quic_spki_commit", wire.gw_quic_spki_commit.as_slice())?)
+        };
         Ok(Self {
             payload: Kept::new(payload),
             mesh_id,
@@ -214,6 +220,7 @@ impl NodeRecord {
             next_wg_key,
             key_issued_at,
             quic_spki_commit,
+            gw_quic_spki_commit,
         })
     }
 
@@ -322,6 +329,13 @@ impl NodeRecord {
     #[inline]
     pub fn quic_spki_commit(&self) -> Option<QuicSpkiCommit> {
         self.quic_spki_commit
+    }
+
+    /// Optional 32-byte commitment to the node's spoke-gateway (`hpk-gw0`) QUIC TLS SPKI
+    /// (DESIGN.md sections 9.1 and 10.4).
+    #[inline]
+    pub fn gw_quic_spki_commit(&self) -> Option<QuicSpkiCommit> {
+        self.gw_quic_spki_commit
     }
 
     /// The time at which soft key rotation becomes due (`effective_key_issued_at + 90 days`).

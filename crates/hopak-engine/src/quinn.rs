@@ -177,6 +177,13 @@ fn sync_quinn_spki_pins(backend: &mut QuinnBackend, trust: &TrustState) {
             backend.pin_peer_spki(spoke.wg_key(), QuicSpkiCommit::from(commit));
         }
     }
+    if let Some(roster) = trust.roster() {
+        for invite in roster.object().invites() {
+            if let Some(commit) = invite.quic_spki_commit() {
+                backend.pin_peer_spki(invite.wg_key(), QuicSpkiCommit::from(commit));
+            }
+        }
+    }
 }
 
 /// Errors returned while constructing a [`QuinnMeshEngine`].

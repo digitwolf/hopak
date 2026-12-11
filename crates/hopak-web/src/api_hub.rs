@@ -85,10 +85,24 @@ async fn hub_init<B: AdminBackend>(
         }
         .into());
     }
-    if req.passphrase.len() < MIN_AUTHORITY_PASSPHRASE_BYTES {
+    let custody = req.custody.as_deref().map(str::trim).unwrap_or("auto");
+    let needs_min_len = match custody {
+        "tpm_pcr_only" => false,
+        "tpm_pin" | "software" => true,
+        "auto" => !req.passphrase.is_empty(),
+        other => {
+            return Err(WebError::InvalidInput {
+                message: format!(
+                    "unknown custody mode {other:?}; expected auto, tpm_pcr_only, tpm_pin, or software"
+                ),
+            }
+            .into());
+        }
+    };
+    if needs_min_len && req.passphrase.len() < MIN_AUTHORITY_PASSPHRASE_BYTES {
         return Err(WebError::InvalidInput {
             message: format!(
-                "authority passphrase must be at least {MIN_AUTHORITY_PASSPHRASE_BYTES} characters"
+                "authority passphrase or TPM PIN must be at least {MIN_AUTHORITY_PASSPHRASE_BYTES} characters"
             ),
         }
         .into());

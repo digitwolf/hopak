@@ -655,23 +655,15 @@ fn spawn_backend(runtime: &Runtime, launch: BackendLaunch<'_>) -> Result<(), Eng
         SpokeBackend::Quinn => {
             #[cfg(feature = "backend-quinn")]
             {
-                let setup = QuinnSetup {
-                    private_key: WgSecretKey::from_bytes(private.expose()),
-                    peer_key: WgPublicKey::from_bytes(*config.peer_public_key().as_bytes()),
-                    allowed_ips: config
-                        .allowed_ips()
-                        .iter()
-                        .copied()
-                        .filter_map(core_ip_net)
-                        .collect(),
-                    endpoint: canonical_endpoint,
-                    keepalive_s: config.persistent_keepalive().unwrap_or(0),
+                let setup = build_quinn_setup(
+                    config,
+                    private,
+                    canonical_endpoint,
                     tun_fd,
                     framing,
-                    mtu: config.mtu(),
                     net_change,
                     options,
-                };
+                );
                 runtime.spawn(control_quinn(setup, shared, queue, ready_tx));
                 Ok(())
             }
@@ -691,6 +683,43 @@ fn spawn_backend(runtime: &Runtime, launch: BackendLaunch<'_>) -> Result<(), Eng
                 Err(EngineError::BackendUnavailable(SpokeBackend::Quinn))
             }
         }
+    }
+}
+
+#[cfg(feature = "backend-quinn")]
+fn build_quinn_setup(
+    config: &SpokeConfig,
+    private: &crate::config::SecretKey,
+    endpoint: Option<SocketAddr>,
+    tun_fd: OwnedFd,
+    framing: Framing,
+    net_change: NetChange,
+    mut options: TunnelOptions,
+) -> QuinnSetup {
+    if let Some(seed) = config.quic_seed() {
+        options.quic_identity_seed = Some(zeroize::Zeroizing::new(*seed.expose()));
+    }
+    if options.peer_spki_commit.is_none()
+        && let Some(commit) = config.gateway_spki()
+    {
+        options.peer_spki_commit = Some(*commit);
+    }
+    QuinnSetup {
+        private_key: WgSecretKey::from_bytes(private.expose()),
+        peer_key: WgPublicKey::from_bytes(*config.peer_public_key().as_bytes()),
+        allowed_ips: config
+            .allowed_ips()
+            .iter()
+            .copied()
+            .filter_map(core_ip_net)
+            .collect(),
+        endpoint,
+        keepalive_s: config.persistent_keepalive().unwrap_or(0),
+        tun_fd,
+        framing,
+        mtu: config.mtu(),
+        net_change,
+        options,
     }
 }
 

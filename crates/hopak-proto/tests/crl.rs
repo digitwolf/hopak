@@ -180,6 +180,7 @@ fn node_record_key_lifecycle_90d_rotation_and_360d_mandatory_expiration() {
         next_wg_pub: Vec::new(),
         key_issued_at: key_born,
         quic_spki_commit: Vec::new(),
+        gw_quic_spki_commit: Vec::new(),
     };
     let rec = NodeRecord::from_payload(encode_payload(&wire_rec).unwrap()).unwrap();
     assert_eq!(rec.key_issued_at(), Some(WallTime::from(key_born)));
@@ -252,9 +253,37 @@ fn crypto_02_node_record_quic_spki_commit_roundtrips_and_validates_length() {
         next_wg_pub: Vec::new(),
         key_issued_at: T0,
         quic_spki_commit: commit.as_bytes().to_vec(),
+        gw_quic_spki_commit: Vec::new(),
     };
     let rec = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap();
     assert_eq!(rec.quic_spki_commit(), Some(commit));
+    assert_eq!(rec.gw_quic_spki_commit(), None);
+
+    let gw_commit = QuicSpkiCommit::from_bytes([0x6B; 32]);
+    rec_msg.gw_quic_spki_commit = gw_commit.as_bytes().to_vec();
+    let rec = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap();
+    assert_eq!(rec.gw_quic_spki_commit(), Some(gw_commit));
+
+    rec_msg.gw_quic_spki_commit = vec![0x6B; 33];
+    let err = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ValidationError::Invalid {
+                rule: Rule::Value {
+                    field: "gw_quic_spki_commit",
+                    error: ValueError::Length {
+                        expected: 32,
+                        got: 33,
+                        ..
+                    },
+                },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    rec_msg.gw_quic_spki_commit.clear();
 
     rec_msg.quic_spki_commit = vec![0x5A; 31];
     let err = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap_err();
@@ -366,6 +395,7 @@ fn crypto_07_legacy_cap_below_4_expires_from_issued_at_and_cap_4_requires_key_is
         next_wg_pub: Vec::new(),
         key_issued_at: 0,
         quic_spki_commit: Vec::new(),
+        gw_quic_spki_commit: Vec::new(),
     };
     let legacy = NodeRecord::from_payload(encode_payload(&rec_msg).unwrap()).unwrap();
     assert_eq!(legacy.key_issued_at(), None);

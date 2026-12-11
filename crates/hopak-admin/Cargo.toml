@@ -1,0 +1,20 @@
+[package]
+name = "hopak-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "hopak-admin: common sans-IO administration domain, RBAC, wire DTOs, topology graph, and operation specs shared across Web, TUI, CLI, MCP, iOS, and Android"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

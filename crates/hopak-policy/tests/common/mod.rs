@@ -177,6 +177,7 @@ impl Mesh {
                     roles: 0,
                     not_after: 1_800_000_900,
                     dial_endpoint: String::new(),
+                    quic_spki_commit: Vec::new(),
                 })
                 .collect(),
             tombstones: Vec::new(),

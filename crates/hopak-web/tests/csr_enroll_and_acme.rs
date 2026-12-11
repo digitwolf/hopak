@@ -85,6 +85,7 @@ impl AdminBackend for StubBackend {
             remaining_secs: 0,
             idle_timeout_secs: 900,
             key_fingerprint: None,
+            ..AuthorityStatus::default()
         })
     }
     async fn authority_unlock(
@@ -394,9 +395,16 @@ async fn p521_csr_enrollment_token_issues_mtls_cert_without_private_keys_and_blo
         )
         .expect("create invite");
     assert!(invite.enroll_token.starts_with(ADMIN_ENROLL_PREFIX));
+    assert!(
+        invite.enroll_token.len() < 420,
+        "compact hpkadm2 enrollment QR payload should stay < 420 chars, got {}",
+        invite.enroll_token.len()
+    );
     let parsed_tok = parse_enroll_token(&invite.enroll_token).expect("parse hpkadm2");
     assert_eq!(parsed_tok.v, 2);
     assert_eq!(parsed_tok.name, "owner-iphone");
+    assert_eq!(parsed_tok.ca_fingerprint, ca.fingerprint());
+    assert_eq!(parsed_tok.ca_cert_der, "");
 
     let state = Arc::new(AppState {
         store: Arc::clone(&store),

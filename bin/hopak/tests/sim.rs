@@ -2135,11 +2135,15 @@ fn profile_line<'a>(profile: &[&'a str], key: &str) -> Option<(usize, &'a str)> 
         .find_map(|(at, line)| line.strip_prefix(head.as_str()).map(|value| (at, value)))
 }
 
-/// The output of `device add` without its keys: its lines that are no QR code and name no `Key`, which a
-/// failure may show.
+/// The output of `device add` without its keys: its lines that are no QR code and name no `Key` or
+/// `QuicSeed`, which a failure may show.
 fn without_keys(text: &str) -> String {
     text.lines()
-        .filter(|line| (line.contains(": ") || line.contains(" = ")) && !line.contains("Key"))
+        .filter(|line| {
+            (line.contains(": ") || line.contains(" = "))
+                && !line.contains("Key")
+                && !line.contains("QuicSeed")
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2199,14 +2203,22 @@ async fn plain_device_added(world: &World, mesh: &str) {
         ],
     );
     let config = profile(&text);
-    assert_eq!(config.len(), 11, "{shown}");
+    let expected_lines = 11 + usize::from(cfg!(feature = "backend-quinn"));
+    assert_eq!(config.len(), expected_lines, "{shown}");
+    assert_eq!(
+        profile_line(&config, "# Hopak-QuicSeed").is_some(),
+        cfg!(feature = "backend-quinn"),
+        "{shown}"
+    );
     assert_eq!(profile_line(&config, "AllowedIPs").unwrap().1, mesh, "{shown}");
     assert_eq!(profile_line(&config, "DNS"), None, "{shown}");
-    // The key lines are left out: a key is random Base64, which holds "/0" about once in 4096 places.
+    // The key/seed lines are left out: random Base64 holds "/0" about once in 4096 places.
     assert!(
         config
             .iter()
-            .filter(|line| !line.contains("Key = "))
+            .filter(|line| !line.contains("Key = ")
+                && !line.contains("Hopak-QuicSeed = ")
+                && !line.contains("Hopak-GatewaySpki = "))
             .all(|line| !line.contains("/0")),
         "{shown}"
     );
@@ -2247,7 +2259,13 @@ async fn exit_device_added(world: &World, mesh: &str) -> (Stored, Value) {
         ],
     );
     let config = profile(&text);
-    assert_eq!(config.len(), 12, "{shown}");
+    let expected_lines = 12 + usize::from(cfg!(feature = "backend-quinn"));
+    assert_eq!(config.len(), expected_lines, "{shown}");
+    assert_eq!(
+        profile_line(&config, "# Hopak-QuicSeed").is_some(),
+        cfg!(feature = "backend-quinn"),
+        "{shown}"
+    );
     let (address, _) = profile_line(&config, "Address").unwrap();
     let (dns, resolvers) = profile_line(&config, "DNS").unwrap();
     let (mtu, _) = profile_line(&config, "MTU").unwrap();

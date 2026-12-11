@@ -563,3 +563,132 @@ Java_org_hopak_app_jni_HopakNative_memberDestroy(JNIEnv *env, jobject thiz, jlon
         hpk_member_destroy((HpkMember *)(uintptr_t)handle);
     }
 }
+
+/* Common hopak-admin C ABI JNI bridges (`crates/hopak-admin` via `hopak-ffi`). */
+
+JNIEXPORT jstring JNICALL
+Java_org_hopak_app_jni_HopakNative_adminCatalogJson(JNIEnv *env, jobject thiz, jstring perms_csv) {
+    (void)thiz;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    const char *c_perms = NULL;
+    if (perms_csv != NULL) {
+        c_perms = (*env)->GetStringUTFChars(env, perms_csv, NULL);
+        if (c_perms == NULL) {
+            return NULL;
+        }
+    }
+    char *json = hpk_member_admin_catalog_json(c_perms);
+    if (perms_csv != NULL && c_perms != NULL) {
+        (*env)->ReleaseStringUTFChars(env, perms_csv, c_perms);
+    }
+    if (json == NULL) {
+        return NULL;
+    }
+    jstring out = new_safe_jstring_utf8(env, json);
+    hpk_member_free_string(json);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_hopak_app_jni_HopakNative_adminParseSnapshotJson(JNIEnv *env, jobject thiz, jstring status_json) {
+    (void)thiz;
+    if (status_json == NULL || (*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    const char *c_status = (*env)->GetStringUTFChars(env, status_json, NULL);
+    if (c_status == NULL) {
+        return NULL;
+    }
+    char *json = hpk_member_admin_parse_snapshot_json(c_status);
+    (*env)->ReleaseStringUTFChars(env, status_json, c_status);
+    if (json == NULL) {
+        return NULL;
+    }
+    jstring out = new_safe_jstring_utf8(env, json);
+    hpk_member_free_string(json);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_hopak_app_jni_HopakNative_adminBuildGraphJson(
+    JNIEnv *env,
+    jobject thiz,
+    jstring status_json,
+    jstring perms_csv
+) {
+    (void)thiz;
+    if (status_json == NULL || (*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    const char *c_status = (*env)->GetStringUTFChars(env, status_json, NULL);
+    if (c_status == NULL) {
+        return NULL;
+    }
+    const char *c_perms = NULL;
+    if (perms_csv != NULL) {
+        c_perms = (*env)->GetStringUTFChars(env, perms_csv, NULL);
+        if (c_perms == NULL) {
+            (*env)->ReleaseStringUTFChars(env, status_json, c_status);
+            return NULL;
+        }
+    }
+    char *json = hpk_member_admin_build_graph_json(c_status, c_perms);
+    if (perms_csv != NULL && c_perms != NULL) {
+        (*env)->ReleaseStringUTFChars(env, perms_csv, c_perms);
+    }
+    (*env)->ReleaseStringUTFChars(env, status_json, c_status);
+    if (json == NULL) {
+        return NULL;
+    }
+    jstring out = new_safe_jstring_utf8(env, json);
+    hpk_member_free_string(json);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_hopak_app_jni_HopakNative_adminBuildRequestJson(JNIEnv *env, jobject thiz, jstring op_json) {
+    (void)thiz;
+    if (op_json == NULL || (*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    const char *c_op = (*env)->GetStringUTFChars(env, op_json, NULL);
+    if (c_op == NULL) {
+        return NULL;
+    }
+    char *json = hpk_member_admin_build_request_json(c_op);
+    (*env)->ReleaseStringUTFChars(env, op_json, c_op);
+    if (json == NULL) {
+        return NULL;
+    }
+    jstring out = new_safe_jstring_utf8(env, json);
+    hpk_member_free_string(json);
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_hopak_app_jni_HopakNative_adminMatchFingerprint(
+    JNIEnv *env,
+    jobject thiz,
+    jstring input,
+    jstring expected
+) {
+    (void)thiz;
+    if (input == NULL || expected == NULL || (*env)->ExceptionCheck(env)) {
+        return HPK_ERR_NULL_ARGUMENT;
+    }
+    const char *c_in = (*env)->GetStringUTFChars(env, input, NULL);
+    if (c_in == NULL) {
+        return HPK_ERR_ALLOCATION;
+    }
+    const char *c_exp = (*env)->GetStringUTFChars(env, expected, NULL);
+    if (c_exp == NULL) {
+        (*env)->ReleaseStringUTFChars(env, input, c_in);
+        return HPK_ERR_ALLOCATION;
+    }
+    int32_t rc = hpk_member_admin_match_fingerprint(c_in, c_exp);
+    (*env)->ReleaseStringUTFChars(env, expected, c_exp);
+    (*env)->ReleaseStringUTFChars(env, input, c_in);
+    return (jint)rc;
+}

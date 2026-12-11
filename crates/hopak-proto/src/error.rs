@@ -319,6 +319,8 @@ pub enum TokenField {
     IntroducerWgPub,
     /// `introducer.endpoints`.
     IntroducerEndpoints,
+    /// `introducer.quic_spki_commit`.
+    IntroducerQuicSpkiCommit,
     /// `coordinator`.
     Coordinator,
     /// `coordinator.node_id`.
@@ -346,6 +348,7 @@ impl fmt::Display for TokenField {
             Self::IntroducerNodeId => "introducer.node_id",
             Self::IntroducerWgPub => "introducer.wg_pub",
             Self::IntroducerEndpoints => "introducer.endpoints",
+            Self::IntroducerQuicSpkiCommit => "introducer.quic_spki_commit",
             Self::Coordinator => "coordinator",
             Self::CoordinatorNodeId => "coordinator.node_id",
             Self::CoordinatorWgPub => "coordinator.wg_pub",

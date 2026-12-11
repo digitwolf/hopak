@@ -7,9 +7,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use hopak_core::edge::EdgeMode;
+use hopak_keystore::AuthoritySigner as _;
 use hopak_proto::wire::{self, local_reply::Reply, local_request::Req};
 use hopak_proto::{JoinToken, NodeId, Roles, SigPublicKey};
-use hopak_trust::{EnrolFingerprint, Passphrase};
+use hopak_trust::{EnrolFingerprint, Passphrase, SealParams};
 use hopak_web::backend::{
     ActionOutcome, HubConfigSnapshot, HubEdgeConfig, HubInitRequest, HubInitResult, HubJoinRequest,
     HubJoinResult, HubMemberConfig, HubNetcheckRequest, HubRekeyRequest, HubTunnelConfig,
@@ -31,6 +32,32 @@ use crate::untrusted::printable;
 use crate::web_backend::{HopakAdminBackend, app_ips_for, build_address_plan, map_anyhow, split_lines};
 use crate::{admin, edge, edge_feeds, netcheck, rekey, status};
 
+struct DiskHubState {
+    has_authority_key: bool,
+    custody: crate::authority::CustodyInfo,
+    tpm_available: bool,
+    pub_key: Option<SigPublicKey>,
+    tunnel: TunnelSettings,
+    has_disk_tunnel_settings: bool,
+    edge: EdgeSettings,
+    feed_presets: Vec<Value>,
+}
+
+fn load_disk_hub_state(admin_dir: &Path, state_dir: &Path) -> DiskHubState {
+    let adir = AdminDir::new(admin_dir);
+    let sdir = StateDir::new(state_dir);
+    DiskHubState {
+        has_authority_key: adir.has_key(),
+        custody: adir.custody_info(),
+        tpm_available: hopak_keystore::tpm_hardware_available(),
+        pub_key: adir.public_key().ok().flatten(),
+        has_disk_tunnel_settings: fs::File::open(state_dir.join("settings")).is_ok(),
+        tunnel: TunnelSettings::resolve(&sdir, &TunnelOverrides::default()).unwrap_or_default(),
+        edge: EdgeSettings::load(state_dir).unwrap_or_default(),
+        feed_presets: edge_feeds::collect_preset_rows(state_dir),
+    }
+}
+
 impl HopakAdminBackend {
     pub(crate) async fn hub_config_impl(&self) -> Result<HubConfigSnapshot, BackendError> {
         let status_doc =
@@ -42,21 +69,14 @@ impl HopakAdminBackend {
 
         let admin_dir = self.paths().admin_dir.clone();
         let state_dir = self.state_dir().to_path_buf();
-        let (has_authority_key, pub_key, tunnel_disk, edge_disk, feed_presets) =
-            tokio::task::spawn_blocking(move || {
-                let adir = AdminDir::new(&admin_dir);
-                let has_key = adir.has_key();
-                let pk = adir.public_key().ok().flatten();
-                let sdir = StateDir::new(&state_dir);
-                let ts = TunnelSettings::resolve(&sdir, &TunnelOverrides::default()).unwrap_or_default();
-                let es = EdgeSettings::load(&state_dir).unwrap_or_default();
-                let presets = edge_feeds::collect_preset_rows(&state_dir);
-                (has_key, pk, ts, es, presets)
-            })
+        let disk = tokio::task::spawn_blocking(move || load_disk_hub_state(&admin_dir, &state_dir))
             .await
             .map_err(|err| BackendError::Internal {
                 message: err.to_string(),
             })?;
+
+        let (has_authority_key, authority_custody, authority_algorithm, pub_key) =
+            self.merge_signer_authority_meta(&disk).await;
 
         let initialised = status_doc
             .pointer("/node/initialised")
@@ -71,7 +91,7 @@ impl HopakAdminBackend {
             None => fallback_members_from_status(&status_doc),
         };
 
-        let edge_live = if edge_disk.mode != EdgeMode::Off || status_doc.get("edge").is_some() {
+        let edge_live = if disk.edge.mode != EdgeMode::Off || status_doc.get("edge").is_some() {
             edge::call_edge_json(&self.paths().agent_socket, Req::EdgeStatus(wire::EdgeStatus {}))
                 .await
                 .ok()
@@ -83,6 +103,9 @@ impl HopakAdminBackend {
         Ok(HubConfigSnapshot {
             initialised,
             has_authority_key,
+            tpm_available: disk.tpm_available,
+            authority_custody,
+            authority_algorithm,
             node_id: status_doc
                 .pointer("/node/node_id")
                 .and_then(Value::as_u64)
@@ -108,13 +131,46 @@ impl HopakAdminBackend {
             enrolment: status_doc.get("enrolment").filter(|v| !v.is_null()).cloned(),
             coordinator: status_doc.get("coordinator").filter(|v| !v.is_null()).cloned(),
             members,
-            tunnel: build_tunnel_config(&tunnel_disk, &status_doc),
+            tunnel: build_tunnel_config(&disk.tunnel, disk.has_disk_tunnel_settings, &status_doc),
             edge: HubEdgeConfig {
-                settings: edge_disk.to_json(),
+                settings: disk.edge.to_json(),
                 live: edge_live,
-                feed_presets,
+                feed_presets: disk.feed_presets,
             },
         })
+    }
+
+    async fn merge_signer_authority_meta(
+        &self,
+        disk: &DiskHubState,
+    ) -> (bool, Option<String>, Option<String>, Option<SigPublicKey>) {
+        let signer_meta = if let Some(client) = self.signer_client() {
+            client.status("web:hub-config").await.ok()
+        } else {
+            None
+        };
+        if let Some((st, signer_pk)) = signer_meta {
+            let has_key = disk.has_authority_key || st.custody_mode != "none" || signer_pk.is_some();
+            let custody_mode = if st.custody_mode == "none" {
+                Some(disk.custody.mode.as_str().to_owned())
+            } else {
+                Some(st.custody_mode)
+            };
+            let algorithm = st.algorithm.or_else(|| disk.custody.algorithm_name());
+            (
+                has_key,
+                custody_mode,
+                algorithm,
+                signer_pk.or_else(|| disk.pub_key.clone()),
+            )
+        } else {
+            (
+                disk.has_authority_key,
+                Some(disk.custody.mode.as_str().to_owned()),
+                disk.custody.algorithm_name(),
+                disk.pub_key.clone(),
+            )
+        }
     }
 
     async fn verified_members(
@@ -155,6 +211,7 @@ impl HopakAdminBackend {
                         })
                         .collect();
                     let tele = lookup_peer_telemetry(status_doc, raw_id);
+                    let rec = base.state().record(id).map(hopak_trust::Verified::object);
                     HubMemberConfig {
                         node_id: raw_id,
                         name: m.name().to_string(),
@@ -178,6 +235,8 @@ impl HopakAdminBackend {
                         } else {
                             tele.gossip_serial
                         },
+                        has_gateway_record: rec.is_some_and(|r| r.gateway().is_some()),
+                        has_gw_quic_spki: rec.is_some_and(|r| r.gw_quic_spki_commit().is_some()),
                     }
                 })
                 .collect(),
@@ -189,26 +248,39 @@ impl HopakAdminBackend {
         scope: &VaultScope,
         req: HubInitRequest,
     ) -> Result<HubInitResult, BackendError> {
+        let mock_tpm = AdminDir::new(&self.paths().admin_dir)
+            .mock_tpm_srk_path()
+            .exists();
+        let tpm_avail = if mock_tpm {
+            true
+        } else {
+            tokio::task::spawn_blocking(hopak_keystore::tpm_hardware_available)
+                .await
+                .unwrap_or(false)
+        };
+        let custody = resolve_hub_init_custody(&req, tpm_avail, mock_tpm)?;
         let args = InitArgs {
             name: req.name.trim().to_owned(),
             endpoint: req.endpoint.trim().to_owned(),
+            software: matches!(custody, admin::InitCustody::SoftwareHybrid { .. }),
+            tpm_pin: matches!(custody, admin::InitCustody::Tpm { pin: Some(_), .. }),
+            legacy_ed25519: false,
+            mock_tpm_state: mock_tpm,
             passphrase_file: None,
         };
-        let passphrase = Passphrase::from_bytes(req.passphrase.as_bytes().to_vec());
         let mut out = Vec::new();
         let clock = Clock::system();
-        let (secret, mesh, mesh4, endpoint, serial) = admin::init_with_passphrase(
-            self.paths(),
-            &args,
-            passphrase,
-            &Random::system(),
-            &clock,
-            &mut out,
-        )
-        .await
-        .map_err(map_anyhow)?;
-
-        let authority = self.vault().unlock(scope, secret, Instant::now());
+        let (signer, mesh, mesh4, endpoint, serial) =
+            admin::init_with_custody(self.paths(), &args, custody, &Random::system(), &clock, &mut out)
+                .await
+                .map_err(map_anyhow)?;
+        let custody_info = crate::authority::CustodyInfo {
+            mode: signer.custody_mode(),
+            algorithm: Some(signer.public_key().alg()),
+        };
+        let authority = self
+            .local_vault()
+            .unlock(scope, signer, custody_info, Instant::now());
         Ok(HubInitResult {
             name: args.name,
             mesh_id: hex(mesh.as_bytes()),
@@ -401,13 +473,122 @@ fn lookup_peer_telemetry(status_doc: &Value, node_id: u16) -> PeerTelemetry {
     out
 }
 
+fn parse_role_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .flat_map(|s| s.split([',', '+']))
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-" && *s != "none")
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::String(s)) => parse_role_str(Some(s)),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_string_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-" && *s != "none")
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn member_from_roster_entry(
+    entry: &Value,
+    self_id: Option<u16>,
+    roster_serial: Option<u64>,
+    plan: Option<&hopak_proto::AddressPlan>,
+    status_doc: &Value,
+) -> Option<HubMemberConfig> {
+    let id = entry
+        .get("node_id")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())?;
+    let is_self = self_id == Some(id);
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("node:{id}"), str::to_owned);
+    let (app4, app6) = app_ips_for(plan, Some(u64::from(id)));
+    let tele = lookup_peer_telemetry(status_doc, id);
+    Some(HubMemberConfig {
+        node_id: id,
+        name,
+        is_self,
+        app4,
+        app6,
+        roles: parse_role_list(entry.get("roles")),
+        tags: parse_string_list(entry.get("tags")),
+        static_endpoints: parse_string_list(entry.get("static_endpoints")),
+        spoke_endpoint: entry
+            .get("spoke_endpoint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        allowed_exits: parse_string_list(entry.get("allowed_exits")),
+        path: tele.path,
+        path_detail: tele.path_detail,
+        live_endpoint: tele.live_endpoint,
+        handshake_age_s: tele.handshake_age_s,
+        rx_bytes: tele.rx_bytes,
+        tx_bytes: tele.tx_bytes,
+        gossip_live: if is_self { true } else { tele.gossip_live },
+        gossip_serial: if is_self {
+            roster_serial
+        } else {
+            tele.gossip_serial
+        },
+        has_gateway_record: entry
+            .get("has_gateway_record")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        has_gw_quic_spki: entry
+            .get("has_gw_quic_spki")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
 fn fallback_members_from_status(status_doc: &Value) -> Vec<HubMemberConfig> {
     let plan = build_address_plan(status_doc);
-    let mut out = Vec::new();
-    if let Some(self_id) = status_doc
+    let self_id = status_doc
         .pointer("/node/node_id")
         .and_then(Value::as_u64)
-        .and_then(|n| u16::try_from(n).ok())
+        .and_then(|n| u16::try_from(n).ok());
+    let roster_serial = status_doc.pointer("/roster/serial").and_then(Value::as_u64);
+
+    // Prefer the full verified roster member list exported by `hopakd` so every member (including
+    // newly confirmed hubs without a NodeRecord yet) retains exact roles, tags, static endpoints,
+    // spoke endpoint, and allowed exits even when `hopak-web` has no local `authority.pub`.
+    if let Some(entries) = status_doc
+        .pointer("/roster/member_entries")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        return entries
+            .iter()
+            .filter_map(|entry| {
+                member_from_roster_entry(entry, self_id, roster_serial, plan.as_ref(), status_doc)
+            })
+            .collect();
+    }
+
+    let mut out = Vec::new();
+    if let Some(self_id) = self_id
         && let Some(name) = status_doc.pointer("/node/name").and_then(Value::as_str)
     {
         let (app4, app6) = app_ips_for(plan.as_ref(), Some(u64::from(self_id)));
@@ -417,14 +598,15 @@ fn fallback_members_from_status(status_doc: &Value) -> Vec<HubMemberConfig> {
             is_self: true,
             app4,
             app6,
-            roles: parse_csv_roles(status_doc.pointer("/node/roles").and_then(Value::as_str)),
-            tags: Vec::new(),
-            static_endpoints: Vec::new(),
+            roles: parse_role_list(status_doc.pointer("/node/roles")),
+            tags: parse_string_list(status_doc.pointer("/node/tags")),
+            static_endpoints: parse_string_list(status_doc.pointer("/node/static_endpoints")),
             spoke_endpoint: status_doc
                 .pointer("/node/spoke_endpoint")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            allowed_exits: Vec::new(),
+            allowed_exits: parse_string_list(status_doc.pointer("/node/allowed_exits")),
             path: None,
             path_detail: None,
             live_endpoint: None,
@@ -432,7 +614,12 @@ fn fallback_members_from_status(status_doc: &Value) -> Vec<HubMemberConfig> {
             rx_bytes: None,
             tx_bytes: None,
             gossip_live: true,
-            gossip_serial: status_doc.pointer("/roster/serial").and_then(Value::as_u64),
+            gossip_serial: roster_serial,
+            has_gateway_record: status_doc
+                .pointer("/node/gateway_key")
+                .and_then(Value::as_str)
+                .is_some(),
+            has_gw_quic_spki: false,
         });
     }
     for peer in status_doc
@@ -441,66 +628,73 @@ fn fallback_members_from_status(status_doc: &Value) -> Vec<HubMemberConfig> {
         .into_iter()
         .flatten()
     {
-        if peer.get("kind").and_then(Value::as_str) != Some("member") {
-            continue;
+        if let Some(member) = member_from_netmap_peer(peer, plan.as_ref(), status_doc) {
+            out.push(member);
         }
-        let Some(pid) = peer
-            .get("node_id")
-            .and_then(Value::as_u64)
-            .and_then(|n| u16::try_from(n).ok())
-        else {
-            continue;
-        };
-        let name = peer
-            .get("name")
-            .and_then(Value::as_str)
-            .map_or_else(|| format!("node:{pid}"), str::to_owned);
-        let (app4, app6) = app_ips_for(plan.as_ref(), Some(u64::from(pid)));
-        let tele = lookup_peer_telemetry(status_doc, pid);
-        let static_endpoints = peer
-            .get("first_endpoint")
-            .and_then(Value::as_str)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        out.push(HubMemberConfig {
-            node_id: pid,
-            name,
-            is_self: false,
-            app4,
-            app6,
-            roles: parse_csv_roles(peer.get("roles").and_then(Value::as_str)),
-            tags: parse_csv_roles(peer.get("tags").and_then(Value::as_str)),
-            static_endpoints,
-            spoke_endpoint: None,
-            allowed_exits: Vec::new(),
-            path: tele.path,
-            path_detail: tele.path_detail,
-            live_endpoint: tele.live_endpoint,
-            handshake_age_s: tele.handshake_age_s,
-            rx_bytes: tele.rx_bytes,
-            tx_bytes: tele.tx_bytes,
-            gossip_live: tele.gossip_live,
-            gossip_serial: tele.gossip_serial,
-        });
     }
     out
 }
 
-fn role_names(roles: Roles) -> Vec<String> {
-    parse_csv_roles(Some(&roles.to_string()))
+fn member_from_netmap_peer(
+    peer: &Value,
+    plan: Option<&hopak_proto::AddressPlan>,
+    status_doc: &Value,
+) -> Option<HubMemberConfig> {
+    if peer.get("kind").and_then(Value::as_str) != Some("member") {
+        return None;
+    }
+    let pid = peer
+        .get("node_id")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())?;
+    let name = peer
+        .get("name")
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("node:{pid}"), str::to_owned);
+    let (app4, app6) = app_ips_for(plan, Some(u64::from(pid)));
+    let tele = lookup_peer_telemetry(status_doc, pid);
+    Some(HubMemberConfig {
+        node_id: pid,
+        name,
+        is_self: false,
+        app4,
+        app6,
+        roles: parse_role_list(peer.get("roles")),
+        tags: parse_string_list(peer.get("tags")),
+        static_endpoints: parse_string_list(peer.get("static_endpoints")),
+        spoke_endpoint: peer
+            .get("spoke_endpoint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        allowed_exits: parse_string_list(peer.get("allowed_exits")),
+        path: tele.path,
+        path_detail: tele.path_detail,
+        live_endpoint: tele.live_endpoint,
+        handshake_age_s: tele.handshake_age_s,
+        rx_bytes: tele.rx_bytes,
+        tx_bytes: tele.tx_bytes,
+        gossip_live: tele.gossip_live,
+        gossip_serial: tele.gossip_serial,
+        has_gateway_record: false,
+        has_gw_quic_spki: false,
+    })
 }
 
-fn parse_csv_roles(raw: Option<&str>) -> Vec<String> {
+fn role_names(roles: Roles) -> Vec<String> {
+    parse_role_str(Some(&roles.to_string()))
+}
+
+fn parse_role_str(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or_default()
-        .split(',')
+        .split([',', '+'])
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "-" && *s != "none")
         .map(str::to_owned)
         .collect()
 }
 
-fn build_tunnel_config(ts: &TunnelSettings, status_doc: &Value) -> HubTunnelConfig {
+fn build_tunnel_config(ts: &TunnelSettings, has_disk_settings: bool, status_doc: &Value) -> HubTunnelConfig {
     let u16_at = |ptr: &str, fallback: u16| -> u16 {
         status_doc
             .pointer(ptr)
@@ -508,32 +702,57 @@ fn build_tunnel_config(ts: &TunnelSettings, status_doc: &Value) -> HubTunnelConf
             .and_then(|v| u16::try_from(v).ok())
             .unwrap_or(fallback)
     };
+    let live_str = |ptr: &str, disk: String| -> String {
+        if has_disk_settings {
+            disk
+        } else {
+            status_doc
+                .pointer(ptr)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(disk)
+        }
+    };
+    let live_u16 = |ptr: &str, disk: u16| -> u16 {
+        if has_disk_settings {
+            disk
+        } else {
+            u16_at(ptr, disk)
+        }
+    };
+    let live_bool = |ptr: &str, disk: bool| -> bool {
+        if has_disk_settings {
+            disk
+        } else {
+            status_doc.pointer(ptr).and_then(Value::as_bool).unwrap_or(disk)
+        }
+    };
     let listen_mode = match ts.tcp_fallback_listen {
         None => "auto",
         Some(true) => "on",
         Some(false) => "off",
     };
     HubTunnelConfig {
-        compiled_backends: compiled_backends().to_string(),
-        backend: ts.backend.to_string(),
-        gw_backend: ts.gw_backend.to_string(),
-        protocols: ts.protocols.to_string(),
+        compiled_backends: live_str("/tunnel/compiled_backends", compiled_backends().to_string()),
+        backend: live_str("/tunnel/backend", ts.backend.to_string()),
+        gw_backend: live_str("/tunnel/gw_backend", ts.gw_backend.to_string()),
+        protocols: live_str("/tunnel/protocols", ts.protocols.to_string()),
         wg_port: u16_at("/node/wg_port", 51_821),
         gw_port: u16_at("/node/gw_port", 51_820),
-        quic_port: ts.quic_port,
-        gw_quic_port: ts.gw_quic_port,
-        cert_mode: ts.cert_mode.to_string(),
-        owner_ca_configured: ts.owner_ca_configured(),
-        pq_kem: ts.pq_kem.to_string(),
-        pq_sig: ts.pq_sig.to_string(),
-        congestion: ts.congestion.to_string(),
-        tcp_fallback: ts.tcp_fallback.to_string(),
-        tcp_fallback_port: ts.tcp_fallback_port,
+        quic_port: live_u16("/tunnel/quic_port", ts.quic_port),
+        gw_quic_port: live_u16("/tunnel/gw_quic_port", ts.gw_quic_port),
+        cert_mode: live_str("/tunnel/cert_mode", ts.cert_mode.to_string()),
+        owner_ca_configured: live_bool("/tunnel/owner_ca_configured", ts.owner_ca_configured()),
+        pq_kem: live_str("/tunnel/pq_kem", ts.pq_kem.to_string()),
+        pq_sig: live_str("/tunnel/pq_sig", ts.pq_sig.to_string()),
+        congestion: live_str("/tunnel/congestion", ts.congestion.to_string()),
+        tcp_fallback: live_str("/tunnel/tcp_fallback", ts.tcp_fallback.to_string()),
+        tcp_fallback_port: live_u16("/tunnel/tcp_fallback_port", ts.tcp_fallback_port),
         tcp_fallback_listen_mode: listen_mode.to_owned(),
-        tcp_fallback_sni: ts.tcp_fallback_sni.clone(),
-        defense_mode: ts.defense.mode.to_string(),
-        defense_notrack: ts.defense.notrack.to_string(),
-        defense_allow_lan: ts.defense.allow_lan,
+        tcp_fallback_sni: live_str("/tunnel/tcp_fallback_sni", ts.tcp_fallback_sni.clone()),
+        defense_mode: live_str("/defense/mode", ts.defense.mode.to_string()),
+        defense_notrack: live_str("/defense/notrack", ts.defense.notrack.to_string()),
+        defense_allow_lan: live_bool("/defense/allow_lan", ts.defense.allow_lan),
         defense_allow: ts.defense.allow.iter().map(ToString::to_string).collect(),
         defense_ban_ttl_s: ts.defense.ban_ttl_s,
         defense_ban_threshold: ts.defense.ban_threshold,
@@ -756,5 +975,223 @@ impl HopakAdminBackend {
         Err(BackendError::NotFound {
             message: format!("member {name:?} not found in roster"),
         })
+    }
+}
+
+fn resolve_hub_init_custody(
+    req: &HubInitRequest,
+    tpm_avail: bool,
+    mock_tpm: bool,
+) -> Result<admin::InitCustody, BackendError> {
+    let mode_str = req.custody.as_deref().map(str::trim).unwrap_or("auto");
+    match mode_str {
+        "tpm_pcr_only" => Ok(admin::InitCustody::Tpm {
+            pin: None,
+            seal_params: SealParams::RFC9106_SECOND,
+            mock_tpm_state: mock_tpm,
+        }),
+        "tpm_pin" => {
+            let pin = Passphrase::from_bytes(req.passphrase.as_bytes().to_vec());
+            pin.validate_hardware_pin()
+                .map_err(|err| BackendError::InvalidRequest {
+                    message: format!("invalid TPM owner PIN: {err}"),
+                })?;
+            Ok(admin::InitCustody::Tpm {
+                pin: Some(pin),
+                seal_params: SealParams::RFC9106_SECOND,
+                mock_tpm_state: mock_tpm,
+            })
+        }
+        "software" => {
+            let passphrase = Passphrase::from_bytes(req.passphrase.as_bytes().to_vec());
+            if passphrase.len() < 8 {
+                return Err(BackendError::InvalidRequest {
+                    message: "authority passphrase must be at least 8 characters".to_owned(),
+                });
+            }
+            Ok(admin::InitCustody::SoftwareHybrid {
+                passphrase,
+                seal_params: SealParams::RFC9106_SECOND,
+            })
+        }
+        "auto" => {
+            if tpm_avail && req.passphrase.is_empty() {
+                Ok(admin::InitCustody::Tpm {
+                    pin: None,
+                    seal_params: SealParams::RFC9106_SECOND,
+                    mock_tpm_state: mock_tpm,
+                })
+            } else {
+                let passphrase = Passphrase::from_bytes(req.passphrase.as_bytes().to_vec());
+                if passphrase.len() < 8 {
+                    return Err(BackendError::InvalidRequest {
+                        message: "no hardware TPM 2.0 detected; provide a software authority passphrase \
+                                  (min 16 characters recommended)"
+                            .to_owned(),
+                    });
+                }
+                Ok(admin::InitCustody::SoftwareHybrid {
+                    passphrase,
+                    seal_params: SealParams::RFC9106_SECOND,
+                })
+            }
+        }
+        other => Err(BackendError::InvalidRequest {
+            message: format!("unknown custody mode {other:?}"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hopak_proto::MeshId;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn fallback_members_reads_full_roster_member_entries_and_live_telemetry() {
+        let mesh_id = MeshId::from_bytes([0x55_u8; 32]);
+        let doc = json!({
+            "node": {
+                "initialised": true,
+                "node_id": 1,
+                "name": "hub",
+                "mesh_id": hex(mesh_id.as_bytes()),
+                "roles": "coordinator, gateway",
+            },
+            "roster": {
+                "serial": 7,
+                "mesh4": "100.80.7.0/24",
+                "member_entries": [
+                    {
+                        "node_id": 1,
+                        "name": "hub",
+                        "roles": "coordinator+gateway",
+                        "tags": ["core", "home"],
+                        "static_endpoints": ["198.51.100.10:51821"],
+                        "spoke_endpoint": "198.51.100.10:51820",
+                        "allowed_exits": ["hub-eu"],
+                    },
+                    {
+                        "node_id": 2,
+                        "name": "hub-eu",
+                        "roles": "relay+exit",
+                        "tags": ["eu"],
+                        "static_endpoints": ["203.0.113.20:51821", "[2001:db8::20]:51821"],
+                        "spoke_endpoint": null,
+                        "allowed_exits": [],
+                    }
+                ]
+            },
+            "devices": [{
+                "device": "hpk0",
+                "peers": [{
+                    "node_id": 2,
+                    "endpoint": "203.0.113.20:51822",
+                    "path": "direct",
+                    "handshake_age_s": 5,
+                    "rx_bytes": 1000,
+                    "tx_bytes": 2000,
+                }]
+            }]
+        });
+
+        let members = fallback_members_from_status(&doc);
+        assert_eq!(members.len(), 2);
+        let self_m = &members[0];
+        assert!(self_m.is_self);
+        assert_eq!(self_m.name, "hub");
+        assert_eq!(self_m.roles, ["coordinator", "gateway"]);
+        assert_eq!(self_m.tags, ["core", "home"]);
+        assert_eq!(self_m.static_endpoints, ["198.51.100.10:51821"]);
+        assert_eq!(self_m.spoke_endpoint.as_deref(), Some("198.51.100.10:51820"));
+        assert_eq!(self_m.allowed_exits, ["hub-eu"]);
+
+        let peer = &members[1];
+        assert!(!peer.is_self);
+        assert_eq!(peer.name, "hub-eu");
+        assert_eq!(peer.roles, ["relay", "exit"]);
+        assert_eq!(peer.tags, ["eu"]);
+        assert_eq!(
+            peer.static_endpoints,
+            ["203.0.113.20:51821", "[2001:db8::20]:51821"]
+        );
+        assert_eq!(peer.live_endpoint.as_deref(), Some("203.0.113.20:51822"));
+        assert_eq!(peer.path.as_deref(), Some("direct"));
+    }
+
+    #[test]
+    fn fallback_members_without_member_entries_does_not_treat_dynamic_first_endpoint_as_static() {
+        let mesh_id = MeshId::from_bytes([0x66_u8; 32]);
+        let doc = json!({
+            "node": {
+                "initialised": true,
+                "node_id": 1,
+                "name": "hub",
+                "mesh_id": hex(mesh_id.as_bytes()),
+                "roles": "coordinator",
+                "tags": ["primary"],
+                "static_endpoints": [],
+                "allowed_exits": [],
+            },
+            "roster": { "serial": 2, "mesh4": "100.80.7.0/24" },
+            "netmap": {
+                "peers": [{
+                    "kind": "member",
+                    "node_id": 2,
+                    "name": "nat-box",
+                    "roles": "relay",
+                    "tags": ["branch"],
+                    "static_endpoints": [],
+                    "first_endpoint": "198.51.100.99:44123",
+                }]
+            }
+        });
+
+        let members = fallback_members_from_status(&doc);
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].tags, ["primary"]);
+        assert!(members[1].static_endpoints.is_empty(), "{:?}", members[1]);
+        assert_eq!(members[1].tags, ["branch"]);
+    }
+
+    #[test]
+    fn build_tunnel_config_overlays_live_status_when_disk_settings_absent() {
+        let doc = json!({
+            "tunnel": {
+                "backend": "kernel",
+                "gw_backend": "kernel",
+                "protocols": "wireguard",
+                "quic_port": 51900,
+                "gw_quic_port": 51901,
+                "cert_mode": "owner-ca",
+                "owner_ca_configured": true,
+                "pq_kem": "x25519-mlkem768",
+                "pq_sig": "mldsa65",
+                "congestion": "bbr",
+                "tcp_fallback": "off",
+                "tcp_fallback_port": 8443,
+                "tcp_fallback_sni": "edge.example.net",
+            },
+            "defense": {
+                "mode": "monitor",
+                "notrack": "never",
+                "allow_lan": false,
+            }
+        });
+        let defaults = TunnelSettings::default();
+        let live_cfg = build_tunnel_config(&defaults, false, &doc);
+        assert_eq!(live_cfg.backend, "kernel");
+        assert_eq!(live_cfg.gw_backend, "kernel");
+        assert_eq!(live_cfg.protocols, "wireguard");
+        assert_eq!(live_cfg.quic_port, 51900);
+        assert_eq!(live_cfg.pq_kem, "x25519-mlkem768");
+        assert_eq!(live_cfg.defense_mode, "monitor");
+        assert!(!live_cfg.defense_allow_lan);
+
+        let disk_cfg = build_tunnel_config(&defaults, true, &doc);
+        assert_eq!(disk_cfg.backend, defaults.backend.to_string());
+        assert_eq!(disk_cfg.quic_port, defaults.quic_port);
     }
 }

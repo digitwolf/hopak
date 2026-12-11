@@ -161,9 +161,10 @@ fn invite() -> impl Strategy<Value = wire::Invite> {
         any::<u32>(),
         any::<u64>(),
         text(24),
+        bytes(40),
     )
         .prop_map(
-            |(node_id, name, cred_pub, invite_wg_pub, tags, roles, not_after, dial_endpoint)| wire::Invite {
+            |(
                 node_id,
                 name,
                 cred_pub,
@@ -172,6 +173,17 @@ fn invite() -> impl Strategy<Value = wire::Invite> {
                 roles,
                 not_after,
                 dial_endpoint,
+                quic_spki_commit,
+            )| wire::Invite {
+                node_id,
+                name,
+                cred_pub,
+                invite_wg_pub,
+                tags,
+                roles,
+                not_after,
+                dial_endpoint,
+                quic_spki_commit,
             },
         )
 }
@@ -216,10 +228,10 @@ pub(crate) fn roster() -> impl Strategy<Value = wire::Roster> {
 
 /// A `NodeRecord` with arbitrary fields.
 pub(crate) fn node_record() -> impl Strategy<Value = wire::NodeRecord> {
-    let keys = (bytes(40), bytes(40), bytes(40), bytes(40), bytes(40));
+    let keys = (bytes(40), bytes(40), bytes(40), bytes(40), bytes(40), bytes(40));
     let numbers = (any::<[u32; 5]>(), any::<[u64; 4]>());
     (keys, numbers, texts(8)).prop_map(|(keys, numbers, local_endpoints)| {
-        let (mesh_id, wg_pub, gw_pub, next_wg_pub, quic_spki_commit) = keys;
+        let (mesh_id, wg_pub, gw_pub, next_wg_pub, quic_spki_commit, gw_quic_spki_commit) = keys;
         let ([node_id, wg_port, gw_port, cap, features], [seq, issued_at, not_after, key_issued_at]) =
             numbers;
         wire::NodeRecord {
@@ -238,6 +250,7 @@ pub(crate) fn node_record() -> impl Strategy<Value = wire::NodeRecord> {
             next_wg_pub,
             key_issued_at,
             quic_spki_commit,
+            gw_quic_spki_commit,
         }
     })
 }
@@ -273,14 +286,14 @@ fn token_endpoint() -> impl Strategy<Value = wire::token::Endpoint> {
 
 /// A `Token` with arbitrary fields.
 pub(crate) fn token() -> impl Strategy<Value = wire::Token> {
-    let introducer =
-        (any::<u32>(), bytes(40), vec(token_endpoint(), 0..4)).prop_map(|(node_id, wg_pub, endpoints)| {
-            wire::token::Introducer {
-                node_id,
-                wg_pub,
-                endpoints,
-            }
-        });
+    let introducer = (any::<u32>(), bytes(40), vec(token_endpoint(), 0..4), bytes(40)).prop_map(
+        |(node_id, wg_pub, endpoints, quic_spki_commit)| wire::token::Introducer {
+            node_id,
+            wg_pub,
+            endpoints,
+            quic_spki_commit,
+        },
+    );
     let coordinator =
         (any::<u32>(), bytes(40)).prop_map(|(node_id, wg_pub)| wire::token::Coordinator { node_id, wg_pub });
     let scalars = (
@@ -603,6 +616,7 @@ pub(crate) fn base_roster() -> wire::Roster {
                 roles: 0,
                 not_after: 1_800_000_900,
                 dial_endpoint: String::new(),
+                quic_spki_commit: Vec::new(),
             },
             wire::Invite {
                 node_id: 5,
@@ -613,6 +627,7 @@ pub(crate) fn base_roster() -> wire::Roster {
                 roles: 2,
                 not_after: 1_800_000_900,
                 dial_endpoint: "[2001:db8::5]:51821".into(),
+                quic_spki_commit: Vec::new(),
             },
         ],
         tombstones: vec![7, 9],
@@ -640,6 +655,7 @@ pub(crate) fn base_record() -> wire::NodeRecord {
         next_wg_pub: vec![0x53; 32],
         key_issued_at: 0,
         quic_spki_commit: Vec::new(),
+        gw_quic_spki_commit: Vec::new(),
     }
 }
 

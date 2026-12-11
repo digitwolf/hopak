@@ -147,27 +147,36 @@ fn box_record_aged(local: &[&str], age_s: u64) -> Signed<NodeRecord> {
 /// `cap`.
 fn box_record_of(local: &[&str], age_s: u64, cap: u32) -> Signed<NodeRecord> {
     let issued = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - age_s;
+    let gw_pub = WgSecretKey::from_bytes(&[0xC4; 32]).public_key();
     #[cfg(feature = "backend-quinn")]
-    let quic_spki_commit = if cap >= 4 {
+    let (quic_spki_commit, gw_quic_spki_commit) = if cap >= 4 {
         let seed = hopak_quinn::QuicIdentitySeed::from_bytes(&[0xD3; 32]);
-        let spki = hopak_quinn::derive_participant_spki_from_seed(
+        let mesh_spki = hopak_quinn::derive_participant_spki_from_seed(
             &seed,
             box_mesh_key().public_key(),
             hopak_core::PqSig::MlDsa87,
         )
         .unwrap();
-        hopak_quinn::QuicSpkiCommit::compute(&spki).as_bytes().to_vec()
+        let gw_spki =
+            hopak_quinn::derive_participant_spki_from_seed(&seed, gw_pub, hopak_core::PqSig::MlDsa87)
+                .unwrap();
+        (
+            hopak_quinn::QuicSpkiCommit::compute(&mesh_spki)
+                .as_bytes()
+                .to_vec(),
+            hopak_quinn::QuicSpkiCommit::compute(&gw_spki).as_bytes().to_vec(),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     #[cfg(not(feature = "backend-quinn"))]
-    let quic_spki_commit = Vec::new();
+    let (quic_spki_commit, gw_quic_spki_commit) = (Vec::new(), Vec::new());
     let message = wire::NodeRecord {
         mesh_id: mesh().into(),
         node_id: BOX.into(),
         seq: issued,
         wg_pub: box_mesh_key().public_key().into(),
-        gw_pub: WgSecretKey::from_bytes(&[0xC4; 32]).public_key().into(),
+        gw_pub: gw_pub.into(),
         wg_port: u32::from(hopakd::record::Ports::default().mesh_port(hopakd::default_backend())),
         gw_port: 51_820,
         cap,
@@ -176,6 +185,7 @@ fn box_record_of(local: &[&str], age_s: u64, cap: u32) -> Signed<NodeRecord> {
         not_after: issued + 90 * 86_400,
         key_issued_at: if cap >= 4 { issued } else { 0 },
         quic_spki_commit,
+        gw_quic_spki_commit,
         ..wire::NodeRecord::default()
     };
     box_identity().sign(&NodeRecord::from_payload(encode_payload(&message).unwrap()).unwrap())

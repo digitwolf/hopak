@@ -46,6 +46,7 @@ tokio = { workspace = true, features = [
     "sync",
     "time",
 ] }
+hopak-admin.workspace = true
 hopak-coord.workspace = true
 hopak-core.workspace = true
 hopak-host.workspace = true

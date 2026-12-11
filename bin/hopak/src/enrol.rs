@@ -35,11 +35,12 @@ use std::io::Write;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use hopak_core::PqSig;
 use hopak_proto::token::{self, TokenText};
 use hopak_proto::wire::{self, envelope::Msg};
 use hopak_proto::{
-    CandidateClass, Invite, JoinToken, MAX_ENDPOINTS, Member, MeshId, NodeId, NodeRecord, Redemption, Roles,
-    Roster, Serial, WallTime, WgPublicKey, chain,
+    CandidateClass, Invite, JoinToken, MAX_ENDPOINTS, Member, MeshId, NodeId, NodeRecord, QuicSpkiCommit,
+    Redemption, Roles, Roster, Serial, WallTime, WgPublicKey, chain,
 };
 use hopak_trust::{Applied, EnrolFingerprint, EnrolRejection, Enrolment, InviteSeed, Signed, TrustState};
 use tokio::time::Instant;
@@ -178,6 +179,12 @@ async fn sign_invite(
     let not_after = now
         .checked_add_secs(args.expires.secs())
         .context("the expiry is too far")?;
+    let pq_sig = agent_pq_sig(paths).await;
+    let wg_key = seed
+        .wg_key(mesh, node)
+        .context("deriving the invite WireGuard key")?
+        .public_key();
+    let quic_spki_commit = derive_invite_spki_commit(&seed, mesh, node, wg_key, pq_sig)?;
     let mut message = session.base.message()?;
     roster::add_invite(
         &mut message,
@@ -188,13 +195,11 @@ async fn sign_invite(
                 .credential_key(mesh, node)
                 .context("deriving the invite credential key")?
                 .public_key(),
-            wg_key: seed
-                .wg_key(mesh, node)
-                .context("deriving the invite WireGuard key")?
-                .public_key(),
+            wg_key,
             tags: &args.tags,
             roles,
             not_after,
+            quic_spki_commit,
         },
     );
     let roster = session.successor(message)?;
@@ -257,6 +262,12 @@ pub(crate) async fn sign_invite_for_web(
     let not_after = now
         .checked_add_secs(args.expires.secs())
         .context("the expiry is too far")?;
+    let pq_sig = agent_pq_sig(paths).await;
+    let wg_key = seed
+        .wg_key(mesh, node)
+        .context("deriving the invite WireGuard key")?
+        .public_key();
+    let quic_spki_commit = derive_invite_spki_commit(&seed, mesh, node, wg_key, pq_sig)?;
     let mut message = session.base.message()?;
     roster::add_invite(
         &mut message,
@@ -267,13 +278,11 @@ pub(crate) async fn sign_invite_for_web(
                 .credential_key(mesh, node)
                 .context("deriving the invite credential key")?
                 .public_key(),
-            wg_key: seed
-                .wg_key(mesh, node)
-                .context("deriving the invite WireGuard key")?
-                .public_key(),
+            wg_key,
             tags: &args.tags,
             roles,
             not_after,
+            quic_spki_commit,
         },
     );
     let roster = session.successor(message)?;
@@ -555,6 +564,7 @@ struct Host {
     node: NodeId,
     wg_key: WgPublicKey,
     endpoints: Vec<wire::token::Endpoint>,
+    quic_spki_commit: Option<QuicSpkiCommit>,
 }
 
 /// The member with the coordinator role, its WireGuard key from its record in force, and its endpoints: the
@@ -599,7 +609,56 @@ fn introducer(base: &Base) -> anyhow::Result<Host> {
         node,
         wg_key: record.object().wg_key(),
         endpoints,
+        quic_spki_commit: record.object().quic_spki_commit(),
     })
+}
+
+/// Reads the local agent's configured QUIC `ML-DSA` signature algorithm so the invite's bootstrap SPKI
+/// commitment matches the mesh's `SelfIssued` certificate parameters; defaults to [`PqSig::MlDsa87`].
+pub(crate) async fn agent_pq_sig(paths: &Paths) -> PqSig {
+    let Ok(status) = crate::status::fetch(&paths.agent_socket).await else {
+        return PqSig::MlDsa87;
+    };
+    match status
+        .get("tunnel")
+        .and_then(|t| t.get("pq_sig"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("mldsa65") => PqSig::MlDsa65,
+        _ => PqSig::MlDsa87,
+    }
+}
+
+/// Derives the deterministic 32-byte `QuicSpkiCommit` for an invite's bootstrap PQC QUIC certificate from
+/// `seed`, `mesh`, `node`, `wg_key`, and `pq_sig` (DESIGN.md section 10.4).
+#[cfg(feature = "backend-quinn")]
+fn derive_invite_spki_commit(
+    seed: &InviteSeed,
+    mesh: MeshId,
+    node: NodeId,
+    wg_key: WgPublicKey,
+    pq_sig: PqSig,
+) -> anyhow::Result<Option<QuicSpkiCommit>> {
+    let invite_quic = seed
+        .quic_identity_seed(mesh, node)
+        .context("deriving the invite QUIC identity seed")?;
+    let quic_seed = hopak_quinn::QuicIdentitySeed::from_bytes(invite_quic.expose_bytes());
+    let spki = hopak_quinn::derive_participant_spki_from_seed(&quic_seed, wg_key, pq_sig)
+        .context("deriving the invite QUIC SPKI commitment")?;
+    Ok(Some(QuicSpkiCommit::from(hopak_quinn::QuicSpkiCommit::compute(
+        &spki,
+    ))))
+}
+
+#[cfg(not(feature = "backend-quinn"))]
+fn derive_invite_spki_commit(
+    _seed: &InviteSeed,
+    _mesh: MeshId,
+    _node: NodeId,
+    _wg_key: WgPublicKey,
+    _pq_sig: PqSig,
+) -> anyhow::Result<Option<QuicSpkiCommit>> {
+    Ok(None)
 }
 
 /// A new invite seed from `random`, the runner's source.
@@ -633,6 +692,9 @@ fn join_token(
             node_id: host.node.into(),
             wg_pub: host.wg_key.into(),
             endpoints: host.endpoints.clone(),
+            quic_spki_commit: host
+                .quic_spki_commit
+                .map_or_else(Vec::new, |commit| commit.as_bytes().to_vec()),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: host.node.into(),

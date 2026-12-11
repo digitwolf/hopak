@@ -42,18 +42,6 @@ data class MemorySnapshot(
     val totalPssMiB: Double,
 )
 
-data class AdminUiState(
-    val credential: AdminCredentialMeta? = null,
-    val authority: AdminAuthorityStatus? = null,
-    val snapshot: AdminMeshSnapshot? = null,
-    val doctor: AdminDoctorReport? = null,
-    val policy: AdminPolicyDocument? = null,
-    val isLoading: Boolean = false,
-    val notice: String? = null,
-    val error: String? = null,
-    val issuedConfigSecret: String? = null,
-)
-
 data class AppUiState(
     val selectedTab: AppTab = AppTab.STATUS,
     val profile: SpokeProfile? = null,
@@ -79,6 +67,18 @@ class HopakViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val localState = MutableStateFlow(AppUiState())
+
+    val adminController: AdminController by lazy {
+        AdminController(
+            appContext = appContext,
+            prefs = prefs,
+            scope = viewModelScope,
+            getState = { localState.value.admin },
+            updateState = { transform ->
+                localState.value = localState.value.copy(admin = transform(localState.value.admin))
+            },
+        )
+    }
 
     val uiState: StateFlow<AppUiState> = combine(
         localState,
@@ -340,193 +340,21 @@ class HopakViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Admin mTLS Identity & Hub API ---
+    // --- Admin mTLS Identity & Hub API (delegated to common 9-section AdminController) ---
 
-    fun importAdminBundle(rawText: String) {
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                AdminBundleParser.parseBundle(rawText).mapCatching { payload ->
-                    val rawBytes = rawText.trim().encodeToByteArray()
-                    try {
-                        KeystoreSeal.sealSlot(appContext, HopakVpnService.SLOT_ADMIN_BUNDLE, rawBytes).getOrThrow()
-                    } finally {
-                        KeystoreSeal.wipe(rawBytes)
-                    }
-                    val meta = AdminBundleParser.toMetadata(payload)
-                    prefs.edit()
-                        .putString(HopakVpnService.KEY_ADMIN_META, NativeJson.parser.encodeToString(meta))
-                        .apply()
-                    meta
-                }
-            }
-            res.fold(
-                onSuccess = { meta ->
-                    localState.value = localState.value.copy(
-                        admin = AdminUiState(
-                            credential = meta,
-                            notice = "Imported mTLS admin certificate '${meta.name}' (${meta.certId}).",
-                        ),
-                    )
-                    refreshAdminDashboard()
-                },
-                onFailure = { err ->
-                    localState.value = localState.value.copy(
-                        admin = localState.value.admin.copy(
-                            error = err.message ?: "Failed to import hpkadm1 bundle.",
-                        ),
-                    )
-                },
-            )
-        }
-    }
+    fun importAdminBundle(rawText: String) = adminController.importBundle(rawText)
 
-    fun updateAdminHubUrl(newUrl: String) {
-        val trimmed = newUrl.trim().trimEnd('/')
-        if (!trimmed.startsWith("https://")) {
-            localState.value = localState.value.copy(
-                admin = localState.value.admin.copy(error = "Hub URL must begin with https://"),
-            )
-            return
-        }
-        val cur = localState.value.admin.credential ?: return
-        val updated = cur.copy(hubUrl = trimmed)
-        prefs.edit().putString(HopakVpnService.KEY_ADMIN_META, NativeJson.parser.encodeToString(updated)).apply()
-        localState.value = localState.value.copy(
-            admin = localState.value.admin.copy(credential = updated, error = null, notice = "Saved Hub URL."),
-        )
-        refreshAdminDashboard()
-    }
+    fun updateAdminHubUrl(newUrl: String) = adminController.updateHubUrl(newUrl)
 
-    fun removeAdminCredential() {
-        viewModelScope.launch(Dispatchers.IO) {
-            KeystoreSeal.deleteSlot(appContext, HopakVpnService.SLOT_ADMIN_BUNDLE)
-            prefs.edit().remove(HopakVpnService.KEY_ADMIN_META).apply()
-            localState.value = localState.value.copy(admin = AdminUiState())
-        }
-    }
+    fun removeAdminCredential() = adminController.removeCredential()
 
-    fun refreshAdminDashboard() {
-        val cred = localState.value.admin.credential ?: return
-        viewModelScope.launch {
-            localState.value = localState.value.copy(
-                admin = localState.value.admin.copy(isLoading = true, error = null),
-            )
-            val outcome = withContext(Dispatchers.IO) {
-                buildAdminClient(cred.hubUrl).mapCatching { client ->
-                    val auth = client.fetchAuthorityStatus().getOrNull()
-                    val snap = client.fetchMeshSnapshot().getOrThrow()
-                    val doc = if (cred.has(AdminPermission.READ)) client.fetchDoctor().getOrNull() else null
-                    val pol = if (cred.has(AdminPermission.READ) || cred.has(AdminPermission.POLICY)) {
-                        client.fetchPolicy().getOrNull()
-                    } else {
-                        null
-                    }
-                    Quad(auth, snap, doc, pol)
-                }
-            }
-            outcome.fold(
-                onSuccess = { (auth, snap, doc, pol) ->
-                    localState.value = localState.value.copy(
-                        admin = localState.value.admin.copy(
-                            isLoading = false,
-                            authority = auth,
-                            snapshot = snap,
-                            doctor = doc,
-                            policy = pol,
-                            error = null,
-                        ),
-                    )
-                },
-                onFailure = { err ->
-                    localState.value = localState.value.copy(
-                        admin = localState.value.admin.copy(
-                            isLoading = false,
-                            error = err.message ?: "Could not reach Hub mTLS API. Verify the mesh tunnel is connected.",
-                        ),
-                    )
-                },
-            )
-        }
-    }
+    fun refreshAdminDashboard() = adminController.refreshAll()
 
-    fun unlockHubAuthority(passphrase: String) {
-        val cred = localState.value.admin.credential ?: return
-        viewModelScope.launch {
-            localState.value = localState.value.copy(admin = localState.value.admin.copy(isLoading = true, error = null))
-            val res = withContext(Dispatchers.IO) {
-                buildAdminClient(cred.hubUrl).mapCatching { it.unlockAuthority(passphrase).getOrThrow() }
-            }
-            res.fold(
-                onSuccess = { auth ->
-                    localState.value = localState.value.copy(
-                        admin = localState.value.admin.copy(
-                            isLoading = false,
-                            authority = auth,
-                            notice = "Hub authority signing key unlocked.",
-                        ),
-                    )
-                },
-                onFailure = { err ->
-                    localState.value = localState.value.copy(
-                        admin = localState.value.admin.copy(
-                            isLoading = false,
-                            error = err.message ?: "Failed to unlock authority key.",
-                        ),
-                    )
-                },
-            )
-        }
-    }
+    fun unlockHubAuthority(passphrase: String) = adminController.unlockAuthority(passphrase)
 
-    fun lockHubAuthority() {
-        val cred = localState.value.admin.credential ?: return
-        viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                buildAdminClient(cred.hubUrl).mapCatching { it.lockAuthority().getOrThrow() }
-            }
-            res.onSuccess { auth ->
-                localState.value = localState.value.copy(
-                    admin = localState.value.admin.copy(authority = auth, notice = "Hub authority key locked."),
-                )
-            }
-        }
-    }
+    fun lockHubAuthority() = adminController.lockAuthority()
 
-    fun adminIssueSpokeDevice(deviceName: String, internetExit: Boolean) {
-        val cred = localState.value.admin.credential ?: return
-        viewModelScope.launch {
-            localState.value = localState.value.copy(admin = localState.value.admin.copy(isLoading = true, error = null))
-            val res = withContext(Dispatchers.IO) {
-                buildAdminClient(cred.hubUrl).mapCatching { it.addDevice(deviceName.trim(), internetExit).getOrThrow() }
-            }
-            res.fold(
-                onSuccess = { added ->
-                    localState.value = localState.value.copy(
-                        admin = localState.value.admin.copy(
-                            isLoading = false,
-                            notice = "Issued spoke '${added.name}' (roster #${added.rosterSerial}). Copy its config now.",
-                            issuedConfigSecret = added.config,
-                        ),
-                    )
-                    refreshAdminDashboard()
-                },
-                onFailure = { err ->
-                    localState.value = localState.value.copy(
-                        admin = localState.value.admin.copy(
-                            isLoading = false,
-                            error = err.message ?: "Could not add spoke device.",
-                        ),
-                    )
-                },
-            )
-        }
-    }
-
-    fun clearIssuedAdminSecret() {
-        localState.value = localState.value.copy(
-            admin = localState.value.admin.copy(issuedConfigSecret = null),
-        )
-    }
+    fun clearIssuedAdminSecret() = adminController.clearSecretDialog()
 
     fun buildDiagnosticsShareText(state: AppUiState): String = buildString {
         appendLine("Hopak Android Diagnostics Report")
@@ -570,18 +398,6 @@ class HopakViewModel(application: Application) : AndroidViewModel(application) {
                 else -> "[FAIL]"
             }
             appendLine("  $badge ${check.title}: ${check.detail}")
-        }
-    }
-
-    private fun buildAdminClient(hubUrl: String): Result<AdminClient> = runCatching {
-        val raw = KeystoreSeal.openSlot(appContext, HopakVpnService.SLOT_ADMIN_BUNDLE).getOrThrow()
-            ?: error("Admin certificate bundle missing from Keystore.")
-        try {
-            val payload = AdminBundleParser.parseBundle(raw.decodeToString()).getOrThrow()
-            val ssl = AdminBundleParser.buildPinnedMtlsContext(payload)
-            AdminClient(hubUrl, ssl)
-        } finally {
-            KeystoreSeal.wipe(raw)
         }
     }
 
@@ -660,6 +476,4 @@ class HopakViewModel(application: Application) : AndroidViewModel(application) {
             totalPssMiB = pssMiB,
         )
     }
-
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

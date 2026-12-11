@@ -116,12 +116,14 @@ pub fn sign(
         Some(now),
         None,
         None,
+        None,
     )
 }
 
 /// Signs a new record with explicit `key_issued_at` (for 90-day rotation / 360-day expiry tracking),
-/// optional `next_wg_pub` (for two-phase key rotation), and optional `quic_spki_commit`
-/// (`CRYPTO-02` Roster-anchored `ML-DSA` SPKI commitment).
+/// optional `next_wg_pub` (for two-phase key rotation), optional `quic_spki_commit` (`hpk0`), and
+/// optional `gw_quic_spki_commit` (`hpk-gw0` spoke gateway) (`CRYPTO-02` Roster-anchored `ML-DSA` SPKI
+/// commitments).
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors NodeRecord's distinct cryptographic and lifecycle fields"
@@ -137,6 +139,7 @@ pub fn sign_with_lifecycle(
     key_issued_at: Option<WallTime>,
     next_wg_pub: Option<WgPublicKey>,
     quic_spki_commit: Option<QuicSpkiCommit>,
+    gw_quic_spki_commit: Option<QuicSpkiCommit>,
 ) -> Result<Signed<NodeRecord>, ValidationError> {
     let issued_at = now.as_secs();
     let after_last = last.map(|last| last.get().saturating_add(1)).unwrap_or(0);
@@ -158,6 +161,9 @@ pub fn sign_with_lifecycle(
         next_wg_pub: next_wg_pub.map(Vec::from).unwrap_or_default(),
         key_issued_at: key_issued,
         quic_spki_commit: quic_spki_commit
+            .map(|commit| commit.as_bytes().to_vec())
+            .unwrap_or_default(),
+        gw_quic_spki_commit: gw_quic_spki_commit
             .map(|commit| commit.as_bytes().to_vec())
             .unwrap_or_default(),
     };
@@ -194,10 +200,11 @@ pub fn needs_new(
     pace: EndpointPace,
     now: WallTime,
 ) -> bool {
-    needs_new_with_next(held, keys, ports, local_endpoints, pace, now, None, None)
+    needs_new_with_next(held, keys, ports, local_endpoints, pace, now, None, None, None)
 }
 
-/// Like [`needs_new`], also checking whether `next_wg_pub` or `quic_spki_commit` changed.
+/// Like [`needs_new`], also checking whether `next_wg_pub`, `quic_spki_commit`, or
+/// `gw_quic_spki_commit` changed.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors NodeRecord's distinct cryptographic and lifecycle fields"
@@ -211,6 +218,7 @@ pub fn needs_new_with_next(
     now: WallTime,
     next_wg_pub: Option<WgPublicKey>,
     quic_spki_commit: Option<QuicSpkiCommit>,
+    gw_quic_spki_commit: Option<QuicSpkiCommit>,
 ) -> bool {
     let Some(record) = held else {
         return true;
@@ -226,6 +234,7 @@ pub fn needs_new_with_next(
         || record.wg_key() != keys.mesh.public_key()
         || record.next_wg_key() != next_wg_pub
         || record.quic_spki_commit() != quic_spki_commit
+        || record.gw_quic_spki_commit() != gw_quic_spki_commit
         || record.wg_port() != ports.wg
         || gateway.map(|gateway| gateway.key()) != Some(keys.gateway.public_key())
         || gateway.map(|gateway| gateway.port()) != Some(ports.gw)
@@ -465,6 +474,7 @@ mod tests {
             next_wg_pub: Vec::new(),
             key_issued_at: T0,
             quic_spki_commit: Vec::new(),
+            gw_quic_spki_commit: Vec::new(),
         };
         NodeRecord::from_payload(encode_payload(&message).unwrap()).unwrap()
     }
@@ -522,6 +532,8 @@ mod tests {
         };
         let commit_a = QuicSpkiCommit::from_bytes([0xAA; 32]);
         let commit_b = QuicSpkiCommit::from_bytes([0xBB; 32]);
+        let gw_commit_a = QuicSpkiCommit::from_bytes([0xCC; 32]);
+        let gw_commit_b = QuicSpkiCommit::from_bytes([0xDD; 32]);
         let signed = sign_with_lifecycle(
             &keys(),
             mesh(),
@@ -533,6 +545,7 @@ mod tests {
             Some(at),
             None,
             Some(commit_a),
+            Some(gw_commit_a),
         )
         .unwrap();
         let rec = signed
@@ -541,6 +554,7 @@ mod tests {
             .object()
             .clone();
         assert_eq!(rec.quic_spki_commit(), Some(commit_a));
+        assert_eq!(rec.gw_quic_spki_commit(), Some(gw_commit_a));
         assert!(!needs_new_with_next(
             Some(&rec),
             &keys(),
@@ -550,6 +564,7 @@ mod tests {
             at,
             None,
             Some(commit_a),
+            Some(gw_commit_a),
         ));
         assert!(needs_new_with_next(
             Some(&rec),
@@ -560,6 +575,18 @@ mod tests {
             at,
             None,
             Some(commit_b),
+            Some(gw_commit_a),
+        ));
+        assert!(needs_new_with_next(
+            Some(&rec),
+            &keys(),
+            Ports::default(),
+            &[],
+            pace,
+            at,
+            None,
+            Some(commit_a),
+            Some(gw_commit_b),
         ));
         assert!(needs_new_with_next(
             Some(&rec),
@@ -570,6 +597,7 @@ mod tests {
             at,
             None,
             None,
+            Some(gw_commit_a),
         ));
     }
 }

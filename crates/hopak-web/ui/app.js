@@ -1,7 +1,8 @@
 (() => {
   "use strict";
 
-  const VALID_TABS = new Set(["overview", "hub", "devices", "members", "policy", "defense", "diagnostics", "access"]);
+  const VALID_TABS = new Set(["overview", "graph", "hub", "devices", "members", "policy", "defense", "diagnostics", "access"]);
+  const GRAPH_POLL_MS = 3000;
 
   const state = {
     me: null,
@@ -9,14 +10,35 @@
     activeTab: "overview",
     status: null,
     hubConfig: null,
+    deviceEntryPoints: [],
+    graph: { nodes: [] },
+    graphSelected: 0,
+    graphSelection: null,
+    graphDetailed: true,
+    graphLivePaused: false,
+    graphTimer: null,
+    graphPollInFlight: false,
+    graphRateTracker: window.HopakGraph ? window.HopakGraph.createRateTracker() : null,
     editingMember: null,
+    modalMemberEditor: null,
+    selfMemberEditor: null,
     lastPlanHash: null,
     lastPlanToml: null,
     secretDownloadName: "hopak-secret.txt",
     secretLanDownloadName: "hopak-home.conf",
     secretAcknowledged: true,
-    pendingUnlockRetry: null,
+    pendingUnlock: null,
     vaultRemainingSecs: 0,
+    authority: {
+      unlocked: false,
+      remaining_secs: 0,
+      idle_timeout_secs: 900,
+      key_fingerprint: null,
+      custody_mode: "none",
+      algorithm: null,
+      via_signerd: false,
+      requires_secret: true,
+    },
     onboardingDismissed: false,
   };
 
@@ -40,6 +62,14 @@
         .filter((s) => s && s !== "-" && s !== "none");
     }
     return [];
+  }
+
+  function toRoleList(val) {
+    const raw = Array.isArray(val) ? val : typeof val === "string" ? [val] : [];
+    return raw
+      .flatMap((item) => String(item ?? "").split(/[+,]/))
+      .map((s) => s.trim())
+      .filter((s) => s && s !== "-" && s !== "none");
   }
 
   function fmtBytes(n) {
@@ -140,30 +170,149 @@
       err.status = resp.status;
       err.code = data && data.error;
       if (resp.status === 423 && !options._skipUnlockPrompt) {
-        openVaultModal(() => api(path, Object.assign({}, options, { _skipUnlockPrompt: true })));
+        return new Promise((resolve, reject) => {
+          openVaultModal({
+            retry: () => api(path, Object.assign({}, options, { _skipUnlockPrompt: true })),
+            resolve,
+            reject,
+            cancelError: err,
+          });
+        });
       }
       throw err;
     }
     return data;
   }
 
+  function formatCustodyLabel(mode, algorithm, viaSignerd) {
+    const modeLabel =
+      mode === "tpm_pcr_only"
+        ? "TPM 2.0 (PCR-only, PIN-less)"
+        : mode === "tpm_pin"
+        ? "TPM 2.0 + Owner PIN"
+        : mode === "software_v2"
+        ? "Software (hpkseal v2)"
+        : mode === "software_v1"
+        ? "Software (legacy hpkseal v1)"
+        : "Not initialized";
+    const parts = [modeLabel];
+    if (algorithm) parts.push(algorithm);
+    if (viaSignerd) parts.push("via hopak-signerd");
+    return parts.join(" · ");
+  }
+
   function renderVaultPill() {
     const pill = $("vault-pill");
     const lockBtn = $("vault-lock-now");
+    const auth = state.authority || {};
+    const mode = auth.custody_mode || "software_v2";
+    const isTpm = mode === "tpm_pcr_only" || mode === "tpm_pin";
     if (state.vaultRemainingSecs <= 0) {
-      pill.textContent = "Authority Key: Locked";
-      pill.className = "pill warn clickable";
       lockBtn.classList.add("hidden");
+      if (mode === "tpm_pcr_only") {
+        pill.textContent = "TPM 2.0 · PQC Ready";
+        pill.className = "pill ok clickable";
+      } else if (mode === "tpm_pin") {
+        pill.textContent = "TPM 2.0 PIN: Locked";
+        pill.className = "pill warn clickable";
+      } else if (mode === "none") {
+        pill.textContent = "Authority Key: Uninitialized";
+        pill.className = "pill clickable";
+      } else {
+        pill.textContent = "Authority Key: Locked";
+        pill.className = "pill warn clickable";
+      }
     } else {
       const mins = Math.ceil(state.vaultRemainingSecs / 60);
-      pill.textContent = `Authority Key: Unlocked (${mins}m)`;
+      pill.textContent = isTpm
+        ? `TPM 2.0 · Unlocked (${mins}m)`
+        : `Authority Key: Unlocked (${mins}m)`;
       pill.className = "pill ok clickable";
       lockBtn.classList.remove("hidden");
+    }
+    pill.title = formatCustodyLabel(mode, auth.algorithm, auth.via_signerd);
+  }
+
+  function syncVaultModalForCustody() {
+    const auth = state.authority || {};
+    const mode = auth.custody_mode || "software_v2";
+    const alg = auth.algorithm || null;
+    const viaSignerd = Boolean(auth.via_signerd);
+    const titleEl = $("vault-modal-title");
+    const descEl = $("vault-modal-desc");
+    const metaEl = $("vault-custody-meta");
+    const fieldEl = $("vault-secret-field");
+    const labelEl = $("vault-secret-label");
+    const inputEl = $("vault-passphrase");
+    const helpEl = $("vault-secret-help");
+    const submitEl = $("vault-submit-btn");
+
+    const pills = [
+      `<span class="pill ${mode.startsWith("tpm") ? "ok" : ""}">${esc(
+        mode === "tpm_pcr_only"
+          ? "TPM 2.0 · PCR-only"
+          : mode === "tpm_pin"
+          ? "TPM 2.0 · PIN + PCR"
+          : mode === "software_v2"
+          ? "Software · hpkseal v2"
+          : mode === "software_v1"
+          ? "Software · hpkseal v1"
+          : "Uninitialized"
+      )}</span>`,
+    ];
+    if (alg) {
+      pills.push(`<span class="pill ok">${esc(alg)}</span>`);
+    }
+    if (viaSignerd) {
+      pills.push(`<span class="pill ok">Isolated: hopak-signerd</span>`);
+    }
+    metaEl.innerHTML = pills.join("");
+
+    if (mode === "tpm_pcr_only") {
+      titleEl.textContent = "TPM 2.0 Authority Key (PCR-only)";
+      descEl.textContent =
+        "Hardware TPM 2.0 (PCR 0, 2, 7) with post-quantum HybridP256MlDsa87. No passphrase or PIN is required — signing unlocks automatically when boot measurements match.";
+      fieldEl.classList.add("hidden");
+      fieldEl.hidden = true;
+      inputEl.required = false;
+      inputEl.disabled = true;
+      submitEl.textContent = "Unlock via TPM 2.0";
+    } else if (mode === "tpm_pin") {
+      titleEl.textContent = "Unlock TPM 2.0 Authority Key";
+      descEl.textContent =
+        "Enter the TPM 2.0 owner PIN bound to PCR [0, 2, 7] (hardware dictionary-attack protected). The post-quantum ML-DSA-87 seed stays in zeroized RAM only until idle expiry or lock.";
+      fieldEl.classList.remove("hidden");
+      fieldEl.hidden = false;
+      inputEl.required = true;
+      inputEl.disabled = false;
+      inputEl.minLength = 8;
+      inputEl.placeholder = "Enter TPM 2.0 owner PIN";
+      labelEl.textContent = "TPM 2.0 Owner PIN (min 8 chars)";
+      helpEl.textContent = "Protected by TPM 2.0 dictionary-attack lockout and PCR [0, 2, 7].";
+      submitEl.textContent = "Unlock with TPM PIN";
+    } else {
+      titleEl.textContent = "Unlock Authority Signing Key";
+      descEl.textContent =
+        "Enter the authority key passphrase to unseal the key into zeroized RAM until the idle timer expires or you lock it.";
+      fieldEl.classList.remove("hidden");
+      fieldEl.hidden = false;
+      inputEl.required = true;
+      inputEl.disabled = false;
+      inputEl.removeAttribute("minlength");
+      inputEl.placeholder = "Authority key passphrase";
+      labelEl.textContent = "Authority Key Passphrase";
+      helpEl.textContent = "Stays in zeroized RAM until idle expiry or lock.";
+      submitEl.textContent = "Unlock Authority Key";
     }
   }
 
   function updateVaultPill(auth) {
-    state.vaultRemainingSecs = auth && auth.unlocked ? Number(auth.remaining_secs || 0) : 0;
+    if (auth && typeof auth === "object") {
+      state.authority = Object.assign({}, state.authority, auth);
+    }
+    state.vaultRemainingSecs = state.authority && state.authority.unlocked
+      ? Number(state.authority.remaining_secs || 0)
+      : 0;
     renderVaultPill();
   }
 
@@ -174,21 +323,66 @@
     }
   }, 15000);
 
-  function openVaultModal(retryFn = null) {
-    state.pendingUnlockRetry = retryFn;
-    $("vault-passphrase").value = "";
+  function openVaultModal(pending = null) {
+    if (state.pendingUnlock && state.pendingUnlock !== pending) {
+      const prev = state.pendingUnlock;
+      state.pendingUnlock = null;
+      prev.reject(prev.cancelError);
+    }
+    state.pendingUnlock = pending;
+    const inputEl = $("vault-passphrase");
+    const toggleEl = $("vault-toggle-secret");
+    inputEl.value = "";
+    inputEl.type = "password";
+    if (toggleEl) {
+      toggleEl.setAttribute("aria-pressed", "false");
+      toggleEl.textContent = "Show";
+      toggleEl.setAttribute("aria-label", "Show secret");
+    }
     $("vault-error").classList.add("hidden");
+    syncVaultModalForCustody();
     openDialog($("vault-modal"));
-    $("vault-passphrase").focus();
+    if (!inputEl.disabled) {
+      inputEl.focus();
+    } else {
+      $("vault-submit-btn").focus();
+    }
   }
 
-  function closeVaultModal() {
+  function closeVaultModal(cancelled = true) {
+    const pending = state.pendingUnlock;
+    state.pendingUnlock = null;
     closeDialog($("vault-modal"));
-    $("vault-passphrase").value = "";
-    state.pendingUnlockRetry = null;
+    const inputEl = $("vault-passphrase");
+    inputEl.value = "";
+    inputEl.type = "password";
+    if (cancelled && pending) {
+      pending.reject(pending.cancelError);
+    }
   }
 
-  function showSecretModal({ title, note, stepsHtml, qrSvg, textLabel, text, downloadName, lanQrSvg, lanConfig, lanDownloadName }) {
+  function setSecretQrZoom(zoomed) {
+    const dlg = $("secret-modal");
+    const btn = $("secret-qr-zoom-btn");
+    if (!dlg || !btn) return;
+    dlg.classList.toggle("qr-zoomed", zoomed);
+    btn.setAttribute("aria-pressed", zoomed ? "true" : "false");
+    btn.textContent = zoomed ? "Normal Size" : "Enlarge QR";
+  }
+
+  function showSecretModal({
+    title,
+    note,
+    stepsHtml,
+    qrSvg,
+    textLabel,
+    text,
+    downloadName,
+    lanQrSvg,
+    lanConfig,
+    lanDownloadName,
+    expandText = true,
+  }) {
     $("secret-modal-title").textContent = title;
     $("secret-modal-note").textContent = note;
     const stepsEl = $("secret-steps");
@@ -201,8 +395,17 @@
     }
     $("secret-qr-wrap").innerHTML = qrSvg || "";
     $("secret-qr-wrap").classList.toggle("hidden", !qrSvg);
-    $("secret-text-label").textContent = textLabel || "Configuration";
+    const zoomBtn = $("secret-qr-zoom-btn");
+    if (zoomBtn) {
+      zoomBtn.classList.toggle("hidden", !qrSvg);
+    }
+    setSecretQrZoom(false);
+    $("secret-text-label").textContent = textLabel || "Show Configuration";
     $("secret-text").value = text || "";
+    const rawDetails = $("secret-raw-details");
+    if (rawDetails) {
+      rawDetails.open = Boolean(expandText);
+    }
     state.secretDownloadName = downloadName || "hopak-config.txt";
 
     const lanSection = $("secret-lan-section");
@@ -222,18 +425,59 @@
     openDialog($("secret-modal"));
   }
 
-  function tryCloseSecretModal() {
-    if (!state.secretAcknowledged) {
+  function tryCloseSecretModal(force = false) {
+    if (!force && !state.secretAcknowledged) {
       const proceed = window.confirm(
-        "This private key or token is shown only once and is not stored on the hub.\n\nHave you already scanned the QR code, copied, or downloaded it?"
+        "This one-time QR code or private key is not stored in plaintext on the hub.\n\nHave you already scanned, copied, or downloaded it?"
       );
       if (!proceed) return false;
     }
     state.secretAcknowledged = true;
+    setSecretQrZoom(false);
     $("secret-text").value = "";
     $("secret-lan-text").value = "";
     closeDialog($("secret-modal"));
     return true;
+  }
+
+  function stopGraphPolling() {
+    if (state.graphTimer !== null) {
+      clearInterval(state.graphTimer);
+      state.graphTimer = null;
+    }
+  }
+
+  function syncGraphToolbar() {
+    const modeBtn = $("graph-mode-btn");
+    const liveBtn = $("graph-live-btn");
+    const pill = $("graph-live-pill");
+    if (modeBtn) {
+      modeBtn.textContent = state.graphDetailed ? "Detailed Boxes" : "Compact Boxes";
+      modeBtn.setAttribute("aria-pressed", String(state.graphDetailed));
+    }
+    if (liveBtn) {
+      liveBtn.textContent = state.graphLivePaused ? "Resume Live" : "Pause Live";
+    }
+    if (pill) {
+      pill.textContent = state.graphLivePaused ? "Paused" : "Live · 3s";
+      pill.className = `pill ${state.graphLivePaused ? "neutral" : "ok"}`;
+    }
+  }
+
+  function hasOpenModal() {
+    return Boolean(document.querySelector("dialog[open]"));
+  }
+
+  function startGraphPolling() {
+    stopGraphPolling();
+    syncGraphToolbar();
+    if (state.activeTab !== "graph" || state.graphLivePaused) return;
+    state.graphTimer = setInterval(() => {
+      if (state.activeTab !== "graph" || state.graphLivePaused || document.hidden || hasOpenModal() || state.graphPollInFlight) {
+        return;
+      }
+      renderGraph(true);
+    }, GRAPH_POLL_MS);
   }
 
   function switchTab(tab, pushHash = true) {
@@ -254,10 +498,17 @@
     if (pushHash && window.location.hash !== `#${state.activeTab}`) {
       history.replaceState(null, "", `#${state.activeTab}`);
     }
+    if (state.activeTab === "graph") {
+      startGraphPolling();
+    } else {
+      stopGraphPolling();
+    }
     loadCurrentTab();
   }
 
   function showLogin() {
+    stopGraphPolling();
+    if (state.graphRateTracker) state.graphRateTracker.reset();
     $("app-view").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     $("login-password").value = "";
@@ -301,6 +552,7 @@
   async function loadCurrentTab() {
     const titles = {
       overview: "Overview",
+      graph: "Network Graph",
       hub: "Hub & Connections",
       devices: "Phones & Laptops (QR)",
       members: "Linux Servers (Mesh)",
@@ -309,7 +561,9 @@
       diagnostics: "Diagnostics & Updates",
       access: "Admin Access & Mobile Certs",
     };
-    $("page-title").textContent = titles[state.activeTab] || "Hopak Admin";
+    const title = titles[state.activeTab] || "Hopak Admin";
+    $("page-title").textContent = title;
+    document.title = `${title} — Hopak Admin`;
     $("last-updated-label").textContent = `Updated ${new Date().toLocaleTimeString()}`;
     try {
       const auth = await api("/api/v1/authority/status");
@@ -320,6 +574,7 @@
 
     try {
       if (state.activeTab === "overview") await renderOverview();
+      if (state.activeTab === "graph") await renderGraph(false);
       if (state.activeTab === "hub") await renderHub();
       if (state.activeTab === "devices") await renderDevices();
       if (state.activeTab === "members") await renderMembers();
@@ -346,7 +601,7 @@
         node_id: p.node_id,
         app4: p.app4 || (Array.isArray(p.allowed_ips) && p.allowed_ips[0] ? p.allowed_ips[0].split("/")[0] : "-"),
         endpoint: p.endpoint || p.first_endpoint || "-",
-        roles: toList(p.roles),
+        roles: toRoleList(p.roles),
         tags: toList(p.tags),
         handshake_age_s: p.handshake_age_s,
         rx_bytes: p.rx_bytes,
@@ -386,7 +641,7 @@
     `;
   }
 
-  function buildUninitFormsHtml(idPrefix) {
+  function buildUninitFormsHtml(idPrefix, tpmAvailable = false) {
     if (!hasPerm("nodes")) {
       return `
         <div class="onboarding-card warn-card">
@@ -396,14 +651,20 @@
         </div>
       `;
     }
+    const defaultCustody = tpmAvailable ? "tpm_pcr_only" : "software";
+    const hideSecret = defaultCustody === "tpm_pcr_only";
+    const tpmDisabledAttr = tpmAvailable ? "" : "disabled";
+    const tpmNote = tpmAvailable
+      ? "Hardware TPM 2.0 (/dev/tpmrm0) detected — recommended default."
+      : "No /dev/tpmrm0 detected on this host.";
     return `
       <div class="onboarding-card warn-card">
         <h3>Step 1: Initialize a New Hub Mesh or Connect to an Existing Hub</h3>
-        <p>Choose whether this Linux machine is your <strong>first primary hub</strong> (seals a new <code>authority.key</code>) or a <strong>secondary hub</strong> joining an existing primary hub via an <code>hpk1.</code> token.</p>
+        <p>Choose whether this Linux machine is your <strong>first primary hub</strong> (provisions a post-quantum authority key) or a <strong>secondary hub</strong> joining an existing primary hub via an <code>hpk2.</code> or <code>hpk1.</code> token.</p>
         <div class="two-col" style="margin-top:12px">
           <div class="subcard">
             <h4>Option A: Create a New Hub Mesh</h4>
-            <form class="stack-form js-hub-init-form">
+            <form class="stack-form js-hub-init-form" method="post">
               <div class="field">
                 <label for="${idPrefix}-init-name">Hub Name</label>
                 <input id="${idPrefix}-init-name" name="name" type="text" required value="hub" autocorrect="off" autocapitalize="none" spellcheck="false">
@@ -412,13 +673,39 @@
                 <label for="${idPrefix}-init-ep">Public / LAN Gateway Endpoint (host[:port])</label>
                 <input id="${idPrefix}-init-ep" name="endpoint" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="hub.example.net:51820">
               </div>
-              <div class="field">
-                <label for="${idPrefix}-init-pass">New Authority Key Passphrase (min 8 chars)</label>
-                <input id="${idPrefix}-init-pass" name="passphrase" type="password" required minlength="8" autocomplete="new-password" placeholder="Seals authority.key (write it down)">
-              </div>
-              <div class="field">
-                <label for="${idPrefix}-init-pass2">Confirm Authority Key Passphrase</label>
-                <input id="${idPrefix}-init-pass2" name="passphrase_confirm" type="password" required minlength="8" autocomplete="new-password" placeholder="Repeat passphrase">
+              <fieldset class="custody-fieldset">
+                <legend>Authority Key Protection (Post-Quantum)</legend>
+                <div class="radio-option">
+                  <input id="${idPrefix}-cust-tpm" type="radio" name="custody" value="tpm_pcr_only" ${defaultCustody === "tpm_pcr_only" ? "checked" : ""} ${tpmDisabledAttr}>
+                  <label for="${idPrefix}-cust-tpm">
+                    <strong>TPM 2.0 + HybridP256MlDsa87 (PCR-only, no passphrase)</strong>
+                    <span class="muted xs-text">${esc(tpmNote)}</span>
+                  </label>
+                </div>
+                <div class="radio-option">
+                  <input id="${idPrefix}-cust-tpm-pin" type="radio" name="custody" value="tpm_pin" ${tpmDisabledAttr}>
+                  <label for="${idPrefix}-cust-tpm-pin">
+                    <strong>TPM 2.0 + HybridP256MlDsa87 + Owner PIN (2FA, min 8 chars)</strong>
+                    <span class="muted xs-text">Requires TPM PCR [0, 2, 7] plus a hardware-throttled PIN.</span>
+                  </label>
+                </div>
+                <div class="radio-option">
+                  <input id="${idPrefix}-cust-sw" type="radio" name="custody" value="software" ${defaultCustody === "software" ? "checked" : ""}>
+                  <label for="${idPrefix}-cust-sw">
+                    <strong>Software HybridEd25519MlDsa87 (hpkseal v2 passphrase)</strong>
+                    <span class="muted xs-text">Portable sealed file protected by Argon2id + XChaCha20-Poly1305.</span>
+                  </label>
+                </div>
+              </fieldset>
+              <div class="js-init-secret-fields ${hideSecret ? "hidden" : ""}" ${hideSecret ? "hidden" : ""}>
+                <div class="field">
+                  <label class="js-init-pass-label" for="${idPrefix}-init-pass">New Authority Key Passphrase (min 16 chars)</label>
+                  <input id="${idPrefix}-init-pass" name="passphrase" type="password" ${hideSecret ? "disabled" : "required minlength=\"16\""} autocomplete="new-password" placeholder="Seals authority.key (write it down)">
+                </div>
+                <div class="field">
+                  <label class="js-init-pass2-label" for="${idPrefix}-init-pass2">Confirm Authority Key Passphrase</label>
+                  <input id="${idPrefix}-init-pass2" name="passphrase_confirm" type="password" ${hideSecret ? "disabled" : "required minlength=\"16\""} autocomplete="new-password" placeholder="Repeat passphrase">
+                </div>
               </div>
               <div class="form-actions">
                 <button class="btn primary sm" type="submit">Create Hub Mesh</button>
@@ -428,10 +715,10 @@
           <div class="subcard">
             <h4>Option B: Connect to an Existing Hub</h4>
             <p class="muted xs-text" style="margin:0 0 10px">On your primary hub, mint a 15-minute invite token under <strong>Linux Servers (Mesh)</strong>, then paste it below.</p>
-            <form class="stack-form js-hub-join-form">
+            <form class="stack-form js-hub-join-form" method="post">
               <div class="field">
-                <label for="${idPrefix}-join-token">Join Invitation Token (hpk1.&lt;base64url&gt;)</label>
-                <input id="${idPrefix}-join-token" name="token" type="password" required autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="hpk1....">
+                <label for="${idPrefix}-join-token">Join Invitation Token (hpk2. or hpk1.)</label>
+                <input id="${idPrefix}-join-token" name="token" type="password" required autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="hpk2.... or hpk1....">
               </div>
               <div class="form-actions">
                 <button class="btn ghost sm" type="submit">Join Existing Hub</button>
@@ -443,6 +730,54 @@
     `;
   }
 
+  function syncInitFormCustody(form) {
+    const selected = form.querySelector('input[name="custody"]:checked');
+    const mode = selected ? selected.value : "software";
+    const wrap = form.querySelector(".js-init-secret-fields");
+    const passInput = form.elements.passphrase;
+    const confirmInput = form.elements.passphrase_confirm;
+    const passLabel = form.querySelector(".js-init-pass-label");
+    const confirmLabel = form.querySelector(".js-init-pass2-label");
+    if (!wrap || !passInput || !confirmInput) return;
+
+    if (mode === "tpm_pcr_only") {
+      wrap.classList.add("hidden");
+      wrap.hidden = true;
+      passInput.disabled = true;
+      passInput.required = false;
+      passInput.value = "";
+      confirmInput.disabled = true;
+      confirmInput.required = false;
+      confirmInput.value = "";
+    } else if (mode === "tpm_pin") {
+      wrap.classList.remove("hidden");
+      wrap.hidden = false;
+      passInput.disabled = false;
+      passInput.required = true;
+      passInput.minLength = 8;
+      passInput.placeholder = "TPM 2.0 owner PIN (min 8 chars)";
+      confirmInput.disabled = false;
+      confirmInput.required = true;
+      confirmInput.minLength = 8;
+      confirmInput.placeholder = "Repeat TPM owner PIN";
+      if (passLabel) passLabel.textContent = "TPM 2.0 Owner PIN (min 8 chars)";
+      if (confirmLabel) confirmLabel.textContent = "Confirm TPM 2.0 Owner PIN";
+    } else {
+      wrap.classList.remove("hidden");
+      wrap.hidden = false;
+      passInput.disabled = false;
+      passInput.required = true;
+      passInput.minLength = 16;
+      passInput.placeholder = "Seals authority.key (write it down)";
+      confirmInput.disabled = false;
+      confirmInput.required = true;
+      confirmInput.minLength = 16;
+      confirmInput.placeholder = "Repeat passphrase";
+      if (passLabel) passLabel.textContent = "New Authority Key Passphrase (min 16 chars)";
+      if (confirmLabel) confirmLabel.textContent = "Confirm Authority Key Passphrase";
+    }
+  }
+
   function renderOnboardingBanner(status, doctor, peers, activeSpokes) {
     const wrap = $("overview-onboarding");
     const node = status.node || {};
@@ -451,7 +786,8 @@
       return;
     }
     if (node.initialised === false) {
-      wrap.innerHTML = buildUninitFormsHtml("ov");
+      const tpmAvail = Boolean(state.hubConfig && state.hubConfig.tpm_available);
+      wrap.innerHTML = buildUninitFormsHtml("ov", tpmAvail);
       return;
     }
 
@@ -503,6 +839,9 @@
     ]);
     state.status = status;
     const node = status.node || {};
+    if (node.initialised === false && !state.hubConfig) {
+      state.hubConfig = await api("/api/v1/hub/config").catch(() => null);
+    }
     const roster = status.roster || {};
     const peers = extractPeersFromStatus(status);
     const allSpokes = Array.isArray(status.spokes) ? status.spokes : [];
@@ -549,7 +888,7 @@
         ? `${upd.current_version} → ${upd.latest_version || "new"} available (${upd.signature_status || "unchecked"})`
         : `${upd.current_version} (up to date)`
       : (status.version || "-");
-    const rolesList = toList(node.roles);
+    const rolesList = toRoleList(node.roles);
 
     $("overview-hub-details").innerHTML = [
       ["Node Name", node.name || "-"],
@@ -585,6 +924,24 @@
       $("overview-doctor-summary").innerHTML = `<p class="muted">Doctor data unavailable.</p>`;
     }
 
+    if (window.HopakGraph) {
+      const rates = state.graphRateTracker ? state.graphRateTracker.sample(status) : null;
+      const previewGraph = window.HopakGraph.buildGraph(status, rates);
+      window.HopakGraph.renderScene($("overview-graph-canvas"), previewGraph, {
+        selected: 0,
+        detailed: false,
+        preview: true,
+        onSelect: (idx) => {
+          state.graphSelection = window.HopakGraph.selectionOf(previewGraph, idx);
+          state.graphSelected = idx;
+          switchTab("graph");
+        },
+      });
+      $("overview-graph-legend").innerHTML = previewGraph.nodes.length
+        ? window.HopakGraph.renderLegendHtml()
+        : "";
+    }
+
     if (!peers.length) {
       $("overview-peers").innerHTML = `
         <p class="muted">No other Linux mesh servers linked yet. Phones and laptops appear under <strong>Phones &amp; Laptops (QR)</strong>.</p>
@@ -603,7 +960,7 @@
                   <td class="mono">${esc(p.app4 || "-")}</td>
                   <td class="mono">${esc(p.endpoint || p.path || "-")}</td>
                   <td class="mono">${esc(traffic)}</td>
-                  <td>${toList(p.roles).map((r) => `<span class="chip">${esc(r)}</span>`).join("") || "-"}</td>
+                  <td>${toRoleList(p.roles).map((r) => `<span class="chip">${esc(r)}</span>`).join("") || "-"}</td>
                   <td>${toList(p.tags).map((t) => `<span class="chip">${esc(t)}</span>`).join("") || "-"}</td>
                 </tr>
               `;
@@ -614,19 +971,323 @@
     }
   }
 
+  function graphNodePill(node) {
+    if (!node) return { text: "-", cls: "neutral" };
+    if (node.kind === "this") return { text: node.hub ? "This Hub" : "This Node", cls: "ok" };
+    if (node.state === "fresh") return { text: "Fresh", cls: "ok" };
+    if (node.state === "stale") return { text: "Stale", cls: "warn" };
+    if (node.state === "never") return { text: "No Handshake", cls: "danger" };
+    if (node.state === "roster") return { text: "Roster Only", cls: "neutral" };
+    return { text: "Unseen Hub", cls: "neutral" };
+  }
+
+  function renderGraphDetails() {
+    const G = window.HopakGraph;
+    const graph = state.graph;
+    const node = graph && graph.nodes && graph.nodes[state.graphSelected];
+    const titleEl = $("graph-details-title");
+    const subEl = $("graph-details-sub");
+    const pillEl = $("graph-details-pill");
+    const fieldsEl = $("graph-details-fields");
+    const actionsEl = $("graph-details-actions");
+    const stripEl = $("graph-strip");
+
+    if (!G || !node) {
+      if (stripEl) stripEl.innerHTML = "";
+      if (titleEl) titleEl.textContent = "Node Details";
+      if (subEl) subEl.textContent = "Initialize or join a mesh to inspect nodes.";
+      if (pillEl) {
+        pillEl.textContent = "-";
+        pillEl.className = "pill neutral";
+      }
+      if (fieldsEl) fieldsEl.innerHTML = "";
+      if (actionsEl) {
+        actionsEl.innerHTML = `<button type="button" class="btn primary sm" data-jump-tab="hub">Open Hub Setup</button>`;
+      }
+      return;
+    }
+
+    if (stripEl) {
+      stripEl.innerHTML = G.renderSummaryHtml(graph, state.graphSelected);
+    }
+    const pill = graphNodePill(node);
+    titleEl.textContent = node.label;
+    subEl.textContent = node.caption.text;
+    pillEl.textContent = pill.text;
+    pillEl.className = `pill ${pill.cls}`;
+
+    const fields = G.nodeFields(graph, state.graphSelected);
+    fieldsEl.innerHTML = fields
+      .map(
+        (f) =>
+          `<div class="kv-row"><span class="muted">${esc(f.label)}</span><span class="${f.mono ? "mono " : ""}tone-${esc(f.tone)}">${esc(f.value)}</span></div>`
+      )
+      .join("");
+
+    const btns = [];
+    if (node.kind === "this") {
+      if (hasPerm("nodes")) {
+        btns.push(`<button type="button" class="btn ghost xs" data-jump-tab="hub">Configure Hub</button>`);
+      }
+      if (hasPerm("devices")) {
+        btns.push(`<button type="button" class="btn primary xs" data-jump-tab="devices">+ Add Device QR</button>`);
+      }
+      if (hasPerm("invites")) {
+        btns.push(`<button type="button" class="btn ghost xs" data-jump-tab="members">+ Invite Server</button>`);
+      }
+    } else if (node.kind === "member" && node.name) {
+      if (hasPerm("nodes")) {
+        btns.push(`<button type="button" class="btn ghost xs" data-edit-member="${esc(node.name)}">Configure Member</button>`);
+        btns.push(`<button type="button" class="btn danger xs" data-graph-revoke-member="${esc(node.name)}">Revoke</button>`);
+      }
+    } else if (node.kind === "device" && node.name) {
+      const row = node.facts || {};
+      const isRevoked = row.standing === "revoked";
+      if (hasPerm("devices") && !isRevoked) {
+        btns.push(`<button type="button" class="btn primary xs" data-graph-dev-renew="${esc(node.name)}">Renew</button>`);
+        btns.push(
+          `<button type="button" class="btn ghost xs" data-graph-dev-exit="${esc(node.name)}" data-next="${row.exit ? "0" : "1"}">${row.exit ? "Disable Exit" : "Enable Exit"}</button>`
+        );
+        btns.push(`<button type="button" class="btn danger xs" data-graph-dev-rm="${esc(node.name)}">Revoke</button>`);
+      }
+    }
+    actionsEl.innerHTML = btns.length
+      ? btns.join("")
+      : `<span class="muted xs-text">No actions available for this node.</span>`;
+  }
+
+  function selectGraphNode(idx, opts = {}) {
+    const G = window.HopakGraph;
+    if (!G || !state.graph || !state.graph.nodes || !state.graph.nodes[idx]) return;
+    state.graphSelected = idx;
+    state.graphSelection = G.selectionOf(state.graph, idx);
+    const canvas = $("graph-canvas");
+    if (opts.focus) {
+      G.focusNodeInContainer(canvas, idx);
+    } else if (canvas) {
+      canvas.querySelectorAll("[data-graph-node]").forEach((btn) => {
+        const isTarget = Number(btn.dataset.graphNode) === idx;
+        btn.tabIndex = isTarget ? 0 : -1;
+        btn.setAttribute("aria-pressed", isTarget ? "true" : "false");
+        btn.classList.toggle("is-selected", isTarget);
+      });
+    }
+    renderGraphDetails();
+  }
+
+  function paintGraphView(restoreFocus = false) {
+    const G = window.HopakGraph;
+    if (!G) return;
+    const canvas = $("graph-canvas");
+    const legendEl = $("graph-legend");
+    syncGraphToolbar();
+    G.renderScene(canvas, state.graph, {
+      selected: state.graphSelected,
+      detailed: state.graphDetailed,
+      preview: false,
+      onSelect: (idx, opts) => selectGraphNode(idx, opts),
+    });
+    if (legendEl) {
+      legendEl.innerHTML = state.graph.nodes.length ? G.renderLegendHtml() : "";
+    }
+    if (restoreFocus) {
+      G.focusNodeInContainer(canvas, state.graphSelected);
+    }
+    renderGraphDetails();
+  }
+
+  async function renderGraph(silent = false) {
+    if (!window.HopakGraph || state.graphPollInFlight) return;
+    state.graphPollInFlight = true;
+    try {
+      const status = await api("/api/v1/status");
+      state.status = status;
+      const node = status.node || {};
+      const roster = status.roster || {};
+      $("sidebar-hub-name").textContent = node.name ? `${node.name} (Hub)` : "Hub Console";
+      $("roster-pill").textContent = `Roster #${roster.serial ?? "-"}`;
+      $("last-updated-label").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+
+      const rates = state.graphRateTracker ? state.graphRateTracker.sample(status) : null;
+      const graph = window.HopakGraph.buildGraph(status, rates);
+      const canvas = $("graph-canvas");
+      const hadNodeFocus = Boolean(
+        canvas && document.activeElement && canvas.contains(document.activeElement) && document.activeElement.matches("[data-graph-node]")
+      );
+      state.graph = graph;
+      state.graphSelected = window.HopakGraph.findSelection(graph, state.graphSelection);
+      state.graphSelection = window.HopakGraph.selectionOf(graph, state.graphSelected);
+      paintGraphView(hadNodeFocus);
+    } catch (err) {
+      if (err.status === 401) {
+        showLogin();
+      } else if (!silent) {
+        toast(err.message, true);
+      }
+    } finally {
+      state.graphPollInFlight = false;
+    }
+  }
+
+  function deviceEntryPointMembers(hubCfg, status) {
+    if (hubCfg && Array.isArray(hubCfg.members) && hubCfg.members.length) {
+      return hubCfg.members.map((m) => ({
+        name: m.name,
+        node_id: m.node_id,
+        is_self: Boolean(m.is_self),
+        roles: toRoleList(m.roles),
+        spoke_endpoint: m.spoke_endpoint || null,
+        has_gateway_record: Boolean(m.has_gateway_record),
+        has_gw_quic_spki: Boolean(m.has_gw_quic_spki),
+      }));
+    }
+    const selfNode = (status && status.node) || {};
+    const peers = extractPeersFromStatus(status || {});
+    return [
+      ...(selfNode.name
+        ? [{
+            name: selfNode.name,
+            node_id: selfNode.node_id,
+            is_self: true,
+            roles: toRoleList(selfNode.roles),
+            spoke_endpoint: selfNode.spoke_endpoint || null,
+            has_gateway_record: Boolean(selfNode.gateway_key),
+            has_gw_quic_spki: false,
+          }]
+        : []),
+      ...peers.map((p) => ({
+        name: p.name,
+        node_id: p.node_id,
+        is_self: false,
+        roles: toRoleList(p.roles),
+        spoke_endpoint: p.spoke_endpoint || null,
+        has_gateway_record: false,
+        has_gw_quic_spki: false,
+      })),
+    ];
+  }
+
+  function entryPointReadiness(member) {
+    if (!member) {
+      return { ready: false, missing: ["No mesh server selected"] };
+    }
+    const missing = [];
+    if (!member.roles.includes("gateway")) missing.push("gateway role");
+    if (!member.spoke_endpoint) missing.push("device endpoint");
+    if (!member.has_gateway_record) missing.push("published node record");
+    if (!member.is_self && member.has_gateway_record && !member.has_gw_quic_spki) {
+      missing.push("PQC X.509 gateway SPKI record (restart hopakd with QUIC enabled)");
+    }
+    return { ready: missing.length === 0, missing };
+  }
+
+  function syncDeviceEntryPointUi() {
+    const select = $("dev-gateway");
+    const statusBox = $("dev-gateway-status");
+    const exitTargetEl = $("dev-exit-target-name");
+    if (!select || !statusBox) return;
+    select.removeAttribute("aria-invalid");
+    const members = state.deviceEntryPoints || [];
+    const chosenName = select.value.trim();
+    const member = members.find((m) => m.name === chosenName) || members.find((m) => m.is_self) || null;
+    if (exitTargetEl) {
+      exitTargetEl.textContent = member ? member.name : "this hub";
+    }
+    if (!member) {
+      statusBox.classList.add("hidden");
+      statusBox.innerHTML = "";
+      return;
+    }
+    const check = entryPointReadiness(member);
+    statusBox.classList.remove("hidden");
+    statusBox.classList.toggle("is-warn", !check.ready);
+    const configBtn = hasPerm("nodes")
+      ? `<button type="button" class="btn ghost xs" data-edit-member="${esc(member.name)}">Configure ${esc(member.name)}</button>`
+      : "";
+    if (!check.ready) {
+      statusBox.innerHTML = `
+        <div class="entry-point-status-text">
+          <strong>${esc(member.name)}</strong> is not ready as an entry point yet — missing: ${esc(check.missing.join(", "))}.
+        </div>
+        ${configBtn}
+      `;
+    } else if (member.is_self) {
+      statusBox.innerHTML = `
+        <div class="entry-point-status-text">
+          <strong>Entry point: ${esc(member.name)}</strong> (This Hub · <code>${esc(member.spoke_endpoint)}</code>) — PQC QUIC X.509 mTLS (UDP <code>51823</code>) + WireGuard fallback (UDP <code>51820</code>).
+        </div>
+      `;
+    } else {
+      statusBox.innerHTML = `
+        <div class="entry-point-status-text">
+          <strong>Entry point: ${esc(member.name)}</strong> (Remote Server · <code>${esc(member.spoke_endpoint)}</code>) — this hub signs the device's X.509 <code>ML-DSA</code> certificate identity into the roster so <strong>${esc(member.name)}</strong> admits it automatically over PQC QUIC (UDP <code>51823</code>).
+        </div>
+      `;
+    }
+  }
+
+  function populateDeviceEntryPoints(hubCfg, status) {
+    const select = $("dev-gateway");
+    if (!select) return;
+    const prevValue = select.value.trim();
+    const members = deviceEntryPointMembers(hubCfg, status);
+    state.deviceEntryPoints = members;
+
+    if (!members.length) {
+      select.innerHTML = `<option value="">This hub (default)</option>`;
+      syncDeviceEntryPointUi();
+      return;
+    }
+
+    const sorted = members.slice().sort((a, b) => {
+      if (a.is_self !== b.is_self) return a.is_self ? -1 : 1;
+      const aReady = entryPointReadiness(a).ready;
+      const bReady = entryPointReadiness(b).ready;
+      if (aReady !== bReady) return aReady ? -1 : 1;
+      return String(a.name).localeCompare(String(b.name));
+    });
+
+    select.innerHTML = sorted
+      .map((m) => {
+        const check = entryPointReadiness(m);
+        const roleTag = m.is_self ? "This Hub" : "Remote Server";
+        const detail = check.ready
+          ? m.spoke_endpoint
+          : `needs ${check.missing.slice(0, 2).join(" & ")}`;
+        return `<option value="${esc(m.name)}">${esc(m.name)} (${roleTag} · ${esc(detail)})</option>`;
+      })
+      .join("");
+
+    if (prevValue && sorted.some((m) => m.name === prevValue)) {
+      select.value = prevValue;
+    } else {
+      const selfReady = sorted.find((m) => m.is_self && entryPointReadiness(m).ready);
+      const firstReady = sorted.find((m) => entryPointReadiness(m).ready);
+      const fallback = sorted[0];
+      select.value = (selfReady || firstReady || fallback).name;
+    }
+    syncDeviceEntryPointUi();
+  }
+
   async function renderDevices() {
-    const status = await api("/api/v1/status");
+    const [status, hubCfg] = await Promise.all([
+      api("/api/v1/status"),
+      api("/api/v1/hub/config").catch(() => state.hubConfig),
+    ]);
+    state.status = status;
+    if (hubCfg) state.hubConfig = hubCfg;
     const spokes = Array.isArray(status.spokes) ? status.spokes : [];
     $("device-add-form").closest(".card").classList.toggle("hidden", !hasPerm("devices"));
+    populateDeviceEntryPoints(hubCfg, status);
 
     if (!spokes.length) {
-      $("devices-table").innerHTML = `<p class="muted">No phones, tablets, or laptops configured yet. Enter a name above (e.g. <code>my-phone</code>) and click <strong>Add Device &amp; Show QR Code</strong>.</p>`;
+      $("devices-table").innerHTML = `<p class="muted">No phones, tablets, or laptops configured yet. Enter a name above (e.g. <code>my-phone</code>), pick an entry point server, and click <strong>Add Device &amp; Show QR Code</strong>.</p>`;
       return;
     }
     const canEdit = hasPerm("devices");
     $("devices-table").innerHTML = `
       <table>
-        <thead><tr><th scope="col">Device</th><th scope="col">Mesh IP</th><th scope="col">Status</th><th scope="col">Gateway</th><th scope="col">Internet Exit</th><th scope="col">Expires</th><th scope="col">Actions</th></tr></thead>
+        <thead><tr><th scope="col">Device</th><th scope="col">Mesh IP</th><th scope="col">Status</th><th scope="col">Entry Point</th><th scope="col">Internet Exit</th><th scope="col">Expires</th><th scope="col">Actions</th></tr></thead>
         <tbody>
           ${spokes.map((s) => {
             const standing = s.standing || "active";
@@ -634,12 +1295,13 @@
             const isExpired = standing === "lapsed";
             const statusClass = isRevoked || isExpired ? "danger" : s.expiry_soon ? "warn" : "ok";
             const statusLabel = isExpired ? "Expired" : isRevoked ? "Revoked" : s.expiry_soon ? `Expiring (${s.days_left}d)` : "Active";
+            const authBadge = s.quic_spki_pinned ? `<div class="muted xs-text">X.509 ML-DSA</div>` : "";
             return `
               <tr>
                 <td><strong>${esc(s.name)}</strong><div class="muted mono">id ${esc(s.node_id)}</div></td>
                 <td class="mono">${esc(s.app4 || "-")}</td>
                 <td><span class="pill ${statusClass}">${esc(statusLabel)}</span></td>
-                <td>${esc(s.gateway_name || s.gateway || "-")}</td>
+                <td><strong>${esc(s.gateway_name || s.gateway || "-")}</strong>${authBadge}</td>
                 <td><span class="pill ${s.exit ? "ok" : "neutral"}">${s.exit ? "Exit ON" : "Mesh only"}</span></td>
                 <td class="mono">${esc(s.not_after ? fmtTime(s.not_after) : "Never")}</td>
                 <td class="actions-cell">
@@ -663,6 +1325,7 @@
       api("/api/v1/invites/pending").catch(() => []),
       api("/api/v1/hub/config").catch(() => null),
     ]);
+    state.status = status;
     if (hubCfg) state.hubConfig = hubCfg;
     $("invite-create-form").closest(".card").classList.toggle("hidden", !hasPerm("invites"));
 
@@ -709,7 +1372,7 @@
           name: m.name,
           node_id: m.node_id,
           app4: m.app4,
-          roles: toList(m.roles),
+          roles: toRoleList(m.roles),
           tags: toList(m.tags),
           static_endpoints: toList(m.static_endpoints),
           spoke_endpoint: m.spoke_endpoint || null,
@@ -717,7 +1380,7 @@
           isSelf: Boolean(m.is_self),
         }))
       : [
-          ...(selfNode.name ? [{ name: selfNode.name, node_id: selfNode.node_id, app4: selfNode.app4, roles: toList(selfNode.roles), tags: toList(selfNode.tags), static_endpoints: [], spoke_endpoint: selfNode.spoke_endpoint || null, allowed_exits: [], isSelf: true }] : []),
+          ...(selfNode.name ? [{ name: selfNode.name, node_id: selfNode.node_id, app4: selfNode.app4, roles: toRoleList(selfNode.roles), tags: toList(selfNode.tags), static_endpoints: [], spoke_endpoint: selfNode.spoke_endpoint || null, allowed_exits: [], isSelf: true }] : []),
           ...peers.map((p) => Object.assign({}, p, { static_endpoints: p.endpoint && p.endpoint !== "-" ? [p.endpoint] : [], allowed_exits: [] })),
         ];
     if (!allMembers.length) {
@@ -736,7 +1399,7 @@
                 <td><strong>${esc(m.name)}</strong> ${m.isSelf ? `<span class="pill ok">This Hub</span>` : ""}</td>
                 <td class="mono">${esc(m.app4 || "-")}</td>
                 <td class="mono">${eps.length ? eps.map((ep) => `<div>${esc(ep)}</div>`).join("") : (m.spoke_endpoint ? `<div>gw: ${esc(m.spoke_endpoint)}</div>` : "-")}</td>
-                <td>${toList(m.roles).map((r) => `<span class="chip">${esc(r)}</span>`).join("") || "-"}</td>
+                <td>${toRoleList(m.roles).map((r) => `<span class="chip">${esc(r)}</span>`).join("") || "-"}</td>
                 <td>
                   ${toList(m.tags).map((t) => `<span class="chip">${esc(t)}</span>`).join("")}
                   ${exits.length ? `<div class="muted xs-text mono">exits: ${esc(exits.join(" → "))}</div>` : (!toList(m.tags).length ? "-" : "")}
@@ -754,8 +1417,12 @@
   }
 
   async function renderHub() {
-    const cfg = await api("/api/v1/hub/config");
+    const [cfg, liveStatus] = await Promise.all([
+      api("/api/v1/hub/config"),
+      api("/api/v1/status").catch(() => state.status),
+    ]);
     state.hubConfig = cfg;
+    if (liveStatus) state.status = liveStatus;
     const canNodes = hasPerm("nodes");
     const canEdgeRt = canManageRuntimeEdge();
 
@@ -770,7 +1437,7 @@
     if (cfg.enrolment && cfg.enrolment.state && cfg.enrolment.state !== "member") {
       bannerWrap.innerHTML = buildEnrolmentBannerHtml(cfg.enrolment);
     } else if (!cfg.initialised) {
-      bannerWrap.innerHTML = buildUninitFormsHtml("hub");
+      bannerWrap.innerHTML = buildUninitFormsHtml("hub", Boolean(cfg.tpm_available));
     } else {
       bannerWrap.innerHTML = "";
     }
@@ -780,29 +1447,40 @@
     if (selfMember) {
       $("hub-self-mesh-pill").textContent = selfMember.app4 ? `Mesh IP: ${selfMember.app4}` : "Mesh IP: -";
       const coord = cfg.coordinator || {};
+      const custodyText = cfg.has_authority_key
+        ? formatCustodyLabel(
+            cfg.authority_custody || (state.authority && state.authority.custody_mode) || "software_v2",
+            cfg.authority_algorithm || (state.authority && state.authority.algorithm),
+            Boolean(state.authority && state.authority.via_signerd)
+          )
+        : "External (managed on primary hub)";
       $("hub-self-kv").innerHTML = [
         ["Hub Member Name", `${selfMember.name} (node #${selfMember.node_id})`],
         ["Mesh IPv4 / IPv6", `${selfMember.app4 || "-"} · ${selfMember.app6 || "-"}`],
         ["Mesh Subnet & DNS", `${cfg.mesh4 || "-"} · ${selfMember.name}.${cfg.dns_suffix || "mesh.internal"}`],
-        ["Authority Key on This Hub", cfg.has_authority_key ? "Present (sealed authority.key)" : "External (managed on primary hub)"],
+        ["Authority Key Custody", custodyText],
         ["Coordinator Link", coord.connected ? `Connected (${coord.transport || "stream"})` : (coord.reason || coord.error || "Not connected")],
       ]
         .map(([k, v]) => `<div class="kv-row"><span class="muted">${esc(k)}</span><span class="mono">${esc(v)}</span></div>`)
         .join("");
 
-      $("hub-self-spoke-ep").value = selfMember.spoke_endpoint || "";
-      $("hub-self-static-eps").value = toList(selfMember.static_endpoints).join(", ");
-      $("hub-self-exits").value = toList(selfMember.allowed_exits).join(", ");
-      $("hub-self-tags").value = toList(selfMember.tags).join(", ");
-      const selfRoles = new Set(toList(selfMember.roles));
-      document.querySelectorAll("#hub-self-roles input[type=checkbox]").forEach((cb) => {
-        cb.checked = selfRoles.has(cb.value);
-        cb.disabled = !canNodes;
+      state.selfMemberEditor = mountMemberConfigEditor({
+        prefix: "hub-self",
+        container: $("hub-self-editor"),
+        summaryEl: $("hub-self-changes"),
+        errorEl: $("hub-self-error"),
+        resetBtn: $("hub-self-reset"),
+        member: selfMember,
+        allMembers: cfg.members || [],
+        spokes: (state.status && Array.isArray(state.status.spokes)) ? state.status.spokes : [],
+        disabled: !canNodes,
       });
-      ["hub-self-spoke-ep", "hub-self-static-eps", "hub-self-exits", "hub-self-tags", "hub-self-force"].forEach((id) => {
-        $(id).disabled = !canNodes;
-      });
+      $("hub-self-force").checked = false;
+      $("hub-self-force").disabled = !canNodes;
+      $("hub-self-reset").classList.toggle("hidden", !canNodes);
       $("hub-self-submit").classList.toggle("hidden", !canNodes);
+    } else {
+      state.selfMemberEditor = null;
     }
 
     // Peer Hubs Table
@@ -839,7 +1517,7 @@
                     ${traffic ? `<div class="muted xs-text mono">${esc(traffic)}</div>` : ""}
                   </td>
                   <td>
-                    <div>${toList(p.roles).map((r) => `<span class="chip">${esc(r)}</span>`).join("") || "-"}</div>
+                    <div>${toRoleList(p.roles).map((r) => `<span class="chip">${esc(r)}</span>`).join("") || "-"}</div>
                     ${exits.length ? `<div class="muted xs-text mono">exits: ${esc(exits.join(" → "))}</div>` : ""}
                   </td>
                   <td class="actions-cell">
@@ -879,16 +1557,32 @@
 
     const exitOptions = [`<option value="auto">Automatic priority failover (auto)</option>`];
     peerHubs
-      .filter((m) => toList(m.roles).includes("exit"))
+      .filter((m) => toRoleList(m.roles).includes("exit"))
       .forEach((m) => {
         exitOptions.push(`<option value="hopak:${esc(m.name)}">Hopak Hub: ${esc(m.name)} (node #${esc(m.node_id)})</option>`);
       });
     extExits.forEach((ex) => {
       exitOptions.push(`<option value="ext:${esc(ex.name)}">External WG: ext:${esc(ex.name)} (${esc(ex.endpoint)})</option>`);
     });
-    $("hub-exit-target").innerHTML = exitOptions.join("");
+    const exitSelect = $("hub-exit-target");
+    exitSelect.innerHTML = exitOptions.join("");
+    const rawPinned = (edgeLive && edgeLive.pinned_exit)
+      || ((liveExits.find((ex) => ex.pinned) || {}).target)
+      || null;
+    if (rawPinned) {
+      let desired = String(rawPinned);
+      if (desired.startsWith("hopak:")) {
+        const suffix = desired.slice("hopak:".length);
+        const byId = peerHubs.find((m) => String(m.node_id) === suffix);
+        if (byId) desired = `hopak:${byId.name}`;
+      }
+      if (Array.from(exitSelect.options).some((opt) => opt.value === desired)) {
+        exitSelect.value = desired;
+      }
+    }
     if (edgeLive && edgeLive.fail_mode) {
-      $("hub-failmode-mode").value = edgeLive.fail_mode === "closed" ? "closed" : "open";
+      const fm = String(edgeLive.fail_mode);
+      $("hub-failmode-mode").value = fm === "closed" || fm === "emergency_open" ? fm : "open";
     } else if (edgeSettings.fail_mode) {
       $("hub-failmode-mode").value = edgeSettings.fail_mode;
     }
@@ -1017,59 +1711,718 @@
       : `<p class="muted xs-text">No Threat-IP feed presets available.</p>`;
   }
 
-  async function openNodeEditModal(memberName) {
-    if (!state.hubConfig || !Array.isArray(state.hubConfig.members)) {
-      state.hubConfig = await api("/api/v1/hub/config").catch(() => null);
+  const MEMBER_ROLE_DEFS = [
+    { id: "coordinator", desc: "Control plane & peer coordination (one per mesh)" },
+    { id: "relay", desc: "Relays encrypted traffic for NATed peers" },
+    { id: "gateway", desc: "Accepts QR phone & laptop spoke devices" },
+    { id: "witness", desc: "Co-signs roster freshness quorum" },
+    { id: "exit", desc: "Offers encrypted internet exit to other hubs" },
+    { id: "edge", desc: "Home Edge Shield perimeter firewall & DNS" },
+  ];
+
+  function uniqueList(items) {
+    const out = [];
+    const seen = new Set();
+    for (const raw of items || []) {
+      const val = String(raw ?? "").trim();
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      out.push(val);
     }
-    const found = state.hubConfig && Array.isArray(state.hubConfig.members)
-      ? state.hubConfig.members.find((m) => m.name === memberName)
-      : null;
-    const member = found || {
-      name: memberName,
-      roles: [],
-      tags: [],
-      static_endpoints: [],
-      spoke_endpoint: "",
-      allowed_exits: [],
-    };
-    state.editingMember = member;
-    $("node-edit-modal-title").textContent = `Configure Hub Member: ${member.name}`;
-    $("node-edit-subtitle").textContent = member.app4
-      ? `Mesh IP ${member.app4}${member.is_self ? " · Local Hub" : " · Connected Peer Hub"}`
-      : `Update roles, static outer endpoints, gateway endpoint, and exit routing for ${member.name}.`;
-    $("node-edit-name").value = member.name;
-    $("node-edit-static-eps").value = toList(member.static_endpoints).join(", ");
-    $("node-edit-spoke-ep").value = member.spoke_endpoint || "";
-    $("node-edit-exits").value = toList(member.allowed_exits).join(", ");
-    $("node-edit-tags").value = toList(member.tags).join(", ");
-    $("node-edit-force").checked = false;
-    const activeRoles = new Set(toList(member.roles));
-    document.querySelectorAll("#node-edit-roles input[type=checkbox]").forEach((cb) => {
-      cb.checked = activeRoles.has(cb.value);
-    });
-    openDialog($("node-edit-modal"));
-    $("node-edit-static-eps").focus();
+    return out;
   }
 
-  async function submitMemberUpdate(origMember, nextFields) {
-    const roleDiff = computeDiff(origMember.roles, nextFields.roles);
-    const tagDiff = computeDiff(origMember.tags, nextFields.tags);
-    const body = {
-      add_roles: roleDiff.added,
-      rm_roles: roleDiff.removed,
-      add_tags: tagDiff.added,
-      rm_tags: tagDiff.removed,
-      static_endpoints: nextFields.static_endpoints,
-      allow_exits: nextFields.allow_exits,
-      force: Boolean(nextFields.force),
-    };
-    if (nextFields.spoke_endpoint) {
-      body.spoke_endpoint = nextFields.spoke_endpoint;
+  function sameOrderedList(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
     }
-    return api(`/api/v1/nodes/${encodeURIComponent(origMember.name)}`, {
-      method: "PATCH",
-      body,
+    return true;
+  }
+
+  function extractHostFromEndpoint(endpoint) {
+    const raw = String(endpoint || "").trim();
+    if (!raw) return null;
+    if (raw.startsWith("[")) {
+      const end = raw.indexOf("]");
+      return end > 1 ? raw.slice(0, end + 1) : null;
+    }
+    const colon = raw.lastIndexOf(":");
+    if (colon > 0 && raw.indexOf(":") === colon) {
+      return raw.slice(0, colon);
+    }
+    return raw;
+  }
+
+  function normalizeMemberSnapshot(member) {
+    return {
+      node_id: member.node_id,
+      name: member.name,
+      is_self: Boolean(member.is_self),
+      app4: member.app4 || null,
+      app6: member.app6 || null,
+      roles: uniqueList(toRoleList(member.roles)),
+      tags: uniqueList(toList(member.tags)),
+      static_endpoints: uniqueList(toList(member.static_endpoints)),
+      spoke_endpoint: String(member.spoke_endpoint || "").trim(),
+      allowed_exits: uniqueList(toList(member.allowed_exits)),
+      live_endpoint: member.live_endpoint || null,
+      path: member.path || null,
+      handshake_age_s: member.handshake_age_s ?? null,
+      gossip_live: Boolean(member.gossip_live),
+    };
+  }
+
+  function computeMemberPatch(orig, draft, force = false) {
+    const origRoles = uniqueList(orig.roles);
+    const nextRoles = uniqueList(draft.roles);
+    const origTags = uniqueList(orig.tags);
+    const nextTags = uniqueList(draft.tags);
+    const origStatic = uniqueList(orig.static_endpoints);
+    const nextStatic = uniqueList(draft.static_endpoints);
+    const origExits = uniqueList(orig.allowed_exits);
+    const nextExits = uniqueList(draft.allowed_exits);
+    const origSpoke = String(orig.spoke_endpoint || "").trim();
+    const hasGateway = nextRoles.includes("gateway");
+    const nextSpoke = hasGateway ? String(draft.spoke_endpoint || "").trim() : "";
+
+    const roleDiff = computeDiff(origRoles, nextRoles);
+    const tagDiff = computeDiff(origTags, nextTags);
+    const staticChanged = !sameOrderedList(origStatic, nextStatic);
+    const exitsChanged = !sameOrderedList(origExits, nextExits);
+    const spokeChanged = hasGateway && nextSpoke.length > 0 && nextSpoke !== origSpoke;
+    const spokeAutoCleared = !hasGateway && origSpoke.length > 0;
+    const spokeEmptyWhileGateway = hasGateway && nextSpoke.length === 0 && origSpoke.length > 0;
+
+    const body = { force: Boolean(force) };
+    const summary = [];
+    if (roleDiff.added.length) {
+      body.add_roles = roleDiff.added;
+      summary.push(`Add role(s): ${roleDiff.added.join(", ")}`);
+    }
+    if (roleDiff.removed.length) {
+      body.rm_roles = roleDiff.removed;
+      summary.push(`Remove role(s): ${roleDiff.removed.join(", ")}`);
+    }
+    if (spokeChanged) {
+      body.spoke_endpoint = nextSpoke;
+      summary.push(`Gateway endpoint: ${origSpoke || "none"} → ${nextSpoke}`);
+    } else if (spokeAutoCleared) {
+      summary.push(`Gateway endpoint (${origSpoke}) will clear automatically when gateway role is removed`);
+    }
+    if (staticChanged) {
+      body.static_endpoints = nextStatic;
+      summary.push(
+        nextStatic.length
+          ? `Static endpoints: ${nextStatic.join(", ")}`
+          : "Clear static endpoints (use dynamic NAT traversal)"
+      );
+    }
+    if (exitsChanged) {
+      body.allow_exits = nextExits;
+      summary.push(
+        nextExits.length
+          ? `Authorized exits (priority): ${nextExits.join(" → ")}`
+          : "Clear authorized exit hubs"
+      );
+    }
+    if (tagDiff.added.length) {
+      body.add_tags = tagDiff.added;
+      summary.push(`Add tag(s): ${tagDiff.added.join(", ")}`);
+    }
+    if (tagDiff.removed.length) {
+      body.rm_tags = tagDiff.removed;
+      summary.push(`Remove tag(s): ${tagDiff.removed.join(", ")}`);
+    }
+
+    const hasChanges = Boolean(
+      roleDiff.added.length
+      || roleDiff.removed.length
+      || tagDiff.added.length
+      || tagDiff.removed.length
+      || staticChanged
+      || exitsChanged
+      || spokeChanged
+    );
+
+    return { body, summary, hasChanges, spokeEmptyWhileGateway };
+  }
+
+  function mountMemberConfigEditor({ prefix, container, summaryEl, errorEl, resetBtn, member, allMembers, spokes, disabled = false }) {
+    const orig = normalizeMemberSnapshot(member);
+    const cloneDraft = () => ({
+      roles: [...orig.roles],
+      tags: [...orig.tags],
+      static_endpoints: [...orig.static_endpoints],
+      spoke_endpoint: orig.spoke_endpoint,
+      allowed_exits: [...orig.allowed_exits],
     });
+    let draft = cloneDraft();
+
+    const membersList = Array.isArray(allMembers) ? allMembers : [];
+    const spokesList = Array.isArray(spokes) ? spokes : [];
+    const otherCoordinator = membersList.find(
+      (m) => m.name !== orig.name && toRoleList(m.roles).includes("coordinator")
+    ) || null;
+    const attachedSpokes = spokesList.filter(
+      (s) => s.gateway === orig.node_id && s.standing !== "revoked"
+    );
+    const exitDependents = membersList
+      .filter((m) => m.name !== orig.name && toList(m.allowed_exits).includes(orig.name))
+      .map((m) => m.name);
+    const eligibleExits = membersList.filter(
+      (m) => m.name !== orig.name && toRoleList(m.roles).includes("exit")
+    );
+    const allKnownTags = uniqueList([
+      ...membersList.flatMap((m) => toList(m.tags)),
+      ...spokesList.flatMap((s) => toList(s.tags)),
+    ]);
+
+    function showError(msg) {
+      if (!errorEl) return;
+      if (msg) {
+        errorEl.textContent = msg;
+        errorEl.classList.remove("hidden");
+      } else {
+        errorEl.textContent = "";
+        errorEl.classList.add("hidden");
+      }
+    }
+
+    function effectiveDraft() {
+      const epInput = container.querySelector(`[data-mce-ep-input="${prefix}"]`);
+      const tagInput = container.querySelector(`[data-mce-tag-input="${prefix}"]`);
+      const spokeInput = container.querySelector(`[data-mce-spoke-input="${prefix}"]`);
+      const extraEps = epInput && epInput.value.trim() ? parseCsvInput(epInput.value) : [];
+      const extraTags = tagInput && tagInput.value.trim() ? parseCsvInput(tagInput.value) : [];
+      return {
+        roles: [...draft.roles],
+        tags: uniqueList([...draft.tags, ...extraTags]),
+        static_endpoints: uniqueList([...draft.static_endpoints, ...extraEps]),
+        spoke_endpoint: spokeInput ? spokeInput.value.trim() : draft.spoke_endpoint,
+        allowed_exits: [...draft.allowed_exits],
+      };
+    }
+
+    function updateSummary() {
+      const { summary, hasChanges, spokeEmptyWhileGateway } = computeMemberPatch(orig, effectiveDraft());
+      if (resetBtn) {
+        resetBtn.disabled = disabled || !hasChanges;
+      }
+      if (!summaryEl) return;
+      if (hasChanges) {
+        summaryEl.classList.add("has-changes");
+        summaryEl.innerHTML = `<strong>Pending changes to sign:</strong><ul>${summary
+          .map((line) => `<li>${esc(line)}</li>`)
+          .join("")}</ul>${
+          spokeEmptyWhileGateway
+            ? `<div class="muted xs-text" style="margin-top:4px">Note: leaving Gateway Endpoint blank while <code>gateway</code> stays enabled keeps the existing value (<code>${esc(orig.spoke_endpoint)}</code>).</div>`
+            : ""
+        }`;
+      } else {
+        summaryEl.classList.remove("has-changes");
+        summaryEl.innerHTML = spokeEmptyWhileGateway
+          ? `Current settings shown above. Leaving Gateway Endpoint blank while <code>gateway</code> stays enabled keeps <code>${esc(orig.spoke_endpoint)}</code>.`
+          : `No unsaved changes — showing current settings for <strong>${esc(orig.name)}</strong>.`;
+      }
+    }
+
+    function commitPendingInputs() {
+      const epInput = container.querySelector(`[data-mce-ep-input="${prefix}"]`);
+      if (epInput && epInput.value.trim()) {
+        draft.static_endpoints = uniqueList([...draft.static_endpoints, ...parseCsvInput(epInput.value)]);
+        epInput.value = "";
+      }
+      const tagInput = container.querySelector(`[data-mce-tag-input="${prefix}"]`);
+      if (tagInput && tagInput.value.trim()) {
+        draft.tags = uniqueList([...draft.tags, ...parseCsvInput(tagInput.value)]);
+        tagInput.value = "";
+      }
+      const spokeInput = container.querySelector(`[data-mce-spoke-input="${prefix}"]`);
+      if (spokeInput) {
+        draft.spoke_endpoint = spokeInput.value.trim();
+      }
+    }
+
+    function render(focusSelector = null) {
+      const prevEpText = (container.querySelector(`[data-mce-ep-input="${prefix}"]`) || {}).value || "";
+      const prevTagText = (container.querySelector(`[data-mce-tag-input="${prefix}"]`) || {}).value || "";
+      const roleSet = new Set(draft.roles);
+      const hasGateway = roleSet.has("gateway");
+
+      const suggestedHost = extractHostFromEndpoint(draft.static_endpoints[0] || orig.live_endpoint || "");
+      const suggestedSpokeEp = suggestedHost ? `${suggestedHost}:51820` : null;
+      const showSpokeSuggest = hasGateway && !draft.spoke_endpoint && suggestedSpokeEp && !disabled;
+
+      const showLiveEpSuggest = Boolean(
+        !disabled && orig.live_endpoint && !draft.static_endpoints.includes(orig.live_endpoint)
+      );
+
+      const exitByName = new Map(membersList.map((m) => [m.name, m]));
+      const availableExits = eligibleExits.filter((m) => !draft.allowed_exits.includes(m.name));
+      const tagSuggestions = allKnownTags.filter((t) => !draft.tags.includes(t)).slice(0, 12);
+
+      container.innerHTML = `
+        <div class="mce-sections">
+          <fieldset class="role-fieldset">
+            <legend>Member Roles</legend>
+            <div class="mce-role-grid">
+              ${MEMBER_ROLE_DEFS.map((r) => {
+                const checked = roleSet.has(r.id);
+                const coordBlocked = r.id === "coordinator" && !checked && Boolean(otherCoordinator);
+                const cbDisabled = disabled || coordBlocked;
+                let note = "";
+                if (coordBlocked) {
+                  note = `Currently held by ${otherCoordinator.name} (remove there first)`;
+                } else if (r.id === "gateway" && !checked && attachedSpokes.length > 0) {
+                  note = `${attachedSpokes.length} QR device(s) still use this gateway`;
+                } else if (r.id === "exit" && !checked && exitDependents.length > 0) {
+                  note = `Authorized as exit by: ${exitDependents.join(", ")}`;
+                }
+                const cbId = `${prefix}-role-${r.id}`;
+                return `
+                  <label class="mce-role-card ${checked ? "is-checked" : ""} ${cbDisabled ? "is-disabled" : ""}" for="${cbId}">
+                    <input id="${cbId}" type="checkbox" data-mce-role="${r.id}" value="${r.id}" ${checked ? "checked" : ""} ${cbDisabled ? "disabled" : ""}>
+                    <span class="mce-role-body">
+                      <span class="mce-role-name">${esc(r.id)}</span>
+                      <span class="mce-role-desc">${esc(r.desc)}</span>
+                      ${note ? `<span class="mce-role-note">${esc(note)}</span>` : ""}
+                    </span>
+                  </label>
+                `;
+              }).join("")}
+            </div>
+          </fieldset>
+
+          <div class="mce-group ${hasGateway ? "" : "is-muted"}">
+            <div class="mce-group-head">
+              <label class="mce-group-title" for="${prefix}-spoke-ep">Gateway Endpoint for QR Devices (<code>gateway</code> role)</label>
+              ${hasGateway ? `<span class="pill ok">Gateway active</span>` : `<span class="pill neutral">Requires gateway role</span>`}
+            </div>
+            <input id="${prefix}-spoke-ep" data-mce-spoke-input="${prefix}" name="spoke_endpoint" type="text"
+              value="${esc(draft.spoke_endpoint)}"
+              autocorrect="off" autocapitalize="none" spellcheck="false"
+              placeholder="hub.example.net:51820"
+              aria-describedby="${prefix}-spoke-hint"
+              ${disabled || !hasGateway ? "disabled" : ""}>
+            <p id="${prefix}-spoke-hint" class="mce-group-hint">
+              ${hasGateway
+                ? "Public hostname or IP:port embedded into newly generated phone & laptop QR profiles (default UDP 51820)."
+                : orig.spoke_endpoint
+                ? `Gateway role is unchecked — existing endpoint (${esc(orig.spoke_endpoint)}) will be cleared automatically on save.`
+                : "Check the gateway role above if phones or laptops should connect directly to this hub."}
+            </p>
+            ${showSpokeSuggest ? `
+              <div class="mce-suggestions">
+                <span class="mce-sugg-label">Quick fill:</span>
+                <button type="button" class="mce-sugg-btn" data-mce-fill-spoke="${esc(suggestedSpokeEp)}">Use ${esc(suggestedSpokeEp)}</button>
+              </div>
+            ` : ""}
+          </div>
+
+          <div class="mce-group">
+            <div class="mce-group-head">
+              <label class="mce-group-title" for="${prefix}-ep-add">Static Outer Endpoints (hub-to-hub)</label>
+              <span class="muted xs-text">${draft.static_endpoints.length ? `${draft.static_endpoints.length} configured` : "Dynamic (NAT traversal)"}</span>
+            </div>
+            <div class="mce-chip-list">
+              ${draft.static_endpoints.length
+                ? draft.static_endpoints.map((ep, idx) => `
+                    <span class="mce-chip">
+                      <span>${esc(ep)}</span>
+                      ${!disabled ? `<button type="button" class="mce-chip-rm" data-mce-rm-ep="${idx}" aria-label="Remove static endpoint ${esc(ep)}">&times;</button>` : ""}
+                    </span>
+                  `).join("")
+                : `<span class="muted xs-text">None — peers discover this hub dynamically via NAT traversal / coordinator.</span>`}
+            </div>
+            ${!disabled ? `
+              <div class="mce-add-row">
+                <input id="${prefix}-ep-add" data-mce-ep-input="${prefix}" type="text"
+                  value="${esc(prevEpText)}"
+                  autocorrect="off" autocapitalize="none" spellcheck="false"
+                  placeholder="203.0.113.20:51821 or [2001:db8::20]:51821">
+                <button type="button" class="btn ghost sm" data-mce-add-ep="1">Add</button>
+              </div>
+            ` : ""}
+            ${showLiveEpSuggest ? `
+              <div class="mce-suggestions">
+                <span class="mce-sugg-label">Observed live endpoint:</span>
+                <button type="button" class="mce-sugg-btn" data-mce-quick-ep="${esc(orig.live_endpoint)}">+ Add ${esc(orig.live_endpoint)}</button>
+              </div>
+            ` : ""}
+          </div>
+
+          <div class="mce-group">
+            <div class="mce-group-head">
+              <span class="mce-group-title">Authorized Hopak Exit Hubs (failover priority)</span>
+              <span class="muted xs-text">${draft.allowed_exits.length ? `${draft.allowed_exits.length} authorized` : "None"}</span>
+            </div>
+            ${draft.allowed_exits.length ? `
+              <div class="mce-exit-list">
+                ${draft.allowed_exits.map((name, idx) => {
+                  const target = exitByName.get(name);
+                  const missingExitRole = target && !toRoleList(target.roles).includes("exit");
+                  const meta = target && target.app4 ? target.app4 : "";
+                  return `
+                    <div class="mce-exit-row">
+                      <div class="mce-exit-main">
+                        <span class="mce-exit-rank">#${idx + 1}</span>
+                        <strong class="mono">${esc(name)}</strong>
+                        ${meta ? `<span class="muted xs-text mono">${esc(meta)}</span>` : ""}
+                        ${missingExitRole ? `<span class="pill warn">missing exit role</span>` : ""}
+                      </div>
+                      ${!disabled ? `
+                        <div class="mce-exit-controls">
+                          <button type="button" class="btn ghost xs" data-mce-exit-up="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="Move ${esc(name)} higher in priority">↑</button>
+                          <button type="button" class="btn ghost xs" data-mce-exit-down="${idx}" ${idx === draft.allowed_exits.length - 1 ? "disabled" : ""} aria-label="Move ${esc(name)} lower in priority">↓</button>
+                          <button type="button" class="btn danger xs" data-mce-exit-rm="${idx}" aria-label="Remove ${esc(name)} from authorized exits">&times;</button>
+                        </div>
+                      ` : ""}
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            ` : `<p class="mce-group-hint">No Hopak exit hubs authorized for this member yet.</p>`}
+            ${!disabled ? (
+              availableExits.length
+                ? `
+                  <div class="mce-suggestions">
+                    <span class="mce-sugg-label">Add exit hub:</span>
+                    ${availableExits.map((m) => `
+                      <button type="button" class="mce-sugg-btn" data-mce-add-exit="${esc(m.name)}">+ ${esc(m.name)}${m.app4 ? ` (${esc(m.app4)})` : ""}</button>
+                    `).join("")}
+                  </div>
+                `
+                : (!draft.allowed_exits.length
+                  ? `<p class="mce-group-hint">No other Linux hub currently holds the <code>exit</code> role. Enable <code>exit</code> on another hub first to authorize it here.</p>`
+                  : "")
+            ) : ""}
+          </div>
+
+          <div class="mce-group">
+            <div class="mce-group-head">
+              <label class="mce-group-title" for="${prefix}-tag-add">Policy Tags</label>
+              <span class="muted xs-text">${draft.tags.length ? `${draft.tags.length} tag(s)` : "No tags"}</span>
+            </div>
+            <div class="mce-chip-list">
+              ${draft.tags.length
+                ? draft.tags.map((tag, idx) => `
+                    <span class="mce-chip">
+                      <span>${esc(tag)}</span>
+                      ${!disabled ? `<button type="button" class="mce-chip-rm" data-mce-rm-tag="${idx}" aria-label="Remove tag ${esc(tag)}">&times;</button>` : ""}
+                    </span>
+                  `).join("")
+                : `<span class="muted xs-text">No policy tags assigned.</span>`}
+            </div>
+            ${!disabled ? `
+              <div class="mce-add-row">
+                <input id="${prefix}-tag-add" data-mce-tag-input="${prefix}" type="text"
+                  value="${esc(prevTagText)}"
+                  autocorrect="off" autocapitalize="none" spellcheck="false"
+                  placeholder="Add tag (e.g. core, eu, prod)">
+                <button type="button" class="btn ghost sm" data-mce-add-tag="1">Add</button>
+              </div>
+            ` : ""}
+            ${!disabled && tagSuggestions.length ? `
+              <div class="mce-suggestions">
+                <span class="mce-sugg-label">Existing mesh tags:</span>
+                ${tagSuggestions.map((t) => `<button type="button" class="mce-sugg-btn" data-mce-quick-tag="${esc(t)}">+ ${esc(t)}</button>`).join("")}
+              </div>
+            ` : ""}
+          </div>
+        </div>
+      `;
+
+      updateSummary();
+      if (focusSelector) {
+        const target = container.querySelector(focusSelector);
+        if (target) target.focus();
+      }
+    }
+
+    container.onchange = (e) => {
+      const roleCb = e.target.closest("[data-mce-role]");
+      if (!roleCb) return;
+      showError("");
+      const role = roleCb.dataset.mceRole;
+      if (roleCb.checked) {
+        draft.roles = uniqueList([...draft.roles, role]);
+      } else {
+        draft.roles = draft.roles.filter((r) => r !== role);
+      }
+      render(`[data-mce-role="${role}"]`);
+    };
+
+    container.oninput = (e) => {
+      const spokeInput = e.target.closest(`[data-mce-spoke-input="${prefix}"]`);
+      if (spokeInput) {
+        showError("");
+        draft.spoke_endpoint = spokeInput.value.trim();
+        updateSummary();
+        return;
+      }
+      if (
+        e.target.closest(`[data-mce-ep-input="${prefix}"]`)
+        || e.target.closest(`[data-mce-tag-input="${prefix}"]`)
+      ) {
+        showError("");
+        updateSummary();
+      }
+    };
+
+    container.onkeydown = (e) => {
+      if (e.key !== "Enter" || e.isComposing) return;
+      const epInput = e.target.closest(`[data-mce-ep-input="${prefix}"]`);
+      if (epInput) {
+        e.preventDefault();
+        const added = parseCsvInput(epInput.value);
+        if (added.length) {
+          showError("");
+          draft.static_endpoints = uniqueList([...draft.static_endpoints, ...added]);
+          epInput.value = "";
+          render(`[data-mce-ep-input="${prefix}"]`);
+        }
+        return;
+      }
+      const tagInput = e.target.closest(`[data-mce-tag-input="${prefix}"]`);
+      if (tagInput) {
+        e.preventDefault();
+        const added = parseCsvInput(tagInput.value);
+        if (added.length) {
+          showError("");
+          draft.tags = uniqueList([...draft.tags, ...added]);
+          tagInput.value = "";
+          render(`[data-mce-tag-input="${prefix}"]`);
+        }
+      }
+    };
+
+    container.onclick = (e) => {
+      if (disabled) return;
+      const fillSpoke = e.target.closest("[data-mce-fill-spoke]");
+      if (fillSpoke) {
+        showError("");
+        draft.spoke_endpoint = fillSpoke.dataset.mceFillSpoke;
+        render(`[data-mce-spoke-input="${prefix}"]`);
+        return;
+      }
+      const addEpBtn = e.target.closest("[data-mce-add-ep]");
+      if (addEpBtn) {
+        const epInput = container.querySelector(`[data-mce-ep-input="${prefix}"]`);
+        const added = parseCsvInput(epInput ? epInput.value : "");
+        if (added.length) {
+          showError("");
+          draft.static_endpoints = uniqueList([...draft.static_endpoints, ...added]);
+          epInput.value = "";
+          render(`[data-mce-ep-input="${prefix}"]`);
+        } else if (epInput) {
+          epInput.focus();
+        }
+        return;
+      }
+      const quickEp = e.target.closest("[data-mce-quick-ep]");
+      if (quickEp) {
+        showError("");
+        draft.static_endpoints = uniqueList([...draft.static_endpoints, quickEp.dataset.mceQuickEp]);
+        render();
+        return;
+      }
+      const rmEp = e.target.closest("[data-mce-rm-ep]");
+      if (rmEp) {
+        showError("");
+        const idx = Number(rmEp.dataset.mceRmEp);
+        draft.static_endpoints = draft.static_endpoints.filter((_, i) => i !== idx);
+        render();
+        return;
+      }
+      const addExit = e.target.closest("[data-mce-add-exit]");
+      if (addExit) {
+        showError("");
+        draft.allowed_exits = uniqueList([...draft.allowed_exits, addExit.dataset.mceAddExit]);
+        render();
+        return;
+      }
+      const exitUp = e.target.closest("[data-mce-exit-up]");
+      if (exitUp) {
+        const idx = Number(exitUp.dataset.mceExitUp);
+        if (idx > 0) {
+          showError("");
+          const next = [...draft.allowed_exits];
+          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+          draft.allowed_exits = next;
+          render();
+        }
+        return;
+      }
+      const exitDown = e.target.closest("[data-mce-exit-down]");
+      if (exitDown) {
+        const idx = Number(exitDown.dataset.mceExitDown);
+        if (idx >= 0 && idx < draft.allowed_exits.length - 1) {
+          showError("");
+          const next = [...draft.allowed_exits];
+          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+          draft.allowed_exits = next;
+          render();
+        }
+        return;
+      }
+      const exitRm = e.target.closest("[data-mce-exit-rm]");
+      if (exitRm) {
+        showError("");
+        const idx = Number(exitRm.dataset.mceExitRm);
+        draft.allowed_exits = draft.allowed_exits.filter((_, i) => i !== idx);
+        render();
+        return;
+      }
+      const addTagBtn = e.target.closest("[data-mce-add-tag]");
+      if (addTagBtn) {
+        const tagInput = container.querySelector(`[data-mce-tag-input="${prefix}"]`);
+        const added = parseCsvInput(tagInput ? tagInput.value : "");
+        if (added.length) {
+          showError("");
+          draft.tags = uniqueList([...draft.tags, ...added]);
+          tagInput.value = "";
+          render(`[data-mce-tag-input="${prefix}"]`);
+        } else if (tagInput) {
+          tagInput.focus();
+        }
+        return;
+      }
+      const quickTag = e.target.closest("[data-mce-quick-tag]");
+      if (quickTag) {
+        showError("");
+        draft.tags = uniqueList([...draft.tags, quickTag.dataset.mceQuickTag]);
+        render();
+        return;
+      }
+      const rmTag = e.target.closest("[data-mce-rm-tag]");
+      if (rmTag) {
+        showError("");
+        const idx = Number(rmTag.dataset.mceRmTag);
+        draft.tags = draft.tags.filter((_, i) => i !== idx);
+        render();
+      }
+    };
+
+    showError("");
+    render();
+
+    return {
+      member: orig,
+      reset() {
+        draft = cloneDraft();
+        const epInput = container.querySelector(`[data-mce-ep-input="${prefix}"]`);
+        const tagInput = container.querySelector(`[data-mce-tag-input="${prefix}"]`);
+        if (epInput) epInput.value = "";
+        if (tagInput) tagInput.value = "";
+        showError("");
+        render();
+      },
+      showError,
+      preparePatch(force) {
+        commitPendingInputs();
+        render();
+        return computeMemberPatch(orig, draft, force);
+      },
+    };
+  }
+
+  async function openNodeEditModal(memberName) {
+    let cfg = null;
+    let liveStatus = state.status;
+    try {
+      const [freshCfg, freshStatus] = await Promise.all([
+        api("/api/v1/hub/config"),
+        api("/api/v1/status").catch(() => state.status),
+      ]);
+      cfg = freshCfg;
+      state.hubConfig = freshCfg;
+      if (freshStatus) {
+        state.status = freshStatus;
+        liveStatus = freshStatus;
+      }
+    } catch (err) {
+      toast(`Could not load current settings for ${memberName}: ${err.message}`, true);
+      return;
+    }
+
+    const found = cfg && Array.isArray(cfg.members)
+      ? cfg.members.find((m) => m.name === memberName)
+      : null;
+    if (!found) {
+      toast(`Member "${memberName}" was not found in the current roster.`, true);
+      return;
+    }
+
+    state.editingMember = found;
+    $("node-edit-modal-title").textContent = `Configure Linux Hub: ${found.name}`;
+    $("node-edit-subtitle").textContent = found.is_self
+      ? "Local Hub · Current roster settings are pre-loaded below — edit only what you want to change."
+      : "Connected Peer Hub · Current roster settings are pre-loaded below — edit only what you want to change.";
+    $("node-edit-name").value = found.name;
+
+    const pathSummary = found.path
+      ? `${found.path}${found.handshake_age_s != null ? ` (${found.handshake_age_s}s ago)` : ""}`
+      : found.is_self
+      ? "Local Hub"
+      : found.gossip_live
+      ? "Gossip live"
+      : "Idle";
+    $("node-edit-meta").innerHTML = [
+      ["Node ID", `#${found.node_id}`],
+      ["Mesh IPv4", found.app4 || "-"],
+      ...(found.app6 ? [["Mesh IPv6", found.app6]] : []),
+      ["Live Path", pathSummary],
+      ...(found.live_endpoint ? [["Observed Endpoint", found.live_endpoint]] : []),
+    ]
+      .map(
+        ([label, value]) =>
+          `<div class="member-meta-item"><span class="meta-label">${esc(label)}</span><span class="mono">${esc(value)}</span></div>`
+      )
+      .join("");
+
+    $("node-edit-force").checked = false;
+    state.modalMemberEditor = mountMemberConfigEditor({
+      prefix: "node-edit",
+      container: $("node-edit-editor"),
+      summaryEl: $("node-edit-changes"),
+      errorEl: $("node-edit-error"),
+      resetBtn: $("node-edit-reset"),
+      member: found,
+      allMembers: cfg.members || [],
+      spokes: (liveStatus && Array.isArray(liveStatus.spokes)) ? liveStatus.spokes : [],
+      disabled: !hasPerm("nodes"),
+    });
+    openDialog($("node-edit-modal"));
+    const firstControl = $("node-edit-editor").querySelector("input:not(:disabled), button:not(:disabled)");
+    if (firstControl) firstControl.focus();
+  }
+
+  async function submitMemberEditor(editor, force, submitBtn) {
+    if (!editor) return { skipped: true };
+    editor.showError("");
+    const patch = editor.preparePatch(force);
+    if (!patch.hasChanges) {
+      toast("No settings changed.");
+      return { skipped: true };
+    }
+    const origText = submitBtn ? submitBtn.textContent : "";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Signing & Saving…";
+    }
+    try {
+      const res = await api(`/api/v1/nodes/${encodeURIComponent(editor.member.name)}`, {
+        method: "PATCH",
+        body: patch.body,
+      });
+      return { skipped: false, res };
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origText;
+      }
+    }
   }
 
   async function renderPolicy() {
@@ -1305,22 +2658,33 @@
     }
   });
 
+  document.addEventListener("change", (e) => {
+    const radio = e.target.closest('.js-hub-init-form input[name="custody"]');
+    if (radio) {
+      const form = radio.closest(".js-hub-init-form");
+      if (form) syncInitFormCustody(form);
+    }
+  });
+
   document.addEventListener("submit", async (e) => {
     const initForm = e.target.closest(".js-hub-init-form");
     if (initForm) {
       e.preventDefault();
       const name = initForm.elements.name.value.trim();
       const endpoint = initForm.elements.endpoint.value.trim();
-      const passphrase = initForm.elements.passphrase.value;
-      const confirmPass = initForm.elements.passphrase_confirm.value;
-      if (passphrase !== confirmPass) {
-        toast("The two authority key passphrases do not match.", true);
+      const selectedCustody = initForm.querySelector('input[name="custody"]:checked');
+      const custody = selectedCustody ? selectedCustody.value : "auto";
+      const passphrase = custody === "tpm_pcr_only" ? "" : initForm.elements.passphrase.value;
+      const confirmPass = custody === "tpm_pcr_only" ? "" : initForm.elements.passphrase_confirm.value;
+      if (custody !== "tpm_pcr_only" && passphrase !== confirmPass) {
+        const what = custody === "tpm_pin" ? "TPM owner PINs" : "authority key passphrases";
+        toast(`The two ${what} do not match.`, true);
         return;
       }
       try {
         const res = await api("/api/v1/hub/init", {
           method: "POST",
-          body: { name, endpoint, passphrase },
+          body: { name, endpoint, custody, passphrase },
         });
         initForm.reset();
         updateVaultPill(res.authority);
@@ -1435,33 +2799,78 @@
   });
 
   $("vault-pill").addEventListener("click", () => openVaultModal());
-  $("vault-modal-close").addEventListener("click", closeVaultModal);
+  $("vault-modal-close").addEventListener("click", () => closeVaultModal(true));
+  $("vault-modal").addEventListener("cancel", () => {
+    const pending = state.pendingUnlock;
+    state.pendingUnlock = null;
+    if (pending) pending.reject(pending.cancelError);
+  });
+  $("vault-modal").addEventListener("close", () => {
+    const inputEl = $("vault-passphrase");
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.type = "password";
+    }
+    const pending = state.pendingUnlock;
+    state.pendingUnlock = null;
+    if (pending) pending.reject(pending.cancelError);
+  });
   $("secret-modal-close").addEventListener("click", () => {
     tryCloseSecretModal();
   });
+  if ($("secret-done-btn")) {
+    $("secret-done-btn").addEventListener("click", () => {
+      tryCloseSecretModal(true);
+    });
+  }
+  if ($("secret-qr-zoom-btn")) {
+    $("secret-qr-zoom-btn").addEventListener("click", () => {
+      const zoomed = $("secret-modal").classList.contains("qr-zoomed");
+      setSecretQrZoom(!zoomed);
+    });
+  }
   $("secret-modal").addEventListener("cancel", (e) => {
     if (!state.secretAcknowledged) {
       e.preventDefault();
       tryCloseSecretModal();
+    } else {
+      setSecretQrZoom(false);
     }
   });
+
+  if ($("vault-toggle-secret")) {
+    $("vault-toggle-secret").addEventListener("click", () => {
+      const inputEl = $("vault-passphrase");
+      const btn = $("vault-toggle-secret");
+      const showing = inputEl.type === "text";
+      inputEl.type = showing ? "password" : "text";
+      btn.setAttribute("aria-pressed", showing ? "false" : "true");
+      btn.textContent = showing ? "Show" : "Hide";
+      btn.setAttribute("aria-label", showing ? "Show secret" : "Hide secret");
+    });
+  }
 
   $("vault-unlock-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     $("vault-error").classList.add("hidden");
+    const isPcrOnly = state.authority && state.authority.custody_mode === "tpm_pcr_only";
     try {
       const auth = await api("/api/v1/authority/unlock", {
         method: "POST",
         _skipUnlockPrompt: true,
-        body: { passphrase: $("vault-passphrase").value },
+        body: { passphrase: isPcrOnly ? "" : $("vault-passphrase").value },
       });
       updateVaultPill(auth);
-      const retry = state.pendingUnlockRetry;
-      closeVaultModal();
-      toast("Authority key unlocked in zeroized memory.");
-      if (retry) {
-        await retry();
-        await loadCurrentTab();
+      const pending = state.pendingUnlock;
+      state.pendingUnlock = null;
+      closeVaultModal(false);
+      toast(
+        isPcrOnly
+          ? "TPM 2.0 authority key unlocked via PCR [0, 2, 7]."
+          : "Authority key unlocked in zeroized memory."
+      );
+      if (pending) {
+        pending.retry().then(pending.resolve, pending.reject);
       }
     } catch (err) {
       $("vault-error").textContent = err.message;
@@ -1473,7 +2882,7 @@
     try {
       const auth = await api("/api/v1/authority/lock", { method: "POST" });
       updateVaultPill(auth);
-      closeVaultModal();
+      closeVaultModal(true);
       toast("Authority key locked and wiped from memory.");
     } catch (err) {
       toast(err.message, true);
@@ -1547,50 +2956,68 @@
   // Hub & Connections Event Handlers
   const closeNodeEditModal = () => {
     state.editingMember = null;
+    state.modalMemberEditor = null;
+    $("node-edit-error").classList.add("hidden");
     closeDialog($("node-edit-modal"));
   };
   $("node-edit-close").addEventListener("click", closeNodeEditModal);
   $("node-edit-cancel").addEventListener("click", closeNodeEditModal);
+  $("node-edit-modal").addEventListener("close", () => {
+    state.editingMember = null;
+    state.modalMemberEditor = null;
+    $("node-edit-error").classList.add("hidden");
+  });
+  $("node-edit-reset").addEventListener("click", () => {
+    if (state.modalMemberEditor) {
+      state.modalMemberEditor.reset();
+      $("node-edit-force").checked = false;
+    }
+  });
+  $("hub-self-reset").addEventListener("click", () => {
+    if (state.selfMemberEditor) {
+      state.selfMemberEditor.reset();
+      $("hub-self-force").checked = false;
+    }
+  });
 
   $("node-edit-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!state.editingMember) return;
-    const roles = Array.from(document.querySelectorAll("#node-edit-roles input:checked")).map((cb) => cb.value);
+    if (!state.modalMemberEditor) return;
     try {
-      const res = await submitMemberUpdate(state.editingMember, {
-        roles,
-        tags: parseCsvInput($("node-edit-tags").value),
-        static_endpoints: parseCsvInput($("node-edit-static-eps").value),
-        spoke_endpoint: $("node-edit-spoke-ep").value.trim() || null,
-        allow_exits: parseCsvInput($("node-edit-exits").value),
-        force: $("node-edit-force").checked,
-      });
+      const outcome = await submitMemberEditor(
+        state.modalMemberEditor,
+        $("node-edit-force").checked,
+        $("node-edit-submit")
+      );
+      if (outcome.skipped) return;
       closeNodeEditModal();
-      toast(res.message);
+      toast(outcome.res.message);
       await loadCurrentTab();
     } catch (err) {
-      if (err.status !== 423) toast(err.message, true);
+      if (err.status !== 423) {
+        if (state.modalMemberEditor) state.modalMemberEditor.showError(err.message);
+        toast(err.message, true);
+      }
     }
   });
 
   $("hub-self-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const selfMember = state.hubConfig && (state.hubConfig.members || []).find((m) => m.is_self);
-    if (!selfMember) return;
-    const roles = Array.from(document.querySelectorAll("#hub-self-roles input:checked")).map((cb) => cb.value);
+    if (!state.selfMemberEditor) return;
     try {
-      const res = await submitMemberUpdate(selfMember, {
-        roles,
-        tags: parseCsvInput($("hub-self-tags").value),
-        static_endpoints: parseCsvInput($("hub-self-static-eps").value),
-        spoke_endpoint: $("hub-self-spoke-ep").value.trim() || null,
-        allow_exits: parseCsvInput($("hub-self-exits").value),
-        force: $("hub-self-force").checked,
-      });
-      toast(res.message);
+      const outcome = await submitMemberEditor(
+        state.selfMemberEditor,
+        $("hub-self-force").checked,
+        $("hub-self-submit")
+      );
+      if (outcome.skipped) return;
+      toast(outcome.res.message);
       await renderHub();
     } catch (err) {
-      if (err.status !== 423) toast(err.message, true);
+      if (err.status !== 423) {
+        if (state.selfMemberEditor) state.selfMemberEditor.showError(err.message);
+        toast(err.message, true);
+      }
     }
   });
 
@@ -1881,22 +3308,29 @@
     }
   });
 
+  $("dev-gateway").addEventListener("change", () => {
+    syncDeviceEntryPointUi();
+  });
+
   $("device-add-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const tags = $("dev-tags").value.split(",").map((s) => s.trim()).filter(Boolean);
     const dns = $("dev-dns").value.split(",").map((s) => s.trim()).filter(Boolean);
     const exit = $("dev-exit").checked;
+    const selectedGw = $("dev-gateway").value.trim() || null;
     if (exit && !dns.length) {
       toast("Enter at least one public IPv4 DNS resolver when Internet Exit is enabled.", true);
       $("dev-dns").focus();
       return;
     }
+    const submitBtn = $("dev-submit-btn");
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const res = await api("/api/v1/devices", {
         method: "POST",
         body: {
           name: $("dev-name").value.trim(),
-          gateway: $("dev-gateway").value.trim() || null,
+          gateway: selectedGw,
           tags,
           days: Number($("dev-days").value) || 180,
           lan_endpoint: $("dev-lan").value.trim() || null,
@@ -1904,12 +3338,18 @@
           dns,
         },
       });
+      const gwName = res.gateway || selectedGw || "this hub";
+      const selectedMember = (state.deviceEntryPoints || []).find((m) => m.name === gwName);
+      const isRemoteGw = Boolean(selectedMember && !selectedMember.is_self);
+      const stepsHtml = isRemoteGw
+        ? `<strong>Next on your phone or laptop (Entry Point: <code>${esc(gwName)}</code>):</strong><br>1. Open the <strong>Hopak</strong> app (iOS / Android) &rarr; tap <strong>+</strong> &rarr; <em>Scan from QR code</em> (or import the <code>.conf</code> file).<br>2. This hub signed the device's X.509 <code>ML-DSA</code> certificate identity into Roster #${esc(res.roster_serial)}; <strong>${esc(gwName)}</strong> admits it automatically over PQC QUIC (UDP <code>51823</code>).`
+        : `<strong>Next on your phone or laptop (Entry Point: <code>${esc(gwName)}</code>):</strong><br>1. Open the <strong>Hopak</strong> app (default PQC QUIC + X.509 mTLS) or the <strong>WireGuard</strong> fallback app &rarr; tap <strong>+</strong> &rarr; <em>Scan from QR code</em> (or import the <code>.conf</code> file).<br>2. Away from home, ensure your router forwards UDP port <code>51823</code> (PQC QUIC gateway) or UDP <code>51820</code> (if using WireGuard fallback) to <strong>${esc(gwName)}</strong>.`;
       showSecretModal({
-        title: `Device Added: ${res.name}`,
-        note: "Shown once only — the device's private key is never stored on the hub.",
-        stepsHtml: "<strong>Next on your phone or laptop:</strong><br>1. Open the <strong>Hopak</strong> app (default PQC QUIC + X.509 mTLS) or the <strong>WireGuard</strong> fallback app &rarr; tap <strong>+</strong> &rarr; <em>Scan from QR code</em> (or import the <code>.conf</code> file).<br>2. Away from home, ensure your router forwards UDP port <code>51823</code> (PQC QUIC gateway) or UDP <code>51820</code> (if using WireGuard fallback) to this hub.",
+        title: `Device Added: ${res.name} (via ${gwName})`,
+        note: "Shown once only — the device's private key and QUIC identity seed are never stored on the hub.",
+        stepsHtml,
         qrSvg: res.qr_svg,
-        textLabel: "Device Profile Configuration (Hopak PQC QUIC / wg-quick fallback)",
+        textLabel: "Device Profile Configuration (Hopak PQC QUIC X.509 / wg-quick fallback)",
         text: res.config,
         downloadName: `${res.name}.conf`,
         lanQrSvg: res.lan_qr_svg || null,
@@ -1919,7 +3359,15 @@
       $("dev-name").value = "";
       await renderDevices();
     } catch (err) {
-      if (err.status !== 423) toast(err.message, true);
+      if (err.status !== 423) {
+        if (err.message && err.message.toLowerCase().includes("entry point")) {
+          $("dev-gateway").setAttribute("aria-invalid", "true");
+          $("dev-gateway").focus();
+        }
+        toast(err.message, true);
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -2130,43 +3578,99 @@
     }
   });
 
-  document.querySelectorAll("[data-cert-preset]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const presets = {
-        viewer: ["read"],
-        operator: ["read", "devices", "invites", "defense"],
-        full: ["read", "devices", "invites", "nodes", "policy", "defense", "certs", "updates"],
-      };
-      const wanted = new Set(presets[btn.dataset.certPreset] || []);
+  const CERT_ROLE_PRESETS = {
+    viewer: ["read"],
+    operator: ["read", "devices", "invites", "defense"],
+    full: ["read", "devices", "invites", "nodes", "policy", "defense", "certs", "updates"],
+  };
+
+  function syncCertRoleSelection() {
+    const checked = document.querySelector('#cert-role-cards input[name="cert_role"]:checked');
+    const role = checked ? checked.value : "operator";
+    const customWrap = $("cert-custom-perms-wrap");
+    if (customWrap) {
+      customWrap.classList.toggle("hidden", role !== "custom");
+    }
+    if (role !== "custom" && CERT_ROLE_PRESETS[role]) {
+      const wanted = new Set(CERT_ROLE_PRESETS[role]);
       document.querySelectorAll("#cert-perm-checks input[type=checkbox]").forEach((cb) => {
         cb.checked = wanted.has(cb.value);
       });
-    });
+    }
+  }
+
+  document.querySelectorAll('#cert-role-cards input[name="cert_role"]').forEach((radio) => {
+    radio.addEventListener("change", syncCertRoleSelection);
   });
+  syncCertRoleSelection();
+
+  if ($("cert-enroll-mode")) {
+    $("cert-enroll-mode").addEventListener("change", () => {
+      const isLegacy = $("cert-enroll-mode").value === "legacy";
+      const btn = $("cert-issue-submit");
+      if (btn) {
+        btn.textContent = isLegacy ? "Issue Offline Admin Bundle" : "Generate Enrollment QR Code";
+      }
+    });
+  }
 
   $("cert-issue-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    syncCertRoleSelection();
     const permissions = Array.from(document.querySelectorAll("#cert-perm-checks input:checked")).map((c) => c.value);
+    if (!permissions.length) {
+      toast("Select at least one permission for the admin device.", true);
+      return;
+    }
+    const mode = $("cert-enroll-mode") ? $("cert-enroll-mode").value : "invite";
+    const rawHubUrl = $("cert-hub-url").value.trim();
+    const hubUrl = rawHubUrl || (state.me && state.me.default_hub_url) || null;
+    const validDays = Math.min(360, Math.max(1, Number($("cert-days").value) || 90));
     try {
-      const res = await api("/api/v1/admin/certs", {
-        method: "POST",
-        body: {
-          name: $("cert-name").value.trim(),
-          spoke_name: $("cert-spoke").value.trim() || null,
-          hub_url: $("cert-hub-url").value.trim(),
-          valid_days: Number($("cert-days").value) || 90,
-          permissions,
-        },
-      });
-      showSecretModal({
-        title: `Mobile Admin Certificate: ${res.record.name}`,
-        note: "Shown once only! Private key is never stored on the hub.",
-        stepsHtml: "<strong>Next on your phone:</strong><br>1. Connect your VPN profile on the <strong>Status</strong> tab first so the hub's mesh IP is reachable.<br>2. Open the <strong>Admin</strong> tab in Hopak (iOS or Android) and scan this QR code.",
-        qrSvg: res.qr_svg,
-        textLabel: "Mobile Admin Bundle (hpkadm1)",
-        text: res.ios_bundle,
-        downloadName: `${res.record.name}.hopak-admin`,
-      });
+      if (mode === "legacy") {
+        const res = await api("/api/v1/admin/certs", {
+          method: "POST",
+          body: {
+            name: $("cert-name").value.trim(),
+            spoke_name: $("cert-spoke").value.trim() || null,
+            hub_url: hubUrl,
+            valid_days: validDays,
+            permissions,
+          },
+        });
+        showSecretModal({
+          title: `Offline Admin Bundle: ${res.record.name}`,
+          note: "Shown once only! Copy or download this offline bundle (.hopak-admin); the private key is never stored on the hub.",
+          stepsHtml: "<strong>Next on your phone:</strong><br>1. Connect your VPN profile on the <strong>Status</strong> tab first so the hub's mesh IP is reachable.<br>2. Open the <strong>Admin</strong> tab in Hopak (iOS or Android) and import this file or paste the bundle (offline bundles are dense — file/paste import is recommended over QR).",
+          qrSvg: res.qr_svg,
+          textLabel: "Show Offline Admin Bundle (hpkadm1)",
+          text: res.ios_bundle,
+          downloadName: `${res.record.name}.hopak-admin`,
+          expandText: false,
+        });
+      } else {
+        const res = await api("/api/v1/admin/certs/invite", {
+          method: "POST",
+          body: {
+            name: $("cert-name").value.trim(),
+            spoke_name: $("cert-spoke").value.trim() || null,
+            hub_url: hubUrl,
+            valid_days: validDays,
+            permissions,
+          },
+        });
+        const targetUrl = hubUrl || "your hub";
+        showSecretModal({
+          title: `Admin Enrollment QR: ${res.name}`,
+          note: `One-time enrollment invite expires at ${fmtTime(res.expires_at)}. Your phone generates its own key locally.`,
+          stepsHtml: `<strong>Scan on your phone:</strong><br>1. Connect VPN on the <strong>Status</strong> tab so <code>${esc(targetUrl)}</code> is reachable.<br>2. Open the <strong>Admin</strong> tab in Hopak (iOS or Android) &rarr; tap <strong>Scan Admin QR</strong>.`,
+          qrSvg: res.qr_svg,
+          textLabel: "Show Enrollment Token (hpkadm2)",
+          text: res.enroll_token,
+          downloadName: `${res.name}.hopak-enroll.txt`,
+          expandText: false,
+        });
+      }
       $("cert-name").value = "";
       $("cert-spoke").value = "";
       await renderAccess();
@@ -2231,6 +3735,67 @@
       }
     } catch (err) {
       toast(err.message, true);
+    }
+  });
+
+  $("graph-mode-btn").addEventListener("click", () => {
+    state.graphDetailed = !state.graphDetailed;
+    paintGraphView(false);
+  });
+
+  $("graph-live-btn").addEventListener("click", () => {
+    state.graphLivePaused = !state.graphLivePaused;
+    if (state.graphLivePaused) {
+      stopGraphPolling();
+      syncGraphToolbar();
+    } else {
+      startGraphPolling();
+      renderGraph(false);
+    }
+  });
+
+  $("graph-details-actions").addEventListener("click", async (e) => {
+    const renew = e.target.closest("[data-graph-dev-renew]");
+    const exit = e.target.closest("[data-graph-dev-exit]");
+    const rmDev = e.target.closest("[data-graph-dev-rm]");
+    const rmMember = e.target.closest("[data-graph-revoke-member]");
+    try {
+      if (renew) {
+        const res = await api(`/api/v1/devices/${encodeURIComponent(renew.dataset.graphDevRenew)}/renew`, {
+          method: "POST",
+          body: {},
+        });
+        toast(res.message);
+        await renderGraph(false);
+      } else if (exit) {
+        const res = await api(`/api/v1/devices/${encodeURIComponent(exit.dataset.graphDevExit)}/exit`, {
+          method: "POST",
+          body: { enabled: exit.dataset.next === "1" },
+        });
+        toast(res.message);
+        await renderGraph(false);
+      } else if (rmDev && confirm(`Revoke device "${rmDev.dataset.graphDevRm}" permanently?`)) {
+        const res = await api(`/api/v1/devices/${encodeURIComponent(rmDev.dataset.graphDevRm)}`, {
+          method: "DELETE",
+        });
+        toast(res.message);
+        await renderGraph(false);
+      } else if (rmMember && confirm(`Permanently revoke member "${rmMember.dataset.graphRevokeMember}"?`)) {
+        const res = await api("/api/v1/revoke", {
+          method: "POST",
+          body: { names: [rmMember.dataset.graphRevokeMember] },
+        });
+        toast(res.message);
+        await renderGraph(false);
+      }
+    } catch (err) {
+      if (err.status !== 423) toast(err.message, true);
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.activeTab === "graph" && !state.graphLivePaused) {
+      renderGraph(true);
     }
   });
 

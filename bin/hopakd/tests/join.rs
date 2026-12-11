@@ -128,6 +128,7 @@ fn roster_of(
             roles: 0,
             not_after: NOT_AFTER,
             dial_endpoint: String::new(),
+            quic_spki_commit: Vec::new(),
         }),
     }
     let message = wire::Roster {
@@ -194,6 +195,7 @@ fn token_message(seed: [u8; 32]) -> wire::Token {
                     endpoint: "192.0.2.1:51821".into(),
                 },
             ],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: 1,
@@ -805,6 +807,7 @@ async fn local_join_is_refused_when_lapsed_malformed_relayed_dialling_out_or_ini
             class: 2,
             endpoint: "relay.example.net:51821".into(),
         }],
+        quic_spki_commit: Vec::new(),
     });
     let text = refused(agent.join(&token_text(&relayed)).await);
     assert!(text.contains("introducer"), "{text}");

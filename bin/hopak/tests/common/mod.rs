@@ -298,6 +298,10 @@ impl Rig {
         let args = InitArgs {
             name: "hub".into(),
             endpoint: "home.example.net".into(),
+            software: true,
+            tpm_pin: false,
+            legacy_ed25519: true,
+            mock_tpm_state: false,
             passphrase_file: Some(self.passphrase.clone()),
         };
         init(&self.paths, &args, &mut out).await.unwrap();

@@ -786,3 +786,166 @@ fn quinn_owner_ca_cnsa2_roundtrip_and_rogue_ca_rejection() {
     stop_within_2s(&rogue);
     stop_within_2s(&pair.hub);
 }
+
+#[cfg(feature = "backend-quinn")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end profile-comment SPKI pinning positive and fail-closed negative test"
+)]
+fn quinn_self_issued_profile_comments_pin_both_sides_and_reject_unpinned() {
+    use hopak_proto::WgPublicKey;
+    use hopak_quinn::{QuicIdentitySeed, QuicSpkiCommit, derive_participant_spki_from_seed};
+    use hopak_trust::WgSecretKey;
+    use hpk_spoke::options::{CertMode, PqKem, PqSig};
+
+    let (base_spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
+    let hub_cfg = config::parse(&hub_text).unwrap();
+    let spoke_cfg_template = config::parse(&base_spoke_text.replace("ENDPOINT", "127.0.0.1:51823")).unwrap();
+    let hub_sk = WgSecretKey::from_bytes(hub_cfg.private_key().unwrap().expose());
+    let spoke_sk = WgSecretKey::from_bytes(spoke_cfg_template.private_key().unwrap().expose());
+
+    let hub_seed = Zeroizing::new([0x61_u8; 32]);
+    let spoke_seed = Zeroizing::new([0x62_u8; 32]);
+    let unrelated_app_seed = Zeroizing::new([0x63_u8; 32]);
+    let hub_spki = derive_participant_spki_from_seed(
+        &QuicIdentitySeed::from_bytes(&hub_seed),
+        WgPublicKey::from_bytes(*hub_sk.public_key().as_bytes()),
+        PqSig::MlDsa87,
+    )
+    .unwrap();
+    let spoke_spki = derive_participant_spki_from_seed(
+        &QuicIdentitySeed::from_bytes(&spoke_seed),
+        WgPublicKey::from_bytes(*spoke_sk.public_key().as_bytes()),
+        PqSig::MlDsa87,
+    )
+    .unwrap();
+    let hub_commit = QuicSpkiCommit::compute(&hub_spki);
+    let spoke_commit = QuicSpkiCommit::compute(&spoke_spki);
+
+    let hub_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::SelfIssued,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        quic_identity_seed: Some(hub_seed),
+        peer_spki_commit: Some(*spoke_commit.as_bytes()),
+        ..TunnelOptions::default()
+    };
+    let (hub_end, hub_tun) = UnixDatagram::pair().unwrap();
+    hub_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let hub = Side {
+        engine: Engine::start_with_options(
+            &hub_cfg,
+            None,
+            OwnedFd::from(hub_end),
+            Framing::Plain,
+            NetChange::SwapSocket,
+            hub_opts,
+        )
+        .unwrap(),
+        tun: hub_tun,
+    };
+    let hub_port = hub.engine.status().local_port.unwrap();
+    let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), hub_port);
+
+    // 1. Spoke profile with `# Hopak-QuicSeed` and `# Hopak-GatewaySpki` (and NO `PresharedKey`)
+    //    must override any unrelated app-local seed and automatically pin the hub even when
+    //    `TunnelOptions.peer_spki_commit` is `None`.
+    let spoke_without_psk: String = base_spoke_text
+        .lines()
+        .filter(|line| !line.starts_with("PresharedKey ="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let spoke_with_comments = Zeroizing::new(
+        spoke_without_psk
+            .replace("ENDPOINT", &endpoint.to_string())
+            .replace(
+                "[Interface]\n",
+                &format!(
+                    "[Interface]\n# Hopak-QuicSeed = {}\n",
+                    STANDARD.encode(spoke_seed.as_slice())
+                ),
+            )
+            .replace(
+                "[Peer]\n",
+                &format!(
+                    "[Peer]\n# Hopak-GatewaySpki = {}\n",
+                    STANDARD.encode(hub_commit.as_bytes())
+                ),
+            ),
+    );
+    let spoke_cfg = config::parse(&spoke_with_comments).unwrap();
+    assert!(spoke_cfg.preshared_key().is_none());
+    assert!(spoke_cfg.quic_seed().is_some());
+    assert_eq!(spoke_cfg.gateway_spki(), Some(hub_commit.as_bytes()));
+
+    let app_default_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::SelfIssued,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        quic_identity_seed: Some(unrelated_app_seed),
+        peer_spki_commit: None,
+        ..TunnelOptions::default()
+    };
+    let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
+    spoke_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let spoke = Side {
+        engine: Engine::start_with_options(
+            &spoke_cfg,
+            Some(endpoint),
+            OwnedFd::from(spoke_end),
+            Framing::Utun,
+            NetChange::SwapSocket,
+            app_default_opts,
+        )
+        .unwrap(),
+        tun: spoke_tun,
+    };
+    let pair = Pair { spoke, hub };
+    let status = pair.spoke.wait_for("profile-comment SPKI PQC handshake", |s| {
+        s.handshake_age_s.is_some()
+    });
+    assert_eq!(status.state, State::Running);
+    assert_eq!(status.backend, SpokeBackend::Quinn);
+    pair.hub
+        .wait_for("hub sees profile-comment spoke handshake", |s| {
+            s.handshake_age_s.is_some()
+        });
+    exchange(&pair, b"pqc-profile-comments");
+    stop_within_2s(&pair.spoke);
+
+    // 2. Fail-closed check: omitting `# Hopak-GatewaySpki` (with `peer_spki_commit: None`) must NOT
+    //    complete a SelfIssued handshake or pass traffic.
+    let unpinned_text = Zeroizing::new(base_spoke_text.replace("ENDPOINT", &endpoint.to_string()));
+    let unpinned_cfg = config::parse(&unpinned_text).unwrap();
+    let (unpinned_end, unpinned_tun) = UnixDatagram::pair().unwrap();
+    let unpinned = Side {
+        engine: Engine::start_with_options(
+            &unpinned_cfg,
+            Some(endpoint),
+            OwnedFd::from(unpinned_end),
+            Framing::Utun,
+            NetChange::SwapSocket,
+            TunnelOptions {
+                backend: SpokeBackend::Quinn,
+                cert_mode: CertMode::SelfIssued,
+                pq_kem: PqKem::MlKem1024,
+                pq_sig: PqSig::MlDsa87,
+                quic_identity_seed: Some(spoke_seed),
+                peer_spki_commit: None,
+                ..TunnelOptions::default()
+            },
+        )
+        .unwrap(),
+        tun: unpinned_tun,
+    };
+    unpinned.send(&utun(&udp4(SPOKE4, HUB4, b"unpinned")));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(unpinned.engine.status().handshake_age_s, None);
+    assert_nothing_out(&pair.hub, "unpinned SelfIssued spoke must fail closed");
+    stop_within_2s(&unpinned);
+    stop_within_2s(&pair.hub);
+}

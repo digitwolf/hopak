@@ -12,7 +12,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use hopak_policy::{Compiled, PolicyError};
-use hopak_proto::{AddressPlan, Endpoint, Ipv6Prefix, NodeId, PskCommit, Roles, WgPublicKey};
+use hopak_proto::{AddressPlan, Endpoint, Ipv6Prefix, NodeId, PskCommit, QuicSpkiCommit, Roles, WgPublicKey};
 use hopak_trust::Psk;
 
 use crate::backend::DeviceId;
@@ -316,19 +316,18 @@ impl Peer {
         self.static_endpoints.iter().find_map(Endpoint::socket_addr)
     }
 
-    /// The preshared key, which only a spoke has.
+    /// The preshared key, present for WireGuard-authenticated spokes and `None` for X.509 QUIC-only spokes.
     pub fn psk(&self) -> Option<&Psk> {
         match &self.kind {
-            PeerKind::Spoke(spoke) => Some(&spoke.psk),
+            PeerKind::Spoke(spoke) => spoke.psk.as_ref(),
             PeerKind::Member(_) | PeerKind::Invite => None,
         }
     }
 
-    /// The roster's commitment to the preshared key: what two entries are compared by, in place of the
-    /// keys.
-    pub(crate) fn psk_commit(&self) -> Option<PskCommit> {
+    /// The spoke authentication fingerprint used by the differ to detect PSK or X.509 SPKI changes.
+    pub(crate) fn spoke_auth_state(&self) -> Option<(bool, PskCommit, Option<QuicSpkiCommit>)> {
         match &self.kind {
-            PeerKind::Spoke(spoke) => Some(spoke.commit),
+            PeerKind::Spoke(spoke) => Some((spoke.psk.is_some(), spoke.commit, spoke.quic_spki_commit)),
             PeerKind::Member(_) | PeerKind::Invite => None,
         }
     }
@@ -424,34 +423,43 @@ pub enum Access {
     ControlOnly,
 }
 
-/// A spoke's preshared key as its gateway holds it, with the roster's commitment to it.
+/// A spoke's authentication credentials as its gateway holds them: an optional WireGuard preshared key
+/// (matching the roster's `psk_commit`) and/or an optional authority-signed QUIC X.509 SPKI commitment.
 ///
-/// Two values are equal when their commitments are: a commitment binds the mesh, the spoke's node id and
-/// the key (DESIGN.md section 13.1), and the builder takes a key only if it matches. The key bytes
-/// themselves are never compared.
+/// Two values are equal when their PSK presence, PSK commitment, and QUIC SPKI commitment agree. Secret
+/// PSK bytes are never compared directly.
 #[derive(Debug)]
 pub struct SpokePeer {
-    psk: Psk,
+    psk: Option<Psk>,
     commit: PskCommit,
+    quic_spki_commit: Option<QuicSpkiCommit>,
 }
 
 impl SpokePeer {
-    /// The preshared key, for the one operation that hands it to WireGuard.
+    /// The preshared key, for WireGuard fallback peers; `None` for X.509 QUIC-only spokes.
     #[inline]
-    pub fn psk(&self) -> &Psk {
-        &self.psk
+    pub fn psk(&self) -> Option<&Psk> {
+        self.psk.as_ref()
     }
 
-    /// The commitment of the spoke's roster entry, which the key matches.
+    /// The commitment of the spoke's roster entry, which any held preshared key matches.
     #[inline]
     pub fn psk_commit(&self) -> PskCommit {
         self.commit
+    }
+
+    /// The authority-signed QUIC X.509 SPKI commitment of the spoke's roster entry, if set.
+    #[inline]
+    pub fn quic_spki_commit(&self) -> Option<QuicSpkiCommit> {
+        self.quic_spki_commit
     }
 }
 
 impl PartialEq for SpokePeer {
     fn eq(&self, other: &Self) -> bool {
-        self.commit == other.commit
+        self.psk.is_some() == other.psk.is_some()
+            && self.commit == other.commit
+            && self.quic_spki_commit == other.quic_spki_commit
     }
 }
 

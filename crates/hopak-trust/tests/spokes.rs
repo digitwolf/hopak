@@ -271,3 +271,46 @@ fn a_spoke_that_two_rosters_of_one_serial_disagree_about_is_not_installed() {
         .admit_spoke(node(HUB), node(KIOSK), &psk(KIOSK), at(T0))
         .expect("agreed spoke stays");
 }
+
+#[test]
+fn admit_quic_spoke_accepts_authority_signed_spki_commit_on_target_gateway_only() {
+    // Without a quic_spki_commit, admit_quic_spoke refuses with MissingQuicSpkiCommit.
+    let mut state = state();
+    assert_eq!(
+        state.admit_quic_spoke(node(VPS), node(TABLET), at(T0)).err(),
+        Some(SpokeRefusal::MissingQuicSpkiCommit { spoke: node(TABLET) })
+    );
+
+    // Add a quic_spki_commit on TABLET (bound to VPS) and sign Roster #2.
+    let mut message = with_spokes(2);
+    message.spokes[2].quic_spki_commit = vec![0x9B; 32];
+    take(&mut state, authority(0), &message);
+
+    // VPS admits TABLET purely from the authority-signed roster entry, with no local PSK.
+    let admitted = state
+        .admit_quic_spoke(node(VPS), node(TABLET), at(T0))
+        .expect("vps admits tablet via authority-signed quic_spki_commit");
+    assert_eq!(admitted.gateway(), node(VPS));
+    assert_eq!(
+        admitted.quic_spki_commit().map(|c| *c.as_bytes()),
+        Some([0x9B; 32])
+    );
+
+    // HUB (not TABLET's gateway) is refused.
+    assert_eq!(
+        state.admit_quic_spoke(node(HUB), node(TABLET), at(T0)).err(),
+        Some(SpokeRefusal::OtherGateway {
+            spoke: node(TABLET),
+            gateway: node(VPS),
+        })
+    );
+
+    // After expiry, VPS refuses TABLET.
+    assert_eq!(
+        state.admit_quic_spoke(node(VPS), node(TABLET), at(LAPSES)).err(),
+        Some(SpokeRefusal::Lapsed {
+            spoke: node(TABLET),
+            not_after: at(LAPSES),
+        })
+    );
+}

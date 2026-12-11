@@ -804,6 +804,7 @@ dependencies = [
  "anyhow",
  "clap",
  "getrandom 0.4.3",
+ "hopak-admin",
  "hopak-coord",
  "hopak-core",
  "hopak-host",
@@ -827,6 +828,17 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "hopak-admin"
+version = "0.5.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
  "zeroize",
 ]
 
@@ -881,6 +893,7 @@ name = "hopak-ffi"
 version = "0.5.0"
 dependencies = [
  "getrandom 0.4.3",
+ "hopak-admin",
  "hopak-core",
  "hopak-engine",
  "hopak-proto",
@@ -1086,6 +1099,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "getrandom 0.4.3",
+ "hopak-admin",
  "hopak-pki",
  "hopak-trust",
  "hyper",

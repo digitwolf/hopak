@@ -588,6 +588,10 @@ impl AuthorityVault {
             remaining_secs: self.idle_timeout.as_secs(),
             idle_timeout_secs: self.idle_timeout.as_secs(),
             key_fingerprint: Some(fingerprint),
+            custody_mode: "software_v2".to_owned(),
+            algorithm: Some("Ed25519".to_owned()),
+            via_signerd: false,
+            requires_secret: true,
         }
     }
 
@@ -602,6 +606,10 @@ impl AuthorityVault {
             remaining_secs: 0,
             idle_timeout_secs: self.idle_timeout.as_secs(),
             key_fingerprint: pub_fingerprint,
+            custody_mode: "software_v2".to_owned(),
+            algorithm: None,
+            via_signerd: false,
+            requires_secret: true,
         }
     }
 
@@ -618,6 +626,10 @@ impl AuthorityVault {
                 remaining_secs: 0,
                 idle_timeout_secs: self.idle_timeout.as_secs(),
                 key_fingerprint: pub_fingerprint,
+                custody_mode: "software_v2".to_owned(),
+                algorithm: None,
+                via_signerd: false,
+                requires_secret: true,
             };
         };
         if let Some(entry) = guard.get(scope) {
@@ -632,6 +644,10 @@ impl AuthorityVault {
                     remaining_secs: remaining,
                     idle_timeout_secs: self.idle_timeout.as_secs(),
                     key_fingerprint: Some(fp),
+                    custody_mode: "software_v2".to_owned(),
+                    algorithm: Some("Ed25519".to_owned()),
+                    via_signerd: false,
+                    requires_secret: true,
                 };
             }
         }
@@ -640,6 +656,10 @@ impl AuthorityVault {
             remaining_secs: 0,
             idle_timeout_secs: self.idle_timeout.as_secs(),
             key_fingerprint: pub_fingerprint,
+            custody_mode: "software_v2".to_owned(),
+            algorithm: None,
+            via_signerd: false,
+            requires_secret: true,
         }
     }
 

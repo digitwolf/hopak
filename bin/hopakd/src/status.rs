@@ -468,21 +468,6 @@ pub(crate) fn render(view: &View<'_>) -> Value {
     let me = view.me.map(|(_, node)| node);
     let member = me.and_then(|me| state.and_then(|state| state.member(me)));
     let record = me.and_then(|me| state.and_then(|state| state.record(me)));
-    let key_issued_at = view
-        .mesh_key_issued_at
-        .or_else(|| record.and_then(|r| r.object().key_issued_at()));
-    let key_rotation_due_at =
-        key_issued_at.map(|t| WallTime::from(t.as_secs().saturating_add(KEY_ROTATION_SECS)));
-    let key_expires_at =
-        key_issued_at.map(|t| WallTime::from(t.as_secs().saturating_add(KEY_MAX_LIFETIME_SECS)));
-    let key_lifecycle = match key_issued_at {
-        None => "current",
-        Some(issued) => match view.now.secs_since(issued) {
-            Some(age) if age >= KEY_MAX_LIFETIME_SECS => "expired",
-            Some(age) if age >= KEY_ROTATION_SECS => "rotation_due",
-            _ => "current",
-        },
-    };
     let crl = state.and_then(TrustState::crl).map(|verified| {
         let obj = verified.object();
         json!({
@@ -495,29 +480,7 @@ pub(crate) fn render(view: &View<'_>) -> Value {
     });
     let mut doc = json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "node": {
-            "initialised": view.me.is_some(),
-            "mesh_id": view.me.map(|(mesh, _)| hex(mesh.as_bytes())),
-            "node_id": me.map(u16::from),
-            "name": member.map(|member| member.name().to_string()),
-            "roles": member.map(|member| member.roles().to_string()),
-            "roles_bits": member.map(|member| member.roles().bits()),
-            "identity": view.keys.identity.public_key().to_string(),
-            "mesh_key": view.keys.mesh.public_key().to_string(),
-            "mesh_key_issued_at": key_issued_at.map(WallTime::as_secs),
-            "mesh_key_rotation_due_at": key_rotation_due_at.map(WallTime::as_secs),
-            "mesh_key_expires_at": key_expires_at.map(WallTime::as_secs),
-            "mesh_key_lifecycle": key_lifecycle,
-            "next_mesh_key": view.next_mesh_key.map(|k| k.to_string()),
-            "gateway_key": view.keys.gateway.public_key().to_string(),
-            "wg_port": view.ports.wg,
-            "gw_port": view.ports.gw,
-            "quic_port": view.ports.quic,
-            "gw_quic_port": view.ports.gw_quic,
-            "mesh_port": view.ports.mesh_port(view.tunnel.backend),
-            "gateway_port": view.ports.gateway_port(view.tunnel.gw_backend),
-            "spoke_endpoint": member.and_then(|member| member.spoke_endpoint()).map(ToString::to_string),
-        },
+        "node": node_json(view, me, roster, member, record),
         "roster": roster.map(|roster| roster_json(roster, state, view.roster_from)),
         "record": record.map(|record| record_json(record.object(), view.now)),
         "crl": crl,
@@ -565,6 +528,62 @@ pub(crate) fn render(view: &View<'_>) -> Value {
     doc
 }
 
+fn node_json(
+    view: &View<'_>,
+    me: Option<NodeId>,
+    roster: Option<&hopak_proto::Roster>,
+    member: Option<&hopak_proto::Member>,
+    record: Option<&Verified<hopak_proto::NodeRecord>>,
+) -> Value {
+    let key_issued_at = view
+        .mesh_key_issued_at
+        .or_else(|| record.and_then(|r| r.object().key_issued_at()));
+    let key_rotation_due_at =
+        key_issued_at.map(|t| WallTime::from(t.as_secs().saturating_add(KEY_ROTATION_SECS)));
+    let key_expires_at =
+        key_issued_at.map(|t| WallTime::from(t.as_secs().saturating_add(KEY_MAX_LIFETIME_SECS)));
+    let key_lifecycle = match key_issued_at {
+        None => "current",
+        Some(issued) => match view.now.secs_since(issued) {
+            Some(age) if age >= KEY_MAX_LIFETIME_SECS => "expired",
+            Some(age) if age >= KEY_ROTATION_SECS => "rotation_due",
+            _ => "current",
+        },
+    };
+    json!({
+        "initialised": view.me.is_some(),
+        "mesh_id": view.me.map(|(mesh, _)| hex(mesh.as_bytes())),
+        "node_id": me.map(u16::from),
+        "name": member.map(|member| member.name().to_string()),
+        "roles": member.map(|member| member.roles().to_string()),
+        "roles_bits": member.map(|member| member.roles().bits()),
+        "tags": member.map(|member| member.tags().iter().map(ToString::to_string).collect::<Vec<_>>()),
+        "static_endpoints": member.map(|member| {
+            member
+                .static_endpoints()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        }),
+        "allowed_exits": member.map(|member| member_allowed_exit_names(roster, member.allowed_exits())),
+        "identity": view.keys.identity.public_key().to_string(),
+        "mesh_key": view.keys.mesh.public_key().to_string(),
+        "mesh_key_issued_at": key_issued_at.map(WallTime::as_secs),
+        "mesh_key_rotation_due_at": key_rotation_due_at.map(WallTime::as_secs),
+        "mesh_key_expires_at": key_expires_at.map(WallTime::as_secs),
+        "mesh_key_lifecycle": key_lifecycle,
+        "next_mesh_key": view.next_mesh_key.map(|k| k.to_string()),
+        "gateway_key": view.keys.gateway.public_key().to_string(),
+        "wg_port": view.ports.wg,
+        "gw_port": view.ports.gw,
+        "quic_port": view.ports.quic,
+        "gw_quic_port": view.ports.gw_quic,
+        "mesh_port": view.ports.mesh_port(view.tunnel.backend),
+        "gateway_port": view.ports.gateway_port(view.tunnel.gw_backend),
+        "spoke_endpoint": member.and_then(|member| member.spoke_endpoint()).map(ToString::to_string),
+    })
+}
+
 fn roster_json(
     roster: &hopak_proto::Roster,
     state: Option<&TrustState>,
@@ -578,6 +597,30 @@ fn roster_json(
         "mesh4": roster.params().mesh4().to_string(),
         "mtu": roster.params().mtu(),
         "members": roster.members().len(),
+        "member_entries": roster
+            .members()
+            .iter()
+            .map(|member| {
+                let rec = state
+                    .and_then(|s| s.record(member.node_id()))
+                    .map(hopak_trust::Verified::object);
+                json!({
+                    "node_id": u16::from(member.node_id()),
+                    "name": member.name().to_string(),
+                    "roles": member.roles().to_string(),
+                    "tags": member.tags().iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "static_endpoints": member
+                        .static_endpoints()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                    "spoke_endpoint": member.spoke_endpoint().map(ToString::to_string),
+                    "allowed_exits": member_allowed_exit_names(Some(roster), member.allowed_exits()),
+                    "has_gateway_record": rec.is_some_and(|r| r.gateway().is_some()),
+                    "has_gw_quic_spki": rec.is_some_and(|r| r.gw_quic_spki_commit().is_some()),
+                })
+            })
+            .collect::<Vec<_>>(),
         "spokes": roster.spokes().len(),
         "equivocation": state.and_then(TrustState::equivocation).map(|alarm| format!("{alarm:?}")),
         "from": roster_from.map(|from| json!({
@@ -879,9 +922,20 @@ fn netmap_peers(view: &View<'_>) -> Value {
                 PeerKind::Spoke(_) => ("spoke", spoke_name(view, peer.node())),
                 PeerKind::Invite => ("invite", invite_name(view, peer.node())),
             };
-            let roles = matches!(peer.kind(), PeerKind::Member(_))
-                .then(|| member_roles(view, peer.node()))
+            let member = matches!(peer.kind(), PeerKind::Member(_))
+                .then(|| view.state.and_then(|state| state.member(peer.node())))
                 .flatten();
+            let roster = view.state.and_then(TrustState::roster).map(Verified::object);
+            let roles = member.map(|m| m.roles().to_string());
+            let tags = member.map(|m| m.tags().iter().map(ToString::to_string).collect::<Vec<_>>());
+            let static_endpoints = member.map(|m| {
+                m.static_endpoints()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            });
+            let spoke_endpoint = member.and_then(|m| m.spoke_endpoint()).map(ToString::to_string);
+            let allowed_exits = member.map(|m| member_allowed_exit_names(roster, m.allowed_exits()));
             let allowed: Vec<String> = peer.allowed_ips().iter().map(ToString::to_string).collect();
             let path = view.paths.state(peer.node());
             json!({
@@ -891,6 +945,10 @@ fn netmap_peers(view: &View<'_>) -> Value {
                 "name": name,
                 "kind": kind,
                 "roles": roles,
+                "tags": tags,
+                "static_endpoints": static_endpoints,
+                "spoke_endpoint": spoke_endpoint,
+                "allowed_exits": allowed_exits,
                 "allowed_ips": allowed,
                 "first_endpoint": first_endpoint(peer).map(|endpoint| endpoint.to_string()),
                 "path": path.map(path_state_label),
@@ -1063,9 +1121,18 @@ fn member_name(view: &View<'_>, node: NodeId) -> Option<String> {
     view.state?.member(node).map(|member| member.name().to_string())
 }
 
-/// The roles of a member, as `node.roles` shows this node's: what a dashboard marks a hub by.
-fn member_roles(view: &View<'_>, node: NodeId) -> Option<String> {
-    view.state?.member(node).map(|member| member.roles().to_string())
+/// Resolves authorized exit node IDs to member names using the verified roster when available.
+fn member_allowed_exit_names(roster: Option<&hopak_proto::Roster>, ids: &[NodeId]) -> Vec<String> {
+    ids.iter()
+        .map(|&exit_id| {
+            roster
+                .and_then(|r| r.members().iter().find(|cand| cand.node_id() == exit_id))
+                .map_or_else(
+                    || format!("node:{}", u16::from(exit_id)),
+                    |cand| cand.name().to_string(),
+                )
+        })
+        .collect()
 }
 
 /// The name of an open invite, which its peer carries while the newcomer enrols.
@@ -1114,6 +1181,7 @@ fn spokes(view: &View<'_>) -> Value {
                     None => "withheld",
                 },
                 "psk_held": me == Some(spoke.gateway()) && view.psks.contains_key(&node),
+                "quic_spki_pinned": spoke.quic_spki_commit().is_some(),
                 "installed": gateway_peers.is_some_and(|device| device.peer_of(node).is_some()),
                 "exit": spoke.exit(),
             })

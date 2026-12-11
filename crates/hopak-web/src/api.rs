@@ -12,6 +12,11 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
+use hopak_admin::error::AdminError;
+use hopak_admin::graph::MeshGraph;
+use hopak_admin::ops::AdminCatalog;
+use hopak_admin::snapshot::{AdminOverview, AdminSnapshot};
+use hopak_admin::types::AuthorityCustodyView;
 use hopak_trust::Passphrase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -105,6 +110,7 @@ pub fn build_router_with_acme<B: AdminBackend>(
         // Embedded router Web UI
         .route("/", get(ui::index_html))
         .route("/assets/app.css", get(ui::app_css))
+        .route("/assets/graph.js", get(ui::graph_js))
         .route("/assets/app.js", get(ui::app_js))
         .route(
             "/.well-known/acme-challenge/{token}",
@@ -125,6 +131,10 @@ pub fn build_router_with_acme<B: AdminBackend>(
         .route("/api/v1/authority/status", get(authority_status::<B>))
         .route("/api/v1/authority/unlock", post(authority_unlock::<B>))
         .route("/api/v1/authority/lock", post(authority_lock::<B>))
+        // Common hopak-admin unified endpoints (shared across Web, iOS, and Android)
+        .route("/api/v1/admin/catalog", get(admin_catalog::<B>))
+        .route("/api/v1/admin/graph", get(admin_graph::<B>))
+        .route("/api/v1/admin/overview", get(admin_overview::<B>))
         // Overview, diagnostics, logs
         .route("/api/v1/status", get(mesh_status::<B>))
         .route("/api/v1/doctor", get(mesh_doctor::<B>))
@@ -430,6 +440,12 @@ impl ApiError {
 impl From<WebError> for ApiError {
     fn from(err: WebError) -> Self {
         Self::from_web(err)
+    }
+}
+
+impl From<AdminError> for ApiError {
+    fn from(err: AdminError) -> Self {
+        Self::from_web(err.into())
     }
 }
 
@@ -823,16 +839,7 @@ async fn login<B: AdminBackend>(
     .await;
 
     let scope = principal.vault_scope();
-    let authority = state
-        .backend
-        .authority_status(&scope)
-        .await
-        .unwrap_or(AuthorityStatus {
-            unlocked: false,
-            remaining_secs: 0,
-            idle_timeout_secs: 900,
-            key_fingerprint: None,
-        });
+    let authority = state.backend.authority_status(&scope).await.unwrap_or_default();
     let body = AuthMeResponse {
         auth_kind: principal.auth_kind(),
         actor: principal.actor_label(),
@@ -890,16 +897,7 @@ async fn auth_me<B: AdminBackend>(
 ) -> ApiResult<Json<AuthMeResponse>> {
     let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, false).await?;
     let scope = principal.vault_scope();
-    let authority = state
-        .backend
-        .authority_status(&scope)
-        .await
-        .unwrap_or(AuthorityStatus {
-            unlocked: false,
-            remaining_secs: 0,
-            idle_timeout_secs: 900,
-            key_fingerprint: None,
-        });
+    let authority = state.backend.authority_status(&scope).await.unwrap_or_default();
     let resp = match &principal {
         Principal::WebUser {
             username,
@@ -957,7 +955,7 @@ async fn authority_status<B: AdminBackend>(
 
 #[derive(Deserialize)]
 struct UnlockRequest {
-    #[serde(with = "serde_zeroizing")]
+    #[serde(default, with = "serde_zeroizing")]
     passphrase: Zeroizing<String>,
 }
 
@@ -1050,6 +1048,55 @@ async fn authority_lock<B: AdminBackend>(
     )
     .await;
     Ok(Json(status))
+}
+
+// ---------------------------------------------------------------------------
+// Unified hopak-admin Common Module Endpoints
+// ---------------------------------------------------------------------------
+
+async fn admin_catalog<B: AdminBackend>(
+    State(state): State<Arc<AppState<B>>>,
+    peer: Option<Extension<PeerTlsInfo>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AdminCatalog>> {
+    let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, false).await?;
+    Ok(Json(AdminCatalog::for_permissions(principal.permissions())))
+}
+
+async fn admin_graph<B: AdminBackend>(
+    State(state): State<Arc<AppState<B>>>,
+    peer: Option<Extension<PeerTlsInfo>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<MeshGraph>> {
+    let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, false).await?;
+    principal.require(Permission::Read)?;
+    let raw = state.backend.status().await?;
+    let snapshot = AdminSnapshot::from_status_json(&raw);
+    Ok(Json(MeshGraph::build(&snapshot, None, principal.permissions())))
+}
+
+async fn admin_overview<B: AdminBackend>(
+    State(state): State<Arc<AppState<B>>>,
+    peer: Option<Extension<PeerTlsInfo>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AdminOverview>> {
+    let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, false).await?;
+    principal.require(Permission::Read)?;
+    let raw = state.backend.status().await?;
+    let snapshot = AdminSnapshot::from_status_json(&raw);
+    let perms = principal.permissions();
+    let graph = MeshGraph::build(&snapshot, None, perms);
+    let scope = principal.vault_scope();
+    let authority = state.backend.authority_status(&scope).await.unwrap_or_default();
+    let custody = AuthorityCustodyView::from_status(&authority);
+    let catalog = AdminCatalog::for_permissions(perms);
+    Ok(Json(AdminOverview {
+        snapshot,
+        graph,
+        authority,
+        custody,
+        catalog,
+    }))
 }
 
 // ---------------------------------------------------------------------------

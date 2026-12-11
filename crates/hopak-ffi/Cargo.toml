@@ -18,6 +18,7 @@ deterministic-test-hooks = []
 
 [dependencies]
 getrandom.workspace = true
+hopak-admin.workspace = true
 hopak-core.workspace = true
 hopak-engine.workspace = true
 hopak-proto.workspace = true

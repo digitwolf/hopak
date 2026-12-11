@@ -2187,6 +2187,7 @@ fn roster_from(prefix_len: u8, authorities: u8, choices: &[Choice]) -> wire::Ros
                 } else {
                     String::new()
                 },
+                quic_spki_commit: Vec::new(),
             }),
             // A spoke without any gateway to bind to, and every other choice, becomes a tombstone.
             _ => roster.tombstones.push(id),

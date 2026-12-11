@@ -27,7 +27,7 @@ use tss_esapi::{Context, Error as TssError};
 use zeroize::Zeroizing;
 
 use crate::error::KeystoreError;
-use crate::tpm::{ProvisionedTpmObjects, TpmBackend};
+use crate::tpm::{ProvisionedTpmObjects, TpmAuthMode, TpmBackend};
 
 /// Linux TPM 2.0 ESAPI backend connecting via kernel resource manager (`/dev/tpmrm0`) or `TPM2TOOLS_TCTI`.
 ///
@@ -70,6 +70,21 @@ impl TssTpmBackend {
             source: Box::new(e),
         })?;
         Self::new(conf)
+    }
+
+    /// Returns `true` when a usable TPM 2.0 resource manager (`/dev/tpmrm0` or `TPM2TOOLS_TCTI`)
+    /// can be opened on this host.
+    pub fn is_available() -> bool {
+        if TctiNameConf::from_environment_variable().is_err()
+            && std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tpmrm0")
+                .is_err()
+        {
+            return false;
+        }
+        Self::from_env_or_default().is_ok()
     }
 
     /// Validates that a TPM 2.0 `ESYS_CONTEXT` can be opened with `conf`.
@@ -184,7 +199,11 @@ impl EsysSession {
         Ok(session)
     }
 
-    fn compute_trial_policy_digest(&mut self, pcr_slots: [u8; 3]) -> Result<Digest, KeystoreError> {
+    fn compute_trial_policy_digest(
+        &mut self,
+        auth_mode: TpmAuthMode,
+        pcr_slots: [u8; 3],
+    ) -> Result<Digest, KeystoreError> {
         let (selection, pcr_digest) = self.read_pcr_digest(pcr_slots)?;
         let session = self.start_policy_session(SessionType::Trial)?;
         let policy_session =
@@ -193,9 +212,11 @@ impl EsysSession {
             self.ctx
                 .policy_pcr(policy_session, pcr_digest, selection)
                 .map_err(|e| map_tss_err("trial_policy_pcr", e))?;
-            self.ctx
-                .policy_auth_value(policy_session)
-                .map_err(|e| map_tss_err("trial_policy_auth_value", e))?;
+            if auth_mode.requires_pin() {
+                self.ctx
+                    .policy_auth_value(policy_session)
+                    .map_err(|e| map_tss_err("trial_policy_auth_value", e))?;
+            }
             self.ctx
                 .policy_get_digest(policy_session)
                 .map_err(|e| map_tss_err("policy_get_digest", e))
@@ -204,7 +225,11 @@ impl EsysSession {
         res
     }
 
-    fn prepare_live_policy_session(&mut self, pcr_slots: [u8; 3]) -> Result<AuthSession, KeystoreError> {
+    fn prepare_live_policy_session(
+        &mut self,
+        auth_mode: TpmAuthMode,
+        pcr_slots: [u8; 3],
+    ) -> Result<AuthSession, KeystoreError> {
         let (selection, pcr_digest) = self.read_pcr_digest(pcr_slots)?;
         let session = self.start_policy_session(SessionType::Policy)?;
         let policy_session =
@@ -214,7 +239,9 @@ impl EsysSession {
             let _ = err;
             return Err(KeystoreError::TpmPcrMismatch);
         }
-        if let Err(err) = self.ctx.policy_auth_value(policy_session) {
+        if auth_mode.requires_pin()
+            && let Err(err) = self.ctx.policy_auth_value(policy_session)
+        {
             self.best_effort_flush(SessionHandle::from(session).into());
             return Err(map_tss_err("policy_auth_value", err));
         }
@@ -222,9 +249,18 @@ impl EsysSession {
     }
 }
 
-fn pin_to_tss_auth(pin: &Passphrase) -> Result<Auth, KeystoreError> {
-    let digest = pin.tpm_auth_digest();
-    Auth::try_from(digest.as_slice()).map_err(|e| map_tss_err("auth_from_pin", e))
+fn pin_to_tss_auth(auth_mode: TpmAuthMode, pin: Option<&Passphrase>) -> Result<Option<Auth>, KeystoreError> {
+    match auth_mode {
+        TpmAuthMode::PcrOnly => Ok(None),
+        TpmAuthMode::PcrAndPin => {
+            let Some(p) = pin else {
+                return Err(KeystoreError::TpmAuthFailed);
+            };
+            let digest = p.tpm_auth_digest();
+            let auth = Auth::try_from(digest.as_slice()).map_err(|e| map_tss_err("auth_from_pin", e))?;
+            Ok(Some(auth))
+        }
+    }
 }
 
 fn pad_be_32(coord: &[u8]) -> Result<[u8; 32], KeystoreError> {
@@ -314,13 +350,14 @@ fn map_tss_err(op: &'static str, err: TssError) -> KeystoreError {
 impl TpmBackend for TssTpmBackend {
     fn provision_p256_and_kek(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         kek: &[u8; 32],
         pcr_slots: [u8; 3],
     ) -> Result<ProvisionedTpmObjects, KeystoreError> {
         let mut sess = self.open_session()?;
-        let auth_policy = sess.compute_trial_policy_digest(pcr_slots)?;
-        let pin_auth = pin_to_tss_auth(pin)?;
+        let auth_policy = sess.compute_trial_policy_digest(auth_mode, pcr_slots)?;
+        let pin_auth = pin_to_tss_auth(auth_mode, pin)?;
         let srk = sess.create_srk()?;
 
         let res = (|| {
@@ -353,10 +390,10 @@ impl TpmBackend for TssTpmBackend {
             sess.ctx.set_sessions((Some(AuthSession::Password), None, None));
             let created_sign = sess
                 .ctx
-                .create(srk, sign_pub, Some(pin_auth.clone()), None, None, None)
+                .create(srk, sign_pub, pin_auth.clone(), None, None, None)
                 .map_err(|e| map_tss_err("create_p256_signing_key", e))?;
 
-            // 2. Sealed 32-byte KEK (`KEYEDHASH`, `userWithAuth = false`, `authPolicy = PCR + AuthValue`).
+            // 2. Sealed 32-byte KEK (`KEYEDHASH`, `userWithAuth = false`, `authPolicy = PCR [+ AuthValue]`).
             let seal_attrs = ObjectAttributes::builder()
                 .with_fixed_tpm(true)
                 .with_fixed_parent(true)
@@ -376,7 +413,7 @@ impl TpmBackend for TssTpmBackend {
                 SensitiveData::try_from(kek.as_slice()).map_err(|e| map_tss_err("kek_sensitive_data", e))?;
             let created_kek = sess
                 .ctx
-                .create(srk, seal_pub, Some(pin_auth), Some(sensitive), None, None)
+                .create(srk, seal_pub, pin_auth, Some(sensitive), None, None)
                 .map_err(|e| map_tss_err("create_sealed_kek", e))?;
             sess.ctx.clear_sessions();
 
@@ -403,7 +440,8 @@ impl TpmBackend for TssTpmBackend {
 
     fn sign_p256_sha256(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         pcr_slots: [u8; 3],
         p256_public_blob: &[u8],
         p256_private_blob: &[u8],
@@ -414,7 +452,7 @@ impl TpmBackend for TssTpmBackend {
             Public::unmarshall(p256_public_blob).map_err(|e| map_tss_err("unmarshall_p256_public", e))?;
         let private =
             Private::try_from(p256_private_blob).map_err(|e| map_tss_err("unmarshall_p256_private", e))?;
-        let pin_auth = pin_to_tss_auth(pin)?;
+        let pin_auth = pin_to_tss_auth(auth_mode, pin)?;
         let srk = sess.create_srk()?;
 
         let res = (|| {
@@ -426,10 +464,12 @@ impl TpmBackend for TssTpmBackend {
             sess.ctx.clear_sessions();
 
             let sign_res = (|| {
-                sess.ctx
-                    .tr_set_auth(ObjectHandle::from(key_handle), pin_auth)
-                    .map_err(|e| map_tss_err("tr_set_auth_p256", e))?;
-                let policy_session = sess.prepare_live_policy_session(pcr_slots)?;
+                if let Some(auth) = pin_auth {
+                    sess.ctx
+                        .tr_set_auth(ObjectHandle::from(key_handle), auth)
+                        .map_err(|e| map_tss_err("tr_set_auth_p256", e))?;
+                }
+                let policy_session = sess.prepare_live_policy_session(auth_mode, pcr_slots)?;
                 sess.ctx.set_sessions((Some(policy_session), None, None));
 
                 let sha256_bytes: [u8; 32] = Sha256::digest(message).into();
@@ -473,7 +513,8 @@ impl TpmBackend for TssTpmBackend {
 
     fn unseal_kek(
         &mut self,
-        pin: &Passphrase,
+        auth_mode: TpmAuthMode,
+        pin: Option<&Passphrase>,
         pcr_slots: [u8; 3],
         kek_public_blob: &[u8],
         kek_private_blob: &[u8],
@@ -483,7 +524,7 @@ impl TpmBackend for TssTpmBackend {
             Public::unmarshall(kek_public_blob).map_err(|e| map_tss_err("unmarshall_kek_public", e))?;
         let private =
             Private::try_from(kek_private_blob).map_err(|e| map_tss_err("unmarshall_kek_private", e))?;
-        let pin_auth = pin_to_tss_auth(pin)?;
+        let pin_auth = pin_to_tss_auth(auth_mode, pin)?;
         let srk = sess.create_srk()?;
 
         let res = (|| {
@@ -495,10 +536,12 @@ impl TpmBackend for TssTpmBackend {
             sess.ctx.clear_sessions();
 
             let unseal_res = (|| {
-                sess.ctx
-                    .tr_set_auth(ObjectHandle::from(key_handle), pin_auth)
-                    .map_err(|e| map_tss_err("tr_set_auth_kek", e))?;
-                let policy_session = sess.prepare_live_policy_session(pcr_slots)?;
+                if let Some(auth) = pin_auth {
+                    sess.ctx
+                        .tr_set_auth(ObjectHandle::from(key_handle), auth)
+                        .map_err(|e| map_tss_err("tr_set_auth_kek", e))?;
+                }
+                let policy_session = sess.prepare_live_policy_session(auth_mode, pcr_slots)?;
                 sess.ctx.set_sessions((Some(policy_session), None, None));
 
                 let unsealed = sess

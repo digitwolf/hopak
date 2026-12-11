@@ -168,7 +168,9 @@ pub use error::{
 };
 pub use fingerprint::{EnrolFingerprint, Fingerprint};
 pub use hello::{ChannelBinding, HelloAuth, HelloNonce};
-pub use keys::{AuthoritySecretKey, CredentialSecretKey, IdentitySecretKey, InviteSeed, Psk, WgSecretKey};
+pub use keys::{
+    AuthoritySecretKey, CredentialSecretKey, IdentitySecretKey, InviteQuicSeed, InviteSeed, Psk, WgSecretKey,
+};
 pub use outcome::{
     Alarm, Applied, CrlChange, CrlOutcome, DroppedRecord, FreshnessChange, FreshnessOutcome, KeyHolder,
     RecordChange, RecordDrop, RecordOutcome, RosterChange, RosterOutcome, RosterStep,

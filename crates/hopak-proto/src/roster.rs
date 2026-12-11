@@ -428,6 +428,7 @@ pub struct Invite {
     roles: Roles,
     not_after: WallTime,
     dial_endpoint: Option<Endpoint>,
+    quic_spki_commit: Option<QuicSpkiCommit>,
 }
 
 impl Invite {
@@ -485,6 +486,13 @@ impl Invite {
         self.dial_endpoint.as_ref()
     }
 
+    /// Optional 32-byte commitment to the invite's bootstrap QUIC TLS SPKI
+    /// (`SHA-256("hopak/v1/quic-spki" || spki_der)`).
+    #[inline]
+    pub const fn quic_spki_commit(&self) -> Option<QuicSpkiCommit> {
+        self.quic_spki_commit
+    }
+
     /// Checks the fields of one invite.
     fn validate(at: At, plan: AddressPlan, wire: wire::Invite) -> Result<Self, ValidationError> {
         let node_id = node_id(at, plan, wire.node_id)?;
@@ -496,6 +504,11 @@ impl Invite {
         let roles = roles(at, plan, node_id, wire.roles)?;
         let not_after = at.not_after(wire.not_after)?;
         let dial_endpoint = at.optional_endpoint("dial_endpoint", &wire.dial_endpoint)?;
+        let quic_spki_commit = if wire.quic_spki_commit.is_empty() {
+            None
+        } else {
+            Some(at.value("quic_spki_commit", wire.quic_spki_commit.as_slice())?)
+        };
         Ok(Self {
             node_id,
             name,
@@ -505,6 +518,7 @@ impl Invite {
             roles,
             not_after,
             dial_endpoint,
+            quic_spki_commit,
         })
     }
 }

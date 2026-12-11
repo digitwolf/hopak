@@ -7,15 +7,11 @@ use std::io::Write;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-#[cfg(target_os = "linux")]
-use hopak_keystore::TssTpmBackend;
 use hopak_keystore::{
-    AuthoritySigner, DEFAULT_PCR_SLOTS, MockTpmBackend, RecoveryShare, SoftwareAuthoritySigner,
-    TpmHybridAuthoritySigner, TpmProvisionEntropy, combine_shares, split_secret,
+    AuthoritySigner, DEFAULT_PCR_SLOTS, RecoveryShare, SoftwareAuthoritySigner, combine_shares, split_secret,
 };
 use hopak_proto::MeshId;
-use hopak_trust::seal::{NONCE_LEN, SALT_LEN};
-use hopak_trust::{check_signature_key, roster_hash};
+use hopak_trust::{SealParams, check_signature_key, roster_hash};
 use hopakd::LocalClient;
 use zeroize::Zeroizing;
 
@@ -26,7 +22,7 @@ use crate::args::{
 };
 use crate::authority::{
     AdminDir, LocalAuthoritySigner, PassphraseSource, adaptive_seal_params, open_signer_file,
-    seal_software_signer_to,
+    provision_tpm_signer, seal_software_signer_to,
 };
 use crate::authority_ops::ensure_rank_zero;
 use crate::roster;
@@ -55,7 +51,7 @@ pub async fn passwd(paths: &Paths, args: &AuthorityPasswdArgs, out: &mut impl Wr
     }
     let mesh_id = best_effort_mesh_id(paths).await;
     let old_pass = PassphraseSource::from_option(args.old_passphrase_file.clone()).read(OLD_PROMPT, false)?;
-    let opened = open_signer_file(&key_path, &old_pass, mesh_id)?;
+    let opened = open_signer_file(&key_path, Some(&old_pass), mesh_id)?;
     let LocalAuthoritySigner::Software(signer) = opened else {
         bail!(
             "{} is a hardware TPM bundle; rotate it with `hopak admin authority init-tpm` instead",
@@ -82,11 +78,11 @@ pub async fn passwd(paths: &Paths, args: &AuthorityPasswdArgs, out: &mut impl Wr
 }
 
 /// `hopak admin authority init-tpm`: provisions a non-exportable `HybridP256MlDsa87` authority key
-/// bound to TPM 2.0 PCR `[0, 2, 7]` + owner PIN (`authority.tpm`).
+/// bound to TPM 2.0 PCR `[0, 2, 7]` (PIN-less PCR-only by default, or `+ owner PIN` with `--pin`).
 pub async fn init_tpm(
     paths: &Paths,
     args: &AuthorityInitTpmArgs,
-    runner: &mut Runner<'_>,
+    _runner: &mut Runner<'_>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let admin = AdminDir::new(&paths.admin_dir);
@@ -99,87 +95,40 @@ pub async fn init_tpm(
         );
     }
     let mesh_id = best_effort_mesh_id(paths).await;
-    let pin_source = PassphraseSource::from_option(args.passphrase_file.clone());
-    let pin = pin_source.read_for_tpm_pin(TPM_PIN_PROMPT, true)?;
-    let params = adaptive_seal_params(&pin_source);
-
-    let mut kek = Zeroizing::new([0_u8; 32]);
-    let mut pq_seed = Zeroizing::new([0_u8; 32]);
-    let mut salt = [0_u8; SALT_LEN];
-    let mut nonce = [0_u8; NONCE_LEN];
-    runner.random.fill(kek.as_mut_slice(), "TPM KEK")?;
-    runner.random.fill(pq_seed.as_mut_slice(), "TPM ML-DSA-87 seed")?;
-    runner.random.fill(&mut salt, "hpkseal v2 salt")?;
-    runner.random.fill(&mut nonce, "hpkseal v2 nonce")?;
-    let entropy = TpmProvisionEntropy {
-        kek: *kek,
-        mldsa87_seed: *pq_seed,
-        seal_salt: salt,
-        seal_nonce: nonce,
-    };
-    let pcr_slots = DEFAULT_PCR_SLOTS;
-
-    let (pub_key, encoded_bundle) = if args.mock_tpm_state {
-        let srk_path = admin.mock_tpm_srk_path();
-        let srk: [u8; 32] = if srk_path.exists() {
-            let srk_read_path = srk_path.clone();
-            let raw = tokio::task::spawn_blocking(move || {
-                fs::read(&srk_read_path)
-                    .context("reading mock-tpm.srk")
-                    .map(Zeroizing::new)
-            })
-            .await
-            .context("mock TPM SRK read worker")??;
-            raw.as_slice()
-                .try_into()
-                .map_err(|_err| anyhow::anyhow!("mock-tpm.srk must be 32 bytes"))?
-        } else {
-            let mut fresh = [0_u8; 32];
-            runner.random.fill(&mut fresh, "mock TPM SRK")?;
-            let srk_write_path = srk_path.clone();
-            tokio::task::spawn_blocking(move || write_atomic_0600(&srk_write_path, &fresh))
-                .await
-                .context("mock TPM SRK write worker")??;
-            fresh
-        };
-        let backend = MockTpmBackend::new(srk);
-        let (signer, bundle) =
-            TpmHybridAuthoritySigner::provision(backend, pin, mesh_id, pcr_slots, params, &entropy)
-                .context("provisioning mock-TPM HybridP256MlDsa87 authority key")?;
-        (
-            signer.public_key().clone(),
-            bundle.encode().context("encoding TPM authority bundle")?,
-        )
+    let use_pin = args.pin || args.passphrase_file.is_some();
+    let (pin, params) = if use_pin {
+        let pin_source = PassphraseSource::from_option(args.passphrase_file.clone());
+        let p = pin_source.read_for_tpm_pin(TPM_PIN_PROMPT, true)?;
+        let params = adaptive_seal_params(&pin_source);
+        (Some(p), params)
     } else {
-        #[cfg(target_os = "linux")]
-        {
-            let backend = TssTpmBackend::from_env_or_default().context("opening /dev/tpmrm0")?;
-            let (signer, bundle) =
-                TpmHybridAuthoritySigner::provision(backend, pin, mesh_id, pcr_slots, params, &entropy)
-                    .context("provisioning TPM 2.0 HybridP256MlDsa87 authority key")?;
-            (
-                signer.public_key().clone(),
-                bundle.encode().context("encoding TPM authority bundle")?,
-            )
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _unused = (pin, mesh_id, pcr_slots, params, entropy);
-            bail!("hardware TPM 2.0 provisioning requires Linux (/dev/tpmrm0)");
-        }
+        (None, SealParams::RFC9106_SECOND)
     };
+    let mock_tpm = args.mock_tpm_state;
+    let admin_for_prov = admin.clone();
+    let (signer, encoded_bundle) = tokio::task::spawn_blocking(move || {
+        provision_tpm_signer(&admin_for_prov, pin, mesh_id, params, mock_tpm)
+    })
+    .await
+    .context("TPM provisioning worker failed")??;
+    let pub_key = signer.public_key().clone();
 
     write_atomic_0600(&bundle_path, &encoded_bundle)?;
-    if args.out.is_none() && !admin.key_path().exists() {
+    if args.out.is_none() && !admin.key_path().exists() && admin.public_key().ok().flatten().is_none() {
         admin.keep_public_key(&pub_key)?;
     }
+    let mode_label = if use_pin {
+        "PCR [0, 2, 7] + owner PIN"
+    } else {
+        "PCR [0, 2, 7] only (PIN-less)"
+    };
     writeln!(
         out,
-        "tpm authority key: provisioned {} in {} (key id {}, PCRs {:?})",
+        "tpm authority key: provisioned {} ({mode_label}) in {} (key id {}, PCRs {:?})",
         pub_key.alg(),
         bundle_path.display(),
         pub_key.key_id(),
-        pcr_slots
+        DEFAULT_PCR_SLOTS
     )?;
     writeln!(out, "  public key: {pub_key}")?;
     Ok(())
@@ -203,7 +152,7 @@ pub fn split_recovery(
     let admin = AdminDir::new(&paths.admin_dir);
     let key_path = args.key_file.clone().unwrap_or_else(|| admin.key_path());
     let pass = PassphraseSource::from_option(args.passphrase_file.clone()).read(PROMPT, false)?;
-    let opened = open_signer_file(&key_path, &pass, None)?;
+    let opened = open_signer_file(&key_path, Some(&pass), None)?;
     let LocalAuthoritySigner::Software(signer) = opened else {
         bail!("Shamir secret splitting applies to software authority keys (offline Rank-0 roots)");
     };
@@ -290,7 +239,7 @@ pub async fn recover(paths: &Paths, args: &AuthorityRecoverArgs, out: &mut impl 
     let pass = pass_src.read_for_software_seal(RECOVER_PROMPT, true)?;
     let params = adaptive_seal_params(&pass_src);
     seal_software_signer_to(&out_path, &signer, &pass, mesh_id, params, args.force)?;
-    if args.out.is_none() {
+    if args.out.is_none() && admin.public_key().ok().flatten().is_none() {
         admin.keep_public_key(signer.public_key())?;
     }
     writeln!(

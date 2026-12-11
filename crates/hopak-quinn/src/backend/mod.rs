@@ -201,6 +201,7 @@ pub struct QuinnBackend {
     device: DeviceId,
     settings: QuinnSettings,
     identity_seed: Option<QuicIdentitySeed>,
+    seed_dirty: bool,
     tun_opener: Option<TunOpener>,
     pending_memory_tun: Option<TunEndpoint>,
     pinned_spkis: BTreeMap<WgPublicKey, QuicSpkiCommit>,
@@ -236,6 +237,7 @@ impl QuinnBackend {
             device,
             settings,
             identity_seed: None,
+            seed_dirty: false,
             tun_opener,
             pending_memory_tun: None,
             pinned_spkis: BTreeMap::new(),
@@ -263,6 +265,7 @@ impl QuinnBackend {
                 device,
                 settings,
                 identity_seed: None,
+                seed_dirty: false,
                 tun_opener: None,
                 pending_memory_tun: Some(endpoint),
                 pinned_spkis: BTreeMap::new(),
@@ -286,7 +289,21 @@ impl QuinnBackend {
     /// Sets or replaces the independent post-quantum [`QuicIdentitySeed`] prior to
     /// [`WgBackend::configure`] (`CRYPTO-01`).
     pub fn set_identity_seed(&mut self, seed: QuicIdentitySeed) {
-        self.identity_seed = Some(seed);
+        let _ = self.replace_identity_seed(seed);
+    }
+
+    /// Replaces the independent post-quantum [`QuicIdentitySeed`], returning `true` when the seed
+    /// changed so callers know to re-run [`WgBackend::configure`] to rebuild the leaf certificate.
+    pub fn replace_identity_seed(&mut self, seed: QuicIdentitySeed) -> bool {
+        let changed = self
+            .identity_seed
+            .as_ref()
+            .is_none_or(|cur| cur.expose_bytes() != seed.expose_bytes());
+        if changed {
+            self.identity_seed = Some(seed);
+            self.seed_dirty = true;
+        }
+        changed
     }
 
     /// Attaches a non-blocking bounded [`DefenseTelemetry`] sender before [`WgBackend::configure`]
@@ -518,7 +535,8 @@ impl QuinnBackend {
             });
         }
         let pub_key = spec.private_key.public_key();
-        if let Some(active) = &self.active
+        if !self.seed_dirty
+            && let Some(active) = &self.active
             && active.pipeline.local_key == pub_key
             && active.listen_port == spec.listen_port
             && active.mtu == spec.mtu
@@ -604,6 +622,7 @@ impl QuinnBackend {
             tcp_listener_task,
             tcp_supervisor_task,
         });
+        self.seed_dirty = false;
         Ok(())
     }
 

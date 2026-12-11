@@ -23,9 +23,11 @@ extern crate hopak_ffi;
 extern crate hpk_spoke;
 
 pub use hopak_ffi::{
-    HpkCode, HpkMember, hpk_member_create, hpk_member_destroy, hpk_member_free_string,
-    hpk_member_join_token_summary, hpk_member_network_changed, hpk_member_shed_memory, hpk_member_sleep,
-    hpk_member_start, hpk_member_status_json, hpk_member_stop, hpk_member_wake,
+    HpkCode, HpkMember, hpk_member_admin_build_graph_json, hpk_member_admin_build_request_json,
+    hpk_member_admin_catalog_json, hpk_member_admin_match_fingerprint, hpk_member_admin_parse_snapshot_json,
+    hpk_member_create, hpk_member_destroy, hpk_member_free_string, hpk_member_join_token_summary,
+    hpk_member_network_changed, hpk_member_shed_memory, hpk_member_sleep, hpk_member_start,
+    hpk_member_status_json, hpk_member_stop, hpk_member_wake,
 };
 pub use hpk_spoke::ffi::{
     Code as SpokeCode, LogFn as SpokeLogFn, hpk_free, hpk_spoke_net_changed, hpk_spoke_set_endpoint,

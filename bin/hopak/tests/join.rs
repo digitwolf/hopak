@@ -49,6 +49,7 @@ fn token_text() -> TokenText {
                 class: CandidateClass::Local.into(),
                 endpoint: "192.0.2.1:51821".into(),
             }],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: 1,

@@ -109,6 +109,10 @@ pub enum Key {
     AllowedIps,
     /// `[Peer] PersistentKeepalive`.
     PersistentKeepalive,
+    /// `[Interface] # Hopak-QuicSeed = <base64>` (32-byte independent ML-DSA identity seed).
+    HopakQuicSeed,
+    /// `[Peer] # Hopak-GatewaySpki = <base64>` (32-byte SHA-256 commitment to gateway ML-DSA SPKI).
+    HopakGatewaySpki,
 }
 
 impl Key {
@@ -124,6 +128,8 @@ impl Key {
             Key::Endpoint => "Endpoint",
             Key::AllowedIps => "AllowedIPs",
             Key::PersistentKeepalive => "PersistentKeepalive",
+            Key::HopakQuicSeed => "Hopak-QuicSeed",
+            Key::HopakGatewaySpki => "Hopak-GatewaySpki",
         }
     }
 
@@ -516,11 +522,13 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
 /// A parsed spoke configuration.
 pub struct SpokeConfig {
     private_key: Option<SecretKey>,
+    quic_seed: Option<SecretKey>,
     addresses: Vec<Cidr>,
     dns: Vec<Ipv4Addr>,
     mtu: u16,
     peer_public_key: PublicKey,
     preshared_key: Option<SecretKey>,
+    gateway_spki: Option<[u8; 32]>,
     endpoint: Option<EndpointSpec>,
     allowed_ips: Vec<Cidr>,
     persistent_keepalive: Option<u16>,
@@ -530,6 +538,16 @@ impl SpokeConfig {
     /// The spoke's private key; `None` when the key was made in the app and the text leaves it out.
     pub fn private_key(&self) -> Option<&SecretKey> {
         self.private_key.as_ref()
+    }
+
+    /// Optional independent 32-byte post-quantum QUIC `ML-DSA` identity seed from `# Hopak-QuicSeed`.
+    pub fn quic_seed(&self) -> Option<&SecretKey> {
+        self.quic_seed.as_ref()
+    }
+
+    /// Optional 32-byte gateway `hpk-gw0` X.509 `ML-DSA` SPKI commitment from `# Hopak-GatewaySpki`.
+    pub const fn gateway_spki(&self) -> Option<&[u8; 32]> {
+        self.gateway_spki.as_ref()
     }
 
     /// The spoke's tunnel addresses (`/32` and `/128` in a stock text).
@@ -587,11 +605,13 @@ impl fmt::Debug for SpokeConfig {
         // field is added.
         f.debug_struct("SpokeConfig")
             .field("private_key", &self.private_key)
+            .field("quic_seed", &self.quic_seed)
             .field("addresses", &self.addresses)
             .field("dns", &self.dns)
             .field("mtu", &self.mtu)
             .field("peer_public_key", &self.peer_public_key)
             .field("preshared_key", &self.preshared_key)
+            .field("has_gateway_spki", &self.gateway_spki.is_some())
             .field("endpoint", &self.endpoint)
             .field("allowed_ips", &self.allowed_ips)
             .field("persistent_keepalive", &self.persistent_keepalive)
@@ -700,6 +720,7 @@ struct Draft {
     interface_seen: bool,
     peer_seen: bool,
     private_key: Option<SecretKey>,
+    quic_seed: Option<SecretKey>,
     addresses: Vec<Cidr>,
     dns: Vec<Ipv4Addr>,
     // The first `DNS` line, and the first lines with `0.0.0.0/0` and `::/0`: the form of the text is judged
@@ -710,6 +731,7 @@ struct Draft {
     mtu: Option<u16>,
     peer_public_key: Option<PublicKey>,
     preshared_key: Option<SecretKey>,
+    gateway_spki: Option<[u8; 32]>,
     endpoint: Option<EndpointSpec>,
     allowed_ips: Vec<Cidr>,
     persistent_keepalive: Option<u16>,
@@ -722,11 +744,11 @@ impl Draft {
         let invalid = |reason| ConfigError::InvalidValue { line, key, reason };
         let duplicate = ConfigError::DuplicateKey { line, key };
         match key {
-            Key::PrivateKey | Key::PresharedKey => {
-                let slot = if key == Key::PrivateKey {
-                    &mut self.private_key
-                } else {
-                    &mut self.preshared_key
+            Key::PrivateKey | Key::PresharedKey | Key::HopakQuicSeed => {
+                let slot = match key {
+                    Key::PrivateKey => &mut self.private_key,
+                    Key::PresharedKey => &mut self.preshared_key,
+                    _ => &mut self.quic_seed,
                 };
                 if slot.is_some() {
                     return Err(duplicate);
@@ -737,6 +759,16 @@ impl Draft {
                     return Err(invalid("not 32 bytes of padded base64"));
                 }
                 *slot = Some(secret);
+            }
+            Key::HopakGatewaySpki => {
+                if self.gateway_spki.is_some() {
+                    return Err(duplicate);
+                }
+                let mut bytes = [0_u8; 32];
+                if !decode_key(value, &mut bytes) {
+                    return Err(invalid("not 32 bytes of padded base64"));
+                }
+                self.gateway_spki = Some(bytes);
             }
             Key::PublicKey => {
                 if self.peer_public_key.is_some() {
@@ -846,15 +878,53 @@ impl Draft {
         }
         Ok(SpokeConfig {
             private_key: self.private_key,
+            quic_seed: self.quic_seed,
             addresses: self.addresses,
             dns: self.dns,
             mtu: self.mtu.unwrap_or(DEFAULT_MTU),
             peer_public_key,
             preshared_key: self.preshared_key,
+            gateway_spki: self.gateway_spki,
             endpoint: self.endpoint,
             allowed_ips: self.allowed_ips,
             persistent_keepalive: self.persistent_keepalive,
         })
+    }
+
+    /// Parses optional Hopak PQC comment directives (`# Hopak-QuicSeed = ...`, `# Hopak-GatewaySpki = ...`)
+    /// while ignoring ordinary `#` comments (preserving stock WireGuard app compatibility).
+    fn parse_hopak_comment(
+        &mut self,
+        line: usize,
+        section: Option<Section>,
+        comment: &str,
+    ) -> Result<(), ConfigError> {
+        let trimmed = comment.trim();
+        let Some((name, value)) = trimmed.split_once('=') else {
+            return Ok(());
+        };
+        let (name, value) = (name.trim(), value.trim());
+        let key = if name.eq_ignore_ascii_case("Hopak-QuicSeed") {
+            Key::HopakQuicSeed
+        } else if name.eq_ignore_ascii_case("Hopak-GatewaySpki") {
+            Key::HopakGatewaySpki
+        } else {
+            return Ok(());
+        };
+        let expected_section = match key {
+            Key::HopakQuicSeed => Section::Interface,
+            Key::HopakGatewaySpki => Section::Peer,
+            _ => return Ok(()),
+        };
+        let section = section.ok_or(ConfigError::OutsideSection { line })?;
+        if section != expected_section {
+            return Err(ConfigError::UnknownKey {
+                line,
+                section,
+                name: Name(Some(key.name())),
+            });
+        }
+        self.set(line, key, value)
     }
 }
 
@@ -882,9 +952,15 @@ pub fn parse(text: &str) -> Result<SpokeConfig, ConfigError> {
     let mut section = None;
     for (index, raw) in text.lines().enumerate() {
         let line = index.saturating_add(1);
-        // wg-quick strips everything from `#`; base64 and addresses never contain one.
-        let content = raw.split_once('#').map_or(raw, |(before, _)| before).trim();
+        // wg-quick strips everything from `#`; base64 and addresses never contain one. Full-line
+        // `# Hopak-QuicSeed = ...` and `# Hopak-GatewaySpki = ...` directives carry PQC X.509 identity
+        // material for Hopak clients while remaining inert comments for the stock WireGuard app.
+        let (before_hash, comment) = raw.split_once('#').map_or((raw, None), |(b, c)| (b, Some(c)));
+        let content = before_hash.trim();
         if content.is_empty() {
+            if let Some(comment) = comment {
+                draft.parse_hopak_comment(line, section, comment)?;
+            }
             continue;
         }
         if let Some(header) = content.strip_prefix('[') {
@@ -1728,5 +1804,64 @@ PersistentKeepalive = 25
             b"[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n".to_vec();
         assert!(parse_and_zeroize(&mut err_buf).is_err());
         assert!(err_buf.iter().all(|&b| b == 0), "err buffer must be zeroized");
+    }
+
+    #[test]
+    fn hopak_pqc_comment_directives_parse_redact_and_reject_invalid() {
+        let seed_b64 = STANDARD.encode([0x44_u8; 32]);
+        let spki_b64 = STANDARD.encode([0x88_u8; 32]);
+        let text = format!(
+            "\
+[Interface]
+# ordinary comment ignored
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+# Hopak-QuicSeed = {seed_b64}
+Address = 100.80.7.20/32, fdf8:261a:56bb::14/128
+MTU = 1280
+
+[Peer]
+PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+# Hopak-GatewaySpki = {spki_b64}
+Endpoint = vps.example.net:51820
+AllowedIPs = 100.80.7.0/24, fdf8:261a:56bb::/64
+PersistentKeepalive = 25
+"
+        );
+        let cfg = parse(&text).expect("valid X.509 PQC spoke profile without PresharedKey");
+        assert!(cfg.preshared_key().is_none());
+        assert_eq!(cfg.quic_seed().expect("quic seed").expose(), &[0x44; 32]);
+        assert_eq!(cfg.gateway_spki(), Some(&[0x88; 32]));
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(&seed_b64), "Debug must redact quic_seed: {dbg}");
+
+        // Reject wrong section for Hopak-QuicSeed.
+        let wrong_section = format!(
+            "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 100.80.7.20/32\n[Peer]\n# Hopak-QuicSeed = {seed_b64}\nPublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nAllowedIPs = 100.80.7.0/24\n"
+        );
+        assert!(
+            matches!(
+                parse(&wrong_section),
+                Err(ConfigError::UnknownKey {
+                    section: Section::Peer,
+                    ..
+                })
+            ),
+            "{:?}",
+            parse(&wrong_section)
+        );
+
+        // Reject malformed base64 for Hopak-GatewaySpki.
+        let bad_spki = text.replace(&spki_b64, "not-valid-base64");
+        assert!(
+            matches!(
+                parse(&bad_spki),
+                Err(ConfigError::InvalidValue {
+                    key: Key::HopakGatewaySpki,
+                    ..
+                })
+            ),
+            "{:?}",
+            parse(&bad_spki)
+        );
     }
 }

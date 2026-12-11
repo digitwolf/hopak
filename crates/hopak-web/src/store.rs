@@ -13,16 +13,14 @@ use std::sync::{Mutex, OnceLock};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
-use base64::engine::general_purpose::{
-    STANDARD as B64_STD, STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL,
-};
+use base64::engine::general_purpose::{STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL};
+pub use hopak_admin::types::{AuditEntry, ClientCertRecord, WebUserRecord};
 use hopak_pki::{decode_pem_cert_chain_or_der, encode_pem as pki_encode_pem};
 use hopak_trust::seal::{
     self as hpkseal, NONCE_LEN as SEAL_NONCE_LEN, SALT_LEN as SEAL_SALT_LEN, SealPurpose, SealV2Context,
 };
 use hopak_trust::{Passphrase, SealParams};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
@@ -31,9 +29,9 @@ use crate::error::WebError;
 use crate::perms::PermissionSet;
 use crate::pki::{
     AdminCa, DEFAULT_CRL_VALIDITY_SECS, EnrolledCertArtifact, IosEnrollTokenPayload, IssuedClientCert,
-    MAX_CLIENT_CERT_DAYS, MIN_CLIENT_CERT_DAYS, ROTATION_CLIENT_CERT_DAYS, RevokedCertEntry,
-    SERVER_LIFETIME_SECS, SERVER_RENEW_BEFORE_EXPIRY_SECS, SERVER_ROTATION_SECS, ServerCertBundle,
-    SignedWebCrl, encode_enroll_token, encode_serial_hex, render_qr_svg, unix_now, verify_leaf_cert,
+    MAX_CLIENT_CERT_DAYS, MIN_CLIENT_CERT_DAYS, RevokedCertEntry, SERVER_LIFETIME_SECS,
+    SERVER_RENEW_BEFORE_EXPIRY_SECS, SERVER_ROTATION_SECS, ServerCertBundle, SignedWebCrl,
+    encode_enroll_token, encode_serial_hex, render_qr_svg, unix_now, verify_leaf_cert,
 };
 
 /// Filename of the separate `0600` Hub Admin CA private key stored outside `web.db`.
@@ -88,77 +86,6 @@ pub const MIN_PASSWORD_LEN: usize = 8;
 
 /// Maximum length for a web administration password (prevents CPU `DoS` in Argon2id).
 pub const MAX_PASSWORD_LEN: usize = 256;
-
-/// Public summary of a web login account (never includes password hashes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebUserRecord {
-    /// Login username.
-    pub username: String,
-    /// Granted permissions.
-    pub permissions: PermissionSet,
-    /// Whether login is disabled.
-    pub disabled: bool,
-    /// Creation timestamp (Unix seconds).
-    pub created_at: u64,
-    /// Last update timestamp (Unix seconds).
-    pub updated_at: u64,
-}
-
-/// Public summary of an issued iOS/client mTLS admin certificate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClientCertRecord {
-    /// Hub-assigned certificate identifier (`adm-...`).
-    pub cert_id: String,
-    /// Human-readable device label.
-    pub name: String,
-    /// Optional mesh spoke/device name.
-    pub spoke_name: Option<String>,
-    /// SHA-256 uppercase hex fingerprint of the leaf X.509 DER.
-    pub fingerprint: String,
-    /// Uppercase hexadecimal X.509 certificate serial number (used in RFC 5280 CRLs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert_serial_hex: Option<String>,
-    /// Granted permissions enforced on every mTLS request.
-    pub permissions: PermissionSet,
-    /// Issue timestamp (Unix seconds).
-    pub issued_at: u64,
-    /// Expiration timestamp (Unix seconds).
-    pub not_after: u64,
-    /// Revocation timestamp if revoked.
-    pub revoked_at: Option<u64>,
-    /// Last time this certificate authenticated an API request.
-    pub last_seen_at: Option<u64>,
-}
-
-impl ClientCertRecord {
-    /// Returns `true` when this active certificate has reached the 90-day soft rotation threshold.
-    pub const fn is_rotation_due(&self, now_unix: u64) -> bool {
-        self.revoked_at.is_none()
-            && now_unix <= self.not_after
-            && now_unix.saturating_sub(self.issued_at) >= (ROTATION_CLIENT_CERT_DAYS as u64) * 86_400
-    }
-}
-
-/// Durable audit entry describing an administrative action from web or iOS.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditEntry {
-    /// Monotonic row ID.
-    pub id: i64,
-    /// Unix timestamp in seconds.
-    pub ts: u64,
-    /// Actor label (`web:<user>` or `cert:<name> (<id>)`).
-    pub actor: String,
-    /// Auth kind (`web-session`, `mtls-cert`, `cli`).
-    pub auth_kind: String,
-    /// Operation name (e.g. `device.add`, `cert.revoke`, `auth.login`).
-    pub action: String,
-    /// Target identifier (device name, cert ID, etc.).
-    pub target: String,
-    /// Outcome (`ok`, `denied`, `error`).
-    pub outcome: String,
-    /// Short bounded detail message.
-    pub detail: String,
-}
 
 /// Thread-safe handle to the `hopak-web` SQLite store.
 ///
@@ -1333,15 +1260,11 @@ impl WebStore {
             invite_id: invite_id.clone(),
             secret: Zeroizing::new(secret_b64.as_str().to_owned()),
             name: trimmed_name.to_owned(),
-            spoke_name: spoke_opt.clone(),
-            permissions: permissions
-                .list()
-                .into_iter()
-                .map(|p| p.as_str().to_owned())
-                .collect(),
-            expires_at,
+            spoke_name: None,
+            permissions: Vec::new(),
+            expires_at: 0,
             ca_fingerprint: ca.fingerprint(),
-            ca_cert_der: B64_STD.encode(&ca.cert_der),
+            ca_cert_der: String::new(),
         };
         let enroll_token = encode_enroll_token(&payload)?;
         let qr_svg = Zeroizing::new(render_qr_svg(&enroll_token)?);

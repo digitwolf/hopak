@@ -268,8 +268,12 @@ async fn complete_inbound_handshake(
     let conn = match connecting.await {
         Ok(conn) => conn,
         Err(err) => {
-            tracing::debug!(error = %chain(&err), "inbound QUIC mTLS handshake failed");
             if is_tls_cert_rejection(&err) {
+                tracing::warn!(
+                    peer = %initial_expected_peer,
+                    error = %chain(&err),
+                    "inbound QUIC mTLS certificate rejected"
+                );
                 let src_addr = inner_pipe
                     .mux
                     .lock()
@@ -279,6 +283,8 @@ async fn complete_inbound_handshake(
                 if let Some(addr) = src_addr {
                     inner_pipe.emit_reject(addr, RejectReason::UnknownPeer);
                 }
+            } else {
+                tracing::debug!(error = %chain(&err), "inbound QUIC mTLS handshake failed");
             }
             return;
         }
@@ -389,6 +395,7 @@ pub(crate) fn spawn_egress_loop(pipe: SharedPipeline, source: EgressSource) -> J
                                         burst += 1;
                                     }
                                     Framing::VirtioNetV1 => {
+                                        let mut emitted = 0_usize;
                                         decode_virtio_frame_with_pool(raw, &mut slab_pool, &mut |pkt| {
                                             handle_egress_packet(
                                                 &pipe,
@@ -396,14 +403,18 @@ pub(crate) fn spawn_egress_loop(pipe: SharedPipeline, source: EgressSource) -> J
                                                 &mut route_cache,
                                                 pkt,
                                             );
+                                            emitted += 1;
                                         });
-                                        burst += 1;
+                                        // Count each segmented IP packet (minimum 1) so one 64 KiB GSO
+                                        // super-packet yields promptly to Quinn's send loop rather than
+                                        // overflowing `DATAGRAM_SEND_BUF_BYTES` with 32 super-packets.
+                                        burst += emitted.max(1);
                                     }
                                 }
                             }
                         }
                     }
-                    if burst == EGRESS_BATCH_LIMIT {
+                    if burst >= EGRESS_BATCH_LIMIT {
                         tokio::task::yield_now().await;
                     }
                 }
@@ -586,11 +597,19 @@ pub(crate) fn ensure_connecting(
                 install_connection(&task_pipe, peer_key, conn, true);
             }
             Err(err) => {
-                tracing::debug!(
-                    peer = %peer_key,
-                    error = %chain(&err),
-                    "outbound QUIC mTLS handshake did not complete"
-                );
+                if is_tls_cert_rejection(&err) {
+                    tracing::warn!(
+                        peer = %peer_key,
+                        error = %chain(&err),
+                        "outbound QUIC mTLS certificate rejected"
+                    );
+                } else {
+                    tracing::debug!(
+                        peer = %peer_key,
+                        error = %chain(&err),
+                        "outbound QUIC mTLS handshake did not complete"
+                    );
+                }
                 let mut g = task_pipe
                     .peers
                     .lock()

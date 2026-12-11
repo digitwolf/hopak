@@ -18,13 +18,14 @@ use std::time::Duration;
 use common::{AgentTask, CoordTask, Rig, system_runner};
 use hopak::args::{
     AuthorityAddArgs, AuthorityInitTpmArgs, AuthorityLsArgs, AuthorityMigratePqArgs, AuthorityPasswdArgs,
-    AuthorityPqAlgArg, AuthorityRecoverArgs, AuthoritySplitRecoveryArgs, SignArgs,
+    AuthorityPqAlgArg, AuthorityRecoverArgs, AuthoritySplitRecoveryArgs, DAY, Expiry, InitArgs, SignArgs,
+    SpokeAddArgs, SpokeRmArgs,
 };
 use hopak::authority::AdminDir;
 use hopak::runner::{Clock, Scripted};
 use hopak::signerd::{SignerClient, SignerdClientError, SignerdConfig, serve_until};
 use hopak::web_backend::HopakAdminBackend;
-use hopak::{authority_custody, authority_ops, roster};
+use hopak::{admin, authority_custody, authority_ops, roster};
 use hopak_proto::{JoinToken, Roster, SigAlg, TokenAuthority};
 use hopak_trust::seal::{self, SealPurpose, SealV2Context};
 use hopak_trust::{Passphrase, SealParams};
@@ -111,7 +112,7 @@ async fn authority_passwd_enforces_policy_reseals_v2_and_rotates_cleanly() {
     assert!(header.mesh_id.is_some());
 
     let old_pass = Passphrase::from_bytes(fs::read(&rig.passphrase).unwrap());
-    let _old_err = admin.open_signer(&old_pass, None).unwrap_err();
+    let _old_err = admin.open_signer(Some(&old_pass), None).unwrap_err();
 
     fs::write(&rig.passphrase, format!("{STRONG_PASS_1}\n")).unwrap();
     rig.spoke_add("phone-after-passwd", None).await.unwrap();
@@ -291,6 +292,7 @@ async fn shamir_recovery_and_tpm_working_key_custody_flow() {
         &AuthorityInitTpmArgs {
             out: None,
             force: false,
+            pin: true,
             mock_tpm_state: true,
             passphrase_file: Some(tpm_pin_file),
         },
@@ -441,4 +443,221 @@ fn web_admin_ca_seals_in_hpkseal_v2_and_rejects_cross_purpose_substitution() {
 
     let (ca_after, _) = store.load_pki_with_passphrase(Some(&ca_pass)).unwrap().unwrap();
     assert_eq!(ca_before.fingerprint(), ca_after.fingerprint());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_tpm_pcr_only_signs_without_passphrase_and_auto_unlocks_web_backend() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+
+    let mut console = Scripted::piped(Vec::new());
+    let mut runner = system_runner(&mut console);
+    let mut init_out = Vec::new();
+    admin::init(
+        &rig.paths,
+        &InitArgs {
+            name: "hub".to_owned(),
+            endpoint: "home.example.net".to_owned(),
+            software: false,
+            tpm_pin: false,
+            legacy_ed25519: false,
+            mock_tpm_state: true,
+            passphrase_file: None,
+        },
+        &mut runner,
+        &mut init_out,
+    )
+    .await
+    .unwrap();
+    let init_text = String::from_utf8(init_out).unwrap();
+    assert!(init_text.contains("HybridP256MlDsa87"), "{init_text}");
+    assert!(init_text.contains("PIN-less"), "{init_text}");
+
+    admin::spoke_add(
+        &rig.paths,
+        &SpokeAddArgs {
+            name: "tpm-phone".to_owned(),
+            pubkey: None,
+            expires: Expiry::After(30 * DAY),
+            lan_endpoint: None,
+            exit: false,
+            dns: Vec::new(),
+            gateway: None,
+            psk_commit: None,
+            sign: SignArgs {
+                force: false,
+                passphrase_file: None,
+            },
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rig.status().await["roster"]["serial"], 2);
+
+    let backend = HopakAdminBackend::new(rig.paths.clone(), Duration::from_secs(300))
+        .with_state_dir(rig.path().join("agent"));
+    let scope = VaultScope::Session("tpm-pcr-sess".to_owned());
+    let st = backend.authority_status(&scope).await.unwrap();
+    assert_eq!(st.custody_mode, "tpm_pcr_only");
+    assert_eq!(st.algorithm.as_deref(), Some("HybridP256MlDsa87"));
+    assert!(!st.requires_secret);
+
+    let added = backend
+        .device_add(
+            &scope,
+            DeviceAddRequest {
+                name: "tpm-web-phone".to_owned(),
+                days: Some(30),
+                lan_endpoint: None,
+                exit: false,
+                dns: Vec::new(),
+                gateway: None,
+                tags: Vec::new(),
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.roster_serial, 3);
+
+    agent.stop().await;
+    coord.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn init_software_pqc_hybrid_unlocks_and_mints_hpk2_join_tokens() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+
+    let pass_file = rig.path().join("sw-pqc.pass");
+    fs::write(&pass_file, format!("{STRONG_PASS_1}\n")).unwrap();
+    let mut console = Scripted::piped(Vec::new());
+    let mut runner = system_runner(&mut console);
+    let mut init_out = Vec::new();
+    admin::init(
+        &rig.paths,
+        &InitArgs {
+            name: "hub".to_owned(),
+            endpoint: "home.example.net".to_owned(),
+            software: true,
+            tpm_pin: false,
+            legacy_ed25519: false,
+            mock_tpm_state: false,
+            passphrase_file: Some(pass_file),
+        },
+        &mut runner,
+        &mut init_out,
+    )
+    .await
+    .unwrap();
+    let init_text = String::from_utf8(init_out).unwrap();
+    assert!(init_text.contains("HybridEd25519MlDsa87"), "{init_text}");
+
+    let backend = HopakAdminBackend::new(rig.paths.clone(), Duration::from_secs(300))
+        .with_state_dir(rig.path().join("agent"));
+    let scope = VaultScope::Session("sw-pqc-sess".to_owned());
+    let locked_st = backend.authority_status(&scope).await.unwrap();
+    assert_eq!(locked_st.custody_mode, "software_v2");
+    assert_eq!(locked_st.algorithm.as_deref(), Some("HybridEd25519MlDsa87"));
+    assert!(locked_st.requires_secret);
+
+    let unlocked_st = backend
+        .authority_unlock(&scope, Passphrase::from_bytes(STRONG_PASS_1.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    assert!(unlocked_st.unlocked);
+    assert_eq!(unlocked_st.algorithm.as_deref(), Some("HybridEd25519MlDsa87"));
+
+    backend
+        .node_set(
+            &scope,
+            NodeSetRequest {
+                name: "hub".to_owned(),
+                add_roles: Vec::new(),
+                rm_roles: Vec::new(),
+                add_tags: Vec::new(),
+                rm_tags: Vec::new(),
+                static_endpoints: Some(vec!["192.0.2.1:51821".to_owned()]),
+                spoke_endpoint: None,
+                allow_exits: None,
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+    let inv = backend
+        .invite_create(
+            &scope,
+            InviteCreateRequest {
+                name: "sw-pq-peer".to_owned(),
+                tags: Vec::new(),
+                roles: Vec::new(),
+                expires: Some("15m".to_owned()),
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(inv.token.starts_with("hpk2."), "{}", inv.token.as_str());
+    let parsed: JoinToken = inv.token.parse().unwrap();
+    assert!(matches!(parsed.authority(), TokenAuthority::Commit(_)));
+
+    agent.stop().await;
+    coord.stop().await;
+}
+
+/// After `migrate-pq --retire-old`, removing `authority.pub` (as `backup restore` does) causes subsequent
+/// commands to anchor on the new PQ authority key while the local agent's `roster_path` still starts with
+/// the pre-rotation Ed25519 bridge roster. `device rm` must still verify and succeed.
+#[tokio::test(flavor = "current_thread")]
+async fn device_rm_succeeds_after_migrate_pq_when_authority_pub_is_removed() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    rig.spoke_add("kisa-ios", None).await.unwrap();
+
+    let pq_pass_file = rig.path().join("pq.pass");
+    fs::write(&pq_pass_file, format!("{STRONG_PASS_1}\n")).unwrap();
+    let mut console = Scripted::piped(Vec::new());
+    let mut runner = system_runner(&mut console);
+    migrate_to_hybrid_pq(&rig, &pq_pass_file, &mut runner).await;
+    fs::write(&rig.passphrase, format!("{STRONG_PASS_1}\n")).unwrap();
+
+    // Simulate `backup restore`, which omits `authority.pub` per DESIGN.md section 15.2.
+    let admin_dir = AdminDir::new(&rig.paths.admin_dir);
+    fs::remove_file(admin_dir.public_key_path()).unwrap();
+
+    let rm_args = SpokeRmArgs {
+        name: "kisa-ios".into(),
+        prune_policy: false,
+        sign: rig.sign(),
+    };
+    let mut out = Vec::new();
+    admin::spoke_rm(&rig.paths, &rm_args, &mut out).await.unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("removed: device \"kisa-ios\""), "{text}");
+    assert_eq!(rig.status().await["spokes"].as_array().unwrap().len(), 0);
+    assert!(admin_dir.public_key().unwrap().is_some());
+
+    // Subsequent read-only `authority ls` using the newly kept PQ `authority.pub` also succeeds.
+    let mut ls_out = Vec::new();
+    authority_ops::ls(
+        &rig.paths,
+        &AuthorityLsArgs {
+            json: true,
+            passphrase_file: None,
+        },
+        &mut ls_out,
+    )
+    .await
+    .unwrap();
+    let ls_doc: Value = serde_json::from_slice(&ls_out).unwrap();
+    assert_eq!(ls_doc["roster_serial"], 5);
+
+    agent.stop().await;
+    coord.stop().await;
 }

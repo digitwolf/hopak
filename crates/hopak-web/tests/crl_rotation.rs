@@ -53,6 +53,7 @@ impl AdminBackend for NoopBackend {
             remaining_secs: 0,
             idle_timeout_secs: 900,
             key_fingerprint: None,
+            ..AuthorityStatus::default()
         })
     }
     async fn authority_unlock(

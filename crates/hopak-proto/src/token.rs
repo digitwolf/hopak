@@ -27,7 +27,7 @@ use crate::check::lapsed;
 use crate::codes::CandidateClass;
 use crate::endpoint::{self, Endpoint, MAX_ENDPOINTS};
 use crate::error::{SyntaxError, TokenError, TokenField, TokenRule, ValueError};
-use crate::ids::{AuthorityKeyCommit, KeyId, MeshId, NodeId, RosterHash, Serial, WallTime};
+use crate::ids::{AuthorityKeyCommit, KeyId, MeshId, NodeId, QuicSpkiCommit, RosterHash, Serial, WallTime};
 use crate::keys::{SigPublicKey, WgPublicKey};
 use crate::text::{Base64Error, base64url_len, decode_base64url, encode_base64url};
 use crate::wire;
@@ -160,6 +160,7 @@ pub struct Introducer {
     node_id: NodeId,
     wg_key: WgPublicKey,
     endpoints: Vec<IntroducerEndpoint>,
+    quic_spki_commit: Option<QuicSpkiCommit>,
 }
 
 impl Introducer {
@@ -180,6 +181,12 @@ impl Introducer {
     #[inline]
     pub fn endpoints(&self) -> &[IntroducerEndpoint] {
         &self.endpoints
+    }
+
+    /// Optional 32-byte commitment to the introducer's QUIC TLS SPKI from its verified `NodeRecord`.
+    #[inline]
+    pub const fn quic_spki_commit(&self) -> Option<QuicSpkiCommit> {
+        self.quic_spki_commit
     }
 }
 
@@ -538,10 +545,19 @@ fn introducer(wire: Option<&wire::token::Introducer>, dial_out: bool) -> Result<
         .iter()
         .map(introducer_endpoint)
         .collect::<Result<_, _>>()?;
+    let quic_spki_commit = if wire.quic_spki_commit.is_empty() {
+        None
+    } else {
+        Some(convert(
+            TokenField::IntroducerQuicSpkiCommit,
+            wire.quic_spki_commit.as_slice(),
+        )?)
+    };
     Ok(Introducer {
         node_id,
         wg_key,
         endpoints,
+        quic_spki_commit,
     })
 }
 

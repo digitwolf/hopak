@@ -288,6 +288,7 @@ jobs:
           install -m 0644 bin/hopak/systemd/hopak-update.timer         "${STAGE}/${BUNDLE}/systemd/"
           install -m 0644 bin/hopak/systemd/hopak-edge-feeds.service   "${STAGE}/${BUNDLE}/systemd/"
           install -m 0644 bin/hopak/systemd/hopak-edge-feeds.timer     "${STAGE}/${BUNDLE}/systemd/"
+          install -m 0644 bin/hopak/systemd/hopak-signerd.service      "${STAGE}/${BUNDLE}/systemd/"
 
           tar -C "${STAGE}" -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
 
@@ -326,6 +327,7 @@ jobs:
           install -m 0644 bin/hopak/systemd/hopak-update.timer         "${PKG_ROOT}/usr/lib/systemd/system/hopak-update.timer"
           install -m 0644 bin/hopak/systemd/hopak-edge-feeds.service   "${PKG_ROOT}/usr/lib/systemd/system/hopak-edge-feeds.service"
           install -m 0644 bin/hopak/systemd/hopak-edge-feeds.timer     "${PKG_ROOT}/usr/lib/systemd/system/hopak-edge-feeds.timer"
+          install -m 0644 bin/hopak/systemd/hopak-signerd.service      "${PKG_ROOT}/usr/lib/systemd/system/hopak-signerd.service"
 
           cat > "${PKG_ROOT}/etc/apt/apt.conf.d/52-hopak-unattended-upgrades" <<'EOF'
           // Allow Ubuntu unattended-upgrades to automatically update Hopak from the official signed APT repository.
@@ -380,7 +382,7 @@ jobs:
               systemctl enable hopakd.service hopak-coord.service >/dev/null 2>&1 || true
               if [ -d /run/systemd/system ]; then
                 systemctl daemon-reload || true
-                systemctl try-restart hopakd.service hopak-coord.service || true
+                systemctl try-restart hopakd.service hopak-coord.service hopak-web.service hopak-signerd.service || true
               fi
             fi
           fi
@@ -393,9 +395,9 @@ jobs:
           set -e
           if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1; then
             if [ -d /run/systemd/system ]; then
-              systemctl stop hopak-edge-feeds.timer hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
+              systemctl stop hopak-edge-feeds.timer hopak-update.timer hopak-signerd.service hopak-coord.service hopakd.service >/dev/null 2>&1 || true
             fi
-            systemctl disable hopak-edge-feeds.timer hopak-update.timer hopak-coord.service hopakd.service >/dev/null 2>&1 || true
+            systemctl disable hopak-edge-feeds.timer hopak-update.timer hopak-signerd.service hopak-coord.service hopakd.service >/dev/null 2>&1 || true
           fi
           exit 0
           EOF

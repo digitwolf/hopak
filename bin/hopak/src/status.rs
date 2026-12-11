@@ -889,7 +889,9 @@ pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
         };
         let gateway = spoke["gateway"].as_u64();
         let here = if gateway.is_some() && gateway == me {
-            let missing = if spoke["psk_held"] == Value::Bool(true) {
+            let x509_installed =
+                spoke["quic_spki_pinned"] == Value::Bool(true) && spoke["installed"] == Value::Bool(true);
+            let missing = if spoke["psk_held"] == Value::Bool(true) || x509_installed {
                 String::new()
             } else {
                 format!(
@@ -897,17 +899,25 @@ pub fn spokes(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
                      device rm {name} on the computer with the authority key, and add it again)"
                 )
             };
-            format!(
-                "preshared key held: {}, on this hub: {}{missing}",
-                yes_no(&spoke["psk_held"]),
-                yes_no(&spoke["installed"])
-            )
+            if x509_installed && spoke["psk_held"] != Value::Bool(true) {
+                "authenticated by X.509 certificate, on this hub: yes".to_owned()
+            } else {
+                format!(
+                    "preshared key held: {}, on this hub: {}{missing}",
+                    yes_no(&spoke["psk_held"]),
+                    yes_no(&spoke["installed"])
+                )
+            }
         } else {
             let through = spoke["gateway_name"].as_str().map_or_else(
                 || format!("node {}", text(&spoke["gateway"])),
                 |name| printable(name).into_owned(),
             );
-            format!("connects through {through}, which holds its preshared key")
+            if spoke["quic_spki_pinned"] == Value::Bool(true) {
+                format!("connects through {through} (X.509 certificate)")
+            } else {
+                format!("connects through {through}, which holds its preshared key")
+            }
         };
         writeln!(
             out,

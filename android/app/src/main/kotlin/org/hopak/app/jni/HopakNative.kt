@@ -55,6 +55,13 @@ object HopakNative {
     external fun memberStop(handle: Long): Int
     external fun memberDestroy(handle: Long)
 
+    // Common `hopak-admin` C ABI (`crates/hopak-admin` via `hopak-ffi`)
+    external fun adminCatalogJson(permsCsv: String?): String?
+    external fun adminParseSnapshotJson(statusJson: String): String?
+    external fun adminBuildGraphJson(statusJson: String, permsCsv: String?): String?
+    external fun adminBuildRequestJson(opJson: String): String?
+    external fun adminMatchFingerprint(input: String, expected: String): Int
+
     fun describeSpokeCode(code: Int): String = when (code) {
         0 -> "OK"
         -1 -> "Required native argument was null"

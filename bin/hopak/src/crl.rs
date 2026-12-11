@@ -16,9 +16,9 @@ use hopakd::LocalClient;
 use hopakd::text::{hex, parse_hex};
 use prost::Message as _;
 
-use crate::admin::{PROMPT, fetch};
+use crate::admin::fetch;
 use crate::args::{CrlCommand, CrlExportArgs, CrlRevokeArgs, DAY, Paths};
-use crate::authority::{AdminDir, PassphraseSource};
+use crate::authority::{AdminDir, CustodyMode, PassphraseSource};
 use crate::coord::CoordClient;
 use crate::roster::Base;
 use crate::runner::Runner;
@@ -170,6 +170,30 @@ fn collect_revoke_targets(
     Ok(targets)
 }
 
+fn verify_base_with_repair(
+    dir: &AdminDir,
+    mesh: hopak_proto::MeshId,
+    signer_pub: &hopak_proto::SigPublicKey,
+    update: wire::Update,
+) -> anyhow::Result<Base> {
+    let anchor = dir
+        .public_key()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| signer_pub.clone());
+    match Base::verify(mesh, anchor.clone(), update.clone()) {
+        Ok(base) => Ok(base),
+        Err(anchor_err) if anchor != *signer_pub => match Base::verify(mesh, signer_pub.clone(), update) {
+            Ok(base) => {
+                dir.keep_public_key(signer_pub)?;
+                Ok(base)
+            }
+            Err(_) => Err(anchor_err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
 async fn revoke(
     paths: &Paths,
     args: &CrlRevokeArgs,
@@ -185,16 +209,19 @@ async fn revoke(
         bail!("the local agent belongs to no mesh yet");
     };
     let dir = AdminDir::new(&paths.admin_dir);
-    let passphrase = PassphraseSource::from_option(args.passphrase_file.clone()).read(PROMPT, false)?;
+    let custody = dir.custody_info();
+    let passphrase = if custody.mode == CustodyMode::TpmPcrOnly {
+        None
+    } else {
+        Some(
+            PassphraseSource::from_option(args.passphrase_file.clone())
+                .read(custody.mode.unlock_prompt(), false)?,
+        )
+    };
     let mut local_signer = dir
-        .open_signer(&passphrase, Some(mesh))
+        .open_signer(passphrase.as_ref(), Some(mesh))
         .context("opening the sealed authority key")?;
-    let anchor = dir
-        .public_key()
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| local_signer.public_key().clone());
-    let base = Base::verify(mesh, anchor, update)?;
+    let base = verify_base_with_repair(&dir, mesh, local_signer.public_key(), update)?;
     let now = runner.clock.now();
     let new_targets = collect_revoke_targets(args, &base)?;
 

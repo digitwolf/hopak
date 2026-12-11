@@ -111,6 +111,7 @@ pub(crate) fn record() -> NodeRecord {
         next_wg_pub: Vec::new(),
         key_issued_at: T0,
         quic_spki_commit: Vec::new(),
+        gw_quic_spki_commit: Vec::new(),
     };
     NodeRecord::from_payload(encode_payload(&message).expect("a small record")).expect("a valid record")
 }

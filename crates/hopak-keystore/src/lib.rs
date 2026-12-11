@@ -27,8 +27,21 @@ pub use error::{BoxError, KeystoreError};
 pub use shamir::{RecoveryShare, combine_shares, required_split_entropy_len, split_secret};
 pub use signer::{AuthoritySigner, SoftwareAuthoritySigner};
 pub use tpm::{
-    DEFAULT_PCR_SLOTS, MockTpmBackend, ProvisionedTpmObjects, TpmAuthorityBundle, TpmBackend,
+    DEFAULT_PCR_SLOTS, MockTpmBackend, ProvisionedTpmObjects, TpmAuthMode, TpmAuthorityBundle, TpmBackend,
     TpmHybridAuthoritySigner, TpmProvisionEntropy,
 };
 #[cfg(target_os = "linux")]
 pub use tpm_tss::TssTpmBackend;
+
+/// Returns `true` when a hardware TPM 2.0 resource manager (`/dev/tpmrm0` or `TPM2TOOLS_TCTI`) is
+/// accessible on this host.
+pub fn tpm_hardware_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        TssTpmBackend::is_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}

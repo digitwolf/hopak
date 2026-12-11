@@ -78,6 +78,7 @@ fn token(pinned: &wire::Roster, signer: u8, stated_serial: u64) -> JoinToken {
                 class: 2,
                 endpoint: "home.example.net:51821".into(),
             }],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: u32::from(HUB),

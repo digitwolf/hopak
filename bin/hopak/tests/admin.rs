@@ -380,6 +380,10 @@ async fn a_wrong_passphrase_or_a_conflicting_last_signed_signs_nothing() {
     let args = InitArgs {
         name: "hub".into(),
         endpoint: "home.example.net".into(),
+        software: true,
+        tpm_pin: false,
+        legacy_ed25519: true,
+        mock_tpm_state: false,
         passphrase_file: Some(rig.passphrase.clone()),
     };
     let err = common::init(&rig.paths, &args, &mut Vec::new())
@@ -478,6 +482,10 @@ async fn an_init_whose_arguments_break_roster_1_leaves_the_agent_without_a_mesh(
         let args = InitArgs {
             name: name.into(),
             endpoint: endpoint.into(),
+            software: true,
+            tpm_pin: false,
+            legacy_ed25519: true,
+            mock_tpm_state: false,
             passphrase_file: Some(rig.passphrase.clone()),
         };
         let err = common::init(&rig.paths, &args, &mut Vec::new())
@@ -1056,6 +1064,7 @@ async fn node_set_changes_the_spoke_endpoint_of_a_gateway_member_alone() {
             tags: &[],
             roles: Roles::NONE,
             not_after: hopakd::wall_now().checked_add_secs(900).unwrap(),
+            quic_spki_commit: None,
         };
         hopak::roster::add_invite(message, &invite);
         message.tombstones.push(9);
@@ -1697,4 +1706,112 @@ async fn a_local_agent_whose_status_shows_no_exit_takes_no_grant() {
     stop.send_replace(true);
     accept.await.unwrap();
     older.await.unwrap();
+}
+
+/// A stale, mismatched, or malformed `authority.pub` must not stop a signing command that runs
+/// `preflight_base` (`device rm`, `device exit`, etc.): it defers to `Session::open`, which unseals
+/// `authority.key`, verifies the agent's roster, and repairs `authority.pub` (DESIGN.md section 3.1,
+/// decision-log row 121).
+#[tokio::test(flavor = "current_thread")]
+async fn device_rm_and_exit_repair_stale_or_malformed_authority_pub() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    let kept_path = rig.paths.admin_dir.join("authority.pub");
+    let real_pub = fs::read(&kept_path).unwrap();
+
+    rig.spoke_add("phone", None).await.unwrap();
+    rig.spoke_add("tablet", None).await.unwrap();
+
+    // 1. Wrong authority key in `authority.pub`: `device rm` must unseal, remove `phone`, and repair it.
+    let stranger = hopak_trust::AuthoritySecretKey::from_bytes(&[0x5A; 32]).public_key();
+    fs::write(&kept_path, stranger.to_wire()).unwrap();
+    let rm_phone = SpokeRmArgs {
+        name: "phone".into(),
+        prune_policy: false,
+        sign: rig.sign(),
+    };
+    let mut out = Vec::new();
+    admin::spoke_rm(&rig.paths, &rm_phone, &mut out).await.unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("removed: device \"phone\""), "{text}");
+    assert_eq!(fs::read(&kept_path).unwrap(), real_pub);
+
+    // 2. Malformed bytes in `authority.pub`: `device rm` must still unseal, remove `tablet`, and repair it.
+    fs::write(&kept_path, b"not-a-public-key").unwrap();
+    let rm_tablet = SpokeRmArgs {
+        name: "tablet".into(),
+        prune_policy: false,
+        sign: rig.sign(),
+    };
+    let mut out = Vec::new();
+    admin::spoke_rm(&rig.paths, &rm_tablet, &mut out).await.unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("removed: device \"tablet\""), "{text}");
+    assert_eq!(fs::read(&kept_path).unwrap(), real_pub);
+    assert_eq!(rig.status().await["spokes"].as_array().unwrap().len(), 0);
+
+    // 3. Wrong authority key in `authority.pub` with `exit_preflight`: `device add --exit` repairs it too.
+    fs::write(&kept_path, stranger.to_wire()).unwrap();
+    let add_exit = hopak::args::SpokeAddArgs {
+        name: "kisa-ios".into(),
+        pubkey: None,
+        expires: Expiry::Never,
+        lan_endpoint: None,
+        exit: true,
+        dns: vec![RESOLVER],
+        gateway: None,
+        psk_commit: None,
+        sign: rig.sign(),
+    };
+    admin::spoke_add(&rig.paths, &add_exit, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&kept_path).unwrap(), real_pub);
+
+    agent.stop().await;
+    coord.stop().await;
+}
+
+/// `hopak admin device add` emits `# Hopak-QuicSeed` and `# Hopak-GatewaySpki` in the printed spoke
+/// profile and stores the spoke's `quic_spki_commit` in the signed roster so iOS and Android spokes
+/// satisfy strict fail-closed `CRYPTO-02` SPKI pinning out of the box.
+#[cfg(feature = "backend-quinn")]
+#[tokio::test(flavor = "current_thread")]
+async fn device_add_emits_quic_seed_and_spki_commits() {
+    let rig = Rig::new();
+    let coord = CoordTask::start(rig.path()).await;
+    let agent = AgentTask::start(rig.path()).await;
+    rig.init().await;
+    let authority = authority(&rig);
+
+    let out = rig.spoke_add("phone-pqc", None).await.unwrap();
+    assert!(
+        out.contains("# Hopak-QuicSeed = "),
+        "CLI spoke config must embed # Hopak-QuicSeed:\n{out}"
+    );
+    assert!(
+        out.contains("# Hopak-GatewaySpki = "),
+        "CLI spoke config must embed # Hopak-GatewaySpki:\n{out}"
+    );
+    assert!(
+        out.contains("PresharedKey = "),
+        "local CLI spoke keeps WireGuard PSK fallback:\n{out}"
+    );
+
+    let roster = held_roster(&rig, &authority).await;
+    let spoke = roster
+        .spokes
+        .iter()
+        .find(|s| s.name == "phone-pqc")
+        .expect("spoke in roster");
+    assert_eq!(
+        spoke.quic_spki_commit.len(),
+        32,
+        "roster spoke must carry 32-byte ML-DSA SPKI commitment"
+    );
+
+    agent.stop().await;
+    coord.stop().await;
 }

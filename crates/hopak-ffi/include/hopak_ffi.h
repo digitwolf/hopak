@@ -110,8 +110,17 @@ int32_t hpk_member_stop(HpkMember *member);
  * keys on drop. Passing NULL is a safe no-op. Must be called at most once per handle. */
 void hpk_member_destroy(HpkMember *member);
 
-/* Frees a string returned by `hpk_member_status_json` or `hpk_member_join_token_summary`.
- * Passing NULL is a safe no-op. Must be called at most once per returned string. */
+/* Common hopak-admin C ABI entry points (shared across mobile clients).
+ * All returned strings must be freed exactly once with `hpk_member_free_string`. */
+char *hpk_member_admin_catalog_json(const char *perms_csv);
+char *hpk_member_admin_parse_snapshot_json(const char *status_json);
+char *hpk_member_admin_build_graph_json(const char *status_json, const char *perms_csv);
+char *hpk_member_admin_build_request_json(const char *op_json);
+int32_t hpk_member_admin_match_fingerprint(const char *input, const char *expected);
+
+/* Frees a string returned by `hpk_member_status_json`, `hpk_member_join_token_summary`, or any
+ * `hpk_member_admin_*_json` function. Passing NULL is a safe no-op. Must be called at most once
+ * per returned string. */
 void hpk_member_free_string(char *ptr);
 
 #ifdef __cplusplus

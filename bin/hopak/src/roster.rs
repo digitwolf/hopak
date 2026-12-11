@@ -9,10 +9,10 @@
 use anyhow::{Context, bail};
 use hopak_proto::signed::{MAX_ROSTER_LEN, decode_payload, encode_payload};
 use hopak_proto::{
-    AddressPlan, Endpoint, Mesh4, MeshId, NodeId, PskCommit, Roles, Roster, SigPublicKey, WallTime,
-    WgPublicKey, wire,
+    AddressPlan, Endpoint, Mesh4, MeshId, NodeId, PskCommit, QuicSpkiCommit, Roles, Roster, SigPublicKey,
+    WallTime, WgPublicKey, wire,
 };
-use hopak_trust::{Anchor, Batch, TrustState};
+use hopak_trust::{Anchor, Batch, RosterRejection, TrustState};
 
 use crate::args::{AuthoritySelector, Expiry};
 
@@ -105,10 +105,24 @@ impl Base {
                 crls: update.crls,
             },
         );
+        let Some(first_ok) = report.rosters.iter().position(Result::is_ok) else {
+            bail!("the local agent holds no roster signed by this authority key");
+        };
         let Some(roster) = state.roster().map(|roster| roster.object().clone()) else {
             bail!("the local agent holds no roster signed by this authority key");
         };
-        if report.rosters.iter().any(Result::is_err) {
+        // After an authority rotation (such as `migrate-pq`), the agent's roster path can start with
+        // historical bridge rosters signed by a prior authority before `authority` signed its first roster.
+        // Those pre-anchor entries fail with `UnknownSigner` and never enter `state`; any other refusal
+        // before the first verified roster, or any refusal at or after it, still fails verification.
+        let unexpected_err = report.rosters.iter().enumerate().any(|(index, outcome)| {
+            if index < first_ok {
+                !matches!(outcome, Err(RosterRejection::UnknownSigner { .. }))
+            } else {
+                outcome.is_err()
+            }
+        });
+        if unexpected_err {
             bail!("a roster the local agent holds does not verify under this authority key");
         }
         if let Some(alarm) = state.equivocation() {
@@ -251,6 +265,8 @@ pub struct NewInvite<'a> {
     pub roles: Roles,
     /// When the invite lapses.
     pub not_after: WallTime,
+    /// Optional 32-byte commitment to the invite's derived bootstrap QUIC TLS SPKI (DESIGN.md section 10.4).
+    pub quic_spki_commit: Option<QuicSpkiCommit>,
 }
 
 /// Adds an invite to the message (section 3.4, step 1).
@@ -264,6 +280,9 @@ pub fn add_invite(message: &mut wire::Roster, invite: &NewInvite<'_>) {
         roles: invite.roles.bits(),
         not_after: invite.not_after.as_secs(),
         dial_endpoint: String::new(),
+        quic_spki_commit: invite
+            .quic_spki_commit
+            .map_or_else(Vec::new, |commit| commit.as_bytes().to_vec()),
     });
 }
 
@@ -669,6 +688,70 @@ mod tests {
     }
 
     #[test]
+    fn a_rotated_authority_verifies_past_pre_rotation_bridge_rosters() {
+        let old = authority();
+        let new = AuthoritySecretKey::from_bytes(&[0xA9; 32]);
+        let stranger = AuthoritySecretKey::from_bytes(&[0x01; 32]);
+
+        // Serial 1: signed by `old`, adding `new` at rank 0 (as `migrate-pq` does).
+        let mut msg1 = base(first(&[])).unwrap().message().unwrap();
+        msg1.authorities = vec![new.public_key().to_wire(), old.public_key().to_wire()];
+        let r1 = Roster::from_payload(encode_payload(&msg1).unwrap()).unwrap();
+        let s1 = old.sign(&r1).into_wire();
+
+        // Serial 2: signed by `new`, retiring `old`.
+        let mut msg2 = msg1;
+        msg2.serial = 2;
+        msg2.authorities = vec![new.public_key().to_wire()];
+        let r2 = Roster::from_payload(encode_payload(&msg2).unwrap()).unwrap();
+        let s2 = new.sign(&r2).into_wire();
+
+        // Serial 3: normal update signed by `new`.
+        let mut msg3 = msg2;
+        msg3.serial = 3;
+        let r3 = Roster::from_payload(encode_payload(&msg3).unwrap()).unwrap();
+        let s3 = new.sign(&r3).into_wire();
+
+        let verified = Base::verify(
+            mesh(),
+            new.public_key(),
+            wire::Update {
+                roster_path: vec![s1.clone(), s2.clone(), s3],
+                ..wire::Update::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(verified.roster().serial().get(), 3);
+
+        // A tampered signature claiming `new`'s key id before `s2` is still rejected.
+        let mut forged_before = s2.clone();
+        forged_before.sig[0] ^= 0xFF;
+        let err = Base::verify(
+            mesh(),
+            new.public_key(),
+            wire::Update {
+                roster_path: vec![forged_before, s2.clone()],
+                ..wire::Update::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not verify"), "{err:#}");
+
+        // An unauthorized roster after `new` took over is still rejected.
+        let s3_stranger = stranger.sign(&r3).into_wire();
+        let err = Base::verify(
+            mesh(),
+            new.public_key(),
+            wire::Update {
+                roster_path: vec![s1, s2, s3_stranger],
+                ..wire::Update::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not verify"), "{err:#}");
+    }
+
+    #[test]
     fn the_successor_has_the_next_serial_and_node_ids_are_never_reused() {
         let plain = base(first(&[])).unwrap();
         let mut message = plain.message().unwrap();
@@ -715,6 +798,7 @@ mod tests {
             tags: &[],
             roles: Roles::NONE,
             not_after: WallTime::from(T0 + 900),
+            quic_spki_commit: None,
         };
         add_invite(&mut message, &invite);
         let invited = successor(plain.roster(), message.clone(), WallTime::from(T0 + 1)).unwrap();

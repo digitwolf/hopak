@@ -37,7 +37,7 @@ use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use zeroize::Zeroizing;
 
-use crate::authority::{AdminDir, LocalAuthoritySigner};
+use crate::authority::{AdminDir, CustodyInfo, CustodyMode, LocalAuthoritySigner};
 
 /// Default `AF_UNIX` socket path for `hopak-signerd`.
 pub const DEFAULT_SIGNER_SOCKET: &str = "/run/hopak-signer/signer.sock";
@@ -237,6 +237,9 @@ enum WireReply {
         idle_timeout_secs: u64,
         key_fingerprint: Option<String>,
         public_key_hex: Option<String>,
+        custody_mode: String,
+        algorithm: Option<String>,
+        requires_secret: bool,
     },
     Signed {
         signed_wire_hex: String,
@@ -256,6 +259,9 @@ impl WireReply {
                 idle_timeout_secs,
                 key_fingerprint,
                 public_key_hex,
+                custody_mode,
+                algorithm,
+                requires_secret,
             } => json!({
                 "result": "status",
                 "unlocked": unlocked,
@@ -263,6 +269,9 @@ impl WireReply {
                 "idle_timeout_secs": idle_timeout_secs,
                 "key_fingerprint": key_fingerprint,
                 "public_key_hex": public_key_hex,
+                "custody_mode": custody_mode,
+                "algorithm": algorithm,
+                "requires_secret": requires_secret,
             }),
             Self::Signed { signed_wire_hex } => json!({
                 "result": "signed",
@@ -294,6 +303,16 @@ impl WireReply {
                     .get("public_key_hex")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                custody_mode: val
+                    .get("custody_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("software_v2")
+                    .to_owned(),
+                algorithm: val.get("algorithm").and_then(Value::as_str).map(str::to_owned),
+                requires_secret: val
+                    .get("requires_secret")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
             }),
             "signed" => {
                 let hex_str = val
@@ -567,23 +586,42 @@ async fn process_request(state: &mut DaemonState, req: WireRequest) -> WireReply
     }
 }
 
-async fn read_public_key_meta(state: &DaemonState) -> Option<SigPublicKey> {
-    if let Some(ref signer) = state.signer {
-        return Some(signer.public_key().clone());
-    }
+async fn read_custody_and_pub(state: &DaemonState) -> (CustodyInfo, Option<SigPublicKey>) {
+    let unlocked_pub = state.signer.as_ref().map(|s| s.public_key().clone());
     let admin_dir = state.admin_dir.clone();
-    tokio::task::spawn_blocking(move || admin_dir.public_key().ok().flatten())
-        .await
-        .ok()
-        .flatten()
+    let (custody, disk_pub) = tokio::task::spawn_blocking(move || {
+        let custody = admin_dir.custody_info();
+        let disk_pub = admin_dir.public_key().ok().flatten();
+        (custody, disk_pub)
+    })
+    .await
+    .unwrap_or((
+        CustodyInfo {
+            mode: CustodyMode::None,
+            algorithm: None,
+        },
+        None,
+    ));
+    let pub_key = unlocked_pub.or(disk_pub);
+    let alg = pub_key.as_ref().map(SigPublicKey::alg).or(custody.algorithm);
+    (
+        CustodyInfo {
+            mode: custody.mode,
+            algorithm: alg,
+        },
+        pub_key,
+    )
 }
 
 async fn build_status_reply(state: &mut DaemonState, scope: &str) -> WireReply {
     let now = Instant::now();
     state.prune_expired(now);
-    let pub_key = read_public_key_meta(state).await;
+    let (custody, pub_key) = read_custody_and_pub(state).await;
     let key_fingerprint = pub_key.as_ref().map(|k| k.key_id().to_string());
     let public_key_hex = pub_key.as_ref().map(|k| hex(&k.to_wire()));
+    let custody_mode = custody.mode.as_str().to_owned();
+    let algorithm = custody.algorithm_name();
+    let requires_secret = custody.requires_secret();
     if let Some(last_used) = state.leases.get(scope)
         && state.signer.is_some()
     {
@@ -595,6 +633,9 @@ async fn build_status_reply(state: &mut DaemonState, scope: &str) -> WireReply {
             idle_timeout_secs: state.idle_timeout.as_secs(),
             key_fingerprint,
             public_key_hex,
+            custody_mode,
+            algorithm,
+            requires_secret,
         };
     }
     WireReply::Status {
@@ -603,6 +644,9 @@ async fn build_status_reply(state: &mut DaemonState, scope: &str) -> WireReply {
         idle_timeout_secs: state.idle_timeout.as_secs(),
         key_fingerprint,
         public_key_hex,
+        custody_mode,
+        algorithm,
+        requires_secret,
     }
 }
 
@@ -642,12 +686,12 @@ async fn handle_unlock(
         }
         None => None,
     };
-    let passphrase = Passphrase::from_bytes(raw_pass.to_vec());
+    let passphrase = (!raw_pass.is_empty()).then(|| Passphrase::from_bytes(raw_pass.to_vec()));
     let admin_dir = state.admin_dir.clone();
     // Always run `open_signer` even if another scope already unlocked the daemon so no principal can
-    // piggyback on an existing unlock without proving knowledge of the passphrase/PIN.
+    // piggyback on an existing unlock without proving knowledge of the passphrase/PIN (or PCR match).
     let unsealed = tokio::task::spawn_blocking(move || {
-        let signer = admin_dir.open_signer(&passphrase, expected_mesh)?;
+        let signer = admin_dir.open_signer(passphrase.as_ref(), expected_mesh)?;
         if admin_dir.public_key().ok().flatten().is_none() {
             let _kept = admin_dir.keep_public_key(signer.public_key());
         }
@@ -676,12 +720,46 @@ fn is_remote_scope(scope: &str) -> bool {
     scope.starts_with("web:") || scope.starts_with("mcp:")
 }
 
-async fn handle_sign_roster(state: &mut DaemonState, scope: &str, payload_hex: &str) -> WireReply {
-    if !state.check_and_touch_lease(scope, Instant::now()) {
-        return WireReply::Error {
+async fn ensure_lease_or_pcr_auto_unlock(state: &mut DaemonState, scope: &str) -> Result<(), WireReply> {
+    if state.check_and_touch_lease(scope, Instant::now()) {
+        return Ok(());
+    }
+    let admin_dir = state.admin_dir.clone();
+    let auto_opened = tokio::task::spawn_blocking(move || {
+        if admin_dir.custody_info().mode != CustodyMode::TpmPcrOnly {
+            return Ok(None);
+        }
+        let signer = admin_dir.open_signer(None, None)?;
+        if admin_dir.public_key().ok().flatten().is_none() {
+            let _kept = admin_dir.keep_public_key(signer.public_key());
+        }
+        Ok::<Option<LocalAuthoritySigner>, anyhow::Error>(Some(signer))
+    })
+    .await;
+    match auto_opened {
+        Ok(Ok(Some(signer))) => {
+            state.insert_lease(scope.to_owned(), Instant::now());
+            state.signer = Some(signer);
+            Ok(())
+        }
+        Ok(Ok(None)) => Err(WireReply::Error {
             code: WireErrorCode::AuthorityLocked,
             message: "authority key is locked for this scope".to_owned(),
-        };
+        }),
+        Ok(Err(err)) => Err(WireReply::Error {
+            code: WireErrorCode::Rejected,
+            message: format!("TPM PCR-only auto-unlock failed: {err:#}"),
+        }),
+        Err(join_err) => Err(WireReply::Error {
+            code: WireErrorCode::Rejected,
+            message: format!("TPM auto-unlock worker failed: {join_err}"),
+        }),
+    }
+}
+
+async fn handle_sign_roster(state: &mut DaemonState, scope: &str, payload_hex: &str) -> WireReply {
+    if let Err(reply) = ensure_lease_or_pcr_auto_unlock(state, scope).await {
+        return reply;
     }
     let Some(payload) = parse_hex(payload_hex) else {
         return WireReply::Error {
@@ -808,11 +886,8 @@ fn sign_and_persist_roster(
 }
 
 async fn handle_sign_crl(state: &mut DaemonState, scope: &str, payload_hex: &str) -> WireReply {
-    if !state.check_and_touch_lease(scope, Instant::now()) {
-        return WireReply::Error {
-            code: WireErrorCode::AuthorityLocked,
-            message: "authority key is locked for this scope".to_owned(),
-        };
+    if let Err(reply) = ensure_lease_or_pcr_auto_unlock(state, scope).await {
+        return reply;
     }
     let Some(payload) = parse_hex(payload_hex) else {
         return WireReply::Error {
@@ -964,6 +1039,9 @@ impl SignerClient {
                 idle_timeout_secs,
                 key_fingerprint,
                 public_key_hex,
+                custody_mode,
+                algorithm,
+                requires_secret,
             } => {
                 let pub_key = match public_key_hex {
                     Some(h) => {
@@ -982,6 +1060,10 @@ impl SignerClient {
                         remaining_secs,
                         idle_timeout_secs,
                         key_fingerprint,
+                        custody_mode,
+                        algorithm,
+                        via_signerd: true,
+                        requires_secret,
                     },
                     pub_key,
                 ))
@@ -1012,12 +1094,19 @@ impl SignerClient {
                 remaining_secs,
                 idle_timeout_secs,
                 key_fingerprint,
+                custody_mode,
+                algorithm,
+                requires_secret,
                 ..
             } => Ok(AuthorityStatus {
                 unlocked,
                 remaining_secs,
                 idle_timeout_secs,
                 key_fingerprint,
+                custody_mode,
+                algorithm,
+                via_signerd: true,
+                requires_secret,
             }),
             WireReply::Error { code, message } => Err(Self::map_error(code, message)),
             WireReply::Signed { .. } => {
@@ -1039,12 +1128,19 @@ impl SignerClient {
                 remaining_secs,
                 idle_timeout_secs,
                 key_fingerprint,
+                custody_mode,
+                algorithm,
+                requires_secret,
                 ..
             } => Ok(AuthorityStatus {
                 unlocked,
                 remaining_secs,
                 idle_timeout_secs,
                 key_fingerprint,
+                custody_mode,
+                algorithm,
+                via_signerd: true,
+                requires_secret,
             }),
             WireReply::Error { code, message } => Err(Self::map_error(code, message)),
             WireReply::Signed { .. } => {

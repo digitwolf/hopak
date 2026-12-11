@@ -41,6 +41,8 @@ const PSK_KEY_LABEL: &[u8] = b"hopak/v1/psk-key";
 const INVITE_CRED_LABEL: &[u8] = b"hopak/v1/invite-cred";
 /// The HKDF label of an invite's WireGuard key (DESIGN.md section 13.1).
 const INVITE_WG_LABEL: &[u8] = b"hopak/v1/invite-wg";
+/// The HKDF label of an invite's bootstrap QUIC identity seed (DESIGN.md section 10.4).
+const INVITE_QUIC_SEED_LABEL: &[u8] = b"hopak/v1/invite-quic-seed";
 
 /// Borrows a secret of [`SECRET_LEN`] bytes from a slice, which has no fixed length.
 fn secret_bytes<'a>(what: &'static str, bytes: &'a [u8]) -> Result<&'a [u8; SECRET_LEN], ValueError> {
@@ -377,6 +379,22 @@ impl InviteSeed {
         Ok(WgSecretKey::from_bytes(&key))
     }
 
+    /// The bootstrap post-quantum QUIC identity seed of the invitation of `node` in mesh `mesh`
+    /// (DESIGN.md sections 3.4 and 10.4).
+    ///
+    /// Derived via HKDF-SHA256 over the seed, with the mesh id as salt and, as info, the label
+    /// `hopak/v1/invite-quic-seed` followed by the node id as two bytes in big-endian order. Both the
+    /// admin CLI (when signing `Invite::quic_spki_commit`) and the newcomer (when presenting its bootstrap
+    /// QUIC mTLS certificate) derive the identical seed without revealing `invite_seed` in the roster.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::Derivation`], which HKDF never gives for an output of 32 bytes.
+    pub fn quic_identity_seed(&self, mesh: MeshId, node: NodeId) -> Result<InviteQuicSeed, KeyError> {
+        let seed = self.expand(INVITE_QUIC_SEED_LABEL, mesh, node)?;
+        Ok(InviteQuicSeed::from_bytes(&seed))
+    }
+
     /// HKDF-SHA256 (RFC 5869) over the seed: the mesh id is the salt, the label and the node id the info.
     fn expand(
         &self,
@@ -410,6 +428,39 @@ impl fmt::Debug for InviteSeed {
     }
 }
 
+/// The bootstrap post-quantum QUIC identity seed derived from an [`InviteSeed`] (DESIGN.md section 10.4).
+///
+/// Used only on the newcomer's bootstrap QUIC mTLS tunnel before confirmation so the hub can pin the
+/// invite's deterministic `ML-DSA` SPKI commitment in the roster without TOFU. Wipes itself on drop and
+/// never exposes its bytes in `Debug`.
+pub struct InviteQuicSeed(Zeroizing<[u8; SECRET_LEN]>);
+
+impl InviteQuicSeed {
+    /// The length of a bootstrap QUIC identity seed, in bytes.
+    pub const LEN: usize = SECRET_LEN;
+
+    /// Wraps 32 derived seed bytes.
+    pub fn from_bytes(bytes: &[u8; SECRET_LEN]) -> Self {
+        Self(Zeroizing::new(*bytes))
+    }
+
+    /// A short name for logs.
+    pub fn fingerprint(&self) -> Fingerprint {
+        Fingerprint::of_secret(self.0.as_slice())
+    }
+
+    /// The raw seed bytes, for handing to `hopak-quinn`'s `QuicIdentitySeed::from_bytes`.
+    pub fn expose_bytes(&self) -> &[u8; SECRET_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for InviteQuicSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InviteQuicSeed(#{})", self.fingerprint())
+    }
+}
+
 // Each secret type owns something that wipes itself when dropped. `needs_drop` is false for a type made of
 // plain bytes, so these fail to compile if a field loses its wiping wrapper, or if ed25519-dalek is built
 // without the feature that wipes its signing key.
@@ -432,6 +483,7 @@ const _: () = {
     assert!(std::mem::needs_drop::<WgSecretKey>(), "a secret wipes itself");
     assert!(std::mem::needs_drop::<Psk>(), "a secret wipes itself");
     assert!(std::mem::needs_drop::<InviteSeed>(), "a secret wipes itself");
+    assert!(std::mem::needs_drop::<InviteQuicSeed>(), "a secret wipes itself");
 };
 
 // Keys are handed from the task that loads them to the task that uses them.
@@ -443,4 +495,5 @@ const _: fn() = || {
     shared::<WgSecretKey>();
     shared::<Psk>();
     shared::<InviteSeed>();
+    shared::<InviteQuicSeed>();
 };

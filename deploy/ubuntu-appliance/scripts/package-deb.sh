@@ -68,6 +68,8 @@ install -m 0644 "${SRC_DIR}/bin/hopak/systemd/hopak-edge-feeds.service" \
   "${PKG_ROOT}/usr/lib/systemd/system/hopak-edge-feeds.service"
 install -m 0644 "${SRC_DIR}/bin/hopak/systemd/hopak-edge-feeds.timer" \
   "${PKG_ROOT}/usr/lib/systemd/system/hopak-edge-feeds.timer"
+install -m 0644 "${SRC_DIR}/bin/hopak/systemd/hopak-signerd.service" \
+  "${PKG_ROOT}/usr/lib/systemd/system/hopak-signerd.service"
 
 cat > "${PKG_ROOT}/etc/apt/apt.conf.d/52-hopak-unattended-upgrades" <<'EOF'
 // Allow Ubuntu unattended-upgrades to automatically update Hopak from the official signed APT repository.
@@ -130,7 +132,7 @@ if [ "$1" = "configure" ]; then
     systemctl enable hopakd.service hopak-coord.service >/dev/null 2>&1 || true
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
-      systemctl try-restart hopakd.service hopak-coord.service || true
+      systemctl try-restart hopakd.service hopak-coord.service hopak-web.service hopak-signerd.service || true
     fi
   fi
 fi

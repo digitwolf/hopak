@@ -1,3 +1,4 @@
+import HopakShared
 import NetworkExtension
 import SwiftUI
 import UIKit
@@ -16,8 +17,9 @@ private final class AdminTabUIState: ObservableObject {
     @Published var confirmRemove = false
 }
 
-/// Integrated Admin tab for an iOS spoke granted an ECDSA P-256 mTLS admin certificate by the
-/// Hopak hub. Shows scoped administrative tools strictly matching the certificate's permissions.
+/// Integrated Hub Administration tab matching all 9 canonical `hopak-admin` sections
+/// (Overview, Network Graph, Hub & Connections, Devices, Members, Policy, Defense,
+/// Diagnostics & Updates, and Admin Access) scoped strictly to the certificate's permissions.
 struct AdminView: View {
     @EnvironmentObject private var admin: AdminModel
     @EnvironmentObject private var tunnel: TunnelModel
@@ -79,13 +81,13 @@ struct AdminView: View {
                 }
                 Card(title: "Hub Administration (Optional)") {
                     Text(
-                        "Import a Hub-issued admin certificate bundle (`hpkadm1.…`) to manage devices, invites, firewall policies, and UDP defense directly from this \(deviceModel) over mutual TLS."
+                        "Scan a Hub enrollment QR code (`hpkadm2.…`) or import an offline bundle (`hpkadm1.…`) to manage hubs, topology, devices, servers, firewall policies, Edge Shield, updates, and certificates directly from this \(deviceModel) over mutual TLS."
                     )
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
                     Text(
-                        "On your hub, run `sudo hopak web cert issue my-iphone --perms read,devices,defense --qr` or issue a certificate from the Hopak Web Console."
+                        "Open the Hopak Web Console → Admin & Mobile Certs → Generate Enrollment QR Code, or run `sudo hopak web cert invite my-iphone --qr` on your hub."
                     )
                     .font(.system(.caption, design: .monospaced))
                     .padding(10)
@@ -102,7 +104,7 @@ struct AdminView: View {
                                 ui.importError = nil
                                 ui.showScanner = true
                             } label: {
-                                Label("Scan Admin Certificate QR", systemImage: "qrcode.viewfinder")
+                                Label("Scan Admin QR", systemImage: "qrcode.viewfinder")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -114,7 +116,7 @@ struct AdminView: View {
                             ui.pasteText = ""
                             ui.showPasteSheet = true
                         } label: {
-                            Label("Paste Admin Bundle (hpkadm1)", systemImage: "doc.on.clipboard")
+                            Label("Paste Enrollment Token or Bundle", systemImage: "doc.on.clipboard")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
@@ -137,7 +139,7 @@ struct AdminView: View {
         }
     }
 
-    // MARK: - Authenticated Admin Dashboard
+    // MARK: - Authenticated Admin Dashboard (Section 1: Overview + Navigation to All 9 Sections)
 
     private func dashboard(_ cred: AdminCredentialMeta) -> some View {
         List {
@@ -177,6 +179,169 @@ struct AdminView: View {
                 }
             }
 
+            if let snap = admin.snapshot {
+                if let enrol = snap.enrolment {
+                    Section("Hub Enrolment Pending") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("State: \(enrol.state)", systemImage: "hourglass")
+                                .font(.headline)
+                                .foregroundStyle(.orange)
+                            if let fp = enrol.fingerprint, !fp.isEmpty {
+                                Text("Confirm this 26-character fingerprint on the primary hub:")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(fp)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .textSelection(.enabled)
+                                Button("Copy Fingerprint") {
+                                    UIPasteboard.general.string = fp
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            if let lastErr = enrol.lastError, !lastErr.isEmpty {
+                                Text(lastErr).font(.caption).foregroundStyle(.red)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } else if !snap.initialised {
+                    Section("Hub Not Initialised") {
+                        Text("This hub has no active mesh roster yet. Open Hub & Connections to initialize a new mesh or join an existing hub.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Section("Hub Authority Signing Key") {
+                let unlocked = admin.authority?.unlocked == true
+                let custody = admin.authority?.custodyView
+                HStack {
+                    Label(
+                        unlocked ? "Unlocked on Hub" : "Locked",
+                        systemImage: unlocked ? "lock.open.fill" : "lock.fill"
+                    )
+                    .foregroundStyle(unlocked ? .green : .orange)
+                    Spacer()
+                    if unlocked, let rem = admin.authority?.remaining_secs {
+                        Text("\(max(1, rem / 60))m left")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let custody {
+                    Text(custody.custody_summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if admin.effectivePermissions.canSignAuthority {
+                    Button(unlocked ? "Lock or Extend Session" : (custody?.submit_label ?? "Unlock Authority Key")) {
+                        admin.showUnlockSheet = true
+                    }
+                }
+            }
+
+            if let snap = admin.snapshot {
+                Section("Mesh Overview") {
+                    KeyValueRow("Hub", snap.hubName)
+                    KeyValueRow("Mesh IP", snap.hubApp4, mono: true)
+                    KeyValueRow("Roster Serial", "#\(snap.rosterSerial)", mono: true)
+                    KeyValueRow("Mesh Peers", "\(snap.peers.count)")
+                    KeyValueRow("Devices / Spokes", "\(snap.spokes.count)")
+                    KeyValueRow("Pending Invites", "\(admin.pendingInvites.count)")
+                    KeyValueRow("Coordinator", snap.coordinatorConnected ? "Connected" : "Disconnected")
+                    if let def = admin.defense {
+                        KeyValueRow("UDP Flood Shield", "\(def.mode) · \(def.activeBans) bans")
+                    }
+                    if let doc = admin.doctor {
+                        KeyValueRow("Doctor", "\(doc.pass) pass · \(doc.warn) warn · \(doc.fail) fail")
+                    }
+                    if let upd = admin.updateStatus {
+                        KeyValueRow(
+                            "Version",
+                            upd.current_version,
+                            mono: true,
+                            secondary: upd.update_available ? "Update \(upd.latest_version ?? "") available" : "Up to date"
+                        )
+                    }
+                }
+            }
+
+            Section("Administration") {
+                if admin.canAccess(.graph) {
+                    NavigationLink {
+                        AdminGraphView().environmentObject(admin)
+                    } label: {
+                        sectionRow(.graph, badge: admin.graph.nodes.isEmpty ? nil : "\(admin.graph.nodes.count)")
+                    }
+                }
+
+                if admin.canAccess(.hub) {
+                    NavigationLink {
+                        AdminHubView().environmentObject(admin)
+                    } label: {
+                        sectionRow(.hub, badge: admin.hubConfig?.edgeSettings.mode == "enabled" ? "Edge" : nil)
+                    }
+                }
+
+                if admin.canAccess(.devices) {
+                    NavigationLink {
+                        AdminDevicesView().environmentObject(admin)
+                    } label: {
+                        sectionRow(.devices, badge: admin.snapshot.map { "\($0.spokes.count)" })
+                    }
+                }
+
+                if admin.canAccess(.members) {
+                    NavigationLink {
+                        AdminMembersView().environmentObject(admin)
+                    } label: {
+                        sectionRow(
+                            .members,
+                            badge: admin.pendingInvites.isEmpty
+                                ? admin.snapshot.map { "\($0.peers.count)" }
+                                : "\(admin.pendingInvites.count) pending"
+                        )
+                    }
+                }
+
+                if admin.canAccess(.policy) {
+                    NavigationLink {
+                        AdminPolicyView().environmentObject(admin)
+                    } label: {
+                        sectionRow(.policy, badge: admin.policyDoc.map { "#\($0.roster_serial)" })
+                    }
+                }
+
+                if admin.canAccess(.defense) {
+                    NavigationLink {
+                        AdminDefenseView().environmentObject(admin)
+                    } label: {
+                        sectionRow(.defense, badge: admin.defense.map { "\($0.activeBans) bans" })
+                    }
+                }
+
+                if admin.canAccess(.diagnostics) {
+                    NavigationLink {
+                        AdminDiagnosticsView().environmentObject(admin)
+                    } label: {
+                        sectionRow(
+                            .diagnostics,
+                            badge: admin.updateStatus?.update_available == true ? "Update" : nil
+                        )
+                    }
+                }
+
+                if admin.canAccess(.access) {
+                    NavigationLink {
+                        AdminAccessView().environmentObject(admin)
+                    } label: {
+                        sectionRow(.access, badge: admin.certs.isEmpty ? nil : "\(admin.certs.count)")
+                    }
+                }
+            }
+
             Section("Admin Certificate Identity") {
                 KeyValueRow("Device", cred.name)
                 if let spoke = cred.spokeName {
@@ -203,77 +368,6 @@ struct AdminView: View {
                     }
                 }
                 .padding(.vertical, 2)
-            }
-
-            Section("Hub Authority Signing Key") {
-                let unlocked = admin.authority?.unlocked == true
-                HStack {
-                    Label(
-                        unlocked ? "Unlocked on Hub" : "Locked",
-                        systemImage: unlocked ? "lock.open.fill" : "lock.fill"
-                    )
-                    .foregroundStyle(unlocked ? .green : .orange)
-                    Spacer()
-                    if unlocked, let rem = admin.authority?.remaining_secs {
-                        Text("\(max(1, rem / 60))m left")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Button(unlocked ? "Lock or Extend Session" : "Unlock Authority Key") {
-                    admin.showUnlockSheet = true
-                }
-            }
-
-            if let snap = admin.snapshot {
-                Section("Mesh Overview") {
-                    KeyValueRow("Hub", snap.hubName)
-                    KeyValueRow("Roster Serial", "#\(snap.rosterSerial)", mono: true)
-                    KeyValueRow("Mesh Peers", "\(snap.peers.count)")
-                    KeyValueRow("Devices / Spokes", "\(snap.spokes.count)")
-                    KeyValueRow("Coordinator", snap.coordinatorConnected ? "Connected" : "Disconnected")
-                    if let doc = admin.doctor {
-                        KeyValueRow("Doctor", "\(doc.pass) pass · \(doc.warn) warn · \(doc.fail) fail")
-                    }
-                }
-            }
-
-            Section("Administration") {
-                NavigationLink {
-                    AdminDevicesView().environmentObject(admin)
-                } label: {
-                    Label("Devices & Spokes", systemImage: "iphone.and.arrow.forward")
-                }
-                .disabled(!admin.has(.read) && !admin.has(.devices))
-
-                NavigationLink {
-                    AdminMembersView().environmentObject(admin)
-                } label: {
-                    Label("Members & Invites", systemImage: "server.rack")
-                }
-                .disabled(!admin.has(.read) && !admin.has(.invites) && !admin.has(.nodes))
-
-                NavigationLink {
-                    AdminPolicyView().environmentObject(admin)
-                } label: {
-                    Label("Access Policy", systemImage: "checklist.checked")
-                }
-                .disabled(!admin.has(.read) && !admin.has(.policy))
-
-                NavigationLink {
-                    AdminDefenseView().environmentObject(admin)
-                } label: {
-                    Label("UDP Port Defense", systemImage: "shield.lefthalf.filled")
-                }
-                .disabled(!admin.has(.read) && !admin.has(.defense))
-
-                if admin.has(.certs) {
-                    NavigationLink {
-                        AdminCertsView().environmentObject(admin)
-                    } label: {
-                        Label("Admin Certificates", systemImage: "key.horizontal")
-                    }
-                }
             }
 
             Section("Connection & Certificate") {
@@ -324,12 +418,38 @@ struct AdminView: View {
         }
     }
 
+    private func sectionRow(_ section: AdminSection, badge: String?) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: section.symbol)
+                .foregroundStyle(Color.wgAccent)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(section.title)
+                    .font(.body)
+                Text(section.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            if let badge {
+                Text(badge)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.wgAccent.opacity(0.14), in: Capsule())
+                    .foregroundStyle(Color.wgAccent)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
     // MARK: - Import Sheets
 
     private var pasteSheet: some View {
         NavigationStack {
             Form {
-                Section("Paste hpkadm1 Admin Bundle") {
+                Section("Paste Admin Token (hpkadm2) or Bundle (hpkadm1)") {
                     TextEditor(text: $ui.pasteText)
                         .font(.system(.caption, design: .monospaced))
                         .frame(minHeight: 160)

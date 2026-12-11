@@ -151,6 +151,7 @@ impl AdminBackend for MockBackend {
             remaining_secs: if unlocked { 3600 } else { 0 },
             idle_timeout_secs: 3600,
             key_fingerprint: Some("FP-TEST-01".to_owned()),
+            ..AuthorityStatus::default()
         })
     }
 
@@ -167,6 +168,7 @@ impl AdminBackend for MockBackend {
             remaining_secs: 3600,
             idle_timeout_secs: 3600,
             key_fingerprint: Some("FP-TEST-01".to_owned()),
+            ..AuthorityStatus::default()
         })
     }
 
@@ -177,6 +179,7 @@ impl AdminBackend for MockBackend {
             remaining_secs: 0,
             idle_timeout_secs: 3600,
             key_fingerprint: Some("FP-TEST-01".to_owned()),
+            ..AuthorityStatus::default()
         })
     }
 
@@ -225,6 +228,8 @@ impl AdminBackend for MockBackend {
                 .map(|_| Zeroizing::new("[Interface]\nEndpoint = 192.0.2.1:51820\n".to_owned())),
             lan_qr_svg: None,
             details: vec!["signed".to_owned()],
+            gateway: req.gateway.or_else(|| Some("hub".to_owned())),
+            x509_authenticated: true,
         })
     }
 

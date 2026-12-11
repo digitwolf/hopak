@@ -56,6 +56,7 @@ fn sample_join_token(seed_byte: u8, not_after: u64) -> String {
                 class: 2,
                 endpoint: "192.0.2.10:51821".to_owned(),
             }],
+            quic_spki_commit: Vec::new(),
         }),
         coordinator: Some(wire::token::Coordinator {
             node_id: 1,
