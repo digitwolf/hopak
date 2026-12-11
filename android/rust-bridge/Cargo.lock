@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-admin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-android-bridge"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hopak-ffi",
  "hopak-spoke-engine",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hopak-policy",
  "hopak-proto",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hopak-core",
  "hopak-policy",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-ffi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "getrandom 0.4.3",
  "hopak-admin",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-pki"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-policy"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hopak-proto",
  "thiserror 2.0.21",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-proto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-quinn"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-trust"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
