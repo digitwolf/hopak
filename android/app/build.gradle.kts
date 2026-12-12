@@ -14,8 +14,8 @@ android {
         applicationId = "org.hopak.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 600
-        versionName = "0.6.0"
+        versionCode = 700
+        versionName = "0.7.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

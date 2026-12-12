@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "hopak"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-admin"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "proptest",
  "serde",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-coord"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "getrandom 0.4.3",
  "hopak-core",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "hopak-policy",
  "hopak-proto",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "hopak-core",
  "hopak-policy",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-ffi"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "getrandom 0.4.3",
  "hopak-admin",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-host"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "hopak-core",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-kernel"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "hopak-core",
  "hopak-proto",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-keystore"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aws-lc-rs",
  "ed25519-dalek",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-pki"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-policy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "hopak-proto",
  "proptest",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "proptest",
  "prost",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-quinn"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-sim"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "hopak-core",
  "hopak-proto",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-trust"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-update"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-web"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "hopakd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "getrandom 0.4.3",
