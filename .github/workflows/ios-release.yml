@@ -52,6 +52,17 @@ jobs:
           done
           exit "$missing"
 
+      - name: Set up Ruby and Fastlane
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: ios
+
+      - name: Verify App Store Connect app record
+        working-directory: ios
+        run: bundle exec fastlane ios preflight
+
       - name: Select newest Xcode
         run: |
           x=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
@@ -75,13 +86,6 @@ jobs:
 
       - name: Build CHopakSpoke.xcframework
         run: ./ios/spoke-engine/build-ios-macos.sh
-
-      - name: Set up Ruby and Fastlane
-        uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "3.3"
-          bundler-cache: true
-          working-directory: ios
 
       - name: Build, sign, and upload to TestFlight
         working-directory: ios

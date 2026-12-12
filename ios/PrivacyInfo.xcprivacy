@@ -28,6 +28,15 @@
 				<string>C617.1</string>
 			</array>
 		</dict>
+		<dict>
+			<!-- System boot time: monotonic elapsed timers (clock_gettime_nsec_np) in Rust std/Tokio/Quinn -->
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
 	</array>
 </dict>
 </plist>

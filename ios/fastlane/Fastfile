@@ -11,12 +11,13 @@ require "base64"
 
 default_platform(:ios)
 
+APP_ID = "org.hopak.app"
 SCHEME = "Hopak"
 PROJECT = "Hopak.xcodeproj"
 
 platform :ios do
-  before_all do
-    setup_ci if ENV["CI"]
+  before_all do |lane|
+    setup_ci if ENV["CI"] && lane != :preflight
   end
 
   desc "Regenerate Hopak.xcodeproj from project.yml"
@@ -39,6 +40,29 @@ platform :ios do
       is_key_content_base64: true,
       in_house: false
     )
+  end
+
+  private_lane :verify_app_record do
+    require "spaceship"
+    app = Spaceship::ConnectAPI::App.find(APP_ID)
+    if app.nil?
+      visible_count = Spaceship::ConnectAPI::App.all.length
+      UI.user_error!(
+        "App Store Connect has no app record for bundle ID '#{APP_ID}' " \
+        "(API key sees #{visible_count} app(s)). " \
+        "Apple does not allow API keys to create app records automatically: open " \
+        "https://appstoreconnect.apple.com/apps -> '+' -> New App, select iOS, " \
+        "choose Bundle ID '#{APP_ID}', fill Name + Primary Language + SKU, click Create, " \
+        "and ensure API key #{ENV['ASC_KEY_ID']} has App Manager or Admin access."
+      )
+    end
+    UI.success("Verified App Store Connect app record for #{APP_ID} (apple_id=#{app.id})")
+  end
+
+  desc "Verify App Store Connect API access and org.hopak.app record before building"
+  lane :preflight do
+    api_key
+    verify_app_record
   end
 
   private_lane :archive do
@@ -72,6 +96,7 @@ platform :ios do
 
   desc "Build, sign, and upload Hopak + HopakTunnel to TestFlight"
   lane :beta do
+    preflight
     generate
     build = stamp_build
     archive
