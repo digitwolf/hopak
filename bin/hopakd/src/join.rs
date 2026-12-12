@@ -786,12 +786,25 @@ impl Bootstrap {
     ///
     /// A node that the roster in force lists as neither, as one revoked before it held the host's record,
     /// gets none: it is no member, and its devices are emptied as any other's are.
+    #[cfg(test)]
     pub(crate) fn wanted(anchor: &JoinAnchor, state: Option<&TrustState>, failed: bool) -> Option<Self> {
+        Self::wanted_at(anchor, state, failed, 0)
+    }
+
+    /// Like [`Self::wanted`], selecting the introducer endpoint candidate at `endpoint_index`
+    /// (wrapping around [`JoinAnchor::endpoint_candidates`]) so a newcomer on a non-hairpinning LAN
+    /// can rotate from an unreachable static WAN endpoint to a local LAN endpoint across retries.
+    pub(crate) fn wanted_at(
+        anchor: &JoinAnchor,
+        state: Option<&TrustState>,
+        failed: bool,
+        endpoint_index: usize,
+    ) -> Option<Self> {
         if failed || state.is_some_and(|state| state.record(anchor.coordinator).is_some()) {
             return None;
         }
         let Some(state) = state.filter(|state| state.roster().is_some()) else {
-            return Self::of(anchor, None);
+            return Self::of_at(anchor, None, endpoint_index);
         };
         let public = anchor.invite();
         let invite = state
@@ -800,13 +813,23 @@ impl Bootstrap {
         if !invite && state.member(anchor.node).is_none() {
             return None;
         }
-        Self::of(anchor, state.roster().map(|roster| roster.object().params()))
+        Self::of_at(
+            anchor,
+            state.roster().map(|roster| roster.object().params()),
+            endpoint_index,
+        )
     }
 
     /// The tunnel of the node `anchor` names, under the roster parameters `params` if a roster is held;
     /// `None` once the join is over or failed, when the token's key of the coordinator host is not used
     /// again ([`JoinAnchor::token_coordinator_key`]).
+    #[cfg(test)]
     pub(crate) fn of(anchor: &JoinAnchor, params: Option<&Params>) -> Option<Self> {
+        Self::of_at(anchor, params, 0)
+    }
+
+    /// Like [`Self::of`], picking the introducer endpoint candidate at `endpoint_index`.
+    pub(crate) fn of_at(anchor: &JoinAnchor, params: Option<&Params>, endpoint_index: usize) -> Option<Self> {
         let key = anchor.token_coordinator_key()?;
         let ula = Ula::from_mesh_id(&anchor.mesh);
         Some(Self {
@@ -816,7 +839,7 @@ impl Bootstrap {
                 key,
                 spki_commit: anchor.coordinator_spki,
                 allowed: IpNet::from(ula.app(anchor.coordinator)),
-                endpoint: anchor.first_endpoint(),
+                endpoint: anchor.endpoint_at(endpoint_index),
                 keepalive_s: KEEPALIVE_S,
             },
             host: BootstrapHost::new(ula, anchor.node, anchor.coordinator, params),

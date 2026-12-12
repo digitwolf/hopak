@@ -1196,6 +1196,25 @@ impl PeerMuxState {
         }
         self.by_key.get(&key).and_then(|peer| peer.endpoint)
     }
+
+    /// Detaches every cached [`Connection`] handle from `PeerMuxState` and returns them so the
+    /// caller can drop them outside the `PeerMuxState` lock and before detaching `PeerMuxSocket`
+    /// from Quinn's `ConnectionDriver` tasks (avoiding a reference cycle and mutex re-entry in
+    /// `ConnectionDriver::poll`).
+    pub(crate) fn clear_all_connections(&mut self) -> Vec<Connection> {
+        let mut conns = Vec::new();
+        for peer in self.by_key.values_mut() {
+            if let Some(conn) = peer.conn.take() {
+                conns.push(conn);
+            }
+            peer.pending_roam = None;
+            peer.pending_udp_recovery = None;
+            peer.saw_udp_rx_since_poll = false;
+            peer.sync_pending_flag();
+        }
+        self.has_unsampled_baselines = false;
+        conns
+    }
 }
 
 /// Switches a peer hitlessly from `PeerCarrier::Tcp` back to `PeerCarrier::Udp` once inner QUIC

@@ -1082,3 +1082,226 @@ async fn unconstrained_tunnel_caps_in_flight_on_blackhole_and_recovers() {
     }
     assert!(recovered, "peer tunnel did not recover after blackhole cleared");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn rekey_on_same_fixed_udp_port_with_active_session_never_hits_busy() {
+    let settings = loopback_settings(
+        CertMode::SelfIssued,
+        PqKem::MlKem1024,
+        PqSig::MlDsa87,
+        CongestionKind::Unconstrained,
+    );
+    let (invite_secret, mesh_secret, hub_secret) = (secret_key(0x51), secret_key(0x52), secret_key(0x53));
+    let (invite_pub, mesh_pub, hub_pub) = (
+        invite_secret.public_key(),
+        mesh_secret.public_key(),
+        hub_secret.public_key(),
+    );
+
+    let (mut client, pipe_a) =
+        QuinnBackend::open_in_memory(DeviceId::Mesh, settings.clone()).expect("open client");
+    client.set_identity_seed(identity_seed(0x51));
+    let (mut hub, mut pipe_b) = QuinnBackend::open_in_memory(DeviceId::Mesh, settings).expect("open hub");
+    hub.set_identity_seed(identity_seed(0x53));
+
+    let spec = |private_key, listen_port| DeviceSpec {
+        device: DeviceId::Mesh,
+        private_key,
+        listen_port,
+        mtu: 1360,
+    };
+    client
+        .configure(&spec(invite_secret, 0))
+        .await
+        .expect("initial client configure");
+    let fixed_client_port = client.local_udp_addr().expect("client udp addr").port();
+    hub.configure(&spec(hub_secret, 0)).await.expect("hub configure");
+    let hub_addr = hub.local_udp_addr().expect("hub udp addr");
+
+    client.pin_peer_spki(hub_pub, hub.local_spki_commit().expect("hub spki"));
+    hub.pin_peer_spki(invite_pub, client.local_spki_commit().expect("invite spki"));
+    hub.apply(&[PeerOp::Upsert {
+        key: invite_pub,
+        psk: None,
+        allowed_ips: vec![host_net(IPV6_A)],
+        keepalive_s: 0,
+        initial_endpoint: None,
+    }])
+    .await
+    .expect("hub add invite peer");
+    let hub_upsert = PeerOp::Upsert {
+        key: hub_pub,
+        psk: None,
+        allowed_ips: vec![host_net(IPV6_B)],
+        keepalive_s: 25,
+        initial_endpoint: Some(hub_addr),
+    };
+    client
+        .apply(std::slice::from_ref(&hub_upsert))
+        .await
+        .expect("client add hub peer");
+
+    // Establish an active PQC QUIC mTLS session before rekeying on the same fixed UDP port.
+    let probe = make_ipv6_packet(IPV6_A, IPV6_B, b"enrol-session-live");
+    pipe_a.send_ip(probe.clone()).await.expect("send invite probe");
+    let received = timeout(Duration::from_secs(5), pipe_b.recv_ip())
+        .await
+        .expect("hub receives invite packet")
+        .expect("hub pipe open");
+    assert_eq!(received, probe);
+
+    // Rekey client (invite -> mesh) on the EXACT same fixed UDP port: must detach old Quinn
+    // EndpointDriver/ConnectionDriver UDP socket references synchronously without WgError::Busy.
+    client.set_identity_seed(identity_seed(0x52));
+    client
+        .configure(&spec(mesh_secret, fixed_client_port))
+        .await
+        .expect("rekey configure on same fixed UDP port must not fail with Busy/AddrInUse");
+    assert_eq!(
+        client.local_udp_addr().expect("rebound udp addr").port(),
+        fixed_client_port
+    );
+
+    // Authorize the new mesh key on the hub and confirm a new PQC QUIC handshake completes.
+    hub.pin_peer_spki(mesh_pub, client.local_spki_commit().expect("mesh spki"));
+    hub.apply(&[
+        PeerOp::Remove { key: invite_pub },
+        PeerOp::Upsert {
+            key: mesh_pub,
+            psk: None,
+            allowed_ips: vec![host_net(IPV6_A)],
+            keepalive_s: 0,
+            initial_endpoint: None,
+        },
+    ])
+    .await
+    .expect("hub swap invite for mesh peer");
+    client
+        .apply(&[hub_upsert])
+        .await
+        .expect("client refresh hub peer");
+
+    let mut handshook = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if find_peer(&mut client, hub_pub).await.handshake_age.is_some()
+            && find_peer(&mut hub, mesh_pub).await.handshake_age.is_some()
+        {
+            handshook = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(handshook, "mesh session did not establish after same-port rekey");
+    client.close().await;
+    hub.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn set_endpoint_aborts_stalled_handshake_and_connects_to_new_endpoint() {
+    let settings = loopback_settings(
+        CertMode::SelfIssued,
+        PqKem::MlKem1024,
+        PqSig::MlDsa87,
+        CongestionKind::Unconstrained,
+    );
+
+    let sk_a = secret_key(0x61);
+    let pk_a = sk_a.public_key();
+    let seed_a = identity_seed(0x61);
+
+    let sk_b = secret_key(0x62);
+    let pk_b = sk_b.public_key();
+    let seed_b = identity_seed(0x62);
+
+    // Bind a silent blackhole UDP socket that never replies (models a non-hairpinning WAN IP).
+    let blackhole = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind blackhole");
+    let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+
+    let (mut peer_a, pipe_a) =
+        QuinnBackend::open_in_memory(DeviceId::Mesh, settings.clone()).expect("open peer a");
+    peer_a.set_identity_seed(seed_a);
+
+    let (mut peer_b, mut pipe_b) =
+        QuinnBackend::open_in_memory(DeviceId::Mesh, settings).expect("open peer b");
+    peer_b.set_identity_seed(seed_b);
+
+    peer_a
+        .configure(&DeviceSpec {
+            device: DeviceId::Mesh,
+            private_key: sk_a,
+            listen_port: 0,
+            mtu: 1360,
+        })
+        .await
+        .expect("configure a");
+    peer_b
+        .configure(&DeviceSpec {
+            device: DeviceId::Mesh,
+            private_key: sk_b,
+            listen_port: 0,
+            mtu: 1360,
+        })
+        .await
+        .expect("configure b");
+    let real_b_addr = peer_b.local_udp_addr().expect("b addr");
+
+    peer_a.pin_peer_spki(pk_b, peer_b.local_spki_commit().expect("b spki"));
+    peer_b.pin_peer_spki(pk_a, peer_a.local_spki_commit().expect("a spki"));
+
+    peer_b
+        .apply(&[PeerOp::Upsert {
+            key: pk_a,
+            psk: None,
+            allowed_ips: vec![host_net(IPV6_A)],
+            keepalive_s: 0,
+            initial_endpoint: None,
+        }])
+        .await
+        .expect("b upsert a");
+
+    // Start A dialing the unresponsive blackhole endpoint first.
+    peer_a
+        .apply(&[PeerOp::Upsert {
+            key: pk_b,
+            psk: None,
+            allowed_ips: vec![host_net(IPV6_B)],
+            keepalive_s: 25,
+            initial_endpoint: Some(blackhole_addr),
+        }])
+        .await
+        .expect("a upsert b on blackhole");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Rotating to B's reachable endpoint must abort the stalled handshake and connect promptly.
+    peer_a
+        .apply(&[PeerOp::SetEndpoint {
+            key: pk_b,
+            endpoint: real_b_addr,
+        }])
+        .await
+        .expect("set endpoint to real b");
+
+    let msg = make_ipv6_packet(IPV6_A, IPV6_B, b"switched-to-lan");
+    let mut delivered = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        pipe_a.send_ip(msg.clone()).await.expect("send msg");
+        if let Ok(Some(pkt)) = timeout(Duration::from_millis(150), pipe_b.recv_ip()).await
+            && pkt == msg
+        {
+            delivered = true;
+            break;
+        }
+    }
+    assert!(
+        delivered,
+        "peer did not connect promptly after SetEndpoint rotated away from unresponsive endpoint"
+    );
+
+    drop(blackhole);
+    peer_a.close().await;
+    peer_b.close().await;
+}

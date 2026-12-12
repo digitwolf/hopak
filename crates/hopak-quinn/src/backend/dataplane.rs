@@ -98,26 +98,39 @@ impl PeerRuntime {
         self.allowed_gen.fetch_add(1, Ordering::Release);
     }
 
-    pub(crate) fn abort_tasks(&mut self) {
-        if let Some(handle) = self.reader_task.take() {
+    pub(crate) fn take_and_abort_tasks(&mut self) -> Vec<JoinHandle<()>> {
+        let mut handles = Vec::new();
+        for handle in [
+            self.reader_task.take(),
+            self.keepalive_task.take(),
+            self.connect_task.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             handle.abort();
+            handles.push(handle);
         }
-        if let Some(handle) = self.keepalive_task.take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.connect_task.take() {
-            handle.abort();
-        }
+        handles
     }
 
-    pub(crate) fn close_session(&mut self, reason: &'static [u8]) {
-        self.abort_tasks();
+    pub(crate) fn abort_tasks(&mut self) {
+        let _discarded = self.take_and_abort_tasks();
+    }
+
+    pub(crate) fn close_session_and_take_tasks(&mut self, reason: &'static [u8]) -> Vec<JoinHandle<()>> {
+        let handles = self.take_and_abort_tasks();
         if let Some(conn) = self.connection.take() {
             conn.close(VarInt::from_u32(0), reason);
         }
         self.connecting = false;
         self.handshake_at = None;
         self.staged.clear();
+        handles
+    }
+
+    pub(crate) fn close_session(&mut self, reason: &'static [u8]) {
+        let _discarded = self.close_session_and_take_tasks(reason);
     }
 }
 

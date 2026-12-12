@@ -461,6 +461,10 @@ pub struct Agent<
     /// Whether the join file on disk holds `join_anchor` as it is: `false` after the join went further and
     /// before the write succeeded, which is tried again at the next change and the next rebuild.
     join_saved: bool,
+    /// Rotation index into [`JoinAnchor::endpoint_candidates`] used for the bootstrap tunnel peer.
+    /// Advances on failed control-stream connection attempts (without an established session) so a
+    /// newcomer on a non-hairpinning LAN automatically falls over from a static WAN IP to a local LAN IP.
+    bootstrap_endpoint_index: usize,
     /// The join that runs, or how it ended since the agent started (DESIGN.md section 3.4).
     enrolment: Option<Enrolment>,
     /// The wall clock ([`Self::with_wall_clock`]).
@@ -762,6 +766,7 @@ impl<C: Connector, P: PeerNet> Agent<C, P, NoopPinDriver, NoopDefenseBackend> {
             anchor: anchored,
             join_anchor: join,
             join_saved: true,
+            bootstrap_endpoint_index: 0,
             enrolment,
             wall,
             random,
@@ -831,6 +836,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             anchor: self.anchor,
             join_anchor: self.join_anchor,
             join_saved: self.join_saved,
+            bootstrap_endpoint_index: self.bootstrap_endpoint_index,
             enrolment: self.enrolment,
             wall: self.wall,
             random: self.random,
@@ -899,6 +905,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             anchor: self.anchor,
             join_anchor: self.join_anchor,
             join_saved: self.join_saved,
+            bootstrap_endpoint_index: self.bootstrap_endpoint_index,
             enrolment: self.enrolment,
             wall: self.wall,
             random: self.random,
@@ -2511,7 +2518,12 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     /// its invite or a member ([`Bootstrap::wanted`]; DESIGN.md section 3.4, ISSUES #43).
     fn bootstrap(&self) -> Option<Bootstrap> {
         let anchor = self.join_anchor.as_ref()?;
-        Bootstrap::wanted(anchor, self.state.as_ref(), self.join_failed())
+        Bootstrap::wanted_at(
+            anchor,
+            self.state.as_ref(),
+            self.join_failed(),
+            self.bootstrap_endpoint_index,
+        )
     }
 
     /// The mesh MTU of the roster in force, if the agent holds one.

@@ -136,6 +136,7 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
         self.enrolment = Some(Enrolment::start(&anchor, &identity, invite, first, now));
         self.join_anchor = Some(anchor);
         self.join_saved = true;
+        self.bootstrap_endpoint_index = 0;
         self.follow_upstream();
         self.reconcile(false).await;
         started(&self.keys)

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hopak_core::{BackendCaps, DeviceId, DeviceSpec, IpNet, PeerOp, PeerStats, WgBackend, WgError};
@@ -18,6 +18,7 @@ use quinn::{Endpoint, VarInt};
 use rustls::crypto::CryptoProvider;
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use tokio::net::UdpSocket;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -33,7 +34,7 @@ use crate::certs::{build_node_cert_with_seed, resolve_owner_ca_trust_store, veri
 use crate::defense::{DefenseTelemetry, FastDropCache};
 use crate::error::QuinnError;
 use crate::mux::{
-    PeerMuxSocket, PeerMuxState, TcpFallbackCounters, TcpFallbackRuntime, TcpRxQueue,
+    DetachedUdpSocket, PeerMuxSocket, PeerMuxState, TcpFallbackCounters, TcpFallbackRuntime, TcpRxQueue,
     authenticated_rx_frames, bind_tcp_listener, bind_udp_socket, build_tcp_client_config,
     build_tcp_server_config, spawn_tcp_listener, spawn_tcp_supervisor,
 };
@@ -47,6 +48,13 @@ use crate::verify::{AuthorizedPeers, HopakVerifier, PostureRejection};
 
 /// Minimum device MTU accepted by `QuinnBackend` (`DESIGN.md` section 5.6).
 const MIN_MTU: u16 = 1280;
+/// Bounded cooperative yields while waiting for Quinn's `ConnectionDriver` tasks to process
+/// `ConnectionEvent::Rebind(DetachedUdpSocket)` and drop their `Arc<UdpSocket>` clones.
+const MAX_DETACH_YIELDS: usize = 64;
+/// Bounded sleep iterations after `MAX_DETACH_YIELDS` for multi-thread runtimes still finishing a poll.
+const MAX_DETACH_SLEEPS: usize = 10;
+/// Milliseconds per fallback sleep while waiting for the physical UDP socket to drop on shutdown.
+const DETACH_SLEEP_MS: u64 = 5;
 
 /// Preserved peer entry carried across a local key rotation or reconfigure (`DESIGN.md` section 5.2).
 struct PreservedPeer {
@@ -77,6 +85,9 @@ struct ActiveDevice {
     posture_policy: Arc<RwLock<PosturePolicy>>,
     verifier: Arc<HopakVerifier>,
     pipeline: SharedPipeline,
+    /// Weak handle to the physical OS UDP socket held by Quinn's `EndpointDriver` / `ConnectionDriver`s,
+    /// polled down to `strong_count() == 0` on shutdown so immediate port rebind never hits `EADDRINUSE`.
+    udp_weak: Weak<UdpSocket>,
     tcp_rx: Arc<TcpRxQueue>,
     tcp_counters: Arc<TcpFallbackCounters>,
     accept_task: Option<JoinHandle<()>>,
@@ -99,6 +110,13 @@ impl Drop for ActiveDevice {
         if let Some(handle) = self.tcp_supervisor_task.take() {
             handle.abort();
         }
+        let dropped_mux_conns = self
+            .pipeline
+            .mux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_all_connections();
+        drop(dropped_mux_conns);
         self.pipeline
             .endpoint
             .close(VarInt::from_u32(0), b"device closed");
@@ -106,10 +124,12 @@ impl Drop for ActiveDevice {
 }
 
 impl ActiveDevice {
-    /// Aborts all four background tasks (`egress_task`, `accept_task`, `tcp_listener_task`,
-    /// `tcp_supervisor_task`), drops `self` to close the QUIC endpoint, and awaits every handle so
-    /// child `JoinSet` tasks, UDP/TCP sockets, and TUN descriptors exit cleanly before returning.
-    async fn abort_and_await_tasks(mut self) {
+    /// Aborts all peer tasks and the four device background tasks (`egress_task`, `accept_task`,
+    /// `tcp_listener_task`, `tcp_supervisor_task`), detaches the physical OS `UdpSocket` from
+    /// Quinn's `EndpointDriver` and every active/draining `ConnectionDriver` via double
+    /// `rebind_abstract` onto a descriptor-free [`DetachedUdpSocket`], and waits until the last
+    /// `Arc<UdpSocket>` reference drops so rebinding the same port never hits `EADDRINUSE`.
+    async fn abort_and_await_tasks(mut self, peer_tasks: Vec<JoinHandle<()>>) {
         let egress_task = self.egress_task.take();
         let accept_task = self.accept_task.take();
         let tcp_listener_task = self.tcp_listener_task.take();
@@ -125,12 +145,49 @@ impl ActiveDevice {
         {
             handle.abort();
         }
-        drop(self);
-        for handle in [egress_task, accept_task, tcp_listener_task, tcp_supervisor_task]
-            .into_iter()
-            .flatten()
-        {
+        for handle in peer_tasks.into_iter().chain(
+            [egress_task, accept_task, tcp_listener_task, tcp_supervisor_task]
+                .into_iter()
+                .flatten(),
+        ) {
             let _cancelled = handle.await;
+        }
+        let endpoint = self.pipeline.endpoint.clone();
+        let local_port = self.local_udp_addr.port();
+        let udp_weak = Weak::clone(&self.udp_weak);
+        // Clear cached `quinn::Connection` handles from `PeerMuxState` (and drop them outside the
+        // `mux` lock) BEFORE detaching `PeerMuxSocket` from `ConnectionDriver`s: if `PeerMuxSocket`
+        // dropped a `Connection` inside `ConnectionDriver::poll`, it would re-enter that
+        // connection's already-held state mutex and self-deadlock.
+        let dropped_mux_conns = self
+            .pipeline
+            .mux
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_all_connections();
+        drop(dropped_mux_conns);
+        endpoint.close(VarInt::from_u32(0), b"device closed");
+        // Calling `rebind_abstract` twice replaces both `EndpointDriver`'s `socket` and `prev_socket`
+        // slots while dispatching `ConnectionEvent::Rebind` to every active or draining connection.
+        let detached: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(DetachedUdpSocket::new(local_port));
+        let _best_effort_first = endpoint.rebind_abstract(Arc::clone(&detached));
+        let _best_effort_second = endpoint.rebind_abstract(detached);
+        drop(endpoint);
+        drop(self);
+
+        // Let Quinn's `ConnectionDriver` tasks run one poll to consume `ConnectionEvent::Rebind` and
+        // drop their `PeerMuxSocket` + `MuxUdpPoller` clones of the physical `UdpSocket`.
+        for _ in 0..MAX_DETACH_YIELDS {
+            if udp_weak.strong_count() == 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..MAX_DETACH_SLEEPS {
+            if udp_weak.strong_count() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(DETACH_SLEEP_MS)).await;
         }
     }
     /// Re-verifies every currently open peer session against the live CRLs and SPKI pins,
@@ -620,8 +677,10 @@ impl QuinnBackend {
             addr: bind_addr,
             source: Box::new(source),
         })?;
+        let udp = Arc::new(udp);
+        let udp_weak = Arc::downgrade(&udp);
         let mux_socket = Arc::new(PeerMuxSocket::new(
-            Arc::new(udp),
+            udp,
             local_udp_addr,
             Arc::clone(&active.pipeline.mux),
             Arc::clone(&active.tcp_rx),
@@ -636,6 +695,7 @@ impl QuinnBackend {
                 addr: local_udp_addr,
                 source: Box::new(source),
             })?;
+        active.udp_weak = udp_weak;
         active.local_udp_addr = local_udp_addr;
         active
             .pipeline
@@ -682,6 +742,7 @@ impl QuinnBackend {
         let Some(old) = self.active.take() else {
             return;
         };
+        let mut peer_tasks = Vec::new();
         {
             let mut peers_guard = old
                 .pipeline
@@ -689,10 +750,10 @@ impl QuinnBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for peer in peers_guard.values_mut() {
-                peer.close_session(b"device closed");
+                peer_tasks.extend(peer.close_session_and_take_tasks(b"device closed"));
             }
         }
-        old.abort_and_await_tasks().await;
+        old.abort_and_await_tasks(peer_tasks).await;
     }
 
     fn build_local_bundle(
@@ -755,7 +816,7 @@ impl QuinnBackend {
             spec.mtu,
         )?;
 
-        let (local_udp_addr, endpoint, mux, tcp_rx, tcp_counters) =
+        let (local_udp_addr, udp_weak, endpoint, mux, tcp_rx, tcp_counters) =
             self.open_quic_endpoint(spec, client_cfg, server_cfg)?;
         let (local_tcp_addr, tcp_listener_task, tcp_supervisor_task) =
             self.start_tcp_fallback(&mux, &tcp_rx, &tcp_counters)?;
@@ -805,6 +866,7 @@ impl QuinnBackend {
             posture_policy,
             verifier,
             pipeline,
+            udp_weak,
             tcp_rx,
             tcp_counters,
             accept_task: Some(accept_task),
@@ -828,6 +890,7 @@ impl QuinnBackend {
     ) -> Result<
         (
             SocketAddr,
+            Weak<UdpSocket>,
             Endpoint,
             Arc<Mutex<PeerMuxState>>,
             Arc<TcpRxQueue>,
@@ -844,6 +907,8 @@ impl QuinnBackend {
             addr: bind_addr,
             source: Box::new(source),
         })?;
+        let udp = Arc::new(udp);
+        let udp_weak = Arc::downgrade(&udp);
         let tcp_rx = Arc::new(TcpRxQueue::new());
         let tcp_counters = Arc::new(TcpFallbackCounters::default());
         let mux = Arc::new(Mutex::new(PeerMuxState::with_tcp_fallback(
@@ -852,7 +917,7 @@ impl QuinnBackend {
             Arc::clone(&tcp_counters),
         )));
         let mux_socket = Arc::new(PeerMuxSocket::new(
-            Arc::new(udp),
+            udp,
             local_udp_addr,
             Arc::clone(&mux),
             Arc::clone(&tcp_rx),
@@ -868,7 +933,7 @@ impl QuinnBackend {
                 },
             )?;
         endpoint.set_default_client_config(client_cfg);
-        Ok((local_udp_addr, endpoint, mux, tcp_rx, tcp_counters))
+        Ok((local_udp_addr, udp_weak, endpoint, mux, tcp_rx, tcp_counters))
     }
 
     #[expect(
@@ -953,6 +1018,7 @@ impl QuinnBackend {
         let Some(old) = self.active.take() else {
             return Vec::new();
         };
+        let mut peer_tasks = Vec::new();
         let preserved = {
             let mux_guard = old
                 .pipeline
@@ -967,7 +1033,7 @@ impl QuinnBackend {
             peers_guard
                 .values_mut()
                 .map(|p| {
-                    p.close_session(b"rekey");
+                    peer_tasks.extend(p.close_session_and_take_tasks(b"rekey"));
                     PreservedPeer {
                         key: p.key,
                         allowed_ips: p.allowed_ips.clone(),
@@ -977,9 +1043,10 @@ impl QuinnBackend {
                 })
                 .collect()
         };
-        // Wait for all old background tasks (including egress holding the TUN `OwnedFd` and any TCP
-        // listener/supervisor tasks) to finish dropping descriptors before reopening on reconfigure.
-        old.abort_and_await_tasks().await;
+        // Wait for all old background tasks (including peer tasks, egress holding the TUN `OwnedFd`,
+        // TCP listener/supervisor tasks, and Quinn's `EndpointDriver`/`ConnectionDriver` UDP socket
+        // references) to finish dropping descriptors before reopening on reconfigure.
+        old.abort_and_await_tasks(peer_tasks).await;
         preserved
     }
 
@@ -1191,16 +1258,27 @@ fn apply_single_op(
                 .peers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(peer) = peers.get(key) {
-                pipe.mux
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .set_endpoint(*key, *endpoint);
+            if let Some(peer) = peers.get_mut(key) {
+                let prev_endpoint = {
+                    let mut mux = pipe.mux.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let prev = mux.endpoint_of(key);
+                    mux.set_endpoint(*key, *endpoint);
+                    prev
+                };
                 if let Some(conn) = &peer.connection {
                     // Send a 0-byte keepalive datagram immediately so the remote peer roams onto
                     // our new path without waiting for the next 25 s keepalive tick.
                     let _unreliable = conn.send_datagram(Bytes::new());
                 } else if peer.keepalive_s > 0 {
+                    // If a prior handshake attempt is stalled on a different unreachable endpoint
+                    // (e.g., bootstrap rotating from a non-hairpinning WAN IP to a LAN IP), abort
+                    // it so a fresh QUIC Initial targets the new endpoint immediately.
+                    if peer.connecting && prev_endpoint != Some(*endpoint) {
+                        if let Some(handle) = peer.connect_task.take() {
+                            handle.abort();
+                        }
+                        peer.connecting = false;
+                    }
                     ensure_connecting(pipe, *key, &mut peers);
                 }
             }
@@ -1273,11 +1351,10 @@ fn upsert_peer(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let trigger_handshake = if let Some(existing) = peers.get_mut(&key) {
-        let was_zero = existing.keepalive_s == 0;
         existing.update_allowed_ips(allowed_ips);
         existing.keepalive_s = keepalive_s;
         rearm_keepalive(&pipe.runtime, existing);
-        was_zero && keepalive_s > 0 && existing.connection.is_none()
+        keepalive_s > 0 && existing.connection.is_none() && !existing.connecting
     } else {
         let runtime = PeerRuntime::new(key, allowed_ips.to_vec(), keepalive_s);
         let start_now = keepalive_s > 0 && initial_endpoint.is_some();

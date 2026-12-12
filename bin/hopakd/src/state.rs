@@ -724,14 +724,39 @@ impl JoinAnchor {
         self.mesh == mesh && self.node == node && self.invite() == *invite
     }
 
+    /// Every literal address among the introducer's endpoints, in token order and deduplicated.
+    /// Empty when every endpoint in the token is a DNS name.
+    pub fn endpoint_candidates(&self) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for endpoint in &self.endpoints {
+            let addr = match endpoint {
+                IntroducerEndpoint::Local(addr) => Some(*addr),
+                IntroducerEndpoint::Static(endpoint) => endpoint.socket_addr(),
+            };
+            if let Some(addr) = addr
+                && !out.contains(&addr)
+            {
+                out.push(addr);
+            }
+        }
+        out
+    }
+
+    /// The introducer endpoint candidate at `index` (wrapping across [`Self::endpoint_candidates`]).
+    /// `None` when every endpoint is a DNS name.
+    pub fn endpoint_at(&self, index: usize) -> Option<SocketAddr> {
+        let candidates = self.endpoint_candidates();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.get(index % candidates.len()).copied()
+    }
+
     /// The endpoint the bootstrap tunnel's peer starts at: the first of the introducer's endpoints that is
     /// an address and needs no resolving, as the differ takes a member's first static candidate
     /// (`Peer::initial_endpoint`). `None` when every endpoint is a name.
     pub fn first_endpoint(&self) -> Option<SocketAddr> {
-        self.endpoints.iter().find_map(|endpoint| match endpoint {
-            IntroducerEndpoint::Local(addr) => Some(*addr),
-            IntroducerEndpoint::Static(endpoint) => endpoint.socket_addr(),
-        })
+        self.endpoint_at(0)
     }
 
     /// The join file of the state directory, or `None` before a join.
@@ -1153,5 +1178,34 @@ mod tests {
             JoinAnchor::from_text(&pinned_text.replace(&hex(&[0x7B; 32]), &hex(&[0x7B; 31]))),
             Err(11)
         );
+    }
+
+    #[test]
+    fn join_anchor_endpoint_candidates_deduplicates_skips_names_and_wraps() {
+        let mut anchor = join_anchor(JoinProgress::Enrolling {
+            since: WallTime::from(1_800_000_000),
+        });
+        let wan: SocketAddr = "198.51.100.10:51822".parse().unwrap();
+        let lan: SocketAddr = "192.0.2.10:51822".parse().unwrap();
+        let lan6: SocketAddr = "[2001:db8::10]:51822".parse().unwrap();
+        anchor.endpoints = vec![
+            IntroducerEndpoint::Static(wan.to_string().parse().unwrap()),
+            IntroducerEndpoint::Static("hub.example.net:51822".parse().unwrap()),
+            IntroducerEndpoint::Local(lan),
+            IntroducerEndpoint::Local(lan),
+            IntroducerEndpoint::Local(lan6),
+        ];
+        assert_eq!(anchor.endpoint_candidates(), vec![wan, lan, lan6]);
+        assert_eq!(anchor.first_endpoint(), Some(wan));
+        assert_eq!(anchor.endpoint_at(0), Some(wan));
+        assert_eq!(anchor.endpoint_at(1), Some(lan));
+        assert_eq!(anchor.endpoint_at(2), Some(lan6));
+        assert_eq!(anchor.endpoint_at(3), Some(wan));
+
+        anchor.endpoints = vec![IntroducerEndpoint::Static(
+            "hub.example.net:51822".parse().unwrap(),
+        )];
+        assert_eq!(anchor.endpoint_candidates(), []);
+        assert_eq!(anchor.endpoint_at(0), None);
     }
 }

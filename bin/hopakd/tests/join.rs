@@ -1963,6 +1963,132 @@ async fn a_join_whose_files_cannot_be_written_leaves_the_agent_on_the_keys_on_di
     drop(again.stop().await);
 }
 
+/// Connector that fails connect attempts while `fail_budget > 0`, otherwise hands a `DuplexStream`.
+#[derive(Debug)]
+struct FailBudgetDuplex {
+    to_test: mpsc::Sender<(ControlTarget, DuplexStream)>,
+    fail_budget: Arc<AtomicUsize>,
+}
+
+impl Connector for FailBudgetDuplex {
+    type Stream = DuplexStream;
+
+    fn connect(
+        &self,
+        target: &ControlTarget,
+    ) -> impl Future<Output = io::Result<DuplexStream>> + Send + 'static {
+        let should_fail = self
+            .fail_budget
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
+        let (target, to_test) = (*target, self.to_test.clone());
+        async move {
+            if should_fail {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            to_test
+                .send((target, server))
+                .await
+                .map_err(|_closed| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+            Ok(client)
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bootstrap_rotates_endpoints_on_connect_failure_and_keeps_working_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = AgentFiles::load(StateDir::new(dir.path())).unwrap();
+    let config = AgentConfig {
+        state_dir: dir.path().to_owned(),
+        coord_socket: dir.path().join("no-coordinator.sock"),
+        ports: Ports::default(),
+    };
+    let (to_test, mut streams) = mpsc::channel(4);
+    let fail_budget = Arc::new(AtomicUsize::new(1));
+    let connector = FailBudgetDuplex {
+        to_test,
+        fail_budget: Arc::clone(&fail_budget),
+    };
+    let agent = Agent::with_connector(files, &config, None, connector).with_wall_clock(clock(T0));
+    let (calls, inbox) = mpsc::channel(8);
+    let (stop, stopped) = watch::channel(false);
+    let driver = tokio::spawn(agent.run(inbox, stopped, None, None));
+
+    let request = |req: Req| {
+        let calls = calls.clone();
+        async move {
+            let (reply, answer) = oneshot::channel();
+            let request = wire::LocalRequest::from(req);
+            calls.send(LocalCall { request, reply }).await.unwrap();
+            answer.await.unwrap().reply.unwrap()
+        }
+    };
+    let status = || async {
+        let Reply::Status(doc) = request(Req::Status(wire::LocalStatus {})).await else {
+            panic!("status");
+        };
+        serde_json::from_str::<Value>(&doc.json).unwrap()
+    };
+
+    // Token carries a static WAN IP first and a local LAN IP second (mirroring non-hairpinning LAN).
+    let mut msg = token_message(SEED);
+    msg.introducer.as_mut().unwrap().endpoints = vec![
+        wire::token::Endpoint {
+            class: 2,
+            endpoint: "198.51.100.1:51822".into(),
+        },
+        wire::token::Endpoint {
+            class: 2,
+            endpoint: "hub.example.net:51822".into(),
+        },
+        wire::token::Endpoint {
+            class: 1,
+            endpoint: "192.0.2.10:51822".into(),
+        },
+    ];
+    let Reply::JoinStarted(started) = request(Req::Join(wire::LocalJoin {
+        token: token_text(&msg),
+    }))
+    .await
+    else {
+        panic!("join started");
+    };
+    let identity = SigPublicKey::try_from(started.identity_pub.as_slice()).unwrap();
+
+    // First attempt fails (WAN timed out): agent rotates to the LAN endpoint and connects on attempt 2.
+    let (target, stream) = streams.recv().await.unwrap();
+    let mut server = Server::new(stream);
+    assert_eq!(
+        status().await["bootstrap"]["peer"]["endpoint"],
+        "192.0.2.10:51822"
+    );
+
+    // Enrol succeeds on the LAN endpoint; stream closes after Ack so the agent switches to its mesh key.
+    play_enrolment(&mut server, &target, &identity, T0 + 2).await;
+    server.send(Msg::Ack(wire::Ack { stored: None })).await;
+    drop(server);
+
+    // Because the enrolment session was established, the working LAN endpoint is kept for the mesh attempt.
+    let (_mesh_target, mesh_stream) = streams.recv().await.unwrap();
+    assert_eq!(
+        status().await["bootstrap"]["peer"]["endpoint"],
+        "192.0.2.10:51822"
+    );
+    // Now make the next unconnected attempt fail: agent rotates back to the WAN endpoint.
+    fail_budget.store(1, Ordering::Release);
+    drop(mesh_stream);
+    let (_wrapped_target, _wrapped_stream) = streams.recv().await.unwrap();
+    assert_eq!(
+        status().await["bootstrap"]["peer"]["endpoint"],
+        "198.51.100.1:51822"
+    );
+
+    stop.send_replace(true);
+    drop(driver.await.unwrap());
+}
+
 proptest! {
     /// The join file's reader takes any text without panicking, and reads back what it writes.
     #[test]

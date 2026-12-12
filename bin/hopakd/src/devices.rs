@@ -798,6 +798,17 @@ pub(crate) fn keep_bootstrap(
     if kept != Some(peer.key) || gone {
         ops.push(peer.upsert());
     }
+    if let Some(endpoint) = peer.endpoint
+        && live.is_some_and(|live| {
+            live.iter()
+                .any(|stats| stats.key == peer.key && stats.endpoint.is_some_and(|cur| cur != endpoint))
+        })
+    {
+        ops.push(PeerOp::SetEndpoint {
+            key: peer.key,
+            endpoint,
+        });
+    }
     Some(peer.key)
 }
 
@@ -849,14 +860,24 @@ pub(crate) fn host_state_with_edge(
 /// The list that brings `hpk0`, which holds `live`, to the bootstrap tunnel `plan`: every other peer
 /// removed, then the coordinator host's peer created or, if it exists, brought to the plan. An `Upsert` is
 /// declarative, so a peer that exists keeps its session and its endpoint and gets the plan's allowed address
-/// and keepalive (DESIGN.md section 5.2).
+/// and keepalive (DESIGN.md section 5.2); when the bootstrap endpoint rotated to a different candidate than
+/// the live peer currently targets, an explicit `SetEndpoint` redirects the peer to the new candidate.
 pub(crate) fn bootstrap_ops(plan: &Bootstrap, live: &[PeerStats]) -> Vec<PeerOp> {
     let peer = plan.peer.key;
-    live.iter()
+    let mut ops: Vec<PeerOp> = live
+        .iter()
         .filter(|stats| stats.key != peer)
         .map(|stats| PeerOp::Remove { key: stats.key })
         .chain([plan.peer.upsert()])
-        .collect()
+        .collect();
+    if let Some(endpoint) = plan.peer.endpoint
+        && live
+            .iter()
+            .any(|stats| stats.key == peer && stats.endpoint.is_some_and(|cur| cur != endpoint))
+    {
+        ops.push(PeerOp::SetEndpoint { key: peer, endpoint });
+    }
+    ops
 }
 
 /// What one apply did.
@@ -1733,6 +1754,32 @@ pub(crate) mod tests {
         assert_eq!(allowed_ips, &[plan.peer.allowed]);
         assert_eq!((*keepalive_s, *initial_endpoint), (25, plan.peer.endpoint));
         assert_eq!(keys(&bootstrap_ops(&plan, &[])), [(false, plan.peer.key)]);
+
+        // When the live peer already targets a different endpoint (e.g. unreachable WAN IP),
+        // rotating the bootstrap plan to a new endpoint emits an explicit SetEndpoint.
+        let rotated_ep: SocketAddr = "192.0.2.99:51822".parse().unwrap();
+        let mut rotated_plan = plan;
+        rotated_plan.peer.endpoint = Some(rotated_ep);
+        let mut existing = stats(plan.peer.key);
+        existing.endpoint = plan.peer.endpoint;
+        let ops = bootstrap_ops(&rotated_plan, &[existing]);
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                PeerOp::SetEndpoint { key, endpoint }
+                    if *key == plan.peer.key && *endpoint == rotated_ep
+            )),
+            "expected SetEndpoint to rotated endpoint, got {ops:?}"
+        );
+
+        // When the live peer already matches the desired endpoint, no redundant SetEndpoint is emitted.
+        let mut already_rotated = stats(plan.peer.key);
+        already_rotated.endpoint = Some(rotated_ep);
+        let ops = bootstrap_ops(&rotated_plan, &[already_rotated]);
+        assert!(
+            !ops.iter().any(|op| matches!(op, PeerOp::SetEndpoint { .. })),
+            "unexpected SetEndpoint when endpoint already matches: {ops:?}"
+        );
     }
 
     /// In-memory `WgBackend` for testing `Slot<B>` gateway role loss without kernel devices (ISSUES #55).

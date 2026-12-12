@@ -1069,3 +1069,70 @@ impl AsyncUdpSocket for PeerMuxSocket {
         false
     }
 }
+
+/// Write-readiness poller for [`DetachedUdpSocket`]: always immediately ready so closing
+/// connections never block waiting on a closed OS descriptor.
+#[derive(Debug)]
+struct DetachedUdpPoller;
+
+impl UdpPoller for DetachedUdpPoller {
+    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Descriptor-free `quinn::AsyncUdpSocket` swapped into a closing `quinn::Endpoint` via
+/// `rebind_abstract` during reconfigure or shutdown so Quinn's `EndpointDriver` and draining
+/// `ConnectionDriver` tasks release the real OS `UdpSocket` synchronously before the port is
+/// rebound (`WgError::Busy` / `EADDRINUSE` prevention).
+#[derive(Debug)]
+pub(crate) struct DetachedUdpSocket {
+    local_port: u16,
+}
+
+impl DetachedUdpSocket {
+    /// Creates a detached placeholder socket reporting `local_port` on its virtual IPv6 address.
+    pub(crate) const fn new(local_port: u16) -> Self {
+        Self { local_port }
+    }
+}
+
+impl AsyncUdpSocket for DetachedUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(DetachedUdpPoller)
+    }
+
+    fn try_send(&self, _transmit: &Transmit) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _cx: &mut Context<'_>,
+        _bufs: &mut [IoSliceMut<'_>],
+        _meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            self.local_port,
+            0,
+            0,
+        )))
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}

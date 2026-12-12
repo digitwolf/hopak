@@ -388,9 +388,26 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
     fn control_closed(&mut self, why: String, retry_after: Option<Duration>) {
         // The first failure of a run of them, or the end of a session, is worth a warning; the attempts
         // that follow are not.
-        let loud = self.control.session().is_some() || self.control.last_error().is_none();
+        let had_session = self.control.session().is_some();
+        let loud = had_session || self.control.last_error().is_none();
         let now = Instant::now();
         let next = self.join_ended(&why);
+        // When a bootstrap connection attempt fails before establishing a control session (e.g. a
+        // static WAN endpoint blocked by NAT hairpinning on the LAN), rotate to the next introducer
+        // endpoint candidate from the join token and immediately update the bootstrap peer.
+        if !had_session
+            && matches!(self.upstream, Upstream::Joining { .. })
+            && let Some(anchor) = self.join_anchor.as_ref()
+            && anchor.endpoint_candidates().len() > 1
+        {
+            self.bootstrap_endpoint_index = self.bootstrap_endpoint_index.wrapping_add(1);
+            let next_endpoint = anchor.endpoint_at(self.bootstrap_endpoint_index);
+            tracing::info!(
+                endpoint = ?next_endpoint,
+                "rotating bootstrap introducer endpoint after failed control attempt"
+            );
+            self.rebuild_at = now;
+        }
         let pause = if next.is_some_and(|next| next.at_once) {
             self.control.close_at_once(why, now);
             Duration::ZERO
