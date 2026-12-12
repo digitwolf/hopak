@@ -1,0 +1,100 @@
+Package: hopak
+Version: 0.3.0
+Architecture: arm64
+Maintainer: Hopak Release Engineering <noreply@users.noreply.github.com>
+Installed-Size: 23936
+Depends: nftables, iproute2, systemd, systemd-resolved
+Recommends: wireguard-tools
+Filename: pool/main/h/hopak/hopak_0.3.0_arm64.deb
+Size: 8278702
+MD5sum: 13112b9989df6e6247c018c4747b2929
+SHA1: 9feaabcd0aa863fec71a804e1b453351afbddd01
+SHA256: ecdb9dc8b1982c8c190fcea33e22a7e8e1bd2ad54c30d31a0ca5aa91a3a20d24
+Section: net
+Priority: optional
+Homepage: https://github.com/digitwolf/hopak
+Description: Hopak managed WireGuard and PQC QUIC mesh VPN
+ Installs the hopakd agent, hopak-coord coordinator, hopak CLI,
+ systemd units, sysusers definitions, kernel module autoload rules,
+ and Ubuntu unattended-upgrades origin configuration.
+
+Package: hopak
+Version: 0.4.0
+Architecture: arm64
+Maintainer: Hopak Release Engineering <noreply@users.noreply.github.com>
+Installed-Size: 24796
+Depends: nftables, iproute2, systemd, systemd-resolved
+Recommends: wireguard-tools
+Filename: pool/main/h/hopak/hopak_0.4.0_arm64.deb
+Size: 8563170
+MD5sum: 5f646d0699c57ec41439662a4180a920
+SHA1: ab8778681c32ac0540f2783f9bc34f9b9f2b1a4d
+SHA256: 36384acdecae40ddcbb2121d3055648574ecb133c82f712b350c8fb120c8fbc5
+Section: net
+Priority: optional
+Homepage: https://github.com/digitwolf/hopak
+Description: Hopak managed WireGuard and PQC QUIC mesh VPN
+ Installs the hopakd agent, hopak-coord coordinator, hopak CLI,
+ systemd units, sysusers definitions, kernel module autoload rules,
+ and Ubuntu unattended-upgrades origin configuration.
+
+Package: hopak
+Version: 0.5.0
+Architecture: arm64
+Maintainer: Hopak Release Engineering <noreply@users.noreply.github.com>
+Installed-Size: 28848
+Depends: nftables, iproute2, systemd, systemd-resolved, libtss2-esys-3.0.2-0t64, libtss2-mu-4.0.1-0t64, libtss2-sys1t64, libtss2-tctildr0t64, libtss2-tcti-device0t64
+Recommends: wireguard-tools
+Filename: pool/main/h/hopak/hopak_0.5.0_arm64.deb
+Size: 9530260
+MD5sum: 79e651826a170f63bdc37b6bf64afd3c
+SHA1: 41145b2a0e9a6ea09a0d27a7dae91f6498d6bf02
+SHA256: 558df0ffae69134354d5bb25be53a601cbb071dacbf87a8124ccb298863926f6
+Section: net
+Priority: optional
+Homepage: https://github.com/digitwolf/hopak
+Description: Hopak managed WireGuard and PQC QUIC mesh VPN
+ Installs the hopakd agent, hopak-coord coordinator, hopak CLI,
+ systemd units, sysusers definitions, kernel module autoload rules,
+ and Ubuntu unattended-upgrades origin configuration.
+
+Package: hopak
+Version: 0.7.0
+Architecture: arm64
+Maintainer: Hopak Release Engineering <noreply@users.noreply.github.com>
+Installed-Size: 29492
+Depends: nftables, iproute2, systemd, systemd-resolved, libtss2-esys-3.0.2-0t64, libtss2-mu-4.0.1-0t64, libtss2-sys1t64, libtss2-tctildr0t64, libtss2-tcti-device0t64
+Recommends: wireguard-tools
+Filename: pool/main/h/hopak/hopak_0.7.0_arm64.deb
+Size: 9770436
+MD5sum: 24bbb2db4bbe917ae2b0640de1682d9b
+SHA1: 5e7eb99910f8bc918c8f148f36c486e3acbfd4b8
+SHA256: 57d5727af20a419cf8c45912aebff85541adf15591e1fe05f114f2d510d9e8d9
+Section: net
+Priority: optional
+Homepage: https://github.com/digitwolf/hopak
+Description: Hopak managed WireGuard and PQC QUIC mesh VPN
+ Installs the hopakd agent, hopak-coord coordinator, hopak CLI,
+ systemd units, sysusers definitions, kernel module autoload rules,
+ and Ubuntu unattended-upgrades origin configuration.
+
+Package: hopak
+Version: 0.8.0
+Architecture: arm64
+Maintainer: Hopak Release Engineering <noreply@users.noreply.github.com>
+Installed-Size: 30980
+Depends: nftables, iproute2, systemd, systemd-resolved, libtss2-esys-3.0.2-0t64, libtss2-mu-4.0.1-0t64, libtss2-sys1t64, libtss2-tctildr0t64, libtss2-tcti-device0t64
+Recommends: wireguard-tools
+Filename: pool/main/h/hopak/hopak_0.8.0_arm64.deb
+Size: 10202332
+MD5sum: 8d4aa6a12a5fc7c1fb7afd78415d5fc0
+SHA1: d9e7e7d1603ddcf2494e06d0ff573cd6d39a9666
+SHA256: 26e8a14aa1f8639a8ffd695eb59ee5acfea1432c2a4976f677a6804871260e0e
+Section: net
+Priority: optional
+Homepage: https://github.com/digitwolf/hopak
+Description: Hopak managed WireGuard and PQC QUIC mesh VPN
+ Installs the hopakd agent, hopak-coord coordinator, hopak CLI,
+ systemd units, sysusers definitions, kernel module autoload rules,
+ and Ubuntu unattended-upgrades origin configuration.
+
