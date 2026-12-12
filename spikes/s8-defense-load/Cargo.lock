@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "hopak-policy",
  "hopak-proto",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-pki"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-policy"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "hopak-proto",
  "thiserror",
@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-proto"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-quinn"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "hopak-trust"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",

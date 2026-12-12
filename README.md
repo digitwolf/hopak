@@ -10,7 +10,7 @@
 
 **[Project overview & landing page → digitwolf.github.io/hopak](https://digitwolf.github.io/hopak/)**
 
-Hopak (гопак, say *HO-pak*) is a self-hosted post-quantum private mesh VPN in Rust (`MIT OR Apache-2.0`, `v0.7.0`) that connects your Linux servers, laptops, iPhones, and Android devices into one encrypted network using **CNSA 2.0 Post-Quantum QUIC + X.509 `ML-DSA` certificate-based mTLS by default** (with WireGuard built in as a selectable fallback)—**without handing your keys or firewall rules to a cloud vendor**.
+Hopak (гопак, say *HO-pak*) is a self-hosted post-quantum private mesh VPN in Rust (`MIT OR Apache-2.0`, `v0.8.0`) that connects your Linux servers, laptops, iPhones, and Android devices into one encrypted network using **CNSA 2.0 Post-Quantum QUIC + X.509 `ML-DSA` certificate-based mTLS by default** (with WireGuard built in as a selectable fallback)—**without handing your keys or firewall rules to a cloud vendor**.
 
 ### Why Hopak? (The Top 3 Problems It Solves)
 
@@ -23,7 +23,7 @@ Hopak (гопак, say *HO-pak*) is a self-hosted post-quantum private mesh VPN 
 - **Sovereign Linux & Rust Engineers:** Linking home servers and cloud VPS nodes across NATs with `[[test]]`-verified TOML access rules, `<1 s` peer gossip revocation, and permissive `MIT OR Apache-2.0` licensing.
 - **Hostile-Network & Post-Quantum Adopters:** Running full `ML-KEM-1024` + `ML-DSA-87` X.509 certificate-authenticated QUIC tunnels by default with `AES-256-GCM-SIV` stealth framing, automatic TCP/443 fallback, CGNAT-safe UDP flood defense, and selectable WireGuard fallback whenever needed.
 
-> **Alpha Disclaimer (`v0.7.0`):** All 19 workspace crates (17 libraries, 2 binaries), a 56-finding internal security review (`review/README.md`), Miri (`hopak-host`, `hopak-ffi`), real-kernel `netns` / Docker labs (including TCP/443 fallback), and 19 libFuzzer targets pass. Hopak has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
+> **Alpha Disclaimer (`v0.8.0`):** All 19 workspace crates (17 libraries, 2 binaries), a 56-finding internal security review (`review/README.md`), Miri (`hopak-host`, `hopak-ffi`), real-kernel `netns` / Docker labs (including TCP/443 fallback), and 19 libFuzzer targets pass. Hopak has not yet undergone an independent third-party cryptographic audit—do not rely on it for life-or-safety risk yet.
 
 ### Create Your Network in 3 Steps (Quick Start)
 
