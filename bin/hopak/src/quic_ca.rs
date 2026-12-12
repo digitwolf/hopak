@@ -14,10 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use hopak_pki::{
-    DEFAULT_ROOT_CA_LIFETIME_SECS, IpSubtree, IssuingCa, LeafClaims, LeafUsage, NameConstraintsSpec,
-    OFFICIAL_ROOT_CAS, PkiKeyPair, PkiSigAlg, RevokedSerialEntry, RootCa, SubjectAltName, VerifiedCsr,
-    cert_sha256_hex, decode_pem_cert_chain_or_der, decode_pem_or_der, encode_pem, extract_basic_constraints,
-    extract_cert_serial as pki_extract_serial, extract_cert_validity, peer_mesh_dns_name,
+    CERT_ROTATION_SECS, DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS, DEFAULT_ROOT_CA_LIFETIME_SECS, IpSubtree,
+    IssuingCa, LeafClaims, LeafUsage, NameConstraintsSpec, OFFICIAL_ROOT_CAS, PkiKeyPair, PkiSigAlg,
+    RevokedSerialEntry, RootCa, SubjectAltName, VerifiedCsr, cert_sha256_hex, decode_pem_cert_chain_or_der,
+    decode_pem_or_der, encode_pem, extract_basic_constraints, extract_cert_serial as pki_extract_serial,
+    extract_cert_validity, peer_mesh_dns_name,
 };
 use hopak_proto::{AttestationLevel, MeshId, RevocationReason, SecurityPosture, WgPublicKey};
 use hopak_quinn::certs::PEER_SAN_DNS;
@@ -33,8 +34,8 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::args::{
-    DAY, QuicCaCrlArgs, QuicCaCsrArgs, QuicCaExportArgs, QuicCaInitArgs, QuicCaInitIntermediateArgs,
-    QuicCaIssueArgs, QuicCaRootsArgs,
+    DAY, QuicCaBootstrapArgs, QuicCaCrlArgs, QuicCaCsrArgs, QuicCaExportArgs, QuicCaInitArgs,
+    QuicCaInitIntermediateArgs, QuicCaIssueArgs, QuicCaRootsArgs,
 };
 use crate::secret_file::write_atomic_0600;
 
@@ -332,41 +333,89 @@ fn extract_peer_from_csr(verified: &VerifiedCsr) -> anyhow::Result<WgPublicKey> 
     bail!("CSR lacks `urn:hopak:peer:<HEX64>` SubjectAltName URI")
 }
 
-fn resolve_subject_peer_and_spki(args: &QuicCaIssueArgs) -> anyhow::Result<(WgPublicKey, Vec<u8>)> {
-    if let Some(csr_path) = &args.csr {
+fn resolve_peer_and_spki(
+    csr: Option<&Path>,
+    state_dir: Option<&Path>,
+    spki: Option<&Path>,
+    peer_key: Option<WgPublicKey>,
+    sig: PqSig,
+) -> anyhow::Result<(WgPublicKey, Vec<u8>)> {
+    if let Some(csr_path) = csr {
+        if state_dir.is_some() || spki.is_some() {
+            bail!("`--csr` cannot be combined with `--state-dir` or `--spki`");
+        }
         let raw_csr = fs::read(csr_path).with_context(|| format!("reading CSR {}", csr_path.display()))?;
         let verified = VerifiedCsr::parse_and_verify(&raw_csr)
             .with_context(|| format!("verifying PKCS#10 CSR Proof-of-Possession {}", csr_path.display()))?;
         let csr_peer = extract_peer_from_csr(&verified)?;
-        if let Some(expected) = args.peer_key
+        if let Some(expected) = peer_key
             && expected != csr_peer
         {
             bail!("CSR peer key {csr_peer} does not match `--peer-key {expected}`");
         }
         return Ok((csr_peer, verified.spki_der().to_vec()));
     }
-    match (&args.state_dir, &args.spki, args.peer_key) {
-        (Some(state_dir), None, None) => {
+    match (state_dir, spki, peer_key) {
+        (Some(state_dir), None, expected_peer) => {
             let dir = StateDir::new(state_dir);
             dir.ensure()
                 .with_context(|| format!("ensuring state directory {}", state_dir.display()))?;
             let (keys, _) = NodeKeys::load_or_create(&dir, &Random::system())
                 .with_context(|| format!("loading node keys in {}", state_dir.display()))?;
+            let actual_peer = keys.mesh.public_key();
+            if let Some(expected) = expected_peer
+                && expected != actual_peer
+            {
+                bail!("state dir peer key {actual_peer} does not match `--peer-key {expected}`");
+            }
             let (quic_seed, _) = load_or_create_quic_seed(&dir, &Random::system())
                 .with_context(|| format!("loading QUIC identity seed in {}", state_dir.display()))?;
-            let spki = derive_participant_spki_from_seed(&quic_seed, keys.mesh.public_key(), args.sig)
+            let spki_der = derive_participant_spki_from_seed(&quic_seed, actual_peer, sig)
                 .context("deriving participant SPKI")?;
-            Ok((keys.mesh.public_key(), spki))
+            Ok((actual_peer, spki_der))
         }
         (None, Some(spki_path), Some(peer_key)) => {
-            let spki = fs::read(spki_path)
+            let spki_der = fs::read(spki_path)
                 .with_context(|| format!("reading participant SPKI {}", spki_path.display()))?;
-            Ok((peer_key, spki))
+            Ok((peer_key, spki_der))
         }
         _ => bail!(
             "provide `--csr <PATH>`, `--state-dir <DIR>`, or both `--spki <PATH>` and `--peer-key <PUB>`"
         ),
     }
+}
+
+fn resolve_subject_peer_and_spki(args: &QuicCaIssueArgs) -> anyhow::Result<(WgPublicKey, Vec<u8>)> {
+    resolve_peer_and_spki(
+        args.csr.as_deref(),
+        args.state_dir.as_deref(),
+        args.spki.as_deref(),
+        args.peer_key,
+        args.sig,
+    )
+}
+
+fn resolve_optional_bootstrap_subject(
+    args: &QuicCaBootstrapArgs,
+) -> anyhow::Result<Option<(WgPublicKey, Vec<u8>)>> {
+    if args.csr.is_none() && args.state_dir.is_none() && args.spki.is_none() && args.peer_key.is_none() {
+        return Ok(None);
+    }
+    if args.csr.is_none() && args.state_dir.is_none() && args.spki.is_none() {
+        bail!(
+            "`--peer-key` alone cannot mint a bootable `hopakd` leaf because `hopakd` derives its \
+             ML-DSA key from `<state_dir>/quic.key`; pass `--state-dir <DIR>`, `--csr <PATH>`, or \
+             `--spki <PATH> --peer-key <B64>`"
+        );
+    }
+    resolve_peer_and_spki(
+        args.csr.as_deref(),
+        args.state_dir.as_deref(),
+        args.spki.as_deref(),
+        args.peer_key,
+        args.sig,
+    )
+    .map(Some)
 }
 
 fn build_requested_posture(args: &QuicCaIssueArgs) -> anyhow::Result<Option<SecurityPosture>> {
@@ -660,4 +709,177 @@ pub fn roots(args: &QuicCaRootsArgs, out: &mut impl Write) -> anyhow::Result<()>
         }
     }
     Ok(())
+}
+
+/// Guided one-command 3-tier PKI bootstrap (`bootstrap`, `DESIGN.md` section 10.4, row 177):
+/// creates a Tier-0 [`RootCa`], a mesh-constrained Tier-1 [`IssuingCa`], an initial empty Tier-1
+/// RFC 5280 CRL, and optionally a first Tier-2 operational leaf + `[leaf, issuing_ca]` PEM chain.
+pub fn bootstrap(args: &QuicCaBootstrapArgs, out: &mut impl Write) -> anyhow::Result<()> {
+    let mesh_id = parse_mesh_id_hex(&args.mesh_id)?;
+    let mut cidrs = Vec::with_capacity(args.subnets.len());
+    for cidr in &args.subnets {
+        cidrs.push(parse_ip_subtree(cidr)?);
+    }
+    let subject = resolve_optional_bootstrap_subject(args)?;
+    let constraints = NameConstraintsSpec::for_mesh(mesh_id, cidrs);
+    fs::create_dir_all(&args.out_dir)
+        .with_context(|| format!("creating bootstrap directory {}", args.out_dir.display()))?;
+
+    let now = now_unix();
+    let alg = pki_alg_of(args.sig);
+
+    let root_key = PkiKeyPair::generate(alg).context("generating Tier-0 Root CA keypair")?;
+    let root_key_path = args.out_dir.join("root-ca.key");
+    let root_cert_path = args.out_dir.join("root-ca.crt");
+    let root_prot = save_ca_key(&root_key_path, &root_key, args.passphrase_file.as_deref())?;
+    let root = RootCa::new_root(
+        root_key,
+        "Hopak Mesh Root CA",
+        now.saturating_sub(60),
+        DEFAULT_ROOT_CA_LIFETIME_SECS,
+    )
+    .context("signing Tier-0 Root CA certificate")?;
+    write_public_file(&root_cert_path, root.cert_pem().as_bytes())?;
+
+    let ica_key = PkiKeyPair::generate(alg).context("generating Tier-1 Issuing CA keypair")?;
+    let ica_key_path = args.out_dir.join("issuing-ca.key");
+    let ica_cert_path = args.out_dir.join("issuing-ca.crt");
+    let ica_prot = save_ca_key(&ica_key_path, &ica_key, args.passphrase_file.as_deref())?;
+    let ica = root
+        .issue_issuing_ca(
+            ica_key,
+            "Hopak Mesh Issuing CA",
+            Some(&constraints),
+            now.saturating_sub(60),
+            DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS,
+        )
+        .context("signing Tier-1 Issuing CA certificate")?;
+    write_public_file(&ica_cert_path, ica.cert_pem().as_bytes())?;
+
+    let crl_path = args.out_dir.join("issuing-ca.crl");
+    let crl = ica
+        .issue_crl(1, now, now.saturating_add(30 * DAY), &[])
+        .context("signing initial Tier-1 Issuing CA CRL")?;
+    write_public_file(&crl_path, crl.crl_pem.as_bytes())?;
+
+    let chain_path = match subject {
+        Some((peer_key, spki_der)) => Some(bootstrap_first_leaf(
+            args, &ica, mesh_id, peer_key, &spki_der, now,
+        )?),
+        None => None,
+    };
+    print_bootstrap_summary(
+        args,
+        (root_prot, &root_key_path, &root_cert_path, root.cert_der()),
+        (ica_prot, &ica_key_path, &ica_cert_path, &crl_path),
+        chain_path.as_deref(),
+        out,
+    )
+}
+
+fn print_bootstrap_summary(
+    args: &QuicCaBootstrapArgs,
+    root_info: (&str, &Path, &Path, &[u8]),
+    ica_info: (&str, &Path, &Path, &Path),
+    chain_path: Option<&Path>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let (root_prot, root_key_path, root_cert_path, root_der) = root_info;
+    let (ica_prot, ica_key_path, ica_cert_path, crl_path) = ica_info;
+    writeln!(
+        out,
+        "3-tier PKI bootstrapped in {} ({}):",
+        args.out_dir.display(),
+        args.sig
+    )?;
+    writeln!(
+        out,
+        "  Tier-0 Root CA:    {} ({root_prot}, move offline) / {} (sha256 {})",
+        root_key_path.display(),
+        root_cert_path.display(),
+        cert_sha256_hex(root_der)
+    )?;
+    writeln!(
+        out,
+        "  Tier-1 Issuing CA: {} ({ica_prot}) / {} (NameConstraints locked to mesh)",
+        ica_key_path.display(),
+        ica_cert_path.display()
+    )?;
+    writeln!(
+        out,
+        "  Tier-1 CRL #1:     {} (0 revoked, valid 30d)",
+        crl_path.display()
+    )?;
+    if let Some(chain) = chain_path {
+        writeln!(
+            out,
+            "  Tier-2 Leaf Chain: {} (signed for node SPKI; private key stays in <state_dir>/quic.key)",
+            chain.display()
+        )?;
+    }
+    writeln!(out, "\nNext steps:")?;
+    writeln!(
+        out,
+        "  1. Move {} to offline cold storage.",
+        root_key_path.display()
+    )?;
+    if let Some(chain) = chain_path {
+        writeln!(
+            out,
+            "  2. Enable 3-tier Owner-CA in /var/lib/hopak/settings:\n     \
+             cert_mode = owner-ca\n     owner_ca_cert = {}\n     participant_cert = {}",
+            root_cert_path.display(),
+            chain.display()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "  2. Issue node leaves from the Tier-1 Issuing CA:\n     \
+             hopak admin quic-ca issue --ca-seed {} --ca-cert {} --csr <node.csr> \
+             --mesh-id {} --pem-chain --out <chain.pem>",
+            ica_key_path.display(),
+            ica_cert_path.display(),
+            args.mesh_id
+        )?;
+    }
+    Ok(())
+}
+
+fn bootstrap_first_leaf(
+    args: &QuicCaBootstrapArgs,
+    ica: &IssuingCa,
+    mesh_id: MeshId,
+    peer_key: WgPublicKey,
+    spki_der: &[u8],
+    now: u64,
+) -> anyhow::Result<std::path::PathBuf> {
+    let mut claims = LeafClaims::new().with_mesh_id(mesh_id).with_peer_key(peer_key);
+    for &role in &args.roles {
+        claims = claims.with_role(role);
+    }
+    let dns = peer_mesh_dns_name(peer_key, mesh_id);
+    let cn = match &args.node_name {
+        Some(name) if !name.trim().is_empty() => format!("hopak-{}", name.trim()),
+        _ => format!("hopak-peer-{peer_key}"),
+    };
+    let short_cn = cn.get(..cn.len().min(32)).unwrap_or("hopak-peer");
+    let leaf_der = ica
+        .issue_operational_leaf(
+            spki_der,
+            short_cn,
+            &[SubjectAltName::Dns(dns)],
+            &claims,
+            LeafUsage::MutualPeerAuth,
+            now.saturating_sub(60),
+            CERT_ROTATION_SECS,
+        )
+        .context("signing bootstrapped Tier-2 operational leaf certificate")?;
+
+    let leaf_pem = encode_pem("CERTIFICATE", &leaf_der);
+    write_public_file(&args.out_dir.join("leaf.crt"), leaf_pem.as_bytes())?;
+    let mut bundle = leaf_pem;
+    bundle.push_str(&ica.cert_pem());
+    let chain_path = args.out_dir.join("chain.pem");
+    write_public_file(&chain_path, bundle.as_bytes())?;
+    Ok(chain_path)
 }

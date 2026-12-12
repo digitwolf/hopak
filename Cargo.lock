@@ -822,6 +822,7 @@ dependencies = [
  "qrcode",
  "ratatui",
  "rustix",
+ "rustls-pki-types",
  "serde_json",
  "sha2",
  "tempfile",

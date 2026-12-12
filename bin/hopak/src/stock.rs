@@ -122,6 +122,9 @@ pub struct StockConfig<'a> {
     pub gateway_spki: Option<QuicSpkiCommit>,
     /// Where the app sends its handshakes: the gateway member's `spoke_endpoint`, or its LAN address.
     pub endpoint: &'a Endpoint,
+    /// Optional validated LAN `host:port` embedded as `# Hopak-LanEndpoint: <HOST:PORT>` so mobile
+    /// clients roam between home LAN and WAN using a single profile (`DESIGN.md` row 177).
+    pub lan_endpoint: Option<&'a Endpoint>,
     /// The mesh's two prefixes, the only ones routed into the tunnel without the internet exit.
     pub plan: AddressPlan,
     /// The resolvers of a device with the internet exit, whose configuration then routes everything into
@@ -167,6 +170,9 @@ pub fn render(config: &StockConfig<'_>) -> Zeroizing<String> {
         text.push('\n');
     }
     let _infallible = writeln!(text, "Endpoint = {}", config.endpoint);
+    if let Some(lan_ep) = config.lan_endpoint {
+        let _infallible = writeln!(text, "# Hopak-LanEndpoint: {lan_ep}");
+    }
     let _infallible = writeln!(
         text,
         "AllowedIPs = {}",
@@ -232,6 +238,7 @@ mod tests {
             quic_seed: None,
             gateway_spki: None,
             endpoint: &endpoint,
+            lan_endpoint: None,
             plan: plan(),
             exit: None,
         };
@@ -282,6 +289,7 @@ PersistentKeepalive = 25
             quic_seed: None,
             gateway_spki: None,
             endpoint: &endpoint,
+            lan_endpoint: None,
             plan: plan(),
             exit: Some(&one),
         };
@@ -407,6 +415,7 @@ PersistentKeepalive = 25
             quic_seed: Some(&quic_seed),
             gateway_spki: Some(gw_spki),
             endpoint: &endpoint,
+            lan_endpoint: None,
             plan: plan(),
             exit: None,
         });
@@ -418,5 +427,36 @@ PersistentKeepalive = 25
             "{}",
             text.as_str()
         );
+        assert!(!text.contains("# Hopak-LanEndpoint:"), "{}", text.as_str());
+    }
+
+    #[test]
+    fn lan_endpoint_emits_single_profile_hopak_lan_endpoint_directive() {
+        let private_key = WgSecretKey::from_bytes(&[0x11; 32]);
+        let endpoint: Endpoint = "home.example.net:51822".parse().unwrap();
+        let lan_ep: Endpoint = "192.0.2.10:51822".parse().unwrap();
+        let (v4, v6) = plan().app(NodeId::new(20).unwrap()).unwrap();
+        let gateway_key = WgPublicKey::from_bytes(std::array::from_fn(|i| u8::try_from(i).unwrap()));
+        let text = render(&StockConfig {
+            private_key: Some(&private_key),
+            v4,
+            v6,
+            mtu: 1280,
+            gateway_key,
+            psk: None,
+            quic_seed: None,
+            gateway_spki: None,
+            endpoint: &endpoint,
+            lan_endpoint: Some(&lan_ep),
+            plan: plan(),
+            exit: None,
+        });
+        assert!(
+            text.contains("Endpoint = home.example.net:51822\n# Hopak-LanEndpoint: 192.0.2.10:51822\n"),
+            "{}",
+            text.as_str()
+        );
+        let _err = "not-a-host-port".parse::<Endpoint>().unwrap_err();
+        let _err = "192.0.2.10:0".parse::<Endpoint>().unwrap_err();
     }
 }

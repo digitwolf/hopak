@@ -871,6 +871,9 @@ pub enum QuicCaCommand {
     Crl(QuicCaCrlArgs),
     /// Show or export Hopak's compiled-in official Root CA trust anchors (`G1`, `G2`, `E1`).
     Roots(QuicCaRootsArgs),
+    /// Guided one-command 3-tier PKI bootstrap (`RootCa` -> `IssuingCa` + `NameConstraints` + CRL +
+    /// optional leaf).
+    Bootstrap(QuicCaBootstrapArgs),
 }
 
 /// `admin quic-ca init`.
@@ -1104,6 +1107,49 @@ pub struct QuicCaRootsArgs {
     /// Print compiled-in Root CA metadata as JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+/// `admin quic-ca bootstrap`.
+#[cfg(feature = "backend-quinn")]
+#[derive(Debug, Clone, Args)]
+pub struct QuicCaBootstrapArgs {
+    /// 64-hex `MeshId` scoping the Tier-1 Issuing CA's critical `NameConstraints`.
+    #[arg(long, value_name = "HEX64")]
+    pub mesh_id: String,
+    /// Output directory where `root-ca.{crt,key}`, `issuing-ca.{crt,key,crl}`, and optional leaf
+    /// artifacts are written.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: PathBuf,
+    /// Optional node label included in Common Names and next-step instructions.
+    #[arg(long, value_name = "NAME")]
+    pub node_name: Option<String>,
+    /// Optional local node `<state_dir>` (e.g. `/var/lib/hopak`) whose `quic.key`-derived SPKI
+    /// and WireGuard public key will be signed into `leaf.crt` and `chain.pem` (`[leaf, issuing_ca]`).
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Optional PKCS#10 CSR produced by `hopak admin quic-ca csr` for the first Tier-2 leaf.
+    #[arg(long, value_name = "PATH")]
+    pub csr: Option<PathBuf>,
+    /// Optional raw SPKI DER exported by `hopak admin quic-ca export-spki` (requires `--peer-key`).
+    #[arg(long, value_name = "PATH")]
+    pub spki: Option<PathBuf>,
+    /// Peer WireGuard public key (base64): required with `--spki`, or optionally checked against
+    /// `--state-dir` / `--csr`.
+    #[arg(long, value_name = "B64")]
+    pub peer_key: Option<WgPublicKey>,
+    /// Optional operational role stamped on the bootstrapped Tier-2 leaf (`hub`, `spoke`, `gateway`,
+    /// `exit`, `relay`, `authority`, `admin`, or `server`); repeat for several.
+    #[arg(long = "role", value_name = "ROLE")]
+    pub roles: Vec<CertRole>,
+    /// Optional IPv4/IPv6 CIDR subtree permitted under the Issuing CA's critical `NameConstraints`.
+    #[arg(long = "subnet", value_name = "CIDR")]
+    pub subnets: Vec<String>,
+    /// Optional passphrase file sealing `root-ca.key` and `issuing-ca.key` in `hpkseal` v2.
+    #[arg(long, value_name = "PATH")]
+    pub passphrase_file: Option<PathBuf>,
+    /// Post-quantum signature algorithm (`mldsa87` default CNSA 2.0, or `mldsa65`).
+    #[arg(long, value_name = "SIG", default_value_t = PqSig::MlDsa87)]
+    pub sig: PqSig,
 }
 
 /// `admin init`.
@@ -3358,5 +3404,41 @@ mod tests {
             "0",
         ])
         .unwrap_err();
+    }
+
+    #[cfg(feature = "backend-quinn")]
+    #[test]
+    fn quic_ca_bootstrap_parses_flags() {
+        let mesh_hex = "11".repeat(32);
+        let cli = parse(&[
+            "admin",
+            "quic-ca",
+            "bootstrap",
+            "--mesh-id",
+            &mesh_hex,
+            "--out-dir",
+            "/tmp/pki",
+            "--node-name",
+            "hub",
+            "--state-dir",
+            "/var/lib/hopak",
+            "--role",
+            "hub",
+            "--role",
+            "gateway",
+        ])
+        .unwrap();
+        let AdminCommand::QuicCa(QuicCaCommand::Bootstrap(boot)) = admin(cli.command) else {
+            panic!("quic-ca bootstrap");
+        };
+        assert_eq!(boot.mesh_id, mesh_hex);
+        assert_eq!(boot.out_dir, PathBuf::from("/tmp/pki"));
+        assert_eq!(boot.node_name.as_deref(), Some("hub"));
+        assert_eq!(
+            boot.state_dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/hopak"))
+        );
+        assert!(boot.peer_key.is_none());
+        assert_eq!(boot.roles, [CertRole::Hub, CertRole::Gateway]);
     }
 }

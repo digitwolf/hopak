@@ -67,6 +67,7 @@ zeroize.workspace = true
 [dev-dependencies]
 # `pty`: a terminal for the test of the answer that was typed ahead.
 rustix = { workspace = true, features = ["pty"] }
+rustls-pki-types.workspace = true
 tempfile.workspace = true
 # `test-util`: the paused clock of the simulation (tests/sim.rs).
 tokio = { workspace = true, features = ["sync", "test-util"] }

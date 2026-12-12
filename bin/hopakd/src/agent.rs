@@ -3359,6 +3359,11 @@ impl<C: Connector, P: PeerNet, D: PinDriver, F: DefenseBackend> Agent<C, P, D, F
             dns: self.dns_view(),
             tunnel: &self.tunnel,
             tcp_fallback: self.devices.as_ref().and_then(Devices::tcp_fallback_view),
+            posture: self
+                .devices
+                .as_ref()
+                .map(Devices::posture_view)
+                .unwrap_or_default(),
             defense: self.defense_view(),
             edge: (self.edge.mode() != hopak_core::edge::EdgeMode::Off).then(|| {
                 let now_inst = Instant::now();

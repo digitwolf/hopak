@@ -1057,6 +1057,7 @@ fn quinn_three_tier_spv_surfaces_verified_gateway_posture_in_status_json() {
     assert!(idle["peer_attestation"].is_null());
     assert!(idle["peer_epoch"].is_null());
     assert_eq!(idle["peer_roles"], serde_json::json!([]));
+    assert!(idle["last_posture_rejection"].is_null());
 
     let fx = ThreeTierSpvFixture::new(0xA1);
     let (spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
@@ -1142,11 +1143,23 @@ fn quinn_three_tier_spv_surfaces_verified_gateway_posture_in_status_json() {
         pq_sig: PqSig::MlDsa87,
         owner_ca_cert_der: Some(fx.root.cert_der().to_vec()),
         participant_chain_der: spoke_chain,
-        mesh_id: Some(fx.mesh),
+        // Omitted on purpose: the engine derives the mesh scope from the leaf's `urn:hopak:mesh:` claim.
+        mesh_id: None,
         quic_identity_seed: Some(spoke_seed),
         posture_policy: PosturePolicy::require_hardware_rot(),
         ..TunnelOptions::default()
     };
+    assert_eq!(spoke_opts.effective_mesh_id(), Some(fx.mesh));
+    assert_eq!(spoke_opts.to_quinn_settings().mesh_id, Some(fx.mesh));
+    let explicit_other = TunnelOptions {
+        mesh_id: Some(hopak_proto::MeshId::from_bytes([0x11; 32])),
+        ..spoke_opts.clone()
+    };
+    assert_eq!(
+        explicit_other.effective_mesh_id(),
+        Some(hopak_proto::MeshId::from_bytes([0x11; 32])),
+        "an explicit mesh_id_hex wins over the leaf claim"
+    );
     let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
     spoke_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let spoke = Side {
@@ -1176,11 +1189,13 @@ fn quinn_three_tier_spv_surfaces_verified_gateway_posture_in_status_json() {
     assert_eq!(status.peer_attestation, Some(AttestationLevel::MeasuredBoot));
     assert_eq!(status.peer_epoch, Some(3));
     assert_eq!(status.peer_roles, vec![CertRole::Hub, CertRole::Gateway]);
+    assert_eq!(status.last_posture_rejection, None);
 
     let spoke_json: serde_json::Value = serde_json::from_str(&status.to_json()).unwrap();
     assert_eq!(spoke_json["spv_require_hardware_rot"], true, "{spoke_json}");
     assert_eq!(spoke_json["peer_rot"], "tpm2", "{spoke_json}");
     assert_eq!(spoke_json["peer_os"], "linux:6.12.4", "{spoke_json}");
+    assert!(spoke_json["last_posture_rejection"].is_null(), "{spoke_json}");
     assert_eq!(spoke_json["peer_attestation"], "measured-boot", "{spoke_json}");
     assert_eq!(spoke_json["peer_epoch"], 3, "{spoke_json}");
     assert_eq!(
@@ -1328,6 +1343,36 @@ fn quinn_spv_require_hardware_rot_rejects_software_gateway_while_permissive_conn
     assert!(strict_status.spv_require_hardware_rot);
     assert_eq!(strict_status.handshake_age_s, None);
     assert_eq!(strict_status.peer_rot, None);
+    // The refusal is explained in the status instead of a generic timeout.
+    let refused = strict_spoke.wait_for("SPV rejection is reported", |s| {
+        s.last_posture_rejection.is_some()
+    });
+    let rejection = refused.last_posture_rejection.clone().unwrap();
+    assert_eq!(rejection.peer_rot, Some(HardwareRot::Software));
+    assert_eq!(
+        rejection.peer_os,
+        Some(OsPosture::new(OsFamily::Linux, OsVersion::new(6, 12, 0)))
+    );
+    assert!(
+        rejection.violation.contains("hardware Root of Trust"),
+        "{rejection:?}"
+    );
+    assert!(rejection.at_unix > 0, "{rejection:?}");
+    let refused_json: serde_json::Value = serde_json::from_str(&refused.to_json()).unwrap();
+    assert_eq!(
+        refused_json["last_posture_rejection"]["peer_rot"], "software",
+        "{refused_json}"
+    );
+    assert_eq!(
+        refused_json["last_posture_rejection"]["peer_os"], "linux:6.12.0",
+        "{refused_json}"
+    );
+    assert!(
+        refused_json["last_posture_rejection"]["violation"]
+            .as_str()
+            .is_some_and(|v| v.contains("hardware Root of Trust")),
+        "{refused_json}"
+    );
     assert_nothing_out(&hub, "strict spoke must reject software-only gateway");
     stop_within_2s(&strict_spoke);
 
@@ -1368,6 +1413,7 @@ fn quinn_spv_require_hardware_rot_rejects_software_gateway_while_permissive_conn
             s.handshake_age_s.is_some() && s.peer_rot.is_some()
         });
     assert!(!perm_status.spv_require_hardware_rot);
+    assert_eq!(perm_status.last_posture_rejection, None);
     let perm_json: serde_json::Value = serde_json::from_str(&perm_status.to_json()).unwrap();
     assert_eq!(perm_json["spv_require_hardware_rot"], false, "{perm_json}");
     assert_eq!(perm_json["peer_rot"], "software", "{perm_json}");

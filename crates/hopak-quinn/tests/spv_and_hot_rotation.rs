@@ -103,6 +103,37 @@ impl TestCaFixture {
         attestation: AttestationLevel,
         policy: PosturePolicy,
     ) -> (QuinnBackend, PacketTap, WgPublicKey) {
+        self.spawn_node_full(subject_id, key_byte, rot, attestation, &[CertRole::Hub], policy)
+            .await
+    }
+
+    async fn spawn_node_with_roles(
+        &mut self,
+        subject_id: &str,
+        key_byte: u8,
+        roles: &[CertRole],
+        policy: PosturePolicy,
+    ) -> (QuinnBackend, PacketTap, WgPublicKey) {
+        self.spawn_node_full(
+            subject_id,
+            key_byte,
+            HardwareRot::Tpm2,
+            AttestationLevel::MeasuredBoot,
+            roles,
+            policy,
+        )
+        .await
+    }
+
+    async fn spawn_node_full(
+        &mut self,
+        subject_id: &str,
+        key_byte: u8,
+        rot: HardwareRot,
+        attestation: AttestationLevel,
+        roles: &[CertRole],
+        policy: PosturePolicy,
+    ) -> (QuinnBackend, PacketTap, WgPublicKey) {
         let sk = WgSecretKey::from_bytes(&[key_byte; 32]);
         let seed = QuicIdentitySeed::from_bytes(&[key_byte.wrapping_add(0x90); 32]);
         let pk = sk.public_key();
@@ -124,11 +155,13 @@ impl TestCaFixture {
                 subject_id,
                 spki,
                 vec![SubjectAltName::Dns(peer_mesh_dns_name(pk, self.mesh))],
-                LeafClaims::new()
-                    .with_mesh_id(self.mesh)
-                    .with_peer_key(pk)
-                    .with_role(CertRole::Hub)
-                    .with_posture(posture),
+                roles.iter().fold(
+                    LeafClaims::new()
+                        .with_mesh_id(self.mesh)
+                        .with_peer_key(pk)
+                        .with_posture(posture),
+                    |claims, role| claims.with_role(*role),
+                ),
                 LeafUsage::MutualPeerAuth,
                 self.now,
                 CERT_ROTATION_SECS,
@@ -380,4 +413,164 @@ async fn live_hot_certificate_rotation_on_permission_change() {
 
     back_a.close().await;
     back_b.close().await;
+}
+
+#[tokio::test]
+async fn live_crl_hot_reload_evicts_revoked_peer_and_rejects_reconnect_while_unrevoked_peer_connects() {
+    let mut fx = TestCaFixture::new(0x7C);
+    let (mut back_a, mut tap_a, pk_a) = fx
+        .spawn_node(
+            "hub-a",
+            0x51,
+            HardwareRot::Tpm2,
+            AttestationLevel::MeasuredBoot,
+            PosturePolicy::permissive(),
+        )
+        .await;
+    let (mut back_b, mut tap_b, pk_b) = fx
+        .spawn_node(
+            "hub-b",
+            0x52,
+            HardwareRot::Tpm2,
+            AttestationLevel::MeasuredBoot,
+            PosturePolicy::permissive(),
+        )
+        .await;
+    let (mut back_c, mut tap_c, pk_c) = fx
+        .spawn_node(
+            "hub-c",
+            0x53,
+            HardwareRot::Tpm2,
+            AttestationLevel::MeasuredBoot,
+            PosturePolicy::permissive(),
+        )
+        .await;
+    let (v4_a, v4_b, v4_c) = (
+        Ipv4Addr::new(100, 80, 3, 1),
+        Ipv4Addr::new(100, 80, 3, 2),
+        Ipv4Addr::new(100, 80, 3, 3),
+    );
+
+    wire_peers(&mut back_a, pk_a, v4_a, &mut back_b, pk_b, v4_b).await;
+    expect_packet(&mut tap_b, &mut tap_a, v4_b, v4_a, b"b-before-revoke").await;
+
+    // A malformed CRL push is rejected atomically and leaves the live revocation set untouched.
+    let _bad = back_a
+        .try_update_crls(vec![vec![0x30, 0x03, 0x01, 0x02, 0x03]])
+        .expect_err("malformed CRL push MUST be rejected");
+    expect_packet(&mut tap_b, &mut tap_a, v4_b, v4_a, b"b-after-bad-push").await;
+
+    // The Issuing CA supersedes B's leaf (B keeps presenting the old, now-revoked serial).
+    let rotated = fx
+        .registry
+        .rotate_on_permission_change(
+            &fx.issuing,
+            "hub-b",
+            Some([CertRole::Hub, CertRole::Exit].into_iter().collect()),
+            None,
+            None,
+            None,
+            unix_now().saturating_sub(10),
+            CERT_ROTATION_SECS,
+            DEFAULT_ROTATION_CRL_VALIDITY_SECS,
+        )
+        .expect("revoke B's serial");
+    back_a
+        .try_update_crls(vec![rotated.updated_crl.crl_der])
+        .expect("valid CRL hot-reload");
+
+    // B is evicted immediately and cannot reconnect with its revoked certificate.
+    tap_b
+        .send_ip(ipv4_packet(v4_b, v4_a, b"b-after-revoke"))
+        .await
+        .expect("send");
+    let _blocked = tokio::time::timeout(Duration::from_millis(700), tap_a.recv_ip())
+        .await
+        .expect_err("revoked peer B MUST stay evicted after CRL hot-reload");
+
+    // Unrevoked peer C still connects to the very same live endpoint.
+    wire_peers(&mut back_a, pk_a, v4_a, &mut back_c, pk_c, v4_c).await;
+    expect_packet(&mut tap_c, &mut tap_a, v4_c, v4_a, b"c-after-revoke").await;
+
+    back_a.close().await;
+    back_b.close().await;
+    back_c.close().await;
+}
+
+#[tokio::test]
+async fn interface_scoped_role_presets_reject_wrong_role_certificates() {
+    // Pure settings contract: presets only add the matching required role.
+    let mesh = QuinnSettings::default().for_mesh_interface();
+    assert_eq!(
+        mesh.posture_policy.required_roles,
+        [CertRole::Hub].into_iter().collect::<BTreeSet<_>>()
+    );
+    let gw = QuinnSettings::default().for_gateway_interface();
+    assert_eq!(
+        gw.posture_policy.required_roles,
+        [CertRole::Spoke].into_iter().collect::<BTreeSet<_>>()
+    );
+    let spoke = QuinnSettings::default().for_spoke_client();
+    assert_eq!(
+        spoke.posture_policy.required_roles,
+        [CertRole::Gateway].into_iter().collect::<BTreeSet<_>>()
+    );
+
+    // Live: a Hub-requiring (mesh interface) verifier accepts a Hub peer and rejects a Spoke-only peer.
+    let mut fx = TestCaFixture::new(0x7D);
+    let strict = PosturePolicy::permissive().with_required_role(CertRole::Hub);
+    let (mut back_a, mut tap_a, pk_a) = fx
+        .spawn_node(
+            "mesh-iface",
+            0x61,
+            HardwareRot::Tpm2,
+            AttestationLevel::MeasuredBoot,
+            strict,
+        )
+        .await;
+    let (mut back_hub, mut tap_hub, pk_hub) = fx
+        .spawn_node(
+            "peer-hub",
+            0x62,
+            HardwareRot::Tpm2,
+            AttestationLevel::MeasuredBoot,
+            PosturePolicy::permissive(),
+        )
+        .await;
+    let (mut back_spoke, tap_spoke, pk_spoke) = fx
+        .spawn_node_with_roles(
+            "peer-spoke",
+            0x63,
+            &[CertRole::Spoke],
+            PosturePolicy::permissive(),
+        )
+        .await;
+    let (v4_a, v4_hub, v4_spoke) = (
+        Ipv4Addr::new(100, 80, 4, 1),
+        Ipv4Addr::new(100, 80, 4, 2),
+        Ipv4Addr::new(100, 80, 4, 3),
+    );
+    wire_peers(&mut back_a, pk_a, v4_a, &mut back_hub, pk_hub, v4_hub).await;
+    expect_packet(&mut tap_hub, &mut tap_a, v4_hub, v4_a, b"hub-ok").await;
+
+    wire_peers(&mut back_a, pk_a, v4_a, &mut back_spoke, pk_spoke, v4_spoke).await;
+    tap_spoke
+        .send_ip(ipv4_packet(v4_spoke, v4_a, b"spoke-blocked"))
+        .await
+        .expect("send");
+    let _blocked = tokio::time::timeout(Duration::from_millis(700), tap_a.recv_ip())
+        .await
+        .expect_err("Spoke-only cert MUST be rejected by a Hub-requiring mesh interface");
+    assert!(
+        back_a.posture_rejections().iter().any(|r| r.peer_key == pk_spoke
+            && r.violation
+                == PostureViolation::MissingRole {
+                    required: CertRole::Hub
+                }),
+        "rejection diagnostics must name the missing Hub role"
+    );
+
+    back_a.close().await;
+    back_hub.close().await;
+    back_spoke.close().await;
 }

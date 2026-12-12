@@ -2095,3 +2095,327 @@ async fn permission_rotation_returns_re_enroll_qr_and_blocks_open_keepalive_mtls
     let _sent = tx.send(());
     srv_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn posture_policy_api_rbac_presets_explicit_fields_and_cert_list_spv_metadata() {
+    use hopak_pki::{
+        AttestationLevel, HardwareRot, OsFamily, OsPosture, OsVersion, PosturePolicy, SecurityPosture,
+    };
+    use hopak_web::acme::AcmeChallengeRegistry;
+    use hopak_web::api::build_router_with_acme_and_posture;
+    use hopak_web::tls::build_tls_acceptor_live_with_acme_and_posture;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let (ca, server_cert) = store.ensure_pki(&["127.0.0.1".to_owned()]).unwrap();
+    let ca = Arc::new(ca);
+    let now = unix_now();
+
+    let viewer_cert = ca
+        .issue_client_cert(
+            "viewer-spv",
+            None,
+            PermissionSet::VIEWER,
+            "https://127.0.0.1:8443",
+            30,
+            now,
+        )
+        .unwrap();
+    store.record_client_cert(&viewer_cert).unwrap();
+
+    let admin_cert = ca
+        .issue_client_cert(
+            "admin-spv",
+            Some("hub-admin-phone"),
+            PermissionSet::FULL,
+            "https://127.0.0.1:8443",
+            30,
+            now,
+        )
+        .unwrap();
+    let admin_rec = store.record_client_cert(&admin_cert).unwrap();
+    let admin_posture = SecurityPosture::new(
+        OsPosture::new(OsFamily::Ios, OsVersion::new(18, 3, 0)),
+        HardwareRot::SecureEnclave,
+        AttestationLevel::HardwareAttested,
+        1,
+    )
+    .with_attestation_digest([0x5A_u8; 32]);
+    store
+        .set_client_cert_posture(&admin_rec.cert_id, &admin_posture)
+        .unwrap();
+
+    let live_crl = Arc::new(std::sync::RwLock::new(None));
+    let live_posture = Arc::new(std::sync::RwLock::new(PosturePolicy::permissive()));
+    let acme = AcmeChallengeRegistry::new();
+    let (acceptor, _live_cert) = build_tls_acceptor_live_with_acme_and_posture(
+        &ca,
+        &server_cert,
+        Arc::clone(&live_crl),
+        acme.clone(),
+        Arc::clone(&live_posture),
+    )
+    .unwrap();
+    let state = Arc::new(AppState {
+        store: Arc::clone(&store),
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<FakeBackend>::default_argon2_semaphore(),
+        backend: Arc::new(FakeBackend::new("authority-pass-42")),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl,
+    });
+    let router = build_router_with_acme_and_posture(state, acme, Arc::clone(&live_posture));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_https(listener, acceptor, router, async {
+            let _closed = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let viewer = tls_client(&ca, Some((&viewer_cert.cert_der, &viewer_cert.key_pkcs8)));
+    let admin = tls_client(&ca, Some((&admin_cert.cert_der, &admin_cert.key_pkcs8)));
+
+    // 1. Read-only mTLS cert can GET posture policy (starts permissive), but gets 403 on PATCH.
+    let (st, _, body) = https_request(addr, &viewer, "GET", "/api/v1/admin/posture-policy", &[], None).await;
+    assert_eq!(st, 200, "viewer GET posture-policy failed: {body}");
+    let pol: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pol["preset"], "permissive");
+    assert_eq!(pol["require_hardware_rot"], false);
+    assert_eq!(pol["has_constraints"], false);
+
+    let (st, _, _) = https_request(
+        addr,
+        &viewer,
+        "PATCH",
+        "/api/v1/admin/posture-policy",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"preset":"hardware-rot"}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "read-only viewer must get 403 on PATCH posture-policy");
+
+    // 2. Admin cert updates live posture policy via named presets and explicit fields.
+    //    Use a browser session (no client cert) to update after raising SPV constraints so
+    //    we can also verify live_posture transitions without locking out our test client.
+    let (st, _, body) = https_request(
+        addr,
+        &admin,
+        "PATCH",
+        "/api/v1/admin/posture-policy",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"preset":"hardware-rot"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "admin PATCH hardware-rot failed: {body}");
+    let pol: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pol["preset"], "hardware-rot");
+    assert_eq!(pol["require_hardware_rot"], true);
+    assert_eq!(pol["require_hardware_attestation"], false);
+    assert!(live_posture.read().unwrap().require_hardware_rot);
+
+    // Reset live_posture to permissive via handle so the unattested test admin_cert can test
+    // cnsa2-strict + explicit custom overrides over fresh TLS connections too.
+    *live_posture.write().unwrap() = PosturePolicy::permissive();
+
+    let (st, _, body) = https_request(
+        addr,
+        &admin,
+        "PATCH",
+        "/api/v1/admin/posture-policy",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"preset":"cnsa2-strict"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "admin PATCH cnsa2-strict failed: {body}");
+    let pol: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pol["preset"], "cnsa2-strict");
+    assert_eq!(pol["require_hardware_rot"], true);
+    assert_eq!(pol["require_hardware_attestation"], true);
+    assert!(live_posture.read().unwrap().require_hardware_attestation);
+
+    *live_posture.write().unwrap() = PosturePolicy::permissive();
+
+    let (st, _, body) = https_request(
+        addr,
+        &admin,
+        "PATCH",
+        "/api/v1/admin/posture-policy",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(concat!(
+            r#"{"require_hardware_rot":true,"allowed_rots":["tpm2","secure-enclave"],"#,
+            r#""min_os_specs":"ios>=18.0,linux>=6.6"}"#
+        )),
+    )
+    .await;
+    assert_eq!(st, 200, "admin PATCH custom posture failed: {body}");
+    let pol: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pol["preset"], "custom");
+    assert_eq!(pol["allowed_rots"], json!(["tpm2", "secure-enclave"]));
+    assert_eq!(pol["min_os_specs"], "linux>=6.6.0,ios>=18.0.0");
+    assert_eq!(pol["min_os_versions"]["ios"], "18.0.0");
+    assert_eq!(pol["min_os_versions"]["linux"], "6.6.0");
+
+    // Invalid preset fails with 400 without corrupting live policy.
+    *live_posture.write().unwrap() = PosturePolicy::permissive();
+    let (st, _, _) = https_request(
+        addr,
+        &admin,
+        "PATCH",
+        "/api/v1/admin/posture-policy",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"preset":"bogus-preset"}"#),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 3. GET /api/v1/admin/certs exposes cert_epoch, rot_kind, os_posture, spv_level, and revoked_at.
+    let (st, _, certs_body) = https_request(addr, &admin, "GET", "/api/v1/admin/certs", &[], None).await;
+    assert_eq!(st, 200, "GET admin/certs failed: {certs_body}");
+    let certs: Vec<Value> = serde_json::from_str(&certs_body).unwrap();
+    let admin_entry = certs
+        .iter()
+        .find(|c| c["cert_id"] == admin_rec.cert_id)
+        .expect("admin cert in listing");
+    assert_eq!(admin_entry["cert_epoch"], 1);
+    assert_eq!(admin_entry["rot_kind"], "secure-enclave");
+    assert_eq!(admin_entry["os_posture"], "ios:18.3.0");
+    assert_eq!(admin_entry["spv_level"], "hardware-attested");
+    assert!(admin_entry["revoked_at"].is_null());
+
+    // 4. Embedded UI includes SPV policy panel, presets, CRL badge, and SPV rejections view.
+    let html = include_str!("../ui/index.html");
+    let js = include_str!("../ui/app.js");
+    assert!(html.contains("id=\"spv-policy-card\""));
+    assert!(html.contains("data-spv-preset=\"permissive\""));
+    assert!(html.contains("data-spv-preset=\"hardware-rot\""));
+    assert!(html.contains("data-spv-preset=\"cnsa2-strict\""));
+    assert!(html.contains("id=\"certs-crl-badge\""));
+    assert!(html.contains("id=\"overview-spv-card\""));
+    assert!(js.contains("/api/v1/admin/posture-policy"));
+    assert!(js.contains("posture_rejections"));
+    assert!(!js.contains("data-fp="));
+
+    let _sent = tx.send(());
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn posture_policy_persists_across_reopen_and_enforces_on_live_tls_acceptor() {
+    use hopak_pki::PosturePolicy;
+    use hopak_web::acme::AcmeChallengeRegistry;
+    use hopak_web::api::build_router_with_acme_and_posture;
+    use hopak_web::tls::{build_tls_acceptor_live_full, new_extra_crls_handle};
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let (ca, server_cert) = store.ensure_pki(&["127.0.0.1".to_owned()]).unwrap();
+    let ca = Arc::new(ca);
+    let now = unix_now();
+
+    let soft_admin = ca
+        .issue_client_cert(
+            "soft-admin",
+            None,
+            PermissionSet::FULL,
+            "https://127.0.0.1:8443",
+            30,
+            now,
+        )
+        .unwrap();
+    store.record_client_cert(&soft_admin).unwrap();
+
+    // Load initial policy from SQLite (defaults to permissive) and share one handle across
+    // BOTH `build_tls_acceptor_live_full` and `build_router_with_acme_and_posture`.
+    let initial_policy = store.load_posture_policy().unwrap();
+    assert_eq!(initial_policy, PosturePolicy::permissive());
+    let live_posture = Arc::new(std::sync::RwLock::new(initial_policy));
+    let live_crl = Arc::new(std::sync::RwLock::new(None));
+    let extra_crls = new_extra_crls_handle();
+    let acme = AcmeChallengeRegistry::new();
+
+    let (acceptor, _live_cert) = build_tls_acceptor_live_full(
+        &ca,
+        &server_cert,
+        Arc::clone(&live_crl),
+        extra_crls,
+        acme.clone(),
+        Arc::clone(&live_posture),
+    )
+    .unwrap();
+    let state = Arc::new(AppState {
+        store: Arc::clone(&store),
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<FakeBackend>::default_argon2_semaphore(),
+        backend: Arc::new(FakeBackend::new("authority-pass-42")),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl,
+    });
+    let router = build_router_with_acme_and_posture(state, acme, Arc::clone(&live_posture));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_https(listener, acceptor, router, async {
+            let _closed = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let client = tls_client(&ca, Some((&soft_admin.cert_der, &soft_admin.key_pkcs8)));
+
+    // 1. Under permissive policy, the unattested client authenticates and switches live policy
+    //    to `hardware-rot`.
+    let (st, _, body) = https_request(
+        addr,
+        &client,
+        "PATCH",
+        "/api/v1/admin/posture-policy",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"preset":"hardware-rot"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "PATCH posture-policy failed: {body}");
+
+    // 2. Immediately after PATCH, a new TLS 1.3 handshake from the same unattested client MUST
+    //    be rejected at the TLS layer by the shared `LivePosturePolicyHandle`!
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let tls_res = client.connect(server_name, tcp).await;
+    match tls_res {
+        Err(_tls_err) => {
+            // Rejected during TLS 1.3 handshake as expected.
+        }
+        Ok(mut stream) => {
+            // In TLS 1.3, server alert after client Finished may surface on the first read.
+            let _write = stream
+                .write_all(b"GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await;
+            let mut buf = Vec::new();
+            let read_res = stream.read_to_end(&mut buf).await;
+            assert!(
+                read_res.is_err() || buf.is_empty(),
+                "unattested client must be rejected at TLS 1.3 layer after hardware-rot PATCH, got: {:?}",
+                String::from_utf8_lossy(&buf)
+            );
+        }
+    }
+
+    // 3. Reopening a fresh `WebStore::open_dir` on the same directory loads the persisted policy!
+    let reopened = WebStore::open_dir(dir.path()).unwrap();
+    let persisted = reopened.load_posture_policy().unwrap();
+    assert_eq!(persisted, PosturePolicy::require_hardware_rot());
+
+    let _sent = tx.send(());
+    srv_handle.await.unwrap();
+}

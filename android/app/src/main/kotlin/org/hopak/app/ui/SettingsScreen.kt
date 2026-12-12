@@ -410,6 +410,27 @@ private fun ProtocolAndPqcCard(
                     label = { Text("BBR") },
                 )
             }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Require Hardware RoT (SPV)", fontWeight = FontWeight.Medium)
+                    Text(
+                        text = "Reject gateways without a hardware Root of Trust (TPM 2.0, Secure Enclave, StrongBox, or HSM).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = s.spvRequireHardwareRot,
+                    onCheckedChange = { enabled ->
+                        viewModel.updateTunnelSettings { it.copy(spvRequireHardwareRot = enabled) }
+                    },
+                )
+            }
         }
 
         if (state.liveTunnel.phase == HopakVpnService.TunnelPhase.CONNECTED) {

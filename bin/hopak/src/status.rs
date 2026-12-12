@@ -148,6 +148,104 @@ fn tunnel(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Actionable hint for a peer SPV violation string so operators know how to fix a rejected peer.
+fn spv_remediation_hint(violation: &str) -> &'static str {
+    let lower = violation.to_ascii_lowercase();
+    if lower.contains("hardware root of trust") || lower.contains("software") {
+        "issue a hardware-backed cert (TPM 2.0 / Secure Enclave / StrongBox) or relax \
+         `--spv-preset permissive`"
+    } else if lower.contains("not hardware-attested") {
+        "enroll via verified hardware attestation or lower policy from `cnsa2-strict` to `hardware-rot`"
+    } else if lower.contains("os ") || lower.contains("minimum required version") {
+        "update the peer OS or lower `spv_min_os` in `/var/lib/hopak/settings`"
+    } else if lower.contains("lacks required security posture") {
+        "issue a 3-tier Owner-CA leaf carrying SPV claims (`hopak admin quic-ca bootstrap`)"
+    } else if lower.contains("role") || lower.contains("tag") {
+        "re-issue the peer leaf with the required `--role`/`--tag` claims"
+    } else {
+        "inspect local SPV policy (`spv_*` in `/var/lib/hopak/settings`) and peer certificate claims"
+    }
+}
+
+/// Renders local SPV posture, verified peer postures, and SPV rejections (`DESIGN.md` §10.4).
+fn spv_summary(status: &Value, now: u64, out: &mut impl Write) -> anyhow::Result<()> {
+    let Some(spv) = status.get("spv").filter(|v| v.is_object()) else {
+        return Ok(());
+    };
+    let policy = &spv["policy"];
+    let req_hw = policy["require_hardware_rot"] == Value::Bool(true);
+    let req_att = policy["require_attestation"] == Value::Bool(true);
+    let preset_label = match (req_hw, req_att) {
+        (true, true) => "cnsa2-strict",
+        (true, false) => "hardware-rot",
+        (false, true) => "attested-only",
+        (false, false) => "permissive",
+    };
+    let mut extras = String::new();
+    if let Some(rots) = policy["allowed_rots"].as_array().filter(|a| !a.is_empty()) {
+        let joined: Vec<String> = rots.iter().map(text).collect();
+        let _infallible = write!(extras, ", allowed-rots {}", joined.join(","));
+    }
+    if let Some(min_os) = policy["min_os"].as_str().filter(|s| !s.is_empty()) {
+        let _infallible = write!(extras, ", min-os {}", printable(min_os));
+    }
+    let local = &spv["local"];
+    let host_tpm = if local["host_tpm"] == Value::Bool(true) {
+        "yes"
+    } else {
+        "no"
+    };
+    writeln!(
+        out,
+        "spv: policy {preset_label}{extras}; local {} (rot {}, {}, host-tpm {host_tpm})",
+        text(&local["os"]),
+        text(&local["rot"]),
+        text(&local["attestation"]),
+    )?;
+
+    let peers = spv["peers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if !peers.is_empty() {
+        writeln!(out, "spv peers ({}):", peers.len())?;
+        for peer in peers {
+            let roles = peer["roles"]
+                .as_array()
+                .map(|arr| arr.iter().map(text).collect::<Vec<_>>().join(","))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_owned());
+            writeln!(
+                out,
+                "  peer {}: rot {}, os {}, {}, epoch {}, roles {roles}",
+                text(&peer["peer"]),
+                text(&peer["rot"]),
+                text(&peer["os"]),
+                text(&peer["attestation"]),
+                text(&peer["epoch"]),
+            )?;
+        }
+    }
+
+    let rejections = spv["rejections"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if !rejections.is_empty() {
+        writeln!(out, "spv rejections ({}):", rejections.len())?;
+        for rej in rejections {
+            let violation = text(&rej["violation"]);
+            let age = rej["at"]
+                .as_u64()
+                .map(|t| format!("{} s ago", now.saturating_sub(t)))
+                .unwrap_or_else(|| "-".to_owned());
+            let hint = spv_remediation_hint(&violation);
+            writeln!(
+                out,
+                "  peer {} ({age}): {violation} (rot {}, os {}) -> {hint}",
+                text(&rej["peer"]),
+                text(&rej["rot"]),
+                text(&rej["os"]),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Optional adaptive UDP port defense summary (`designs/udp-port-defense-firewall.md` section 3.3).
 /// Omitted when the agent does not include a `defense` object.
 fn defense(value: &Value, out: &mut impl Write) -> anyhow::Result<()> {
@@ -291,6 +389,7 @@ pub fn render(status: &Value, out: &mut impl Write) -> anyhow::Result<()> {
     exit(&status["exit"], out)?;
     mesh_names(&status["dns"], out)?;
     tunnel(status, out)?;
+    spv_summary(status, now, out)?;
     defense(&status["defense"], out)?;
     update_summary(&status["update"], out)?;
     devices(&status["devices"], out)?;
@@ -1818,6 +1917,72 @@ mod tests {
                 "defense: monitor\\u{1b}[31m\\nfake (notrack 51820, 51821), nflog inactive, 3 active ban(s) (v4 1, v6 2, v6/64 0), 7 dropped\n"
             ),
             "{escaped}"
+        );
+    }
+
+    #[test]
+    fn spv_section_renders_local_peers_and_rejections_with_remediation_hints() {
+        let doc = serde_json::json!({
+            "now": 2_000,
+            "node": { "initialised": true, "name": "hub", "node_id": 1, "roles": "coordinator,gateway", "mesh_id": "AA" },
+            "roster": { "serial": 1, "members": 2, "spokes": 0, "mesh4": "100.80.7.0/24", "mtu": 1280 },
+            "coordinator": { "connected": true },
+            "cache": { "state": "loaded" },
+            "spv": {
+                "cert_mode": "owner-ca",
+                "three_tier": true,
+                "policy": {
+                    "require_posture_claims": true,
+                    "require_hardware_rot": true,
+                    "require_attestation": false,
+                    "allowed_rots": ["tpm2", "secure-enclave"],
+                    "min_os": "ios>=18.0.0",
+                },
+                "local": {
+                    "os": "linux:6.12.4",
+                    "rot": "software",
+                    "attestation": "self-reported",
+                    "host_tpm": true,
+                },
+                "peers": [
+                    {
+                        "peer": "A1B2C3D4",
+                        "rot": "secure-enclave",
+                        "os": "ios:18.2.0",
+                        "attestation": "hardware-attested",
+                        "epoch": 2,
+                        "roles": ["spoke"],
+                    }
+                ],
+                "rejections": [
+                    {
+                        "peer": "DEADBEEF",
+                        "violation": "peer lacks a hardware Root of Trust (reported: software)",
+                        "rot": "software",
+                        "os": "linux:6.6.0",
+                        "at": 1_940,
+                    }
+                ],
+            },
+        });
+        let out = rendered(&doc);
+        assert!(
+            out.contains(
+                "spv: policy hardware-rot, allowed-rots tpm2,secure-enclave, min-os ios>=18.0.0; \
+                 local linux:6.12.4 (rot software, self-reported, host-tpm yes)\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "  peer A1B2C3D4: rot secure-enclave, os ios:18.2.0, hardware-attested, epoch 2, roles spoke\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("peer DEADBEEF (60 s ago): peer lacks a hardware Root of Trust")
+                && out.contains("--spv-preset permissive"),
+            "{out}"
         );
     }
 }

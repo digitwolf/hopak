@@ -59,6 +59,9 @@ private struct ConnectionCard: View {
             VStack(alignment: .leading, spacing: Theme.rowSpacing) {
                 live
                 endpointRow
+                if let lan = facts.lanEndpoint {
+                    KeyValueRow("Home Wi-Fi LAN", lan, mono: true, secondary: "Preferred on Wi-Fi with WAN fallback")
+                }
                 KeyValueRow(facts.addresses.count == 1 ? "This device" : "This device’s addresses",
                             facts.addresses.joined(separator: "\n"), mono: true)
             }
@@ -72,6 +75,9 @@ private struct ConnectionCard: View {
                 .foregroundStyle(.secondary)
         } else if model.reportIsCurrent, let engine = model.report?.engine {
             protocolRow(engine)
+            carrierRow(engine)
+            spvPostureRow(engine)
+            postureRejectionBanner(engine)
             handshakeRow(engine)
             KeyValueRow("Received", Self.bytes(engine.rxBytes))
             KeyValueRow("Sent", Self.bytes(engine.txBytes))
@@ -120,6 +126,57 @@ private struct ConnectionCard: View {
     }
 
     @ViewBuilder
+    private func carrierRow(_ engine: EngineStatus) -> some View {
+        let label: String = switch engine.peerCarrier?.lowercased() {
+        case "tcp": "TCP/443 Stealth Fallback"
+        case "udp": "UDP Direct"
+        default: engine.backend == "wireguard" ? "UDP Direct" : "UDP (Auto TCP/443 Fallback)"
+        }
+        KeyValueRow("Transport carrier", label)
+    }
+
+    @ViewBuilder
+    private func spvPostureRow(_ engine: EngineStatus) -> some View {
+        if engine.peerRot != nil || engine.peerOs != nil || engine.peerAttestation != nil || engine.peerEpoch != nil {
+            let rot = engine.peerRot?.uppercased() ?? "unknown"
+            let os = engine.peerOs ?? "unknown OS"
+            let details: [String] = [
+                engine.peerAttestation,
+                engine.peerEpoch.map { "epoch \($0)" },
+                engine.spvRequireHardwareRot == true ? "Hardware RoT required" : nil
+            ].compactMap { $0 }
+            KeyValueRow(
+                "Gateway SPV posture",
+                "\(rot) · \(os)",
+                secondary: details.isEmpty ? nil : details.joined(separator: " · ")
+            )
+        } else if engine.spvRequireHardwareRot == true {
+            KeyValueRow("SPV posture policy", "Hardware RoT required")
+        }
+    }
+
+    @ViewBuilder
+    private func postureRejectionBanner(_ engine: EngineStatus) -> some View {
+        if let rej = engine.lastPostureRejection {
+            let reported = [
+                rej.peerRot.map { "RoT: \($0)" },
+                rej.peerOs.map { "OS: \($0)" }
+            ].compactMap { $0 }.joined(separator: " · ")
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Gateway rejected by Security Posture Policy (SPV)")
+                        .font(.footnote.weight(.semibold))
+                    Text("\(rej.violation)\(reported.isEmpty ? "" : " (\(reported))"). Adjust “Require Hardware RoT” in Settings or enroll the hub with a hardware-backed certificate.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder
     private func handshakeRow(_ engine: EngineStatus) -> some View {
         if let age = engine.handshakeAgeSeconds {
             KeyValueRow("Latest handshake", AgeText.short(age), spokenValue: AgeText.spoken(age))
@@ -129,7 +186,8 @@ private struct ConnectionCard: View {
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 KeyValueRow("Latest handshake", "No handshake yet")
-                if let since = model.connectedDate, Date.now.timeIntervalSince(since) > Self.handshakeGrace {
+                if engine.lastPostureRejection == nil,
+                   let since = model.connectedDate, Date.now.timeIntervalSince(since) > Self.handshakeGrace {
                     let activePort = engine.backend == "quinn"
                         ? "\(model.tunnelSettings.quicPort)"
                         : Self.port(of: facts.endpoint)

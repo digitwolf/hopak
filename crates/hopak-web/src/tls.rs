@@ -52,7 +52,70 @@ use crate::pki::{
 use crate::store::WebStore;
 
 /// Shared live DER-encoded RFC 5280 CRL handle consulted by the mTLS verifier on every handshake.
+///
+/// Holds the Hub Admin CA's own CRL (signed by `AdminCa`). CRLs signed by other CAs on a 3-tier
+/// `E1 -> IssuingCa -> Leaf` path live in the plural [`LiveExtraCrlsHandle`].
 pub type LiveCrlHandle = Arc<RwLock<Option<Vec<u8>>>>;
+
+/// Shared live set of additional DER-encoded RFC 5280 CRLs (for example an `E1` Root CRL plus an
+/// Issuing CA CRL) handed to `TrustStore::verify_chain` together with the [`LiveCrlHandle`] CRL.
+///
+/// `TrustStore::verify_chain` accepts a CRL set only when at least one CRL is authoritative for an
+/// issuer on the verified path, so a 3-tier chain needs every tier's CRL available at once.
+pub type LiveExtraCrlsHandle = Arc<RwLock<Vec<Vec<u8>>>>;
+
+/// Maximum number of additional CRLs retained in a [`LiveExtraCrlsHandle`].
+///
+/// A 3-tier chain needs at most one CRL per tier (Root + Issuing CA); eight leaves room for a
+/// backup Root (`G1`/`G2`/`E1`) rotation window while keeping every handshake's CRL parse bounded.
+pub const MAX_EXTRA_CRLS: usize = 8;
+
+/// Maximum DER size of one additional CRL (1 MiB, far above a CRL for a few thousand serials).
+const MAX_EXTRA_CRL_BYTES: usize = 1 << 20;
+
+/// Creates an empty [`LiveExtraCrlsHandle`].
+pub fn new_extra_crls_handle() -> LiveExtraCrlsHandle {
+    Arc::new(RwLock::new(Vec::new()))
+}
+
+/// Atomically replaces every additional CRL in `handle` with `crls` after validating that each one
+/// is a well-formed, size-bounded DER `CertificateList`.
+///
+/// # Errors
+///
+/// Returns [`WebError::InvalidInput`] (leaving `handle` untouched) when more than
+/// [`MAX_EXTRA_CRLS`] CRLs are supplied or any CRL is oversized or malformed.
+pub fn replace_extra_crls(handle: &LiveExtraCrlsHandle, crls: Vec<Vec<u8>>) -> Result<(), WebError> {
+    if crls.len() > MAX_EXTRA_CRLS {
+        return Err(WebError::InvalidInput {
+            message: format!("at most {MAX_EXTRA_CRLS} additional CRLs are supported"),
+        });
+    }
+    for der in &crls {
+        if der.len() > MAX_EXTRA_CRL_BYTES {
+            return Err(WebError::InvalidInput {
+                message: "additional CRL exceeds the 1 MiB size limit".to_owned(),
+            });
+        }
+        webpki::BorrowedCertRevocationList::from_der(der).map_err(|_err| WebError::InvalidInput {
+            message: "additional CRL is not a well-formed DER CertificateList".to_owned(),
+        })?;
+    }
+    let mut guard = handle.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = crls;
+    Ok(())
+}
+
+/// Combines the Hub Admin CA CRL and the additional CRLs into the set passed to
+/// `TrustStore::verify_chain` (primary first, additional CRLs in insertion order).
+fn chain_crls(primary: Option<&[u8]>, extra: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(extra.len().saturating_add(1));
+    if let Some(der) = primary {
+        out.push(der.to_vec());
+    }
+    out.extend(extra.iter().cloned());
+    out
+}
 
 /// Shared live Security Posture Verification (SPV) policy handle enforced on incoming mTLS admin
 /// client certificates on every TLS 1.3 handshake.
@@ -154,6 +217,27 @@ pub fn build_tls_acceptor_live_with_acme_and_posture(
     acme_challenges: AcmeChallengeRegistry,
     posture_policy: LivePosturePolicyHandle,
 ) -> Result<(TlsAcceptor, LiveServerCertHandle), WebError> {
+    build_tls_acceptor_live_full(
+        ca,
+        server,
+        live_crl,
+        new_extra_crls_handle(),
+        acme_challenges,
+        posture_policy,
+    )
+}
+
+/// Builds a TLS 1.3-only `tokio_rustls::TlsAcceptor` with every live handle: the Hub Admin CA CRL
+/// (`live_crl`), plural additional CRLs for 3-tier `E1` chains (`extra_crls`), the server
+/// certificate, ACME resolution, and the SPV policy (`posture_policy`).
+pub fn build_tls_acceptor_live_full(
+    ca: &AdminCa,
+    server: &ServerCertBundle,
+    live_crl: LiveCrlHandle,
+    extra_crls: LiveExtraCrlsHandle,
+    acme_challenges: AcmeChallengeRegistry,
+    posture_policy: LivePosturePolicyHandle,
+) -> Result<(TlsAcceptor, LiveServerCertHandle), WebError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     roots
@@ -170,10 +254,18 @@ pub fn build_tls_acceptor_live_with_acme_and_posture(
             what: "building mTLS client certificate verifier",
             source: Box::new(err),
         })?;
+    let trust_store = TrustStore::official()
+        .map_err(|err| WebError::Tls {
+            what: "loading official Hopak trust store for 3-tier mTLS chains",
+            source: Box::new(err),
+        })?
+        .with_p256_leaf_compat(true);
     let client_verifier = Arc::new(CrlAwareClientVerifier {
         inner: base_verifier,
         ca_cert_der: ca.cert_der.clone(),
+        trust_store,
         live_crl,
+        extra_crls,
         posture_policy,
     });
     let initial_cert = build_certified_key(&provider, ca, server)?;
@@ -386,8 +478,36 @@ impl ResolvesServerCert for LiveServerCertResolver {
 struct CrlAwareClientVerifier {
     inner: Arc<dyn ClientCertVerifier>,
     ca_cert_der: Vec<u8>,
+    trust_store: TrustStore,
     live_crl: LiveCrlHandle,
+    extra_crls: LiveExtraCrlsHandle,
     posture_policy: LivePosturePolicyHandle,
+}
+
+impl CrlAwareClientVerifier {
+    /// Verifies a 3-tier `Root -> IssuingCa -> Leaf` client chain against `self.trust_store` using
+    /// the Hub Admin CA CRL plus every additional live CRL (for example `E1` Root + Issuing CA).
+    fn verify_three_tier(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<(), rustls::Error> {
+        let crls = {
+            let primary = self
+                .live_crl
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let extra = self
+                .extra_crls
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            chain_crls(primary.as_deref(), &extra)
+        };
+        self.trust_store
+            .verify_chain(end_entity, intermediates, &crls, LeafUsage::ClientAuth, None, now)
+            .map_err(|err| map_pki_error_to_rustls(&err))
+    }
 }
 
 impl ClientCertVerifier for CrlAwareClientVerifier {
@@ -426,48 +546,38 @@ impl ClientCertVerifier for CrlAwareClientVerifier {
         let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
 
         {
-            let crl_guard = self
-                .live_crl
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !intermediates.is_empty() {
-                // 3-tier `E1 -> IssuingCa -> Leaf` chain: verify via the official Hopak TrustStore
-                // (with P-256 leaf compatibility) and the live CRL instead of forcing 2-tier
-                // verification against `self.ca_cert_der` alone.
-                let store = TrustStore::official()
-                    .map_err(|_err| rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer))?
-                    .with_p256_leaf_compat(true);
-                let crl_slice: &[Vec<u8>] = crl_guard.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
-                store
-                    .verify_chain(
-                        end_entity,
-                        intermediates,
-                        crl_slice,
-                        LeafUsage::ClientAuth,
-                        None,
+            if intermediates.is_empty() {
+                let crl_guard = self
+                    .live_crl
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(crl_der) = crl_guard.as_deref() {
+                    verify_leaf_cert_webpki(
+                        end_entity.as_ref(),
+                        &self.ca_cert_der,
+                        Some(crl_der),
+                        webpki::KeyUsage::client_auth(),
                         now,
                     )
-                    .map_err(|err| map_pki_error_to_rustls(&err))?;
-            } else if let Some(crl_der) = crl_guard.as_deref() {
-                verify_leaf_cert_webpki(
-                    end_entity.as_ref(),
-                    &self.ca_cert_der,
-                    Some(crl_der),
-                    webpki::KeyUsage::client_auth(),
-                    now,
-                )
-                .map_err(|err| match err {
-                    webpki::Error::CertRevoked => {
-                        rustls::Error::InvalidCertificate(CertificateError::Revoked)
-                    }
-                    webpki::Error::CertExpired { .. } | webpki::Error::CrlExpired { .. } => {
-                        rustls::Error::InvalidCertificate(CertificateError::Expired)
-                    }
-                    webpki::Error::CertNotValidYet { .. } => {
-                        rustls::Error::InvalidCertificate(CertificateError::NotValidYet)
-                    }
-                    _ => rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
-                })?;
+                    .map_err(|err| match err {
+                        webpki::Error::CertRevoked => {
+                            rustls::Error::InvalidCertificate(CertificateError::Revoked)
+                        }
+                        webpki::Error::CertExpired { .. } | webpki::Error::CrlExpired { .. } => {
+                            rustls::Error::InvalidCertificate(CertificateError::Expired)
+                        }
+                        webpki::Error::CertNotValidYet { .. } => {
+                            rustls::Error::InvalidCertificate(CertificateError::NotValidYet)
+                        }
+                        _ => rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
+                    })?;
+                }
+            } else {
+                // 3-tier `E1 -> IssuingCa -> Leaf` chain: verify via the official Hopak TrustStore
+                // (with P-256 leaf compatibility) and every live CRL (Admin CA CRL plus additional
+                // Root / Issuing CA CRLs) instead of forcing 2-tier verification against
+                // `self.ca_cert_der` alone.
+                self.verify_three_tier(end_entity, intermediates, now)?;
             }
         }
 
@@ -736,6 +846,18 @@ mod tests {
     use crate::pki::MAX_CLIENT_CERT_DAYS;
 
     fn make_verifier(ca: &AdminCa, live_crl: LiveCrlHandle) -> CrlAwareClientVerifier {
+        let store = TrustStore::official()
+            .expect("official trust store")
+            .with_p256_leaf_compat(true);
+        make_verifier_with(ca, live_crl, new_extra_crls_handle(), store)
+    }
+
+    fn make_verifier_with(
+        ca: &AdminCa,
+        live_crl: LiveCrlHandle,
+        extra_crls: LiveExtraCrlsHandle,
+        trust_store: TrustStore,
+    ) -> CrlAwareClientVerifier {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots
@@ -749,7 +871,9 @@ mod tests {
         CrlAwareClientVerifier {
             inner: base,
             ca_cert_der: ca.cert_der.clone(),
+            trust_store,
             live_crl,
+            extra_crls,
             posture_policy: Arc::new(RwLock::new(PosturePolicy::permissive())),
         }
     }
@@ -890,5 +1014,129 @@ mod tests {
             ),
             "expected UnknownIssuer for non-E1 3-tier chain, got {err:?}"
         );
+    }
+
+    #[test]
+    fn replace_extra_crls_validates_bounds_and_replaces_atomically() {
+        let now = unix_now();
+        let ca = AdminCa::generate(now).expect("generate AdminCa");
+        let good = ca
+            .issue_crl(1, now, 7 * 86_400, &[])
+            .expect("issue empty CRL")
+            .crl_der;
+        let handle = new_extra_crls_handle();
+
+        replace_extra_crls(&handle, vec![good.clone(), good.clone()]).expect("valid CRLs accepted");
+        assert_eq!(handle.read().expect("read").len(), 2);
+
+        // Malformed DER is rejected and the previous set is preserved.
+        let err = replace_extra_crls(&handle, vec![vec![0x30, 0x01, 0x00]]).unwrap_err();
+        assert!(matches!(err, WebError::InvalidInput { .. }), "{err:?}");
+        assert_eq!(handle.read().expect("read").len(), 2);
+
+        // More than MAX_EXTRA_CRLS CRLs are rejected and the previous set is preserved.
+        let err = replace_extra_crls(&handle, vec![good; MAX_EXTRA_CRLS + 1]).unwrap_err();
+        assert!(matches!(err, WebError::InvalidInput { .. }), "{err:?}");
+        assert_eq!(handle.read().expect("read").len(), 2);
+
+        replace_extra_crls(&handle, Vec::new()).expect("clearing is allowed");
+        assert!(handle.read().expect("read").is_empty());
+    }
+
+    #[test]
+    fn plural_crls_cover_root_and_issuing_tiers_simultaneously_for_three_tier_chains() {
+        use hopak_pki::{
+            CaSigner, DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS, DEFAULT_ROOT_CA_LIFETIME_SECS, PkiKeyPair,
+            PkiSigAlg, RevokedSerialEntry, SubjectAltName, TrustPolicy, extract_cert_serial,
+        };
+
+        let now = unix_now();
+        let ca = AdminCa::generate(now).expect("generate AdminCa");
+        let new_key = || PkiKeyPair::generate(PkiSigAlg::EcdsaP521Sha512).expect("keypair");
+        let root = CaSigner::new_root(
+            new_key(),
+            "Test Plural Root",
+            now - 600,
+            DEFAULT_ROOT_CA_LIFETIME_SECS,
+        )
+        .expect("root");
+        let ica = root
+            .issue_intermediate(
+                new_key(),
+                "Test Plural Issuing CA",
+                None,
+                now - 600,
+                DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS,
+            )
+            .expect("issuing ca");
+        let sans = [
+            SubjectAltName::Uri("urn:hopak:admin:adm-plural".to_owned()),
+            SubjectAltName::Uri("urn:hopak:role:admin".to_owned()),
+        ];
+        let issue_leaf = |cn: &str| {
+            ica.issue_leaf_for_spki(
+                new_key().spki_der(),
+                cn,
+                &sans,
+                LeafUsage::ClientAuth,
+                now - 60,
+                30 * 86_400,
+            )
+            .expect("leaf")
+        };
+        let (leaf_ok, leaf_revoked) = (issue_leaf("hopak-admin:ok"), issue_leaf("hopak-admin:revoked"));
+
+        let next = now + 7 * 86_400;
+        let rev_entry = |cert: &[u8], reason| RevokedSerialEntry {
+            serial: extract_cert_serial(cert).expect("serial"),
+            revoked_at: now,
+            reason: Some(reason),
+        };
+        let ica_crl = ica
+            .issue_crl(1, now, next, &[rev_entry(&leaf_revoked, 1)])
+            .expect("ica CRL")
+            .crl_der;
+        let root_crl_clean = root.issue_crl(1, now, next, &[]).expect("clean root CRL").crl_der;
+        let root_crl_rev_ica = root
+            .issue_crl(2, now, next, &[rev_entry(ica.cert_der(), 2)])
+            .expect("root CRL")
+            .crl_der;
+        // An unrelated Hub Admin CA CRL in the primary slot must never break 3-tier verification.
+        let admin_crl = ca.issue_crl(1, now, 7 * 86_400, &[]).expect("admin CRL").crl_der;
+
+        let store = TrustStore::from_policy(&TrustPolicy::Explicit {
+            roots_der: vec![root.cert_der().to_vec()],
+        })
+        .expect("explicit trust store")
+        .with_p256_leaf_compat(true);
+        let primary: LiveCrlHandle = Arc::new(RwLock::new(Some(admin_crl)));
+        let extra = new_extra_crls_handle();
+        let verifier = make_verifier_with(&ca, primary, Arc::clone(&extra), store);
+        let now_ts = UnixTime::since_unix_epoch(Duration::from_secs(now + 10));
+        let chain = [CertificateDer::from(ica.cert_der().to_vec())];
+        let check =
+            |leaf: &[u8]| verifier.verify_three_tier(&CertificateDer::from(leaf.to_vec()), &chain, now_ts);
+
+        // Both tiers' CRLs together: unrevoked leaf passes, revoked leaf is rejected.
+        replace_extra_crls(&extra, vec![root_crl_clean, ica_crl.clone()]).expect("set plural CRLs");
+        check(&leaf_ok).expect("unrevoked leaf passes with Root + Issuing CRLs");
+        assert!(matches!(
+            check(&leaf_revoked).unwrap_err(),
+            rustls::Error::InvalidCertificate(CertificateError::Revoked)
+        ));
+
+        // Root CRL revoking the Issuing CA plus the Issuing CA CRL: every leaf under it is rejected.
+        replace_extra_crls(&extra, vec![root_crl_rev_ica, ica_crl]).expect("set plural CRLs");
+        assert!(matches!(
+            check(&leaf_ok).unwrap_err(),
+            rustls::Error::InvalidCertificate(CertificateError::Revoked)
+        ));
+
+        // With no additional CRL covering the path, only the unrelated Admin CA CRL remains -> fail closed.
+        replace_extra_crls(&extra, Vec::new()).expect("clear CRLs");
+        assert!(matches!(
+            check(&leaf_ok).unwrap_err(),
+            rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+        ));
     }
 }

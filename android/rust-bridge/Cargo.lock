@@ -845,6 +845,7 @@ dependencies = [
  "base64",
  "gotatun",
  "hopak-core",
+ "hopak-pki",
  "hopak-proto",
  "hopak-quinn",
  "hopak-trust",

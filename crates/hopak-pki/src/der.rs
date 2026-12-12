@@ -500,12 +500,21 @@ pub(crate) fn find_cert_extension<'a>(
     cert_der: &'a [u8],
     target_oid: &[u8],
 ) -> Result<Option<&'a [u8]>, PkiError> {
+    Ok(find_cert_extension_with_criticality(cert_der, target_oid)?.map(|(_critical, value)| value))
+}
+
+/// Like [`find_cert_extension`] but also returns the extension's `critical` flag (`false` when the
+/// optional `BOOLEAN` is absent, per RFC 5280 `DEFAULT FALSE`).
+pub(crate) fn find_cert_extension_with_criticality<'a>(
+    cert_der: &'a [u8],
+    target_oid: &[u8],
+) -> Result<Option<(bool, &'a [u8])>, PkiError> {
     let parsed = parse_tbs_tail(cert_der)?;
     let Some(mut exts) = parsed.extensions_seq_body else {
         return Ok(None);
     };
     let mut seen_oids: Vec<&[u8]> = Vec::new();
-    let mut found: Option<&[u8]> = None;
+    let mut found: Option<(bool, &[u8])> = None;
     while !exts.is_empty() {
         let (ext_tag, ext_body, next) = read_der_tlv(exts)?;
         exts = next;
@@ -526,8 +535,10 @@ pub(crate) fn find_cert_extension<'a>(
             });
         }
         seen_oids.push(oid_val);
+        let mut critical = false;
         if after_oid.first() == Some(&0x01) {
-            let (_, _, rest) = read_der_tlv(after_oid)?;
+            let (_, bool_bytes, rest) = read_der_tlv(after_oid)?;
+            critical = bool_bytes == [0xFF];
             after_oid = rest;
         }
         let (oct_tag, oct_val, oct_tail) = read_der_tlv(after_oid)?;
@@ -537,10 +548,22 @@ pub(crate) fn find_cert_extension<'a>(
             });
         }
         if oid_val == target_oid {
-            found = Some(oct_val);
+            found = Some((critical, oct_val));
         }
     }
     Ok(found)
+}
+
+/// OID `2.5.29.30` (`id-ce-nameConstraints`).
+const OID_NAME_CONSTRAINTS_DER: &[u8] = &[0x55, 0x1D, 0x1E];
+
+/// Returns `true` when `cert_der` carries a **critical** `NameConstraints` extension
+/// (RFC 5280 §4.2.1.10), as required on every Tier-1 Issuing CA in strict trust mode.
+pub fn has_critical_name_constraints(cert_der: impl AsRef<[u8]>) -> Result<bool, PkiError> {
+    Ok(
+        find_cert_extension_with_criticality(cert_der.as_ref(), OID_NAME_CONSTRAINTS_DER)?
+            .is_some_and(|(critical, _value)| critical),
+    )
 }
 
 /// Extracts the DER-encoded `SubjectPublicKeyInfo` (`SPKI`) from an X.509 certificate.

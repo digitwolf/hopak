@@ -826,6 +826,7 @@ impl AdminBackend for HopakAdminBackend {
                 quic_seed: quic_identity.as_ref().map(|q| &*q.seed),
                 gateway_spki: target.gw_quic_spki,
                 endpoint: &target.spoke_endpoint,
+                lan_endpoint: lan.as_ref(),
                 plan: target.plan,
                 exit: exit.as_ref(),
             },
@@ -1753,6 +1754,7 @@ fn render_spoke_configs(
             quic_seed: primary.quic_seed,
             gateway_spki: primary.gateway_spki,
             endpoint: lan_ep,
+            lan_endpoint: None,
             plan: primary.plan,
             exit: primary.exit,
         });

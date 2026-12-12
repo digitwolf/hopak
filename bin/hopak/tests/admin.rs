@@ -2267,3 +2267,158 @@ fn assert_issuing_ca_crl_and_reject_leaf_signer(fx: &QuicCaFixture, leaf_chain_p
     )
     .expect_err("end-entity leaf certificate must never sign a CRL");
 }
+
+/// `hopak admin quic-ca bootstrap` must fail closed before writing anything if `--peer-key` is
+/// passed without `--state-dir`, `--csr`, or `--spki`, preventing unbootable throwaway keys.
+#[cfg(feature = "backend-quinn")]
+#[test]
+fn quic_ca_bootstrap_rejects_bare_peer_key_without_spki_source() {
+    use hopak::args::QuicCaBootstrapArgs;
+    use hopak::quic_ca;
+    use hopak_pki::CertRole;
+    use hopak_quinn::PqSig;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("should-not-exist");
+    let err = quic_ca::bootstrap(
+        &QuicCaBootstrapArgs {
+            mesh_id: "5A".repeat(32),
+            out_dir: out_dir.clone(),
+            node_name: Some("hub".to_owned()),
+            state_dir: None,
+            csr: None,
+            spki: None,
+            peer_key: Some(WgPublicKey::from_bytes([0x3C; 32])),
+            roles: vec![CertRole::Hub],
+            subnets: Vec::new(),
+            passphrase_file: None,
+            sig: PqSig::MlDsa87,
+        },
+        &mut Vec::new(),
+    )
+    .expect_err("bare --peer-key without --state-dir/--csr/--spki must fail closed");
+    assert!(
+        format!("{err:#}").contains("quic.key"),
+        "error should explain quic.key SPKI derivation: {err:#}"
+    );
+    assert!(!out_dir.exists());
+}
+
+/// `hopak admin quic-ca bootstrap --state-dir <DIR>` creates a valid 3-tier `RootCa -> IssuingCa`
+/// (with critical mesh `NameConstraints`) + initial Tier-1 CRL + Tier-2 leaf & `chain.pem` signed
+/// over the node's actual `<state_dir>/quic.key`-derived SPKI (no throwaway `leaf.key`)
+/// (`DESIGN.md` row 177).
+#[cfg(feature = "backend-quinn")]
+#[test]
+fn quic_ca_bootstrap_produces_verifiable_three_tier_hierarchy_and_crl() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use hopak::args::QuicCaBootstrapArgs;
+    use hopak::quic_ca;
+    use hopak_pki::{
+        CertRole, LeafUsage, PosturePolicy, TrustPolicy, TrustStore, decode_pem_cert_chain_or_der,
+        decode_pem_or_der, extract_basic_constraints, extract_cert_spki, peer_mesh_dns_name,
+    };
+    use hopak_proto::MeshId;
+    use hopak_quinn::{PqSig, derive_participant_spki_from_seed};
+    use hopakd::{NodeKeys, Random, StateDir, load_or_create_quic_seed};
+    use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("node-state");
+    let out_dir = tmp.path().join("pki");
+    let mesh_id = MeshId::from_bytes([0x5A; 32]);
+    let mesh_hex = "5A".repeat(32);
+
+    // Pre-initialize the node's state dir (`mesh.key` + `quic.key`) just like `hopakd` does.
+    let dir = StateDir::new(&state_dir);
+    dir.ensure().expect("ensure state_dir");
+    let (keys, _) = NodeKeys::load_or_create(&dir, &Random::system()).expect("node keys");
+    let (quic_seed, _) = load_or_create_quic_seed(&dir, &Random::system()).expect("quic seed");
+    let peer_key = keys.mesh.public_key();
+    let expected_spki = derive_participant_spki_from_seed(&quic_seed, peer_key, PqSig::MlDsa87)
+        .expect("derive expected participant SPKI");
+
+    let mut out = Vec::new();
+    quic_ca::bootstrap(
+        &QuicCaBootstrapArgs {
+            mesh_id: mesh_hex,
+            out_dir: out_dir.clone(),
+            node_name: Some("hub".to_owned()),
+            state_dir: Some(state_dir),
+            csr: None,
+            spki: None,
+            peer_key: None,
+            roles: vec![CertRole::Hub, CertRole::Gateway],
+            subnets: vec!["192.0.2.0/24".to_owned()],
+            passphrase_file: None,
+            sig: PqSig::MlDsa87,
+        },
+        &mut out,
+    )
+    .expect("quic-ca bootstrap --state-dir");
+
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("3-tier PKI bootstrapped"), "{text}");
+    assert!(text.contains("Next steps:"), "{text}");
+
+    for secret_name in ["root-ca.key", "issuing-ca.key"] {
+        let mode = fs::metadata(out_dir.join(secret_name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{secret_name} must be mode 0600");
+    }
+    assert!(
+        !out_dir.join("leaf.key").exists(),
+        "bootstrap must never mint a throwaway leaf.key; node key lives in <state_dir>/quic.key"
+    );
+
+    let root_der = decode_pem_or_der(&fs::read(out_dir.join("root-ca.crt")).unwrap(), "CERTIFICATE")
+        .expect("decode root-ca.crt");
+    let ica_der = decode_pem_or_der(&fs::read(out_dir.join("issuing-ca.crt")).unwrap(), "CERTIFICATE")
+        .expect("decode issuing-ca.crt");
+    let crl_der = decode_pem_or_der(&fs::read(out_dir.join("issuing-ca.crl")).unwrap(), "X509 CRL")
+        .expect("decode issuing-ca.crl");
+    let chain = decode_pem_cert_chain_or_der(&fs::read(out_dir.join("chain.pem")).unwrap())
+        .expect("decode chain.pem");
+
+    assert_eq!(extract_basic_constraints(&root_der).unwrap(), (true, Some(1)));
+    assert_eq!(extract_basic_constraints(&ica_der).unwrap(), (true, Some(0)));
+    assert_eq!(chain.len(), 2);
+    assert_eq!(extract_basic_constraints(&chain[0]).unwrap(), (false, None));
+    assert_eq!(chain[1], ica_der);
+    assert_eq!(
+        extract_cert_spki(&chain[0]).expect("extract leaf SPKI"),
+        expected_spki,
+        "bootstrapped leaf SPKI must match <state_dir>/quic.key so hopakd starts cleanly"
+    );
+
+    let store = TrustStore::from_policy(&TrustPolicy::Explicit {
+        roots_der: vec![root_der],
+    })
+    .expect("TrustStore from bootstrapped RootCa");
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let expected_dns = peer_mesh_dns_name(peer_key, mesh_id);
+    let sn = ServerName::try_from(expected_dns.as_str()).expect("server name");
+    let policy = PosturePolicy::permissive()
+        .with_required_role(CertRole::Hub)
+        .with_required_role(CertRole::Gateway);
+    let claims = store
+        .verify_chain_with_claims(
+            &CertificateDer::from(chain[0].as_slice()),
+            &[CertificateDer::from(chain[1].as_slice())],
+            &[crl_der],
+            LeafUsage::MutualPeerAuth,
+            Some(&sn),
+            Some(mesh_id),
+            &policy,
+            UnixTime::since_unix_epoch(Duration::from_secs(now_secs)),
+        )
+        .expect("bootstrapped 3-tier chain + CRL must verify under TrustStore");
+    assert_eq!(claims.mesh_id, Some(mesh_id));
+    assert_eq!(claims.peer_key, Some(peer_key));
+    assert!(claims.roles.contains(&CertRole::Hub));
+    assert!(claims.roles.contains(&CertRole::Gateway));
+}

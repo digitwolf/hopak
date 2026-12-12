@@ -23,12 +23,78 @@ data class SpokeProfile(
     val importedAtEpochMs: Long? = null,
     val dns: List<String>? = null,
     val devicePublicKey: String? = null,
+    val lanEndpointHost: String? = null,
+    val lanEndpointPort: Int? = null,
 ) {
     val isFullTunnel: Boolean
         get() = allowedIps.any { IpText.cidr(it, network = true)?.let(IpText::isDefaultRoute) == true }
 
     val endpoint: String
         get() = IpText.endpointText(endpointHost, endpointPort)
+
+    val lanEndpoint: String?
+        get() = if (lanEndpointHost != null && lanEndpointPort != null) {
+            IpText.endpointText(lanEndpointHost, lanEndpointPort)
+        } else {
+            null
+        }
+
+    /**
+     * Ordered endpoint candidates for dialing and network roaming.
+     *
+     * An explicit manual [override] always wins. Otherwise, when on Wi-Fi ([preferLan] = true),
+     * the profile carries `# Hopak-LanEndpoint`, AND any IP-literal LAN endpoint lies on one of
+     * [localSubnets] (or [localSubnets] is null only when the caller explicitly bypassed subnet
+     * checking for non-IP hostnames), LAN is attempted first with automatic fallback to WAN.
+     */
+    fun candidateEndpoints(
+        override: String?,
+        preferLan: Boolean,
+        localSubnets: List<Pair<String, Int>>? = null,
+    ): List<IpText.EndpointParts> {
+        override?.let(IpText::endpoint)?.let { return listOf(it) }
+        val wan = IpText.EndpointParts(
+            host = endpointHost,
+            port = endpointPort,
+            isIpLiteral = IpText.dottedQuad(endpointHost) != null || IpText.v6(endpointHost) != null,
+        )
+        val lan = if (lanEndpointHost != null && lanEndpointPort != null) {
+            IpText.EndpointParts(
+                host = lanEndpointHost,
+                port = lanEndpointPort,
+                isIpLiteral = IpText.dottedQuad(lanEndpointHost) != null || IpText.v6(lanEndpointHost) != null,
+            )
+        } else {
+            null
+        }
+        val lanAllowed = lan != null && preferLan && (
+            !lan.isIpLiteral || (localSubnets != null && isIpOnLocalSubnets(lan.host, localSubnets))
+        )
+        return if (lanAllowed) {
+            listOf(lan, wan)
+        } else {
+            listOf(wan)
+        }
+    }
+
+    /**
+     * Resolves the UDP port to dial for [candidate] under [settings].
+     *
+     * When QUIC PQC (`quinn`) is active and no manual `endpointOverride` is set, substitutes
+     * `settings.quicPort` for the WAN endpoint AND for a LAN endpoint whose port equals the
+     * WireGuard profile's `endpointPort` (preserving a distinct custom `--lan-endpoint` port
+     * only when it differs from `endpointPort`).
+     */
+    fun effectivePortFor(candidate: IpText.EndpointParts, settings: TunnelSettings): Int {
+        if (!settings.isQuinn || settings.endpointOverride != null) {
+            return candidate.port
+        }
+        val isLan = candidate.host == lanEndpointHost && candidate.port == lanEndpointPort
+        if (isLan && candidate.port != endpointPort) {
+            return candidate.port
+        }
+        return settings.quicPort
+    }
 
     val addressesWithoutPrefix: List<String>
         get() = addresses.map(::stripHostPrefix)
@@ -40,6 +106,41 @@ data class SpokeProfile(
         get() = allowedIps.firstNotNullOfOrNull(::firstHostInMesh)
 
     companion object {
+        /**
+         * Returns `true` when [host] is an IPv4/IPv6 literal contained inside at least one
+         * `(address, prefixLength)` subnet from [linkAddresses] (non-zero prefix only).
+         */
+        fun isIpOnLocalSubnets(host: String, linkAddresses: List<Pair<String, Int>>): Boolean {
+            val targetBytes = parseIpBytes(host) ?: return false
+            val maxBits = targetBytes.size * 8
+            for ((rawAddr, prefixLen) in linkAddresses) {
+                if (prefixLen !in 1..maxBits) continue
+                val cleanAddr = rawAddr.substringBefore('%')
+                val localBytes = parseIpBytes(cleanAddr) ?: continue
+                if (localBytes.size != targetBytes.size) continue
+                if (matchesPrefix(targetBytes, localBytes, prefixLen)) return true
+            }
+            return false
+        }
+
+        private fun parseIpBytes(host: String): ByteArray? =
+            IpText.dottedQuad(host) ?: IpText.v6(host)
+
+        private fun matchesPrefix(a: ByteArray, b: ByteArray, prefixLen: Int): Boolean {
+            val fullBytes = prefixLen / 8
+            for (i in 0 until fullBytes) {
+                if (a[i] != b[i]) return false
+            }
+            val remBits = prefixLen % 8
+            if (remBits > 0) {
+                val mask = (0xFF shl (8 - remBits)) and 0xFF
+                if ((a[fullBytes].toInt() and mask) != (b[fullBytes].toInt() and mask)) {
+                    return false
+                }
+            }
+            return true
+        }
+
         fun stripHostPrefix(cidr: String): String {
             val slash = cidr.indexOf('/')
             if (slash < 0) return cidr
@@ -129,6 +230,7 @@ object ProfileParser {
         var mtu: Int? = null
         var peerPublicKey: String? = null
         var endpoint: IpText.EndpointParts? = null
+        var lanEndpoint: IpText.EndpointParts? = null
         val allowedIps = ArrayList<String>()
         var keepalive: Int? = null
         val dns = ArrayList<String>()
@@ -140,8 +242,22 @@ object ProfileParser {
         for ((index, rawLineWithCr) in lines.withIndex()) {
             val lineNum = index + 1
             val rawLine = if (rawLineWithCr.endsWith('\r')) rawLineWithCr.dropLast(1) else rawLineWithCr
-            val content = rawLine.substringBefore('#').trim()
-            if (content.isEmpty()) continue
+            val hashIdx = rawLine.indexOf('#')
+            val content = (if (hashIdx >= 0) rawLine.substring(0, hashIdx) else rawLine).trim()
+            if (content.isEmpty()) {
+                if (hashIdx >= 0) {
+                    val comment = rawLine.substring(hashIdx + 1).trim()
+                    val parsedLan = parseHopakLanEndpointComment(comment)
+                    if (parsedLan != null) {
+                        val parsedEp = IpText.endpoint(parsedLan)
+                            ?: return Outcome.Invalid(
+                                "Line $lineNum: Hopak-LanEndpoint must be host:port, e.g. 192.0.2.10:51822.",
+                            )
+                        lanEndpoint = parsedEp
+                    }
+                }
+                continue
+            }
 
             val first = !sawContent
             sawContent = true
@@ -318,8 +434,22 @@ object ProfileParser {
                 persistentKeepalive = keepalive,
                 hasPresharedKey = hasPresharedKey,
                 dns = dns.ifEmpty { null },
+                lanEndpointHost = lanEndpoint?.host,
+                lanEndpointPort = lanEndpoint?.port,
             ),
         )
+    }
+
+    /**
+     * Parses optional `# Hopak-LanEndpoint: <host:port>` or `# Hopak-LanEndpoint = <host:port>`
+     * comment directives while leaving ordinary `#` comments untouched for stock WireGuard apps.
+     */
+    private fun parseHopakLanEndpointComment(comment: String): String? {
+        val prefix = "Hopak-LanEndpoint"
+        if (!comment.startsWith(prefix, ignoreCase = true)) return null
+        val rest = comment.substring(prefix.length).trimStart()
+        if (rest.isEmpty() || (rest[0] != ':' && rest[0] != '=')) return null
+        return rest.substring(1).trim()
     }
 
     fun isWireGuardKey(value: String): Boolean {

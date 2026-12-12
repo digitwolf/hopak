@@ -52,6 +52,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         /// The endpoint this start resolves and re-resolves: the owner's override from the configuration,
         /// or the profile's own (`endpointOverridden` false).
         var endpoint: SpokeSummary.Endpoint?
+        var wanEndpoint: SpokeSummary.Endpoint?
+        var lanEndpoint: SpokeSummary.Endpoint?
+        var usingLan = false
         var endpointOverridden = false
         var tunnelSettings = TunnelProtocolSettings.default
         var resolved: ResolvedEndpoint?
@@ -68,6 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var monitor: NWPathMonitor?
     private var lastPath: NWPath?
     private var tickTimer: DispatchSourceTimer?
+    private var lanWatchdog: DispatchWorkItem?
     private var lookups = Lookups()
 
     private func update(_ change: (inout Snapshot) -> Void) {
@@ -127,25 +131,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // Read at every start, so a change saved in the app applies from the next connection on.
         let configuration = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let tunnelSettings = ExtensionProtocol.tunnelSettings(in: configuration)
-        let (endpoint, overridden) = effectiveEndpoint(profile: profileEndpoint, tunnelSettings: tunnelSettings)
+        let (wanEndpoint, overridden) = effectiveEndpoint(profile: profileEndpoint, tunnelSettings: tunnelSettings)
+        let lanEndpoint = overridden ? nil : savedLanEndpoint(
+            in: configuration,
+            profilePort: profileEndpoint.port,
+            tunnelSettings: tunnelSettings
+        )
+        var endpoint = wanEndpoint
+        var usingLan = false
         update {
+            $0.wanEndpoint = wanEndpoint
+            $0.lanEndpoint = lanEndpoint
             $0.endpoint = endpoint
+            $0.usingLan = false
             $0.endpointOverridden = overridden
             $0.tunnelSettings = tunnelSettings
         }
 
-        // 2. The endpoint's address. No path is known yet; AI_ADDRCONFIG still filters, since no utun holds
-        // an address before the settings below.
+        // 2. The endpoint's address. Only prefer `# Hopak-LanEndpoint` when an active Wi-Fi/en*
+        // interface is up and (for IP literals) shares the LAN endpoint's local subnet; otherwise
+        // start directly on the WAN endpoint.
         let resolved: ResolvedEndpoint
-        switch EndpointResolver.resolve(host: endpoint.host, port: endpoint.port, prefer: nil) {
-        case .success(let address): resolved = address
-        case .failure(let error):
-            accepted.text.wipe()
-            Self.log.error("\(error.logLine, privacy: .public)")
-            let note = overridden ? " This is the endpoint set in hopak, not the profile’s." : ""
-            return fail(done, TunnelFailure.resolution.error(error.message + note))
+        if let lan = lanEndpoint,
+           Self.canUseLanEndpointNow(lan),
+           case .success(let lanAddr) = EndpointResolver.resolve(host: lan.host, port: lan.port, prefer: nil) {
+            endpoint = lan
+            usingLan = true
+            resolved = lanAddr
+            update {
+                $0.endpoint = lan
+                $0.usingLan = true
+            }
+        } else {
+            switch EndpointResolver.resolve(host: wanEndpoint.host, port: wanEndpoint.port, prefer: nil) {
+            case .success(let address): resolved = address
+            case .failure(let error):
+                accepted.text.wipe()
+                Self.log.error("\(error.logLine, privacy: .public)")
+                let note = overridden ? " This is the endpoint set in hopak, not the profile’s." : ""
+                return fail(done, TunnelFailure.resolution.error(error.message + note))
+            }
         }
-        Self.log.notice("endpoint \(endpoint.text, privacy: .public) resolved to \(resolved.engineText, privacy: .public)")
+        Self.log.notice("endpoint \(endpoint.text, privacy: .public) (lan=\(usingLan)) resolved to \(resolved.engineText, privacy: .public)")
         update { $0.resolved = resolved }
 
         // 3. The network settings; the rest continues on `queue` once iOS has applied them.
@@ -232,6 +259,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         update { $0.phase = .running }
         Self.log.notice("engine started backend=\(tunnelSettings.backend, privacy: .public), utun fd \(fd), endpoint \(resolved.engineText, privacy: .public)")
         startMonitoring()
+        if current.usingLan {
+            scheduleLanFallbackWatchdog(generation: generation)
+        }
         done(nil)
     }
 
@@ -391,6 +421,100 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    private func savedLanEndpoint(
+        in configuration: [String: Any]?,
+        profilePort: UInt16,
+        tunnelSettings: TunnelProtocolSettings
+    ) -> SpokeSummary.Endpoint? {
+        guard let data = configuration?[ExtensionProtocol.profileSummaryKey] as? Data,
+              let saved = try? JSONDecoder().decode(SavedProfileIdentity.self, from: data),
+              let host = saved.lanEndpointHost,
+              let rawPort = saved.lanEndpointPort,
+              rawPort > 0 else {
+            return nil
+        }
+        // Under QUIC PQC without a manual override, substitute `quicPort` whenever the LAN endpoint
+        // carries the WireGuard profile port (preserving a custom distinct LAN port).
+        let effectivePort = (tunnelSettings.isQuinn && rawPort == profilePort) ? tunnelSettings.quicPort : rawPort
+        return SpokeSummary.Endpoint(host: host, port: effectivePort, isIP: IPText.isIP(host))
+    }
+
+    /// Returns true only when an active `en*` (Wi-Fi/Ethernet) interface is up and, for IP literals,
+    /// its IPv4/IPv6 addr+netmask covers `endpoint.host`.
+    private static func canUseLanEndpointNow(_ endpoint: SpokeSummary.Endpoint) -> Bool {
+        if endpoint.isIP {
+            return isIpOnLocalWifiSubnet(endpoint.host)
+        }
+        return hasActiveEnInterface()
+    }
+
+    private static func hasActiveEnInterface() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(first) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            let flags = Int32(entry.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, (flags & IFF_POINTOPOINT) == 0 else { continue }
+            let name = String(cString: entry.pointee.ifa_name)
+            if name.hasPrefix("en"), let addr = entry.pointee.ifa_addr {
+                let family = Int32(addr.pointee.sa_family)
+                if family == AF_INET || family == AF_INET6 { return true }
+            }
+        }
+        return false
+    }
+
+    /// Checks whether `host` (IPv4 or IPv6 literal) falls inside any active `en*` interface subnet.
+    private static func isIpOnLocalWifiSubnet(_ host: String) -> Bool {
+        var targetV4 = in_addr()
+        var targetV6 = in6_addr()
+        let isV4 = inet_pton(AF_INET, host, &targetV4) == 1
+        let isV6 = !isV4 && inet_pton(AF_INET6, host, &targetV6) == 1
+        guard isV4 || isV6 else { return false }
+
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(first) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            let flags = Int32(entry.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, (flags & IFF_POINTOPOINT) == 0 else { continue }
+            let name = String(cString: entry.pointee.ifa_name)
+            guard name.hasPrefix("en"), let addr = entry.pointee.ifa_addr, let mask = entry.pointee.ifa_netmask else {
+                continue
+            }
+            let family = Int32(addr.pointee.sa_family)
+            if isV4 && family == AF_INET {
+                let ifAddr = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                let ifMask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                if ifMask != 0 && (targetV4.s_addr & ifMask) == (ifAddr & ifMask) {
+                    return true
+                }
+            } else if isV6 && family == AF_INET6 {
+                let ifAddr = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                let ifMask = mask.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                let matches = withUnsafeBytes(of: targetV6) { tBytes in
+                    withUnsafeBytes(of: ifAddr) { aBytes in
+                        withUnsafeBytes(of: ifMask) { mBytes in
+                            var anyMaskBit: UInt8 = 0
+                            for i in 0..<16 {
+                                anyMaskBit |= mBytes[i]
+                                if (tBytes[i] & mBytes[i]) != (aBytes[i] & mBytes[i]) { return false }
+                            }
+                            return anyMaskBit != 0
+                        }
+                    }
+                }
+                if matches { return true }
+            }
+        }
+        return false
+    }
+
     /// Whether the configuration that started this tunnel was saved with `summary`'s profile: the same hub
     /// key and the same addresses. Without a saved summary, nothing belongs to it.
     private func belongsToConfiguration(_ summary: SpokeSummary) -> Bool {
@@ -486,6 +610,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private func stopTicking() {
         tickTimer?.cancel()
         tickTimer = nil
+        lanWatchdog?.cancel()
+        lanWatchdog = nil
+    }
+
+    /// On `queue`: if dialing `# Hopak-LanEndpoint` yields no handshake within 5 s (for example on a
+    /// foreign Wi-Fi subnet colliding with the home LAN prefix), fall back automatically to `wanEndpoint`.
+    private func scheduleLanFallbackWatchdog(generation: Int) {
+        lanWatchdog?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let state = self.read()
+            guard state.generation == generation, state.phase == .running, state.usingLan,
+                  !state.endpointOverridden, let wan = state.wanEndpoint else { return }
+            if SpokeEngine.status()?.handshakeAgeSeconds != nil { return }
+            Self.log.notice("LAN endpoint \(state.endpoint?.text ?? "", privacy: .public) produced no handshake within 5 s; falling back to WAN \(wan.text, privacy: .public)")
+            self.update {
+                $0.endpoint = wan
+                $0.usingLan = false
+            }
+            self.resolveEndpoint()
+        }
+        lanWatchdog = work
+        queue.asyncAfter(deadline: .now() + 5.0, execute: work)
     }
 
     private func tick() {
@@ -552,6 +699,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let line = "path \(path.status), IPv4 \(path.supportsIPv4), IPv6 \(path.supportsIPv6), interfaces \(interfaces)"
         Self.log.notice("\(line, privacy: .public)")
         guard path.status == .satisfied else { return }
+        if !state.endpointOverridden, let lan = state.lanEndpoint, let wan = state.wanEndpoint {
+            let allowLan = path.usesInterfaceType(.wifi) && (!lan.isIP || Self.isIpOnLocalWifiSubnet(lan.host))
+            let preferred = allowLan ? lan : wan
+            if preferred != state.endpoint || state.usingLan != allowLan {
+                Self.log.notice("switching endpoint for \(allowLan ? "Wi-Fi LAN" : "WAN", privacy: .public): \(preferred.text, privacy: .public)")
+                update {
+                    $0.endpoint = preferred
+                    $0.usingLan = allowLan
+                }
+                if allowLan {
+                    scheduleLanFallbackWatchdog(generation: state.generation)
+                } else {
+                    lanWatchdog?.cancel()
+                    lanWatchdog = nil
+                }
+            }
+        }
         if !baseline { hpk_spoke_net_changed() }
         resolveEndpoint()
     }

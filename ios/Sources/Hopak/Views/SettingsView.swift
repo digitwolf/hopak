@@ -260,6 +260,10 @@ struct SettingsView: View {
             get: { settings.congestion },
             set: { value in updateSettings { $0.congestion = value } }
         )
+        let requireHardwareRotBinding = Binding<Bool>(
+            get: { settings.spvRequireHardwareRot },
+            set: { value in updateSettings { $0.spvRequireHardwareRot = value } }
+        )
         return Section {
             Picker("Backend", selection: backendBinding) {
                 if settings.protocols != "wireguard" {
@@ -323,6 +327,16 @@ struct SettingsView: View {
                 Picker("Congestion control", selection: congestionBinding) {
                     Text("Unconstrained (tunnel)").tag("unconstrained")
                     Text("BBR").tag("bbr")
+                }
+                .disabled(model.isBusy)
+
+                Toggle(isOn: requireHardwareRotBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Require Hardware RoT (SPV)")
+                        Text("Reject gateways without a hardware Root of Trust (TPM 2.0, Secure Enclave, StrongBox, or HSM).")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .disabled(model.isBusy)
 

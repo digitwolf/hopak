@@ -1,7 +1,9 @@
 //! Axum REST API router with dual authentication (router login cookies + iOS mTLS client certs),
 //! granular RBAC enforcement, CSRF validation, and audit logging.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
@@ -17,7 +19,7 @@ use hopak_admin::graph::MeshGraph;
 use hopak_admin::ops::AdminCatalog;
 use hopak_admin::snapshot::{AdminOverview, AdminSnapshot};
 use hopak_admin::types::AuthorityCustodyView;
-use hopak_pki::CertRole;
+use hopak_pki::{CertRole, HardwareRot, OsFamily, OsVersion, PosturePolicy};
 use hopak_trust::Passphrase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,8 +39,10 @@ use crate::pki::{
     SignedWebCrl, parse_enroll_token, unix_now,
 };
 use crate::session::{LoginRateLimiter, MAX_CONCURRENT_ARGON2, SessionManager, VaultUnlockRateLimiter};
-use crate::store::{AuditEntry, ClientCertRecord, DEFAULT_CERT_INVITE_TTL_SECS, WebStore, WebUserRecord};
-use crate::tls::{LiveCrlHandle, PeerTlsInfo};
+use crate::store::{
+    AuditEntry, ClientCertRecord, ClientCertSummary, DEFAULT_CERT_INVITE_TTL_SECS, WebStore, WebUserRecord,
+};
+use crate::tls::{LiveCrlHandle, LivePosturePolicyHandle, PeerTlsInfo};
 use crate::ui;
 
 /// Name of the `HttpOnly; Secure; SameSite=Strict` browser login session cookie.
@@ -108,6 +112,22 @@ pub fn build_router_with_acme<B: AdminBackend>(
     state: Arc<AppState<B>>,
     acme_challenges: AcmeChallengeRegistry,
 ) -> Router {
+    build_router_with_acme_and_posture(
+        state,
+        acme_challenges,
+        Arc::new(RwLock::new(PosturePolicy::permissive())),
+    )
+}
+
+/// Builds the complete `hopak-web` Axum router sharing both [`AcmeChallengeRegistry`] and the
+/// live [`LivePosturePolicyHandle`] enforced on incoming mTLS admin connections.
+pub fn build_router_with_acme_and_posture<B: AdminBackend>(
+    state: Arc<AppState<B>>,
+    acme_challenges: AcmeChallengeRegistry,
+    posture_policy: LivePosturePolicyHandle,
+) -> Router {
+    let policy_for_get = Arc::clone(&posture_policy);
+    let policy_for_patch = posture_policy;
     let base = Router::new()
         // Embedded router Web UI
         .route("/", get(ui::index_html))
@@ -186,7 +206,27 @@ pub fn build_router_with_acme<B: AdminBackend>(
         .route("/api/v1/admin/certs/{id}/revoke", post(revoke_cert::<B>))
         .route("/api/v1/admin/certs/{id}/rotate", post(rotate_cert::<B>))
         .route("/api/v1/admin/crl", get(get_admin_crl::<B>))
-        .route("/api/v1/admin/crl/refresh", post(refresh_admin_crl::<B>));
+        .route("/api/v1/admin/crl/refresh", post(refresh_admin_crl::<B>))
+        .route(
+            "/api/v1/admin/posture-policy",
+            get(
+                move |state: State<Arc<AppState<B>>>,
+                      peer: Option<Extension<PeerTlsInfo>>,
+                      headers: HeaderMap| {
+                    let handle = Arc::clone(&policy_for_get);
+                    async move { get_posture_policy(state, peer, headers, handle).await }
+                },
+            )
+            .patch(
+                move |state: State<Arc<AppState<B>>>,
+                      peer: Option<Extension<PeerTlsInfo>>,
+                      headers: HeaderMap,
+                      body: Json<UpdatePosturePolicyBody>| {
+                    let handle = Arc::clone(&policy_for_patch);
+                    async move { update_posture_policy(state, peer, headers, body, handle).await }
+                },
+            ),
+        );
     crate::api_hub::register_hub_routes(base)
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .layer(middleware::from_fn(csrf_origin_guard))
@@ -1903,14 +1943,255 @@ async fn list_certs<B: AdminBackend>(
     State(state): State<Arc<AppState<B>>>,
     peer: Option<Extension<PeerTlsInfo>>,
     headers: HeaderMap,
-) -> ApiResult<Json<Vec<ClientCertRecord>>> {
+) -> ApiResult<Json<Vec<ClientCertSummary>>> {
     let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, false).await?;
     principal.require(Permission::Certs)?;
     let store = Arc::clone(&state.store);
-    let certs = tokio::task::spawn_blocking(move || store.list_client_certs())
+    let certs = tokio::task::spawn_blocking(move || store.list_client_certs_with_metadata())
         .await
         .map_err(|_err| ApiError::internal("listing certificates failed"))??;
     Ok(Json(certs))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON response mirrors PosturePolicy's independent SPV boolean flags"
+)]
+struct PosturePolicyResponse {
+    preset: &'static str,
+    require_posture_claims: bool,
+    require_hardware_rot: bool,
+    require_hardware_attestation: bool,
+    allowed_rots: Option<Vec<String>>,
+    min_os_specs: String,
+    min_os_versions: BTreeMap<String, String>,
+    has_constraints: bool,
+}
+
+impl PosturePolicyResponse {
+    fn from_policy(policy: &PosturePolicy) -> Self {
+        let preset = classify_posture_preset(policy);
+        let allowed_rots = policy
+            .allowed_rots
+            .as_ref()
+            .map(|set| set.iter().map(|r| r.as_str().to_owned()).collect());
+        let min_os_specs = format_min_os_map(&policy.min_os_versions);
+        let min_os_versions = policy
+            .min_os_versions
+            .iter()
+            .map(|(fam, ver)| (fam.as_str().to_owned(), ver.to_string()))
+            .collect();
+        Self {
+            preset,
+            require_posture_claims: policy.require_posture_claims,
+            require_hardware_rot: policy.require_hardware_rot,
+            require_hardware_attestation: policy.require_hardware_attestation,
+            allowed_rots,
+            min_os_specs,
+            min_os_versions,
+            has_constraints: policy.has_constraints(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdatePosturePolicyBody {
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    require_posture_claims: Option<bool>,
+    #[serde(default)]
+    require_hardware_rot: Option<bool>,
+    #[serde(default)]
+    require_hardware_attestation: Option<bool>,
+    #[serde(default)]
+    allowed_rots: Option<Vec<String>>,
+    #[serde(default)]
+    min_os_specs: Option<String>,
+}
+
+fn classify_posture_preset(policy: &PosturePolicy) -> &'static str {
+    if !policy.has_constraints() {
+        return "permissive";
+    }
+    let plain_shape = policy.allowed_rots.is_none()
+        && policy.min_os_versions.is_empty()
+        && policy.required_roles.is_empty()
+        && policy.allowed_roles.is_none()
+        && policy.required_tags.is_empty()
+        && policy.min_posture_epoch.is_none();
+    if plain_shape && policy.require_hardware_rot && policy.require_hardware_attestation {
+        "cnsa2-strict"
+    } else if plain_shape && policy.require_hardware_rot && !policy.require_hardware_attestation {
+        "hardware-rot"
+    } else {
+        "custom"
+    }
+}
+
+fn parse_min_os_map(raw: &str) -> Result<BTreeMap<OsFamily, OsVersion>, WebError> {
+    let mut out = BTreeMap::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (fam_raw, ver_raw) = item
+            .split_once(">=")
+            .or_else(|| item.split_once(':'))
+            .ok_or_else(|| WebError::InvalidInput {
+                message: format!("invalid min_os_specs entry `{item}` (expected `<family>>=<version>`)"),
+            })?;
+        let family: OsFamily = fam_raw.parse().map_err(|err| WebError::InvalidInput {
+            message: format!("invalid OS family in min_os_specs: {err}"),
+        })?;
+        let version: OsVersion = ver_raw.parse().map_err(|err| WebError::InvalidInput {
+            message: format!("invalid OS version in min_os_specs: {err}"),
+        })?;
+        out.insert(family, version);
+    }
+    Ok(out)
+}
+
+fn format_min_os_map(specs: &BTreeMap<OsFamily, OsVersion>) -> String {
+    let mut out = String::new();
+    for (idx, (family, ver)) in specs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _infallible = write!(out, "{family}>={ver}");
+    }
+    out
+}
+
+fn build_updated_posture_policy(
+    current: &PosturePolicy,
+    body: &UpdatePosturePolicyBody,
+) -> Result<PosturePolicy, WebError> {
+    let mut next = if let Some(preset_raw) = body.preset.as_deref() {
+        match preset_raw.trim().to_ascii_lowercase().as_str() {
+            "permissive" | "permissive-byod" => PosturePolicy::permissive(),
+            "hardware-rot" => PosturePolicy::require_hardware_rot(),
+            "cnsa2-strict" | "strict" => PosturePolicy::strict_hardware_attested(),
+            other => {
+                return Err(WebError::InvalidInput {
+                    message: format!(
+                        "unknown SPV posture preset `{other}` \
+                         (expected permissive, hardware-rot, or cnsa2-strict)"
+                    ),
+                });
+            }
+        }
+    } else {
+        current.clone()
+    };
+
+    if let Some(req_rot) = body.require_hardware_rot {
+        next.require_hardware_rot = req_rot;
+        if !req_rot {
+            next.require_hardware_attestation = false;
+        }
+    }
+    if let Some(req_att) = body.require_hardware_attestation {
+        next.require_hardware_attestation = req_att;
+        if req_att {
+            next.require_hardware_rot = true;
+        }
+    }
+    if let Some(rots_raw) = &body.allowed_rots {
+        if rots_raw.is_empty() {
+            next.allowed_rots = None;
+        } else {
+            let mut set = BTreeSet::new();
+            for item in rots_raw {
+                let parsed: HardwareRot = item.parse().map_err(|err| WebError::InvalidInput {
+                    message: format!("invalid allowed_rots entry `{item}`: {err}"),
+                })?;
+                set.insert(parsed);
+            }
+            next.allowed_rots = Some(set);
+        }
+    }
+    if let Some(min_os_raw) = body.min_os_specs.as_deref() {
+        if min_os_raw.trim().is_empty() {
+            next.min_os_versions.clear();
+        } else {
+            next.min_os_versions = parse_min_os_map(min_os_raw)?;
+        }
+    }
+    let implies_claims = next.require_hardware_rot
+        || next.require_hardware_attestation
+        || next.allowed_rots.is_some()
+        || !next.min_os_versions.is_empty();
+    if let Some(req_claims) = body.require_posture_claims {
+        next.require_posture_claims = req_claims || implies_claims;
+    } else {
+        next.require_posture_claims = implies_claims;
+    }
+    Ok(next)
+}
+
+async fn get_posture_policy<B: AdminBackend>(
+    State(state): State<Arc<AppState<B>>>,
+    peer: Option<Extension<PeerTlsInfo>>,
+    headers: HeaderMap,
+    posture_policy: LivePosturePolicyHandle,
+) -> ApiResult<Json<PosturePolicyResponse>> {
+    let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, false).await?;
+    principal.require(Permission::Read)?;
+    let resp = {
+        let guard = posture_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PosturePolicyResponse::from_policy(&guard)
+    };
+    Ok(Json(resp))
+}
+
+async fn update_posture_policy<B: AdminBackend>(
+    State(state): State<Arc<AppState<B>>>,
+    peer: Option<Extension<PeerTlsInfo>>,
+    headers: HeaderMap,
+    Json(body): Json<UpdatePosturePolicyBody>,
+    posture_policy: LivePosturePolicyHandle,
+) -> ApiResult<Json<PosturePolicyResponse>> {
+    let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, true).await?;
+    principal.require(Permission::Certs)?;
+    let next = {
+        let guard = posture_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        build_updated_posture_policy(&guard, &body)?
+    };
+    let store = Arc::clone(&state.store);
+    let to_persist = next.clone();
+    tokio::task::spawn_blocking(move || store.save_posture_policy(&to_persist))
+        .await
+        .map_err(|_err| ApiError::internal("persisting SPV posture policy failed"))??;
+    {
+        let mut guard = posture_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = next.clone();
+    }
+    let resp = PosturePolicyResponse::from_policy(&next);
+    audit(
+        &state,
+        &principal,
+        "spv.policy.update",
+        "admin-mtls",
+        "ok",
+        &format!(
+            "preset={} hw_rot={} hw_attest={} min_os={}",
+            resp.preset,
+            resp.require_hardware_rot,
+            resp.require_hardware_attestation,
+            if resp.min_os_specs.is_empty() {
+                "none"
+            } else {
+                resp.min_os_specs.as_str()
+            }
+        ),
+    )
+    .await;
+    Ok(Json(resp))
 }
 
 #[derive(Deserialize)]

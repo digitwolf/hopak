@@ -18,6 +18,7 @@ data class TunnelSettings(
     val congestion: String = CONGESTION_UNCONSTRAINED,
     val connectOnBoot: Boolean = false,
     val endpointOverride: String? = null,
+    val spvRequireHardwareRot: Boolean = false,
 ) {
     val isQuinn: Boolean get() = backend == BACKEND_QUINN
 
@@ -36,7 +37,8 @@ data class TunnelSettings(
             append("\"cert_mode\":\"").append(certMode).append("\",")
             append("\"pq_kem\":\"").append(pqKem).append("\",")
             append("\"pq_sig\":\"").append(pqSig).append("\",")
-            append("\"congestion\":\"").append(congestion).append('"')
+            append("\"congestion\":\"").append(congestion).append("\",")
+            append("\"spv_require_hardware_rot\":").append(spvRequireHardwareRot)
         }.encodeToByteArray()
 
         if (quicSeed32 == null || quicSeed32.size != 32) {

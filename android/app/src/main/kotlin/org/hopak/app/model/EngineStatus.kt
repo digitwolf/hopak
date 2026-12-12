@@ -61,6 +61,14 @@ data class EngineErrors(
 )
 
 @Serializable
+data class EnginePostureRejection(
+    val violation: String,
+    @SerialName("peer_rot") val peerRot: String? = null,
+    @SerialName("peer_os") val peerOs: String? = null,
+    @SerialName("at_unix") val atUnix: Long = 0,
+)
+
+@Serializable
 data class EngineStatus(
     val state: String = "stopped",
     @SerialName("handshake_age_s") val handshakeAgeSeconds: Long? = null,
@@ -75,6 +83,14 @@ data class EngineStatus(
     @SerialName("cert_mode") val certMode: String? = null,
     @SerialName("pq_kem") val pqKem: String? = null,
     @SerialName("pq_sig") val pqSig: String? = null,
+    @SerialName("spv_require_hardware_rot") val spvRequireHardwareRot: Boolean = false,
+    @SerialName("peer_rot") val peerRot: String? = null,
+    @SerialName("peer_os") val peerOs: String? = null,
+    @SerialName("peer_attestation") val peerAttestation: String? = null,
+    @SerialName("peer_epoch") val peerEpoch: Long? = null,
+    @SerialName("peer_roles") val peerRoles: List<String> = emptyList(),
+    @SerialName("peer_carrier") val peerCarrier: String? = null,
+    @SerialName("last_posture_rejection") val lastPostureRejection: EnginePostureRejection? = null,
     val drops: EngineDrops? = null,
     val errors: EngineErrors? = null,
 ) {

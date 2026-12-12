@@ -15,7 +15,9 @@ use webpki::{
 use crate::alg::{PkiSigAlg, WEBPKI_COMPAT_ALGS, WEBPKI_PKI_ALGS};
 use crate::ca::{CERT_MAX_LIFETIME_SECS, LeafUsage, cert_sha256_hex};
 use crate::claims::{LeafClaims, extract_leaf_claims};
-use crate::der::{decode_pem_blocks, extract_basic_constraints, verify_cert_validity_window};
+use crate::der::{
+    decode_pem_blocks, extract_basic_constraints, has_critical_name_constraints, verify_cert_validity_window,
+};
 use crate::error::{ChainVerifyError, PkiError};
 
 /// Default Linux directory scanned for guarded custom Root CA certificates when explicitly opted in.
@@ -131,6 +133,7 @@ pub struct TrustStore {
     custom_fingerprints: Vec<String>,
     allow_p256_leaves: bool,
     require_three_tier: bool,
+    require_issuing_ca_name_constraints: bool,
 }
 
 impl TrustStore {
@@ -204,6 +207,7 @@ impl TrustStore {
             custom_fingerprints,
             allow_p256_leaves: false,
             require_three_tier: true,
+            require_issuing_ca_name_constraints: false,
         })
     }
 
@@ -220,6 +224,25 @@ impl TrustStore {
     #[must_use]
     pub const fn with_require_three_tier(mut self, require: bool) -> Self {
         self.require_three_tier = require;
+        self
+    }
+
+    /// Builds a strict [`TrustStore`] over the compiled-in [`OFFICIAL_ROOT_CAS`] that additionally
+    /// requires every presented Tier-1 Issuing CA to carry a critical `NameConstraints` extension
+    /// (see [`Self::with_require_issuing_ca_name_constraints`]).
+    pub fn official_strict() -> Result<Self, PkiError> {
+        Ok(Self::official()?.with_require_issuing_ca_name_constraints(true))
+    }
+
+    /// Requires every intermediate (Tier-1 Issuing CA) in a verified chain to carry a critical
+    /// `NameConstraints` extension (`OID 2.5.29.30`, RFC 5280 §4.2.1.10), so a compromised
+    /// delegated Issuing CA can never mint leaves outside its own mesh namespace.
+    ///
+    /// Defaults to `false` so legacy fixtures without constraints keep verifying; production
+    /// strict deployments enable it (or use [`Self::official_strict`]).
+    #[must_use]
+    pub const fn with_require_issuing_ca_name_constraints(mut self, require: bool) -> Self {
+        self.require_issuing_ca_name_constraints = require;
         self
     }
 
@@ -285,6 +308,11 @@ impl TrustStore {
             if !inter_is_ca {
                 return Err(PkiError::Chain {
                     kind: ChainVerifyError::BadEncoding,
+                });
+            }
+            if self.require_issuing_ca_name_constraints && !has_critical_name_constraints(inter.as_ref())? {
+                return Err(PkiError::Chain {
+                    kind: ChainVerifyError::NameConstraintViolation,
                 });
             }
         }

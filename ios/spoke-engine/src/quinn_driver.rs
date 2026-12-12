@@ -22,14 +22,16 @@ use std::time::{Duration, Instant};
 use hopak_core::{DeviceId, DeviceSpec, IpNet, PeerOp, WgBackend as _};
 use hopak_proto::WgPublicKey;
 use hopak_quinn::{
-    Framing as QuinnFraming, LeafClaims, QuicIdentitySeed, QuicSpkiCommit, QuinnBackend, TunOpener,
+    Framing as QuinnFraming, LeafClaims, PeerCarrier, PostureRejection, QuicIdentitySeed, QuicSpkiCommit,
+    QuinnBackend, TunOpener,
 };
 use hopak_trust::WgSecretKey;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::canonical_ip;
 use crate::engine::{
-    Command, DEVICE_STOP_TIMEOUT, EngineError, Flags, NetChange, SWAP_HOLD, Shared, State, Status, chain,
+    Command, DEVICE_STOP_TIMEOUT, EngineError, Flags, NetChange, PostureRejectionStatus, SWAP_HOLD, Shared,
+    State, Status, chain,
 };
 use crate::logging::log;
 use crate::options::TunnelOptions;
@@ -438,9 +440,33 @@ fn clear_peer_posture(status: &mut Status) {
     status.peer_attestation = None;
     status.peer_epoch = None;
     status.peer_roles.clear();
+    status.peer_carrier = None;
+    status.last_posture_rejection = None;
 }
 
-fn apply_peer_claims(status: &mut Status, claims: Option<LeafClaims>) {
+/// Keeps the newest refusal of `peer_key`'s certificate (the backend lists them newest first).
+fn latest_rejection_of(
+    rejections: Vec<PostureRejection>,
+    peer_key: WgPublicKey,
+) -> Option<PostureRejectionStatus> {
+    rejections
+        .into_iter()
+        .find(|rejection| rejection.peer_key == peer_key)
+        .map(|rejection| PostureRejectionStatus {
+            violation: rejection.violation.to_string(),
+            peer_rot: rejection.peer_rot,
+            peer_os: rejection.peer_os,
+            at_unix: rejection.at_unix,
+        })
+}
+
+fn apply_peer_claims(
+    status: &mut Status,
+    claims: Option<LeafClaims>,
+    rejection: Option<PostureRejectionStatus>,
+) {
+    // A gateway whose posture is verified now passed the policy; an older refusal would only mislead.
+    status.last_posture_rejection = if claims.is_some() { None } else { rejection };
     if let Some(claims) = claims {
         if let Some(posture) = claims.posture {
             status.peer_rot = Some(posture.rot);
@@ -455,7 +481,11 @@ fn apply_peer_claims(status: &mut Status, claims: Option<LeafClaims>) {
         }
         status.peer_roles = claims.roles.into_iter().collect();
     } else {
-        clear_peer_posture(status);
+        status.peer_rot = None;
+        status.peer_os = None;
+        status.peer_attestation = None;
+        status.peer_epoch = None;
+        status.peer_roles.clear();
     }
 }
 
@@ -468,9 +498,16 @@ async fn snapshot_quinn(
     let mut found: Option<(Option<Duration>, u64, u64, Option<SocketAddr>)> = None;
     let mut local_port = None;
     let mut peer_claims = None;
+    let mut peer_carrier = None;
+    let mut rejection = None;
     if let Some(running) = active.as_mut() {
         local_port = running.backend.local_udp_addr().map(|addr| addr.port());
         peer_claims = running.backend.peer_posture(&setup.peer_key);
+        peer_carrier = running
+            .backend
+            .peer_carrier(&setup.peer_key)
+            .map(PeerCarrier::as_str);
+        rejection = latest_rejection_of(running.backend.posture_rejections(), setup.peer_key);
         if let Ok(peers) = running.backend.snapshot().await
             && let Some(peer) = peers.into_iter().find(|p| p.key == setup.peer_key)
         {
@@ -489,7 +526,8 @@ async fn snapshot_quinn(
             status.endpoint = current_endpoint.map(|ep| SocketAddr::new(canonical_ip(ep.ip()), ep.port()));
         }
         status.local_port = local_port;
-        apply_peer_claims(status, peer_claims);
+        status.peer_carrier = peer_carrier;
+        apply_peer_claims(status, peer_claims, rejection);
     });
     shared.last()
 }

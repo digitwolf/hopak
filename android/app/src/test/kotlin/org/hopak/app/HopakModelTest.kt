@@ -1,5 +1,6 @@
 package org.hopak.app
 
+import org.hopak.app.model.AdminApiException
 import org.hopak.app.model.AdminBundleParser
 import org.hopak.app.model.AdminMeshSnapshot
 import org.hopak.app.model.AdminPermission
@@ -7,7 +8,9 @@ import org.hopak.app.model.EndpointInput
 import org.hopak.app.model.IpText
 import org.hopak.app.model.NativeJson
 import org.hopak.app.model.ProfileParser
+import org.hopak.app.model.SpokeProfile
 import org.hopak.app.model.TunnelSettings
+import javax.net.ssl.SSLHandshakeException
 import org.hopak.app.vpn.RouteExcluder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -242,5 +245,167 @@ class HopakModelTest {
         assertTrue(snap.spokes[0].exitEnabled)
         assertEquals("enforcing", snap.defenseMode)
         assertEquals(3, snap.activeBans)
+    }
+
+    @Test
+    fun profileParserHandlesLanEndpointCommentAndCandidateFallback() {
+        val withLan = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 100.80.7.20/32
+            MTU = 1380
+
+            [Peer]
+            PublicKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+            # Hopak-LanEndpoint: 192.0.2.10:51822
+            Endpoint = 203.0.113.10:51820
+            AllowedIPs = 100.80.7.0/24
+        """.trimIndent()
+        val parsed = ProfileParser.parse(withLan)
+        assertTrue("expected valid profile with LAN endpoint, got $parsed", parsed is ProfileParser.Outcome.Valid)
+        val profile = (parsed as ProfileParser.Outcome.Valid).profile
+        assertEquals("192.0.2.10", profile.lanEndpointHost)
+        assertEquals(51822, profile.lanEndpointPort)
+        assertEquals("192.0.2.10:51822", profile.lanEndpoint)
+
+        val onHomeWifi = profile.candidateEndpoints(
+            override = null,
+            preferLan = true,
+            localSubnets = listOf("192.0.2.25" to 24),
+        )
+        assertEquals(listOf("192.0.2.10", "203.0.113.10"), onHomeWifi.map { it.host })
+        assertEquals(listOf(51822, 51820), onHomeWifi.map { it.port })
+
+        // Foreign Wi-Fi subnet does NOT match 192.0.2.10 -> skips IP-literal LAN endpoint and uses WAN directly.
+        val onForeignWifi = profile.candidateEndpoints(
+            override = null,
+            preferLan = true,
+            localSubnets = listOf("198.51.100.44" to 24),
+        )
+        assertEquals(listOf("203.0.113.10"), onForeignWifi.map { it.host })
+
+        // Cellular skips LAN endpoint and dials WAN directly.
+        val onCellular = profile.candidateEndpoints(
+            override = null,
+            preferLan = false,
+            localSubnets = listOf("192.0.2.25" to 24),
+        )
+        assertEquals(listOf("203.0.113.10"), onCellular.map { it.host })
+
+        val withOverride = profile.candidateEndpoints(
+            override = "198.51.100.9:51823",
+            preferLan = true,
+            localSubnets = listOf("192.0.2.25" to 24),
+        )
+        assertEquals(1, withOverride.size)
+        assertEquals("198.51.100.9", withOverride[0].host)
+        assertEquals(51823, withOverride[0].port)
+
+        // Same-subnet IPv4 & IPv6 checks (including non-byte-aligned prefixes and rejecting /0).
+        assertTrue(SpokeProfile.isIpOnLocalSubnets("192.0.2.10", listOf("192.0.2.25" to 24)))
+        assertFalse(SpokeProfile.isIpOnLocalSubnets("192.0.2.10", listOf("198.51.100.25" to 24)))
+        assertFalse(SpokeProfile.isIpOnLocalSubnets("192.0.2.10", listOf("0.0.0.0" to 0)))
+        assertTrue(SpokeProfile.isIpOnLocalSubnets("2001:db8:1::10", listOf("2001:db8:1::99%wlan0" to 64)))
+        assertFalse(SpokeProfile.isIpOnLocalSubnets("2001:db8:2::10", listOf("2001:db8:1::99" to 64)))
+
+        // QUIC port substitution on LAN endpoint:
+        // - Distinct custom LAN port (51822 != profile 51820) is preserved under Quinn.
+        val quinnSettings = TunnelSettings(backend = TunnelSettings.BACKEND_QUINN, quicPort = 51823)
+        assertEquals(51822, profile.effectivePortFor(onHomeWifi[0], quinnSettings))
+        assertEquals(51823, profile.effectivePortFor(onHomeWifi[1], quinnSettings))
+
+        // - LAN port equal to profile WireGuard port (51820 == 51820) substitutes quicPort (51823) under Quinn.
+        val samePortLan = (ProfileParser.parse(withLan.replace("192.0.2.10:51822", "192.0.2.10:51820")) as ProfileParser.Outcome.Valid).profile
+        val samePortCandidates = samePortLan.candidateEndpoints(
+            override = null,
+            preferLan = true,
+            localSubnets = listOf("192.0.2.25" to 24),
+        )
+        assertEquals(51823, samePortLan.effectivePortFor(samePortCandidates[0], quinnSettings))
+        // Under WireGuard fallback, original LAN port 51820 stays 51820.
+        val wgSettings = TunnelSettings(backend = TunnelSettings.BACKEND_WIREGUARD, quicPort = 51823)
+        assertEquals(51820, samePortLan.effectivePortFor(samePortCandidates[0], wgSettings))
+
+        // Also accepts `=` syntax and IPv6 literals.
+        val withEqV6 = withLan.replace(
+            "# Hopak-LanEndpoint: 192.0.2.10:51822",
+            "# Hopak-LanEndpoint = [2001:db8::10]:51823",
+        )
+        val parsedV6 = ProfileParser.parse(withEqV6)
+        assertTrue(parsedV6 is ProfileParser.Outcome.Valid)
+        assertEquals("[2001:db8::10]:51823", (parsedV6 as ProfileParser.Outcome.Valid).profile.lanEndpoint)
+
+        // Malformed Hopak-LanEndpoint directive is rejected cleanly.
+        val badLan = withLan.replace("# Hopak-LanEndpoint: 192.0.2.10:51822", "# Hopak-LanEndpoint: not-an-endpoint")
+        assertTrue(ProfileParser.parse(badLan) is ProfileParser.Outcome.Invalid)
+    }
+
+    @Test
+    fun engineStatusSpvFieldsTunnelSettingsToggleAnd401RotationMessage() {
+        val statusJson = """
+            {
+              "state": "running",
+              "handshake_age_s": null,
+              "rx_bytes": 0,
+              "tx_bytes": 0,
+              "backend": "quinn",
+              "cert_mode": "owner-ca",
+              "spv_require_hardware_rot": true,
+              "peer_rot": "tpm2",
+              "peer_os": "linux:6.12.4",
+              "peer_attestation": "measured-boot",
+              "peer_epoch": 3,
+              "peer_roles": ["hub", "gateway"],
+              "peer_carrier": "tcp",
+              "last_posture_rejection": {
+                "violation": "peer lacks a hardware Root of Trust (reported: software)",
+                "peer_rot": "software",
+                "peer_os": "linux:6.12.0",
+                "at_unix": 1767225600
+              }
+            }
+        """.trimIndent()
+        val parsed = NativeJson.parseEngineStatus(statusJson)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.spvRequireHardwareRot)
+        assertEquals("tpm2", parsed.peerRot)
+        assertEquals("linux:6.12.4", parsed.peerOs)
+        assertEquals("measured-boot", parsed.peerAttestation)
+        assertEquals(3L, parsed.peerEpoch)
+        assertEquals(listOf("hub", "gateway"), parsed.peerRoles)
+        assertEquals("tcp", parsed.peerCarrier)
+        assertNotNull(parsed.lastPostureRejection)
+        assertEquals("software", parsed.lastPostureRejection!!.peerRot)
+        assertEquals("linux:6.12.0", parsed.lastPostureRejection!!.peerOs)
+        assertTrue(parsed.lastPostureRejection!!.violation.contains("hardware Root of Trust"))
+
+        val strictOptsBytes = TunnelSettings(spvRequireHardwareRot = true).toWipableOptionsBytes(null)
+        val strictObj = NativeJson.parser.parseToJsonElement(strictOptsBytes.decodeToString()).jsonObject
+        assertEquals("true", strictObj["spv_require_hardware_rot"]?.jsonPrimitive?.content)
+
+        val err401 = AdminApiException(statusCode = 401, detail = "certificate superseded")
+        assertTrue(err401.isCertificateRotationRequired)
+        assertTrue(
+            "unexpected 401 message: ${err401.message}",
+            err401.message?.contains("Certificate rotated or revoked") == true,
+        )
+        assertTrue(
+            "unexpected 401 message: ${err401.message}",
+            err401.message?.contains("replacement QR code in Web Admin") == true,
+        )
+
+        val tlsRevoked = AdminApiException.fromTlsHandshakeFailure(
+            SSLHandshakeException("javax.net.ssl.SSLHandshakeException: alert certificate_revoked"),
+        )
+        assertEquals(401, tlsRevoked.statusCode)
+        assertTrue(tlsRevoked.isCertificateRotationRequired)
+        assertTrue(
+            "unexpected TLS revocation message: ${tlsRevoked.message}",
+            tlsRevoked.message?.contains("Certificate rotated or revoked") == true,
+        )
+        assertTrue(
+            "unexpected TLS revocation message: ${tlsRevoked.message}",
+            tlsRevoked.message?.contains("replacement QR code in Web Admin") == true,
+        )
     }
 }

@@ -5,6 +5,7 @@
 //! permissions. Web passwords are stored strictly as Argon2id PHC hashes (never plaintext), and
 //! issued client certificate private keys are never written to this database.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -16,14 +17,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL};
 pub use hopak_admin::types::{AuditEntry, ClientCertRecord, WebUserRecord};
 use hopak_pki::{
-    AttestationLevel, CRL_REASON_SUPERSEDED, HardwareRot, OsPosture, SecurityPosture,
-    decode_pem_cert_chain_or_der, encode_pem as pki_encode_pem, extract_cert_spki, extract_leaf_claims,
+    AttestationLevel, CRL_REASON_SUPERSEDED, CertRole, HardwareRot, OsFamily, OsPosture, OsVersion,
+    PosturePolicy, SecurityPosture, decode_pem_cert_chain_or_der, encode_pem as pki_encode_pem,
+    extract_cert_spki, extract_leaf_claims,
 };
 use hopak_trust::seal::{
     self as hpkseal, NONCE_LEN as SEAL_NONCE_LEN, SALT_LEN as SEAL_SALT_LEN, SealPurpose, SealV2Context,
 };
 use hopak_trust::{Passphrase, SealParams};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
@@ -76,6 +79,26 @@ impl std::fmt::Debug for CreatedCertInvite {
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
+}
+
+/// Extended client certificate summary including monotonic rotation epoch and persisted SPV
+/// posture metadata (`rot_kind`, `os_posture`, `spv_level`) returned by `GET /api/v1/admin/certs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCertSummary {
+    /// Core certificate metadata (`cert_id`, `name`, `permissions`, `not_after`, `revoked_at`, ...).
+    #[serde(flatten)]
+    pub record: ClientCertRecord,
+    /// Monotonic permission/posture rotation epoch (`>= 1`).
+    pub cert_epoch: u64,
+    /// Persisted Hardware Root of Trust token (`tpm2`, `secure-enclave`, `strongbox`, ...), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rot_kind: Option<String>,
+    /// Persisted OS posture claim (`<family>:<major.minor.patch>`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_posture: Option<String>,
+    /// Persisted SPV attestation level (`self-reported`, `hardware-attested`, `measured-boot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spv_level: Option<String>,
 }
 
 /// Result of automatically revoking and re-issuing a client mTLS certificate after a permission
@@ -200,6 +223,11 @@ const WEB_DB_SCHEMA_SQL: &str = "PRAGMA journal_mode = WAL;
                  cert_id TEXT NOT NULL,
                  revoked_at INTEGER NOT NULL,
                  reason INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS spv_policy (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 policy_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_client_certs_fp ON client_certs (fingerprint);";
 
@@ -1343,31 +1371,51 @@ impl WebStore {
 
     /// Lists all registered client certificates (active first, newest first).
     pub fn list_client_certs(&self) -> Result<Vec<ClientCertRecord>, WebError> {
+        let summaries = self.list_client_certs_with_metadata()?;
+        Ok(summaries.into_iter().map(|s| s.record).collect())
+    }
+
+    /// Lists all registered client certificates together with their monotonic `cert_epoch` and
+    /// persisted SPV posture fields (`rot_kind`, `os_posture`, `spv_level`).
+    pub fn list_client_certs_with_metadata(&self) -> Result<Vec<ClientCertSummary>, WebError> {
         let guard = self.lock_conn()?;
         let mut stmt = guard
             .prepare(
                 "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
-                        not_after, revoked_at, last_seen_at
+                        not_after, revoked_at, last_seen_at, cert_epoch, rot_kind, os_posture, spv_level
                  FROM client_certs
                  ORDER BY revoked_at IS NOT NULL ASC, issued_at DESC, cert_id ASC",
             )
             .map_err(|source| WebError::Store {
-                op: "preparing list_client_certs",
+                op: "preparing list_client_certs_with_metadata",
                 source,
             })?;
         let rows = stmt
-            .query_map([], row_to_cert_tuple)
+            .query_map([], |row| {
+                let base = row_to_cert_tuple(row)?;
+                let epoch = row.get::<_, i64>(10)?;
+                let rot_kind = row.get::<_, Option<String>>(11)?;
+                let os_posture = row.get::<_, Option<String>>(12)?;
+                let spv_level = row.get::<_, Option<String>>(13)?;
+                Ok((base, epoch, rot_kind, os_posture, spv_level))
+            })
             .map_err(|source| WebError::Store {
-                op: "querying list_client_certs",
+                op: "querying list_client_certs_with_metadata",
                 source,
             })?;
         let mut out = Vec::new();
         for item in rows {
-            let raw = item.map_err(|source| WebError::Store {
-                op: "reading client_certs row",
+            let (raw, epoch, rot_kind, os_posture, spv_level) = item.map_err(|source| WebError::Store {
+                op: "reading client_certs metadata row",
                 source,
             })?;
-            out.push(decode_cert_tuple(raw)?);
+            out.push(ClientCertSummary {
+                record: decode_cert_tuple(raw)?,
+                cert_epoch: i64_to_u64(epoch).max(1),
+                rot_kind,
+                os_posture,
+                spv_level,
+            });
         }
         Ok(out)
     }
@@ -1842,6 +1890,56 @@ impl WebStore {
         Ok(())
     }
 
+    /// Loads the persisted Security Posture Verification (SPV) [`PosturePolicy`] for `hopak-web`
+    /// mTLS administration, defaulting to [`PosturePolicy::permissive`] when none has been saved.
+    pub fn load_posture_policy(&self) -> Result<PosturePolicy, WebError> {
+        let row: Option<String> = {
+            let guard = self.lock_conn()?;
+            guard
+                .query_row("SELECT policy_json FROM spv_policy WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|source| WebError::Store {
+                    op: "loading spv_policy",
+                    source,
+                })?
+        };
+        let Some(raw) = row else {
+            return Ok(PosturePolicy::permissive());
+        };
+        let stored: StoredPosturePolicy =
+            serde_json::from_str(&raw).map_err(|_err| WebError::InvalidInput {
+                message: "persisted spv_policy JSON is malformed".to_owned(),
+            })?;
+        stored.into_policy()
+    }
+
+    /// Atomically persists the active Security Posture Verification (SPV) [`PosturePolicy`] into
+    /// `web.db` so policy changes survive `hopak-web` restarts.
+    pub fn save_posture_policy(&self, policy: &PosturePolicy) -> Result<(), WebError> {
+        let stored = StoredPosturePolicy::from_policy(policy);
+        let policy_json = serde_json::to_string(&stored).map_err(|_err| WebError::InvalidInput {
+            message: "failed to serialize spv_policy".to_owned(),
+        })?;
+        let now = unix_now();
+        let guard = self.lock_conn()?;
+        guard
+            .execute(
+                "INSERT INTO spv_policy (id, policy_json, updated_at)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                   policy_json = excluded.policy_json,
+                   updated_at = excluded.updated_at",
+                params![policy_json, u64_to_i64(now)],
+            )
+            .map_err(|source| WebError::Store {
+                op: "saving spv_policy",
+                source,
+            })?;
+        Ok(())
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, WebError> {
         self.conn.lock().map_err(|_err| WebError::Crypto {
             what: "acquiring web store lock",
@@ -2091,6 +2189,116 @@ struct StoredRotationMeta {
     os_posture: Option<String>,
     spv_level: Option<String>,
     attestation_digest: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredPosturePolicy {
+    #[serde(default)]
+    require_posture_claims: bool,
+    #[serde(default)]
+    require_hardware_rot: bool,
+    #[serde(default)]
+    require_hardware_attestation: bool,
+    #[serde(default)]
+    allowed_rots: Option<Vec<String>>,
+    #[serde(default)]
+    min_os_versions: BTreeMap<String, String>,
+    #[serde(default)]
+    required_roles: Vec<String>,
+    #[serde(default)]
+    allowed_roles: Option<Vec<String>>,
+    #[serde(default)]
+    required_tags: Vec<String>,
+    #[serde(default)]
+    min_posture_epoch: Option<u64>,
+}
+
+impl StoredPosturePolicy {
+    fn from_policy(policy: &PosturePolicy) -> Self {
+        Self {
+            require_posture_claims: policy.require_posture_claims,
+            require_hardware_rot: policy.require_hardware_rot,
+            require_hardware_attestation: policy.require_hardware_attestation,
+            allowed_rots: policy
+                .allowed_rots
+                .as_ref()
+                .map(|set| set.iter().map(|r| r.as_str().to_owned()).collect()),
+            min_os_versions: policy
+                .min_os_versions
+                .iter()
+                .map(|(fam, ver)| (fam.as_str().to_owned(), ver.to_string()))
+                .collect(),
+            required_roles: policy
+                .required_roles
+                .iter()
+                .map(|r| r.as_str().to_owned())
+                .collect(),
+            allowed_roles: policy
+                .allowed_roles
+                .as_ref()
+                .map(|set| set.iter().map(|r| r.as_str().to_owned()).collect()),
+            required_tags: policy.required_tags.iter().cloned().collect(),
+            min_posture_epoch: policy.min_posture_epoch,
+        }
+    }
+
+    fn into_policy(self) -> Result<PosturePolicy, WebError> {
+        let allowed_rots = match self.allowed_rots {
+            None => None,
+            Some(list) => {
+                let mut set = BTreeSet::new();
+                for item in list {
+                    let rot: HardwareRot = item.parse().map_err(|err| WebError::InvalidInput {
+                        message: format!("persisted spv_policy has invalid rot `{item}`: {err}"),
+                    })?;
+                    set.insert(rot);
+                }
+                Some(set)
+            }
+        };
+        let mut min_os_versions = BTreeMap::new();
+        for (fam_s, ver_s) in self.min_os_versions {
+            let fam: OsFamily = fam_s.parse().map_err(|err| WebError::InvalidInput {
+                message: format!("persisted spv_policy has invalid os family `{fam_s}`: {err}"),
+            })?;
+            let ver: OsVersion = ver_s.parse().map_err(|err| WebError::InvalidInput {
+                message: format!("persisted spv_policy has invalid os version `{ver_s}`: {err}"),
+            })?;
+            min_os_versions.insert(fam, ver);
+        }
+        let mut required_roles = BTreeSet::new();
+        for item in self.required_roles {
+            let role: CertRole = item.parse().map_err(|err| WebError::InvalidInput {
+                message: format!("persisted spv_policy has invalid role `{item}`: {err}"),
+            })?;
+            required_roles.insert(role);
+        }
+        let allowed_roles = match self.allowed_roles {
+            None => None,
+            Some(list) => {
+                let mut set = BTreeSet::new();
+                for item in list {
+                    let role: CertRole = item.parse().map_err(|err| WebError::InvalidInput {
+                        message: format!("persisted spv_policy has invalid allowed role `{item}`: {err}"),
+                    })?;
+                    set.insert(role);
+                }
+                Some(set)
+            }
+        };
+        let required_tags: BTreeSet<String> = self.required_tags.into_iter().collect();
+        Ok(PosturePolicy {
+            require_posture_claims: self.require_posture_claims,
+            require_hardware_rot: self.require_hardware_rot,
+            allowed_rots,
+            require_hardware_attestation: self.require_hardware_attestation,
+            min_os_versions,
+            required_roles,
+            allowed_roles,
+            required_tags,
+            min_posture_epoch: self.min_posture_epoch,
+        })
+    }
 }
 
 type StoredPostureColumns = (Option<String>, Option<String>, Option<String>, Option<Vec<u8>>);
@@ -2893,5 +3101,53 @@ mod tests {
             .authenticate_client_cert(&rotated.record.fingerprint, now + 34)
             .unwrap_err();
         assert!(matches!(blocked, WebError::Unauthorized { .. }), "{blocked:?}");
+    }
+
+    #[test]
+    fn posture_policy_defaults_to_permissive_and_roundtrips_across_reopen() {
+        let dir = tempdir().expect("tempdir");
+        {
+            let store = WebStore::open_dir(dir.path()).expect("open store");
+            assert_eq!(
+                store.load_posture_policy().expect("default policy"),
+                PosturePolicy::permissive()
+            );
+
+            let mut policy = PosturePolicy::strict_hardware_attested()
+                .with_allowed_rots([HardwareRot::Tpm2, HardwareRot::SecureEnclave])
+                .with_min_os_version(OsFamily::Ios, OsVersion::new(18, 2, 0))
+                .with_min_os_version(OsFamily::Linux, OsVersion::new(6, 6, 0))
+                .with_required_role(CertRole::Admin)
+                .with_required_tag("ops");
+            policy.allowed_roles = Some(BTreeSet::from([CertRole::Admin, CertRole::Hub]));
+            policy.min_posture_epoch = Some(3);
+            store.save_posture_policy(&policy).expect("save policy");
+        }
+
+        // Reopen a brand-new WebStore handle on the same directory to verify SQLite durability.
+        let reopened = WebStore::open_dir(dir.path()).expect("reopen store");
+        let loaded = reopened.load_posture_policy().expect("load persisted policy");
+        assert!(loaded.require_posture_claims);
+        assert!(loaded.require_hardware_rot);
+        assert!(loaded.require_hardware_attestation);
+        assert_eq!(
+            loaded.allowed_rots,
+            Some(BTreeSet::from([HardwareRot::Tpm2, HardwareRot::SecureEnclave]))
+        );
+        assert_eq!(
+            loaded.min_os_versions.get(&OsFamily::Ios),
+            Some(&OsVersion::new(18, 2, 0))
+        );
+        assert_eq!(
+            loaded.min_os_versions.get(&OsFamily::Linux),
+            Some(&OsVersion::new(6, 6, 0))
+        );
+        assert!(loaded.required_roles.contains(&CertRole::Admin));
+        assert_eq!(
+            loaded.allowed_roles,
+            Some(BTreeSet::from([CertRole::Admin, CertRole::Hub]))
+        );
+        assert!(loaded.required_tags.contains("ops"));
+        assert_eq!(loaded.min_posture_epoch, Some(3));
     }
 }

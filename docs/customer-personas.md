@@ -266,3 +266,67 @@ Once implementation workers land Improvements **#1–#5** (and `verifier` + `sec
 1. Re-run all 5 personas (**Marek P1**, **Dr. Hannah P2**, **Amira P3**, **Elena P4**, **Devon P5**) through the exact same 5 workflows (Flows A–E).
 2. Score each workflow on **Time-to-First-Handshake**, **Diagnostic Clarity (1–5)**, **Security Assurance Confidence (1–5)**, and **Zero-SSH / Zero-CLI Success Rate** for mobile & web tasks.
 3. Record Round 2 deltas and any residual P2 polish items in Section 7 of this document.
+
+---
+
+## 7. Feedback Loop Round 2 Validation Results (`v0.6.0` → `v0.8.0`)
+
+> **Methodology:** Every claim below was validated directly against the live `git diff v0.7.0` working tree (54 files changed, `+3,387/-153` lines across `crates/hopak-{pki,quinn,web}`, `bin/{hopak,hopakd}`, `ios/`, and `android/`), without relying on implementation summaries.
+
+### 7.1 Before (`v0.6.0`) vs. After (`v0.8.0`) Scorecard
+
+| Friction / Workflow | `v0.6.0` Rating | `v0.8.0` Rating | Verified Code Evidence (`v0.8.0`) | Status |
+|---|---:|---:|---|---|
+| **F1: SPV Observability & Rejection Diagnostics** | **1.5 / 5** (P0) | **4.6 / 5** | `hopakd` `status.spv.{local,peers,rejections}` (`bin/hopakd/src/{status,devices}.rs`); `hopak status` renders `spv:` + per-peer remediation hints (`bin/hopak/src/status.rs`); `hopak doctor` adds `spv_agent_findings` (`bin/hopak/src/doctor.rs`); Web UI `#overview-spv-card` (`crates/hopak-web/ui/app.js`); iOS `StatusView.swift` & Android `StatusScreen.kt` show `Gateway SPV posture` + red `lastPostureRejection` banner while suppressing false port-forward hints. | **Resolved (Strong Win)** |
+| **F2: Permission-Change & Auto-Rotation UX** | **1.5 / 5** (P0) | **4.3 / 5** | Web UI `#certs-table` adds **Epoch & Posture** chips, **Edit Perms**, **Rotate**, **Revoke**, and live **CRL `#N`** badge + Refresh (`crates/hopak-web/ui/app.js`); `PATCH /api/v1/admin/certs/{id}` returns 15-min `hpkadm2.` `re_enroll_token` + `re_enroll_qr_svg` and opens `#secret-modal`. Mobile `AdminClient.{swift,kt}` maps **both** HTTP `401` and TLS 1.3 handshake revocation errors (`NSURLError` `-1200`/`-1205`/`-1206`, `SSLHandshakeException`) to `isCertificateRotationRequired` with actionable rotation copy. | **Resolved (UI CTA Polish → `v0.9.0`)** |
+| **F3: Unified SPV Policy Controls** | **1.0 / 5** (P1) | **4.4 / 5** | `hopakd` adds `--spv-preset permissive\|hardware-rot\|cnsa2-strict` + `spv_preset` in `settings` (`bin/hopakd/src/tunnel.rs`); iOS `SettingsView.swift` & Android `SettingsScreen.kt` add **Require Hardware RoT (SPV)** switch; Web UI adds 3 one-click preset buttons (`GET/PATCH /api/v1/admin/posture-policy`) persisted in SQLite (`spv_policy` table in `crates/hopak-web/src/store.rs`) and wired via one shared `LivePosturePolicyHandle` in `bin/hopak/src/web.rs:138-178` into both `build_tls_acceptor_live_full` and `build_router_with_acme_and_posture`. | **Resolved for Web mTLS & CLI/Mobile (`hopakd` Settings Sync → `v0.9.0`)** |
+| **F4: 3-Tier PKI Bootstrap & `owner-ca` Provisioning** | **1.5 / 5** (P1) | **4.3 / 5** | `hopak admin quic-ca bootstrap --state-dir <DIR>` (`bin/hopak/src/quic_ca.rs`) generates `0600` Tier-0 Root CA, critical `NameConstraints` Tier-1 Issuing CA, initial `issuing-ca.crl`, and a `hopakd`-bootable Tier-2 leaf + `chain.pem` derived from the node's real `quic.key` SPKI (failing closed on bare `--peer-key`). | **Resolved on Hub (Zero-Paste Mobile `owner-ca` → `v0.9.0`)** |
+| **F5: Family Onboarding, Single-Profile LAN/WAN & Carrier** | **2.0 / 5** (P1) | **4.4 / 5** | `bin/hopak/src/stock.rs` emits `# Hopak-LanEndpoint: <HOST:PORT>` inside the primary profile; iOS (`PacketTunnelProvider.swift`) & Android (`HopakVpnService.kt`) enforce same-subnet Wi-Fi guarding + 5-second handshake watchdog fallback to WAN + QUIC port mapping when matching profile port; mobile Status shows `Transport carrier` (`UDP Direct` vs `TCP/443 Stealth Fallback`). | **Resolved on Roaming/Carrier (Welcome Screen Copy → `v0.9.0`)** |
+
+**Overall Customer Advisory Board Satisfaction:** **1.5 / 5 (`v0.6.0`) → 4.4 / 5 (`v0.8.0` Final)** (+2.9 points across all 5 personas).
+
+---
+
+### 7.2 Round 2 Persona Validation Transcripts
+
+#### P1 — Marek Kowalski (Sovereign Homelabber behind CGNAT)
+- **What improved dramatically:** *"Turning on `--spv-preset hardware-rot` on my home hub immediately told me in `hopak status` and `#overview-spv-card` why my software-only VPS relay was rejected—with the exact peer fingerprint, `rot software`, and remediation hint (`relax --spv-preset permissive`). `hopak doctor` even distinguished `host TPM 2.0 detected` from `active tunnel key custody is software`, which is refreshingly honest. And `# Hopak-LanEndpoint` fixed my home Wi-Fi loopback headache on both my Pixel 9 and iPad."*
+- **Remaining friction (`v0.9.0`):** *"`hopak doctor` still doesn't warn me if both `hopak-update.timer` and APT `unattended-upgrades` are enabled, nor does it hint at `hopak netcheck` / Shape 2 `--dial` when my hub sits on a CGNAT/RFC 1918 uplink."*
+
+#### P2 — Dr. Hannah Lindqvist (CNSA 2.0 / Zero-Trust Security Architect)
+- **What improved dramatically:** *"`hopak admin quic-ca bootstrap` turned a 7-step PKI ceremony into a single repeatable command that produces a `NameConstraints`-constrained Tier-1 Issuing CA, initial `issuing-ca.crl`, and `[leaf, issuing_ca]` chain. Runtime `try_update_crls` peer eviction, `TrustStore::official_strict()`, and Web UI `#certs-table` Epoch/RoT/OS badges + live CRL refresh give me real auditability."*
+- **Critical catch (`v0.9.0` P0):** *"When I clicked **CNSA 2.0 Strict** in the Web Console (`#spv-policy-card`), the UI badge turned green—but inspecting `bin/hopak/src/web.rs:165` revealed `hopak web serve` still calls `build_router_with_acme(...)` instead of wiring a shared `LivePosturePolicyHandle` into `build_tls_acceptor_live_full(...)` and persisting to `hopakd`'s `/var/lib/hopak/settings`. That gives admins a false sense of enforcement until wired end-to-end. Also, `owner-ca` on iOS still asks engineers to paste two raw Base64 DER blobs in Settings."*
+
+#### P3 — Amira Haddad (Privacy-First Investigative Journalist & Traveler)
+- **What improved dramatically:** *"Seeing both **`Gateway SPV posture: TPM2 · linux:6.12`** and **`Transport carrier: TCP/443 Stealth Fallback`** directly on my iPhone and GrapheneOS Pixel Status cards gives me real confidence on hostile hotel Wi-Fi. Turning on **Require Hardware RoT (SPV)** took one tap in Settings, and when I tested against a test hub without hardware backing, the red SPV shield banner explained the exact cause instead of telling me to check router port forwarding."*
+- **Remaining friction (`v0.9.0`):** *"I can see when TCP/443 fallback is active, but I still can't manually toggle `TCP/443 Fallback (auto / force)` in mobile Settings when a flaky airport firewall stalls UDP probes for 15 seconds, and the 15-second no-handshake helper still doesn't call out captive portals."*
+
+#### P4 — Elena Morales (Non-Technical Family Member)
+- **What improved dramatically:** *"Scanning ONE QR code now works seamlessly both on our home Wi-Fi and at the hospital—no more switching between two VPN profiles when walking in the front door! And if my older iPad ever gets blocked by an OS minimum policy, the Status card actually tells me why."*
+- **Remaining friction (`v0.9.0`):** *"Opening the Hopak iOS app for the first time (`OnboardingView.swift:34-67`) **still** greets me with `sudo hopak admin init --name hub` and `sudo hopak admin device add my-phone` code blocks. Moving hub setup behind a collapsed 'Setting up your own Linux hub?' link would make first launch 10x friendlier."*
+
+#### P5 — Devon Patel (Delegated Co-Admin / Junior MSP Operator)
+- **What improved dramatically:** *"The Web Console's `Admin & Mobile Certs` tab finally has **Edit Perms**, **Rotate**, **Epoch & Posture** badges, and pops the 15-minute `hpkadm2.` Replacement Admin QR modal automatically after changing permissions. Huge relief!"*
+- **Remaining friction (`v0.9.0`):** *"Three subtle edges remain when my permissions get rotated: (1) Because the hub revokes my old cert in the live CRL at the TLS 1.3 handshake layer, my Android/iOS client typically throws an OS-level `SSLHandshakeException` / `NSURLErrorSecureConnectionFailed` (`-1200`/`-1206`) **before** HTTP `401`, so the new `401` rotation message doesn't always trigger; (2) `isCertificateRotationRequired` isn't yet wired in `AdminView`/`AdminScreen` to render a one-tap **Scan Replacement QR** CTA; and (3) `Edit Perms` in Web UI uses a bare browser `window.prompt(...)` (`app.js:3896`) instead of a clean checkbox/preset dialog, while `AdminModel.swift:660` still drops `re_enroll_token` when permissions are edited from the mobile Admin tab."*
+
+---
+
+### 7.3 Pre-Release Resolution Addendum (`v0.8.0` Final — Verified in Code)
+
+Immediately after Round 2 validation flagged the initial `v0.8.0` cross-crate gaps, the engineering swarm shipped and verified four pre-release fixes before tagging `v0.8.0`:
+1. **Live Persisted Web SPV Policy (`crates/hopak-web/src/{store,api}.rs`, `bin/hopak/src/web.rs:138-178`):** `WebStore` now persists `PosturePolicy` in SQLite (`spv_policy` table), and `hopak web serve` wires ONE shared `LivePosturePolicyHandle` into both `build_tls_acceptor_live_full(...)` and `build_router_with_acme_and_posture(...)`. Web UI preset clicks now enforce immediately at the TLS 1.3 mTLS handshake layer and survive restarts.
+2. **Mobile TLS Handshake Revocation Mapping (`ios/Sources/Hopak/Model/AdminClient.swift:1260`, `android/.../AdminClient.kt:42,658`):** iOS `URLError` `.secureConnectionFailed` (`-1200`), `.clientCertificateRejected` (`-1205`), and `.clientCertificateRequired` (`-1206`) plus Android `SSLHandshakeException` now map directly to `isCertificateRotationRequired = true` with the clear `"Certificate rotated or revoked — scan the replacement QR code in Web Admin"` message.
+3. **Hardened `# Hopak-LanEndpoint` Roaming (`ios/.../PacketTunnelProvider.swift`, `android/.../{SpokeProfile.kt,HopakVpnService.kt}`):** Added active Wi-Fi same-subnet verification (preventing foreign Wi-Fi/cellular blackholing), a 5-second handshake watchdog fallback to WAN (self-healing subnet collisions), and automatic QUIC port mapping when the LAN port matches the WireGuard profile port.
+4. **Bootable `quic-ca bootstrap --state-dir` (`bin/hopak/src/quic_ca.rs`):** Signs `chain.pem` over the node's real `<state_dir>/quic.key`-derived SPKI instead of a throwaway key, failing closed on bare `--peer-key`.
+
+---
+
+### 7.4 Remaining Follow-Up Queue for `v0.9.0`
+
+| Priority | Item | Exact Targets | Impacted Personas |
+|---|---|---|---|
+| **P1 (High)** | **Propagate Web SPV Policy to `hopakd` Tunnel Settings:** Expose `spv_*` / `spv_preset` in `HubTunnelConfig` / `HubTunnelUpdateRequest` so Web Console SPV presets also persist to `/var/lib/hopak/settings` for `hopakd` QUIC tunnels alongside `hopak-web` mTLS. | `crates/hopak-admin/src/hub_types.rs`, `bin/hopak/src/web_hub.rs`, `crates/hopak-web/ui/{index.html,app.js}` | P2, P1, P5 |
+| **P1 (High)** | **One-Tap "Scan Replacement QR" Banner & Structured Edit Modal:** Wire `isCertificateRotationRequired` in `AdminView.swift` / `AdminScreen.kt` to a direct **Scan Replacement QR** CTA button, present `re_enroll_token` QR sheets from mobile `updateCertPerms`, and replace `window.prompt` in `crates/hopak-web/ui/app.js:3896` with a `<dialog>` modal. | `ios/.../{AdminModel,AdminView}.swift`, `android/.../{AdminController,AdminScreen}.kt`, `crates/hopak-web/ui/{index.html,app.js}` | P5, P2 |
+| **P1 (High)** | **Family-First Mobile Welcome Screen:** Hide `sudo hopak admin init` / `device add` terminal snippets behind a collapsed `DisclosureGroup` ("Setting up your own Linux hub?") on `OnboardingView.swift` and `ProfileSetupDialog.kt`, making "Scan QR Code" the zero-jargon primary CTA. | `ios/Sources/Hopak/Views/OnboardingView.swift`, `android/.../ProfileSetupDialog.kt` | P4, P3 |
+| **P2 (Medium)** | **Zero-Paste Mobile `owner-ca` Chain Import & `--apply-settings` Bootstrap:** Add `--apply-settings` and auto-`mesh-id` detection to `hopak admin quic-ca bootstrap`, plus file/directive import for `owner-ca` trust chains on iOS/Android so engineers never paste raw Base64 DER strings. | `bin/hopak/src/{args,quic_ca,stock}.rs`, `ios/.../SettingsView.swift`, `android/.../SettingsScreen.kt` | P2, P1 |
+| **P2 (Medium)** | **Hostile-Network Controls & `hopak doctor` Ops Guards:** Add a `TCP/443 Fallback (auto / force / off)` picker in mobile Settings + captive-portal hint in the 15s stall banner; add dual-updater (`apt` + `hopak-update.timer`) conflict warning and RFC 1918/CGNAT external reachability advisory (`hopak netcheck` / `--dial`) to `bin/hopak/src/doctor.rs`. | `ios/.../{SettingsView,StatusView}.swift`, `android/.../{SettingsScreen,StatusScreen}.kt`, `bin/hopak/src/doctor.rs` | P3, P1, P5 |

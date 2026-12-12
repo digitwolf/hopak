@@ -1647,10 +1647,9 @@ pub async fn spoke_add_with_console(
         (None, None) => bail!("no key for the device"),
     };
     let pq_sig = crate::enrol::agent_pq_sig(paths).await;
-    let quic_identity = if private_key.is_some() {
-        generate_spoke_quic_identity(key, pq_sig)?
-    } else {
-        None
+    let quic_identity = match private_key {
+        Some(_) => generate_spoke_quic_identity(key, pq_sig)?,
+        None => None,
     };
     let psk = new_psk()?;
     let not_after = roster::not_after(args.expires, session.clock.now())?;
@@ -1699,6 +1698,7 @@ pub async fn spoke_add_with_console(
         quic_seed: quic_identity.as_ref().map(|q| &*q.seed),
         gateway_spki: gw_quic_spki,
         endpoint: &spoke_endpoint,
+        lan_endpoint: lan.as_ref(),
         plan,
         exit: exit.as_ref(),
     };
@@ -1720,6 +1720,7 @@ fn print_spoke_configs(
     if let Some(lan_ep) = lan {
         let lan_cfg = StockConfig {
             endpoint: lan_ep,
+            lan_endpoint: None,
             ..*primary
         };
         print_config(&lan_cfg, " for the home network", out)?;

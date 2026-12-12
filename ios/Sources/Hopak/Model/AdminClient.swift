@@ -18,7 +18,7 @@ enum AdminAPIError: LocalizedError, Sendable {
         case .authorityLocked:
             "The hub's authority key is locked. Unlock it to sign roster changes."
         case .unauthorized(let msg):
-            "Authentication failed: \(msg)"
+            "Certificate rotated or revoked — scan the replacement QR code in Web Admin (\(msg))"
         case .forbidden(let perm, let msg):
             if let perm {
                 "Permission denied: this certificate lacks `\(perm)`."
@@ -29,6 +29,18 @@ enum AdminAPIError: LocalizedError, Sendable {
             "Hub returned HTTP \(code): \(msg)"
         case .network(let msg):
             "Could not reach hub admin API: \(msg)"
+        }
+    }
+
+    var isCertificateRotationRequired: Bool {
+        switch self {
+        case .unauthorized:
+            return true
+        case .forbidden(_, let msg), .serverError(_, let msg), .network(let msg):
+            let lower = msg.lowercased()
+            return lower.contains("revoked") || lower.contains("superseded") || lower.contains("rotated")
+        case .notConfigured, .authorityLocked:
+            return false
         }
     }
 }
@@ -1243,7 +1255,21 @@ final class AdminClient: @unchecked Sendable {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: req)
+        } catch let urlError as URLError {
+            switch urlError.code {
+            case .secureConnectionFailed, .clientCertificateRejected, .clientCertificateRequired:
+                throw AdminAPIError.unauthorized(urlError.localizedDescription)
+            default:
+                throw AdminAPIError.network(urlError.localizedDescription)
+            }
         } catch {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain
+                && (nsErr.code == NSURLErrorSecureConnectionFailed
+                    || nsErr.code == NSURLErrorClientCertificateRejected
+                    || nsErr.code == NSURLErrorClientCertificateRequired) {
+                throw AdminAPIError.unauthorized(error.localizedDescription)
+            }
             throw AdminAPIError.network(error.localizedDescription)
         }
         guard let http = response as? HTTPURLResponse else {

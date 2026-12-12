@@ -395,6 +395,20 @@ impl TunnelOptions {
         Ok(())
     }
 
+    /// The mesh scope enforced on peer certificates: the explicit `mesh_id_hex` when given, otherwise the
+    /// `urn:hopak:mesh:` claim of the local participant leaf (the same fallback `hopakd` uses), so a
+    /// profile that ships a mesh-bound leaf never silently runs without the cross-mesh check.
+    #[cfg(feature = "backend-quinn")]
+    pub fn effective_mesh_id(&self) -> Option<MeshId> {
+        self.mesh_id.or_else(|| {
+            let leaf = self
+                .participant_chain_der
+                .first()
+                .or(self.participant_cert_der.as_ref())?;
+            hopak_pki::extract_leaf_claims(leaf).ok()?.mesh_id
+        })
+    }
+
     /// Converts into [`hopak_quinn::QuinnSettings`] when compiled with `backend-quinn`.
     #[cfg(feature = "backend-quinn")]
     pub fn to_quinn_settings(&self) -> hopak_quinn::QuinnSettings {
@@ -417,7 +431,7 @@ impl TunnelOptions {
             congestion: self.congestion,
             owner_ca,
             participant_chain_der: self.participant_chain_der.clone(),
-            mesh_id: self.mesh_id,
+            mesh_id: self.effective_mesh_id(),
             owner_ca_crls: self.owner_ca_crls.clone(),
             require_three_tier,
             posture_policy: self.posture_policy.clone(),

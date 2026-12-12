@@ -252,5 +252,7 @@ async fn admin_command(
         AdminCommand::QuicCa(QuicCaCommand::Crl(args)) => quic_ca::crl(&args, out),
         #[cfg(feature = "backend-quinn")]
         AdminCommand::QuicCa(QuicCaCommand::Roots(args)) => quic_ca::roots(&args, out),
+        #[cfg(feature = "backend-quinn")]
+        AdminCommand::QuicCa(QuicCaCommand::Bootstrap(args)) => quic_ca::bootstrap(&args, out),
     }
 }

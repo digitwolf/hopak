@@ -192,6 +192,41 @@ fn open_quinn_backend(
     Ok(Box::new(quinn))
 }
 
+/// Eight-hex-digit fingerprint of a mesh key for status output (never the whole key).
+#[cfg(feature = "backend-quinn")]
+fn key_fingerprint(key: &WgPublicKey) -> String {
+    key.as_bytes().get(..4).map(crate::text::hex).unwrap_or_default()
+}
+
+/// Collects the verified peer postures and the SPV rejections of one `QuinnBackend` for `status`.
+#[cfg(feature = "backend-quinn")]
+fn posture_view_of(quinn: &QuinnBackend) -> crate::status::PostureView {
+    let peers = quinn
+        .all_peer_postures()
+        .into_iter()
+        .map(|(key, claims)| crate::status::PeerPostureView {
+            peer: key_fingerprint(&key),
+            rot: claims.posture.as_ref().map(|p| p.rot.to_string()),
+            os: claims.posture.as_ref().map(|p| p.os.to_claim_value()),
+            attestation: claims.posture.as_ref().map(|p| p.attestation.to_string()),
+            epoch: claims.posture.as_ref().map(|p| p.posture_epoch),
+            roles: claims.roles.iter().map(ToString::to_string).collect(),
+        })
+        .collect();
+    let rejections = quinn
+        .posture_rejections()
+        .into_iter()
+        .map(|r| crate::status::PostureRejectionView {
+            peer: key_fingerprint(&r.peer_key),
+            violation: r.violation.to_string(),
+            rot: r.peer_rot.map(|rot| rot.to_string()),
+            os: r.peer_os.as_ref().map(hopak_proto::OsPosture::to_claim_value),
+            at: r.at_unix,
+        })
+        .collect();
+    crate::status::PostureView { peers, rejections }
+}
+
 /// Side-by-side adapter driving `hpk0` via either in-kernel WireGuard or userspace PQC QUIC (`hopak-quinn`).
 #[derive(Debug)]
 enum MeshBackend {
@@ -227,6 +262,15 @@ impl MeshBackend {
                     rejected_upgrades: stats.rejected_upgrades,
                 })
             }
+        }
+    }
+
+    fn posture_view(&self) -> crate::status::PostureView {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => crate::status::PostureView::default(),
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => posture_view_of(inner),
         }
     }
 
@@ -347,6 +391,15 @@ impl GatewayBackend {
     fn teardown(&mut self) -> impl Future<Output = ()> {
         let _ = self;
         std::future::ready(())
+    }
+
+    fn posture_view(&self) -> crate::status::PostureView {
+        match self {
+            #[cfg(feature = "backend-kernel")]
+            Self::Kernel(_) => crate::status::PostureView::default(),
+            #[cfg(feature = "backend-quinn")]
+            Self::Quinn(inner) => posture_view_of(inner),
+        }
     }
 
     fn sync_spki_pins(&mut self, pins: &BTreeMap<WgPublicKey, QuicSpkiCommit>) {
@@ -1270,6 +1323,18 @@ impl Devices {
     /// Live TCP/443 fallback carrier telemetry for `hpk0` when running `QuinnBackend`.
     pub(crate) fn tcp_fallback_view(&self) -> Option<crate::status::TcpFallbackView> {
         self.mesh.backend.tcp_fallback_view()
+    }
+
+    /// Verified peer postures and SPV rejections of `hpk0` and `hpk-gw0`, newest rejection first and
+    /// at most 64 of them (DESIGN.md section 10.4).
+    pub(crate) fn posture_view(&self) -> crate::status::PostureView {
+        let mut view = self.mesh.backend.posture_view();
+        let gateway = self.gateway.backend.posture_view();
+        view.peers.extend(gateway.peers);
+        view.rejections.extend(gateway.rejections);
+        view.rejections.sort_by_key(|a| std::cmp::Reverse(a.at));
+        view.rejections.truncate(64);
+        view
     }
 
     /// Clears the uplink flags the agent owns, and with the last of them removes table `inet hopak-exit`,

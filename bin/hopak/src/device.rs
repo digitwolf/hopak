@@ -265,9 +265,9 @@ fn print_installed(
     admin::print_reach(&installed.roster, node, out)?;
     let exit = exit_profile(spoke, exit, installed, out)?;
     let outside = installed.gateway.endpoint.port();
-    let mut endpoints = vec![("", installed.gateway.endpoint.clone())];
-    endpoints.extend(lan.map(|lan| (" for the home network", lan.clone())));
-    for (which, endpoint) in &endpoints {
+    let mut endpoints = vec![("", installed.gateway.endpoint.clone(), lan)];
+    endpoints.extend(lan.map(|lan| (" for the home network", lan.clone(), None)));
+    for (which, endpoint, lan_ep) in &endpoints {
         let config = StockConfig {
             private_key: keys.private_key.as_ref(),
             v4,
@@ -278,6 +278,7 @@ fn print_installed(
             quic_seed: None,
             gateway_spki: None,
             endpoint,
+            lan_endpoint: *lan_ep,
             plan: installed.plan,
             exit,
         };

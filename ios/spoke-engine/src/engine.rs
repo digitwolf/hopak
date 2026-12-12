@@ -193,6 +193,31 @@ pub enum NetChange {
     SuspendResume,
 }
 
+/// Why the local Security Posture Verification (SPV) policy refused the gateway's certificate, so the app
+/// can explain a failed connection instead of showing a generic timeout. It holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostureRejectionStatus {
+    /// The violated rule, as the policy words it (no key or certificate bytes).
+    pub violation: String,
+    /// The Hardware Root of Trust the gateway reported, when its certificate carried one.
+    pub peer_rot: Option<HardwareRot>,
+    /// The OS the gateway reported, when its certificate carried one.
+    pub peer_os: Option<OsPosture>,
+    /// Unix time (seconds) of the refusal.
+    pub at_unix: u64,
+}
+
+impl PostureRejectionStatus {
+    fn to_json_value(&self) -> serde_json::Value {
+        json!({
+            "violation": self.violation,
+            "peer_rot": self.peer_rot.map(HardwareRot::as_str),
+            "peer_os": self.peer_os.as_ref().map(OsPosture::to_claim_value),
+            "at_unix": self.at_unix,
+        })
+    }
+}
+
 /// A snapshot of the engine for `hpk_spoke_status`. It holds no secret.
 #[derive(Debug, Clone)]
 pub struct Status {
@@ -235,6 +260,10 @@ pub struct Status {
     pub peer_epoch: Option<u64>,
     /// Verified operational roles carried in the connected gateway's certificate.
     pub peer_roles: Vec<CertRole>,
+    /// Active physical transport carrier for the gateway (`"udp"` or `"tcp"`).
+    pub peer_carrier: Option<&'static str>,
+    /// The latest SPV refusal of the gateway's certificate, while no verified gateway posture is held.
+    pub last_posture_rejection: Option<PostureRejectionStatus>,
     /// When the numbers were read.
     pub at: Instant,
     /// Packets dropped because the TUN write would have blocked.
@@ -255,6 +284,10 @@ impl Status {
     /// The status JSON: `{state, handshake_age_s, rx_bytes, tx_bytes, endpoint, last_error, ...}`.
     pub fn to_json(&self) -> String {
         let peer_roles: Vec<&'static str> = self.peer_roles.iter().copied().map(CertRole::as_str).collect();
+        let last_posture_rejection = self
+            .last_posture_rejection
+            .as_ref()
+            .map(PostureRejectionStatus::to_json_value);
         json!({
             "state": self.state.as_str(),
             "handshake_age_s": self.handshake_age_s,
@@ -275,6 +308,8 @@ impl Status {
             "peer_attestation": self.peer_attestation.map(AttestationLevel::as_str),
             "peer_epoch": self.peer_epoch,
             "peer_roles": peer_roles,
+            "peer_carrier": self.peer_carrier,
+            "last_posture_rejection": last_posture_rejection,
             "drops": {
                 "tun_write": self.tun_write_dropped,
                 "udp_send": self.udp_send_dropped,
@@ -306,6 +341,8 @@ impl Status {
             "peer_attestation": null,
             "peer_epoch": null,
             "peer_roles": [],
+            "peer_carrier": null,
+            "last_posture_rejection": null,
         })
         .to_string()
     }
@@ -485,6 +522,8 @@ impl Engine {
                 peer_attestation: None,
                 peer_epoch: None,
                 peer_roles: Vec::new(),
+                peer_carrier: None,
+                last_posture_rejection: None,
                 at: Instant::now(),
                 tun_write_dropped: 0,
                 tun_errors: 0,

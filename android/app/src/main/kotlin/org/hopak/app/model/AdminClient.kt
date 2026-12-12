@@ -13,6 +13,7 @@ import java.net.URLEncoder
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLHandshakeException
 
 class AdminApiException(
     val statusCode: Int,
@@ -21,7 +22,7 @@ class AdminApiException(
 ) : Exception(
     when (statusCode) {
         423 -> "Hub authority key is locked. Unlock it to sign roster changes."
-        401 -> "Authentication failed: $detail"
+        401 -> "Certificate rotated or revoked — scan the replacement QR code in Web Admin ($detail)"
         403 -> if (requiredPermission != null) {
             "Permission denied: this certificate lacks `$requiredPermission`."
         } else {
@@ -31,6 +32,19 @@ class AdminApiException(
     },
 ) {
     val isAuthorityLocked: Boolean get() = statusCode == 423
+    val isCertificateRotationRequired: Boolean
+        get() = statusCode == 401 ||
+            detail.contains("revoked", ignoreCase = true) ||
+            detail.contains("superseded", ignoreCase = true) ||
+            detail.contains("rotated", ignoreCase = true)
+
+    companion object {
+        fun fromTlsHandshakeFailure(err: Throwable): AdminApiException {
+            val detail = err.message?.takeIf { it.isNotBlank() }
+                ?: "TLS handshake rejected client certificate"
+            return AdminApiException(statusCode = 401, detail = detail)
+        }
+    }
 }
 
 /**
@@ -640,6 +654,8 @@ class AdminClient(
                     throw AdminApiException(statusCode = status, detail = msg, requiredPermission = reqPerm)
                 }
                 text
+            } catch (err: SSLHandshakeException) {
+                throw AdminApiException.fromTlsHandshakeFailure(err)
             } finally {
                 conn.disconnect()
             }

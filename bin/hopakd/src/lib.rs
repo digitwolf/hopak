@@ -146,7 +146,9 @@ pub use state::{
     JoinAnchor, JoinProgress, LocalAnchor, NodeKeys, Random, StateDir, load_or_create_quic_key, random,
 };
 pub use status::EXPIRY_WARNING_DAYS;
-pub use tunnel::{SETTINGS_FILE, TunnelOverrides, TunnelSettings, compiled_backends, default_backend};
+pub use tunnel::{
+    SETTINGS_FILE, SpvPreset, TunnelOverrides, TunnelSettings, compiled_backends, default_backend,
+};
 
 /// Keeps this process out of core dumps so keys and spoke PSKs cannot be written to disk on abort
 /// (ISSUES #50).

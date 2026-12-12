@@ -38,6 +38,7 @@ import org.hopak.app.model.IpText
 import org.hopak.app.model.NativeJson
 import org.hopak.app.model.NativeSpokeSummary
 import org.hopak.app.model.NativeSpokeSummaryResult
+import org.hopak.app.model.SpokeProfile
 import org.hopak.app.model.TunnelSettings
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -73,6 +74,7 @@ class HopakVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
     private var isDestroyed: Boolean = false
     private var monitorJob: Job? = null
+    private var lanFallbackJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var underlyingPhysicalNetwork: Network? = null
@@ -82,6 +84,8 @@ class HopakVpnService : VpnService() {
     private var activeEndpointPort: Int = 0
     @Volatile
     private var activeFullTunnel: Boolean = false
+    @Volatile
+    private var activeUsingLan: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -153,6 +157,9 @@ class HopakVpnService : VpnService() {
         if (currentPhase == TunnelPhase.CONNECTING || currentPhase == TunnelPhase.CONNECTED) {
             monitorJob?.cancel()
             monitorJob = null
+            lanFallbackJob?.cancel()
+            lanFallbackJob = null
+            activeUsingLan = false
             HopakNative.spokeStop()
             closeVpnInterface()
         }
@@ -191,17 +198,20 @@ class HopakVpnService : VpnService() {
             }
 
             val settings = loadSavedTunnelSettings(applicationContext)
-            val effectiveEp = settings.endpointOverride?.let(IpText::endpoint)
-                ?: summary.endpoint?.let { IpText.EndpointParts(it.host, it.port, it.isIp) }
-            if (effectiveEp == null) {
+            val savedProfile = loadSavedSpokeProfile(applicationContext)
+            val onWifi = isPhysicalNetworkWifi()
+            val localSubnets = if (onWifi) activePhysicalLinkSubnets() else emptyList()
+            val candidates = savedProfile?.candidateEndpoints(
+                override = settings.endpointOverride,
+                preferLan = onWifi,
+                localSubnets = localSubnets,
+            ) ?: listOfNotNull(
+                settings.endpointOverride?.let(IpText::endpoint)
+                    ?: summary.endpoint?.let { IpText.EndpointParts(it.host, it.port, it.isIp) },
+            )
+            if (candidates.isEmpty()) {
                 failStart("The spoke profile has no hub Endpoint.")
                 return@withLock
-            }
-
-            val targetPort = if (settings.isQuinn && settings.endpointOverride == null) {
-                settings.quicPort
-            } else {
-                effectiveEp.port
             }
 
             if (settings.isQuinn) {
@@ -213,17 +223,28 @@ class HopakVpnService : VpnService() {
             optionsBytes = settings.toWipableOptionsBytes(quicSeed)
 
             registerPhysicalNetworkCallback()
-            val resolvedIp = resolveHostOnPhysicalNetwork(effectiveEp.host)
-            if (resolvedIp == null) {
-                failStart("Could not resolve hub endpoint '${effectiveEp.host}' on the active network.")
+            val selected = candidates.firstNotNullOfOrNull { ep ->
+                resolveHostOnPhysicalNetwork(ep.host)?.let { resolved -> ep to resolved }
+            }
+            if (selected == null) {
+                failStart("Could not resolve hub endpoint '${candidates.first().host}' on the active network.")
                 return@withLock
             }
+            val effectiveEp = selected.first
+            val resolvedIp = selected.second
+            val isUsingLan = savedProfile != null &&
+                settings.endpointOverride == null &&
+                effectiveEp.host == savedProfile.lanEndpointHost &&
+                effectiveEp.port == savedProfile.lanEndpointPort
+            val targetPort = savedProfile?.effectivePortFor(effectiveEp, settings)
+                ?: if (settings.isQuinn && settings.endpointOverride == null) settings.quicPort else effectiveEp.port
             val resolvedInet = resolvedIp.first
             val resolvedEndpointText = IpText.endpointText(resolvedIp.second, targetPort)
 
             activeEndpointHost = effectiveEp.host
             activeEndpointPort = targetPort
             activeFullTunnel = summary.fullTunnel
+            activeUsingLan = isUsingLan
 
             // Keep `pfd` local until `spokeStart` returns so a concurrent `onDestroy()` can never
             // close `pfd.fd` while Rust executes `BorrowedFd::borrow_raw(tun_fd).try_clone_to_owned()`.
@@ -278,6 +299,9 @@ class HopakVpnService : VpnService() {
             )
 
             startStatusMonitorLoop()
+            if (isUsingLan) {
+                scheduleLanFallbackWatchdog(savedProfile, settings)
+            }
         } finally {
             runCatching { pendingPfd?.close() }
             KeystoreSeal.wipe(profileSecret)
@@ -400,6 +424,12 @@ class HopakVpnService : VpnService() {
         if (jobToCancel !== currentJob) {
             jobToCancel?.cancel()
         }
+        val lanJobToCancel = lanFallbackJob
+        lanFallbackJob = null
+        activeUsingLan = false
+        if (lanJobToCancel !== currentJob) {
+            lanJobToCancel?.cancel()
+        }
         unregisterPhysicalNetworkCallback()
         HopakNative.spokeStop()
         closeVpnInterface()
@@ -473,11 +503,92 @@ class HopakVpnService : VpnService() {
         underlyingPhysicalNetwork = null
     }
 
+    private fun isPhysicalNetworkWifi(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+        val net = underlyingPhysicalNetwork ?: cm.activeNetwork ?: return false
+        val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
+
+    private fun activePhysicalLinkSubnets(): List<Pair<String, Int>> {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+        val net = underlyingPhysicalNetwork ?: cm.activeNetwork ?: return emptyList()
+        val props = runCatching { cm.getLinkProperties(net) }.getOrNull() ?: return emptyList()
+        return props.linkAddresses.mapNotNull { linkAddr ->
+            val host = linkAddr.address?.hostAddress ?: return@mapNotNull null
+            host to linkAddr.prefixLength
+        }
+    }
+
+    private fun scheduleLanFallbackWatchdog(profile: SpokeProfile, settings: TunnelSettings) {
+        lanFallbackJob?.cancel()
+        lanFallbackJob = serviceScope.launch {
+            delay(LAN_HANDSHAKE_FALLBACK_MS)
+            if (_state.value.phase != TunnelPhase.CONNECTED || !activeUsingLan) return@launch
+            val status = NativeJson.parseEngineStatus(HopakNative.spokeStatus())
+            if (status?.handshakeAgeSeconds != null) return@launch
+
+            val wan = IpText.EndpointParts(
+                host = profile.endpointHost,
+                port = profile.endpointPort,
+                isIpLiteral = IpText.dottedQuad(profile.endpointHost) != null ||
+                    IpText.v6(profile.endpointHost) != null,
+            )
+            val wanPort = profile.effectivePortFor(wan, settings)
+            val resolved = resolveHostOnPhysicalNetwork(wan.host) ?: return@launch
+            val epText = IpText.endpointText(resolved.second, wanPort)
+            android.util.Log.i(
+                "HopakVpnService",
+                "LAN endpoint produced no handshake within ${LAN_HANDSHAKE_FALLBACK_MS}ms; falling back to WAN ${wan.host}:$wanPort",
+            )
+            activeEndpointHost = wan.host
+            activeEndpointPort = wanPort
+            activeUsingLan = false
+            HopakNative.spokeSetEndpoint(epText)
+            _state.value = _state.value.copy(resolvedEndpoint = epText)
+            val protoLabel = if (settings.isQuinn) "QUIC PQC" else "WireGuard"
+            updateNotification("Connected ($protoLabel) · ${wan.host}:$wanPort")
+        }
+    }
+
     private fun refreshEndpointOnRoam() {
-        val host = activeEndpointHost ?: return
-        val port = activeEndpointPort
-        if (port <= 0) return
+        val settings = loadSavedTunnelSettings(applicationContext)
+        val savedProfile = loadSavedSpokeProfile(applicationContext)
+        val onWifi = isPhysicalNetworkWifi()
+        val localSubnets = if (onWifi) activePhysicalLinkSubnets() else emptyList()
+        val candidates = savedProfile?.candidateEndpoints(
+            override = settings.endpointOverride,
+            preferLan = onWifi,
+            localSubnets = localSubnets,
+        )
+        lanFallbackJob?.cancel()
+        lanFallbackJob = null
         serviceScope.launch {
+            if (!candidates.isNullOrEmpty()) {
+                val chosen = candidates.firstNotNullOfOrNull { ep ->
+                    resolveHostOnPhysicalNetwork(ep.host)?.let { resolved -> ep to resolved }
+                } ?: return@launch
+                val ep = chosen.first
+                val isUsingLan = settings.endpointOverride == null &&
+                    ep.host == savedProfile.lanEndpointHost &&
+                    ep.port == savedProfile.lanEndpointPort
+                val port = savedProfile.effectivePortFor(ep, settings)
+                activeEndpointHost = ep.host
+                activeEndpointPort = port
+                activeUsingLan = isUsingLan
+                val epText = IpText.endpointText(chosen.second.second, port)
+                if (!activeFullTunnel) {
+                    HopakNative.spokeSetEndpoint(epText)
+                }
+                if (isUsingLan) {
+                    scheduleLanFallbackWatchdog(savedProfile, settings)
+                }
+                return@launch
+            }
+            val host = activeEndpointHost ?: return@launch
+            val port = activeEndpointPort
+            if (port <= 0) return@launch
             val resolved = resolveHostOnPhysicalNetwork(host) ?: return@launch
             val epText = IpText.endpointText(resolved.second, port)
             if (!activeFullTunnel) {
@@ -566,6 +677,7 @@ class HopakVpnService : VpnService() {
 
         private const val CHANNEL_ID = "hopak_vpn_tunnel"
         private const val NOTIFICATION_ID = 1001
+        private const val LAN_HANDSHAKE_FALLBACK_MS = 5_000L
 
         private val _state = MutableStateFlow(LiveTunnelSnapshot())
         val state: StateFlow<LiveTunnelSnapshot> = _state.asStateFlow()
@@ -586,6 +698,14 @@ class HopakVpnService : VpnService() {
             return raw?.let {
                 runCatching { NativeJson.parser.decodeFromString<TunnelSettings>(it) }.getOrNull()
             } ?: TunnelSettings()
+        }
+
+        fun loadSavedSpokeProfile(context: Context): SpokeProfile? {
+            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_SPOKE_PROFILE_META, null)
+            return raw?.let {
+                runCatching { NativeJson.parser.decodeFromString<SpokeProfile>(it) }.getOrNull()
+            }
         }
 
         private fun loadOrCreateQuicSeed(context: Context): Result<ByteArray> {

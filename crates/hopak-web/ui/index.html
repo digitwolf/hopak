@@ -152,6 +152,17 @@
           <div id="overview-graph-canvas" class="mg-viewport mg-viewport-preview"></div>
           <div id="overview-graph-legend" class="mg-legend"></div>
         </div>
+        <div class="card hidden" id="overview-spv-card">
+          <div class="card-head">
+            <div>
+              <h3>Security Posture Verification (SPV)</h3>
+              <p class="section-hint">Local key custody, verified peer posture, and blocked handshakes with remediation guidance.</p>
+            </div>
+            <span id="overview-spv-pill" class="pill neutral">SPV</span>
+          </div>
+          <div id="overview-spv-local" class="kv-list" style="margin-bottom:10px"></div>
+          <div class="table-wrap" id="overview-spv-rejections"></div>
+        </div>
         <div class="card">
           <div class="card-head">
             <h3>Active Mesh Peers &amp; Paths</h3>
@@ -931,10 +942,32 @@ deny = ["hub:5432"]</code></pre>
           </form>
         </div>
 
+        <div class="card" id="spv-policy-card">
+          <div class="card-head">
+            <div>
+              <h3>Security Posture (SPV) Policy</h3>
+              <p class="section-hint">Live mTLS admin admission posture policy enforced on every TLS 1.3 handshake.</p>
+            </div>
+            <span id="spv-policy-badge" class="pill neutral">Permissive BYOD</span>
+          </div>
+          <p id="spv-policy-summary" class="muted" style="margin-top:0">Loading active posture policy…</p>
+          <div class="btn-row" id="spv-policy-presets" role="group" aria-label="SPV policy presets">
+            <button type="button" class="btn ghost sm" data-spv-preset="permissive">Permissive BYOD</button>
+            <button type="button" class="btn ghost sm" data-spv-preset="hardware-rot">Hardware RoT</button>
+            <button type="button" class="btn ghost sm" data-spv-preset="cnsa2-strict">CNSA 2.0 Strict</button>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-head">
-            <h3>Issued Mobile &amp; Client Admin Certificates</h3>
-            <a href="/api/v1/ca.pem" class="btn ghost xs">Download Hub Admin CA (.pem)</a>
+            <div>
+              <h3>Issued Mobile &amp; Client Admin Certificates</h3>
+              <span id="certs-crl-badge" class="pill neutral">CRL -</span>
+            </div>
+            <div class="btn-row" style="margin-top:0">
+              <button type="button" class="btn ghost xs" id="certs-crl-refresh">Refresh CRL</button>
+              <a href="/api/v1/ca.pem" class="btn ghost xs">Download Hub Admin CA (.pem)</a>
+            </div>
           </div>
           <div class="table-wrap" id="certs-table"></div>
         </div>

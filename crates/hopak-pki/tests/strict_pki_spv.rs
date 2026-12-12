@@ -19,8 +19,9 @@ use hopak_pki::{
     DEFAULT_ROTATION_CRL_VALIDITY_SECS, IssuingCa, KeyAttestationEvidence, LeafClaims, LeafUsage,
     NameConstraintsSpec, OID_ANDROID_KEY_ATTESTATION, PkiError, PkiKeyPair, PkiSigAlg, RootCa,
     SubjectAltName, TrustPolicy, TrustStore, VerifiedCsr, build_csr, extract_basic_constraints,
-    extract_leaf_claims, peer_mesh_dns_name, sign_with_operational_leaf, tpm2_attestation_signing_input,
-    verify_cert_bound_signature, verify_key_attestation, verify_key_attestation_with_anchors,
+    extract_leaf_claims, has_critical_name_constraints, peer_mesh_dns_name, sign_with_operational_leaf,
+    tpm2_attestation_signing_input, verify_cert_bound_signature, verify_key_attestation,
+    verify_key_attestation_with_anchors,
 };
 use hopak_proto::{
     AttestationLevel, CertRole, HardwareRot, MeshId, NodeId, OsFamily, OsPosture, OsVersion, PosturePolicy,
@@ -1062,4 +1063,150 @@ fn ca_spki_mismatch_and_duplicate_extension_oid_rejected() {
         .expect_err("duplicate BasicConstraints extension OID MUST be rejected");
     let _err_claims = extract_leaf_claims(&dup_ext_cert)
         .expect_err("duplicate extension OID MUST cause extract_leaf_claims to fail closed");
+}
+
+/// DER `ExtendedKeyUsage` extension carrying only `tcg-kp-EKCertificate` (`2.23.133.8.1`).
+fn encode_tpm_ek_only_eku_ext() -> Vec<u8> {
+    use hopak_pki::der::{der_octet_string, der_oid, der_sequence};
+
+    let eku_value = der_sequence(&der_oid(&[0x67, 0x81, 0x05, 0x08, 0x01]));
+    let mut ext = der_oid(&[0x55, 0x1D, 0x25]);
+    ext.extend_from_slice(&der_octet_string(&eku_value));
+    der_sequence(&ext)
+}
+
+#[test]
+fn tpm2_ek_certificate_eku_is_accepted_only_for_tpm2_chains() {
+    let device_key = PkiKeyPair::generate(PkiSigAlg::MlDsa87).expect("device key");
+    let (vendor_root, _rogue_root, anchors) = make_vendor_and_rogue_roots();
+
+    let ak_key = PkiKeyPair::generate(PkiSigAlg::EcdsaP521Sha512).expect("ak key");
+    let ek_cert = sign_custom_ext_cert(
+        &vendor_root,
+        "Vendor Attestation Root",
+        "tpm2-ek-cert",
+        ak_key.spki_der(),
+        &[encode_tpm_ek_only_eku_ext()],
+        0x31,
+    );
+    let qd = [0x77; 32];
+    let sig = ak_key
+        .sign(&tpm2_attestation_signing_input(device_key.spki_der(), &qd, 0b101))
+        .expect("tpm sig");
+    let tpm_ok = verify_key_attestation_with_anchors(
+        &KeyAttestationEvidence::Tpm2 {
+            ek_cert_chain_der: vec![ek_cert],
+            sig_alg: PkiSigAlg::EcdsaP521Sha512,
+            attest_signature: sig,
+            quote_digest: qd,
+            pcr_mask: 0b101,
+        },
+        device_key.spki_der(),
+        &anchors,
+        unix_time(NOW_UNIX),
+    )
+    .expect("TPM 2.0 EK certificate with tcg-kp-EKCertificate EKU must verify");
+    assert_eq!(tpm_ok.rot, HardwareRot::Tpm2);
+    assert_eq!(tpm_ok.level, AttestationLevel::MeasuredBoot);
+
+    // The same EKU-only certificate bound to the device key is NOT acceptable as HSM evidence.
+    let hsm_cert = sign_custom_ext_cert(
+        &vendor_root,
+        "Vendor Attestation Root",
+        "hsm-ek-eku",
+        device_key.spki_der(),
+        &[encode_tpm_ek_only_eku_ext()],
+        0x32,
+    );
+    let _hsm_err = verify_key_attestation_with_anchors(
+        &KeyAttestationEvidence::Hsm {
+            vendor_id: "yubikey-5".to_owned(),
+            cert_chain_der: vec![hsm_cert],
+            attestation_digest: [0x42; 32],
+        },
+        device_key.spki_der(),
+        &anchors,
+        unix_time(NOW_UNIX),
+    )
+    .expect_err("tcg-kp-EKCertificate EKU MUST NOT satisfy non-TPM hardware attestation");
+}
+
+#[test]
+fn trust_store_name_constraints_guard_requires_critical_constraints_on_issuing_ca() {
+    let mesh = MeshId::from_bytes([0x61; 32]);
+    let peer = WgPublicKey::from_bytes([0x62; 32]);
+    let root = RootCa::new_root(
+        PkiKeyPair::generate(PkiSigAlg::MlDsa87).expect("root key"),
+        "Guard Test Root",
+        NOW_UNIX - 3600,
+        DEFAULT_ROOT_CA_LIFETIME_SECS,
+    )
+    .expect("root");
+    let constrained = root
+        .issue_issuing_ca(
+            PkiKeyPair::generate(PkiSigAlg::MlDsa87).expect("constrained key"),
+            "Constrained Issuing CA",
+            Some(&NameConstraintsSpec::for_mesh(mesh, Vec::new())),
+            NOW_UNIX - 600,
+            DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS,
+        )
+        .expect("constrained issuing");
+    let unconstrained = root
+        .issue_issuing_ca(
+            PkiKeyPair::generate(PkiSigAlg::MlDsa87).expect("unconstrained key"),
+            "Unconstrained Issuing CA",
+            None,
+            NOW_UNIX - 600,
+            DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS,
+        )
+        .expect("unconstrained issuing");
+
+    let leaf_key = PkiKeyPair::generate(PkiSigAlg::MlDsa87).expect("leaf key");
+    let dns = peer_mesh_dns_name(peer, mesh);
+    let issue = |ca: &IssuingCa| {
+        ca.issue_leaf_for_spki(
+            leaf_key.spki_der(),
+            "guard-leaf",
+            &[SubjectAltName::Dns(dns.clone())],
+            LeafUsage::MutualPeerAuth,
+            NOW_UNIX - 60,
+            CERT_ROTATION_SECS,
+        )
+        .expect("leaf")
+    };
+    let leaf_ok = issue(&constrained);
+    let leaf_open = issue(&unconstrained);
+
+    let lenient = TrustStore::from_policy(&TrustPolicy::Explicit {
+        roots_der: vec![root.cert_der().to_vec()],
+    })
+    .expect("lenient store");
+    let strict = lenient.clone().with_require_issuing_ca_name_constraints(true);
+    let verify = |store: &TrustStore, leaf: &[u8], ca: &IssuingCa| {
+        store.verify_chain(
+            &CertificateDer::from(leaf),
+            &[CertificateDer::from(ca.cert_der())],
+            &[],
+            LeafUsage::MutualPeerAuth,
+            None,
+            unix_time(NOW_UNIX),
+        )
+    };
+
+    verify(&lenient, &leaf_open, &unconstrained).expect("default store keeps legacy unconstrained CAs");
+    verify(&strict, &leaf_ok, &constrained).expect("strict store accepts critical NameConstraints");
+    let err = verify(&strict, &leaf_open, &unconstrained)
+        .expect_err("strict store MUST reject an Issuing CA without NameConstraints");
+    assert!(
+        matches!(
+            err,
+            PkiError::Chain {
+                kind: ChainVerifyError::NameConstraintViolation
+            }
+        ),
+        "expected NameConstraintViolation, got {err:?}"
+    );
+    assert!(has_critical_name_constraints(constrained.cert_der()).expect("parse constrained"));
+    assert!(!has_critical_name_constraints(unconstrained.cert_der()).expect("parse unconstrained"));
+    let _official_strict = TrustStore::official_strict().expect("official strict store");
 }

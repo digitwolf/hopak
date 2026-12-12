@@ -28,6 +28,15 @@ struct SpokeProfile: Codable, Sendable, Equatable {
     /// The resolvers of a profile with the internet exit, IPv4 addresses as written; nil for a mesh-only
     /// profile, and in a configuration saved before the exit existed.
     var dns: [String]?
+    /// Optional home Wi-Fi LAN endpoint parsed from `# Hopak-LanEndpoint: <host:port>`.
+    var lanEndpointHost: String? = nil
+    var lanEndpointPort: UInt16? = nil
+
+    /// Formatted `# Hopak-LanEndpoint` ("192.0.2.10:51822" or "[2001:db8::10]:51822"), if present.
+    var lanEndpoint: String? {
+        guard let host = lanEndpointHost, let port = lanEndpointPort else { return nil }
+        return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
 
     /// Whether the profile is a full tunnel: `AllowedIPs` holds `0.0.0.0/0` and `::/0` (the parser takes
     /// them only together, with `DNS` and an address of each family), so all of this device's traffic is
@@ -93,6 +102,8 @@ struct ProfileFacts: Equatable {
     var endpointHost: String
     /// The profile's own endpoint when the owner set another in hopak; nil when `endpoint` is the profile's.
     var profileEndpoint: String?
+    /// Optional home Wi-Fi LAN endpoint parsed from `# Hopak-LanEndpoint: <host:port>`.
+    var lanEndpoint: String?
     /// The address the engine sends to ("[64:ff9b::cb00:7107]:51820" on NAT64); nil until resolved.
     var resolvedEndpoint: String?
     var addresses: [String]
@@ -122,6 +133,7 @@ struct ProfileFacts: Equatable {
             profileEndpoint = nil
         }
         resolvedEndpoint = nil
+        lanEndpoint = profile.lanEndpoint
         addresses = profile.addressesWithoutPrefix
         meshPrefixes = profile.meshPrefixes
         hubAddress = profile.hubAddress
@@ -138,6 +150,7 @@ struct ProfileFacts: Equatable {
         endpoint = info.endpoint
         endpointHost = Self.host(of: info.endpoint)
         profileEndpoint = info.profileEndpoint
+        lanEndpoint = nil
         resolvedEndpoint = info.resolvedEndpoint
         addresses = info.addresses.map(SpokeProfile.stripHostPrefix)
         meshPrefixes = SpokeProfile.meshPrefixes(in: info.allowedIPs)
@@ -315,9 +328,22 @@ enum ProfileParser {
         for bytes in text.utf8.split(separator: 0x0A, omittingEmptySubsequences: false) {
             lineNumber += 1
             let raw = Substring(bytes.last == 0x0D ? bytes.dropLast() : bytes)
-            let content = (raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if content.isEmpty { continue }
+            let pieces = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            let content = (pieces.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if content.isEmpty {
+                if pieces.count == 2 {
+                    let comment = pieces[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let rawLan = parseLanEndpointComment(comment) {
+                        guard let parsed = IPText.endpoint(rawLan) else {
+                            return .failure(ProfileProblem(
+                                "Line \(lineNumber): Hopak-LanEndpoint must be host:port, e.g. 192.0.2.10:51822."
+                            ))
+                        }
+                        draft.lanEndpoint = (parsed.host, parsed.port)
+                    }
+                }
+                continue
+            }
             let at = "Line \(lineNumber)"
             let first = !sawContent
             sawContent = true
@@ -419,7 +445,20 @@ enum ProfileParser {
             addresses: draft.addresses, mtu: draft.mtu ?? 1280, endpointHost: endpoint.host,
             endpointPort: endpoint.port, allowedIPs: draft.allowedIPs, peerPublicKey: peerKey,
             persistentKeepalive: draft.keepalive, hasPresharedKey: draft.hasPresharedKey, importedAt: nil,
-            dns: draft.dns.isEmpty ? nil : draft.dns))
+            dns: draft.dns.isEmpty ? nil : draft.dns, lanEndpointHost: draft.lanEndpoint?.host,
+            lanEndpointPort: draft.lanEndpoint?.port))
+    }
+
+    /// Parses optional `# Hopak-LanEndpoint: <host:port>` or `# Hopak-LanEndpoint = <host:port>`
+    /// directives while leaving ordinary `#` comments untouched for stock WireGuard compatibility.
+    private static func parseLanEndpointComment(_ comment: String) -> String? {
+        let prefix = "Hopak-LanEndpoint"
+        guard comment.count >= prefix.count else { return nil }
+        let end = comment.index(comment.startIndex, offsetBy: prefix.count)
+        guard comment[..<end].caseInsensitiveCompare(prefix) == .orderedSame else { return nil }
+        let rest = comment[end...].trimmingCharacters(in: .whitespaces)
+        guard let sep = rest.first, sep == ":" || sep == "=" else { return nil }
+        return String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
     }
 
     /// What has been read so far. Each setter returns the rest of an error sentence, or nil.
@@ -433,6 +472,7 @@ enum ProfileParser {
         var mtu: Int?
         var peerPublicKey: String?
         var endpoint: (host: String, port: UInt16)?
+        var lanEndpoint: (host: String, port: UInt16)?
         var allowedIPs: [String] = []
         var keepalive: Int?
         var dns: [String] = []

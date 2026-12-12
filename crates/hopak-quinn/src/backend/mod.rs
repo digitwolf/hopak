@@ -450,6 +450,27 @@ impl QuinnBackend {
         }
     }
 
+    /// Validating variant of [`Self::update_crls`]: every entry of `crl_ders` must parse as an
+    /// RFC 5280 X.509 v2 `CertificateList` before any state changes, so a truncated or malformed
+    /// push can never replace the live revocation set (and never causes a handshake outage).
+    ///
+    /// On success the live CRL set is swapped under lock without restarting the QUIC endpoint and
+    /// every connected peer is re-verified; sessions whose leaf serial is now revoked are closed
+    /// immediately and fail verification on reconnect (`CRYPTO-04`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::Certificate`] if any CRL fails to parse; the previous set stays active.
+    pub fn try_update_crls(&mut self, crl_ders: Vec<Vec<u8>>) -> Result<(), QuinnError> {
+        for der in &crl_ders {
+            webpki::BorrowedCertRevocationList::from_der(der).map_err(|_err| QuinnError::Certificate {
+                what: "CRL update contains a malformed X.509 v2 CertificateList",
+            })?;
+        }
+        self.update_crls(crl_ders);
+        Ok(())
+    }
+
     /// Hot-updates this participant's Security Posture Verification (SPV) and certificate-`AuthZ`
     /// preferences (`PosturePolicy`), immediately evicting any connected peer whose verified
     /// certificate no longer meets the new posture requirements (e.g. enabling

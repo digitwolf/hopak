@@ -105,6 +105,8 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
     public var participantCertBase64: String?
     /// Optional 32-byte `ML-DSA` SPKI SHA-256 commitment pinning the gateway's certificate (`CRYPTO-02`).
     public var peerSpkiCommitBase64: String?
+    /// Reject gateways whose verified certificate lacks a hardware Root of Trust (SPV).
+    public var spvRequireHardwareRot: Bool
 
     public static let `default` = TunnelProtocolSettings(
         backend: "quinn",
@@ -116,13 +118,15 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
         congestion: "unconstrained",
         ownerCaCertBase64: nil,
         participantCertBase64: nil,
-        peerSpkiCommitBase64: nil
+        peerSpkiCommitBase64: nil,
+        spvRequireHardwareRot: false
     )
 
     public init(backend: String = "quinn", protocols: String = "both", quicPort: UInt16 = defaultQuicPort,
                 certMode: String = "self-issued", pqKem: String = "mlkem1024", pqSig: String = "mldsa87",
                 congestion: String = "unconstrained", ownerCaCertBase64: String? = nil,
-                participantCertBase64: String? = nil, peerSpkiCommitBase64: String? = nil) {
+                participantCertBase64: String? = nil, peerSpkiCommitBase64: String? = nil,
+                spvRequireHardwareRot: Bool = false) {
         self.backend = backend
         self.protocols = protocols
         self.quicPort = quicPort == 0 ? Self.defaultQuicPort : quicPort
@@ -133,6 +137,35 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
         self.ownerCaCertBase64 = ownerCaCertBase64
         self.participantCertBase64 = participantCertBase64
         self.peerSpkiCommitBase64 = peerSpkiCommitBase64
+        self.spvRequireHardwareRot = spvRequireHardwareRot
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "quinn"
+        let protocols = try c.decodeIfPresent(String.self, forKey: .protocols) ?? "both"
+        let quicPort = try c.decodeIfPresent(UInt16.self, forKey: .quicPort) ?? Self.defaultQuicPort
+        let certMode = try c.decodeIfPresent(String.self, forKey: .certMode) ?? "self-issued"
+        let pqKem = try c.decodeIfPresent(String.self, forKey: .pqKem) ?? "mlkem1024"
+        let pqSig = try c.decodeIfPresent(String.self, forKey: .pqSig) ?? "mldsa87"
+        let congestion = try c.decodeIfPresent(String.self, forKey: .congestion) ?? "unconstrained"
+        let ownerCa = try c.decodeIfPresent(String.self, forKey: .ownerCaCertBase64)
+        let participant = try c.decodeIfPresent(String.self, forKey: .participantCertBase64)
+        let peerCommit = try c.decodeIfPresent(String.self, forKey: .peerSpkiCommitBase64)
+        let requireHwRot = try c.decodeIfPresent(Bool.self, forKey: .spvRequireHardwareRot) ?? false
+        self.init(
+            backend: backend,
+            protocols: protocols,
+            quicPort: quicPort,
+            certMode: certMode,
+            pqKem: pqKem,
+            pqSig: pqSig,
+            congestion: congestion,
+            ownerCaCertBase64: ownerCa,
+            participantCertBase64: participant,
+            peerSpkiCommitBase64: peerCommit,
+            spvRequireHardwareRot: requireHwRot
+        )
     }
 
     public var isQuinn: Bool { backend == "quinn" }
@@ -164,6 +197,7 @@ public struct TunnelProtocolSettings: Codable, Sendable, Equatable {
         case ownerCaCertBase64 = "owner_ca_cert_base64"
         case participantCertBase64 = "participant_cert_base64"
         case peerSpkiCommitBase64 = "peer_spki_commit_base64"
+        case spvRequireHardwareRot = "spv_require_hardware_rot"
     }
 }
 
@@ -293,6 +327,22 @@ public struct EngineStatus: Codable, Sendable, Equatable {
     public var pqKem: String?
     /// Active post-quantum signature algorithm when `backend == "quinn"`.
     public var pqSig: String?
+    /// Whether local SPV policy rejects gateways without a hardware Root of Trust.
+    public var spvRequireHardwareRot: Bool?
+    /// Verified Hardware Root of Trust reported by the connected gateway's certificate.
+    public var peerRot: String?
+    /// Verified OS family and version reported by the connected gateway.
+    public var peerOs: String?
+    /// Verified SPV attestation strength reported by the connected gateway.
+    public var peerAttestation: String?
+    /// Verified monotonic rotation/posture epoch reported by the connected gateway.
+    public var peerEpoch: UInt64?
+    /// Verified operational roles carried in the connected gateway's certificate.
+    public var peerRoles: [String]?
+    /// Active physical transport carrier for the gateway (`"udp"` or `"tcp"`).
+    public var peerCarrier: String?
+    /// Most recent SPV rejection of the gateway's certificate, while unverified.
+    public var lastPostureRejection: PostureRejection?
     public var drops: Drops?
     public var errors: Errors?
 
@@ -300,6 +350,9 @@ public struct EngineStatus: Codable, Sendable, Equatable {
                 endpoint: String? = nil, lastError: String? = nil, localPort: UInt16? = nil,
                 peerPublicKey: String? = nil, backend: String? = nil, compiledBackends: String? = nil,
                 certMode: String? = nil, pqKem: String? = nil, pqSig: String? = nil,
+                spvRequireHardwareRot: Bool? = nil, peerRot: String? = nil, peerOs: String? = nil,
+                peerAttestation: String? = nil, peerEpoch: UInt64? = nil, peerRoles: [String]? = nil,
+                peerCarrier: String? = nil, lastPostureRejection: PostureRejection? = nil,
                 drops: Drops? = nil, errors: Errors? = nil) {
         self.state = state
         self.handshakeAgeSeconds = handshakeAgeSeconds
@@ -314,6 +367,14 @@ public struct EngineStatus: Codable, Sendable, Equatable {
         self.certMode = certMode
         self.pqKem = pqKem
         self.pqSig = pqSig
+        self.spvRequireHardwareRot = spvRequireHardwareRot
+        self.peerRot = peerRot
+        self.peerOs = peerOs
+        self.peerAttestation = peerAttestation
+        self.peerEpoch = peerEpoch
+        self.peerRoles = peerRoles
+        self.peerCarrier = peerCarrier
+        self.lastPostureRejection = lastPostureRejection
         self.drops = drops
         self.errors = errors
     }
@@ -332,7 +393,37 @@ public struct EngineStatus: Codable, Sendable, Equatable {
         case certMode = "cert_mode"
         case pqKem = "pq_kem"
         case pqSig = "pq_sig"
+        case spvRequireHardwareRot = "spv_require_hardware_rot"
+        case peerRot = "peer_rot"
+        case peerOs = "peer_os"
+        case peerAttestation = "peer_attestation"
+        case peerEpoch = "peer_epoch"
+        case peerRoles = "peer_roles"
+        case peerCarrier = "peer_carrier"
+        case lastPostureRejection = "last_posture_rejection"
         case drops, errors
+    }
+
+    /// Why local SPV policy refused the gateway's certificate during a QUIC mTLS handshake.
+    public struct PostureRejection: Codable, Sendable, Equatable {
+        public var violation: String
+        public var peerRot: String?
+        public var peerOs: String?
+        public var atUnix: UInt64
+
+        public init(violation: String, peerRot: String? = nil, peerOs: String? = nil, atUnix: UInt64 = 0) {
+            self.violation = violation
+            self.peerRot = peerRot
+            self.peerOs = peerOs
+            self.atUnix = atUnix
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case violation
+            case peerRot = "peer_rot"
+            case peerOs = "peer_os"
+            case atUnix = "at_unix"
+        }
     }
 
     /// Packets and datagrams the engine dropped rather than block.
@@ -500,10 +591,16 @@ public struct SavedProfileIdentity: Decodable, Sendable {
     public var peerPublicKey: String
     /// CIDR text as the profile writes it ("100.80.7.20/32", "fd00:db8::14/128").
     public var addresses: [String]
+    /// Optional home Wi-Fi LAN endpoint parsed from `# Hopak-LanEndpoint: <host:port>`.
+    public var lanEndpointHost: String?
+    public var lanEndpointPort: UInt16?
 
-    public init(peerPublicKey: String, addresses: [String]) {
+    public init(peerPublicKey: String, addresses: [String], lanEndpointHost: String? = nil,
+                lanEndpointPort: UInt16? = nil) {
         self.peerPublicKey = peerPublicKey
         self.addresses = addresses
+        self.lanEndpointHost = lanEndpointHost
+        self.lanEndpointPort = lanEndpointPort
     }
 
     /// Whether `peerPublicKey` and `addresses` (address and prefix pairs) describe the same profile. The

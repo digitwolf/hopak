@@ -10,7 +10,7 @@ pub use hopak_core::{
     DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
 };
 pub use hopak_pki::{LeafClaims, TrustPolicy};
-use hopak_proto::{MeshId, PosturePolicy, SecurityPosture};
+use hopak_proto::{CertRole, MeshId, PosturePolicy, SecurityPosture};
 use hopak_trust::WgSecretKey;
 use sha2::{Digest as _, Sha256, Sha384};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -361,6 +361,41 @@ pub struct QuinnSettings {
     /// Local device's reported [`SecurityPosture`] (OS version, hardware `RoT`, attestation
     /// level, epoch) stamped into local certificates and CSRs when available.
     pub local_posture: Option<SecurityPosture>,
+}
+
+impl QuinnSettings {
+    /// Requires every peer certificate to carry `role` (`urn:hopak:role:<role>`), in addition to any
+    /// roles already required by [`Self::posture_policy`].
+    ///
+    /// Roles are only trusted from CA-issued leaves: in [`CertMode::SelfIssued`] the verifier
+    /// evaluates policy against empty roles, so a required role rejects every `SelfIssued` peer
+    /// (fail-closed). Use this with [`CertMode::OwnerCa`].
+    #[must_use]
+    pub fn with_required_peer_role(mut self, role: CertRole) -> Self {
+        self.posture_policy.required_roles.insert(role);
+        self
+    }
+
+    /// Opt-in interface scope for the mesh device (`hpk0`): only peers whose leaf carries
+    /// [`CertRole::Hub`] may connect, so a compromised `Spoke` certificate cannot pose as a hub.
+    #[must_use]
+    pub fn for_mesh_interface(self) -> Self {
+        self.with_required_peer_role(CertRole::Hub)
+    }
+
+    /// Opt-in interface scope for the spoke-gateway device (`hpk-gw0`): only peers whose leaf
+    /// carries [`CertRole::Spoke`] may connect as inbound clients.
+    #[must_use]
+    pub fn for_gateway_interface(self) -> Self {
+        self.with_required_peer_role(CertRole::Spoke)
+    }
+
+    /// Opt-in scope for a spoke dialing its gateway: the dialed hub's leaf must carry
+    /// [`CertRole::Gateway`].
+    #[must_use]
+    pub fn for_spoke_client(self) -> Self {
+        self.with_required_peer_role(CertRole::Gateway)
+    }
 }
 
 impl Default for QuinnSettings {

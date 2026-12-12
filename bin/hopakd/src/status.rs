@@ -107,10 +107,57 @@ pub(crate) struct View<'a> {
     pub(crate) tunnel: &'a TunnelSettings,
     /// Live TCP/443 fallback carrier telemetry when `hpk0` runs `QuinnBackend`.
     pub(crate) tcp_fallback: Option<TcpFallbackView>,
+    /// Verified per-peer SPV postures and bounded SPV rejection diagnostics (DESIGN.md section 10.4).
+    pub(crate) posture: PostureView,
     /// Aggregate adaptive UDP port defense telemetry (never exposes raw source IPs).
     pub(crate) defense: DefenseView,
     /// Optional Home Edge Shield summary (present whenever `edge.mode != off`).
     pub(crate) edge: Option<Value>,
+}
+
+/// Live Security Posture Verification (SPV) snapshot rendered as `"spv"` in `status --json`: the
+/// verified posture of every authenticated peer and the newest rejections of the local policy.
+///
+/// Fields hold already-rendered text so this module stays free of the `backend-quinn` feature gate.
+/// Peers are named by an eight-hex-digit key fingerprint, never by their full key.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PostureView {
+    /// Verified postures of authenticated peers, ordered by peer key.
+    pub(crate) peers: Vec<PeerPostureView>,
+    /// SPV rejections of the local policy, newest first (at most 64).
+    pub(crate) rejections: Vec<PostureRejectionView>,
+}
+
+/// The verified SPV claims of one authenticated peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerPostureView {
+    /// Eight-hex-digit fingerprint of the peer's mesh key.
+    pub(crate) peer: String,
+    /// Hardware `RoT` claim (`tpm2`, `software`, ...), if the certificate carried SPV claims.
+    pub(crate) rot: Option<String>,
+    /// OS claim (`linux:6.12.4`, ...).
+    pub(crate) os: Option<String>,
+    /// Attestation level claim (`self-reported`, `hardware-attested`, `measured-boot`).
+    pub(crate) attestation: Option<String>,
+    /// Posture rotation epoch claim.
+    pub(crate) epoch: Option<u64>,
+    /// Operational roles the peer's certificate carries.
+    pub(crate) roles: Vec<String>,
+}
+
+/// One peer the local SPV policy refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PostureRejectionView {
+    /// Eight-hex-digit fingerprint of the refused peer's mesh key.
+    pub(crate) peer: String,
+    /// What the policy objected to, in words.
+    pub(crate) violation: String,
+    /// Hardware `RoT` the peer reported, if verified.
+    pub(crate) rot: Option<String>,
+    /// OS the peer reported, if verified.
+    pub(crate) os: Option<String>,
+    /// Unix time of the refusal.
+    pub(crate) at: u64,
 }
 
 /// Live TCP/443 fallback carrier snapshot rendered under `"tunnel"` in `status --json`.
@@ -522,10 +569,72 @@ pub(crate) fn render(view: &View<'_>) -> Value {
         "metrics": view.metrics.to_json(),
         "now": view.now.as_secs(),
     });
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert(String::from("spv"), spv_json(view));
+    }
     if let (Some(obj), Some(edge)) = (doc.as_object_mut(), view.edge.as_ref()) {
         obj.insert(String::from("edge"), edge.clone());
     }
     doc
+}
+
+/// Renders the `"spv"` section: the active policy, this node's honest key custody, verified peer
+/// postures and the newest rejections.
+fn spv_json(view: &View<'_>) -> Value {
+    let policy = &view.tunnel.posture_policy;
+    let local = hopak_keystore::detect_local_security_posture(1);
+    let allowed_rots = policy
+        .allowed_rots
+        .as_ref()
+        .map(|rots| rots.iter().map(|rot| rot.as_str()).collect::<Vec<_>>());
+    let peers: Vec<Value> = view
+        .posture
+        .peers
+        .iter()
+        .map(|p| {
+            json!({
+                "peer": p.peer,
+                "rot": p.rot,
+                "os": p.os,
+                "attestation": p.attestation,
+                "epoch": p.epoch,
+                "roles": p.roles,
+            })
+        })
+        .collect();
+    let rejections: Vec<Value> = view
+        .posture
+        .rejections
+        .iter()
+        .map(|r| {
+            json!({
+                "peer": r.peer,
+                "violation": r.violation,
+                "rot": r.rot,
+                "os": r.os,
+                "at": r.at,
+            })
+        })
+        .collect();
+    json!({
+        "cert_mode": view.tunnel.cert_mode.as_str(),
+        "three_tier": view.tunnel.cert_mode == hopak_core::CertMode::OwnerCa,
+        "policy": {
+            "require_posture_claims": policy.require_posture_claims,
+            "require_hardware_rot": policy.require_hardware_rot,
+            "require_attestation": policy.require_hardware_attestation,
+            "allowed_rots": allowed_rots,
+            "min_os": hopak_proto::format_min_os_specs(&policy.min_os_versions),
+        },
+        "local": {
+            "os": local.os.to_claim_value(),
+            "rot": local.rot.as_str(),
+            "attestation": local.attestation.as_str(),
+            "host_tpm": hopak_keystore::detect_host_tpm_capability(),
+        },
+        "peers": peers,
+        "rejections": rejections,
+    })
 }
 
 fn node_json(

@@ -60,6 +60,10 @@ const TPM2_ATTEST_SIG_DOMAIN: &[u8] = b"hopak/v2/tpm2-attest\0";
 /// Android Key Attestation `KeyDescription` extension OID `1.3.6.1.4.1.11129.2.1.17`.
 pub const OID_ANDROID_KEY_ATTESTATION: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x01, 0x11];
 
+/// TCG `tcg-kp-EKCertificate` `ExtendedKeyUsage` OID `2.23.133.8.1` (DER value bytes), carried by
+/// TPM 2.0 Endorsement Key certificates instead of `clientAuth`.
+const OID_TCG_KP_EK_CERTIFICATE: &[u8] = &[0x67, 0x81, 0x05, 0x08, 0x01];
+
 /// Maximum accepted size of a hardware attestation DER certificate entry (16 KiB).
 const MAX_ATTEST_CERT_BYTES: usize = 16 * 1024;
 /// Maximum number of certificates accepted in a hardware attestation certificate chain.
@@ -632,6 +636,7 @@ fn verify_tpm2_attestation(
         tpm2_ek_roots_der,
         now,
         "TPM 2.0 EK/AK attestation chain must contain 1..=8 DER certificates",
+        true,
     )?;
     let Some(ek_leaf) = ek_cert_chain_der.first() else {
         return Err(PkiError::Csr {
@@ -720,6 +725,7 @@ fn verify_vendor_attestation_chain(
     vendor_roots_der: &[Vec<u8>],
     now: UnixTime,
     chain_len_err: &'static str,
+    allow_tpm_ek_eku: bool,
 ) -> Result<(), PkiError> {
     if cert_chain_der.is_empty() || cert_chain_der.len() > MAX_ATTEST_CHAIN_LEN {
         return Err(PkiError::Csr { what: chain_len_err });
@@ -770,19 +776,26 @@ fn verify_vendor_attestation_chain(
         .iter()
         .map(|raw| CertificateDer::from(raw.as_slice()))
         .collect();
-    ee.verify_for_usage(
-        ATTESTATION_VENDOR_ALGS,
-        &anchors,
-        &intermediates,
-        now,
-        KeyUsage::client_auth(),
-        None,
-        None,
-    )
-    .map_err(|_err| PkiError::Csr {
+    let verify_with = |usage: KeyUsage| {
+        ee.verify_for_usage(
+            ATTESTATION_VENDOR_ALGS,
+            &anchors,
+            &intermediates,
+            now,
+            usage,
+            None,
+            None,
+        )
+    };
+    let mut verified = verify_with(KeyUsage::client_auth());
+    if verified.is_err() && allow_tpm_ek_eku {
+        // Real TPM 2.0 EK certificates carry only `tcg-kp-EKCertificate` (`2.23.133.8.1`) in their
+        // ExtendedKeyUsage, never `clientAuth`; accept exactly that purpose for TPM chains.
+        verified = verify_with(KeyUsage::required(OID_TCG_KP_EK_CERTIFICATE));
+    }
+    verified.map(|_path| ()).map_err(|_err| PkiError::Csr {
         what: "hardware attestation chain failed cryptographic vendor root verification",
-    })?;
-    Ok(())
+    })
 }
 
 fn verify_spki_bound_vendor_chain(
@@ -792,7 +805,7 @@ fn verify_spki_bound_vendor_chain(
     now: UnixTime,
     chain_len_err: &'static str,
 ) -> Result<(), PkiError> {
-    verify_vendor_attestation_chain(cert_chain_der, vendor_roots_der, now, chain_len_err)?;
+    verify_vendor_attestation_chain(cert_chain_der, vendor_roots_der, now, chain_len_err, false)?;
     let Some(leaf_der) = cert_chain_der.first() else {
         return Err(PkiError::Csr { what: chain_len_err });
     };

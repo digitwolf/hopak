@@ -32,6 +32,64 @@ const MAX_SETTINGS_LEN: usize = 16 * 1024;
 /// hostile input).
 const MAX_CERT_DER_LEN: usize = 32 * 1024;
 
+/// Shorthand for a whole Security Posture Verification policy, set with `--spv-preset` or
+/// `spv_preset = ...` in `<state_dir>/settings` (DESIGN.md section 10.4, row 177).
+///
+/// A preset replaces the policy as a whole; the fine-grained `spv_*` keys then apply on top of it,
+/// so `spv_preset = cnsa2-strict` with `spv_min_os = linux>=6.6` keeps hardware attestation and adds
+/// the OS floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpvPreset {
+    /// Accept any certificate-authenticated peer, hardware-backed or not (the default).
+    Permissive,
+    /// Require every peer to report a hardware Root of Trust (`TPM 2.0`, Secure Enclave, `StrongBox`,
+    /// Android TEE, or HSM).
+    HardwareRot,
+    /// Require a hardware Root of Trust and a hardware-attested posture from every peer.
+    Cnsa2Strict,
+}
+
+impl SpvPreset {
+    /// The canonical setting value (`permissive`, `hardware-rot`, `cnsa2-strict`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Permissive => "permissive",
+            Self::HardwareRot => "hardware-rot",
+            Self::Cnsa2Strict => "cnsa2-strict",
+        }
+    }
+
+    /// The policy this preset stands for.
+    pub fn policy(self) -> PosturePolicy {
+        match self {
+            Self::Permissive => PosturePolicy::permissive(),
+            Self::HardwareRot => PosturePolicy::require_hardware_rot(),
+            Self::Cnsa2Strict => PosturePolicy::strict_hardware_attested(),
+        }
+    }
+}
+
+impl std::fmt::Display for SpvPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SpvPreset {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.trim() {
+            "permissive" => Ok(Self::Permissive),
+            "hardware-rot" => Ok(Self::HardwareRot),
+            "cnsa2-strict" => Ok(Self::Cnsa2Strict),
+            other => Err(format!(
+                "invalid spv preset `{other}` (expected permissive, hardware-rot, or cnsa2-strict)"
+            )),
+        }
+    }
+}
+
 /// Returns the tunnel backend protocols compiled into this binary via Cargo features
 /// (`backend-kernel` and/or `backend-quinn`).
 pub const fn compiled_backends() -> SupportedProtocols {
@@ -172,6 +230,9 @@ pub struct TunnelOverrides {
     pub tcp_fallback_listen: Option<bool>,
     /// Override for the TLS SNI / HTTP `Host` header on TCP/443 fallback connections.
     pub tcp_fallback_sni: Option<String>,
+    /// Override replacing the whole SPV policy with a preset before the fine-grained `spv_*` fields
+    /// below apply (`permissive`, `hardware-rot`, or `cnsa2-strict`).
+    pub spv_preset: Option<SpvPreset>,
     /// Override requiring connecting peers to have a hardware Root of Trust (`true` or `false`).
     pub spv_require_hardware_rot: Option<bool>,
     /// Override requiring connecting peers to carry hardware-attested SPV posture (`true` or `false`).
@@ -393,6 +454,7 @@ fn merge_overrides(base: TunnelOverrides, high: &TunnelOverrides) -> TunnelOverr
         tcp_fallback_port: high.tcp_fallback_port.or(base.tcp_fallback_port),
         tcp_fallback_listen: high.tcp_fallback_listen.or(base.tcp_fallback_listen),
         tcp_fallback_sni: high.tcp_fallback_sni.clone().or(base.tcp_fallback_sni),
+        spv_preset: high.spv_preset.or(base.spv_preset),
         spv_require_hardware_rot: high.spv_require_hardware_rot.or(base.spv_require_hardware_rot),
         spv_require_attestation: high.spv_require_attestation.or(base.spv_require_attestation),
         spv_allowed_rots: high.spv_allowed_rots.clone().or(base.spv_allowed_rots),
@@ -485,6 +547,9 @@ fn apply_spv_overrides(
     merged: &TunnelOverrides,
     settings_path: &Path,
 ) -> Result<(), StateError> {
+    if let Some(preset) = merged.spv_preset {
+        *policy = preset.policy();
+    }
     if let Some(req) = merged.spv_require_hardware_rot {
         policy.require_hardware_rot = req;
         if req {
@@ -713,6 +778,13 @@ fn parse_overrides_text(path: &Path, text: &str) -> Result<TunnelOverrides, Stat
                     })?);
             }
             "tcp_fallback_sni" => out.tcp_fallback_sni = Some(val.to_owned()),
+            "spv_preset" => {
+                out.spv_preset = Some(val.parse().map_err(|detail: String| StateError::SettingsSyntax {
+                    path: path.to_owned(),
+                    line: line_no,
+                    detail,
+                })?);
+            }
             "spv_require_hardware_rot" => {
                 out.spv_require_hardware_rot =
                     Some(val.parse::<bool>().map_err(|_err| StateError::SettingsSyntax {
@@ -1166,5 +1238,65 @@ spv_min_os = ios>=18.0
                 "expected syntax error for `{bad_line}`, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn spv_preset_parses_expands_and_combines_with_fine_grained_flags() {
+        use std::collections::BTreeMap;
+
+        use hopak_proto::{OsFamily, OsVersion};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = StateDir::new(tmp.path());
+        dir.ensure().expect("ensure dir");
+        let settings_path = dir.root().join(SETTINGS_FILE);
+
+        assert_eq!("permissive".parse::<SpvPreset>(), Ok(SpvPreset::Permissive));
+        assert_eq!("hardware-rot".parse::<SpvPreset>(), Ok(SpvPreset::HardwareRot));
+        assert_eq!("cnsa2-strict".parse::<SpvPreset>(), Ok(SpvPreset::Cnsa2Strict));
+        let _err = "unknown".parse::<SpvPreset>().unwrap_err();
+
+        // File preset `hardware-rot` + fine-grained `spv_min_os` applies both cleanly.
+        std::fs::write(
+            &settings_path,
+            "spv_preset = hardware-rot\nspv_min_os = ios>=18.0\n",
+        )
+        .expect("write preset");
+        let hw = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).expect("resolve hardware-rot");
+        assert!(hw.posture_policy.require_posture_claims);
+        assert!(hw.posture_policy.require_hardware_rot);
+        assert!(!hw.posture_policy.require_hardware_attestation);
+        assert_eq!(
+            hw.posture_policy.min_os_versions,
+            BTreeMap::from([(OsFamily::Ios, OsVersion::new(18, 0, 0))])
+        );
+
+        // CLI `--spv-preset cnsa2-strict` overrides file preset and enables attestation, while
+        // preserving fine-grained `spv_min_os` from disk.
+        let strict_cli = TunnelOverrides {
+            spv_preset: Some(SpvPreset::Cnsa2Strict),
+            ..TunnelOverrides::default()
+        };
+        let strict = TunnelSettings::resolve(&dir, &strict_cli).expect("resolve cnsa2-strict");
+        assert!(strict.posture_policy.require_hardware_rot);
+        assert!(strict.posture_policy.require_hardware_attestation);
+        assert_eq!(
+            strict.posture_policy.min_os_versions,
+            BTreeMap::from([(OsFamily::Ios, OsVersion::new(18, 0, 0))])
+        );
+
+        // CLI `--spv-preset permissive` relaxes the policy while keeping explicit fine-grained flags.
+        let relaxed_cli = TunnelOverrides {
+            spv_preset: Some(SpvPreset::Permissive),
+            spv_require_hardware_rot: Some(false),
+            ..TunnelOverrides::default()
+        };
+        let relaxed = TunnelSettings::resolve(&dir, &relaxed_cli).expect("resolve permissive");
+        assert!(!relaxed.posture_policy.require_hardware_rot);
+        assert!(!relaxed.posture_policy.require_hardware_attestation);
+
+        // Unknown `spv_preset` in settings fails cleanly.
+        std::fs::write(&settings_path, "spv_preset = ultra-mega\n").expect("write bad preset");
+        let _err = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).unwrap_err();
     }
 }

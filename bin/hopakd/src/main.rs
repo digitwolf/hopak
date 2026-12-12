@@ -26,7 +26,7 @@ use hopakd::defense::{
 };
 use hopakd::record::Ports;
 use hopakd::{
-    Agent, AgentConfig, AgentError, AgentFiles, Devices, NetlinkPinDriver, Notifier, StateDir,
+    Agent, AgentConfig, AgentError, AgentFiles, Devices, NetlinkPinDriver, Notifier, SpvPreset, StateDir,
     TunnelOverrides, TunnelSettings, listen, notify,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -131,6 +131,10 @@ struct Args {
     /// Guarded directory of custom Root CA `.crt`/`.pem` files (`/etc/hopak/trusted-roots.d`).
     #[arg(long, value_name = "DIR")]
     trusted_roots_dir: Option<PathBuf>,
+    /// SPV preference preset: `permissive`, `hardware-rot`, or `cnsa2-strict`; the fine-grained
+    /// `--spv-*` flags below apply on top of it.
+    #[arg(long, value_name = "PRESET")]
+    spv_preset: Option<SpvPreset>,
     /// SPV preference: require every connecting peer to back its key with a hardware Root of Trust.
     #[arg(long, value_name = "BOOL")]
     spv_require_hardware_rot: Option<bool>,
@@ -238,6 +242,7 @@ fn main() -> ExitCode {
         tcp_fallback_port: args.tcp_fallback_port,
         tcp_fallback_listen: args.tcp_fallback_listen,
         tcp_fallback_sni: args.tcp_fallback_sni,
+        spv_preset: args.spv_preset,
         spv_require_hardware_rot: args.spv_require_hardware_rot,
         spv_require_attestation: args.spv_require_attestation,
         spv_allowed_rots: args.spv_allowed_rots,

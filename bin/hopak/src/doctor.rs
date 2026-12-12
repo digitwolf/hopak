@@ -394,6 +394,7 @@ pub fn agent_findings(status: &Value) -> Vec<(Status, String)> {
     }
     lines.extend(dns_findings(&status["dns"]));
     lines.extend(defense_agent_findings(&status["defense"]));
+    lines.extend(spv_agent_findings(status));
     if status.pointer("/tunnel/custom_roots_enabled") == Some(&Value::Bool(true)) {
         let mode = status
             .pointer("/tunnel/ca_trust")
@@ -504,6 +505,74 @@ fn defense_agent_findings(defense: &Value) -> Vec<(Status, String)> {
         lines.push((
             Status::Warn,
             "defense: nflog group 88 telemetry is inactive (repeat-offender escalation degraded)".to_owned(),
+        ));
+    }
+    lines
+}
+
+/// 3-Tier PKI & Security Posture Verification (SPV) diagnostics (`DESIGN.md` section 10.4, row 177).
+fn spv_agent_findings(status: &Value) -> Vec<(Status, String)> {
+    let Some(spv) = status.get("spv").filter(|v| v.is_object()) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let cert_mode = spv["cert_mode"].as_str().unwrap_or("self-issued");
+    let three_tier = spv["three_tier"] == Value::Bool(true);
+    let policy = &spv["policy"];
+    let req_hw = policy["require_hardware_rot"] == Value::Bool(true);
+    let req_att = policy["require_attestation"] == Value::Bool(true);
+    let policy_label = match (req_hw, req_att) {
+        (true, true) => "cnsa2-strict",
+        (true, false) => "hardware-rot",
+        (false, true) => "attested-only",
+        (false, false) => "permissive",
+    };
+    let min_os = policy["min_os"].as_str().unwrap_or("");
+    let min_os_note = if min_os.is_empty() {
+        String::new()
+    } else {
+        format!(", min-os {min_os}")
+    };
+    if three_tier {
+        lines.push((
+            Status::Ok,
+            format!("pki/spv: 3-tier owner-ca active, SPV policy {policy_label}{min_os_note}"),
+        ));
+    } else {
+        lines.push((
+            Status::Info,
+            format!(
+                "pki/spv: cert-mode {cert_mode} (not 3-tier owner-ca; bootstrap with \
+                 `hopak admin quic-ca bootstrap`), SPV policy {policy_label}{min_os_note}"
+            ),
+        ));
+    }
+    let local = &spv["local"];
+    let rot = local["rot"].as_str().unwrap_or("software");
+    let att = local["attestation"].as_str().unwrap_or("self-reported");
+    let host_tpm = local["host_tpm"] == Value::Bool(true);
+    if host_tpm && rot == "software" {
+        lines.push((
+            Status::Info,
+            format!("pki/spv custody: host TPM 2.0 detected, active tunnel key custody is {rot} ({att})"),
+        ));
+    } else {
+        lines.push((
+            Status::Ok,
+            format!(
+                "pki/spv custody: active tunnel key custody is {rot} ({att}, host-tpm {})",
+                if host_tpm { "yes" } else { "no" }
+            ),
+        ));
+    }
+    let rejections = spv["rejections"].as_array().map(Vec::len).unwrap_or(0);
+    if rejections > 0 {
+        lines.push((
+            Status::Warn,
+            format!(
+                "pki/spv: {rejections} peer handshake(s) rejected by SPV policy (run `hopak status` \
+                 for per-peer violations and remediation)"
+            ),
         ));
     }
     lines
@@ -1281,6 +1350,87 @@ mod tests {
                 .iter()
                 .any(|(st, line)| *st == Status::Warn && line.contains("nflog group 88")),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn spv_agent_findings_report_pki_mode_tpm_custody_and_rejections() {
+        let status = serde_json::json!({
+            "node": { "initialised": true },
+            "coordinator": { "connected": true },
+            "cache": { "state": "loaded" },
+            "spv": {
+                "cert_mode": "self-issued",
+                "three_tier": false,
+                "policy": {
+                    "require_hardware_rot": true,
+                    "require_attestation": true,
+                    "min_os": "ios>=18.0.0",
+                },
+                "local": {
+                    "os": "linux:6.12.4",
+                    "rot": "software",
+                    "attestation": "self-reported",
+                    "host_tpm": true,
+                },
+                "peers": [],
+                "rejections": [
+                    { "peer": "CAFEBABE", "violation": "missing posture", "at": 100 }
+                ],
+            },
+        });
+        let lines = agent_findings(&status);
+        assert!(
+            lines.iter().any(|(st, line)| *st == Status::Info
+                && line.contains("quic-ca bootstrap")
+                && line.contains("cnsa2-strict")
+                && line.contains("ios>=18.0.0")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|(st, line)| *st == Status::Info
+                && line.contains("host TPM 2.0 detected")
+                && line.contains("software")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|(st, line)| *st == Status::Warn
+                && line.contains("1 peer handshake(s) rejected by SPV policy")),
+            "{lines:?}"
+        );
+
+        let three_tier_status = serde_json::json!({
+            "node": { "initialised": true },
+            "coordinator": { "connected": true },
+            "cache": { "state": "loaded" },
+            "spv": {
+                "cert_mode": "owner-ca",
+                "three_tier": true,
+                "policy": {
+                    "require_hardware_rot": true,
+                    "require_attestation": false,
+                    "min_os": "",
+                },
+                "local": {
+                    "os": "linux:6.12.4",
+                    "rot": "tpm2",
+                    "attestation": "hardware-attested",
+                    "host_tpm": true,
+                },
+                "peers": [],
+                "rejections": [],
+            },
+        });
+        let ok_lines = agent_findings(&three_tier_status);
+        assert!(
+            ok_lines.iter().any(|(st, line)| *st == Status::Ok
+                && line.contains("3-tier owner-ca active")
+                && line.contains("hardware-rot")),
+            "{ok_lines:?}"
+        );
+        assert!(
+            !ok_lines.iter().any(|(_, line)| line.contains("rejected by SPV")),
+            "{ok_lines:?}"
         );
     }
 }

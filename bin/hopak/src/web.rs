@@ -12,12 +12,14 @@ use anyhow::{Context, bail};
 use hopak_pki::{OFFICIAL_ROOT_CAS, cert_sha256_hex};
 use hopak_proto::{AddressPlan, Mesh4, MeshId, NodeId};
 use hopak_web::acme::{AcmeChallengeRegistry, AcmeConfig, order_acme_certificate};
-use hopak_web::api::{AppState, build_router_with_acme};
+use hopak_web::api::{AppState, build_router_with_acme_and_posture};
 use hopak_web::perms::PermissionSet;
 use hopak_web::pki::{DEFAULT_CRL_VALIDITY_SECS, unix_now};
 use hopak_web::session::{LoginRateLimiter, SessionManager, VaultUnlockRateLimiter};
 use hopak_web::store::WebStore;
-use hopak_web::tls::{build_tls_acceptor_live_with_acme, run_maintenance_loop, serve_https_listeners};
+use hopak_web::tls::{
+    build_tls_acceptor_live_full, new_extra_crls_handle, run_maintenance_loop, serve_https_listeners,
+};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
@@ -131,13 +133,24 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
         .ensure_crl(&ca)
         .context("initializing Hub Admin CA RFC 5280 CRL")?;
     let live_crl = Arc::new(RwLock::new(Some(initial_crl.crl_der)));
+    let extra_crls = new_extra_crls_handle();
+    let initial_policy = store
+        .load_posture_policy()
+        .context("loading persisted SPV posture policy")?;
+    let posture_policy = Arc::new(RwLock::new(initial_policy));
     let acme_challenges = AcmeChallengeRegistry::new();
     if let Ok(Some(cached_acme)) = store.load_acme_cert() {
         let _installed = acme_challenges.install_acme_bundle_default(&cached_acme);
     }
-    let (acceptor, live_cert) =
-        build_tls_acceptor_live_with_acme(&ca, &server, Arc::clone(&live_crl), acme_challenges.clone())
-            .context("building HTTPS/mTLS TLS acceptor")?;
+    let (acceptor, live_cert) = build_tls_acceptor_live_full(
+        &ca,
+        &server,
+        Arc::clone(&live_crl),
+        extra_crls,
+        acme_challenges.clone(),
+        Arc::clone(&posture_policy),
+    )
+    .context("building HTTPS/mTLS TLS acceptor")?;
 
     let default_hub_url = match &args.hub_url {
         Some(url) => url.clone(),
@@ -162,7 +175,7 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
         default_hub_url: default_hub_url.clone(),
         live_crl: Arc::clone(&live_crl),
     });
-    let router = build_router_with_acme(state, acme_challenges.clone());
+    let router = build_router_with_acme_and_posture(state, acme_challenges.clone(), posture_policy);
 
     let (listeners, bound_addrs) = bind_web_listeners(args, agent_doc.as_ref()).await?;
     let bound_list: Vec<String> = bound_addrs.iter().map(|addr| format!("https://{addr}")).collect();
@@ -177,24 +190,7 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
     // WEB-05: background task reloads revocations from web.db every 60s, re-signs the CRL every
     // 24h, and auto-renews the server TLS certificate 30 days before expiry without restarts.
     let (maint_stop_tx, maint_stop_rx) = tokio::sync::watch::channel(false);
-    let acme_handle = if args.acme_domains.is_empty() {
-        None
-    } else {
-        let store_acme = Arc::clone(&store);
-        let acme_cfg = AcmeConfig {
-            directory_url: args.acme_directory.clone(),
-            domains: args.acme_domains.clone(),
-            contact_email: args.acme_email.clone(),
-            extra_roots_der: Vec::new(),
-        };
-        let acme_stop = maint_stop_rx.clone();
-        Some(tokio::spawn(run_acme_supervisor(
-            store_acme,
-            acme_cfg,
-            acme_challenges,
-            acme_stop,
-        )))
-    };
+    let acme_handle = spawn_acme_supervisor(args, &store, acme_challenges, &maint_stop_rx);
     let maint_handle = tokio::spawn(run_maintenance_loop(
         store,
         ca,
@@ -214,6 +210,29 @@ async fn serve(paths: &Paths, args: &WebServeArgs, out: &mut impl Write) -> anyh
     }
     serve_res?;
     Ok(())
+}
+
+fn spawn_acme_supervisor(
+    args: &WebServeArgs,
+    store: &Arc<WebStore>,
+    acme_challenges: AcmeChallengeRegistry,
+    maint_stop_rx: &tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if args.acme_domains.is_empty() {
+        return None;
+    }
+    let acme_cfg = AcmeConfig {
+        directory_url: args.acme_directory.clone(),
+        domains: args.acme_domains.clone(),
+        contact_email: args.acme_email.clone(),
+        extra_roots_der: Vec::new(),
+    };
+    Some(tokio::spawn(run_acme_supervisor(
+        Arc::clone(store),
+        acme_cfg,
+        acme_challenges,
+        maint_stop_rx.clone(),
+    )))
 }
 
 async fn run_acme_supervisor(

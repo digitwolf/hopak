@@ -60,7 +60,8 @@ pub use csr::{MAX_CSR_DER_BYTES, SignedCsr, SubjectAltName, VerifiedCsr, build_c
 pub use der::{
     MAX_CERT_SERIAL_LEN, decode_pem_blocks, decode_pem_cert_chain_or_der, decode_pem_or_der, encode_pem,
     encode_validity_window, encode_x509_time, extract_basic_constraints, extract_cert_san_uris,
-    extract_cert_serial, extract_cert_spki, extract_cert_validity, read_der_tlv, verify_cert_validity_window,
+    extract_cert_serial, extract_cert_spki, extract_cert_validity, has_critical_name_constraints,
+    read_der_tlv, verify_cert_validity_window,
 };
 pub use error::{CertValidityError, ChainVerifyError, PkiError};
 pub use hopak_proto::{

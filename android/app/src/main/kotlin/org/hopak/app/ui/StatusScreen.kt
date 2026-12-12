@@ -331,6 +331,75 @@ private fun LiveConnectionCard(state: AppUiState, profile: SpokeProfile, isTable
             }
             KeyValueRow("Protocol", protoValue, secondary = protoSecondary)
 
+            val carrierLabel = when (eng.peerCarrier?.lowercase()) {
+                "tcp" -> "TCP/443 Stealth Fallback"
+                "udp" -> "UDP Direct"
+                else -> if (eng.backend == "wireguard") "UDP Direct" else "UDP (Auto TCP/443 Fallback)"
+            }
+            KeyValueRow("Transport carrier", carrierLabel)
+
+            if (eng.peerRot != null || eng.peerOs != null || eng.peerAttestation != null || eng.peerEpoch != null) {
+                val rotText = eng.peerRot?.uppercase() ?: "unknown"
+                val osText = eng.peerOs ?: "unknown OS"
+                val detailParts = buildList {
+                    eng.peerAttestation?.let { add(it) }
+                    eng.peerEpoch?.let { add("epoch $it") }
+                    if (eng.spvRequireHardwareRot) add("Hardware RoT required")
+                }
+                KeyValueRow(
+                    label = "Gateway SPV posture",
+                    value = "$rotText · $osText",
+                    secondary = detailParts.takeIf { it.isNotEmpty() }?.joinToString(" · "),
+                )
+            } else if (eng.spvRequireHardwareRot) {
+                KeyValueRow(
+                    label = "SPV posture policy",
+                    value = "Hardware RoT required",
+                )
+            }
+
+            eng.lastPostureRejection?.let { rej ->
+                val reported = listOfNotNull(
+                    rej.peerRot?.let { "RoT: $it" },
+                    rej.peerOs?.let { "OS: $it" },
+                ).joinToString(" · ")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.errorContainer)
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp).padding(top = 2.dp),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Gateway rejected by Security Posture Policy (SPV)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Text(
+                            text = buildString {
+                                append(rej.violation)
+                                if (reported.isNotEmpty()) {
+                                    append(" ($reported).")
+                                }
+                                append(" Adjust \"Require Hardware RoT\" in Settings or enroll the hub with a hardware-backed certificate.")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                }
+            }
+
             live.connectedSinceEpochMs?.let { sinceMs ->
                 val uptimeSecs = (System.currentTimeMillis() - sinceMs) / 1000L
                 KeyValueRow("Session uptime", Formatters.durationShort(uptimeSecs), mono = true)
@@ -344,6 +413,7 @@ private fun LiveConnectionCard(state: AppUiState, profile: SpokeProfile, isTable
             KeyValueRow("Latest handshake", handshakeText)
 
             val stalledNoHandshake = eng.handshakeAgeSeconds == null &&
+                eng.lastPostureRejection == null &&
                 !live.hadSessionThisConnection &&
                 live.connectedSinceEpochMs != null &&
                 (System.currentTimeMillis() - live.connectedSinceEpochMs) > 15_000L
@@ -396,6 +466,14 @@ private fun LiveConnectionCard(state: AppUiState, profile: SpokeProfile, isTable
             mono = true,
             secondary = resolvedNote,
         )
+        profile.lanEndpoint?.let { lanEp ->
+            KeyValueRow(
+                label = "Home Wi-Fi LAN endpoint",
+                value = lanEp,
+                mono = true,
+                secondary = "Preferred automatically on Wi-Fi with WAN fallback",
+            )
+        }
         KeyValueRow(
             label = if (profile.addressesWithoutPrefix.size == 1) "This $deviceNoun" else "This ${deviceNoun}'s addresses",
             value = profile.addressesWithoutPrefix.joinToString("\n"),

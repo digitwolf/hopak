@@ -890,12 +890,19 @@
       : (status.version || "-");
     const rolesList = toRoleList(node.roles);
 
+    const spvObj = status.spv || null;
+    const localPosture = (spvObj && spvObj.local) || tunObj.local_posture || status.local_posture || null;
+    const localPostureLine = localPosture
+      ? `${localPosture.rot || "software"} · ${localPosture.os || "-"} · ${localPosture.attestation || "self-reported"}`
+      : null;
+
     $("overview-hub-details").innerHTML = [
       ["Node Name", node.name || "-"],
       ["Mesh IPv4", node.app4 || "-"],
       ["Mesh DNS Name", fqdn],
       ["Mesh IPv6", node.app6 || "-"],
       ["Data Plane", tunBackend],
+      ...(localPostureLine ? [["Local Key Posture", localPostureLine]] : []),
       ["Roles", rolesList.length ? rolesList.join(", ") : "-"],
       ["Coordinator", coord.connected ? "Connected" : (node.initialised === false ? "Waiting for mesh init" : (coord.state || "Disconnected"))],
       ["Software", swLine],
@@ -903,6 +910,8 @@
     ]
       .map(([k, v]) => `<div class="kv-row"><span class="muted">${esc(k)}</span><span class="mono">${esc(v)}</span></div>`)
       .join("");
+
+    renderOverviewSpvCard(status, spvObj, localPosture);
 
     if (doctor) {
       $("overview-doctor-summary").innerHTML = `
@@ -2570,30 +2579,173 @@
       : `<p class="muted">No admin audit entries yet.</p>`;
   }
 
+  function spvRemediationHint(violation) {
+    const text = String(violation || "").toLowerCase();
+    if (text.includes("missing") && text.includes("posture")) {
+      return "Re-enroll this peer with a 3-tier Owner-CA certificate carrying SPV claims, or switch policy to Permissive BYOD.";
+    }
+    if (text.includes("hardware") || text.includes("software") || text.includes("rot")) {
+      return "Enroll a hardware-backed key (TPM 2.0, Secure Enclave, StrongBox, or HSM) or relax Require Hardware RoT.";
+    }
+    if (text.includes("attest")) {
+      return "Re-enroll with cryptographic hardware key attestation, or switch from CNSA 2.0 Strict to Hardware RoT.";
+    }
+    if (text.includes("os") || text.includes("version")) {
+      return "Update the peer operating system to meet the hub minimum OS version and renew its certificate.";
+    }
+    if (text.includes("epoch")) {
+      return "Install the freshly rotated certificate (permission/posture epoch advanced).";
+    }
+    if (text.includes("role") || text.includes("tag")) {
+      return "Re-issue the peer certificate with the required Hopak role/tag claims.";
+    }
+    return "Verify the peer certificate posture and SPV policy settings.";
+  }
+
+  function renderOverviewSpvCard(status, spvObj, localPosture) {
+    const card = $("overview-spv-card");
+    if (!card) return;
+    const rejections = Array.isArray(spvObj && spvObj.rejections)
+      ? spvObj.rejections
+      : Array.isArray(status.posture_rejections)
+        ? status.posture_rejections
+        : [];
+    if (!localPosture && !rejections.length) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+    const pill = $("overview-spv-pill");
+    if (pill) {
+      pill.className = `pill ${rejections.length ? "danger" : "ok"}`;
+      pill.textContent = rejections.length
+        ? `${rejections.length} peer(s) blocked by SPV`
+        : "No SPV rejections";
+    }
+    const localRows = [];
+    if (localPosture) {
+      localRows.push(["Local Root of Trust", localPosture.rot || "software"]);
+      localRows.push(["Local OS", localPosture.os || "-"]);
+      localRows.push(["Attestation", localPosture.attestation || "self-reported"]);
+      if (typeof localPosture.host_tpm === "boolean") {
+        localRows.push(["Host TPM Hardware", localPosture.host_tpm ? "Detected" : "Not detected"]);
+      }
+    }
+    $("overview-spv-local").innerHTML = localRows
+      .map(([k, v]) => `<div class="kv-row"><span class="muted">${esc(k)}</span><span class="mono">${esc(v)}</span></div>`)
+      .join("");
+    if (!rejections.length) {
+      $("overview-spv-rejections").innerHTML = `<p class="muted">No peers have been rejected by Security Posture Verification.</p>`;
+    } else {
+      $("overview-spv-rejections").innerHTML = `
+        <table>
+          <thead><tr><th scope="col">Peer</th><th scope="col">Posture</th><th scope="col">Rejection Reason</th><th scope="col">Remediation</th><th scope="col">When</th></tr></thead>
+          <tbody>
+            ${rejections.map((r) => {
+              const peerId = r.peer || r.peer_key || "-";
+              const rot = r.rot || r.peer_rot || "none";
+              const os = r.os || r.peer_os || "-";
+              const reason = r.violation || r.reason || "SPV policy mismatch";
+              const when = r.at || r.at_unix || 0;
+              return `
+                <tr>
+                  <td class="mono">${esc(String(peerId).slice(0, 18))}</td>
+                  <td><span class="chip">${esc(rot)}</span> <span class="chip">${esc(os)}</span></td>
+                  <td><span class="pill danger">${esc(reason)}</span></td>
+                  <td class="muted">${esc(spvRemediationHint(reason))}</td>
+                  <td class="mono">${when ? esc(fmtTime(when)) : "-"}</td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+  }
+
+  function renderSpvPolicyCard(policy) {
+    const badge = $("spv-policy-badge");
+    const summary = $("spv-policy-summary");
+    const presetsWrap = $("spv-policy-presets");
+    if (!badge || !summary || !presetsWrap) return;
+    if (!policy) {
+      badge.className = "pill neutral";
+      badge.textContent = "Unavailable";
+      summary.textContent = "Posture policy endpoint unavailable.";
+      return;
+    }
+    const labels = {
+      permissive: { label: "Permissive BYOD", cls: "ok", desc: "Accepts software and hardware-backed mTLS admin certificates." },
+      "hardware-rot": { label: "Hardware RoT", cls: "warn", desc: "Requires hardware-backed keys (TPM 2.0, Secure Enclave, StrongBox, or HSM)." },
+      "cnsa2-strict": { label: "CNSA 2.0 Strict", cls: "danger", desc: "Requires hardware Root of Trust plus cryptographic hardware attestation." },
+      custom: { label: "Custom Policy", cls: "warn", desc: "Custom SPV constraints active." },
+    };
+    const meta = labels[policy.preset] || labels.custom;
+    badge.className = `pill ${meta.cls}`;
+    badge.textContent = meta.label;
+    const extras = [];
+    if (Array.isArray(policy.allowed_rots) && policy.allowed_rots.length) {
+      extras.push(`RoTs: ${policy.allowed_rots.join(", ")}`);
+    }
+    if (policy.min_os_specs) {
+      extras.push(`Min OS: ${policy.min_os_specs}`);
+    }
+    summary.textContent = extras.length ? `${meta.desc} (${extras.join(" · ")})` : meta.desc;
+    for (const btn of presetsWrap.querySelectorAll("[data-spv-preset]")) {
+      const isActive = btn.dataset.spvPreset === policy.preset;
+      btn.classList.toggle("primary", isActive);
+      btn.classList.toggle("ghost", !isActive);
+      btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+    }
+  }
+
   async function renderAccess() {
-    const [certs, users] = await Promise.all([
+    const [certs, users, crl, posturePolicy] = await Promise.all([
       api("/api/v1/admin/certs"),
       api("/api/v1/admin/users"),
+      api("/api/v1/admin/crl").catch(() => null),
+      api("/api/v1/admin/posture-policy").catch(() => null),
     ]);
+    renderSpvPolicyCard(posturePolicy);
+    const crlBadge = $("certs-crl-badge");
+    if (crlBadge) {
+      if (crl) {
+        crlBadge.className = `pill ${crl.entries_count > 0 ? "warn" : "ok"}`;
+        crlBadge.textContent = `CRL #${crl.crl_number} · ${crl.entries_count} revoked/superseded`;
+      } else {
+        crlBadge.className = "pill neutral";
+        crlBadge.textContent = "CRL unavailable";
+      }
+    }
     if (!certs.length) {
       $("certs-table").innerHTML = `<p class="muted">No mobile admin certificates issued yet. Issue one above to manage this hub from the Hopak app on your phone.</p>`;
     } else {
       $("certs-table").innerHTML = `
         <table>
-          <thead><tr><th scope="col">Device</th><th scope="col">VPN Device</th><th scope="col">Permissions</th><th scope="col">Expires</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+          <thead><tr><th scope="col">Device</th><th scope="col">VPN Device</th><th scope="col">Permissions</th><th scope="col">Epoch &amp; Posture</th><th scope="col">Expires</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
           <tbody>
-            ${certs.map((c) => `
+            ${certs.map((c) => {
+              const epoch = c.cert_epoch || 1;
+              const postureBadges = [
+                `<span class="chip">epoch ${esc(epoch)}</span>`,
+                c.rot_kind ? `<span class="chip">${esc(c.rot_kind)}</span>` : "",
+                c.os_posture ? `<span class="chip">${esc(c.os_posture)}</span>` : "",
+                c.spv_level ? `<span class="chip">${esc(c.spv_level)}</span>` : "",
+              ].filter(Boolean).join(" ");
+              return `
               <tr>
                 <td><strong>${esc(c.name)}</strong><div class="muted mono">${esc(c.cert_id)}</div></td>
                 <td class="mono">${esc(c.spoke_name || "-")}</td>
                 <td>${(c.permissions || []).map((p) => `<span class="chip">${esc(p)}</span>`).join("")}</td>
+                <td>${postureBadges}</td>
                 <td class="mono">${esc(fmtTime(c.not_after))}</td>
                 <td><span class="pill ${c.revoked_at ? "danger" : "ok"}">${c.revoked_at ? "Revoked" : "Active"}</span></td>
                 <td class="actions-cell">
-                  ${!c.revoked_at ? `<button type="button" class="btn ghost xs" data-cert-edit-perms="${esc(c.cert_id)}" data-cert-name="${esc(c.name)}" data-cert-perms="${esc((c.permissions || []).join(","))}">Edit Perms</button> <button type="button" class="btn danger xs" data-cert-revoke="${esc(c.cert_id)}">Revoke</button>` : `<span class="muted">${esc(fmtTime(c.revoked_at))}</span>`}
+                  ${!c.revoked_at ? `<button type="button" class="btn ghost xs" data-cert-edit-perms="${esc(c.cert_id)}" data-cert-name="${esc(c.name)}" data-cert-perms="${esc((c.permissions || []).join(","))}">Edit Perms</button> <button type="button" class="btn ghost xs" data-cert-rotate="${esc(c.cert_id)}">Rotate</button> <button type="button" class="btn danger xs" data-cert-revoke="${esc(c.cert_id)}">Revoke</button>` : `<span class="muted">${esc(fmtTime(c.revoked_at))}</span>`}
                 </td>
               </tr>
-            `).join("")}
+              `;
+            }).join("")}
           </tbody>
         </table>
       `;
@@ -3679,7 +3831,63 @@
     }
   });
 
+  if ($("spv-policy-presets")) {
+    $("spv-policy-presets").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-spv-preset]");
+      if (!btn) return;
+      const preset = btn.dataset.spvPreset;
+      try {
+        const updated = await api("/api/v1/admin/posture-policy", {
+          method: "PATCH",
+          body: { preset },
+        });
+        renderSpvPolicyCard(updated);
+        toast(`SPV posture policy updated to ${updated.preset}.`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  }
+
+  if ($("certs-crl-refresh")) {
+    $("certs-crl-refresh").addEventListener("click", async () => {
+      try {
+        const crl = await api("/api/v1/admin/crl/refresh", { method: "POST" });
+        toast(`Re-signed CRL #${crl.crl_number} (${crl.entries_count} entries).`);
+        await renderAccess();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  }
+
   $("certs-table").addEventListener("click", async (e) => {
+    const rot = e.target.closest("[data-cert-rotate]");
+    if (rot) {
+      const certId = rot.dataset.certRotate;
+      if (!confirm(`Rotate certificate "${certId}"? The old certificate will be revoked immediately.`)) return;
+      try {
+        const res = await api(`/api/v1/admin/certs/${encodeURIComponent(certId)}/rotate`, {
+          method: "POST",
+          body: {},
+        });
+        toast(`Rotated certificate to ${res.record.cert_id}.`);
+        showSecretModal({
+          title: `Rotated Mobile Admin Bundle: ${res.record.name}`,
+          note: "The previous certificate was revoked immediately on the hub CRL.",
+          stepsHtml: "Import this replacement bundle into the Hopak app on your phone.",
+          qrSvg: res.qr_svg,
+          textLabel: "Show Rotated Bundle (hpkadm1)",
+          text: res.ios_bundle,
+          downloadName: `${res.record.name}-rotated.hopak-admin`,
+          expandText: false,
+        });
+        await renderAccess();
+      } catch (err) {
+        toast(err.message, true);
+      }
+      return;
+    }
     const edit = e.target.closest("[data-cert-edit-perms]");
     if (edit) {
       const certId = edit.dataset.certEditPerms;

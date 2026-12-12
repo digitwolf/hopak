@@ -17,7 +17,7 @@ struct SpokeSummary: Decodable, Sendable {
         var text: String { "\(address)/\(prefix)" }
     }
 
-    struct Endpoint: Decodable, Sendable {
+    struct Endpoint: Decodable, Sendable, Equatable {
         /// A name or an IP; an IPv6 host comes without brackets.
         let host: String
         let port: UInt16
