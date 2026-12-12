@@ -47,10 +47,9 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
-    entitlements:
-      path: Tunnel/HopakTunnel.entitlements
     settings:
       base:
+        CODE_SIGN_ENTITLEMENTS: Tunnel/HopakTunnel.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: org.hopak.app.HopakTunnel
         PRODUCT_MODULE_NAME: HopakTunnel
         TARGETED_DEVICE_FAMILY: "1"
@@ -89,10 +88,9 @@ targets:
         # Export compliance (`ITSAppUsesNonExemptEncryption`) is intentionally omitted here:
         # Hopak is an open-source PQC/WireGuard VPN, so export compliance is answered directly
         # in App Store Connect.
-    entitlements:
-      path: App/Hopak.entitlements
     settings:
       base:
+        CODE_SIGN_ENTITLEMENTS: App/Hopak.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: org.hopak.app
         PRODUCT_MODULE_NAME: Hopak
         TARGETED_DEVICE_FAMILY: "1"
