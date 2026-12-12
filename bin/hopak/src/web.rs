@@ -391,15 +391,46 @@ async fn cert_cmd(paths: &Paths, cmd: WebCertCommand, out: &mut impl Write) -> a
         WebCertCommand::Perms(WebCertPermsArgs { web_dir, id, perms }) => {
             let store = WebStore::open_dir(&web_dir)?;
             let permissions = PermissionSet::parse_spec(&perms)?;
-            let rec = store.update_client_cert_permissions(&id, permissions)?;
-            store.record_audit("cli", "cli", "cert.perms", &rec.cert_id, "ok", &perms);
-            writeln!(
-                out,
-                "updated permissions for {} ({}): {}",
-                rec.name,
-                rec.cert_id,
-                rec.permissions.to_csv()
-            )?;
+            if let Some((ca, _)) = store.load_pki()? {
+                let rotated =
+                    store.rotate_client_cert_on_permission_change(&ca, &id, permissions, unix_now())?;
+                let rec = rotated.record;
+                store.record_audit(
+                    "cli",
+                    "cli",
+                    "cert.perms",
+                    &rec.cert_id,
+                    "ok",
+                    &format!(
+                        "perms={} epoch={} crl={}",
+                        rec.permissions.to_csv(),
+                        rotated.new_epoch,
+                        rotated.crl.crl_number
+                    ),
+                );
+                writeln!(
+                    out,
+                    "rotated certificate {} ({}) to epoch {} (CRL #{} revoked old serial): {}",
+                    rec.name,
+                    rec.cert_id,
+                    rotated.new_epoch,
+                    rotated.crl.crl_number,
+                    rec.permissions.to_csv()
+                )?;
+                if let Some(pem) = rotated.reissued_cert_pem {
+                    writeln!(out, "{pem}")?;
+                }
+            } else {
+                let rec = store.update_client_cert_permissions(&id, permissions)?;
+                store.record_audit("cli", "cli", "cert.perms", &rec.cert_id, "ok", &perms);
+                writeln!(
+                    out,
+                    "updated permissions for {} ({}): {}",
+                    rec.name,
+                    rec.cert_id,
+                    rec.permissions.to_csv()
+                )?;
+            }
         }
         WebCertCommand::Revoke(WebCertRevokeArgs { web_dir, id }) => {
             let store = WebStore::open_dir(&web_dir)?;

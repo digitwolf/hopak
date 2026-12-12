@@ -174,6 +174,7 @@ async fn crypto_01_mldsa_identity_is_decoupled_from_x25519_wg_secret() {
             root_ca_cert_der: root,
             participant_cert_der: leaf,
         }),
+        require_three_tier: false,
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         ..QuinnSettings::default()
     };
@@ -399,6 +400,7 @@ async fn spawn_owner_ca_backend(
             root_ca_cert_der: root.to_vec(),
             participant_cert_der: leaf,
         }),
+        require_three_tier: false,
         owner_ca_crls: crls,
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         ..QuinnSettings::default()

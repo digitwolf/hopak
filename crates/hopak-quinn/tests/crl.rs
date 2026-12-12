@@ -189,6 +189,7 @@ async fn open_owner_ca_node(
             root_ca_cert_der: root.to_vec(),
             participant_cert_der: cert.as_ref().to_vec(),
         }),
+        require_three_tier: false,
         owner_ca_crls: crls,
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         ..QuinnSettings::default()

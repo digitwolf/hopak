@@ -647,6 +647,7 @@ fn record_json(record: &hopak_proto::NodeRecord, now: WallTime) -> Value {
 }
 
 fn tunnel_json(view: &View<'_>) -> Value {
+    let local_posture = hopak_keystore::detect_local_security_posture(1);
     json!({
         "backend": view.tunnel.backend.as_str(),
         "gw_backend": view.tunnel.gw_backend.as_str(),
@@ -663,6 +664,14 @@ fn tunnel_json(view: &View<'_>) -> Value {
         "owner_ca_configured": view.tunnel.owner_ca_configured(),
         "ca_trust": view.tunnel.ca_trust.mode_name(),
         "custom_roots_enabled": view.tunnel.ca_trust.uses_custom_roots(),
+        "spv_require_hardware_rot": view.tunnel.posture_policy.require_hardware_rot,
+        "spv_require_attestation": view.tunnel.posture_policy.require_hardware_attestation,
+        "spv_min_os": hopak_proto::format_min_os_specs(&view.tunnel.posture_policy.min_os_versions),
+        "local_posture": {
+            "os": local_posture.os.to_claim_value(),
+            "rot": local_posture.rot.as_str(),
+            "attestation": local_posture.attestation.as_str(),
+        },
         "tcp_fallback": view.tunnel.tcp_fallback.as_str(),
         "tcp_fallback_port": view.tunnel.tcp_fallback_port,
         "tcp_fallback_sni": view.tunnel.tcp_fallback_sni,

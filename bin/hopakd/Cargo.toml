@@ -43,6 +43,7 @@ tracing-subscriber.workspace = true
 hopak-core.workspace = true
 hopak-host.workspace = true
 hopak-kernel = { workspace = true, optional = true }
+hopak-keystore.workspace = true
 hopak-pki.workspace = true
 hopak-proto.workspace = true
 hopak-quinn = { workspace = true, optional = true }

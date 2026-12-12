@@ -12,19 +12,24 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use hopak_core::{BackendCaps, DeviceId, DeviceSpec, IpNet, PeerOp, PeerStats, WgBackend, WgError};
-use hopak_proto::WgPublicKey;
+use hopak_pki::LeafClaims;
+use hopak_proto::{PosturePolicy, WgPublicKey};
 use quinn::{Endpoint, VarInt};
-use rustls_pki_types::UnixTime;
+use rustls::crypto::CryptoProvider;
+use rustls::sign::CertifiedKey;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::backend::config::{build_endpoint_config, build_quic_configs};
+use crate::backend::config::{
+    BuiltQuicConfigs, LiveLeafKeyHandle, build_endpoint_config, build_quic_configs,
+};
 use crate::backend::dataplane::{
     PeerRuntime, SharedPipeline, ensure_connecting, peer_cert_chain_of, rearm_keepalive, spawn_accept_loop,
     spawn_egress_loop,
 };
-use crate::certs::build_node_cert_with_seed;
+use crate::certs::{build_node_cert_with_seed, resolve_owner_ca_trust_store, verify_local_owner_ca_chain};
 use crate::defense::{DefenseTelemetry, FastDropCache};
 use crate::error::QuinnError;
 use crate::mux::{
@@ -38,7 +43,7 @@ use crate::settings::{
 use crate::tun::{
     EgressSource, PacketSink, PacketTap, TunEndpoint, TunOpener, memory_pair, open_fd_endpoint,
 };
-use crate::verify::{AuthorizedPeers, HopakVerifier};
+use crate::verify::{AuthorizedPeers, HopakVerifier, PostureRejection};
 
 /// Minimum device MTU accepted by `QuinnBackend` (`DESIGN.md` section 5.6).
 const MIN_MTU: u16 = 1280;
@@ -64,8 +69,12 @@ struct ActiveDevice {
     local_udp_addr: SocketAddr,
     local_tcp_addr: Option<SocketAddr>,
     spki_commit: QuicSpkiCommit,
+    local_pkcs8: PrivatePkcs8KeyDer<'static>,
+    live_leaf_key: LiveLeafKeyHandle,
+    provider: Arc<CryptoProvider>,
     crls: Arc<RwLock<Vec<Vec<u8>>>>,
     authorized: Arc<RwLock<AuthorizedPeers>>,
+    posture_policy: Arc<RwLock<PosturePolicy>>,
     verifier: Arc<HopakVerifier>,
     pipeline: SharedPipeline,
     tcp_rx: Arc<TcpRxQueue>,
@@ -185,11 +194,34 @@ impl ActiveDevice {
                         "closing active QUIC session after CRL or SPKI pin update"
                     );
                     peer.close_session(reason);
+                    self.verifier.clear_peer_posture(&peer_key);
                     evicted_any = true;
                 }
             }
         }
         if evicted_any {
+            self.pipeline.bump_route_gen();
+        }
+    }
+
+    /// Proactively closes every active QUIC session (used after rotating our own local leaf
+    /// certificate so all peers immediately re-handshake and verify our updated certificate).
+    fn close_all_sessions(&self, reason: &'static [u8]) {
+        let mut closed_any = false;
+        {
+            let mut peers = self
+                .pipeline
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for peer in peers.values_mut() {
+                if peer.connection.is_some() || peer.connecting {
+                    peer.close_session(reason);
+                    closed_any = true;
+                }
+            }
+        }
+        if closed_any {
             self.pipeline.bump_route_gen();
         }
     }
@@ -418,6 +450,127 @@ impl QuinnBackend {
         }
     }
 
+    /// Hot-updates this participant's Security Posture Verification (SPV) and certificate-`AuthZ`
+    /// preferences (`PosturePolicy`), immediately evicting any connected peer whose verified
+    /// certificate no longer meets the new posture requirements (e.g. enabling
+    /// `require_hardware_rot` or raising a minimum OS version).
+    pub fn update_posture_policy(&mut self, policy: PosturePolicy) {
+        self.settings.posture_policy = policy.clone();
+        if let Some(active) = &self.active {
+            {
+                let mut guard = active
+                    .posture_policy
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = policy;
+            }
+            active.evict_invalidated_peers(b"posture policy updated");
+        }
+    }
+
+    /// Hot-rotates this node's local Tier-2 operational leaf certificate chain (`[leaf, issuing_ca, ...]`)
+    /// after a permission, role, posture, or periodic rotation without tearing down the TUN device
+    /// or UDP socket.
+    ///
+    /// Optionally applies `updated_crls` atomically before evicting stale sessions so every peer
+    /// immediately reconnects and verifies the rotated certificate's updated claims and epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuinnError::Certificate`] or [`QuinnError::Tls`] if the new chain is empty,
+    /// fails `OwnerCa` chain/CRL verification, or does not match the node's active private key.
+    pub fn rotate_local_certificate(
+        &mut self,
+        new_chain_der: Vec<Vec<u8>>,
+        updated_crls: Option<Vec<Vec<u8>>>,
+    ) -> Result<(), QuinnError> {
+        let Some((leaf_raw, inter_raws)) = new_chain_der.split_first() else {
+            return Err(QuinnError::Certificate {
+                what: "rotated certificate chain must contain at least a leaf certificate",
+            });
+        };
+        let leaf_der = CertificateDer::from(leaf_raw.clone());
+        let intermediates: Vec<CertificateDer<'static>> = inter_raws
+            .iter()
+            .map(|c| CertificateDer::from(c.clone()))
+            .collect();
+        let effective_crls = updated_crls.as_deref().unwrap_or(&self.settings.owner_ca_crls);
+
+        if self.settings.cert_mode == CertMode::OwnerCa {
+            let store = resolve_owner_ca_trust_store(&self.settings)?;
+            let local_mesh = self
+                .active
+                .as_ref()
+                .and_then(|dev| self.settings.mesh_id.map(|mid| (dev.pipeline.local_key, mid)));
+            verify_local_owner_ca_chain(
+                &store,
+                &leaf_der,
+                &intermediates,
+                effective_crls,
+                local_mesh,
+                UnixTime::now(),
+            )?;
+        }
+
+        let mut full_chain = Vec::with_capacity(1 + intermediates.len());
+        full_chain.push(leaf_der);
+        full_chain.extend(intermediates);
+
+        if let Some(active) = &self.active {
+            let new_ck = CertifiedKey::from_der(
+                full_chain,
+                PrivateKeyDer::Pkcs8(active.local_pkcs8.clone_key()),
+                &active.provider,
+            )
+            .map_err(|source| QuinnError::Tls {
+                source: Box::new(source),
+            })?;
+            *active
+                .live_leaf_key
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(new_ck);
+            if let Some(crls) = updated_crls.as_ref() {
+                active
+                    .crls
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone_from(crls);
+            }
+            active.close_all_sessions(b"local certificate rotated");
+        }
+
+        self.settings.participant_chain_der = new_chain_der;
+        if let Some(crls) = updated_crls {
+            self.settings.owner_ca_crls = crls;
+        }
+        Ok(())
+    }
+
+    /// Returns the verified [`LeafClaims`] (including reported OS version, Hardware `RoT`,
+    /// attestation level, roles, tags, and epoch) for `peer`, if authenticated.
+    pub fn peer_posture(&self, peer: &WgPublicKey) -> Option<LeafClaims> {
+        self.active
+            .as_ref()
+            .and_then(|dev| dev.verifier.peer_posture(peer))
+    }
+
+    /// Returns verified [`LeafClaims`] for all authenticated peers on this backend.
+    pub fn all_peer_postures(&self) -> BTreeMap<WgPublicKey, LeafClaims> {
+        self.active
+            .as_ref()
+            .map(|dev| dev.verifier.all_peer_postures())
+            .unwrap_or_default()
+    }
+
+    /// Returns bounded per-peer Security Posture Verification (SPV) rejection diagnostics recorded
+    /// during QUIC mTLS handshakes (at most [`crate::MAX_POSTURE_REJECTIONS`] entries, newest first).
+    pub fn posture_rejections(&self) -> Vec<PostureRejection> {
+        self.active
+            .as_ref()
+            .map(|dev| dev.verifier.posture_rejections())
+            .unwrap_or_default()
+    }
+
     /// Hitlessly binds a fresh UDP socket (port `0`) and swaps it into the live QUIC endpoint
     /// without dropping active sessions (for mobile network path changes, `DESIGN.md` section 6.8).
     /// Sends a keepalive datagram to every connected peer so the remote side roams to the new source
@@ -521,6 +674,23 @@ impl QuinnBackend {
         old.abort_and_await_tasks().await;
     }
 
+    fn build_local_bundle(
+        &mut self,
+        pub_key: WgPublicKey,
+    ) -> Result<crate::certs::NodeCertBundle, QuinnError> {
+        if self.identity_seed.is_none() {
+            match self.settings.cert_mode {
+                CertMode::SelfIssued => self.identity_seed = Some(QuicIdentitySeed::generate()?),
+                CertMode::OwnerCa => return Err(QuinnError::MissingIdentitySeed),
+            }
+        }
+        let seed = self
+            .identity_seed
+            .as_ref()
+            .ok_or(QuinnError::MissingIdentitySeed)?;
+        build_node_cert_with_seed(pub_key, seed, &self.settings)
+    }
+
     async fn configure_device(&mut self, spec: &DeviceSpec) -> Result<(), QuinnError> {
         if spec.device != self.device {
             return Err(QuinnError::WrongDevice {
@@ -545,27 +715,22 @@ impl QuinnBackend {
         }
 
         let preserved = self.take_preserved_peers().await;
-        if self.identity_seed.is_none() {
-            match self.settings.cert_mode {
-                CertMode::SelfIssued => {
-                    self.identity_seed = Some(QuicIdentitySeed::generate()?);
-                }
-                CertMode::OwnerCa => {
-                    return Err(QuinnError::MissingIdentitySeed);
-                }
-            }
-        }
-        let Some(identity_seed) = self.identity_seed.as_ref() else {
-            return Err(QuinnError::MissingIdentitySeed);
-        };
-        let bundle = build_node_cert_with_seed(pub_key, identity_seed, &self.settings)?;
+        let bundle = self.build_local_bundle(pub_key)?;
         let crls = Arc::new(RwLock::new(self.settings.owner_ca_crls.clone()));
         let authorized = self.init_authorized_peers();
-        let (client_cfg, server_cfg, verifier) = build_quic_configs(
+        let posture_policy = Arc::new(RwLock::new(self.settings.posture_policy.clone()));
+        let BuiltQuicConfigs {
+            client: client_cfg,
+            server: server_cfg,
+            verifier,
+            live_leaf_key,
+            provider,
+        } = build_quic_configs(
             &bundle,
             &self.settings,
             Arc::clone(&crls),
             Arc::clone(&authorized),
+            Arc::clone(&posture_policy),
             spec.mtu,
         )?;
 
@@ -611,8 +776,12 @@ impl QuinnBackend {
             local_udp_addr,
             local_tcp_addr,
             spki_commit: bundle.spki_commit,
+            local_pkcs8: bundle.pkcs8_der,
+            live_leaf_key,
+            provider,
             crls,
             authorized,
+            posture_policy,
             verifier,
             pipeline,
             tcp_rx,
@@ -1034,6 +1203,7 @@ fn apply_single_op(
         }
         PeerOp::Remove { key } => {
             pinned_spkis.remove(key);
+            active.verifier.clear_peer_state(key);
             active
                 .authorized
                 .write()

@@ -17,6 +17,7 @@ use hopak_admin::graph::MeshGraph;
 use hopak_admin::ops::AdminCatalog;
 use hopak_admin::snapshot::{AdminOverview, AdminSnapshot};
 use hopak_admin::types::AuthorityCustodyView;
+use hopak_pki::CertRole;
 use hopak_trust::Passphrase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,7 +33,8 @@ use crate::backend::{
 use crate::error::{BackendError, RateLimitKind, WebError};
 use crate::perms::{Permission, PermissionSet, Principal, VaultScope};
 use crate::pki::{
-    AdminCa, DEFAULT_CLIENT_CERT_DAYS, DEFAULT_CRL_VALIDITY_SECS, SignedWebCrl, parse_enroll_token, unix_now,
+    AdminCa, DEFAULT_CLIENT_CERT_DAYS, DEFAULT_CRL_VALIDITY_SECS, MAX_CLIENT_CERT_DAYS, MIN_CLIENT_CERT_DAYS,
+    SignedWebCrl, parse_enroll_token, unix_now,
 };
 use crate::session::{LoginRateLimiter, MAX_CONCURRENT_ARGON2, SessionManager, VaultUnlockRateLimiter};
 use crate::store::{AuditEntry, ClientCertRecord, DEFAULT_CERT_INVITE_TTL_SECS, WebStore, WebUserRecord};
@@ -500,19 +502,10 @@ pub(crate) async fn authenticate<B: AdminBackend>(
     headers: &HeaderMap,
     require_csrf: bool,
 ) -> ApiResult<Principal> {
-    if let Some(fp) = peer.and_then(|p| p.client_cert_fingerprint.clone()) {
-        let store = Arc::clone(&state.store);
-        let now = unix_now();
-        let rec = tokio::task::spawn_blocking(move || store.authenticate_client_cert(&fp, now))
-            .await
-            .map_err(|_err| ApiError::internal("certificate authentication task failed"))??;
-        return Ok(Principal::ClientCert {
-            cert_id: rec.cert_id,
-            name: rec.name,
-            spoke_name: rec.spoke_name,
-            fingerprint: rec.fingerprint,
-            permissions: rec.permissions,
-        });
+    if let Some(peer_info) = peer
+        && let Some(fp) = peer_info.client_cert_fingerprint.clone()
+    {
+        return authenticate_mtls_cert(state, peer_info, fp).await;
     }
 
     let Some(token) = extract_session_cookie(headers) else {
@@ -569,6 +562,78 @@ pub(crate) async fn authenticate<B: AdminBackend>(
         username: info.username,
         permissions: info.permissions,
         csrf_token: info.csrf_token,
+    })
+}
+
+/// Fail-closed mTLS client certificate authentication and certificate-bound `AuthZ` verification.
+async fn authenticate_mtls_cert<B: AdminBackend>(
+    state: &Arc<AppState<B>>,
+    peer_info: &PeerTlsInfo,
+    fingerprint: String,
+) -> ApiResult<Principal> {
+    // Enforce fail-closed certificate-bound AuthN/AuthZ (P1-2): reject missing claims,
+    // non-admin roles, missing/unparseable `urn:hopak:perms:`, superseded serials, and
+    // `admin_id` mismatches instead of ever falling back to SQLite `rec.permissions`.
+    let Some(claims) = peer_info.client_claims.as_ref() else {
+        return Err(WebError::Unauthorized {
+            reason: "client certificate is missing required Hopak claims",
+        }
+        .into());
+    };
+    if !claims.roles.contains(&CertRole::Admin) {
+        return Err(WebError::Unauthorized {
+            reason: "client certificate lacks required admin role",
+        }
+        .into());
+    }
+    if claims.perms.is_empty() {
+        return Err(WebError::Unauthorized {
+            reason: "client certificate is missing required permission claims",
+        }
+        .into());
+    }
+    let mut csv = String::new();
+    for (idx, perm) in claims.perms.iter().enumerate() {
+        if idx > 0 {
+            csv.push(',');
+        }
+        csv.push_str(perm);
+    }
+    let cert_perms = PermissionSet::parse_spec(&csv).map_err(|_err| WebError::Unauthorized {
+        reason: "client certificate carries invalid permission claims",
+    })?;
+    let presented_serial = claims.serial.clone();
+    let store = Arc::clone(&state.store);
+    let now = unix_now();
+    let rec = tokio::task::spawn_blocking(move || {
+        store.authenticate_client_cert_with_serial(&fingerprint, &presented_serial, now)
+    })
+    .await
+    .map_err(|_err| ApiError::internal("certificate authentication task failed"))??;
+    if claims.admin_id.as_deref() != Some(rec.cert_id.as_str()) {
+        return Err(WebError::Unauthorized {
+            reason: "client certificate admin ID does not match registered record",
+        }
+        .into());
+    }
+    let effective_perms =
+        PermissionSet::from_bits(rec.permissions.bits() & cert_perms.bits()).map_err(|_err| {
+            WebError::Unauthorized {
+                reason: "client certificate has invalid effective permission bitmask",
+            }
+        })?;
+    if effective_perms.is_empty() {
+        return Err(WebError::Unauthorized {
+            reason: "client certificate has no effective permissions",
+        }
+        .into());
+    }
+    Ok(Principal::ClientCert {
+        cert_id: rec.cert_id,
+        name: rec.name,
+        spoke_name: rec.spoke_name,
+        fingerprint: rec.fingerprint,
+        permissions: effective_perms,
     })
 }
 
@@ -1930,13 +1995,29 @@ struct UpdateCertPermsBody {
     permissions: PermissionSet,
 }
 
+#[derive(Serialize)]
+struct RotatedCertResponse {
+    #[serde(flatten)]
+    record: ClientCertRecord,
+    new_epoch: u64,
+    revoked_serial_hex: Option<String>,
+    reissued_cert_pem: Option<String>,
+    crl_number: u64,
+    re_enroll_invite_id: String,
+    re_enroll_expires_at: u64,
+    #[serde(with = "serde_zeroizing")]
+    re_enroll_token: Zeroizing<String>,
+    #[serde(with = "serde_zeroizing")]
+    re_enroll_qr_svg: Zeroizing<String>,
+}
+
 async fn update_cert_perms<B: AdminBackend>(
     State(state): State<Arc<AppState<B>>>,
     peer: Option<Extension<PeerTlsInfo>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<UpdateCertPermsBody>,
-) -> ApiResult<Json<ClientCertRecord>> {
+) -> ApiResult<Json<RotatedCertResponse>> {
     let principal = authenticate(&state, peer.as_ref().map(|e| &e.0), &headers, true).await?;
     principal.require(Permission::Certs)?;
     require_attenuation(&principal, body.permissions)?;
@@ -1952,11 +2033,42 @@ async fn update_cert_perms<B: AdminBackend>(
     require_attenuation(&principal, existing.permissions)?;
 
     let store = Arc::clone(&state.store);
+    let ca = Arc::clone(&state.ca);
     let target = existing.cert_id.clone();
-    let rec =
-        tokio::task::spawn_blocking(move || store.update_client_cert_permissions(&target, body.permissions))
-            .await
-            .map_err(|_err| ApiError::internal("updating certificate failed"))??;
+    let hub_url = state.default_hub_url.clone();
+    let now = unix_now();
+    let (rotated, invite) = tokio::task::spawn_blocking(move || {
+        let rotated = store.rotate_client_cert_on_permission_change(&ca, &target, body.permissions, now)?;
+        let remaining_secs = rotated.record.not_after.saturating_sub(now);
+        let valid_days = u32::try_from(remaining_secs.div_ceil(86_400))
+            .unwrap_or(DEFAULT_CLIENT_CERT_DAYS)
+            .clamp(MIN_CLIENT_CERT_DAYS, MAX_CLIENT_CERT_DAYS);
+        let invite = store.create_cert_invite(
+            &ca,
+            &rotated.record.name,
+            rotated.record.spoke_name.as_deref(),
+            rotated.record.permissions,
+            valid_days,
+            DEFAULT_CERT_INVITE_TTL_SECS,
+            &hub_url,
+            now,
+        )?;
+        Ok::<_, WebError>((rotated, invite))
+    })
+    .await
+    .map_err(|_err| ApiError::internal("rotating certificate on permission change failed"))??;
+
+    // Immediately publish the newly signed CRL into the live TLS 1.3 mTLS verifier so the
+    // superseded certificate with the old permissions is rejected on the spot.
+    {
+        let mut crl_guard = state
+            .live_crl
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *crl_guard = Some(rotated.crl.crl_der.clone());
+    }
+
+    let rec = rotated.record;
     if !rec.permissions.can_sign_authority() || rec.permissions != existing.permissions {
         let _locked = state
             .backend
@@ -1969,10 +2081,26 @@ async fn update_cert_perms<B: AdminBackend>(
         "cert.perms",
         &rec.cert_id,
         "ok",
-        &format!("perms={}", rec.permissions.to_csv()),
+        &format!(
+            "perms={} epoch={} crl={} re_enroll={}",
+            rec.permissions.to_csv(),
+            rotated.new_epoch,
+            rotated.crl.crl_number,
+            invite.invite_id,
+        ),
     )
     .await;
-    Ok(Json(rec))
+    Ok(Json(RotatedCertResponse {
+        record: rec,
+        new_epoch: rotated.new_epoch,
+        revoked_serial_hex: rotated.revoked_serial_hex,
+        reissued_cert_pem: rotated.reissued_cert_pem,
+        crl_number: rotated.crl.crl_number,
+        re_enroll_invite_id: invite.invite_id,
+        re_enroll_expires_at: invite.expires_at,
+        re_enroll_token: invite.enroll_token,
+        re_enroll_qr_svg: invite.qr_svg,
+    }))
 }
 
 async fn revoke_cert<B: AdminBackend>(

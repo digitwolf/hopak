@@ -834,6 +834,24 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
     )
     .await;
     assert_eq!(st, 200, "narrowing cert perms failed: {body}");
+    let rotated_doc: serde_json::Value = serde_json::from_str(&body).expect("rotated json");
+    assert_eq!(
+        rotated_doc["new_epoch"], 2,
+        "epoch must bump on perm change: {body}"
+    );
+    let reissued_pem = rotated_doc["reissued_cert_pem"]
+        .as_str()
+        .expect("reissued_cert_pem must be returned on permission change");
+    let reissued_der = hopak_pki::decode_pem_or_der(reissued_pem.as_bytes(), "CERTIFICATE")
+        .expect("decode rotated leaf cert DER");
+    // Superseded certificate with old permissions MUST be rejected immediately.
+    let (old_st, _, old_body) = https_request(addr, &ios_client, "GET", "/api/v1/status", &[], None).await;
+    assert_eq!(
+        old_st, 401,
+        "superseded certificate must be rejected immediately after permission rotation: {old_body}"
+    );
+    // Switch iOS client to the freshly re-issued leaf certificate over the SAME private key!
+    let ios_client = tls_client(&ca, Some((&reissued_der, issued_ios.key_pkcs8.as_slice())));
 
     let (st, _, body) = https_request(
         addr,
@@ -844,7 +862,10 @@ async fn web_login_csrf_authority_vault_and_ios_mtls_scoped_permissions_end_to_e
         Some(r#"{"name":"blocked-phone"}"#),
     )
     .await;
-    assert_eq!(st, 403, "expected 403 after live narrowing: {body}");
+    assert_eq!(
+        st, 403,
+        "expected 403 after live narrowing + cert rotation: {body}"
+    );
 
     // Update API: iOS cert with Read can read /api/v1/update/status, but lacks `updates` for check/apply.
     let (st, _, upd_body) = https_request(addr, &ios_client, "GET", "/api/v1/update/status", &[], None).await;
@@ -1769,6 +1790,307 @@ async fn unified_admin_common_module_endpoints_serve_catalog_graph_and_overview_
     let cfg: Value = serde_json::from_str(&cfg_body).unwrap();
     assert_eq!(cfg["members"][0]["has_gateway_record"], Value::Bool(true));
     assert_eq!(cfg["members"][0]["has_gw_quic_spki"], Value::Bool(true));
+
+    let _sent = tx.send(());
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn mtls_authz_fails_closed_on_missing_or_malformed_claims_role_and_admin_id() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use hopak_pki::{CertRole, LeafClaims};
+    use hopak_web::tls::PeerTlsInfo;
+    use tower::ServiceExt as _;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let (ca, _server_cert) = store.ensure_pki(&["127.0.0.1".to_owned()]).unwrap();
+    let ca = Arc::new(ca);
+    let now = unix_now();
+    let issued = ca
+        .issue_client_cert(
+            "failclosed-iphone",
+            None,
+            PermissionSet::FULL,
+            "https://127.0.0.1:8443",
+            30,
+            now,
+        )
+        .unwrap();
+    let rec = store.record_client_cert(&issued).unwrap();
+
+    let state = Arc::new(AppState {
+        store: Arc::clone(&store),
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<FakeBackend>::default_argon2_semaphore(),
+        backend: Arc::new(FakeBackend::new("authority-pass-42")),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl: Arc::new(std::sync::RwLock::new(None)),
+    });
+    let router = build_router(state);
+    let remote: SocketAddr = "127.0.0.1:44444".parse().unwrap();
+
+    let send_with_peer = |peer_info: PeerTlsInfo| {
+        let app = router.clone();
+        async move {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/api/v1/status")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(peer_info);
+            app.oneshot(req).await.unwrap().status()
+        }
+    };
+
+    // 1. Missing client_claims MUST fail closed with 401 (never fall back to DB permissions).
+    let st = send_with_peer(PeerTlsInfo {
+        remote_addr: remote,
+        client_cert_fingerprint: Some(rec.fingerprint.clone()),
+        client_claims: None,
+    })
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Malformed `urn:hopak:perms:` MUST fail closed with 401 (never fall back to rec.permissions).
+    let mut malformed_perms = LeafClaims::new()
+        .with_admin_id(rec.cert_id.clone())
+        .with_role(CertRole::Admin)
+        .with_perm("totally_invalid_perm");
+    malformed_perms.serial = issued.cert_serial.clone();
+    let st = send_with_peer(PeerTlsInfo {
+        remote_addr: remote,
+        client_cert_fingerprint: Some(rec.fingerprint.clone()),
+        client_claims: Some(malformed_perms),
+    })
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 3. Missing CertRole::Admin MUST fail closed with 401.
+    let mut wrong_role = LeafClaims::new()
+        .with_admin_id(rec.cert_id.clone())
+        .with_role(CertRole::Spoke)
+        .with_perm("read");
+    wrong_role.serial = issued.cert_serial.clone();
+    let st = send_with_peer(PeerTlsInfo {
+        remote_addr: remote,
+        client_cert_fingerprint: Some(rec.fingerprint.clone()),
+        client_claims: Some(wrong_role),
+    })
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. Mismatched `admin_id` MUST fail closed with 401.
+    let mut wrong_admin_id = LeafClaims::new()
+        .with_admin_id("adm-different-id")
+        .with_role(CertRole::Admin)
+        .with_perm("read");
+    wrong_admin_id.serial = issued.cert_serial.clone();
+    let st = send_with_peer(PeerTlsInfo {
+        remote_addr: remote,
+        client_cert_fingerprint: Some(rec.fingerprint.clone()),
+        client_claims: Some(wrong_admin_id),
+    })
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 5. Empty perms MUST fail closed with 401.
+    let mut empty_perms = LeafClaims::new()
+        .with_admin_id(rec.cert_id.clone())
+        .with_role(CertRole::Admin);
+    empty_perms.serial = issued.cert_serial.clone();
+    let st = send_with_peer(PeerTlsInfo {
+        remote_addr: remote,
+        client_cert_fingerprint: Some(rec.fingerprint.clone()),
+        client_claims: Some(empty_perms),
+    })
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 6. Valid claims with CertRole::Admin, matching admin_id, valid perms, and matching serial succeed.
+    let mut valid_claims = LeafClaims::new()
+        .with_admin_id(rec.cert_id.clone())
+        .with_role(CertRole::Admin)
+        .with_perm("read");
+    valid_claims.serial = issued.cert_serial.clone();
+    let st = send_with_peer(PeerTlsInfo {
+        remote_addr: remote,
+        client_cert_fingerprint: Some(rec.fingerprint),
+        client_claims: Some(valid_claims),
+    })
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn permission_rotation_returns_re_enroll_qr_and_blocks_open_keepalive_mtls_connection() {
+    use hopak_web::pki::{ADMIN_ENROLL_PREFIX, parse_enroll_token};
+    use hyper::client::conn::http1;
+    use hyper_util::rt::TokioIo;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(WebStore::open_dir(dir.path()).unwrap());
+    let (ca, server_cert) = store.ensure_pki(&["127.0.0.1".to_owned()]).unwrap();
+    let ca = Arc::new(ca);
+    store
+        .create_user("admin", "router-secret-99", PermissionSet::FULL)
+        .unwrap();
+
+    let issued = ca
+        .issue_client_cert(
+            "keepalive-iphone",
+            Some("phone-ka"),
+            PermissionSet::OPERATOR,
+            "https://127.0.0.1:8443",
+            90,
+            unix_now(),
+        )
+        .unwrap();
+    store.record_client_cert(&issued).unwrap();
+
+    let live_crl = Arc::new(std::sync::RwLock::new(None));
+    let acceptor =
+        hopak_web::tls::build_tls_acceptor_with_crl(&ca, &server_cert, Arc::clone(&live_crl)).unwrap();
+    let state = Arc::new(AppState {
+        store: Arc::clone(&store),
+        ca: Arc::clone(&ca),
+        sessions: Arc::new(SessionManager::default()),
+        rate_limiter: Arc::new(LoginRateLimiter::new()),
+        vault_rate_limiter: Arc::new(VaultUnlockRateLimiter::new()),
+        argon2_permits: AppState::<FakeBackend>::default_argon2_semaphore(),
+        backend: Arc::new(FakeBackend::new("authority-pass-42")),
+        default_hub_url: "https://127.0.0.1:8443".to_owned(),
+        live_crl,
+    });
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_https(listener, acceptor, router, async {
+            let _closed = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // 1. Open a persistent HTTP/1.1 keep-alive mTLS connection with the initial cert.
+    let ios_connector = tls_client(&ca, Some((&issued.cert_der, &issued.key_pkcs8)));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = ios_connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _done = conn.await;
+    });
+
+    let req1 = hyper::Request::builder()
+        .method("GET")
+        .uri("/api/v1/status")
+        .header("Host", "localhost")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp1 = sender.send_request(req1).await.unwrap();
+    assert_eq!(resp1.status(), hyper::StatusCode::OK);
+    let _ = axum::body::to_bytes(axum::body::Body::new(resp1.into_body()), 64 * 1024)
+        .await
+        .unwrap();
+
+    // 2. Browser admin logs in and narrows permissions via PATCH /api/v1/admin/certs/{id}.
+    let browser = tls_client(&ca, None);
+    let (st, head, body) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/auth/login",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(r#"{"username":"admin","password":"router-secret-99"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "login failed: {body}");
+    let login_json: Value = serde_json::from_str(&body).unwrap();
+    let csrf = login_json["csrf_token"].as_str().unwrap().to_owned();
+    let cookie = head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().split(';').next().unwrap().to_owned())
+        .unwrap();
+
+    let (st, _, body) = https_request(
+        addr,
+        &browser,
+        "PATCH",
+        &format!("/api/v1/admin/certs/{}", issued.cert_id),
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, &csrf),
+            (REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE),
+        ],
+        Some(r#"{"permissions":["read"]}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "permission rotation failed: {body}");
+    let rotated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rotated["new_epoch"], 2);
+    assert!(rotated["reissued_cert_pem"].as_str().is_some());
+    let re_enroll_token = rotated["re_enroll_token"]
+        .as_str()
+        .expect("re_enroll_token must be included in RotatedCertResponse");
+    assert!(
+        re_enroll_token.starts_with(ADMIN_ENROLL_PREFIX),
+        "re_enroll_token must be an hpkadm2 invite: {re_enroll_token}"
+    );
+    let parsed_invite = parse_enroll_token(re_enroll_token).expect("valid hpkadm2 invite");
+    assert_eq!(parsed_invite.v, 2);
+    assert_eq!(parsed_invite.name, "keepalive-iphone");
+    let re_enroll_qr_svg = rotated["re_enroll_qr_svg"]
+        .as_str()
+        .expect("re_enroll_qr_svg must be included in RotatedCertResponse");
+    assert!(re_enroll_qr_svg.contains("<svg"), "expected SVG QR payload");
+
+    // 3. Reusing the ALREADY-OPEN HTTP/1.1 keep-alive connection with the superseded cert MUST
+    //    immediately return 401 Unauthorized without waiting for a new TLS handshake!
+    let req2 = hyper::Request::builder()
+        .method("GET")
+        .uri("/api/v1/status")
+        .header("Host", "localhost")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp2 = sender.send_request(req2).await.unwrap();
+    assert_eq!(
+        resp2.status(),
+        hyper::StatusCode::UNAUTHORIZED,
+        "superseded cert on open keep-alive connection must immediately 401"
+    );
+    conn_task.abort();
+
+    // 4. Mobile admin can redeem `re_enroll_token` with a fresh CSR for the updated `read` scope.
+    let recovery_key = hopak_pki::PkiKeyPair::generate(hopak_pki::PkiSigAlg::EcdsaP521Sha512).unwrap();
+    let recovery_csr = hopak_pki::build_csr(&recovery_key, "keepalive-iphone", &[]).unwrap();
+    let enroll_payload = json!({
+        "enroll_token": re_enroll_token,
+        "csr_pem": recovery_csr.csr_pem,
+    })
+    .to_string();
+    let (st, _, enroll_body) = https_request(
+        addr,
+        &browser,
+        "POST",
+        "/api/v1/admin/certs/enroll",
+        &[(REQUEST_HEADER_NAME, REQUEST_HEADER_VALUE)],
+        Some(&enroll_payload),
+    )
+    .await;
+    assert_eq!(st, 200, "recovery CSR enrollment failed: {enroll_body}");
+    let enrolled: Value = serde_json::from_str(&enroll_body).unwrap();
+    assert_eq!(enrolled["record"]["permissions"], json!(["read"]));
 
     let _sent = tx.send(());
     srv_handle.await.unwrap();

@@ -949,3 +949,437 @@ fn quinn_self_issued_profile_comments_pin_both_sides_and_reject_unpinned() {
     stop_within_2s(&unpinned);
     stop_within_2s(&pair.hub);
 }
+
+#[cfg(feature = "backend-quinn")]
+struct ThreeTierSpvFixture {
+    mesh: hopak_proto::MeshId,
+    root: hopak_pki::RootCa,
+    issuing: hopak_pki::IssuingCa,
+    now_secs: u64,
+}
+
+#[cfg(feature = "backend-quinn")]
+impl ThreeTierSpvFixture {
+    fn new(mesh_byte: u8) -> Self {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use hopak_pki::{
+            DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS, DEFAULT_ROOT_CA_LIFETIME_SECS, NameConstraintsSpec,
+            PkiKeyPair, PkiSigAlg, RootCa,
+        };
+        use hopak_proto::MeshId;
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(60);
+        let mesh = MeshId::from_bytes([mesh_byte; 32]);
+        let root = RootCa::new_root(
+            PkiKeyPair::generate(PkiSigAlg::MlDsa87).unwrap(),
+            "Hopak Spoke Test Root G1",
+            now_secs.saturating_sub(3600),
+            DEFAULT_ROOT_CA_LIFETIME_SECS,
+        )
+        .unwrap();
+        let issuing = root
+            .issue_issuing_ca(
+                PkiKeyPair::generate(PkiSigAlg::MlDsa87).unwrap(),
+                "Hopak Spoke Test Issuing CA",
+                Some(&NameConstraintsSpec::for_mesh(mesh, Vec::new())),
+                now_secs.saturating_sub(600),
+                DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS,
+            )
+            .unwrap();
+        Self {
+            mesh,
+            root,
+            issuing,
+            now_secs,
+        }
+    }
+
+    fn issue_chain(
+        &self,
+        common_name: &str,
+        wg_key: hopak_proto::WgPublicKey,
+        seed: &[u8; 32],
+        roles: &[hopak_proto::CertRole],
+        posture: hopak_proto::SecurityPosture,
+    ) -> Vec<Vec<u8>> {
+        use hopak_pki::{CERT_ROTATION_SECS, LeafClaims, LeafUsage, SubjectAltName, peer_mesh_dns_name};
+        use hopak_quinn::{PqSig, QuicIdentitySeed, derive_participant_spki_from_seed};
+
+        let spki =
+            derive_participant_spki_from_seed(&QuicIdentitySeed::from_bytes(seed), wg_key, PqSig::MlDsa87)
+                .unwrap();
+        let mut claims = LeafClaims::new()
+            .with_mesh_id(self.mesh)
+            .with_peer_key(wg_key)
+            .with_posture(posture);
+        for &role in roles {
+            claims = claims.with_role(role);
+        }
+        let leaf_der = self
+            .issuing
+            .issue_operational_leaf(
+                &spki,
+                common_name,
+                &[SubjectAltName::Dns(peer_mesh_dns_name(wg_key, self.mesh))],
+                &claims,
+                LeafUsage::MutualPeerAuth,
+                self.now_secs,
+                CERT_ROTATION_SECS,
+            )
+            .unwrap();
+        vec![leaf_der, self.issuing.cert_der().to_vec()]
+    }
+}
+
+#[cfg(feature = "backend-quinn")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end 3-tier RootCa -> IssuingCa -> Leaf SPV status inspection scenario"
+)]
+fn quinn_three_tier_spv_surfaces_verified_gateway_posture_in_status_json() {
+    use hopak_proto::{
+        AttestationLevel, CertRole, HardwareRot, OsFamily, OsPosture, OsVersion, PosturePolicy,
+        SecurityPosture, WgPublicKey,
+    };
+    use hopak_trust::WgSecretKey;
+    use hpk_spoke::options::{CertMode, PqKem, PqSig};
+
+    let idle: serde_json::Value = serde_json::from_str(&Status::idle_json(State::Stopped)).unwrap();
+    assert_eq!(idle["spv_require_hardware_rot"], false);
+    assert!(idle["peer_rot"].is_null());
+    assert!(idle["peer_os"].is_null());
+    assert!(idle["peer_attestation"].is_null());
+    assert!(idle["peer_epoch"].is_null());
+    assert_eq!(idle["peer_roles"], serde_json::json!([]));
+
+    let fx = ThreeTierSpvFixture::new(0xA1);
+    let (spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
+    let hub_cfg = config::parse(&hub_text).unwrap();
+    let spoke_cfg_tmp = config::parse(&spoke_text.replace("ENDPOINT", "127.0.0.1:51822")).unwrap();
+    let hub_pk = WgPublicKey::from_bytes(
+        *WgSecretKey::from_bytes(hub_cfg.private_key().unwrap().expose())
+            .public_key()
+            .as_bytes(),
+    );
+    let spoke_pk = WgPublicKey::from_bytes(
+        *WgSecretKey::from_bytes(spoke_cfg_tmp.private_key().unwrap().expose())
+            .public_key()
+            .as_bytes(),
+    );
+
+    let hub_seed = Zeroizing::new([0x81_u8; 32]);
+    let spoke_seed = Zeroizing::new([0x82_u8; 32]);
+    let hub_posture = SecurityPosture::new(
+        OsPosture::new(OsFamily::Linux, OsVersion::new(6, 12, 4)),
+        HardwareRot::Tpm2,
+        AttestationLevel::MeasuredBoot,
+        3,
+    )
+    .with_attestation_digest([0xA1; 32]);
+    let spoke_posture = SecurityPosture::new(
+        OsPosture::new(OsFamily::Ios, OsVersion::new(18, 4, 0)),
+        HardwareRot::SecureEnclave,
+        AttestationLevel::HardwareAttested,
+        1,
+    )
+    .with_attestation_digest([0xA2; 32]);
+    let hub_chain = fx.issue_chain(
+        "gw-tpm-hub",
+        hub_pk,
+        &hub_seed,
+        &[CertRole::Hub, CertRole::Gateway],
+        hub_posture,
+    );
+    let spoke_chain = fx.issue_chain(
+        "ios-se-spoke",
+        spoke_pk,
+        &spoke_seed,
+        &[CertRole::Spoke],
+        spoke_posture,
+    );
+
+    let hub_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(fx.root.cert_der().to_vec()),
+        participant_chain_der: hub_chain,
+        mesh_id: Some(fx.mesh),
+        quic_identity_seed: Some(hub_seed),
+        posture_policy: PosturePolicy::require_hardware_rot(),
+        ..TunnelOptions::default()
+    };
+    let (hub_end, hub_tun) = UnixDatagram::pair().unwrap();
+    hub_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let hub = Side {
+        engine: Engine::start_with_options(
+            &hub_cfg,
+            None,
+            OwnedFd::from(hub_end),
+            Framing::Plain,
+            NetChange::SwapSocket,
+            hub_opts,
+        )
+        .unwrap(),
+        tun: hub_tun,
+    };
+    let hub_port = hub.engine.status().local_port.unwrap();
+    let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), hub_port);
+
+    let spoke_text = Zeroizing::new(spoke_text.replace("ENDPOINT", &endpoint.to_string()));
+    let spoke_cfg = config::parse(&spoke_text).unwrap();
+    let spoke_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(fx.root.cert_der().to_vec()),
+        participant_chain_der: spoke_chain,
+        mesh_id: Some(fx.mesh),
+        quic_identity_seed: Some(spoke_seed),
+        posture_policy: PosturePolicy::require_hardware_rot(),
+        ..TunnelOptions::default()
+    };
+    let (spoke_end, spoke_tun) = UnixDatagram::pair().unwrap();
+    spoke_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let spoke = Side {
+        engine: Engine::start_with_options(
+            &spoke_cfg,
+            Some(endpoint),
+            OwnedFd::from(spoke_end),
+            Framing::Utun,
+            NetChange::SwapSocket,
+            spoke_opts,
+        )
+        .unwrap(),
+        tun: spoke_tun,
+    };
+    let pair = Pair { spoke, hub };
+
+    let status = pair.spoke.wait_for("3-tier SPV handshake", |s| {
+        s.handshake_age_s.is_some() && s.peer_rot.is_some()
+    });
+    assert_eq!(status.cert_mode, Some(CertMode::OwnerCa));
+    assert!(status.spv_require_hardware_rot);
+    assert_eq!(status.peer_rot, Some(HardwareRot::Tpm2));
+    assert_eq!(
+        status.peer_os,
+        Some(OsPosture::new(OsFamily::Linux, OsVersion::new(6, 12, 4)))
+    );
+    assert_eq!(status.peer_attestation, Some(AttestationLevel::MeasuredBoot));
+    assert_eq!(status.peer_epoch, Some(3));
+    assert_eq!(status.peer_roles, vec![CertRole::Hub, CertRole::Gateway]);
+
+    let spoke_json: serde_json::Value = serde_json::from_str(&status.to_json()).unwrap();
+    assert_eq!(spoke_json["spv_require_hardware_rot"], true, "{spoke_json}");
+    assert_eq!(spoke_json["peer_rot"], "tpm2", "{spoke_json}");
+    assert_eq!(spoke_json["peer_os"], "linux:6.12.4", "{spoke_json}");
+    assert_eq!(spoke_json["peer_attestation"], "measured-boot", "{spoke_json}");
+    assert_eq!(spoke_json["peer_epoch"], 3, "{spoke_json}");
+    assert_eq!(
+        spoke_json["peer_roles"],
+        serde_json::json!(["hub", "gateway"]),
+        "{spoke_json}"
+    );
+
+    exchange(&pair, b"pqc-3tier-spv");
+
+    let hub_status = pair
+        .hub
+        .wait_for("hub sees spoke posture", |s| s.peer_rot.is_some());
+    let hub_json: serde_json::Value = serde_json::from_str(&hub_status.to_json()).unwrap();
+    assert_eq!(hub_json["peer_rot"], "secure-enclave", "{hub_json}");
+    assert_eq!(hub_json["peer_os"], "ios:18.4.0", "{hub_json}");
+    assert_eq!(hub_json["peer_attestation"], "hardware-attested", "{hub_json}");
+    assert_eq!(hub_json["peer_epoch"], 1, "{hub_json}");
+    assert_eq!(hub_json["peer_roles"], serde_json::json!(["spoke"]), "{hub_json}");
+
+    stop_within_2s(&pair.spoke);
+    stop_within_2s(&pair.hub);
+}
+
+#[cfg(feature = "backend-quinn")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end strict vs permissive SPV hardware-RoT enforcement against a software gateway"
+)]
+fn quinn_spv_require_hardware_rot_rejects_software_gateway_while_permissive_connects() {
+    use hopak_proto::{
+        AttestationLevel, CertRole, HardwareRot, OsFamily, OsPosture, OsVersion, PosturePolicy,
+        SecurityPosture, WgPublicKey,
+    };
+    use hopak_trust::WgSecretKey;
+    use hpk_spoke::options::{CertMode, PqKem, PqSig};
+
+    let fx = ThreeTierSpvFixture::new(0xB2);
+    let (spoke_text, hub_text, _) = configs(false, "PersistentKeepalive = 25\n");
+    let hub_cfg = config::parse(&hub_text).unwrap();
+    let spoke_cfg_tmp = config::parse(&spoke_text.replace("ENDPOINT", "127.0.0.1:51822")).unwrap();
+    let hub_pk = WgPublicKey::from_bytes(
+        *WgSecretKey::from_bytes(hub_cfg.private_key().unwrap().expose())
+            .public_key()
+            .as_bytes(),
+    );
+    let spoke_pk = WgPublicKey::from_bytes(
+        *WgSecretKey::from_bytes(spoke_cfg_tmp.private_key().unwrap().expose())
+            .public_key()
+            .as_bytes(),
+    );
+
+    let hub_seed = Zeroizing::new([0x91_u8; 32]);
+    let spoke_seed = Zeroizing::new([0x92_u8; 32]);
+    let sw_hub_posture = SecurityPosture::new(
+        OsPosture::new(OsFamily::Linux, OsVersion::new(6, 12, 0)),
+        HardwareRot::Software,
+        AttestationLevel::SelfReported,
+        1,
+    );
+    let spoke_posture = SecurityPosture::new(
+        OsPosture::new(OsFamily::Ios, OsVersion::new(18, 4, 0)),
+        HardwareRot::SecureEnclave,
+        AttestationLevel::HardwareAttested,
+        1,
+    )
+    .with_attestation_digest([0xB2; 32]);
+    let sw_hub_chain = fx.issue_chain(
+        "gw-software-hub",
+        hub_pk,
+        &hub_seed,
+        &[CertRole::Gateway],
+        sw_hub_posture,
+    );
+    let spoke_chain = fx.issue_chain(
+        "ios-se-spoke",
+        spoke_pk,
+        &spoke_seed,
+        &[CertRole::Spoke],
+        spoke_posture,
+    );
+
+    // Software-only gateway running a valid 3-tier chain.
+    let hub_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(fx.root.cert_der().to_vec()),
+        participant_chain_der: sw_hub_chain,
+        mesh_id: Some(fx.mesh),
+        quic_identity_seed: Some(hub_seed),
+        posture_policy: PosturePolicy::permissive(),
+        ..TunnelOptions::default()
+    };
+    let (hub_end, hub_tun) = UnixDatagram::pair().unwrap();
+    hub_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let hub = Side {
+        engine: Engine::start_with_options(
+            &hub_cfg,
+            None,
+            OwnedFd::from(hub_end),
+            Framing::Plain,
+            NetChange::SwapSocket,
+            hub_opts,
+        )
+        .unwrap(),
+        tun: hub_tun,
+    };
+    let hub_port = hub.engine.status().local_port.unwrap();
+    let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), hub_port);
+    let spoke_text = Zeroizing::new(spoke_text.replace("ENDPOINT", &endpoint.to_string()));
+    let spoke_cfg = config::parse(&spoke_text).unwrap();
+
+    // 1. Strict spoke (`spv_require_hardware_rot: true`) rejects the software-only gateway.
+    let strict_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(fx.root.cert_der().to_vec()),
+        participant_chain_der: spoke_chain.clone(),
+        mesh_id: Some(fx.mesh),
+        quic_identity_seed: Some(spoke_seed.clone()),
+        posture_policy: PosturePolicy::require_hardware_rot(),
+        ..TunnelOptions::default()
+    };
+    let (strict_end, strict_tun) = UnixDatagram::pair().unwrap();
+    let strict_spoke = Side {
+        engine: Engine::start_with_options(
+            &spoke_cfg,
+            Some(endpoint),
+            OwnedFd::from(strict_end),
+            Framing::Utun,
+            NetChange::SwapSocket,
+            strict_opts,
+        )
+        .unwrap(),
+        tun: strict_tun,
+    };
+    strict_spoke.send(&utun(&udp4(SPOKE4, HUB4, b"blocked-sw-gw")));
+    std::thread::sleep(Duration::from_millis(600));
+    let strict_status = strict_spoke.engine.status();
+    assert!(strict_status.spv_require_hardware_rot);
+    assert_eq!(strict_status.handshake_age_s, None);
+    assert_eq!(strict_status.peer_rot, None);
+    assert_nothing_out(&hub, "strict spoke must reject software-only gateway");
+    stop_within_2s(&strict_spoke);
+
+    // 2. Permissive spoke connects cleanly to the exact same software-only gateway and surfaces its posture.
+    let permissive_opts = TunnelOptions {
+        backend: SpokeBackend::Quinn,
+        cert_mode: CertMode::OwnerCa,
+        pq_kem: PqKem::MlKem1024,
+        pq_sig: PqSig::MlDsa87,
+        owner_ca_cert_der: Some(fx.root.cert_der().to_vec()),
+        participant_chain_der: spoke_chain,
+        mesh_id: Some(fx.mesh),
+        quic_identity_seed: Some(spoke_seed),
+        posture_policy: PosturePolicy::permissive(),
+        ..TunnelOptions::default()
+    };
+    let (perm_end, perm_tun) = UnixDatagram::pair().unwrap();
+    perm_tun.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let permissive_spoke = Side {
+        engine: Engine::start_with_options(
+            &spoke_cfg,
+            Some(endpoint),
+            OwnedFd::from(perm_end),
+            Framing::Utun,
+            NetChange::SwapSocket,
+            permissive_opts,
+        )
+        .unwrap(),
+        tun: perm_tun,
+    };
+    let pair = Pair {
+        spoke: permissive_spoke,
+        hub,
+    };
+    let perm_status = pair
+        .spoke
+        .wait_for("permissive spoke connects to software gateway", |s| {
+            s.handshake_age_s.is_some() && s.peer_rot.is_some()
+        });
+    assert!(!perm_status.spv_require_hardware_rot);
+    let perm_json: serde_json::Value = serde_json::from_str(&perm_status.to_json()).unwrap();
+    assert_eq!(perm_json["spv_require_hardware_rot"], false, "{perm_json}");
+    assert_eq!(perm_json["peer_rot"], "software", "{perm_json}");
+    assert_eq!(perm_json["peer_os"], "linux:6.12.0", "{perm_json}");
+    assert_eq!(perm_json["peer_attestation"], "self-reported", "{perm_json}");
+    assert_eq!(
+        perm_json["peer_roles"],
+        serde_json::json!(["gateway"]),
+        "{perm_json}"
+    );
+
+    exchange(&pair, b"permissive-accepts-sw-gw");
+    stop_within_2s(&pair.spoke);
+    stop_within_2s(&pair.hub);
+}

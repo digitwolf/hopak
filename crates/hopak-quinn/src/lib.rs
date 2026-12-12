@@ -57,7 +57,7 @@ pub use error::{BoxError, QuinnError};
 pub use mux::WIRE_HEADER_LEN;
 pub use settings::{
     BackendKind, CaSecretSeed, CertMode, CongestionKind, DEFAULT_QUIC_PORT, DEFAULT_TCP_FAILOVER_TIMEOUT,
-    DEFAULT_TCP_FALLBACK_PORT, DEFAULT_TCP_FALLBACK_SNI, DEFAULT_UDP_RECOVERY_PROBE_INTERVAL,
+    DEFAULT_TCP_FALLBACK_PORT, DEFAULT_TCP_FALLBACK_SNI, DEFAULT_UDP_RECOVERY_PROBE_INTERVAL, LeafClaims,
     OwnerCaMaterial, PeerCarrier, PqKem, PqSig, QuicIdentitySeed, QuicSpkiCommit, QuinnSettings, SECRET_LEN,
     SupportedProtocols, TcpFallbackMode, TcpFallbackSettings, TcpFallbackStats, TrustPolicy,
 };
@@ -65,3 +65,4 @@ pub use tun::{
     Framing, GroCoalescer, PacketTap, TunOpener, VIRTIO_NET_HDR_LEN, VirtioNetHdr, parse_ip_endpoints,
     utun_header,
 };
+pub use verify::{MAX_POSTURE_REJECTIONS, PostureRejection};

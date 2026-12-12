@@ -938,6 +938,7 @@ mod tests {
                 root_ca_cert_der: root.to_vec(),
                 participant_cert_der: leaf,
             }),
+            require_three_tier: false,
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             ..QuinnSettings::default()
         }
@@ -955,14 +956,16 @@ mod tests {
             build_node_cert_with_seed(spoofed_tls_pk, spoofed_tls_seed, rogue_settings).expect("bundle");
         let rogue_auth = Arc::new(RwLock::new(AuthorizedPeers::new(false)));
         rogue_auth.write().expect("w").upsert(target_pk, None);
-        let (rogue_client_cfg, _rogue_srv_cfg, _ver) = build_quic_configs(
+        let rogue_client_cfg = build_quic_configs(
             &rogue_bundle,
             rogue_settings,
             Arc::new(RwLock::new(Vec::new())),
             rogue_auth,
+            Arc::new(RwLock::new(hopak_proto::PosturePolicy::permissive())),
             1360,
         )
-        .expect("rogue quic cfg");
+        .expect("rogue quic cfg")
+        .client;
         let udp = bind_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).expect("udp");
         let rogue_local = udp.local_addr().expect("local");
         let rogue_mux = Arc::new(Mutex::new(PeerMuxState::with_tcp_fallback(

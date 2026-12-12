@@ -3,6 +3,7 @@
 //! `spoke add` (also with the internet exit of decision-log row 138), `renew`, `rm`, `revoke`, `node set`
 //! and `device exit`; the agent first, then the coordinator; what each refusal stops.
 #![expect(
+    clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,
     clippy::unwrap_used,
@@ -1814,4 +1815,455 @@ async fn device_add_emits_quic_seed_and_spki_commits() {
 
     agent.stop().await;
     coord.stop().await;
+}
+
+async fn run_web_crl_json(paths: &hopak::args::Paths, web_dir: std::path::PathBuf) -> Value {
+    use hopak::args::{WebCommand, WebCrlArgs, WebCrlFormat};
+
+    let mut crl_out = Vec::new();
+    hopak::web::run(
+        paths,
+        WebCommand::Crl(WebCrlArgs {
+            web_dir,
+            format: WebCrlFormat::Json,
+            refresh: false,
+            out: None,
+        }),
+        &mut crl_out,
+    )
+    .await
+    .expect("hopak web crl");
+    serde_json::from_slice(&crl_out).expect("parse CRL json")
+}
+
+async fn run_web_cert_perms(
+    paths: &hopak::args::Paths,
+    web_dir: std::path::PathBuf,
+    id: &str,
+    perms: &str,
+) -> String {
+    use hopak::args::{WebCertCommand, WebCertPermsArgs, WebCommand};
+
+    let mut perms_out = Vec::new();
+    hopak::web::run(
+        paths,
+        WebCommand::Cert(WebCertCommand::Perms(WebCertPermsArgs {
+            web_dir,
+            id: id.to_owned(),
+            perms: perms.to_owned(),
+        })),
+        &mut perms_out,
+    )
+    .await
+    .expect("hopak web cert perms");
+    String::from_utf8(perms_out).unwrap()
+}
+
+/// `hopak web cert perms` automatically re-issues the client certificate over the device's stored
+/// SPKI with an incremented `epoch`, revokes the superseded serial in the RFC 5280 X.509 v2 CRL,
+/// and exports the updated CRL cleanly.
+#[tokio::test(flavor = "current_thread")]
+async fn web_cert_perms_automatically_rotates_cert_and_updates_crl() {
+    use hopak::args::{WebCertCommand, WebCertIssueArgs, WebCommand, WebInitArgs};
+    use hopak_pki::{CertRole, decode_pem_or_der, extract_leaf_claims};
+    use hopak_web::store::WebStore;
+
+    let rig = Rig::new();
+    let web_dir = rig.path().join("web-perms-test");
+    let pw_file = rig.path().join("web-admin.pw");
+    fs::write(&pw_file, "correct-horse-battery-staple-99\n").unwrap();
+
+    hopak::web::run(
+        &rig.paths,
+        WebCommand::Init(WebInitArgs {
+            web_dir: web_dir.clone(),
+            username: "admin".to_owned(),
+            perms: "full".to_owned(),
+            sans: vec!["192.0.2.10".to_owned()],
+            password_file: Some(pw_file),
+        }),
+        &mut Vec::new(),
+    )
+    .await
+    .expect("hopak web init");
+
+    hopak::web::run(
+        &rig.paths,
+        WebCommand::Cert(WebCertCommand::Issue(WebCertIssueArgs {
+            web_dir: web_dir.clone(),
+            name: "admin-iphone".to_owned(),
+            spoke: Some("iphone".to_owned()),
+            perms: "viewer".to_owned(),
+            days: 90,
+            hub_url: Some("https://192.0.2.10:8443".to_owned()),
+            qr: false,
+            out_file: None,
+        })),
+        &mut Vec::new(),
+    )
+    .await
+    .expect("hopak web cert issue");
+
+    let store = WebStore::open_dir(&web_dir).expect("open web store");
+    let before = store
+        .get_client_cert("admin-iphone")
+        .expect("query initial cert")
+        .expect("initial cert exists");
+    assert_eq!(before.permissions.to_csv(), "read");
+    assert!(before.cert_serial_hex.is_some(), "{before:?}");
+
+    let perms_text = run_web_cert_perms(
+        &rig.paths,
+        web_dir.clone(),
+        &before.cert_id,
+        "read,devices,defense",
+    )
+    .await;
+    assert!(
+        perms_text.contains("rotated certificate admin-iphone")
+            && perms_text.contains("to epoch 2")
+            && perms_text.contains("revoked old serial"),
+        "{perms_text}"
+    );
+    let pem_start = perms_text
+        .find("-----BEGIN CERTIFICATE-----")
+        .expect("reissued PEM in CLI output");
+    let reissued_der =
+        decode_pem_or_der(&perms_text.as_bytes()[pem_start..], "CERTIFICATE").expect("decode reissued PEM");
+    let claims = extract_leaf_claims(&reissued_der).expect("extract reissued leaf claims");
+    assert_eq!(claims.admin_id.as_deref(), Some(before.cert_id.as_str()));
+    assert!(claims.roles.contains(&CertRole::Admin), "{claims:?}");
+    assert!(
+        claims.perms.contains("read") && claims.perms.contains("devices") && claims.perms.contains("defense"),
+        "{claims:?}"
+    );
+
+    let after = store
+        .get_client_cert(&before.cert_id)
+        .expect("query rotated cert")
+        .expect("rotated cert exists");
+    assert_ne!(after.fingerprint, before.fingerprint);
+    assert_ne!(after.cert_serial_hex, before.cert_serial_hex);
+    assert_eq!(after.permissions.to_csv(), "read,devices,defense");
+
+    let crl_json = run_web_crl_json(&rig.paths, web_dir.clone()).await;
+    assert!(crl_json["crl_number"].as_u64().unwrap_or(0) >= 1, "{crl_json}");
+    assert_eq!(crl_json["entries_count"], 1, "{crl_json}");
+
+    let perms_text2 = run_web_cert_perms(&rig.paths, web_dir.clone(), &before.cert_id, "full").await;
+    assert!(perms_text2.contains("to epoch 3"), "{perms_text2}");
+    let crl_json2 = run_web_crl_json(&rig.paths, web_dir).await;
+    assert_eq!(crl_json2["entries_count"], 2, "{crl_json2}");
+}
+
+#[cfg(feature = "backend-quinn")]
+struct QuicCaFixture {
+    tmp: tempfile::TempDir,
+    root_key: std::path::PathBuf,
+    root_cert: std::path::PathBuf,
+    ica_key: std::path::PathBuf,
+    ica_cert: std::path::PathBuf,
+    ica_der: Vec<u8>,
+    node_csr: std::path::PathBuf,
+    mesh_hex: String,
+    mesh_id: hopak_proto::MeshId,
+}
+
+#[cfg(feature = "backend-quinn")]
+impl QuicCaFixture {
+    fn setup() -> Self {
+        use hopak::args::{QuicCaCsrArgs, QuicCaInitArgs, QuicCaInitIntermediateArgs};
+        use hopak::quic_ca;
+        use hopak_pki::{decode_pem_or_der, extract_basic_constraints};
+        use hopak_proto::MeshId;
+        use hopak_quinn::PqSig;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_key = tmp.path().join("root.key");
+        let root_cert = tmp.path().join("root.pem");
+        let ica_key = tmp.path().join("ica.key");
+        let ica_cert = tmp.path().join("ica.pem");
+        let node_state = tmp.path().join("node-state");
+        let node_csr = tmp.path().join("node.csr");
+        let mesh_hex = "11".repeat(32);
+        let mesh_id = MeshId::from_bytes([0x11; 32]);
+        let mut out = Vec::new();
+
+        quic_ca::init(
+            &QuicCaInitArgs {
+                ca_seed: root_key.clone(),
+                ca_cert: root_cert.clone(),
+                passphrase_file: None,
+                cn: Some("Hopak Test Root CA".to_owned()),
+                pem: true,
+                sig: PqSig::MlDsa87,
+            },
+            &mut out,
+        )
+        .expect("quic-ca init");
+        let root_der = decode_pem_or_der(&fs::read(&root_cert).unwrap(), "CERTIFICATE").unwrap();
+        assert_eq!(extract_basic_constraints(&root_der).unwrap(), (true, Some(1)));
+
+        quic_ca::csr(
+            &QuicCaCsrArgs {
+                state_dir: node_state,
+                out: node_csr.clone(),
+                mesh_id: Some(mesh_hex.clone()),
+                der: false,
+                sig: PqSig::MlDsa87,
+            },
+            &mut out,
+        )
+        .expect("quic-ca csr");
+
+        quic_ca::init_intermediate(
+            &QuicCaInitIntermediateArgs {
+                root_key: root_key.clone(),
+                root_cert: root_cert.clone(),
+                root_passphrase_file: None,
+                out_key: ica_key.clone(),
+                passphrase_file: None,
+                out_cert: ica_cert.clone(),
+                cn: "Hopak Mesh Issuing CA".to_owned(),
+                mesh_id: Some(mesh_hex.clone()),
+                subnets: vec!["192.0.2.0/24".to_owned()],
+                lifetime_days: 365,
+                pem: true,
+                sig: PqSig::MlDsa87,
+            },
+            &mut out,
+        )
+        .expect("quic-ca init-intermediate");
+        let ica_der = decode_pem_or_der(&fs::read(&ica_cert).unwrap(), "CERTIFICATE").unwrap();
+        assert_eq!(extract_basic_constraints(&ica_der).unwrap(), (true, Some(0)));
+
+        Self {
+            tmp,
+            root_key,
+            root_cert,
+            ica_key,
+            ica_cert,
+            ica_der,
+            node_csr,
+            mesh_hex,
+            mesh_id,
+        }
+    }
+
+    fn base_issue(
+        &self,
+        ca_seed: std::path::PathBuf,
+        ca_cert: Option<std::path::PathBuf>,
+        out_name: &str,
+    ) -> hopak::args::QuicCaIssueArgs {
+        hopak::args::QuicCaIssueArgs {
+            ca_seed,
+            ca_cert,
+            passphrase_file: None,
+            csr: Some(self.node_csr.clone()),
+            state_dir: None,
+            spki: None,
+            peer_key: None,
+            mesh_id: Some(self.mesh_hex.clone()),
+            roles: Vec::new(),
+            tags: Vec::new(),
+            rot: None,
+            os: None,
+            epoch: None,
+            out: self.tmp.path().join(out_name),
+            pem_chain: true,
+            lifetime_days: 90,
+            sig: hopak_quinn::PqSig::MlDsa87,
+        }
+    }
+}
+
+/// `hopak admin quic-ca` enforces strict 3-tier `RootCa -> IssuingCa -> Leaf` separation (refusing
+/// direct Root -> Leaf shortcuts, `IssuingCa` -> Sub-CA issuance, and incomplete SPV flags).
+#[cfg(feature = "backend-quinn")]
+#[test]
+fn quic_ca_enforces_strict_three_tier_hierarchy_separation() {
+    use hopak::args::QuicCaInitIntermediateArgs;
+    use hopak::quic_ca;
+    use hopak_pki::HardwareRot;
+    use hopak_quinn::PqSig;
+
+    let fx = QuicCaFixture::setup();
+    let mut out = Vec::new();
+
+    let root_leaf_err = quic_ca::issue(
+        &fx.base_issue(fx.root_key.clone(), Some(fx.root_cert.clone()), "bad1.pem"),
+        &mut out,
+    )
+    .expect_err("Tier-0 Root CA must never sign a leaf directly in 3-tier mode");
+    assert!(
+        format!("{root_leaf_err:#}").contains("pathLen=0"),
+        "{root_leaf_err:#}"
+    );
+    let _no_cert_err = quic_ca::issue(&fx.base_issue(fx.root_key.clone(), None, "bad2.pem"), &mut out)
+        .expect_err("PKCS#8 Root CA key must not bypass 3-tier --ca-cert check");
+
+    let _sub_err = quic_ca::init_intermediate(
+        &QuicCaInitIntermediateArgs {
+            root_key: fx.ica_key.clone(),
+            root_cert: fx.ica_cert.clone(),
+            root_passphrase_file: None,
+            out_key: fx.tmp.path().join("sub2.key"),
+            passphrase_file: None,
+            out_cert: fx.tmp.path().join("sub2.pem"),
+            cn: "Forbidden Tier-2 CA".to_owned(),
+            mesh_id: None,
+            subnets: Vec::new(),
+            lifetime_days: 90,
+            pem: true,
+            sig: PqSig::MlDsa87,
+        },
+        &mut out,
+    )
+    .expect_err("Tier-1 IssuingCa must not be accepted as Tier-0 RootCa");
+
+    let mut only_rot = fx.base_issue(fx.ica_key.clone(), Some(fx.ica_cert.clone()), "bad3.pem");
+    only_rot.rot = Some(HardwareRot::Tpm2);
+    assert!(quic_ca::issue(&only_rot, &mut out).is_err());
+
+    let mut only_os = fx.base_issue(fx.ica_key.clone(), Some(fx.ica_cert.clone()), "bad4.pem");
+    only_os.os = Some("linux:6.12.4".parse().unwrap());
+    assert!(quic_ca::issue(&only_os, &mut out).is_err());
+
+    let mut only_epoch = fx.base_issue(fx.ica_key.clone(), Some(fx.ica_cert.clone()), "bad5.pem");
+    only_epoch.epoch = Some(2);
+    assert!(quic_ca::issue(&only_epoch, &mut out).is_err());
+}
+
+/// `hopak admin quic-ca issue` stamps SPV & `AuthZ` `LeafClaims` onto Tier-2 operational leaves
+/// (honestly keeping CLI `--rot` at `SelfReported`), and `quic-ca crl` signs Issuing-CA CRLs.
+#[cfg(feature = "backend-quinn")]
+#[test]
+fn quic_ca_issues_spv_leaf_claims_and_issuing_ca_crls() {
+    use std::collections::BTreeSet;
+
+    use hopak::quic_ca;
+    use hopak_pki::{
+        AttestationLevel, CertRole, HardwareRot, OsFamily, OsPosture, OsVersion, PosturePolicy,
+        decode_pem_cert_chain_or_der, extract_basic_constraints, extract_leaf_claims,
+    };
+
+    let fx = QuicCaFixture::setup();
+    let mut out = Vec::new();
+
+    let mut tpm_issue = fx.base_issue(fx.ica_key.clone(), Some(fx.ica_cert.clone()), "hub-tpm.pem");
+    let tpm_chain_path = tpm_issue.out.clone();
+    tpm_issue.roles = vec![CertRole::Hub, CertRole::Gateway];
+    tpm_issue.tags = vec!["prod".to_owned(), "home".to_owned()];
+    tpm_issue.rot = Some(HardwareRot::Tpm2);
+    tpm_issue.os = Some("linux:6.12.4:arch".parse::<OsPosture>().unwrap());
+    tpm_issue.epoch = Some(3);
+    quic_ca::issue(&tpm_issue, &mut out).expect("issue TPM Tier-2 operational leaf");
+
+    let chain = decode_pem_cert_chain_or_der(&fs::read(&tpm_chain_path).unwrap()).unwrap();
+    assert_eq!(chain.len(), 2, "expected [leaf, issuing_ca] PEM chain");
+    assert_eq!(extract_basic_constraints(&chain[0]).unwrap(), (false, None));
+    assert_eq!(chain[1], fx.ica_der);
+
+    let tpm_claims = extract_leaf_claims(&chain[0]).expect("extract TPM leaf claims");
+    assert_eq!(tpm_claims.mesh_id, Some(fx.mesh_id));
+    assert!(tpm_claims.peer_key.is_some());
+    assert_eq!(
+        tpm_claims.roles,
+        BTreeSet::from([CertRole::Hub, CertRole::Gateway])
+    );
+    assert_eq!(
+        tpm_claims.tags,
+        BTreeSet::from(["home".to_owned(), "prod".to_owned()])
+    );
+    let tpm_posture = tpm_claims.posture.as_ref().expect("SPV posture present");
+    assert_eq!(tpm_posture.rot, HardwareRot::Tpm2);
+    assert_eq!(tpm_posture.os.to_claim_value(), "linux:6.12.4:arch");
+    assert_eq!(tpm_posture.attestation, AttestationLevel::SelfReported);
+    assert_eq!(tpm_posture.posture_epoch, 3);
+
+    let hw_rot_policy = PosturePolicy::require_hardware_rot()
+        .with_min_os_version(OsFamily::Linux, OsVersion::new(6, 6, 0))
+        .with_required_role(CertRole::Gateway)
+        .with_required_tag("prod");
+    tpm_claims
+        .evaluate_policy(&hw_rot_policy)
+        .expect("TPM leaf satisfies hardware-RoT + OS + AuthZ policy");
+    assert!(
+        tpm_claims
+            .evaluate_policy(&PosturePolicy::strict_hardware_attested())
+            .is_err(),
+        "unverified CLI `--rot` leaf must not bypass strict_hardware_attested()"
+    );
+
+    let mut sw_issue = fx.base_issue(fx.ica_key.clone(), Some(fx.ica_cert.clone()), "hub-sw.pem");
+    let sw_chain_path = sw_issue.out.clone();
+    sw_issue.roles = vec![CertRole::Hub];
+    sw_issue.rot = Some(HardwareRot::Software);
+    sw_issue.os = Some("linux:6.12.4".parse::<OsPosture>().unwrap());
+    quic_ca::issue(&sw_issue, &mut out).expect("issue software Tier-2 leaf");
+
+    let sw_chain = decode_pem_cert_chain_or_der(&fs::read(&sw_chain_path).unwrap()).unwrap();
+    let sw_claims = extract_leaf_claims(&sw_chain[0]).expect("extract software leaf claims");
+    assert_eq!(
+        sw_claims.posture.as_ref().map(|p| (p.rot, p.attestation)),
+        Some((HardwareRot::Software, AttestationLevel::SelfReported))
+    );
+    sw_claims
+        .evaluate_policy(&PosturePolicy::permissive())
+        .expect("permissive policy accepts software leaf");
+    assert!(
+        sw_claims
+            .evaluate_policy(&PosturePolicy::require_hardware_rot())
+            .is_err()
+    );
+
+    assert_issuing_ca_crl_and_reject_leaf_signer(&fx, &tpm_chain_path);
+}
+
+#[cfg(feature = "backend-quinn")]
+fn assert_issuing_ca_crl_and_reject_leaf_signer(fx: &QuicCaFixture, leaf_chain_path: &std::path::Path) {
+    use hopak::args::QuicCaCrlArgs;
+    use hopak::quic_ca;
+    use hopak_quinn::PqSig;
+
+    let mut out = Vec::new();
+    let crl_path = fx.tmp.path().join("ica.crl.pem");
+    quic_ca::crl(
+        &QuicCaCrlArgs {
+            ca_seed: fx.ica_key.clone(),
+            ca_cert: Some(fx.ica_cert.clone()),
+            passphrase_file: None,
+            out: crl_path.clone(),
+            crl_number: 1,
+            validity_days: 30,
+            revoke_certs: vec![leaf_chain_path.to_path_buf()],
+            revoke_serials: Vec::new(),
+            reason: Some("superseded".to_owned()),
+            pem: true,
+            sig: PqSig::MlDsa87,
+        },
+        &mut out,
+    )
+    .expect("Issuing CA signs CRL");
+    let crl_pem = fs::read_to_string(&crl_path).unwrap();
+    assert!(crl_pem.contains("-----BEGIN X509 CRL-----"), "{crl_pem}");
+
+    let _leaf_crl_err = quic_ca::crl(
+        &QuicCaCrlArgs {
+            ca_seed: fx.ica_key.clone(),
+            ca_cert: Some(leaf_chain_path.to_path_buf()),
+            passphrase_file: None,
+            out: fx.tmp.path().join("bad.crl"),
+            crl_number: 1,
+            validity_days: 30,
+            revoke_certs: Vec::new(),
+            revoke_serials: Vec::new(),
+            reason: None,
+            pem: true,
+            sig: PqSig::MlDsa87,
+        },
+        &mut out,
+    )
+    .expect_err("end-entity leaf certificate must never sign a CRL");
 }

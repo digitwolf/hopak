@@ -14,16 +14,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use hopak_pki::{
-    CaSigner, DEFAULT_ROOT_CA_LIFETIME_SECS, IpSubtree, LeafUsage, NameConstraintsSpec, OFFICIAL_ROOT_CAS,
-    PkiKeyPair, PkiSigAlg, RevokedSerialEntry, SubjectAltName, VerifiedCsr, cert_sha256_hex,
-    decode_pem_or_der, encode_pem, extract_cert_serial as pki_extract_serial, extract_cert_validity,
-    peer_mesh_dns_name,
+    DEFAULT_ROOT_CA_LIFETIME_SECS, IpSubtree, IssuingCa, LeafClaims, LeafUsage, NameConstraintsSpec,
+    OFFICIAL_ROOT_CAS, PkiKeyPair, PkiSigAlg, RevokedSerialEntry, RootCa, SubjectAltName, VerifiedCsr,
+    cert_sha256_hex, decode_pem_cert_chain_or_der, decode_pem_or_der, encode_pem, extract_basic_constraints,
+    extract_cert_serial as pki_extract_serial, extract_cert_validity, peer_mesh_dns_name,
 };
-use hopak_proto::{MeshId, RevocationReason, WgPublicKey};
+use hopak_proto::{AttestationLevel, MeshId, RevocationReason, SecurityPosture, WgPublicKey};
 use hopak_quinn::certs::PEER_SAN_DNS;
 use hopak_quinn::{
     CaSecretSeed, OwnerCaSigner, PqSig, RevokedCertEntry, SECRET_LEN, build_participant_csr,
-    derive_participant_spki_from_seed, peer_uri,
+    derive_participant_spki_from_seed,
 };
 use hopak_trust::seal::{self, NONCE_LEN, SALT_LEN, SealPurpose, SealV2Context};
 use hopak_trust::{Passphrase, SealParams};
@@ -184,42 +184,22 @@ fn save_ca_key(
     }
 }
 
-/// Initializes an offline Owner Root CA (`init`).
+/// Initializes an offline Tier-0 [`RootCa`] (`cA=true, pathLen=1`, 25-year `GeneralizedTime`,
+/// optionally Argon2id `hpkseal`-v2 sealed) (`init`).
 ///
-/// When neither `--passphrase-file`, `--cn`, nor `--pem` is supplied, preserves the exact legacy
-/// 32-byte `OwnerCaSigner` seed layout; otherwise generates a 25-year `GeneralizedTime` `CaSigner`
-/// Root CA (optionally Argon2id `hpkseal`-sealed).
+/// The resulting Root CA can only sign Tier-1 [`IssuingCa`] certificates (`init-intermediate`) and
+/// Root CRLs (`crl`); direct `Root -> Leaf` issuance is forbidden in 3-tier mode.
 pub fn init(args: &QuicCaInitArgs, out: &mut impl Write) -> anyhow::Result<()> {
-    if args.passphrase_file.is_none() && args.cn.is_none() && !args.pem {
-        let mut raw_seed = Zeroizing::new([0_u8; SECRET_LEN]);
-        getrandom::fill(raw_seed.as_mut_slice()).context("drawing OS randomness for Owner CA seed")?;
-        let signer = OwnerCaSigner::new(CaSecretSeed::from_bytes(&raw_seed), args.sig);
-        let ca_cert = signer
-            .root_ca_cert_der()
-            .context("generating Owner Root CA certificate")?;
-        write_atomic_0600(&args.ca_seed, raw_seed.as_slice())?;
-        write_public_file(&args.ca_cert, ca_cert.as_ref())?;
-        writeln!(
-            out,
-            "owner-ca initialized ({}): seed {}, root cert {} ({} bytes)",
-            args.sig,
-            args.ca_seed.display(),
-            args.ca_cert.display(),
-            ca_cert.as_ref().len()
-        )?;
-        return Ok(());
-    }
-
     let key_pair = PkiKeyPair::generate(pki_alg_of(args.sig)).context("generating Root CA keypair")?;
     let protection = save_ca_key(&args.ca_seed, &key_pair, args.passphrase_file.as_deref())?;
     let cn = args.cn.as_deref().unwrap_or("Hopak Mesh Root CA");
-    let root = CaSigner::new_root(
+    let root = RootCa::new_root(
         key_pair,
         cn,
         now_unix().saturating_sub(60),
         DEFAULT_ROOT_CA_LIFETIME_SECS,
     )
-    .context("signing Root CA certificate")?;
+    .context("signing Tier-0 Root CA certificate")?;
     if args.pem {
         write_public_file(&args.ca_cert, root.cert_pem().as_bytes())?;
     } else {
@@ -236,13 +216,14 @@ pub fn init(args: &QuicCaInitArgs, out: &mut impl Write) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Mints a 3-tier Intermediate Issuing CA (`pathLen=0`, optional critical `NameConstraints`).
+/// Mints a Tier-1 [`IssuingCa`] (`cA=true, pathLen=0`, optional critical `NameConstraints`) signed
+/// strictly by a Tier-0 [`RootCa`].
 pub fn init_intermediate(args: &QuicCaInitIntermediateArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let root_key = load_pki_key(&args.root_key, args.root_passphrase_file.as_deref(), args.sig)?;
     let root_cert_raw = fs::read(&args.root_cert)
         .with_context(|| format!("reading Root CA cert {}", args.root_cert.display()))?;
-    let root_signer =
-        CaSigner::from_key_and_cert(root_key, &root_cert_raw).context("loading offline Root CA signer")?;
+    let root_signer = RootCa::from_key_and_cert(root_key, &root_cert_raw)
+        .context("loading offline Tier-0 Root CA signer")?;
 
     let constraints = if let Some(mesh_hex) = &args.mesh_id {
         let mesh_id = parse_mesh_id_hex(mesh_hex)?;
@@ -261,14 +242,14 @@ pub fn init_intermediate(args: &QuicCaInitIntermediateArgs, out: &mut impl Write
     let ica_key = PkiKeyPair::generate(pki_alg_of(args.sig)).context("generating Intermediate CA keypair")?;
     let protection = save_ca_key(&args.out_key, &ica_key, args.passphrase_file.as_deref())?;
     let ica = root_signer
-        .issue_intermediate(
+        .issue_issuing_ca(
             ica_key,
             &args.cn,
             constraints.as_ref(),
             now_unix().saturating_sub(60),
             args.lifetime_days.saturating_mul(DAY),
         )
-        .context("signing Intermediate Issuing CA certificate")?;
+        .context("signing Tier-1 Intermediate Issuing CA certificate")?;
 
     if args.pem {
         write_public_file(&args.out_cert, ica.cert_pem().as_bytes())?;
@@ -388,36 +369,84 @@ fn resolve_subject_peer_and_spki(args: &QuicCaIssueArgs) -> anyhow::Result<(WgPu
     }
 }
 
-/// Signs a participant X.509 v3 certificate or `[leaf, ca_cert]` PEM chain (`issue`).
+fn build_requested_posture(args: &QuicCaIssueArgs) -> anyhow::Result<Option<SecurityPosture>> {
+    match (args.rot, args.os.as_ref(), args.epoch) {
+        (None, None, None) => Ok(None),
+        (Some(rot), Some(os), epoch) => {
+            // CLI `--rot` carries no cryptographic hardware attestation chain, so it is always
+            // stamped `AttestationLevel::SelfReported` (never `HardwareAttested` without verified
+            // hardware evidence).
+            Ok(Some(SecurityPosture::new(
+                os.clone(),
+                rot,
+                AttestationLevel::SelfReported,
+                epoch.unwrap_or(1),
+            )))
+        }
+        (Some(_), None, _) => {
+            bail!("`--rot` requires `--os <FAMILY:VERSION>` (e.g. `linux:6.12.4` or `ios:18.2.0`)")
+        }
+        (None, Some(_), _) => {
+            bail!("`--os` requires `--rot <ROT>` (e.g. `tpm2`, `secure-enclave`, or `software`)")
+        }
+        (None, None, Some(_)) => {
+            bail!("`--epoch` requires both `--rot <ROT>` and `--os <FAMILY:VERSION>`")
+        }
+    }
+}
+
+/// Signs a Tier-2 operational participant X.509 v3 leaf certificate (or `[leaf, issuing_ca]` PEM
+/// chain) strictly from a Tier-1 [`IssuingCa`] (`issue`).
+///
+/// Direct `Root -> Leaf` signing is forbidden in 3-tier mode: passing a Tier-0 Root CA certificate
+/// (`pathLen >= 1`) fails closed.
 pub fn issue(args: &QuicCaIssueArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let (peer_key, spki_der) = resolve_subject_peer_and_spki(args)?;
     let now = now_unix();
     let lifetime_secs = args.lifetime_days.saturating_mul(DAY);
     let mesh_id = args.mesh_id.as_deref().map(parse_mesh_id_hex).transpose()?;
+    let requested_posture = build_requested_posture(args)?;
 
     if let Some(ca_cert_path) = &args.ca_cert {
         let ca_key = load_pki_key(&args.ca_seed, args.passphrase_file.as_deref(), args.sig)?;
         let ca_cert_raw = fs::read(ca_cert_path)
-            .with_context(|| format!("reading Issuing CA cert {}", ca_cert_path.display()))?;
-        let signer =
-            CaSigner::from_key_and_cert(ca_key, &ca_cert_raw).context("loading Issuing CA signer")?;
+            .with_context(|| format!("reading Tier-1 Issuing CA cert {}", ca_cert_path.display()))?;
+        let signer = IssuingCa::from_key_and_cert(ca_key, &ca_cert_raw).context(
+            "loading Tier-1 Issuing CA signer (only pathLen=0 Issuing CAs may sign leaves; \
+             Root CAs are forbidden)",
+        )?;
         let dns = match mesh_id {
             Some(mid) => peer_mesh_dns_name(peer_key, mid),
             None => PEER_SAN_DNS.to_owned(),
         };
-        let sans = [SubjectAltName::Dns(dns), SubjectAltName::Uri(peer_uri(peer_key))];
+        let mut claims = LeafClaims::new().with_peer_key(peer_key);
+        if let Some(mid) = mesh_id {
+            claims = claims.with_mesh_id(mid);
+        }
+        for &role in &args.roles {
+            claims = claims.with_role(role);
+        }
+        for tag in &args.tags {
+            claims = claims.with_tag(tag);
+        }
+        if let Some(posture) = requested_posture {
+            claims = claims.with_posture(posture);
+        }
+
+        let transport_sans = [SubjectAltName::Dns(dns)];
         let cn = format!("hopak-peer-{peer_key}");
         let short_cn = cn.get(..cn.len().min(32)).unwrap_or("hopak-peer");
         let leaf_der = signer
-            .issue_leaf_for_spki(
+            .issue_operational_leaf(
                 &spki_der,
                 short_cn,
-                &sans,
+                &transport_sans,
+                &claims,
                 LeafUsage::MutualPeerAuth,
                 now.saturating_sub(60),
                 lifetime_secs,
             )
-            .context("signing 3-tier participant certificate")?;
+            .context("signing 3-tier Tier-2 operational leaf certificate")?;
         if args.pem_chain {
             let mut bundle = encode_pem("CERTIFICATE", &leaf_der);
             bundle.push_str(&signer.cert_pem());
@@ -438,12 +467,19 @@ pub fn issue(args: &QuicCaIssueArgs, out: &mut impl Write) -> anyhow::Result<()>
         return Ok(());
     }
 
+    if !args.roles.is_empty() || !args.tags.is_empty() || requested_posture.is_some() {
+        bail!(
+            "SPV and AuthZ claim flags (`--role`, `--tag`, `--rot`, `--os`, `--epoch`) require 3-tier \
+             Tier-1 Issuing CA mode (`--ca-cert <PATH>`)"
+        );
+    }
+
     let raw = Zeroizing::new(
         fs::read(&args.ca_seed).with_context(|| format!("reading CA seed {}", args.ca_seed.display()))?,
     );
     let seed_arr: [u8; SECRET_LEN] = raw.as_slice().try_into().map_err(|_err| {
         anyhow::anyhow!(
-            "3-tier / sealed CA key {} requires `--ca-cert <PATH>`",
+            "3-tier / sealed CA key {} requires a Tier-1 Issuing CA certificate via `--ca-cert <PATH>`",
             args.ca_seed.display()
         )
     })?;
@@ -464,6 +500,30 @@ pub fn issue(args: &QuicCaIssueArgs, out: &mut impl Write) -> anyhow::Result<()>
     Ok(())
 }
 
+fn collect_crl_serials(args: &QuicCaCrlArgs) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut serials = Vec::with_capacity(args.revoke_certs.len() + args.revoke_serials.len());
+    for cert_path in &args.revoke_certs {
+        let raw =
+            fs::read(cert_path).with_context(|| format!("reading certificate {}", cert_path.display()))?;
+        let chain = decode_pem_cert_chain_or_der(&raw)
+            .with_context(|| format!("decoding certificate {}", cert_path.display()))?;
+        let Some(leaf_der) = chain.first() else {
+            bail!(
+                "certificate file {} contains no certificates",
+                cert_path.display()
+            );
+        };
+        let serial = pki_extract_serial(leaf_der)
+            .with_context(|| format!("extracting serial from {}", cert_path.display()))?;
+        serials.push(serial);
+    }
+    for hex_serial in &args.revoke_serials {
+        let serial = parse_hex(hex_serial).with_context(|| format!("invalid hex serial {hex_serial:?}"))?;
+        serials.push(serial);
+    }
+    Ok(serials)
+}
+
 /// Signs an RFC 5280 X.509 v2 CRL (`crl`).
 pub fn crl(args: &QuicCaCrlArgs, out: &mut impl Write) -> anyhow::Result<()> {
     let now = now_unix();
@@ -476,39 +536,44 @@ pub fn crl(args: &QuicCaCrlArgs, out: &mut impl Write) -> anyhow::Result<()> {
         None => None,
     };
 
-    let mut serials = Vec::new();
-    for cert_path in &args.revoke_certs {
-        let raw =
-            fs::read(cert_path).with_context(|| format!("reading certificate {}", cert_path.display()))?;
-        let der = decode_pem_or_der(&raw, "CERTIFICATE")
-            .with_context(|| format!("decoding certificate {}", cert_path.display()))?;
-        let serial = pki_extract_serial(&der)
-            .with_context(|| format!("extracting serial from {}", cert_path.display()))?;
-        serials.push(serial);
-    }
-    for hex_serial in &args.revoke_serials {
-        let serial = parse_hex(hex_serial).with_context(|| format!("invalid hex serial {hex_serial:?}"))?;
-        serials.push(serial);
-    }
-
+    let serials = collect_crl_serials(args)?;
+    let revoked_count = serials.len();
     let next_update = now.saturating_add(args.validity_days.saturating_mul(DAY));
     if let Some(ca_cert_path) = &args.ca_cert {
         let ca_key = load_pki_key(&args.ca_seed, args.passphrase_file.as_deref(), args.sig)?;
         let ca_cert_raw =
             fs::read(ca_cert_path).with_context(|| format!("reading CA cert {}", ca_cert_path.display()))?;
-        let signer = CaSigner::from_key_and_cert(ca_key, &ca_cert_raw).context("loading CA signer")?;
+        let cert_der = decode_pem_or_der(&ca_cert_raw, "CERTIFICATE")
+            .with_context(|| format!("decoding CA cert {}", ca_cert_path.display()))?;
+        let (is_ca, path_len) = extract_basic_constraints(&cert_der)
+            .with_context(|| format!("inspecting BasicConstraints of {}", ca_cert_path.display()))?;
+        if !is_ca {
+            bail!(
+                "certificate {} is not a CA (cA=false) and cannot sign a CRL",
+                ca_cert_path.display()
+            );
+        }
         let pki_entries: Vec<RevokedSerialEntry> = serials
-            .iter()
-            .cloned()
+            .into_iter()
             .map(|serial| RevokedSerialEntry {
                 serial,
                 revoked_at: now,
                 reason,
             })
             .collect();
-        let issued = signer
-            .issue_crl(args.crl_number, now, next_update, &pki_entries)
-            .context("signing X.509 v2 CRL")?;
+        let issued = if path_len == Some(0) {
+            let signer = IssuingCa::from_key_and_cert(ca_key, &cert_der)
+                .context("loading Tier-1 Issuing CA signer for CRL")?;
+            signer
+                .issue_crl(args.crl_number, now, next_update, &pki_entries)
+                .context("signing Tier-1 Issuing CA X.509 v2 CRL")?
+        } else {
+            let signer = RootCa::from_key_and_cert(ca_key, &cert_der)
+                .context("loading Tier-0 Root CA signer for CRL")?;
+            signer
+                .issue_crl(args.crl_number, now, next_update, &pki_entries)
+                .context("signing Tier-0 Root CA X.509 v2 CRL")?
+        };
         if args.pem {
             write_public_file(&args.out, issued.crl_pem.as_bytes())?;
         } else {
@@ -526,8 +591,7 @@ pub fn crl(args: &QuicCaCrlArgs, out: &mut impl Write) -> anyhow::Result<()> {
         })?;
         let signer = OwnerCaSigner::new(CaSecretSeed::from_bytes(&seed_arr), args.sig);
         let entries: Vec<RevokedCertEntry> = serials
-            .iter()
-            .cloned()
+            .into_iter()
             .map(|serial| RevokedCertEntry {
                 serial,
                 revoked_at: now,
@@ -546,10 +610,9 @@ pub fn crl(args: &QuicCaCrlArgs, out: &mut impl Write) -> anyhow::Result<()> {
 
     writeln!(
         out,
-        "issued {} X.509 v2 CRL #{} ({} revoked entries, valid {} days, {}) to {}",
+        "issued {} X.509 v2 CRL #{} ({revoked_count} revoked entries, valid {} days, {}) to {}",
         args.sig,
         args.crl_number,
-        serials.len(),
         args.validity_days,
         if args.pem { "PEM" } else { "DER" },
         args.out.display()

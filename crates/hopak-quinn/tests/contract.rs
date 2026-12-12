@@ -132,6 +132,7 @@ fn deterministic_spki_keys_owner_ca_cross_check_and_secret_debug() {
         root_ca_cert_der: root2.to_vec(),
         participant_cert_der: leaf1.to_vec(),
     });
+    ca_settings.require_three_tier = false;
     let bundle =
         build_node_cert_with_seed(pk, &id_seed, &ca_settings).expect("cross-verified OwnerCa bundle");
     assert_eq!(bundle.spki_der, spki);
@@ -282,6 +283,7 @@ fn build_owner_ca_node_settings(
         root_ca_cert_der: root_der.to_vec(),
         participant_cert_der: cert,
     });
+    set.require_three_tier = false;
     set
 }
 

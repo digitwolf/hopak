@@ -7,10 +7,10 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{self, EcdsaKeyPair, KeyPair as _, PqdsaKeyPair, PqdsaSigningAlgorithm};
 use hkdf::Hkdf;
 use hopak_pki::{
-    ChainVerifyError, LeafUsage, PkiError, PkiKeyPair, PkiSigAlg, SignedCsr, SubjectAltName, TrustPolicy,
-    TrustStore, build_csr, peer_mesh_dns_name,
+    ChainVerifyError, LeafClaims, LeafUsage, PkiError, PkiKeyPair, PkiSigAlg, SignedCsr, SubjectAltName,
+    TrustPolicy, TrustStore, build_csr, peer_mesh_dns_name,
 };
-use hopak_proto::{MeshId, WgPublicKey};
+use hopak_proto::{MeshId, SecurityPosture, WgPublicKey};
 use hopak_trust::WgSecretKey;
 use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime, alg_id,
@@ -502,7 +502,16 @@ pub fn build_participant_csr(
         Some(mid) => peer_mesh_dns_name(peer_key, mid),
         None => PEER_SAN_DNS.to_owned(),
     };
-    let sans = [SubjectAltName::Dns(dns), SubjectAltName::Uri(peer_uri(peer_key))];
+    let mut sans = vec![SubjectAltName::Dns(dns), SubjectAltName::Uri(peer_uri(peer_key))];
+    if let Some(mid) = mesh_id {
+        let mut mesh_sans = hopak_pki::LeafClaims::new()
+            .with_mesh_id(mid)
+            .to_uri_sans()
+            .map_err(|_err| QuinnError::Certificate {
+                what: "encoding mesh_id URI SAN for participant CSR",
+            })?;
+        sans.append(&mut mesh_sans);
+    }
     build_csr(&kp, &peer_cn(peer_key), &sans).map_err(|_err| QuinnError::Certificate {
         what: "building participant PKCS#10 CSR",
     })
@@ -510,23 +519,25 @@ pub fn build_participant_csr(
 
 /// Resolves the effective plural [`TrustStore`] for `CertMode::OwnerCa` from `settings`.
 pub(crate) fn resolve_owner_ca_trust_store(settings: &QuinnSettings) -> Result<TrustStore, QuinnError> {
-    if matches!(settings.ca_trust, TrustPolicy::OfficialOnly)
+    let store = if matches!(settings.ca_trust, TrustPolicy::OfficialOnly)
         && let Some(mat) = settings.owner_ca.as_ref()
         && !mat.root_ca_cert_der.is_empty()
     {
-        return TrustStore::from_policy(&TrustPolicy::Explicit {
+        TrustStore::from_policy(&TrustPolicy::Explicit {
             roots_der: vec![mat.root_ca_cert_der.clone()],
         })
         .map_err(|_err| QuinnError::Certificate {
             what: "owner-CA root certificate failed trust-anchor parsing",
-        });
-    }
-    TrustStore::from_policy(&settings.ca_trust).map_err(|_err| QuinnError::Certificate {
-        what: "loading multi-root CA trust store failed",
-    })
+        })?
+    } else {
+        TrustStore::from_policy(&settings.ca_trust).map_err(|_err| QuinnError::Certificate {
+            what: "loading multi-root CA trust store failed",
+        })?
+    };
+    Ok(store.with_require_three_tier(settings.require_three_tier))
 }
 
-fn verify_local_owner_ca_chain(
+pub(crate) fn verify_local_owner_ca_chain(
     store: &TrustStore,
     leaf: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
@@ -622,7 +633,7 @@ fn build_node_cert_from_key_pair(
             serial_input.extend_from_slice(&not_before.to_be_bytes());
             serial_input.extend_from_slice(&spki_der);
             let serial = deterministic_serial(LEAF_SERIAL_LABEL, &serial_input);
-            let extensions = encode_leaf_extensions(peer_key);
+            let extensions = encode_leaf_extensions_with_posture(peer_key, settings.local_posture.as_ref());
             let tbs = encode_tbs(&serial, alg, &dn, &validity, &dn, &spki_der, &extensions);
             let cert = CertificateDer::from(sign_tbs(key_pair, alg, &tbs)?);
             let parsed = EndEntityCert::try_from(&cert).map_err(|_err| QuinnError::Certificate {
@@ -1005,7 +1016,7 @@ pub(crate) fn verify_cert_validity_window(
     if now_unix < not_before {
         return Err(CertValidityError::NotValidYet);
     }
-    if now_unix > not_after {
+    if now_unix >= not_after {
         return Err(CertValidityError::Expired);
     }
     Ok(())
@@ -1096,16 +1107,22 @@ pub(crate) fn parse_peer_server_name(server_name: &ServerName<'_>) -> Option<WgP
     parse_peer_server_name_with_mesh(server_name).map(|(pk, _mesh)| pk)
 }
 
-/// Extracts the `WgPublicKey` encoded in `urn:hopak:peer:<HEX64>` of `cert`'s SAN URI list.
+/// Extracts the unique `WgPublicKey` encoded in `urn:hopak:peer:<HEX64>` of `cert`'s SAN URI
+/// list. Returns `None` if absent, malformed, or duplicated (eliminating first-wins vs last-wins
+/// parser differentials with `hopak_pki::extract_leaf_claims`).
 pub(crate) fn extract_peer_key(cert: &EndEntityCert<'_>) -> Option<WgPublicKey> {
+    let mut found: Option<WgPublicKey> = None;
     for uri in cert.valid_uri_names() {
-        if let Some(hex_key) = uri.strip_prefix(PEER_URI_PREFIX)
-            && let Some(bytes) = decode_hex_32(hex_key)
-        {
-            return Some(WgPublicKey::from_bytes(bytes));
+        if let Some(hex_key) = uri.strip_prefix(PEER_URI_PREFIX) {
+            let bytes = decode_hex_32(hex_key)?;
+            let key = WgPublicKey::from_bytes(bytes);
+            if found.is_some() {
+                return None;
+            }
+            found = Some(key);
         }
     }
-    None
+    found
 }
 
 /// Formats `urn:hopak:peer:<HEX64>`.
@@ -1599,6 +1616,13 @@ fn encode_ca_extensions() -> Vec<u8> {
 }
 
 fn encode_leaf_extensions(peer_key: WgPublicKey) -> Vec<u8> {
+    encode_leaf_extensions_with_posture(peer_key, None)
+}
+
+fn encode_leaf_extensions_with_posture(
+    peer_key: WgPublicKey,
+    local_posture: Option<&SecurityPosture>,
+) -> Vec<u8> {
     // BasicConstraints: cA = FALSE (omitted per DER DEFAULT rule -> empty SEQUENCE).
     let bc_val = der_tlv(0x30, &[]);
     let bc_ext = encode_extension(OID_BASIC_CONSTRAINTS, true, &bc_val);
@@ -1612,13 +1636,22 @@ fn encode_leaf_extensions(peer_key: WgPublicKey) -> Vec<u8> {
     eku_inner.extend_from_slice(&server_auth);
     eku_inner.extend_from_slice(&client_auth);
     let eku_ext = encode_extension(OID_EXT_KEY_USAGE, false, &der_tlv(0x30, &eku_inner));
-    // SubjectAltName: dNSName [2] + uniformResourceIdentifier [6].
+    // SubjectAltName: dNSName [2] + uniformResourceIdentifier [6] (+ optional SPV posture URIs).
     let dns_gn = der_tlv(0x82, PEER_SAN_DNS.as_bytes());
     let uri = peer_uri(peer_key);
     let uri_gn = der_tlv(0x86, uri.as_bytes());
-    let mut san_inner = Vec::with_capacity(dns_gn.len() + uri_gn.len());
+    let mut san_inner = Vec::with_capacity(dns_gn.len() + uri_gn.len() + 128);
     san_inner.extend_from_slice(&dns_gn);
     san_inner.extend_from_slice(&uri_gn);
+    if let Some(posture) = local_posture
+        && let Ok(extra_sans) = LeafClaims::new().with_posture(posture.clone()).to_uri_sans()
+    {
+        for san in extra_sans {
+            if let Ok(encoded) = san.to_der() {
+                san_inner.extend_from_slice(&encoded);
+            }
+        }
+    }
     let san_ext = encode_extension(OID_SUBJECT_ALT_NAME, false, &der_tlv(0x30, &san_inner));
 
     let mut seq = Vec::with_capacity(bc_ext.len() + ku_ext.len() + eku_ext.len() + san_ext.len());

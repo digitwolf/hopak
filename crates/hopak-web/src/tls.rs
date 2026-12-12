@@ -19,7 +19,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::Router;
-use hopak_pki::HOPAK_ROOT_E1_P521_DER;
+use hopak_pki::{
+    CERT_MAX_LIFETIME_SECS, CertValidityError, ChainVerifyError, HOPAK_ROOT_E1_P521_DER, LeafClaims,
+    LeafUsage, PkiError, PosturePolicy, TrustStore, extract_leaf_claims, verify_cert_validity_window,
+};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -51,6 +54,10 @@ use crate::store::WebStore;
 /// Shared live DER-encoded RFC 5280 CRL handle consulted by the mTLS verifier on every handshake.
 pub type LiveCrlHandle = Arc<RwLock<Option<Vec<u8>>>>;
 
+/// Shared live Security Posture Verification (SPV) policy handle enforced on incoming mTLS admin
+/// client certificates on every TLS 1.3 handshake.
+pub type LivePosturePolicyHandle = Arc<RwLock<PosturePolicy>>;
+
 /// Shared live server [`CertifiedKey`] handle consulted on every TLS handshake so automatic
 /// server certificate renewal takes effect without restarting `hopak-web`.
 pub type LiveServerCertHandle = Arc<RwLock<Arc<CertifiedKey>>>;
@@ -78,6 +85,9 @@ pub struct PeerTlsInfo {
     /// Uppercase SHA-256 fingerprint of the client's verified X.509 certificate, when mTLS was
     /// presented and accepted by `rustls`.
     pub client_cert_fingerprint: Option<String>,
+    /// Extracted structured `AuthN`/`AuthZ`/SPV claims from the verified client certificate, when
+    /// mTLS was presented.
+    pub client_claims: Option<LeafClaims>,
 }
 
 /// Summary of actions taken during one background PKI/CRL maintenance tick.
@@ -125,6 +135,25 @@ pub fn build_tls_acceptor_live_with_acme(
     live_crl: LiveCrlHandle,
     acme_challenges: AcmeChallengeRegistry,
 ) -> Result<(TlsAcceptor, LiveServerCertHandle), WebError> {
+    build_tls_acceptor_live_with_acme_and_posture(
+        ca,
+        server,
+        live_crl,
+        acme_challenges,
+        Arc::new(RwLock::new(PosturePolicy::permissive())),
+    )
+}
+
+/// Builds a TLS 1.3-only `tokio_rustls::TlsAcceptor` with hot-reloadable CRL, hot-reloadable Hopak
+/// server certificate, live ACME resolution, and live Security Posture Verification (SPV) policy
+/// enforcement on incoming mTLS client certificates.
+pub fn build_tls_acceptor_live_with_acme_and_posture(
+    ca: &AdminCa,
+    server: &ServerCertBundle,
+    live_crl: LiveCrlHandle,
+    acme_challenges: AcmeChallengeRegistry,
+    posture_policy: LivePosturePolicyHandle,
+) -> Result<(TlsAcceptor, LiveServerCertHandle), WebError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     roots
@@ -145,6 +174,7 @@ pub fn build_tls_acceptor_live_with_acme(
         inner: base_verifier,
         ca_cert_der: ca.cert_der.clone(),
         live_crl,
+        posture_policy,
     });
     let initial_cert = build_certified_key(&provider, ca, server)?;
     let live_cert: LiveServerCertHandle = Arc::new(RwLock::new(Arc::new(initial_cert)));
@@ -357,6 +387,7 @@ struct CrlAwareClientVerifier {
     inner: Arc<dyn ClientCertVerifier>,
     ca_cert_der: Vec<u8>,
     live_crl: LiveCrlHandle,
+    posture_policy: LivePosturePolicyHandle,
 }
 
 impl ClientCertVerifier for CrlAwareClientVerifier {
@@ -378,29 +409,88 @@ impl ClientCertVerifier for CrlAwareClientVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
-        let crl_guard = self
-            .live_crl
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(crl_der) = crl_guard.as_deref() {
-            verify_leaf_cert_webpki(
-                end_entity.as_ref(),
-                &self.ca_cert_der,
-                Some(crl_der),
-                webpki::KeyUsage::client_auth(),
-                now,
-            )
-            .map_err(|err| match err {
-                webpki::Error::CertRevoked => rustls::Error::InvalidCertificate(CertificateError::Revoked),
-                webpki::Error::CertExpired { .. } | webpki::Error::CrlExpired { .. } => {
-                    rustls::Error::InvalidCertificate(CertificateError::Expired)
-                }
-                webpki::Error::CertNotValidYet { .. } => {
+        // Enforce mandatory <= 360-day leaf lifetime and validity window on every mTLS client
+        // certificate (P0-5 / Invariant 3).
+        verify_cert_validity_window(end_entity.as_ref(), now.as_secs(), CERT_MAX_LIFETIME_SECS).map_err(
+            |reason| match reason {
+                CertValidityError::Expired => rustls::Error::InvalidCertificate(CertificateError::Expired),
+                CertValidityError::NotValidYet => {
                     rustls::Error::InvalidCertificate(CertificateError::NotValidYet)
                 }
-                _ => rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
-            })?;
+                CertValidityError::ExceedsMaxLifetime | CertValidityError::Malformed => {
+                    rustls::Error::InvalidCertificate(CertificateError::BadEncoding)
+                }
+            },
+        )?;
+
+        let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
+
+        {
+            let crl_guard = self
+                .live_crl
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !intermediates.is_empty() {
+                // 3-tier `E1 -> IssuingCa -> Leaf` chain: verify via the official Hopak TrustStore
+                // (with P-256 leaf compatibility) and the live CRL instead of forcing 2-tier
+                // verification against `self.ca_cert_der` alone.
+                let store = TrustStore::official()
+                    .map_err(|_err| rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer))?
+                    .with_p256_leaf_compat(true);
+                let crl_slice: &[Vec<u8>] = crl_guard.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
+                store
+                    .verify_chain(
+                        end_entity,
+                        intermediates,
+                        crl_slice,
+                        LeafUsage::ClientAuth,
+                        None,
+                        now,
+                    )
+                    .map_err(|err| map_pki_error_to_rustls(&err))?;
+            } else if let Some(crl_der) = crl_guard.as_deref() {
+                verify_leaf_cert_webpki(
+                    end_entity.as_ref(),
+                    &self.ca_cert_der,
+                    Some(crl_der),
+                    webpki::KeyUsage::client_auth(),
+                    now,
+                )
+                .map_err(|err| match err {
+                    webpki::Error::CertRevoked => {
+                        rustls::Error::InvalidCertificate(CertificateError::Revoked)
+                    }
+                    webpki::Error::CertExpired { .. } | webpki::Error::CrlExpired { .. } => {
+                        rustls::Error::InvalidCertificate(CertificateError::Expired)
+                    }
+                    webpki::Error::CertNotValidYet { .. } => {
+                        rustls::Error::InvalidCertificate(CertificateError::NotValidYet)
+                    }
+                    _ => rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
+                })?;
+            }
+        }
+
+        // Unconditionally parse and validate Hopak URI SAN claims during the TLS 1.3 handshake so
+        // malformed claims fail closed immediately instead of being silently dropped (P1-2).
+        let claims = extract_leaf_claims(end_entity.as_ref())
+            .map_err(|_err| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+
+        // Enforce hub's Security Posture Verification (SPV) & Cert-AuthZ preferences on mTLS admin clients.
+        let policy = self
+            .posture_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if policy.has_constraints()
+            && let Err(violation) = policy.evaluate(claims.posture.as_ref(), &claims.roles, &claims.tags)
+        {
+            warn!(
+                violation = %violation,
+                "rejected admin mTLS client certificate failing local SPV policy"
+            );
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
         }
         Ok(verified)
     }
@@ -425,6 +515,42 @@ impl ClientCertVerifier for CrlAwareClientVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
+    }
+}
+
+fn map_pki_error_to_rustls(err: &PkiError) -> rustls::Error {
+    match err {
+        PkiError::Validity {
+            reason: CertValidityError::Expired,
+        }
+        | PkiError::Chain {
+            kind: ChainVerifyError::CertExpired | ChainVerifyError::CrlExpired,
+        } => rustls::Error::InvalidCertificate(CertificateError::Expired),
+        PkiError::Validity {
+            reason: CertValidityError::NotValidYet,
+        }
+        | PkiError::Chain {
+            kind: ChainVerifyError::CertNotValidYet,
+        } => rustls::Error::InvalidCertificate(CertificateError::NotValidYet),
+        PkiError::Chain {
+            kind: ChainVerifyError::Revoked,
+        } => rustls::Error::InvalidCertificate(CertificateError::Revoked),
+        PkiError::Chain {
+            kind:
+                ChainVerifyError::UnknownIssuer
+                | ChainVerifyError::UnembeddedRoot
+                | ChainVerifyError::InvalidOrMissingCrl,
+        } => rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
+        PkiError::Chain {
+            kind: ChainVerifyError::NotValidForName | ChainVerifyError::NameConstraintViolation,
+        } => rustls::Error::InvalidCertificate(CertificateError::NotValidForName),
+        PkiError::Chain {
+            kind: ChainVerifyError::PostureRejected,
+        }
+        | PkiError::Posture { .. } => {
+            rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+        }
+        _ => rustls::Error::InvalidCertificate(CertificateError::BadEncoding),
     }
 }
 
@@ -557,16 +683,31 @@ async fn handle_connection(
     if tls_stream.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN_PROTO) {
         return;
     }
-    let client_cert_fingerprint = tls_stream
+    let leaf_cert = tls_stream
         .get_ref()
         .1
         .peer_certificates()
-        .and_then(|certs| certs.first())
-        .map(|cert| cert_fingerprint(cert.as_ref()));
+        .and_then(|certs| certs.first());
+    let client_cert_fingerprint = leaf_cert.map(|cert| cert_fingerprint(cert.as_ref()));
+    let client_claims = match leaf_cert {
+        Some(cert) => match extract_leaf_claims(cert.as_ref()) {
+            Ok(claims) => Some(claims),
+            Err(err) => {
+                warn!(
+                    %remote_addr,
+                    error = %crate::error::ErrorChain(&err),
+                    "closing mTLS connection: failed to parse verified client certificate claims"
+                );
+                return;
+            }
+        },
+        None => None,
+    };
 
     let peer_info = PeerTlsInfo {
         remote_addr,
         client_cert_fingerprint,
+        client_claims,
     };
 
     let io = TokioIo::new(tls_stream);
@@ -586,4 +727,168 @@ async fn handle_connection(
         .keep_alive(true)
         .serve_connection(io, svc);
     let _result = tokio::time::timeout(CONN_IDLE_TIMEOUT, conn).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perms::PermissionSet;
+    use crate::pki::MAX_CLIENT_CERT_DAYS;
+
+    fn make_verifier(ca: &AdminCa, live_crl: LiveCrlHandle) -> CrlAwareClientVerifier {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.cert_der.clone()))
+            .expect("add Hub Admin CA");
+        let _official = roots.add(CertificateDer::from(HOPAK_ROOT_E1_P521_DER));
+        let base = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .allow_unauthenticated()
+            .build()
+            .expect("build base verifier");
+        CrlAwareClientVerifier {
+            inner: base,
+            ca_cert_der: ca.cert_der.clone(),
+            live_crl,
+            posture_policy: Arc::new(RwLock::new(PosturePolicy::permissive())),
+        }
+    }
+
+    #[test]
+    fn rejects_client_cert_exceeding_360_day_lifetime_cap_and_accepts_360d() {
+        let now = unix_now();
+        let ca = AdminCa::generate(now).expect("generate AdminCa");
+        let verifier = make_verifier(&ca, Arc::new(RwLock::new(None)));
+        let now_ts = UnixTime::since_unix_epoch(Duration::from_secs(now));
+
+        // A valid 360-day cert issued by AdminCa MUST pass (including the 5-min clock-skew clamp).
+        let ok_cert = ca
+            .issue_client_cert(
+                "max-360d",
+                None,
+                PermissionSet::VIEWER,
+                "https://127.0.0.1:8443",
+                MAX_CLIENT_CERT_DAYS,
+                now,
+            )
+            .expect("issue 360d client cert");
+        let ok_der = CertificateDer::from(ok_cert.cert_der);
+        verifier
+            .verify_client_cert(&ok_der, &[], now_ts)
+            .expect("360d client cert must pass");
+
+        // A 361-day client cert signed by the same AdminCa MUST be rejected with BadEncoding.
+        let (over_der, _key) = ca
+            .issue_raw_client_cert_for_test(
+                now,
+                now + CERT_MAX_LIFETIME_SECS + 86_400,
+                &[
+                    "urn:hopak:admin:adm-over360",
+                    "urn:hopak:role:admin",
+                    "urn:hopak:perms:read",
+                ],
+            )
+            .expect("mint >360d test cert");
+        let err = verifier
+            .verify_client_cert(&CertificateDer::from(over_der), &[], now_ts)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rustls::Error::InvalidCertificate(CertificateError::BadEncoding)
+            ),
+            "expected BadEncoding for >360d cert, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_hopak_san_claims_at_tls_handshake_even_under_permissive_policy() {
+        let now = unix_now();
+        let ca = AdminCa::generate(now).expect("generate AdminCa");
+        let verifier = make_verifier(&ca, Arc::new(RwLock::new(None)));
+        let now_ts = UnixTime::since_unix_epoch(Duration::from_secs(now));
+
+        let (bad_san_der, _key) = ca
+            .issue_raw_client_cert_for_test(
+                now.saturating_sub(60),
+                now + 30 * 86_400,
+                &[
+                    "urn:hopak:admin:adm-bad",
+                    "urn:hopak:role:nonexistent-role",
+                    "urn:hopak:perms:read",
+                ],
+            )
+            .expect("mint malformed SAN cert");
+        let err = verifier
+            .verify_client_cert(&CertificateDer::from(bad_san_der), &[], now_ts)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rustls::Error::InvalidCertificate(CertificateError::BadEncoding)
+            ),
+            "expected BadEncoding for malformed Hopak SAN, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn three_tier_intermediates_verify_via_official_trust_store_fail_closed() {
+        let now = unix_now();
+        let ca = AdminCa::generate(now).expect("generate AdminCa");
+        let verifier = make_verifier(&ca, Arc::new(RwLock::new(None)));
+        let now_ts = UnixTime::since_unix_epoch(Duration::from_secs(now));
+
+        // Build a 3-tier chain anchored to an untrusted test Root (not E1): must fail closed.
+        let rogue_root_key =
+            hopak_pki::PkiKeyPair::generate(hopak_pki::PkiSigAlg::EcdsaP521Sha512).expect("root key");
+        let rogue_root = hopak_pki::CaSigner::new_root(
+            rogue_root_key,
+            "Untrusted Test Root",
+            now.saturating_sub(60),
+            hopak_pki::DEFAULT_ROOT_CA_LIFETIME_SECS,
+        )
+        .expect("rogue root");
+        let inter_key =
+            hopak_pki::PkiKeyPair::generate(hopak_pki::PkiSigAlg::EcdsaP521Sha512).expect("inter key");
+        let inter = rogue_root
+            .issue_intermediate(
+                inter_key,
+                "Untrusted Issuing CA",
+                None,
+                now.saturating_sub(60),
+                hopak_pki::DEFAULT_INTERMEDIATE_CA_LIFETIME_SECS,
+            )
+            .expect("rogue inter");
+        let leaf_key =
+            hopak_pki::PkiKeyPair::generate(hopak_pki::PkiSigAlg::EcdsaP521Sha512).expect("leaf key");
+        let leaf_der = inter
+            .issue_leaf_for_spki(
+                leaf_key.spki_der(),
+                "hopak-admin:rogue",
+                &[
+                    hopak_pki::SubjectAltName::Uri("urn:hopak:admin:adm-rogue".to_owned()),
+                    hopak_pki::SubjectAltName::Uri("urn:hopak:role:admin".to_owned()),
+                    hopak_pki::SubjectAltName::Uri("urn:hopak:perms:read".to_owned()),
+                ],
+                LeafUsage::ClientAuth,
+                now.saturating_sub(60),
+                30 * 86_400,
+            )
+            .expect("rogue leaf");
+
+        let err = verifier
+            .verify_client_cert(
+                &CertificateDer::from(leaf_der),
+                &[CertificateDer::from(inter.cert_der().to_vec())],
+                now_ts,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+            ),
+            "expected UnknownIssuer for non-E1 3-tier chain, got {err:?}"
+        );
+    }
 }

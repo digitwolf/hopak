@@ -413,6 +413,215 @@ pub fn verify_cert_validity_window(
     Ok(())
 }
 
+/// OID `2.5.29.19` (`id-ce-basicConstraints`).
+const OID_BASIC_CONSTRAINTS_DER: &[u8] = &[0x55, 0x1D, 0x13];
+/// OID `2.5.29.17` (`id-ce-subjectAltName`).
+const OID_SAN_DER: &[u8] = &[0x55, 0x1D, 0x11];
+
+/// Parsed `TBSCertificate` trailing fields after `validity` (`subject`, raw `spki_tlv`, and
+/// optional `[3] EXPLICIT Extensions` body).
+struct ParsedTbsTail<'a> {
+    spki_tlv: &'a [u8],
+    extensions_seq_body: Option<&'a [u8]>,
+}
+
+fn parse_tbs_tail(cert_der: &[u8]) -> Result<ParsedTbsTail<'_>, PkiError> {
+    let (outer_tag, outer_val, outer_tail) = read_der_tlv(cert_der)?;
+    if outer_tag != 0x30 || !outer_tail.is_empty() {
+        return Err(PkiError::Certificate {
+            what: "X.509 outer container is not a single SEQUENCE",
+        });
+    }
+    let (tbs_tag, tbs_val, _) = read_der_tlv(outer_val)?;
+    if tbs_tag != 0x30 {
+        return Err(PkiError::Certificate {
+            what: "X.509 TBSCertificate is not SEQUENCE",
+        });
+    }
+    let (first_tag, _, after_first) = read_der_tlv(tbs_val)?;
+    let after_serial = if first_tag == 0xA0 {
+        let (serial_tag, _, rest) = read_der_tlv(after_first)?;
+        if serial_tag != 0x02 {
+            return Err(PkiError::Certificate {
+                what: "X.509 serialNumber is not INTEGER",
+            });
+        }
+        rest
+    } else if first_tag == 0x02 {
+        after_first
+    } else {
+        return Err(PkiError::Certificate {
+            what: "unexpected tag at start of TBSCertificate",
+        });
+    };
+    let (_, _, after_sig) = read_der_tlv(after_serial)?;
+    let (_, _, after_issuer) = read_der_tlv(after_sig)?;
+    let (_, _, after_validity) = read_der_tlv(after_issuer)?;
+    let (_, _, after_subject) = read_der_tlv(after_validity)?;
+    let (spki_tag, _, mut tail) = read_der_tlv(after_subject)?;
+    if spki_tag != 0x30 {
+        return Err(PkiError::Certificate {
+            what: "X.509 SubjectPublicKeyInfo is not SEQUENCE",
+        });
+    }
+    let spki_len = after_subject.len().saturating_sub(tail.len());
+    let spki_tlv = after_subject.get(..spki_len).ok_or(PkiError::Certificate {
+        what: "X.509 SubjectPublicKeyInfo slice out of bounds",
+    })?;
+
+    let mut extensions_seq_body = None;
+    while !tail.is_empty() {
+        let (tag, body, next) = read_der_tlv(tail)?;
+        tail = next;
+        if tag == 0xA3 {
+            if extensions_seq_body.is_some() {
+                return Err(PkiError::Certificate {
+                    what: "duplicate X.509 [3] extensions wrapper",
+                });
+            }
+            let (ext_seq_tag, ext_seq_body, ext_tail) = read_der_tlv(body)?;
+            if ext_seq_tag != 0x30 || !ext_tail.is_empty() {
+                return Err(PkiError::Certificate {
+                    what: "X.509 extensions wrapper is not SEQUENCE",
+                });
+            }
+            extensions_seq_body = Some(ext_seq_body);
+        }
+    }
+    Ok(ParsedTbsTail {
+        spki_tlv,
+        extensions_seq_body,
+    })
+}
+
+/// Scans every X.509 v3 extension in `cert_der`, rejecting duplicate extension OIDs per
+/// RFC 5280 §4.2, and returns the `extnValue` octets of `target_oid` if present.
+pub(crate) fn find_cert_extension<'a>(
+    cert_der: &'a [u8],
+    target_oid: &[u8],
+) -> Result<Option<&'a [u8]>, PkiError> {
+    let parsed = parse_tbs_tail(cert_der)?;
+    let Some(mut exts) = parsed.extensions_seq_body else {
+        return Ok(None);
+    };
+    let mut seen_oids: Vec<&[u8]> = Vec::new();
+    let mut found: Option<&[u8]> = None;
+    while !exts.is_empty() {
+        let (ext_tag, ext_body, next) = read_der_tlv(exts)?;
+        exts = next;
+        if ext_tag != 0x30 {
+            return Err(PkiError::Certificate {
+                what: "X.509 Extension is not SEQUENCE",
+            });
+        }
+        let (oid_tag, oid_val, mut after_oid) = read_der_tlv(ext_body)?;
+        if oid_tag != 0x06 {
+            return Err(PkiError::Certificate {
+                what: "X.509 Extension OID is not OBJECT IDENTIFIER",
+            });
+        }
+        if seen_oids.contains(&oid_val) {
+            return Err(PkiError::Certificate {
+                what: "X.509 certificate contains duplicate extension OID (RFC 5280 §4.2)",
+            });
+        }
+        seen_oids.push(oid_val);
+        if after_oid.first() == Some(&0x01) {
+            let (_, _, rest) = read_der_tlv(after_oid)?;
+            after_oid = rest;
+        }
+        let (oct_tag, oct_val, oct_tail) = read_der_tlv(after_oid)?;
+        if oct_tag != 0x04 || !oct_tail.is_empty() {
+            return Err(PkiError::Certificate {
+                what: "X.509 Extension extnValue is not OCTET STRING",
+            });
+        }
+        if oid_val == target_oid {
+            found = Some(oct_val);
+        }
+    }
+    Ok(found)
+}
+
+/// Extracts the DER-encoded `SubjectPublicKeyInfo` (`SPKI`) from an X.509 certificate.
+pub fn extract_cert_spki(cert_der: impl AsRef<[u8]>) -> Result<Vec<u8>, PkiError> {
+    Ok(parse_tbs_tail(cert_der.as_ref())?.spki_tlv.to_vec())
+}
+
+/// Extracts `(is_ca, path_len_constraint)` from an X.509 v3 certificate's `BasicConstraints`
+/// extension (`RFC 5280 §4.2.1.9`). Returns `(false, None)` when the extension is absent.
+pub fn extract_basic_constraints(cert_der: impl AsRef<[u8]>) -> Result<(bool, Option<u64>), PkiError> {
+    let Some(bc_octets) = find_cert_extension(cert_der.as_ref(), OID_BASIC_CONSTRAINTS_DER)? else {
+        return Ok((false, None));
+    };
+    let (seq_tag, mut body, tail) = read_der_tlv(bc_octets)?;
+    if seq_tag != 0x30 || !tail.is_empty() {
+        return Err(PkiError::Certificate {
+            what: "BasicConstraints value is not SEQUENCE",
+        });
+    }
+    let mut is_ca = false;
+    let mut path_len = None;
+    if !body.is_empty() && body.first() == Some(&0x01) {
+        let (_, bool_bytes, rest) = read_der_tlv(body)?;
+        body = rest;
+        is_ca = match bool_bytes {
+            [0x00] => false,
+            [0xFF] => true,
+            _ => {
+                return Err(PkiError::Certificate {
+                    what: "BasicConstraints cA BOOLEAN is not canonical DER",
+                });
+            }
+        };
+    }
+    if !body.is_empty() {
+        let (int_tag, int_bytes, rest) = read_der_tlv(body)?;
+        if int_tag != 0x02 || !rest.is_empty() || int_bytes.is_empty() || int_bytes.len() > 8 {
+            return Err(PkiError::Certificate {
+                what: "BasicConstraints pathLenConstraint is invalid",
+            });
+        }
+        if int_bytes.first().is_some_and(|&b| (b & 0x80) != 0) {
+            return Err(PkiError::Certificate {
+                what: "BasicConstraints pathLenConstraint must be non-negative",
+            });
+        }
+        let mut acc = 0_u64;
+        for &b in int_bytes {
+            acc = (acc << 8) | u64::from(b);
+        }
+        path_len = Some(acc);
+    }
+    Ok((is_ca, path_len))
+}
+
+/// Extracts all RFC 5280 `uniformResourceIdentifier` (`[6] IMPLICIT IA5String`) SAN entries from
+/// an X.509 v3 certificate.
+pub fn extract_cert_san_uris(cert_der: impl AsRef<[u8]>) -> Result<Vec<String>, PkiError> {
+    let Some(san_octets) = find_cert_extension(cert_der.as_ref(), OID_SAN_DER)? else {
+        return Ok(Vec::new());
+    };
+    let (seq_tag, mut gn_body, tail) = read_der_tlv(san_octets)?;
+    if seq_tag != 0x30 || !tail.is_empty() {
+        return Err(PkiError::Certificate {
+            what: "SubjectAltName value is not SEQUENCE",
+        });
+    }
+    let mut uris = Vec::new();
+    while !gn_body.is_empty() {
+        let (tag, val, next) = read_der_tlv(gn_body)?;
+        gn_body = next;
+        if tag == 0x86 {
+            let s = std::str::from_utf8(val).map_err(|_err| PkiError::Certificate {
+                what: "URI SAN is not valid UTF-8/ASCII",
+            })?;
+            uris.push(s.to_owned());
+        }
+    }
+    Ok(uris)
+}
+
 /// Encodes `der` bytes into RFC 7468 64-column PEM armor (`-----BEGIN {label}-----`).
 pub fn encode_pem(label: &str, der: &[u8]) -> String {
     let b64 = B64_STD.encode(der);

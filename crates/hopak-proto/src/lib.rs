@@ -120,6 +120,7 @@ mod hash;
 mod ids;
 mod keys;
 mod names;
+mod posture;
 mod record;
 mod report;
 mod roles;
@@ -154,6 +155,11 @@ pub use ids::{
 pub use inband::{Candidate, InBand};
 pub use keys::{SigPublicKey, WgPublicKey};
 pub use names::{DnsName, NodeName, Tag};
+pub use posture::{
+    AttestationLevel, CertRole, HardwareRot, MAX_OS_DETAIL_LEN, OsFamily, OsPosture, OsVersion,
+    PostureParseError, PosturePolicy, PostureViolation, SecurityPosture, format_min_os_specs,
+    parse_min_os_specs, parse_rot_list,
+};
 pub use record::{
     FreshnessStmt, GatewayInterface, KEY_MAX_LIFETIME_SECS, KEY_ROTATION_SECS, KeyLifecycle, NodeRecord,
     Redemption,

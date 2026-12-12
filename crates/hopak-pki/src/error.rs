@@ -3,6 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 
+use hopak_proto::PostureViolation;
 use hopak_trust::SealError;
 use thiserror::Error;
 
@@ -42,6 +43,14 @@ pub enum PkiError {
     Chain {
         /// Classified chain or revocation failure kind.
         kind: ChainVerifyError,
+    },
+
+    /// Peer's verified certificate failed local Security Posture Verification (SPV) or `AuthZ` policy.
+    #[error("certificate security posture or AuthZ rejected")]
+    Posture {
+        /// Specific SPV or certificate-role policy violation.
+        #[source]
+        violation: Box<PostureViolation>,
     },
 
     /// Caller-supplied parameter (lifetime, SAN, serial, or trust directory) is invalid.
@@ -122,6 +131,14 @@ pub enum ChainVerifyError {
     UnknownIssuer,
     /// Leaf certificate was not valid for the expected DNS or URI name.
     NotValidForName,
+    /// Chain attempted a direct `Root -> Leaf` shortcut without a Tier-1 Issuing CA.
+    MissingIssuingCa,
+    /// A CA certificate (`BasicConstraints.cA == true`) was presented directly as an operational leaf.
+    CaCertUsedAsLeaf,
+    /// Chain did not anchor to a software-embedded official Root CA (`G1`, `G2`, or `E1`).
+    UnembeddedRoot,
+    /// Peer certificate failed Security Posture Verification (SPV) or certificate-bound `AuthZ`.
+    PostureRejected,
     /// Malformed DER or unsupported extension in the presented chain.
     BadEncoding,
 }
@@ -137,6 +154,18 @@ impl std::fmt::Display for ChainVerifyError {
             Self::NameConstraintViolation => f.write_str("X.509 NameConstraints violation"),
             Self::UnknownIssuer => f.write_str("unknown or untrusted issuing CA"),
             Self::NotValidForName => f.write_str("certificate not valid for target name"),
+            Self::MissingIssuingCa => {
+                f.write_str("leaf certificate must be issued by a Tier-1 Issuing CA (no Root->Leaf shortcut)")
+            }
+            Self::CaCertUsedAsLeaf => {
+                f.write_str("CA certificate (cA=true) cannot be used directly for operational tasks")
+            }
+            Self::UnembeddedRoot => {
+                f.write_str("certificate chain does not terminate at a software-embedded Root CA")
+            }
+            Self::PostureRejected => {
+                f.write_str("certificate failed Security Posture Verification (SPV) or AuthZ policy")
+            }
             Self::BadEncoding => f.write_str("malformed X.509 DER encoding"),
         }
     }

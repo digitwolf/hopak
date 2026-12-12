@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use hopak_proto::{MeshId, PosturePolicy};
 use rustls_pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
 use webpki::{
     BorrowedCertRevocationList, CertRevocationList, EndEntityCert, ExpirationPolicy, KeyUsage,
@@ -13,7 +14,8 @@ use webpki::{
 
 use crate::alg::{PkiSigAlg, WEBPKI_COMPAT_ALGS, WEBPKI_PKI_ALGS};
 use crate::ca::{CERT_MAX_LIFETIME_SECS, LeafUsage, cert_sha256_hex};
-use crate::der::{decode_pem_blocks, verify_cert_validity_window};
+use crate::claims::{LeafClaims, extract_leaf_claims};
+use crate::der::{decode_pem_blocks, extract_basic_constraints, verify_cert_validity_window};
 use crate::error::{ChainVerifyError, PkiError};
 
 /// Default Linux directory scanned for guarded custom Root CA certificates when explicitly opted in.
@@ -128,6 +130,7 @@ pub struct TrustStore {
     roots_der: Vec<CertificateDer<'static>>,
     custom_fingerprints: Vec<String>,
     allow_p256_leaves: bool,
+    require_three_tier: bool,
 }
 
 impl TrustStore {
@@ -200,6 +203,7 @@ impl TrustStore {
             roots_der,
             custom_fingerprints,
             allow_p256_leaves: false,
+            require_three_tier: true,
         })
     }
 
@@ -209,6 +213,19 @@ impl TrustStore {
     pub const fn with_p256_leaf_compat(mut self, allow: bool) -> Self {
         self.allow_p256_leaves = allow;
         self
+    }
+
+    /// Configures whether a Tier-1 Issuing CA intermediate is strictly required between Root CA
+    /// and leaf (`true` by default; `false` permits legacy 2-tier `OwnerCaSigner` test fixtures).
+    #[must_use]
+    pub const fn with_require_three_tier(mut self, require: bool) -> Self {
+        self.require_three_tier = require;
+        self
+    }
+
+    /// Returns `true` when this store trusts exclusively the software-embedded [`OFFICIAL_ROOT_CAS`].
+    pub fn is_official_embedded_only(&self) -> bool {
+        self.mode == TrustPolicy::OfficialOnly.mode_name() && self.custom_fingerprints.is_empty()
     }
 
     /// Policy mode name (`"official-only"`, `"official+custom"`, `"custom-only"`, `"explicit"`).
@@ -245,8 +262,32 @@ impl TrustStore {
         expected_server_name: Option<&ServerName<'_>>,
         now: UnixTime,
     ) -> Result<(), PkiError> {
+        // Never permit a CA certificate (Root or Issuing CA) to be presented directly as an
+        // operational leaf certificate.
+        let (leaf_is_ca, _) = extract_basic_constraints(end_entity.as_ref())?;
+        if leaf_is_ca {
+            return Err(PkiError::Chain {
+                kind: ChainVerifyError::CaCertUsedAsLeaf,
+            });
+        }
         verify_cert_validity_window(end_entity.as_ref(), now.as_secs(), CERT_MAX_LIFETIME_SECS)
             .map_err(|reason| PkiError::Validity { reason })?;
+
+        // Enforce mandatory 3-tier `Root -> Issuing CA -> Leaf` hierarchy by default (rejecting
+        // direct `Root -> Leaf` shortcuts).
+        if self.require_three_tier && intermediates.is_empty() {
+            return Err(PkiError::Chain {
+                kind: ChainVerifyError::MissingIssuingCa,
+            });
+        }
+        for inter in intermediates {
+            let (inter_is_ca, _) = extract_basic_constraints(inter.as_ref())?;
+            if !inter_is_ca {
+                return Err(PkiError::Chain {
+                    kind: ChainVerifyError::BadEncoding,
+                });
+            }
+        }
 
         let anchors: Vec<TrustAnchor<'_>> = self
             .roots_der
@@ -330,6 +371,45 @@ impl TrustStore {
         }
 
         Ok(())
+    }
+
+    /// Full verification seam combining [`Self::verify_chain`] (3-tier chain, embedded/configured
+    /// roots, `<= 360d` lifetime, `NameConstraints`, EKU, and `RevocationCheckDepth::Chain` CRLs)
+    /// with structured `AuthN`/`AuthZ` + SPV [`LeafClaims`] extraction and [`PosturePolicy`]
+    /// evaluation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single authoritative chain + claims + SPV verification call"
+    )]
+    pub fn verify_chain_with_claims(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        crl_ders: &[Vec<u8>],
+        usage: LeafUsage,
+        expected_server_name: Option<&ServerName<'_>>,
+        expected_mesh: Option<MeshId>,
+        posture_policy: &PosturePolicy,
+        now: UnixTime,
+    ) -> Result<LeafClaims, PkiError> {
+        self.verify_chain(
+            end_entity,
+            intermediates,
+            crl_ders,
+            usage,
+            expected_server_name,
+            now,
+        )?;
+        let claims = extract_leaf_claims(end_entity.as_ref())?;
+        if let Some(want_mesh) = expected_mesh
+            && claims.mesh_id != Some(want_mesh)
+        {
+            return Err(PkiError::Chain {
+                kind: ChainVerifyError::NotValidForName,
+            });
+        }
+        claims.evaluate_policy(posture_policy)?;
+        Ok(claims)
     }
 }
 

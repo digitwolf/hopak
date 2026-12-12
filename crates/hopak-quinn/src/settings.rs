@@ -9,8 +9,8 @@ pub use hopak_core::{
     BackendKind, CertMode, CongestionKind, DEFAULT_QUIC_PORT, DEFAULT_TCP_FALLBACK_PORT,
     DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
 };
-pub use hopak_pki::TrustPolicy;
-use hopak_proto::MeshId;
+pub use hopak_pki::{LeafClaims, TrustPolicy};
+use hopak_proto::{MeshId, PosturePolicy, SecurityPosture};
 use hopak_trust::WgSecretKey;
 use sha2::{Digest as _, Sha256, Sha384};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -351,6 +351,16 @@ pub struct QuinnSettings {
     /// session (`TOFU`). Defaults to `false` (fail-closed, `CRYPTO-02`); MUST remain `false` in
     /// production so every `SelfIssued` peer requires an explicit [`QuicSpkiCommit`] pin.
     pub allow_unpinned_self_issued_tofu: bool,
+    /// Require a Tier-1 Issuing CA intermediate between Root CA and leaf (`true` by default;
+    /// rejects direct `Root -> Leaf` shortcuts). Set to `false` only for legacy 2-tier
+    /// [`OwnerCaMaterial`] fixtures.
+    pub require_three_tier: bool,
+    /// Per-participant Security Posture Verification (SPV) and certificate-`AuthZ` preferences
+    /// evaluated on every peer certificate during TLS 1.3 handshake and live session re-checks.
+    pub posture_policy: PosturePolicy,
+    /// Local device's reported [`SecurityPosture`] (OS version, hardware `RoT`, attestation
+    /// level, epoch) stamped into local certificates and CSRs when available.
+    pub local_posture: Option<SecurityPosture>,
 }
 
 impl Default for QuinnSettings {
@@ -368,6 +378,9 @@ impl Default for QuinnSettings {
             bind_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             tcp_fallback: TcpFallbackSettings::default(),
             allow_unpinned_self_issued_tofu: false,
+            require_three_tier: true,
+            posture_policy: PosturePolicy::permissive(),
+            local_posture: None,
         }
     }
 }

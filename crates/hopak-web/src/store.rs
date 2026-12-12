@@ -15,12 +15,15 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL};
 pub use hopak_admin::types::{AuditEntry, ClientCertRecord, WebUserRecord};
-use hopak_pki::{decode_pem_cert_chain_or_der, encode_pem as pki_encode_pem};
+use hopak_pki::{
+    AttestationLevel, CRL_REASON_SUPERSEDED, HardwareRot, OsPosture, SecurityPosture,
+    decode_pem_cert_chain_or_der, encode_pem as pki_encode_pem, extract_cert_spki, extract_leaf_claims,
+};
 use hopak_trust::seal::{
     self as hpkseal, NONCE_LEN as SEAL_NONCE_LEN, SALT_LEN as SEAL_SALT_LEN, SealPurpose, SealV2Context,
 };
 use hopak_trust::{Passphrase, SealParams};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
@@ -75,6 +78,24 @@ impl std::fmt::Debug for CreatedCertInvite {
     }
 }
 
+/// Result of automatically revoking and re-issuing a client mTLS certificate after a permission
+/// change ([`WebStore::rotate_client_cert_on_permission_change`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotatedClientCertResult {
+    /// Updated client certificate record pointing to the freshly re-issued leaf (when SPKI was stored).
+    pub record: ClientCertRecord,
+    /// SHA-256 fingerprint of the superseded leaf certificate.
+    pub previous_fingerprint: String,
+    /// Uppercase hex serial of the superseded certificate added to the CRL (`CRLReason::Superseded`).
+    pub revoked_serial_hex: Option<String>,
+    /// Incremented monotonic `urn:hopak:epoch:` counter stamped into the re-issued certificate.
+    pub new_epoch: u64,
+    /// PEM-encoded replacement Tier-2 leaf certificate minted over the device's existing SPKI.
+    pub reissued_cert_pem: Option<String>,
+    /// Freshly signed RFC 5280 X.509 v2 CRL immediately invalidating the superseded serial.
+    pub crl: SignedWebCrl,
+}
+
 /// Maximum accepted byte length for `<web_dir>/admin-ca.key` (ECDSA P-256 PKCS#8 DER is ~138 B).
 const MAX_CA_KEY_BYTES: u64 = 4_096;
 
@@ -104,26 +125,7 @@ impl std::fmt::Debug for WebStore {
     }
 }
 
-impl WebStore {
-    /// Opens or initializes `<dir>/web.db` with strict `0700`/`0600` filesystem permissions.
-    pub fn open_dir(dir: &Path) -> Result<Self, WebError> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|source| WebError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-        let _ignore = fs::set_permissions(dir, Permissions::from_mode(0o700));
-        let db_path = dir.join("web.db");
-        let conn = Connection::open(&db_path).map_err(|source| WebError::Store {
-            op: "opening web.db",
-            source,
-        })?;
-        let _ignore = fs::set_permissions(&db_path, Permissions::from_mode(0o600));
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+const WEB_DB_SCHEMA_SQL: &str = "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA secure_delete = ON;
              PRAGMA foreign_keys = ON;
@@ -193,13 +195,38 @@ impl WebStore {
                  issued_at INTEGER NOT NULL,
                  not_after INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_client_certs_fp ON client_certs (fingerprint);",
-        )
-        .map_err(|source| WebError::Store {
-            op: "initializing web.db schema",
+             CREATE TABLE IF NOT EXISTS superseded_serials (
+                 serial BLOB PRIMARY KEY,
+                 cert_id TEXT NOT NULL,
+                 revoked_at INTEGER NOT NULL,
+                 reason INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_client_certs_fp ON client_certs (fingerprint);";
+
+impl WebStore {
+    /// Opens or initializes `<dir>/web.db` with strict `0700`/`0600` filesystem permissions.
+    pub fn open_dir(dir: &Path) -> Result<Self, WebError> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|source| WebError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        let _ignore = fs::set_permissions(dir, Permissions::from_mode(0o700));
+        let db_path = dir.join("web.db");
+        let conn = Connection::open(&db_path).map_err(|source| WebError::Store {
+            op: "opening web.db",
             source,
         })?;
-        ensure_cert_serial_column(&conn)?;
+        let _ignore = fs::set_permissions(&db_path, Permissions::from_mode(0o600));
+        conn.execute_batch(WEB_DB_SCHEMA_SQL)
+            .map_err(|source| WebError::Store {
+                op: "initializing web.db schema",
+                source,
+            })?;
+        ensure_client_cert_columns(&conn)?;
         Ok(Self {
             path: db_path,
             conn: Mutex::new(conn),
@@ -734,13 +761,19 @@ impl WebStore {
 
     /// Records the public metadata of an issued client mTLS certificate (never its private key).
     pub fn record_client_cert(&self, issued: &IssuedClientCert) -> Result<ClientCertRecord, WebError> {
+        let spki_der = extract_cert_spki(&issued.cert_der).unwrap_or_default();
+        let posture = extract_leaf_claims(&issued.cert_der)
+            .ok()
+            .and_then(|claims| claims.posture);
+        let (rot_kind, os_posture, spv_level, attestation_digest) = encode_stored_posture(posture.as_ref());
         let guard = self.lock_conn()?;
         guard
             .execute(
                 "INSERT INTO client_certs
                     (cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
-                     not_after, revoked_at, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
+                     not_after, revoked_at, last_seen_at, spki_der, cert_epoch, rotated_cert_pem,
+                     rot_kind, os_posture, spv_level, attestation_digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, 1, NULL, ?10, ?11, ?12, ?13)",
                 params![
                     issued.cert_id,
                     issued.name,
@@ -750,6 +783,11 @@ impl WebStore {
                     i64::from(issued.permissions.bits()),
                     u64_to_i64(issued.issued_at),
                     u64_to_i64(issued.not_after),
+                    spki_der.as_slice(),
+                    rot_kind,
+                    os_posture,
+                    spv_level,
+                    attestation_digest,
                 ],
             )
             .map_err(|source| WebError::Store {
@@ -770,6 +808,66 @@ impl WebStore {
         })
     }
 
+    /// Persists verified SPV posture metadata (`rot_kind`, `os_posture`, `spv_level`, and optional
+    /// `attestation_digest`) for an active client certificate so subsequent rotations preserve it.
+    pub fn set_client_cert_posture(&self, cert_id: &str, posture: &SecurityPosture) -> Result<(), WebError> {
+        let (rot_kind, os_posture, spv_level, attestation_digest) = encode_stored_posture(Some(posture));
+        let guard = self.lock_conn()?;
+        let changed = guard
+            .execute(
+                "UPDATE client_certs
+                 SET rot_kind = ?1, os_posture = ?2, spv_level = ?3, attestation_digest = ?4
+                 WHERE cert_id = ?5",
+                params![rot_kind, os_posture, spv_level, attestation_digest, cert_id],
+            )
+            .map_err(|source| WebError::Store {
+                op: "persisting client certificate SPV posture",
+                source,
+            })?;
+        if changed == 0 {
+            return Err(WebError::NotFound {
+                kind: "certificate",
+                id: cert_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Loads the stored SPV [`SecurityPosture`] metadata for `cert_id`, if recorded.
+    pub fn get_client_cert_posture(&self, cert_id: &str) -> Result<Option<SecurityPosture>, WebError> {
+        let guard = self.lock_conn()?;
+        let row = guard
+            .query_row(
+                "SELECT cert_epoch, rot_kind, os_posture, spv_level, attestation_digest
+                 FROM client_certs WHERE cert_id = ?1",
+                params![cert_id],
+                |row| {
+                    Ok(StoredPostureRow {
+                        epoch: row.get(0)?,
+                        rot_kind: row.get(1)?,
+                        os_posture: row.get(2)?,
+                        spv_level: row.get(3)?,
+                        attestation_digest: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|source| WebError::Store {
+                op: "loading client certificate SPV posture",
+                source,
+            })?;
+        let Some(stored) = row else {
+            return Ok(None);
+        };
+        decode_stored_posture(
+            stored.rot_kind.as_deref(),
+            stored.os_posture.as_deref(),
+            stored.spv_level.as_deref(),
+            stored.attestation_digest.as_deref(),
+            i64_to_u64(stored.epoch).max(1),
+        )
+    }
+
     /// Looks up a registered client certificate by `cert_id` or unambiguous `name` (preferring active ones).
     ///
     /// Returns [`WebError::Conflict`] if `id_or_name` matches multiple active certificates by
@@ -779,14 +877,47 @@ impl WebStore {
         resolve_unique_client_cert(&guard, id_or_name.trim(), false)
     }
 
-    /// Looks up a client certificate by its SHA-256 fingerprint, rejecting revoked or expired certs,
-    /// and updates `last_seen_at`.
+    /// Looks up a client certificate by its SHA-256 fingerprint, rejecting revoked, superseded, or
+    /// expired certs immediately on every request, and updates `last_seen_at`.
     pub fn authenticate_client_cert(
         &self,
         fingerprint: &str,
         now_unix: u64,
     ) -> Result<ClientCertRecord, WebError> {
+        self.authenticate_client_cert_inner(fingerprint, None, now_unix)
+    }
+
+    /// Looks up a client certificate by its SHA-256 fingerprint and presented X.509 serial,
+    /// rejecting revoked, superseded (even over already-open HTTP/1.1 keep-alive connections),
+    /// serial-mismatched, or expired certs, and updates `last_seen_at`.
+    pub fn authenticate_client_cert_with_serial(
+        &self,
+        fingerprint: &str,
+        presented_serial: &[u8],
+        now_unix: u64,
+    ) -> Result<ClientCertRecord, WebError> {
+        self.authenticate_client_cert_inner(fingerprint, Some(presented_serial), now_unix)
+    }
+
+    fn authenticate_client_cert_inner(
+        &self,
+        fingerprint: &str,
+        presented_serial: Option<&[u8]>,
+        now_unix: u64,
+    ) -> Result<ClientCertRecord, WebError> {
         let guard = self.lock_conn()?;
+        if let Some(serial) = presented_serial {
+            if serial.is_empty() {
+                return Err(WebError::Unauthorized {
+                    reason: "client certificate serial is missing",
+                });
+            }
+            if is_serial_superseded(&guard, serial)? {
+                return Err(WebError::Unauthorized {
+                    reason: "client certificate has been superseded by rotation",
+                });
+            }
+        }
         let row = guard
             .query_row(
                 "SELECT cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
@@ -805,11 +936,28 @@ impl WebStore {
                 reason: "client certificate is not registered on this hub",
             });
         };
+        let row_serial = raw.4.clone();
         let mut rec = decode_cert_tuple(raw)?;
         if rec.revoked_at.is_some() {
             return Err(WebError::Unauthorized {
                 reason: "client certificate has been revoked",
             });
+        }
+        if let Some(db_serial) = row_serial.as_deref()
+            && !db_serial.is_empty()
+        {
+            if is_serial_superseded(&guard, db_serial)? {
+                return Err(WebError::Unauthorized {
+                    reason: "client certificate has been superseded by rotation",
+                });
+            }
+            if let Some(pres) = presented_serial
+                && pres != db_serial
+            {
+                return Err(WebError::Unauthorized {
+                    reason: "client certificate serial does not match registered record",
+                });
+            }
         }
         if now_unix > rec.not_after {
             return Err(WebError::Unauthorized {
@@ -861,6 +1009,199 @@ impl WebStore {
         }
         target.permissions = permissions;
         Ok(target)
+    }
+
+    /// Updates a client certificate's permissions AND atomically revokes the superseded serial
+    /// (`CRLReason::Superseded = 4`), increments `cert_epoch`, re-issues a replacement Tier-2 leaf
+    /// certificate over the enrolled device's stored SPKI (preserving any persisted SPV posture),
+    /// and signs a fresh RFC 5280 X.509 v2 CRL under `ca` inside a `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Rejects in-place rotation when `spki_der` is empty (pre-migration legacy row) so an open
+    /// keep-alive connection cannot continue authenticating with stale certificate claims; callers
+    /// must revoke and re-enroll via a fresh `hpkadm2.` CSR invite instead.
+    pub fn rotate_client_cert_on_permission_change(
+        &self,
+        ca: &AdminCa,
+        id_or_name: &str,
+        permissions: PermissionSet,
+        now_unix: u64,
+    ) -> Result<RotatedClientCertResult, WebError> {
+        if permissions.is_empty() {
+            return Err(WebError::InvalidInput {
+                message: "certificate must retain at least one permission; revoke it instead".to_owned(),
+            });
+        }
+        let key = id_or_name.trim();
+        let (mut target, meta) = self.load_rotation_meta(key, id_or_name)?;
+
+        if meta.spki_der.is_empty() {
+            return Err(WebError::InvalidInput {
+                message:
+                    "certificate has no stored SPKI; revoke and re-enroll via hpkadm2 CSR invite instead"
+                        .to_owned(),
+            });
+        }
+
+        let previous_fingerprint = target.fingerprint.clone();
+        let new_epoch = meta.prev_epoch.saturating_add(1);
+        let preserved_posture = decode_stored_posture(
+            meta.rot_kind.as_deref(),
+            meta.os_posture.as_deref(),
+            meta.spv_level.as_deref(),
+            meta.attestation_digest.as_deref(),
+            new_epoch,
+        )?;
+        let remaining_secs = target.not_after.saturating_sub(now_unix);
+        let valid_days = u32::try_from(remaining_secs.div_ceil(86_400))
+            .unwrap_or(crate::pki::DEFAULT_CLIENT_CERT_DAYS)
+            .clamp(crate::pki::MIN_CLIENT_CERT_DAYS, crate::pki::MAX_CLIENT_CERT_DAYS);
+
+        let reissued = ca.reissue_client_cert_for_spki(
+            &meta.spki_der,
+            &target.cert_id,
+            &target.name,
+            target.spoke_name.as_deref(),
+            permissions,
+            new_epoch,
+            preserved_posture.as_ref(),
+            valid_days,
+            now_unix,
+        )?;
+
+        let crl = self.persist_rotated_client_cert(
+            ca,
+            &mut target,
+            &meta.prev_serial,
+            permissions,
+            new_epoch,
+            &reissued,
+            now_unix,
+        )?;
+
+        Ok(RotatedClientCertResult {
+            record: target,
+            previous_fingerprint,
+            revoked_serial_hex: (!meta.prev_serial.is_empty()).then(|| encode_serial_hex(&meta.prev_serial)),
+            new_epoch,
+            reissued_cert_pem: Some(reissued.cert_pem),
+            crl,
+        })
+    }
+
+    fn load_rotation_meta(
+        &self,
+        key: &str,
+        raw_id: &str,
+    ) -> Result<(ClientCertRecord, StoredRotationMeta), WebError> {
+        let guard = self.lock_conn()?;
+        let Some(rec) = resolve_unique_client_cert(&guard, key, true)? else {
+            return Err(WebError::NotFound {
+                kind: "certificate",
+                id: raw_id.to_owned(),
+            });
+        };
+        let meta = guard
+            .query_row(
+                "SELECT cert_serial, spki_der, cert_epoch, rot_kind, os_posture, spv_level,
+                        attestation_digest
+                 FROM client_certs WHERE cert_id = ?1",
+                params![rec.cert_id],
+                |row| {
+                    Ok(StoredRotationMeta {
+                        prev_serial: row.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(),
+                        spki_der: row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
+                        prev_epoch: i64_to_u64(row.get::<_, i64>(2)?).max(1),
+                        rot_kind: row.get(3)?,
+                        os_posture: row.get(4)?,
+                        spv_level: row.get(5)?,
+                        attestation_digest: row.get(6)?,
+                    })
+                },
+            )
+            .map_err(|source| WebError::Store {
+                op: "loading client certificate SPKI, epoch, and SPV posture",
+                source,
+            })?;
+        Ok((rec, meta))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "atomic rotation updates superseded_serials, client_certs, and crl_state together"
+    )]
+    fn persist_rotated_client_cert(
+        &self,
+        ca: &AdminCa,
+        target: &mut ClientCertRecord,
+        prev_serial: &[u8],
+        permissions: PermissionSet,
+        new_epoch: u64,
+        artifact: &EnrolledCertArtifact,
+        now_unix: u64,
+    ) -> Result<SignedWebCrl, WebError> {
+        let mut guard = self.lock_conn()?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| WebError::Store {
+                op: "starting rotated client certificate transaction",
+                source,
+            })?;
+        if !prev_serial.is_empty() {
+            let _inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO superseded_serials (serial, cert_id, revoked_at, reason)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        prev_serial,
+                        target.cert_id,
+                        u64_to_i64(now_unix),
+                        i64::from(CRL_REASON_SUPERSEDED),
+                    ],
+                )
+                .map_err(|source| WebError::Store {
+                    op: "recording superseded certificate serial",
+                    source,
+                })?;
+        }
+        let changed = tx
+            .execute(
+                "UPDATE client_certs
+                 SET permissions = ?1, fingerprint = ?2, cert_serial = ?3,
+                     issued_at = ?4, not_after = ?5, cert_epoch = ?6, rotated_cert_pem = ?7
+                 WHERE cert_id = ?8 AND revoked_at IS NULL",
+                params![
+                    i64::from(permissions.bits()),
+                    artifact.fingerprint,
+                    artifact.cert_serial.as_slice(),
+                    u64_to_i64(artifact.issued_at),
+                    u64_to_i64(artifact.not_after),
+                    u64_to_i64(new_epoch),
+                    artifact.cert_pem,
+                    target.cert_id,
+                ],
+            )
+            .map_err(|source| WebError::Store {
+                op: "updating rotated client certificate",
+                source,
+            })?;
+        if changed == 0 {
+            return Err(WebError::NotFound {
+                kind: "certificate",
+                id: target.cert_id.clone(),
+            });
+        }
+        let crl = rebuild_crl_on_conn(&tx, ca, DEFAULT_CRL_VALIDITY_SECS, now_unix)?;
+        tx.commit().map_err(|source| WebError::Store {
+            op: "committing rotated client certificate transaction",
+            source,
+        })?;
+
+        target.fingerprint.clone_from(&artifact.fingerprint);
+        target.cert_serial_hex = Some(encode_serial_hex(&artifact.cert_serial));
+        target.issued_at = artifact.issued_at;
+        target.not_after = artifact.not_after;
+        target.permissions = permissions;
+        Ok(crl)
     }
 
     /// Immediately revokes a client mTLS certificate by `cert_id` or unambiguous `name`.
@@ -962,86 +1303,25 @@ impl WebStore {
         validity_secs: u64,
         now: u64,
     ) -> Result<SignedWebCrl, WebError> {
-        let (next_num, entries) = {
-            let guard = self.lock_conn()?;
-            let current_num = guard
-                .query_row("SELECT crl_number FROM crl_state WHERE id = 1", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .optional()
-                .map_err(|source| WebError::Store {
-                    op: "reading current CRL number",
-                    source,
-                })?
-                .map(i64_to_u64)
-                .unwrap_or(0);
-            let mut stmt = guard
-                .prepare(
-                    "SELECT cert_serial, revoked_at FROM client_certs
-                     WHERE revoked_at IS NOT NULL AND cert_serial IS NOT NULL
-                     ORDER BY revoked_at ASC, cert_id ASC",
-                )
-                .map_err(|source| WebError::Store {
-                    op: "preparing revoked serial query",
-                    source,
-                })?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)))
-                .map_err(|source| WebError::Store {
-                    op: "querying revoked serials",
-                    source,
-                })?;
-            let mut entries = Vec::new();
-            for item in rows {
-                let (serial, revoked_at) = item.map_err(|source| WebError::Store {
-                    op: "reading revoked serial row",
-                    source,
-                })?;
-                if !serial.is_empty() {
-                    entries.push(RevokedCertEntry {
-                        serial,
-                        revoked_at: i64_to_u64(revoked_at),
-                        reason: Some(1), // RFC 5280 keyCompromise / explicit revocation
-                    });
-                }
-            }
-            (current_num.saturating_add(1), entries)
-        };
-
-        let crl = ca.issue_crl(next_num, now, validity_secs, &entries)?;
-        let guard = self.lock_conn()?;
-        guard
-            .execute(
-                "INSERT INTO crl_state (id, crl_number, this_update, next_update, entries_count,
-                                        crl_der, crl_pem)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET
-                   crl_number = excluded.crl_number,
-                   this_update = excluded.this_update,
-                   next_update = excluded.next_update,
-                   entries_count = excluded.entries_count,
-                   crl_der = excluded.crl_der,
-                   crl_pem = excluded.crl_pem",
-                params![
-                    u64_to_i64(crl.crl_number),
-                    u64_to_i64(crl.this_update),
-                    u64_to_i64(crl.next_update),
-                    i64::try_from(crl.entries_count).unwrap_or(i64::MAX),
-                    crl.crl_der.as_slice(),
-                    crl.crl_pem.as_str(),
-                ],
-            )
+        let mut guard = self.lock_conn()?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|source| WebError::Store {
-                op: "persisting CRL state",
+                op: "starting CRL rebuild transaction",
                 source,
             })?;
+        let crl = rebuild_crl_on_conn(&tx, ca, validity_secs, now)?;
+        tx.commit().map_err(|source| WebError::Store {
+            op: "committing CRL rebuild transaction",
+            source,
+        })?;
         Ok(crl)
     }
 
-    /// Returns the number of revoked client certificates with stored X.509 serial numbers.
+    /// Returns the number of revoked and superseded client certificate serials tracked for CRLs.
     pub fn revoked_serial_count(&self) -> Result<usize, WebError> {
         let guard = self.lock_conn()?;
-        let count: i64 = guard
+        let revoked_certs: i64 = guard
             .query_row(
                 "SELECT COUNT(*) FROM client_certs
                  WHERE revoked_at IS NOT NULL AND cert_serial IS NOT NULL AND length(cert_serial) > 0",
@@ -1052,7 +1332,13 @@ impl WebStore {
                 op: "counting revoked client certificates",
                 source,
             })?;
-        Ok(usize::try_from(count).unwrap_or(0))
+        let superseded: i64 = guard
+            .query_row("SELECT COUNT(*) FROM superseded_serials", [], |row| row.get(0))
+            .map_err(|source| WebError::Store {
+                op: "counting superseded certificate serials",
+                source,
+            })?;
+        Ok(usize::try_from(revoked_certs.saturating_add(superseded)).unwrap_or(0))
     }
 
     /// Lists all registered client certificates (active first, newest first).
@@ -1353,20 +1639,50 @@ impl WebStore {
         csr_pem_or_der: &[u8],
         now: u64,
     ) -> Result<(ClientCertRecord, EnrolledCertArtifact), WebError> {
+        self.redeem_cert_invite_with_csr_and_posture(ca, invite_id, secret, csr_pem_or_der, None, now)
+    }
+
+    /// Like [`Self::redeem_cert_invite_with_csr`], additionally stamping and persisting an attested
+    /// [`SecurityPosture`] into both the issued client leaf certificate and `client_certs`.
+    pub fn redeem_cert_invite_with_csr_and_posture(
+        &self,
+        ca: &AdminCa,
+        invite_id: &str,
+        secret: &str,
+        csr_pem_or_der: &[u8],
+        posture: Option<&SecurityPosture>,
+        now: u64,
+    ) -> Result<(ClientCertRecord, EnrolledCertArtifact), WebError> {
         let trimmed_id = invite_id.trim();
         let (name, spoke_name, permissions, days) =
             self.verify_pending_cert_invite(trimmed_id, secret, now)?;
-        let artifact = ca.issue_client_cert_from_csr(
+        let artifact = ca.issue_client_cert_from_csr_with_posture(
             csr_pem_or_der,
             &name,
             spoke_name.as_deref(),
             permissions,
+            posture,
             days,
             now,
         )?;
 
-        let guard = self.lock_conn()?;
-        let claimed = guard
+        let spki_der = extract_cert_spki(&artifact.cert_der).unwrap_or_default();
+        let effective_posture = posture.cloned().or_else(|| {
+            extract_leaf_claims(&artifact.cert_der)
+                .ok()
+                .and_then(|c| c.posture)
+        });
+        let (rot_kind, os_posture, spv_level, attestation_digest) =
+            encode_stored_posture(effective_posture.as_ref());
+
+        let mut guard = self.lock_conn()?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| WebError::Store {
+                op: "starting CSR enrollment transaction",
+                source,
+            })?;
+        let claimed = tx
             .execute(
                 "UPDATE cert_invites SET redeemed_cert_id = ?1
                  WHERE invite_id = ?2 AND redeemed_cert_id IS NULL",
@@ -1381,27 +1697,36 @@ impl WebStore {
                 reason: "enrollment token has already been used",
             });
         }
-        guard
-            .execute(
-                "INSERT INTO client_certs
-                    (cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
-                     not_after, revoked_at, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
-                params![
-                    artifact.cert_id,
-                    artifact.name,
-                    artifact.spoke_name,
-                    artifact.fingerprint,
-                    artifact.cert_serial.as_slice(),
-                    i64::from(artifact.permissions.bits()),
-                    u64_to_i64(artifact.issued_at),
-                    u64_to_i64(artifact.not_after),
-                ],
-            )
-            .map_err(|source| WebError::Store {
-                op: "recording CSR-enrolled client certificate",
-                source,
-            })?;
+        tx.execute(
+            "INSERT INTO client_certs
+                (cert_id, name, spoke_name, fingerprint, cert_serial, permissions, issued_at,
+                 not_after, revoked_at, last_seen_at, spki_der, cert_epoch, rotated_cert_pem,
+                 rot_kind, os_posture, spv_level, attestation_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, 1, NULL, ?10, ?11, ?12, ?13)",
+            params![
+                artifact.cert_id,
+                artifact.name,
+                artifact.spoke_name,
+                artifact.fingerprint,
+                artifact.cert_serial.as_slice(),
+                i64::from(artifact.permissions.bits()),
+                u64_to_i64(artifact.issued_at),
+                u64_to_i64(artifact.not_after),
+                spki_der.as_slice(),
+                rot_kind,
+                os_posture,
+                spv_level,
+                attestation_digest,
+            ],
+        )
+        .map_err(|source| WebError::Store {
+            op: "recording CSR-enrolled client certificate",
+            source,
+        })?;
+        tx.commit().map_err(|source| WebError::Store {
+            op: "committing CSR enrollment transaction",
+            source,
+        })?;
         let record = ClientCertRecord {
             cert_id: artifact.cert_id.clone(),
             name: artifact.name.clone(),
@@ -1660,7 +1985,203 @@ fn resolve_unique_client_cert(
     Ok(revoked.into_iter().next())
 }
 
-fn ensure_cert_serial_column(conn: &Connection) -> Result<(), WebError> {
+fn is_serial_superseded(conn: &Connection, serial: &[u8]) -> Result<bool, WebError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM superseded_serials WHERE serial = ?1)",
+        params![serial],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(|source| WebError::Store {
+        op: "checking superseded certificate serials",
+        source,
+    })
+}
+
+fn rebuild_crl_on_conn(
+    conn: &Connection,
+    ca: &AdminCa,
+    validity_secs: u64,
+    now: u64,
+) -> Result<SignedWebCrl, WebError> {
+    let current_num = conn
+        .query_row("SELECT crl_number FROM crl_state WHERE id = 1", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .map_err(|source| WebError::Store {
+            op: "reading current CRL number",
+            source,
+        })?
+        .map(i64_to_u64)
+        .unwrap_or(0);
+    let mut stmt = conn
+        .prepare(
+            "SELECT cert_serial, revoked_at FROM client_certs
+             WHERE revoked_at IS NOT NULL AND cert_serial IS NOT NULL
+             ORDER BY revoked_at ASC, cert_id ASC",
+        )
+        .map_err(|source| WebError::Store {
+            op: "preparing revoked serial query",
+            source,
+        })?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(|source| WebError::Store {
+            op: "querying revoked serials",
+            source,
+        })?;
+    let mut entries = Vec::new();
+    for item in rows {
+        let (serial, revoked_at) = item.map_err(|source| WebError::Store {
+            op: "reading revoked serial row",
+            source,
+        })?;
+        if !serial.is_empty() {
+            entries.push(RevokedCertEntry {
+                serial,
+                revoked_at: i64_to_u64(revoked_at),
+                reason: Some(1), // RFC 5280 keyCompromise / explicit revocation
+            });
+        }
+    }
+    drop(stmt);
+    append_superseded_serials(conn, &mut entries)?;
+    let next_num = current_num.saturating_add(1);
+    let crl = ca.issue_crl(next_num, now, validity_secs, &entries)?;
+    conn.execute(
+        "INSERT INTO crl_state (id, crl_number, this_update, next_update, entries_count,
+                                crl_der, crl_pem)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+           crl_number = excluded.crl_number,
+           this_update = excluded.this_update,
+           next_update = excluded.next_update,
+           entries_count = excluded.entries_count,
+           crl_der = excluded.crl_der,
+           crl_pem = excluded.crl_pem",
+        params![
+            u64_to_i64(crl.crl_number),
+            u64_to_i64(crl.this_update),
+            u64_to_i64(crl.next_update),
+            i64::try_from(crl.entries_count).unwrap_or(i64::MAX),
+            crl.crl_der.as_slice(),
+            crl.crl_pem.as_str(),
+        ],
+    )
+    .map_err(|source| WebError::Store {
+        op: "persisting CRL state",
+        source,
+    })?;
+    Ok(crl)
+}
+
+struct StoredPostureRow {
+    epoch: i64,
+    rot_kind: Option<String>,
+    os_posture: Option<String>,
+    spv_level: Option<String>,
+    attestation_digest: Option<Vec<u8>>,
+}
+
+struct StoredRotationMeta {
+    prev_serial: Vec<u8>,
+    spki_der: Vec<u8>,
+    prev_epoch: u64,
+    rot_kind: Option<String>,
+    os_posture: Option<String>,
+    spv_level: Option<String>,
+    attestation_digest: Option<Vec<u8>>,
+}
+
+type StoredPostureColumns = (Option<String>, Option<String>, Option<String>, Option<Vec<u8>>);
+
+fn encode_stored_posture(posture: Option<&SecurityPosture>) -> StoredPostureColumns {
+    let Some(p) = posture else {
+        return (None, None, None, None);
+    };
+    (
+        Some(p.rot.as_str().to_owned()),
+        Some(p.os.to_claim_value()),
+        Some(p.attestation.as_str().to_owned()),
+        p.attestation_digest.map(|d| d.to_vec()),
+    )
+}
+
+fn decode_stored_posture(
+    rot_kind: Option<&str>,
+    os_posture: Option<&str>,
+    spv_level: Option<&str>,
+    attestation_digest: Option<&[u8]>,
+    epoch: u64,
+) -> Result<Option<SecurityPosture>, WebError> {
+    match (rot_kind, os_posture, spv_level) {
+        (None, None, None) => Ok(None),
+        (Some(rot_s), Some(os_s), Some(spv_s)) => {
+            let rot: HardwareRot = rot_s.parse().map_err(|_err| WebError::InvalidInput {
+                message: "stored client certificate has invalid rot_kind".to_owned(),
+            })?;
+            let os: OsPosture = os_s.parse().map_err(|_err| WebError::InvalidInput {
+                message: "stored client certificate has invalid os_posture".to_owned(),
+            })?;
+            let level: AttestationLevel = spv_s.parse().map_err(|_err| WebError::InvalidInput {
+                message: "stored client certificate has invalid spv_level".to_owned(),
+            })?;
+            let mut posture = SecurityPosture::new(os, rot, level, epoch);
+            if let Some(digest_bytes) = attestation_digest
+                && !digest_bytes.is_empty()
+            {
+                let digest: [u8; 32] = digest_bytes.try_into().map_err(|_err| WebError::InvalidInput {
+                    message: "stored client certificate has invalid attestation_digest length".to_owned(),
+                })?;
+                posture = posture.with_attestation_digest(digest);
+            }
+            Ok(Some(posture))
+        }
+        _ => Err(WebError::InvalidInput {
+            message: "stored client certificate has incomplete SPV posture columns".to_owned(),
+        }),
+    }
+}
+
+fn append_superseded_serials(conn: &Connection, entries: &mut Vec<RevokedCertEntry>) -> Result<(), WebError> {
+    let mut sup_stmt = conn
+        .prepare(
+            "SELECT serial, revoked_at, reason FROM superseded_serials
+             ORDER BY revoked_at ASC, serial ASC",
+        )
+        .map_err(|source| WebError::Store {
+            op: "preparing superseded serial query",
+            source,
+        })?;
+    let sup_rows = sup_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|source| WebError::Store {
+            op: "querying superseded serials",
+            source,
+        })?;
+    for item in sup_rows {
+        let (serial, revoked_at, reason) = item.map_err(|source| WebError::Store {
+            op: "reading superseded serial row",
+            source,
+        })?;
+        if !serial.is_empty() && !entries.iter().any(|e| e.serial == serial) {
+            entries.push(RevokedCertEntry {
+                serial,
+                revoked_at: i64_to_u64(revoked_at),
+                reason: u8::try_from(reason).ok(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn ensure_client_cert_columns(conn: &Connection) -> Result<(), WebError> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(client_certs)")
         .map_err(|source| WebError::Store {
@@ -1673,20 +2194,49 @@ fn ensure_cert_serial_column(conn: &Connection) -> Result<(), WebError> {
             op: "reading client_certs columns",
             source,
         })?;
+    let mut existing = std::collections::BTreeSet::new();
     for col in cols {
-        if col.map_err(|source| WebError::Store {
+        existing.insert(col.map_err(|source| WebError::Store {
             op: "decoding client_certs column name",
             source,
-        })? == "cert_serial"
-        {
-            return Ok(());
+        })?);
+    }
+    let additions = [
+        (
+            "cert_serial",
+            "ALTER TABLE client_certs ADD COLUMN cert_serial BLOB",
+        ),
+        (
+            "spki_der",
+            "ALTER TABLE client_certs ADD COLUMN spki_der BLOB NOT NULL DEFAULT X''",
+        ),
+        (
+            "cert_epoch",
+            "ALTER TABLE client_certs ADD COLUMN cert_epoch INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "rotated_cert_pem",
+            "ALTER TABLE client_certs ADD COLUMN rotated_cert_pem TEXT",
+        ),
+        ("rot_kind", "ALTER TABLE client_certs ADD COLUMN rot_kind TEXT"),
+        (
+            "os_posture",
+            "ALTER TABLE client_certs ADD COLUMN os_posture TEXT",
+        ),
+        ("spv_level", "ALTER TABLE client_certs ADD COLUMN spv_level TEXT"),
+        (
+            "attestation_digest",
+            "ALTER TABLE client_certs ADD COLUMN attestation_digest BLOB",
+        ),
+    ];
+    for (col_name, sql) in additions {
+        if !existing.contains(col_name) {
+            conn.execute(sql, []).map_err(|source| WebError::Store {
+                op: "migrating client_certs schema column",
+                source,
+            })?;
         }
     }
-    conn.execute("ALTER TABLE client_certs ADD COLUMN cert_serial BLOB", [])
-        .map_err(|source| WebError::Store {
-            op: "adding cert_serial column to client_certs",
-            source,
-        })?;
     Ok(())
 }
 
@@ -2178,5 +2728,170 @@ mod tests {
             after_disable.updated_at,
             after_pw.updated_at
         );
+    }
+
+    #[test]
+    fn spv_posture_persisted_and_preserved_across_permission_rotation() {
+        let dir = tempdir().expect("tempdir");
+        let store = WebStore::open_dir(dir.path()).expect("open web store");
+        let now = unix_now();
+        let (ca, _srv) = store.ensure_pki_at(&["192.0.2.1".to_owned()], now).expect("pki");
+
+        let invite = store
+            .create_cert_invite(
+                &ca,
+                "enclave-iphone",
+                Some("iphone-spv"),
+                PermissionSet::OPERATOR,
+                90,
+                900,
+                "https://192.0.2.1:8443",
+                now,
+            )
+            .expect("create invite");
+        let parsed = crate::pki::parse_enroll_token(&invite.enroll_token).expect("parse invite");
+        let client_key =
+            hopak_pki::PkiKeyPair::generate(hopak_pki::PkiSigAlg::EcdsaP521Sha512).expect("client key");
+        let csr = hopak_pki::build_csr(&client_key, "enclave-iphone", &[]).expect("csr");
+        let initial_posture = SecurityPosture::new(
+            OsPosture::new(hopak_pki::OsFamily::Ios, hopak_pki::OsVersion::new(18, 3, 1)),
+            HardwareRot::SecureEnclave,
+            AttestationLevel::HardwareAttested,
+            1,
+        )
+        .with_attestation_digest([0xAB_u8; 32]);
+
+        let (rec, _artifact) = store
+            .redeem_cert_invite_with_csr_and_posture(
+                &ca,
+                &parsed.invite_id,
+                &parsed.secret,
+                csr.csr_pem.as_bytes(),
+                Some(&initial_posture),
+                now,
+            )
+            .expect("redeem CSR with SPV posture");
+
+        let loaded_posture = store
+            .get_client_cert_posture(&rec.cert_id)
+            .expect("load posture")
+            .expect("posture stored");
+        assert_eq!(loaded_posture, initial_posture);
+
+        // Rotate permissions -> reissued cert MUST preserve SPV posture & bump epoch to 2!
+        let rotated = store
+            .rotate_client_cert_on_permission_change(&ca, &rec.cert_id, PermissionSet::VIEWER, now + 60)
+            .expect("rotate permissions");
+        assert_eq!(rotated.new_epoch, 2);
+        let reissued_pem = rotated.reissued_cert_pem.expect("reissued cert pem");
+        let reissued_der =
+            hopak_pki::decode_pem_or_der(reissued_pem.as_bytes(), "CERTIFICATE").expect("decode pem");
+        let claims = extract_leaf_claims(&reissued_der).expect("extract reissued claims");
+        let rotated_posture = claims.posture.expect("SPV posture preserved on rotated cert");
+        assert_eq!(rotated_posture.rot, HardwareRot::SecureEnclave);
+        assert_eq!(
+            rotated_posture.os,
+            OsPosture::new(hopak_pki::OsFamily::Ios, hopak_pki::OsVersion::new(18, 3, 1))
+        );
+        assert_eq!(rotated_posture.attestation, AttestationLevel::HardwareAttested);
+        assert_eq!(rotated_posture.attestation_digest, Some([0xAB_u8; 32]));
+        assert_eq!(rotated_posture.posture_epoch, 2);
+    }
+
+    #[test]
+    fn empty_spki_rejects_inplace_rotation_and_superseded_serial_blocks_auth_immediately() {
+        let dir = tempdir().expect("tempdir");
+        let store = WebStore::open_dir(dir.path()).expect("open web store");
+        let now = unix_now();
+        let (ca, _srv) = store.ensure_pki_at(&["192.0.2.1".to_owned()], now).expect("pki");
+
+        let issued = ca
+            .issue_client_cert(
+                "legacy-phone",
+                None,
+                PermissionSet::OPERATOR,
+                "https://192.0.2.1:8443",
+                90,
+                now,
+            )
+            .expect("issue client cert");
+        let rec = store.record_client_cert(&issued).expect("record cert");
+
+        // Simulate a pre-migration legacy row with empty spki_der.
+        {
+            let guard = store.lock_conn().expect("lock");
+            guard
+                .execute(
+                    "UPDATE client_certs SET spki_der = X'' WHERE cert_id = ?1",
+                    params![rec.cert_id],
+                )
+                .expect("clear spki");
+        }
+        let err = store
+            .rotate_client_cert_on_permission_change(&ca, &rec.cert_id, PermissionSet::VIEWER, now + 10)
+            .unwrap_err();
+        assert!(
+            matches!(err, WebError::InvalidInput { .. }),
+            "empty SPKI must reject in-place rotation cleanly: {err:?}"
+        );
+        assert_eq!(
+            store.revoked_serial_count().expect("count"),
+            0,
+            "failed rotation must not pollute superseded_serials"
+        );
+
+        // Now test a normal cert with SPKI: rotation atomically updates superseded_serials,
+        // client_certs, and crl_state, and immediately blocks superseded serial auth.
+        let active = ca
+            .issue_client_cert(
+                "active-phone",
+                None,
+                PermissionSet::OPERATOR,
+                "https://192.0.2.1:8443",
+                90,
+                now,
+            )
+            .expect("issue active cert");
+        let active_rec = store.record_client_cert(&active).expect("record active");
+        let rotated = store
+            .rotate_client_cert_on_permission_change(
+                &ca,
+                &active_rec.cert_id,
+                PermissionSet::VIEWER,
+                now + 30,
+            )
+            .expect("atomic rotation");
+        assert_eq!(rotated.crl.entries_count, 1);
+
+        // Old serial is rejected by authenticate_client_cert_with_serial immediately.
+        let sup_err = store
+            .authenticate_client_cert_with_serial(&active.fingerprint, &active.cert_serial, now + 31)
+            .unwrap_err();
+        assert!(matches!(sup_err, WebError::Unauthorized { .. }), "{sup_err:?}");
+
+        // Even if an active row's own serial appears in superseded_serials (e.g. keep-alive race),
+        // authenticate_client_cert MUST reject it immediately.
+        let new_serial = {
+            let pem = rotated.reissued_cert_pem.as_deref().expect("reissued pem");
+            let der = hopak_pki::decode_pem_or_der(pem.as_bytes(), "CERTIFICATE").expect("der");
+            crate::pki::extract_cert_serial(&der).expect("serial")
+        };
+        store
+            .authenticate_client_cert_with_serial(&rotated.record.fingerprint, &new_serial, now + 32)
+            .expect("rotated cert authenticates");
+        {
+            let guard = store.lock_conn().expect("lock");
+            guard
+                .execute(
+                    "INSERT INTO superseded_serials (serial, cert_id, revoked_at, reason)
+                     VALUES (?1, ?2, ?3, 4)",
+                    params![new_serial.as_slice(), active_rec.cert_id, u64_to_i64(now + 33)],
+                )
+                .expect("insert superseded serial");
+        }
+        let blocked = store
+            .authenticate_client_cert(&rotated.record.fingerprint, now + 34)
+            .unwrap_err();
+        assert!(matches!(blocked, WebError::Unauthorized { .. }), "{blocked:?}");
     }
 }

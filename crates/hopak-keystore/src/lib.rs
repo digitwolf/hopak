@@ -17,6 +17,7 @@
 )]
 
 mod error;
+pub mod posture;
 pub mod shamir;
 mod signer;
 pub mod tpm;
@@ -24,6 +25,10 @@ pub mod tpm;
 mod tpm_tss;
 
 pub use error::{BoxError, KeystoreError};
+pub use posture::{
+    CertBoundAuthoritySigner, detect_host_tpm_capability, detect_local_hardware_rot,
+    detect_local_security_posture, detect_local_software_key_posture,
+};
 pub use shamir::{RecoveryShare, combine_shares, required_split_entropy_len, split_secret};
 pub use signer::{AuthoritySigner, SoftwareAuthoritySigner};
 pub use tpm::{

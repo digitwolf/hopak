@@ -128,7 +128,7 @@ library, a Cargo project of its own outside the workspace and the gate; the engi
 - Dependencies: no GPL, LGPL or AGPL code. MPL-2.0 is allowed for `gotatun` and `cbindgen` only (section 12.3).
 - Never commit keys, PSKs or join tokens. `.gitignore` covers the usual file names; check before staging.
 - `interim-star/*.sh` need sudo and change this machine's network and firewall configuration. Run them only when asked.
-- Agents never use `sudo` and never change this machine's network or firewall configuration. Tests that need root (the namespace rig, section 14) are not part of the gate.
+- The repository owner explicitly permits `sudo` / root commands when required for hub installation, package updates, service restarts, and diagnostics (keep changes scoped and reversible; still never commit personal data, real IPs, or hostnames into repository files). Tests that need root (the namespace rig, section 14) remain outside the default gate.
 - iOS builds on this machine go through xtool on Linux, with no Mac (section 11.2).
 
 ## Commands

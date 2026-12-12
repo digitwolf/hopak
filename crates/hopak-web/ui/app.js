@@ -2590,7 +2590,7 @@
                 <td class="mono">${esc(fmtTime(c.not_after))}</td>
                 <td><span class="pill ${c.revoked_at ? "danger" : "ok"}">${c.revoked_at ? "Revoked" : "Active"}</span></td>
                 <td class="actions-cell">
-                  ${!c.revoked_at ? `<button type="button" class="btn danger xs" data-cert-revoke="${esc(c.cert_id)}">Revoke</button>` : `<span class="muted">${esc(fmtTime(c.revoked_at))}</span>`}
+                  ${!c.revoked_at ? `<button type="button" class="btn ghost xs" data-cert-edit-perms="${esc(c.cert_id)}" data-cert-name="${esc(c.name)}" data-cert-perms="${esc((c.permissions || []).join(","))}">Edit Perms</button> <button type="button" class="btn danger xs" data-cert-revoke="${esc(c.cert_id)}">Revoke</button>` : `<span class="muted">${esc(fmtTime(c.revoked_at))}</span>`}
                 </td>
               </tr>
             `).join("")}
@@ -3680,6 +3680,51 @@
   });
 
   $("certs-table").addEventListener("click", async (e) => {
+    const edit = e.target.closest("[data-cert-edit-perms]");
+    if (edit) {
+      const certId = edit.dataset.certEditPerms;
+      const certName = edit.dataset.certName || certId;
+      const current = edit.dataset.certPerms || "read";
+      const input = prompt(
+        `Update permissions for "${certName}" (presets: viewer, operator, full; or comma-separated: read,devices,invites,nodes,policy,defense,certs,updates). The old certificate will be revoked immediately and a 15-minute replacement QR will be issued:`,
+        current,
+      );
+      if (input === null) return;
+      const presetMap = {
+        viewer: ["read"],
+        operator: ["read", "devices", "invites", "defense"],
+        full: ["read", "devices", "invites", "nodes", "policy", "defense", "certs", "updates"],
+      };
+      const trimmed = input.trim().toLowerCase();
+      const permissions = presetMap[trimmed] || trimmed.split(",").map((s) => s.trim()).filter(Boolean);
+      if (!permissions.length) {
+        toast("Select at least one permission (or revoke the certificate).", true);
+        return;
+      }
+      try {
+        const res = await api(`/api/v1/admin/certs/${encodeURIComponent(certId)}`, {
+          method: "PATCH",
+          body: { permissions },
+        });
+        toast(`Permissions updated (epoch ${res.new_epoch}, CRL #${res.crl_number}).`);
+        if (res.re_enroll_qr_svg && res.re_enroll_token) {
+          showSecretModal({
+            title: `Replacement Admin QR: ${res.name || certName}`,
+            note: `Previous certificate revoked on CRL #${res.crl_number} (epoch ${res.new_epoch}). One-time recovery invite expires at ${fmtTime(res.re_enroll_expires_at)}.`,
+            stepsHtml: `<strong>Scan on the affected phone:</strong><br>1. Open the <strong>Admin</strong> tab in Hopak (iOS or Android).<br>2. Tap <strong>Scan Replacement QR</strong> to install the updated certificate.`,
+            qrSvg: res.re_enroll_qr_svg,
+            textLabel: "Show Recovery Enrollment Token (hpkadm2)",
+            text: res.re_enroll_token,
+            downloadName: `${res.name || certName}-recovery.hopak-enroll.txt`,
+            expandText: false,
+          });
+        }
+        await renderAccess();
+      } catch (err) {
+        toast(err.message, true);
+      }
+      return;
+    }
     const rev = e.target.closest("[data-cert-revoke]");
     if (!rev) return;
     if (!confirm(`Revoke certificate "${rev.dataset.certRevoke}" immediately?`)) return;

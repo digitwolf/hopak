@@ -71,6 +71,7 @@ use gotatun::x25519;
 use hopak_core::IpNet;
 #[cfg(feature = "backend-quinn")]
 use hopak_proto::WgPublicKey;
+use hopak_proto::{AttestationLevel, CertRole, HardwareRot, OsPosture};
 #[cfg(feature = "backend-quinn")]
 use hopak_trust::WgSecretKey;
 #[cfg(feature = "backend-gotatun")]
@@ -222,6 +223,18 @@ pub struct Status {
     pub pq_kem: Option<PqKem>,
     /// Active post-quantum signature algorithm when `backend` is `quinn`.
     pub pq_sig: Option<PqSig>,
+    /// Whether local SPV policy rejects gateways without a hardware Root of Trust.
+    pub spv_require_hardware_rot: bool,
+    /// Verified Hardware Root of Trust reported by the connected gateway's certificate.
+    pub peer_rot: Option<HardwareRot>,
+    /// Verified operating system family and version reported by the connected gateway.
+    pub peer_os: Option<OsPosture>,
+    /// Verified SPV attestation strength reported by the connected gateway.
+    pub peer_attestation: Option<AttestationLevel>,
+    /// Verified monotonic rotation/posture epoch reported by the connected gateway.
+    pub peer_epoch: Option<u64>,
+    /// Verified operational roles carried in the connected gateway's certificate.
+    pub peer_roles: Vec<CertRole>,
     /// When the numbers were read.
     pub at: Instant,
     /// Packets dropped because the TUN write would have blocked.
@@ -241,6 +254,7 @@ pub struct Status {
 impl Status {
     /// The status JSON: `{state, handshake_age_s, rx_bytes, tx_bytes, endpoint, last_error, ...}`.
     pub fn to_json(&self) -> String {
+        let peer_roles: Vec<&'static str> = self.peer_roles.iter().copied().map(CertRole::as_str).collect();
         json!({
             "state": self.state.as_str(),
             "handshake_age_s": self.handshake_age_s,
@@ -255,6 +269,12 @@ impl Status {
             "cert_mode": self.cert_mode.map(CertMode::as_str),
             "pq_kem": self.pq_kem.map(PqKem::as_str),
             "pq_sig": self.pq_sig.map(PqSig::as_str),
+            "spv_require_hardware_rot": self.spv_require_hardware_rot,
+            "peer_rot": self.peer_rot.map(HardwareRot::as_str),
+            "peer_os": self.peer_os.as_ref().map(OsPosture::to_claim_value),
+            "peer_attestation": self.peer_attestation.map(AttestationLevel::as_str),
+            "peer_epoch": self.peer_epoch,
+            "peer_roles": peer_roles,
             "drops": {
                 "tun_write": self.tun_write_dropped,
                 "udp_send": self.udp_send_dropped,
@@ -280,6 +300,12 @@ impl Status {
             "endpoint": null,
             "last_error": null,
             "compiled_backends": compiled_protocols().as_str(),
+            "spv_require_hardware_rot": false,
+            "peer_rot": null,
+            "peer_os": null,
+            "peer_attestation": null,
+            "peer_epoch": null,
+            "peer_roles": [],
         })
         .to_string()
     }
@@ -453,6 +479,12 @@ impl Engine {
                 cert_mode,
                 pq_kem,
                 pq_sig,
+                spv_require_hardware_rot: options.posture_policy.require_hardware_rot,
+                peer_rot: None,
+                peer_os: None,
+                peer_attestation: None,
+                peer_epoch: None,
+                peer_roles: Vec::new(),
                 at: Instant::now(),
                 tun_write_dropped: 0,
                 tun_errors: 0,
@@ -1326,10 +1358,13 @@ mod tests {
         let regular_file = std::fs::File::open("Cargo.toml").unwrap();
         let res = Engine::start(&cfg, None, OwnedFd::from(regular_file), Framing::Plain);
         match res {
+            #[cfg(feature = "backend-quinn")]
             Err(err) => assert!(
                 matches!(err, EngineError::Tun(_) | EngineError::Backend(_)),
                 "{err:?}"
             ),
+            #[cfg(not(feature = "backend-quinn"))]
+            Err(err) => assert!(matches!(err, EngineError::Tun(_)), "{err:?}"),
             Ok(engine) => engine.stop(),
         }
     }

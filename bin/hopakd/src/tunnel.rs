@@ -16,12 +16,13 @@ use hopak_core::{
     DEFAULT_TCP_FALLBACK_PORT, DEFAULT_TCP_FALLBACK_SNI, PqKem, PqSig, SupportedProtocols, TcpFallbackMode,
     TunnelSettingError,
 };
-use hopak_pki::{DEFAULT_CUSTOM_ROOTS_DIR, TrustPolicy, decode_pem_cert_chain_or_der};
+use hopak_pki::{DEFAULT_CUSTOM_ROOTS_DIR, TrustPolicy, decode_pem_cert_chain_or_der, extract_leaf_claims};
+use hopak_proto::{MeshId, PosturePolicy, format_min_os_specs, parse_min_os_specs, parse_rot_list};
 
 use crate::defense::{DefenseOverrides, DefenseSettings, parse_allow_list, resolve_defense_settings};
 use crate::error::StateError;
 use crate::files::{self, Bounded};
-use crate::state::StateDir;
+use crate::state::{JoinAnchor, LocalAnchor, StateDir};
 
 /// File name inside `<state_dir>` holding persistent tunnel settings.
 pub const SETTINGS_FILE: &str = "settings";
@@ -97,6 +98,12 @@ pub struct TunnelSettings {
     pub tcp_fallback_listen: Option<bool>,
     /// TLS SNI and HTTP `Host` header presented on TCP/443 fallback connections.
     pub tcp_fallback_sni: String,
+    /// Per-participant Security Posture Verification (SPV) and certificate-`AuthZ` preferences
+    /// enforced when peers connect to this hub (`DESIGN.md` section 10.4).
+    pub posture_policy: PosturePolicy,
+    /// Anchored mesh identifier enforcing cross-mesh `NameConstraints` and `urn:hopak:mesh:`
+    /// binding on `OwnerCa` TLS 1.3 handshakes when known from `anchor`, `join`, or the local leaf.
+    pub mesh_id: Option<MeshId>,
 }
 
 impl Default for TunnelSettings {
@@ -120,6 +127,8 @@ impl Default for TunnelSettings {
             tcp_fallback_port: DEFAULT_TCP_FALLBACK_PORT,
             tcp_fallback_listen: None,
             tcp_fallback_sni: DEFAULT_TCP_FALLBACK_SNI.to_owned(),
+            posture_policy: PosturePolicy::permissive(),
+            mesh_id: None,
         }
     }
 }
@@ -163,6 +172,14 @@ pub struct TunnelOverrides {
     pub tcp_fallback_listen: Option<bool>,
     /// Override for the TLS SNI / HTTP `Host` header on TCP/443 fallback connections.
     pub tcp_fallback_sni: Option<String>,
+    /// Override requiring connecting peers to have a hardware Root of Trust (`true` or `false`).
+    pub spv_require_hardware_rot: Option<bool>,
+    /// Override requiring connecting peers to carry hardware-attested SPV posture (`true` or `false`).
+    pub spv_require_attestation: Option<bool>,
+    /// Override restricting accepted peer Hardware `RoT` kinds (comma-separated, e.g. `tpm2,secure-enclave`).
+    pub spv_allowed_rots: Option<String>,
+    /// Override setting minimum OS versions per family (e.g. `ios>=18.0,android>=14,linux>=6.6`).
+    pub spv_min_os: Option<String>,
 }
 
 impl TunnelSettings {
@@ -195,6 +212,14 @@ impl TunnelSettings {
             } else {
                 (None, false)
             };
+        let require_three_tier = self.participant_chain_der.len() >= 2 || self.owner_ca_cert_der.is_none();
+        let mesh_id = self.mesh_id.or_else(|| {
+            self.participant_chain_der
+                .first()
+                .or(self.participant_cert_der.as_ref())
+                .and_then(|leaf| extract_leaf_claims(leaf).ok())
+                .and_then(|claims| claims.mesh_id)
+        });
         hopak_quinn::QuinnSettings {
             cert_mode: self.cert_mode,
             pq_kem: self.pq_kem,
@@ -203,6 +228,10 @@ impl TunnelSettings {
             owner_ca,
             participant_chain_der: self.participant_chain_der.clone(),
             ca_trust: self.ca_trust.clone(),
+            mesh_id,
+            require_three_tier,
+            posture_policy: self.posture_policy.clone(),
+            local_posture: Some(hopak_keystore::detect_local_security_posture(1)),
             tcp_fallback: hopak_quinn::TcpFallbackSettings {
                 mode: self.tcp_fallback,
                 port: self.tcp_fallback_port,
@@ -241,6 +270,18 @@ impl TunnelSettings {
         apply_merged_overrides(&mut out, &merged, &settings_path)?;
         validate_backends_and_protocols(&out, &settings_path)?;
         load_owner_ca_material(&mut out, &merged, &settings_path)?;
+        out.mesh_id = LocalAnchor::load(dir)
+            .ok()
+            .flatten()
+            .map(|a| a.mesh)
+            .or_else(|| JoinAnchor::load(dir).ok().flatten().map(|j| j.mesh))
+            .or_else(|| {
+                out.participant_chain_der
+                    .first()
+                    .or(out.participant_cert_der.as_ref())
+                    .and_then(|leaf| extract_leaf_claims(leaf).ok())
+                    .and_then(|claims| claims.mesh_id)
+            });
         Ok(out)
     }
 
@@ -278,6 +319,23 @@ impl TunnelSettings {
             let _infallible = writeln!(text, "defense_allow = {}", joined.join(", "));
         }
         let _infallible = writeln!(text, "defense_ban_ttl_s = {}", self.defense.ban_ttl_s);
+        if self.posture_policy.require_hardware_rot {
+            let _infallible = writeln!(text, "spv_require_hardware_rot = true");
+        }
+        if self.posture_policy.require_hardware_attestation {
+            let _infallible = writeln!(text, "spv_require_attestation = true");
+        }
+        if let Some(rots) = &self.posture_policy.allowed_rots {
+            let joined: Vec<&str> = rots.iter().map(|r| r.as_str()).collect();
+            let _infallible = writeln!(text, "spv_allowed_rots = {}", joined.join(","));
+        }
+        if !self.posture_policy.min_os_versions.is_empty() {
+            let _infallible = writeln!(
+                text,
+                "spv_min_os = {}",
+                format_min_os_specs(&self.posture_policy.min_os_versions)
+            );
+        }
         let _infallible = writeln!(text, "defense_ban_threshold = {}", self.defense.ban_threshold);
         let _infallible = writeln!(text, "defense_flood_sources = {}", self.defense.flood_sources);
         let _infallible = writeln!(text, "tcp_fallback = {}", self.tcp_fallback);
@@ -335,6 +393,10 @@ fn merge_overrides(base: TunnelOverrides, high: &TunnelOverrides) -> TunnelOverr
         tcp_fallback_port: high.tcp_fallback_port.or(base.tcp_fallback_port),
         tcp_fallback_listen: high.tcp_fallback_listen.or(base.tcp_fallback_listen),
         tcp_fallback_sni: high.tcp_fallback_sni.clone().or(base.tcp_fallback_sni),
+        spv_require_hardware_rot: high.spv_require_hardware_rot.or(base.spv_require_hardware_rot),
+        spv_require_attestation: high.spv_require_attestation.or(base.spv_require_attestation),
+        spv_allowed_rots: high.spv_allowed_rots.clone().or(base.spv_allowed_rots),
+        spv_min_os: high.spv_min_os.clone().or(base.spv_min_os),
     }
 }
 
@@ -413,6 +475,47 @@ fn apply_merged_overrides(
             });
         }
         out.tcp_fallback_sni.clone_from(sni);
+    }
+    apply_spv_overrides(&mut out.posture_policy, merged, settings_path)?;
+    Ok(())
+}
+
+fn apply_spv_overrides(
+    policy: &mut PosturePolicy,
+    merged: &TunnelOverrides,
+    settings_path: &Path,
+) -> Result<(), StateError> {
+    if let Some(req) = merged.spv_require_hardware_rot {
+        policy.require_hardware_rot = req;
+        if req {
+            policy.require_posture_claims = true;
+        }
+    }
+    if let Some(req) = merged.spv_require_attestation {
+        policy.require_hardware_attestation = req;
+        if req {
+            policy.require_posture_claims = true;
+        }
+    }
+    if let Some(raw_rots) = &merged.spv_allowed_rots {
+        let rots = parse_rot_list(raw_rots).map_err(|err| StateError::SettingsSyntax {
+            path: settings_path.to_owned(),
+            line: 0,
+            detail: err.to_string(),
+        })?;
+        policy.allowed_rots = Some(rots);
+        policy.require_posture_claims = true;
+    }
+    if let Some(raw_os) = &merged.spv_min_os {
+        let specs = parse_min_os_specs(raw_os).map_err(|err| StateError::SettingsSyntax {
+            path: settings_path.to_owned(),
+            line: 0,
+            detail: err.to_string(),
+        })?;
+        policy.min_os_versions = specs;
+        if !policy.min_os_versions.is_empty() {
+            policy.require_posture_claims = true;
+        }
     }
     Ok(())
 }
@@ -610,6 +713,24 @@ fn parse_overrides_text(path: &Path, text: &str) -> Result<TunnelOverrides, Stat
                     })?);
             }
             "tcp_fallback_sni" => out.tcp_fallback_sni = Some(val.to_owned()),
+            "spv_require_hardware_rot" => {
+                out.spv_require_hardware_rot =
+                    Some(val.parse::<bool>().map_err(|_err| StateError::SettingsSyntax {
+                        path: path.to_owned(),
+                        line: line_no,
+                        detail: format!("invalid spv_require_hardware_rot `{val}` (expected true or false)"),
+                    })?);
+            }
+            "spv_require_attestation" => {
+                out.spv_require_attestation =
+                    Some(val.parse::<bool>().map_err(|_err| StateError::SettingsSyntax {
+                        path: path.to_owned(),
+                        line: line_no,
+                        detail: format!("invalid spv_require_attestation `{val}` (expected true or false)"),
+                    })?);
+            }
+            "spv_allowed_rots" => out.spv_allowed_rots = Some(val.to_owned()),
+            "spv_min_os" => out.spv_min_os = Some(val.to_owned()),
             other => {
                 if !parse_defense_key(path, line_no, other, val, &mut out.defense)? {
                     return Err(StateError::SettingsSyntax {
@@ -761,6 +882,8 @@ mod tests {
                 tcp_fallback_port: 8443,
                 tcp_fallback_listen: Some(true),
                 tcp_fallback_sni: "edge.example.com".to_owned(),
+                posture_policy: PosturePolicy::permissive(),
+                mesh_id: None,
             };
             custom.store(&dir, None).expect("store");
 
@@ -882,5 +1005,166 @@ mod tests {
             ..TunnelOverrides::default()
         };
         let _err = TunnelSettings::resolve(&dir, &bad_ttl).unwrap_err();
+    }
+
+    #[test]
+    fn spv_settings_parse_roundtrip_and_resolve_to_quinn() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use hopak_proto::{HardwareRot, OsFamily, OsVersion};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = StateDir::new(tmp.path());
+        dir.ensure().expect("ensure dir");
+
+        // Permissive default omits all `spv_*` lines in rendered settings text.
+        let default_text = TunnelSettings::default().to_text(None);
+        assert!(
+            !default_text.contains("spv_require_hardware_rot"),
+            "{default_text}"
+        );
+        assert!(
+            !default_text.contains("spv_require_attestation"),
+            "{default_text}"
+        );
+        assert!(!default_text.contains("spv_allowed_rots"), "{default_text}");
+        assert!(!default_text.contains("spv_min_os"), "{default_text}");
+
+        // Write a settings file containing all four SPV keys and resolve from disk.
+        let settings_path = dir.root().join(SETTINGS_FILE);
+        std::fs::write(
+            &settings_path,
+            "\
+# SPV posture settings
+spv_require_hardware_rot = true
+spv_require_attestation = true
+spv_allowed_rots = tpm2, secure-enclave, strongbox
+spv_min_os = ios>=18.2, android>=14, linux>=6.6.1
+",
+        )
+        .expect("write settings");
+
+        let resolved = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).expect("resolve SPV");
+        assert!(resolved.posture_policy.require_posture_claims);
+        assert!(resolved.posture_policy.require_hardware_rot);
+        assert!(resolved.posture_policy.require_hardware_attestation);
+        assert_eq!(
+            resolved.posture_policy.allowed_rots,
+            Some(BTreeSet::from([
+                HardwareRot::Tpm2,
+                HardwareRot::SecureEnclave,
+                HardwareRot::StrongBox,
+            ]))
+        );
+        assert_eq!(
+            resolved.posture_policy.min_os_versions,
+            BTreeMap::from([
+                (OsFamily::Linux, OsVersion::new(6, 6, 1)),
+                (OsFamily::Ios, OsVersion::new(18, 2, 0)),
+                (OsFamily::Android, OsVersion::new(14, 0, 0)),
+            ])
+        );
+
+        // Round-trip via `to_text` -> `store` -> `resolve` preserves exact `posture_policy`.
+        let rendered = resolved.to_text(None);
+        assert!(
+            rendered.contains("spv_require_hardware_rot = true\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("spv_require_attestation = true\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("spv_allowed_rots = tpm2,secure-enclave,strongbox\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("spv_min_os = linux>=6.6.1,ios>=18.2.0,android>=14.0.0\n"),
+            "{rendered}"
+        );
+        resolved.store(&dir, None).expect("store SPV settings");
+        let reloaded = TunnelSettings::resolve(&dir, &TunnelOverrides::default()).expect("reload SPV");
+        assert_eq!(reloaded.posture_policy, resolved.posture_policy);
+
+        #[cfg(feature = "backend-quinn")]
+        {
+            let expected_mesh = MeshId::from_bytes([0x42; 32]);
+            let mut scoped = reloaded;
+            scoped.mesh_id = Some(expected_mesh);
+
+            let q_mesh = scoped.to_quinn_settings(hopak_core::DeviceId::Mesh);
+            assert_eq!(q_mesh.posture_policy, scoped.posture_policy);
+            assert_eq!(q_mesh.mesh_id, Some(expected_mesh));
+            assert!(q_mesh.local_posture.is_some());
+            assert!(q_mesh.require_three_tier);
+
+            let q_gw = scoped.to_quinn_settings(hopak_core::DeviceId::Gateway);
+            assert_eq!(q_gw.posture_policy, scoped.posture_policy);
+            assert_eq!(q_gw.mesh_id, Some(expected_mesh));
+            assert!(q_gw.local_posture.is_some());
+            assert!(q_gw.require_three_tier);
+        }
+    }
+
+    #[test]
+    fn spv_settings_cli_merge_and_validation_errors() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use hopak_proto::{HardwareRot, OsFamily, OsVersion};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = StateDir::new(tmp.path());
+        dir.ensure().expect("ensure dir");
+
+        let settings_path = dir.root().join(SETTINGS_FILE);
+        std::fs::write(
+            &settings_path,
+            "\
+spv_require_hardware_rot = true
+spv_require_attestation = true
+spv_allowed_rots = tpm2,secure-enclave
+spv_min_os = ios>=18.0
+",
+        )
+        .expect("write settings");
+
+        // CLI overrides merge on top of on-disk SPV settings while preserving unspecified fields.
+        let cli = TunnelOverrides {
+            spv_require_attestation: Some(false),
+            spv_allowed_rots: Some("tpm2,hsm".to_owned()),
+            spv_min_os: Some("linux>=6.12.0".to_owned()),
+            ..TunnelOverrides::default()
+        };
+        let merged = TunnelSettings::resolve(&dir, &cli).expect("merge SPV CLI overrides");
+        assert!(merged.posture_policy.require_posture_claims);
+        assert!(merged.posture_policy.require_hardware_rot);
+        assert!(!merged.posture_policy.require_hardware_attestation);
+        assert_eq!(
+            merged.posture_policy.allowed_rots,
+            Some(BTreeSet::from([HardwareRot::Tpm2, HardwareRot::Hsm]))
+        );
+        assert_eq!(
+            merged.posture_policy.min_os_versions,
+            BTreeMap::from([(OsFamily::Linux, OsVersion::new(6, 12, 0))])
+        );
+
+        // Malformed SPV settings fail cleanly without panicking.
+        for bad_line in [
+            "spv_require_hardware_rot = yes",
+            "spv_require_attestation = 1",
+            "spv_allowed_rots = nonexistent-chip",
+            "spv_allowed_rots = ",
+            "spv_min_os = ios=18.0",
+            "spv_min_os = plan9>=1.0",
+            "spv_min_os = ios>=abc",
+        ] {
+            std::fs::write(&settings_path, format!("{bad_line}\n")).expect("write bad setting");
+            let res = TunnelSettings::resolve(&dir, &TunnelOverrides::default());
+            assert!(
+                res.is_err(),
+                "expected syntax error for `{bad_line}`, got {res:?}"
+            );
+        }
     }
 }

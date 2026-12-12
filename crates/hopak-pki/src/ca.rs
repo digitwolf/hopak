@@ -3,17 +3,22 @@
 //! leaf certificate issuance, and RFC 5280 X.509 v2 CRLs.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
-use hopak_proto::{MeshId, WgPublicKey};
-use rustls_pki_types::CertificateDer;
+use hopak_proto::{MeshId, OsPosture, SecurityPosture, WgPublicKey};
+use rustls_pki_types::{CertificateDer, UnixTime};
 use sha2::{Digest as _, Sha256};
 use webpki::{BorrowedCertRevocationList, EndEntityCert};
 
 use crate::alg::{PkiKeyPair, compute_ski_from_spki};
+use crate::claims::{
+    AttestationTrustAnchors, KeyAttestationEvidence, LeafClaims, verify_key_attestation_with_anchors,
+};
 use crate::csr::{SubjectAltName, VerifiedCsr, encode_common_name_dn};
 use crate::der::{
     der_bit_string, der_explicit_context, der_implicit_context, der_octet_string, der_oid, der_sequence,
     encode_der_positive_int_bytes, encode_der_u64, encode_pem, encode_validity_window, encode_x509_time,
+    extract_basic_constraints, extract_cert_spki,
 };
 use crate::error::PkiError;
 
@@ -248,10 +253,7 @@ impl CaSigner {
     /// DER-encoded CA certificate bytes, extracting the exact X.509 `subject` DN and verifying SPKI.
     pub fn from_key_and_cert(key_pair: PkiKeyPair, raw_pem_or_der: &[u8]) -> Result<Self, PkiError> {
         let cert_der = crate::der::decode_pem_or_der(raw_pem_or_der, "CERTIFICATE")?;
-        if !cert_der
-            .windows(key_pair.spki_der().len())
-            .any(|w| w == key_pair.spki_der())
-        {
+        if extract_cert_spki(&cert_der)? != key_pair.spki_der() {
             return Err(PkiError::Certificate {
                 what: "CA certificate SPKI does not match CA private key",
             });
@@ -275,10 +277,7 @@ impl CaSigner {
     ) -> Result<Self, PkiError> {
         let ski = compute_ski_from_spki(key_pair.spki_der());
         let subject_dn = encode_common_name_dn(common_name.trim());
-        if !cert_der
-            .windows(key_pair.spki_der().len())
-            .any(|w| w == key_pair.spki_der())
-        {
+        if extract_cert_spki(&cert_der)? != key_pair.spki_der() {
             return Err(PkiError::Certificate {
                 what: "CA certificate SPKI does not match CA private key",
             });
@@ -521,6 +520,306 @@ impl CaSigner {
             crl_der,
             crl_pem,
         })
+    }
+}
+
+/// Strictly-typed Tier-0 Offline Root CA (`BasicConstraints { cA: true, pathLen >= 1 }`).
+///
+/// By construction, a [`RootCa`] can ONLY sign Tier-1 [`IssuingCa`] certificates
+/// ([`Self::issue_issuing_ca`]) and Root CRLs ([`Self::issue_crl`]). It exposes **no** method to
+/// sign end-entity operational leaves, making `Root -> Leaf` shortcuts impossible at compile time.
+#[derive(Debug)]
+pub struct RootCa {
+    inner: CaSigner,
+}
+
+impl RootCa {
+    /// Mints a self-signed Tier-0 Root CA (`cA: true, pathLen: 1`).
+    pub fn new_root(
+        key_pair: PkiKeyPair,
+        common_name: &str,
+        not_before_unix: u64,
+        lifetime_secs: u64,
+    ) -> Result<Self, PkiError> {
+        let inner = CaSigner::new_root(key_pair, common_name, not_before_unix, lifetime_secs)?;
+        Ok(Self { inner })
+    }
+
+    /// Loads an existing Tier-0 Root CA, rejecting any certificate that is not a CA or has
+    /// `pathLen == 0` (which belongs to a Tier-1 [`IssuingCa`]).
+    pub fn from_key_and_cert(key_pair: PkiKeyPair, raw_pem_or_der: &[u8]) -> Result<Self, PkiError> {
+        let inner = CaSigner::from_key_and_cert(key_pair, raw_pem_or_der)?;
+        let (is_ca, path_len) = extract_basic_constraints(inner.cert_der())?;
+        if !is_ca {
+            return Err(PkiError::Certificate {
+                what: "RootCa certificate must have BasicConstraints cA=true",
+            });
+        }
+        if path_len == Some(0) {
+            return Err(PkiError::Certificate {
+                what: "pathLen=0 certificate is an IssuingCa, not a Tier-0 RootCa",
+            });
+        }
+        Ok(Self { inner })
+    }
+
+    /// Underlying [`PkiKeyPair`].
+    pub const fn key_pair(&self) -> &PkiKeyPair {
+        self.inner.key_pair()
+    }
+
+    /// DER-encoded X.509 v3 Root CA certificate.
+    pub fn cert_der(&self) -> &[u8] {
+        self.inner.cert_der()
+    }
+
+    /// PEM-encoded X.509 v3 Root CA certificate.
+    pub fn cert_pem(&self) -> String {
+        self.inner.cert_pem()
+    }
+
+    /// Uppercase SHA-256 hex fingerprint of this Root CA's DER certificate.
+    pub fn fingerprint_sha256(&self) -> String {
+        self.inner.fingerprint_sha256()
+    }
+
+    /// Issues a Tier-1 [`IssuingCa`] (`BasicConstraints { cA: true, pathLen: 0 }`) with optional
+    /// critical `NameConstraints`.
+    pub fn issue_issuing_ca(
+        &self,
+        sub_key_pair: PkiKeyPair,
+        common_name: &str,
+        constraints: Option<&NameConstraintsSpec>,
+        not_before_unix: u64,
+        lifetime_secs: u64,
+    ) -> Result<IssuingCa, PkiError> {
+        let sub = self.inner.issue_intermediate(
+            sub_key_pair,
+            common_name,
+            constraints,
+            not_before_unix,
+            lifetime_secs,
+        )?;
+        Ok(IssuingCa { inner: sub })
+    }
+
+    /// Signs a Tier-0 Root CA CRL revoking compromised Tier-1 [`IssuingCa`] serials.
+    pub fn issue_crl(
+        &self,
+        crl_number: u64,
+        this_update: u64,
+        next_update: u64,
+        entries: &[RevokedSerialEntry],
+    ) -> Result<SignedCrl, PkiError> {
+        self.inner
+            .issue_crl(crl_number, this_update, next_update, entries)
+    }
+}
+
+/// Strictly-typed Tier-1 Intermediate Issuing CA (`BasicConstraints { cA: true, pathLen: 0 }`).
+///
+/// An [`IssuingCa`] is the **only** CA tier permitted to mint Tier-2 operational leaf certificates
+/// (`cA: false`) and Issuing CRLs. It exposes **no** method to issue subordinate CAs.
+#[derive(Debug)]
+pub struct IssuingCa {
+    inner: CaSigner,
+}
+
+impl IssuingCa {
+    /// Loads an existing Tier-1 Issuing CA, verifying `BasicConstraints { cA: true, pathLen: 0 }`.
+    pub fn from_key_and_cert(key_pair: PkiKeyPair, raw_pem_or_der: &[u8]) -> Result<Self, PkiError> {
+        let inner = CaSigner::from_key_and_cert(key_pair, raw_pem_or_der)?;
+        let (is_ca, path_len) = extract_basic_constraints(inner.cert_der())?;
+        if !is_ca || path_len != Some(0) {
+            return Err(PkiError::Certificate {
+                what: "IssuingCa certificate must have BasicConstraints cA=true and pathLen=0",
+            });
+        }
+        Ok(Self { inner })
+    }
+
+    /// Underlying [`PkiKeyPair`].
+    pub const fn key_pair(&self) -> &PkiKeyPair {
+        self.inner.key_pair()
+    }
+
+    /// DER-encoded X.509 v3 Issuing CA certificate.
+    pub fn cert_der(&self) -> &[u8] {
+        self.inner.cert_der()
+    }
+
+    /// PEM-encoded X.509 v3 Issuing CA certificate.
+    pub fn cert_pem(&self) -> String {
+        self.inner.cert_pem()
+    }
+
+    /// Uppercase SHA-256 hex fingerprint of this Issuing CA's DER certificate.
+    pub fn fingerprint_sha256(&self) -> String {
+        self.inner.fingerprint_sha256()
+    }
+
+    /// Issues a Tier-2 end-entity leaf certificate from a Proof-of-Possession [`VerifiedCsr`].
+    pub fn issue_leaf_from_csr(
+        &self,
+        csr: &VerifiedCsr,
+        common_name_override: Option<&str>,
+        approved_sans: &[SubjectAltName],
+        usage: LeafUsage,
+        not_before_unix: u64,
+        lifetime_secs: u64,
+    ) -> Result<Vec<u8>, PkiError> {
+        self.inner.issue_leaf_from_csr(
+            csr,
+            common_name_override,
+            approved_sans,
+            usage,
+            not_before_unix,
+            lifetime_secs,
+        )
+    }
+
+    /// Issues a Tier-2 operational leaf certificate from a [`VerifiedCsr`] together with verified
+    /// [`KeyAttestationEvidence`], stamping CA-authoritative `AuthN`, `AuthZ`, and SPV claims.
+    ///
+    /// With no vendor attestation anchors supplied, only [`KeyAttestationEvidence::SoftwareOnly`]
+    /// succeeds; all hardware attestation variants fail closed unless verified via
+    /// [`Self::issue_leaf_from_attested_csr_with_anchors`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "attested leaf issuance binds verified CSR, hardware evidence, OS posture, claims, transport SANs, EKU, and validity"
+    )]
+    pub fn issue_leaf_from_attested_csr(
+        &self,
+        csr: &VerifiedCsr,
+        evidence: &KeyAttestationEvidence,
+        os_posture: OsPosture,
+        posture_epoch: u64,
+        approved_claims: LeafClaims,
+        transport_sans: &[SubjectAltName],
+        usage: LeafUsage,
+        not_before_unix: u64,
+        lifetime_secs: u64,
+    ) -> Result<Vec<u8>, PkiError> {
+        self.issue_leaf_from_attested_csr_with_anchors(
+            csr,
+            evidence,
+            &AttestationTrustAnchors::default(),
+            os_posture,
+            posture_epoch,
+            approved_claims,
+            transport_sans,
+            usage,
+            not_before_unix,
+            lifetime_secs,
+        )
+    }
+
+    /// Issues a Tier-2 operational leaf certificate from a [`VerifiedCsr`] and
+    /// [`KeyAttestationEvidence`] verified cryptographically against vendor `anchors` at
+    /// `not_before_unix`.
+    ///
+    /// Untrusted `urn:hopak:*` claims inside the client's CSR are ignored; the Issuing CA derives
+    /// `HardwareRot`, `AttestationLevel`, and attestation binding digest strictly from
+    /// [`verify_key_attestation_with_anchors`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "attested issuance binds CSR, evidence, anchors, OS, claims, SANs, EKU, and time"
+    )]
+    pub fn issue_leaf_from_attested_csr_with_anchors(
+        &self,
+        csr: &VerifiedCsr,
+        evidence: &KeyAttestationEvidence,
+        anchors: &AttestationTrustAnchors,
+        os_posture: OsPosture,
+        posture_epoch: u64,
+        mut approved_claims: LeafClaims,
+        transport_sans: &[SubjectAltName],
+        usage: LeafUsage,
+        not_before_unix: u64,
+        lifetime_secs: u64,
+    ) -> Result<Vec<u8>, PkiError> {
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(not_before_unix));
+        let verified_attest = verify_key_attestation_with_anchors(evidence, csr.spki_der(), anchors, now)?;
+        let mut posture = SecurityPosture::new(
+            os_posture,
+            verified_attest.rot,
+            verified_attest.level,
+            posture_epoch.max(1),
+        );
+        if let Some(digest) = verified_attest.digest {
+            posture = posture.with_attestation_digest(digest);
+        }
+        approved_claims.posture = Some(posture);
+        self.issue_operational_leaf(
+            csr.spki_der(),
+            csr.common_name(),
+            transport_sans,
+            &approved_claims,
+            usage,
+            not_before_unix,
+            lifetime_secs,
+        )
+    }
+
+    /// Issues a Tier-2 operational leaf certificate over a verified `spki_der`, combining
+    /// `transport_sans` (DNS / IP) with all structured `urn:hopak:*` claims in `claims`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "operational leaf issuance explicitly binds SPKI, CN, transport SANs, structured claims, EKU, clock, and lifetime"
+    )]
+    pub fn issue_operational_leaf(
+        &self,
+        spki_der: &[u8],
+        common_name: &str,
+        transport_sans: &[SubjectAltName],
+        claims: &LeafClaims,
+        usage: LeafUsage,
+        not_before_unix: u64,
+        lifetime_secs: u64,
+    ) -> Result<Vec<u8>, PkiError> {
+        let mut all_sans = Vec::with_capacity(transport_sans.len() + 8);
+        all_sans.extend_from_slice(transport_sans);
+        all_sans.extend(claims.to_uri_sans()?);
+        self.inner.issue_leaf_for_spki(
+            spki_der,
+            common_name,
+            &all_sans,
+            usage,
+            not_before_unix,
+            lifetime_secs,
+        )
+    }
+
+    /// Issues a Tier-2 end-entity leaf certificate directly over `spki_der` and `approved_sans`.
+    pub fn issue_leaf_for_spki(
+        &self,
+        spki_der: &[u8],
+        common_name: &str,
+        approved_sans: &[SubjectAltName],
+        usage: LeafUsage,
+        not_before_unix: u64,
+        lifetime_secs: u64,
+    ) -> Result<Vec<u8>, PkiError> {
+        self.inner.issue_leaf_for_spki(
+            spki_der,
+            common_name,
+            approved_sans,
+            usage,
+            not_before_unix,
+            lifetime_secs,
+        )
+    }
+
+    /// Signs a Tier-1 Issuing CA CRL revoking end-entity leaf serials.
+    pub fn issue_crl(
+        &self,
+        crl_number: u64,
+        this_update: u64,
+        next_update: u64,
+        entries: &[RevokedSerialEntry],
+    ) -> Result<SignedCrl, PkiError> {
+        self.inner
+            .issue_crl(crl_number, this_update, next_update, entries)
     }
 }
 

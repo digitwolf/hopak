@@ -12,6 +12,8 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 #[cfg(feature = "backend-quinn")]
 use hopak_core::PqSig;
 use hopak_core::defense::BanKey;
+#[cfg(feature = "backend-quinn")]
+use hopak_proto::{CertRole, HardwareRot, OsPosture};
 use hopak_proto::{KeyId, PskCommit, Roles, SigPublicKey, WgPublicKey};
 
 use crate::policy::PlanHash;
@@ -983,10 +985,11 @@ pub struct QuicCaExportArgs {
 #[cfg(feature = "backend-quinn")]
 #[derive(Debug, Clone, Args)]
 pub struct QuicCaIssueArgs {
-    /// Path to the Issuing CA or Root CA private key/seed.
+    /// Path to the Tier-1 Issuing CA private key (or legacy 32-byte seed when `--ca-cert` is omitted).
     #[arg(long, value_name = "PATH")]
     pub ca_seed: PathBuf,
-    /// Optional Issuing CA or Root CA certificate (required for 3-tier Intermediate CA issuance).
+    /// Tier-1 Issuing CA certificate (`cA=true, pathLen=0`; required for 3-tier issuance—Root CAs are
+    /// rejected).
     #[arg(long, value_name = "PATH")]
     pub ca_cert: Option<PathBuf>,
     /// Optional passphrase file decrypting `--ca-seed` (`hpkseal`).
@@ -1004,9 +1007,30 @@ pub struct QuicCaIssueArgs {
     /// Optional participant WireGuard public key (base64, paired with `--spki` or checked with `--csr`).
     #[arg(long, value_name = "PUB")]
     pub peer_key: Option<WgPublicKey>,
-    /// Optional 64-hex `MeshId` embedding `<peer>.<mesh>.mesh.hopak.internal` DNS SAN.
+    /// Optional 64-hex `MeshId` embedding `<peer>.<mesh>.mesh.hopak.internal` DNS SAN and
+    /// `urn:hopak:mesh:<HEX64>`.
     #[arg(long, value_name = "HEX64")]
     pub mesh_id: Option<String>,
+    /// Optional operational role authorized in the Tier-2 leaf certificate (`hub`, `spoke`, `gateway`,
+    /// `exit`, `relay`, `authority`, `admin`, or `server`); repeat for several.
+    #[arg(long = "role", value_name = "ROLE")]
+    pub roles: Vec<CertRole>,
+    /// Optional policy tag authorized in the Tier-2 leaf certificate (`urn:hopak:tag:<tag>`); repeat
+    /// for several.
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Optional verified Hardware Root of Trust (`tpm2`, `secure-enclave`, `strongbox`, `android-tee`,
+    /// `hsm`, or `software`) embedded for SPV (paired with `--os`).
+    #[arg(long, value_name = "ROT")]
+    pub rot: Option<HardwareRot>,
+    /// Optional OS posture (`<family>:<major.minor.patch>[:<detail>]`, e.g. `linux:6.12.4`,
+    /// `ios:18.2.0`) embedded for SPV (paired with `--rot`).
+    #[arg(long, value_name = "OS")]
+    pub os: Option<OsPosture>,
+    /// Optional monotonic SPV/permission rotation epoch (`>= 1`, defaults to `1` when `--rot` and
+    /// `--os` are set).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub epoch: Option<u64>,
     /// Output path for the signed participant certificate (or full PEM chain with `--pem-chain`).
     #[arg(long, value_name = "PATH")]
     pub out: PathBuf,
@@ -3251,5 +3275,88 @@ mod tests {
         assert!(serve.listen.ip().is_unspecified());
         assert!(serve.listen_mesh);
         assert!(serve.unsafe_expose_wan);
+    }
+
+    #[cfg(feature = "backend-quinn")]
+    #[test]
+    fn quic_ca_issue_parses_spv_and_authz_claim_flags() {
+        let cli = parse(&[
+            "admin",
+            "quic-ca",
+            "issue",
+            "--ca-seed",
+            "/tmp/ica.key",
+            "--ca-cert",
+            "/tmp/ica.pem",
+            "--csr",
+            "/tmp/node.csr",
+            "--out",
+            "/tmp/node.pem",
+            "--pem-chain",
+            "--role",
+            "hub",
+            "--role",
+            "gateway",
+            "--tag",
+            "prod",
+            "--tag",
+            "home",
+            "--rot",
+            "tpm2",
+            "--os",
+            "linux:6.12.4:arch",
+            "--epoch",
+            "3",
+        ])
+        .unwrap();
+        let AdminCommand::QuicCa(QuicCaCommand::Issue(issue)) = admin(cli.command) else {
+            panic!("quic-ca issue");
+        };
+        assert_eq!(issue.roles, [CertRole::Hub, CertRole::Gateway]);
+        assert_eq!(issue.tags, ["prod", "home"]);
+        assert_eq!(issue.rot, Some(HardwareRot::Tpm2));
+        assert_eq!(
+            issue.os.as_ref().map(OsPosture::to_claim_value).as_deref(),
+            Some("linux:6.12.4:arch")
+        );
+        assert_eq!(issue.epoch, Some(3));
+        assert!(issue.pem_chain);
+
+        let _err = parse(&[
+            "admin",
+            "quic-ca",
+            "issue",
+            "--ca-seed",
+            "/tmp/ica.key",
+            "--out",
+            "/tmp/node.pem",
+            "--role",
+            "superuser",
+        ])
+        .unwrap_err();
+        let _err = parse(&[
+            "admin",
+            "quic-ca",
+            "issue",
+            "--ca-seed",
+            "/tmp/ica.key",
+            "--out",
+            "/tmp/node.pem",
+            "--rot",
+            "magic-chip",
+        ])
+        .unwrap_err();
+        let _err = parse(&[
+            "admin",
+            "quic-ca",
+            "issue",
+            "--ca-seed",
+            "/tmp/ica.key",
+            "--out",
+            "/tmp/node.pem",
+            "--epoch",
+            "0",
+        ])
+        .unwrap_err();
     }
 }

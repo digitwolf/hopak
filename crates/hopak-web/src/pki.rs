@@ -19,7 +19,9 @@ use aws_lc_rs::signature::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
-use hopak_pki::{OFFICIAL_ROOT_CAS, PkiSigAlg, VerifiedCsr};
+use hopak_pki::{
+    CLAIM_EPOCH_PREFIX, CLAIM_ROLE_PREFIX, OFFICIAL_ROOT_CAS, PkiSigAlg, SecurityPosture, VerifiedCsr,
+};
 use qrcode::{Color as QrColor, QrCode};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
@@ -595,7 +597,8 @@ impl AdminCa {
         let issuer_dn = encode_common_name(ADMIN_CA_CN);
         let subject_dn = encode_common_name(SERVER_CERT_CN);
         let not_before = now_unix.saturating_sub(CERT_CLOCK_SKEW_SECS);
-        let not_after = now_unix.saturating_add(SERVER_LIFETIME_SECS);
+        let max_not_after = not_before.saturating_add(hopak_pki::CERT_MAX_LIFETIME_SECS);
+        let not_after = now_unix.saturating_add(SERVER_LIFETIME_SECS).min(max_not_after);
         let extensions = encode_leaf_extensions(OID_EKU_SERVER_AUTH, &san_entries);
         let tbs = encode_tbs(
             self.curve,
@@ -745,6 +748,7 @@ impl AdminCa {
         let cert_id = random_cert_id()?;
         let id_uri = format!("{ADMIN_CERT_URI_PREFIX}{cert_id}");
         let perms_uri = format!("{ADMIN_PERMS_URI_PREFIX}{}", permissions.to_csv());
+        let role_uri = format!("{CLAIM_ROLE_PREFIX}admin");
         let cn = format!("hopak-admin:{trimmed_name}");
 
         let spki = encode_ecdsa_spki(self.curve, leaf_pair.public_key().as_ref());
@@ -752,8 +756,15 @@ impl AdminCa {
         let issuer_dn = encode_common_name(ADMIN_CA_CN);
         let subject_dn = encode_common_name(&cn);
         let not_before = now_unix.saturating_sub(CERT_CLOCK_SKEW_SECS);
-        let not_after = now_unix.saturating_add(u64::from(valid_days).saturating_mul(86_400));
-        let san_entries = [SanEntry::Uri(&id_uri), SanEntry::Uri(&perms_uri)];
+        let max_not_after = not_before.saturating_add(hopak_pki::CERT_MAX_LIFETIME_SECS);
+        let not_after = now_unix
+            .saturating_add(u64::from(valid_days).saturating_mul(86_400))
+            .min(max_not_after);
+        let san_entries = [
+            SanEntry::Uri(&id_uri),
+            SanEntry::Uri(&perms_uri),
+            SanEntry::Uri(&role_uri),
+        ];
         let extensions = encode_leaf_extensions(OID_EKU_CLIENT_AUTH, &san_entries);
         let tbs = encode_tbs(
             self.curve,
@@ -832,6 +843,33 @@ impl AdminCa {
         valid_days: u32,
         now_unix: u64,
     ) -> Result<EnrolledCertArtifact, WebError> {
+        self.issue_client_cert_from_csr_with_posture(
+            csr_pem_or_der,
+            name,
+            spoke_name,
+            permissions,
+            None,
+            valid_days,
+            now_unix,
+        )
+    }
+
+    /// Like [`Self::issue_client_cert_from_csr`], additionally stamping an attested
+    /// [`SecurityPosture`] into the issued Tier-2 client leaf certificate.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CSR enrollment explicitly binds CSR, subject, permissions, posture, validity, and clock"
+    )]
+    pub fn issue_client_cert_from_csr_with_posture(
+        &self,
+        csr_pem_or_der: &[u8],
+        name: &str,
+        spoke_name: Option<&str>,
+        permissions: PermissionSet,
+        posture: Option<&SecurityPosture>,
+        valid_days: u32,
+        now_unix: u64,
+    ) -> Result<EnrolledCertArtifact, WebError> {
         let (trimmed_name, _) =
             validate_client_cert_request(name, permissions, "https://localhost", valid_days)?;
         let verified_csr =
@@ -839,19 +877,101 @@ impl AdminCa {
                 message: format!("invalid PKCS#10 CSR: {err}"),
             })?;
 
+        let cert_id = random_cert_id()?;
+        self.issue_client_cert_for_spki_internal(
+            verified_csr.spki_der(),
+            cert_id,
+            trimmed_name,
+            spoke_name,
+            permissions,
+            1,
+            posture,
+            valid_days,
+            now_unix,
+        )
+    }
+
+    /// Re-issues a fresh Tier-2 admin client leaf certificate over an enrolled device's existing
+    /// verified `spki_der` (private key never leaves the device!) with a brand-new serial number,
+    /// incremented `epoch`, updated `urn:hopak:perms:` claim, and optional [`SecurityPosture`]
+    /// claims. Used for automatic re-issuance & rotation on permission changes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "re-issuance binds SPKI, cert ID, name, spoke, perms, epoch, posture, validity, and clock"
+    )]
+    pub fn reissue_client_cert_for_spki(
+        &self,
+        spki_der: &[u8],
+        cert_id: &str,
+        name: &str,
+        spoke_name: Option<&str>,
+        permissions: PermissionSet,
+        epoch: u64,
+        posture: Option<&SecurityPosture>,
+        valid_days: u32,
+        now_unix: u64,
+    ) -> Result<EnrolledCertArtifact, WebError> {
+        let (trimmed_name, _) =
+            validate_client_cert_request(name, permissions, "https://localhost", valid_days)?;
+        self.issue_client_cert_for_spki_internal(
+            spki_der,
+            cert_id.to_owned(),
+            trimmed_name,
+            spoke_name,
+            permissions,
+            epoch.max(1),
+            posture,
+            valid_days,
+            now_unix,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared internal SPKI client leaf issuer"
+    )]
+    fn issue_client_cert_for_spki_internal(
+        &self,
+        spki_der: &[u8],
+        cert_id: String,
+        trimmed_name: &str,
+        spoke_name: Option<&str>,
+        permissions: PermissionSet,
+        epoch: u64,
+        posture: Option<&SecurityPosture>,
+        valid_days: u32,
+        now_unix: u64,
+    ) -> Result<EnrolledCertArtifact, WebError> {
         let rng = SystemRandom::new();
         let ca_pair = self.ca_key_pair()?;
-        let cert_id = random_cert_id()?;
         let id_uri = format!("{ADMIN_CERT_URI_PREFIX}{cert_id}");
         let perms_uri = format!("{ADMIN_PERMS_URI_PREFIX}{}", permissions.to_csv());
+        let role_uri = format!("{CLAIM_ROLE_PREFIX}admin");
+        let mut owned_uris = vec![id_uri, perms_uri, role_uri];
+        if let Some(p) = posture {
+            owned_uris.push(format!("{}{}", hopak_pki::CLAIM_ROT_PREFIX, p.rot));
+            owned_uris.push(format!("{}{}", hopak_pki::CLAIM_OS_PREFIX, p.os.to_claim_value()));
+            owned_uris.push(format!("{}{}", hopak_pki::CLAIM_SPV_PREFIX, p.attestation));
+            owned_uris.push(format!("{CLAIM_EPOCH_PREFIX}{epoch}"));
+            if let Some(digest) = p.attestation_digest {
+                owned_uris.push(format!(
+                    "{}{}",
+                    hopak_pki::CLAIM_ATTEST_PREFIX,
+                    encode_serial_hex(&digest)
+                ));
+            }
+        }
+        let san_entries: Vec<SanEntry<'_>> = owned_uris.iter().map(|u| SanEntry::Uri(u)).collect();
         let cn = format!("hopak-admin:{trimmed_name}");
 
         let serial = random_serial()?;
         let issuer_dn = encode_common_name(ADMIN_CA_CN);
         let subject_dn = encode_common_name(&cn);
         let not_before = now_unix.saturating_sub(CERT_CLOCK_SKEW_SECS);
-        let not_after = now_unix.saturating_add(u64::from(valid_days).saturating_mul(86_400));
-        let san_entries = [SanEntry::Uri(&id_uri), SanEntry::Uri(&perms_uri)];
+        let max_not_after = not_before.saturating_add(hopak_pki::CERT_MAX_LIFETIME_SECS);
+        let not_after = now_unix
+            .saturating_add(u64::from(valid_days).saturating_mul(86_400))
+            .min(max_not_after);
         let extensions = encode_leaf_extensions(OID_EKU_CLIENT_AUTH, &san_entries);
         let tbs = encode_tbs(
             self.curve,
@@ -860,7 +980,7 @@ impl AdminCa {
             &subject_dn,
             not_before,
             not_after,
-            verified_csr.spki_der(),
+            spki_der,
             &extensions,
         )?;
         let cert_der = sign_ecdsa_tbs(self.curve, &ca_pair, &rng, &tbs)?;
@@ -891,6 +1011,49 @@ impl AdminCa {
         EcdsaKeyPair::from_pkcs8(self.curve.signing_alg(), &self.key_pkcs8).map_err(|_err| WebError::Crypto {
             what: "loading Hub Admin CA ECDSA keypair",
         })
+    }
+
+    /// Test-only helper that signs an arbitrary client leaf certificate with caller-supplied
+    /// validity timestamps and URI SANs (used to verify >360d lifetime rejection and malformed
+    /// Hopak SAN rejection at the TLS verifier boundary).
+    #[cfg(test)]
+    pub(crate) fn issue_raw_client_cert_for_test(
+        &self,
+        not_before: u64,
+        not_after: u64,
+        uri_sans: &[&str],
+    ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), WebError> {
+        let rng = SystemRandom::new();
+        let ca_pair = self.ca_key_pair()?;
+        let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(self.curve.signing_alg(), &rng).map_err(|_err| {
+            WebError::Crypto {
+                what: "generating test client keypair",
+            }
+        })?;
+        let key_pkcs8 = Zeroizing::new(leaf_pkcs8.as_ref().to_vec());
+        let leaf_pair = EcdsaKeyPair::from_pkcs8(self.curve.signing_alg(), &key_pkcs8).map_err(|_err| {
+            WebError::Crypto {
+                what: "loading test client keypair",
+            }
+        })?;
+        let spki = encode_ecdsa_spki(self.curve, leaf_pair.public_key().as_ref());
+        let serial = random_serial()?;
+        let issuer_dn = encode_common_name(ADMIN_CA_CN);
+        let subject_dn = encode_common_name("hopak-admin:test-raw");
+        let san_entries: Vec<SanEntry<'_>> = uri_sans.iter().map(|u| SanEntry::Uri(u)).collect();
+        let extensions = encode_leaf_extensions(OID_EKU_CLIENT_AUTH, &san_entries);
+        let tbs = encode_tbs(
+            self.curve,
+            &serial,
+            &issuer_dn,
+            &subject_dn,
+            not_before,
+            not_after,
+            &spki,
+            &extensions,
+        )?;
+        let cert_der = sign_ecdsa_tbs(self.curve, &ca_pair, &rng, &tbs)?;
+        Ok((cert_der, key_pkcs8))
     }
 }
 

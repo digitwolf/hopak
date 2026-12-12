@@ -131,6 +131,18 @@ struct Args {
     /// Guarded directory of custom Root CA `.crt`/`.pem` files (`/etc/hopak/trusted-roots.d`).
     #[arg(long, value_name = "DIR")]
     trusted_roots_dir: Option<PathBuf>,
+    /// SPV preference: require every connecting peer to back its key with a hardware Root of Trust.
+    #[arg(long, value_name = "BOOL")]
+    spv_require_hardware_rot: Option<bool>,
+    /// SPV preference: require hardware-attested security posture from connecting peers.
+    #[arg(long, value_name = "BOOL")]
+    spv_require_attestation: Option<bool>,
+    /// SPV preference: comma-separated allowlist of Hardware `RoT` kinds (`tpm2,secure-enclave,strongbox`).
+    #[arg(long, value_name = "ROTS")]
+    spv_allowed_rots: Option<String>,
+    /// SPV preference: comma-separated minimum OS versions (`ios>=18.0,android>=14,linux>=6.6`).
+    #[arg(long, value_name = "SPECS")]
+    spv_min_os: Option<String>,
     /// Adaptive UDP port defense posture: `enforce` (default), `monitor`, or `off`.
     /// Overrides `defense` in `<state_dir>/settings`.
     #[arg(long, value_name = "MODE")]
@@ -226,6 +238,10 @@ fn main() -> ExitCode {
         tcp_fallback_port: args.tcp_fallback_port,
         tcp_fallback_listen: args.tcp_fallback_listen,
         tcp_fallback_sni: args.tcp_fallback_sni,
+        spv_require_hardware_rot: args.spv_require_hardware_rot,
+        spv_require_attestation: args.spv_require_attestation,
+        spv_allowed_rots: args.spv_allowed_rots,
+        spv_min_os: args.spv_min_os,
     };
     let state_handle = StateDir::new(&state_dir);
     // Files and persistent settings are read before the runtime serves anything.

@@ -863,6 +863,7 @@ fn build_tunnel_overrides(
             req.tcp_fallback_sni
                 .unwrap_or_else(|| base.tcp_fallback_sni.clone()),
         ),
+        ..TunnelOverrides::default()
     })
 }
 

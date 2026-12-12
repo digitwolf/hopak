@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 use hopak_core::{DeviceId, DeviceSpec, IpNet, PeerOp, WgBackend as _};
 use hopak_proto::WgPublicKey;
-use hopak_quinn::{Framing as QuinnFraming, QuicIdentitySeed, QuicSpkiCommit, QuinnBackend, TunOpener};
+use hopak_quinn::{
+    Framing as QuinnFraming, LeafClaims, QuicIdentitySeed, QuicSpkiCommit, QuinnBackend, TunOpener,
+};
 use hopak_trust::WgSecretKey;
 use tokio::sync::{mpsc, watch};
 
@@ -236,6 +238,7 @@ async fn fail_quinn(shared: &Shared, active: &mut Option<ActiveQuinn>, flags: &m
         status.state = State::Failed;
         status.local_port = None;
         status.handshake_age_s = None;
+        clear_peer_posture(status);
         status.last_error =
             Some("the post-quantum QUIC engine stopped after a TUN descriptor failure".to_owned());
     });
@@ -386,6 +389,7 @@ async fn sleep_quinn(shared: &Shared, active: &mut Option<ActiveQuinn>, flags: &
         status.state = State::Suspended;
         status.local_port = None;
         status.handshake_age_s = None;
+        clear_peer_posture(status);
     });
     log!(Info, "engine suspended");
 }
@@ -428,6 +432,33 @@ async fn wake_quinn(
     }
 }
 
+fn clear_peer_posture(status: &mut Status) {
+    status.peer_rot = None;
+    status.peer_os = None;
+    status.peer_attestation = None;
+    status.peer_epoch = None;
+    status.peer_roles.clear();
+}
+
+fn apply_peer_claims(status: &mut Status, claims: Option<LeafClaims>) {
+    if let Some(claims) = claims {
+        if let Some(posture) = claims.posture {
+            status.peer_rot = Some(posture.rot);
+            status.peer_os = Some(posture.os);
+            status.peer_attestation = Some(posture.attestation);
+            status.peer_epoch = Some(posture.posture_epoch);
+        } else {
+            status.peer_rot = None;
+            status.peer_os = None;
+            status.peer_attestation = None;
+            status.peer_epoch = None;
+        }
+        status.peer_roles = claims.roles.into_iter().collect();
+    } else {
+        clear_peer_posture(status);
+    }
+}
+
 async fn snapshot_quinn(
     setup: &QuinnSetup,
     shared: &Shared,
@@ -436,8 +467,10 @@ async fn snapshot_quinn(
 ) -> Status {
     let mut found: Option<(Option<Duration>, u64, u64, Option<SocketAddr>)> = None;
     let mut local_port = None;
+    let mut peer_claims = None;
     if let Some(running) = active.as_mut() {
         local_port = running.backend.local_udp_addr().map(|addr| addr.port());
+        peer_claims = running.backend.peer_posture(&setup.peer_key);
         if let Ok(peers) = running.backend.snapshot().await
             && let Some(peer) = peers.into_iter().find(|p| p.key == setup.peer_key)
         {
@@ -456,6 +489,7 @@ async fn snapshot_quinn(
             status.endpoint = current_endpoint.map(|ep| SocketAddr::new(canonical_ip(ep.ip()), ep.port()));
         }
         status.local_port = local_port;
+        apply_peer_claims(status, peer_claims);
     });
     shared.last()
 }

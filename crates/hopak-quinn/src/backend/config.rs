@@ -3,11 +3,15 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use hopak_proto::PosturePolicy;
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
     AckFrequencyConfig, ClientConfig, EndpointConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt,
 };
+use rustls::SignatureScheme;
+use rustls::client::ResolvesClientCert;
+use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::version::TLS13;
@@ -56,12 +60,17 @@ const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// (replaces `quinn`'s 65,536 default; `DESIGN.md` section 11.2 bounds an engine to 64 peers).
 pub(crate) const MAX_CONCURRENT_SERVER_CONNECTIONS: usize = 256;
 
+/// Hot-swappable handle to this node's active TLS 1.3 leaf [`CertifiedKey`] shared across both
+/// inbound server and outbound client handshakes so certificate rotation takes effect immediately
+/// without recreating the QUIC endpoint or TUN interface.
+pub(crate) type LiveLeafKeyHandle = Arc<RwLock<Arc<CertifiedKey>>>;
+
 /// Rejects QUIC/TLS `ClientHello`s that omit `TLS_AES_256_GCM_SHA384`, ensuring `TLS_AES_128_GCM_SHA256`
 /// (present in `CryptoProvider::cipher_suites` solely for RFC 9001 Initial packet protection under
 /// `rustls >= 0.23.47`) is never negotiated for handshake or 1-RTT traffic.
 #[derive(Debug)]
 struct Cnsa256ServerCertResolver {
-    key: Arc<CertifiedKey>,
+    key: LiveLeafKeyHandle,
 }
 
 impl ResolvesServerCert for Cnsa256ServerCertResolver {
@@ -72,7 +81,32 @@ impl ResolvesServerCert for Cnsa256ServerCertResolver {
         {
             return None;
         }
-        Some(Arc::clone(&self.key))
+        Some(Arc::clone(
+            &self.key.read().unwrap_or_else(std::sync::PoisonError::into_inner),
+        ))
+    }
+}
+
+/// Outbound client certificate resolver backed by [`LiveLeafKeyHandle`] so permission-change or
+/// 90-day leaf rotation immediately takes effect on all newly dialed QUIC sessions.
+#[derive(Debug)]
+struct LiveClientCertResolver {
+    key: LiveLeafKeyHandle,
+}
+
+impl ResolvesClientCert for LiveClientCertResolver {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(
+            &self.key.read().unwrap_or_else(std::sync::PoisonError::into_inner),
+        ))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
     }
 }
 
@@ -80,6 +114,8 @@ struct RustlsConfigs {
     client: Arc<rustls::ClientConfig>,
     server: Arc<rustls::ServerConfig>,
     verifier: Arc<HopakVerifier>,
+    live_leaf_key: LiveLeafKeyHandle,
+    provider: Arc<CryptoProvider>,
 }
 
 fn build_rustls_configs(
@@ -87,6 +123,7 @@ fn build_rustls_configs(
     settings: &QuinnSettings,
     crls: Arc<RwLock<Vec<Vec<u8>>>>,
     authorized: Arc<RwLock<AuthorizedPeers>>,
+    posture_policy: Arc<RwLock<PosturePolicy>>,
 ) -> Result<RustlsConfigs, QuinnError> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = match settings.pq_kem {
@@ -116,26 +153,9 @@ fn build_rustls_configs(
         settings.mesh_id,
         crls,
         authorized,
+        posture_policy,
         Arc::clone(&provider),
     ));
-
-    let mut rustls_client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&TLS13])
-        .map_err(|source| QuinnError::Tls {
-            source: Box::new(source),
-        })?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::<HopakVerifier>::clone(&verifier))
-        .with_client_auth_cert(
-            bundle.chain_der.clone(),
-            PrivateKeyDer::Pkcs8(bundle.pkcs8_der.clone_key()),
-        )
-        .map_err(|source| QuinnError::Tls {
-            source: Box::new(source),
-        })?;
-    // Disable TLS 1.3 PSK session resumption so every reconnect runs HopakVerifier against live
-    // CRLs and SPKI pins (CRYPTO-04).
-    rustls_client.resumption = rustls::client::Resumption::disabled();
 
     let certified_key = CertifiedKey::from_der(
         bundle.chain_der.clone(),
@@ -145,14 +165,30 @@ fn build_rustls_configs(
     .map_err(|source| QuinnError::Tls {
         source: Box::new(source),
     })?;
-    let mut rustls_server = rustls::ServerConfig::builder_with_provider(provider)
+    let live_leaf_key: LiveLeafKeyHandle = Arc::new(RwLock::new(Arc::new(certified_key)));
+
+    let mut rustls_client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|source| QuinnError::Tls {
+            source: Box::new(source),
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::<HopakVerifier>::clone(&verifier))
+        .with_client_cert_resolver(Arc::new(LiveClientCertResolver {
+            key: Arc::clone(&live_leaf_key),
+        }));
+    // Disable TLS 1.3 PSK session resumption so every reconnect runs HopakVerifier against live
+    // CRLs, SPV posture policies, and SPKI pins (CRYPTO-04).
+    rustls_client.resumption = rustls::client::Resumption::disabled();
+
+    let mut rustls_server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13])
         .map_err(|source| QuinnError::Tls {
             source: Box::new(source),
         })?
         .with_client_cert_verifier(Arc::<HopakVerifier>::clone(&verifier))
         .with_cert_resolver(Arc::new(Cnsa256ServerCertResolver {
-            key: Arc::new(certified_key),
+            key: Arc::clone(&live_leaf_key),
         }));
     rustls_server.ignore_client_order = true;
     rustls_server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
@@ -162,7 +198,17 @@ fn build_rustls_configs(
         client: Arc::new(rustls_client),
         server: Arc::new(rustls_server),
         verifier,
+        live_leaf_key,
+        provider,
     })
+}
+
+pub(crate) struct BuiltQuicConfigs {
+    pub(crate) client: ClientConfig,
+    pub(crate) server: ServerConfig,
+    pub(crate) verifier: Arc<HopakVerifier>,
+    pub(crate) live_leaf_key: LiveLeafKeyHandle,
+    pub(crate) provider: Arc<CryptoProvider>,
 }
 
 pub(crate) fn build_quic_configs(
@@ -170,13 +216,16 @@ pub(crate) fn build_quic_configs(
     settings: &QuinnSettings,
     crls: Arc<RwLock<Vec<Vec<u8>>>>,
     authorized: Arc<RwLock<AuthorizedPeers>>,
+    posture_policy: Arc<RwLock<PosturePolicy>>,
     mtu: u16,
-) -> Result<(ClientConfig, ServerConfig, Arc<HopakVerifier>), QuinnError> {
+) -> Result<BuiltQuicConfigs, QuinnError> {
     let RustlsConfigs {
         client: rustls_client,
         server: rustls_server,
         verifier,
-    } = build_rustls_configs(bundle, settings, crls, authorized)?;
+        live_leaf_key,
+        provider,
+    } = build_rustls_configs(bundle, settings, crls, authorized, posture_policy)?;
 
     let transport = Arc::new(build_transport_config(settings.congestion, mtu)?);
 
@@ -203,7 +252,13 @@ pub(crate) fn build_quic_configs(
     server_cfg.transport_config(transport);
     server_cfg.max_incoming(MAX_CONCURRENT_SERVER_CONNECTIONS);
 
-    Ok((client_cfg, server_cfg, verifier))
+    Ok(BuiltQuicConfigs {
+        client: client_cfg,
+        server: server_cfg,
+        verifier,
+        live_leaf_key,
+        provider,
+    })
 }
 
 pub(crate) fn build_endpoint_config() -> Result<EndpointConfig, QuinnError> {
@@ -342,14 +397,24 @@ mod tests {
             .expect("write auth_b")
             .upsert(pk_a, Some(bundle_a.spki_commit));
 
-        let client_cfg_a =
-            build_rustls_configs(&bundle_a, &settings, Arc::new(RwLock::new(Vec::new())), auth_a)
-                .expect("client A config")
-                .client;
-        let server_cfg_b =
-            build_rustls_configs(&bundle_b, &settings, Arc::new(RwLock::new(Vec::new())), auth_b)
-                .expect("server B config")
-                .server;
+        let client_cfg_a = build_rustls_configs(
+            &bundle_a,
+            &settings,
+            Arc::new(RwLock::new(Vec::new())),
+            auth_a,
+            Arc::new(RwLock::new(PosturePolicy::permissive())),
+        )
+        .expect("client A config")
+        .client;
+        let server_cfg_b = build_rustls_configs(
+            &bundle_b,
+            &settings,
+            Arc::new(RwLock::new(Vec::new())),
+            auth_b,
+            Arc::new(RwLock::new(PosturePolicy::permissive())),
+        )
+        .expect("server B config")
+        .server;
 
         let sni = ServerName::try_from(peer_server_name(pk_b)).expect("valid SNI");
         let mut client = ClientConnection::new(client_cfg_a, Version::V1, sni, Vec::new())
@@ -366,6 +431,39 @@ mod tests {
             server.negotiated_cipher_suite().map(|s| s.suite()),
             Some(CipherSuite::TLS13_AES_256_GCM_SHA384),
         );
+    }
+
+    fn build_suite_client_cfg(
+        suites: Vec<rustls::SupportedCipherSuite>,
+        bundle: &NodeCertBundle,
+        auth: Arc<RwLock<AuthorizedPeers>>,
+    ) -> Arc<rustls::ClientConfig> {
+        let mut prov = rustls::crypto::aws_lc_rs::default_provider();
+        prov.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024];
+        prov.cipher_suites = suites;
+        let prov = Arc::new(prov);
+        let verifier = Arc::new(HopakVerifier::new(
+            CertMode::SelfIssued,
+            PqSig::MlDsa87,
+            None,
+            None,
+            Arc::new(RwLock::new(Vec::new())),
+            auth,
+            Arc::new(RwLock::new(PosturePolicy::permissive())),
+            Arc::clone(&prov),
+        ));
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(prov)
+                .with_protocol_versions(&[&TLS13])
+                .expect("tls13")
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_auth_cert(
+                    bundle.chain_der.clone(),
+                    PrivateKeyDer::Pkcs8(bundle.pkcs8_der.clone_key()),
+                )
+                .expect("client cfg"),
+        )
     }
 
     #[test]
@@ -394,42 +492,26 @@ mod tests {
             .expect("write auth_b")
             .upsert(pk_a, Some(bundle_a.spki_commit));
 
-        let server_cfg_b =
-            build_rustls_configs(&bundle_b, &settings, Arc::new(RwLock::new(Vec::new())), auth_b)
-                .expect("server B config")
-                .server;
-
-        // Case 1: client lists AES-128 first, AES-256 second -> server still picks AES-256.
-        let mut flipped_provider = rustls::crypto::aws_lc_rs::default_provider();
-        flipped_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024];
-        flipped_provider.cipher_suites = vec![
-            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-        ];
-        let flipped_provider = Arc::new(flipped_provider);
-        let flipped_verifier = Arc::new(HopakVerifier::new(
-            CertMode::SelfIssued,
-            PqSig::MlDsa87,
-            None,
-            None,
+        let server_cfg_b = build_rustls_configs(
+            &bundle_b,
+            &settings,
             Arc::new(RwLock::new(Vec::new())),
-            Arc::clone(&auth_a),
-            Arc::clone(&flipped_provider),
-        ));
-        let flipped_client_cfg = Arc::new(
-            rustls::ClientConfig::builder_with_provider(flipped_provider)
-                .with_protocol_versions(&[&TLS13])
-                .expect("tls13")
-                .dangerous()
-                .with_custom_certificate_verifier(flipped_verifier)
-                .with_client_auth_cert(
-                    bundle_a.chain_der.clone(),
-                    PrivateKeyDer::Pkcs8(bundle_a.pkcs8_der.clone_key()),
-                )
-                .expect("flipped client cfg"),
-        );
+            auth_b,
+            Arc::new(RwLock::new(PosturePolicy::permissive())),
+        )
+        .expect("server B config")
+        .server;
 
         let sni = ServerName::try_from(peer_server_name(pk_b)).expect("valid SNI");
+        // Case 1: client lists AES-128 first, AES-256 second -> server still picks AES-256.
+        let flipped_client_cfg = build_suite_client_cfg(
+            vec![
+                rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            ],
+            &bundle_a,
+            Arc::clone(&auth_a),
+        );
         let mut client = ClientConnection::new(flipped_client_cfg, Version::V1, sni.clone(), Vec::new())
             .expect("flipped client");
         let mut server =
@@ -441,33 +523,11 @@ mod tests {
         );
 
         // Case 2: client offers ONLY AES-128 -> Cnsa256ServerCertResolver rejects the ClientHello.
-        let mut aes128_provider = rustls::crypto::aws_lc_rs::default_provider();
-        aes128_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024];
-        aes128_provider.cipher_suites =
-            vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256];
-        let aes128_provider = Arc::new(aes128_provider);
-        let aes128_verifier = Arc::new(HopakVerifier::new(
-            CertMode::SelfIssued,
-            PqSig::MlDsa87,
-            None,
-            None,
-            Arc::new(RwLock::new(Vec::new())),
+        let aes128_client_cfg = build_suite_client_cfg(
+            vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256],
+            &bundle_a,
             auth_a,
-            Arc::clone(&aes128_provider),
-        ));
-        let aes128_client_cfg = Arc::new(
-            rustls::ClientConfig::builder_with_provider(aes128_provider)
-                .with_protocol_versions(&[&TLS13])
-                .expect("tls13")
-                .dangerous()
-                .with_custom_certificate_verifier(aes128_verifier)
-                .with_client_auth_cert(
-                    bundle_a.chain_der.clone(),
-                    PrivateKeyDer::Pkcs8(bundle_a.pkcs8_der.clone_key()),
-                )
-                .expect("aes128 client cfg"),
         );
-
         let mut downgraded_client =
             ClientConnection::new(aes128_client_cfg, Version::V1, sni, Vec::new()).expect("aes128 client");
         let mut strict_server = ServerConnection::new(server_cfg_b, Version::V1, Vec::new()).expect("server");
