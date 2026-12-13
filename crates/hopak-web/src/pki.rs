@@ -381,10 +381,9 @@ impl std::fmt::Debug for IosAdminBundlePayload {
 /// signs a PKCS#10 CSR, and exchanges this one-time token for a signed client certificate over
 /// `POST /api/v1/admin/certs/enroll`. Zero private keys ever cross the network or QR code.
 ///
-/// Newly minted tokens omit `ca_cert_der`, `spoke_name`, `permissions`, and `expires_at` so the
-/// QR code stays compact (~340 chars, QR version ~12) while keeping full 256-bit TLS pinning via
-/// `ca_fingerprint` and server-side enforcement of permissions and expiry. Legacy tokens carrying
-/// those fields remain accepted on decode.
+/// Newly minted tokens embed `ca_cert_der` alongside `ca_fingerprint` so Apple iOS `SecTrust` can
+/// anchor a self-signed Hub Admin CA during bootstrap, while omitting `spoke_name`, `permissions`,
+/// and `expires_at` (which remain authoritatively enforced server-side) so QR codes stay compact.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct IosEnrollTokenPayload {
     /// Schema version (`2`).
@@ -413,8 +412,8 @@ pub struct IosEnrollTokenPayload {
     /// Hub Admin CA certificate SHA-256 fingerprint (uppercase hex; pins TLS bootstrap).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ca_fingerprint: String,
-    /// Optional standard base64 of the Hub Admin CA X.509 DER bytes (omitted in compact QR tokens;
-    /// clients pin the presented TLS chain to `ca_fingerprint` and verify the returned CA DER).
+    /// Standard base64 of the Hub Admin CA X.509 DER bytes (embedded in newly minted tokens so
+    /// Apple iOS `SecTrust` can anchor a self-signed Hub Admin CA; clients also verify `ca_fingerprint`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ca_cert_der: String,
 }

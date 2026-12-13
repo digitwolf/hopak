@@ -546,7 +546,13 @@ impl ClientCertVerifier for CrlAwareClientVerifier {
         let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
 
         {
-            if intermediates.is_empty() {
+            // OpenSSL 3.5+ and some TLS clients attach the self-signed Hub Admin CA certificate as a
+            // sole intermediate alongside the client leaf when `--cacert` matches the leaf issuer.
+            // Treat either an empty intermediate list or `[self.ca_cert_der]` as a local 2-tier Hub
+            // Admin CA chain; any other intermediate chain routes fail-closed through `verify_three_tier`.
+            let is_local_admin_ca_chain = intermediates.is_empty()
+                || matches!(intermediates, [single] if single.as_ref() == self.ca_cert_der.as_slice());
+            if is_local_admin_ca_chain {
                 let crl_guard = self
                     .live_crl
                     .read()
@@ -1013,6 +1019,65 @@ mod tests {
                 rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
             ),
             "expected UnknownIssuer for non-E1 3-tier chain, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn local_admin_ca_included_as_sole_intermediate_verifies_and_enforces_crl() {
+        let now = unix_now();
+        let ca = AdminCa::generate(now).expect("generate AdminCa");
+        let issued = ca
+            .issue_client_cert(
+                "openssl-cli",
+                None,
+                PermissionSet::OPERATOR,
+                "https://192.0.2.1:8443",
+                30,
+                now,
+            )
+            .expect("issue client cert");
+        let empty_crl = ca
+            .issue_crl(1, now, 7 * 86_400, &[])
+            .expect("issue empty CRL")
+            .crl_der;
+        let live_crl = Arc::new(RwLock::new(Some(empty_crl)));
+        let verifier = make_verifier(&ca, Arc::clone(&live_crl));
+        let now_ts = UnixTime::since_unix_epoch(Duration::from_secs(now));
+
+        // Presenting [leaf, ca.cert_der] (as OpenSSL 3.5 does with `--cacert`) must verify cleanly.
+        verifier
+            .verify_client_cert(
+                &CertificateDer::from(issued.cert_der.clone()),
+                &[CertificateDer::from(ca.cert_der.clone())],
+                now_ts,
+            )
+            .expect("valid leaf with sole Hub Admin CA intermediate must pass");
+
+        // Revoking the leaf in live_crl must still reject [leaf, ca.cert_der] immediately.
+        let revoked_crl = ca
+            .issue_crl(
+                2,
+                now,
+                7 * 86_400,
+                &[crate::pki::RevokedCertEntry {
+                    serial: crate::pki::extract_cert_serial(&issued.cert_der).expect("extract serial"),
+                    revoked_at: now,
+                    reason: Some(1),
+                }],
+            )
+            .expect("issue revoking CRL")
+            .crl_der;
+        *live_crl.write().expect("write live crl") = Some(revoked_crl);
+        let err = verifier
+            .verify_client_cert(
+                &CertificateDer::from(issued.cert_der),
+                &[CertificateDer::from(ca.cert_der)],
+                now_ts,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, rustls::Error::InvalidCertificate(CertificateError::Revoked)),
+            "expected Revoked when leaf revoked in live CRL, got {err:?}"
         );
     }
 

@@ -14,7 +14,9 @@ use std::sync::{Mutex, OnceLock};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL};
+use base64::engine::general_purpose::{
+    STANDARD as B64_STD, STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL,
+};
 pub use hopak_admin::types::{AuditEntry, ClientCertRecord, WebUserRecord};
 use hopak_pki::{
     AttestationLevel, CRL_REASON_SUPERSEDED, CertRole, HardwareRot, OsFamily, OsPosture, OsVersion,
@@ -1598,7 +1600,7 @@ impl WebStore {
             permissions: Vec::new(),
             expires_at: 0,
             ca_fingerprint: ca.fingerprint(),
-            ca_cert_der: String::new(),
+            ca_cert_der: B64_STD.encode(&ca.cert_der),
         };
         let enroll_token = encode_enroll_token(&payload)?;
         let qr_svg = Zeroizing::new(render_qr_svg(&enroll_token)?);

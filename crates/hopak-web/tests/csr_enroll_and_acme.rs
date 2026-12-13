@@ -396,15 +396,18 @@ async fn p521_csr_enrollment_token_issues_mtls_cert_without_private_keys_and_blo
         .expect("create invite");
     assert!(invite.enroll_token.starts_with(ADMIN_ENROLL_PREFIX));
     assert!(
-        invite.enroll_token.len() < 420,
-        "compact hpkadm2 enrollment QR payload should stay < 420 chars, got {}",
+        invite.enroll_token.len() < 1500,
+        "hpkadm2 enrollment QR payload with embedded CA DER should stay < 1500 chars, got {}",
         invite.enroll_token.len()
     );
     let parsed_tok = parse_enroll_token(&invite.enroll_token).expect("parse hpkadm2");
     assert_eq!(parsed_tok.v, 2);
     assert_eq!(parsed_tok.name, "owner-iphone");
     assert_eq!(parsed_tok.ca_fingerprint, ca.fingerprint());
-    assert_eq!(parsed_tok.ca_cert_der, "");
+    assert_eq!(
+        parsed_tok.ca_cert_der,
+        base64::engine::general_purpose::STANDARD.encode(&ca.cert_der)
+    );
 
     let state = Arc::new(AppState {
         store: Arc::clone(&store),
