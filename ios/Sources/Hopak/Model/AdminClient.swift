@@ -630,10 +630,9 @@ private final class AdminMTLSDelegate: NSObject, URLSessionDelegate, @unchecked 
             }
 
         case NSURLAuthenticationMethodClientCertificate:
-            var leafCert: SecCertificate?
-            SecIdentityCopyCertificate(identity, &leafCert)
-            let certs: [Any]? = leafCert.map { [$0] }
-            let cred = URLCredential(identity: identity, certificates: certs, persistence: .forSession)
+            // `certificates` holds *additional* intermediate CAs, not the leaf cert (which is
+            // already inside `identity`); passing `[leafCert]` causes iOS to send `[leaf, leaf]`.
+            let cred = URLCredential(identity: identity, certificates: nil, persistence: .forSession)
             completionHandler(.useCredential, cred)
 
         default:

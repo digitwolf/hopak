@@ -546,12 +546,14 @@ impl ClientCertVerifier for CrlAwareClientVerifier {
         let verified = self.inner.verify_client_cert(end_entity, intermediates, now)?;
 
         {
-            // OpenSSL 3.5+ and some TLS clients attach the self-signed Hub Admin CA certificate as a
-            // sole intermediate alongside the client leaf when `--cacert` matches the leaf issuer.
-            // Treat either an empty intermediate list or `[self.ca_cert_der]` as a local 2-tier Hub
-            // Admin CA chain; any other intermediate chain routes fail-closed through `verify_three_tier`.
-            let is_local_admin_ca_chain = intermediates.is_empty()
-                || matches!(intermediates, [single] if single.as_ref() == self.ca_cert_der.as_slice());
+            // OpenSSL 3.5+ attaches the self-signed Hub Admin CA as a sole intermediate when
+            // `--cacert` matches the leaf issuer, and iOS `URLCredential(identity:certificates:)`
+            // may duplicate `end_entity` in `intermediates`. Treat chains whose intermediates
+            // contain only `self.ca_cert_der` and/or `end_entity` as a local 2-tier Hub Admin CA
+            // chain; any other intermediate chain routes fail-closed through `verify_three_tier`.
+            let is_local_admin_ca_chain = intermediates.iter().all(|cert| {
+                cert.as_ref() == self.ca_cert_der.as_slice() || cert.as_ref() == end_entity.as_ref()
+            });
             if is_local_admin_ca_chain {
                 let crl_guard = self
                     .live_crl
@@ -1044,7 +1046,8 @@ mod tests {
         let verifier = make_verifier(&ca, Arc::clone(&live_crl));
         let now_ts = UnixTime::since_unix_epoch(Duration::from_secs(now));
 
-        // Presenting [leaf, ca.cert_der] (as OpenSSL 3.5 does with `--cacert`) must verify cleanly.
+        // Presenting [leaf, ca.cert_der] (OpenSSL 3.5 `--cacert`) or [leaf, leaf] (iOS
+        // URLCredential duplicate leaf) must verify cleanly against the local Hub Admin CA.
         verifier
             .verify_client_cert(
                 &CertificateDer::from(issued.cert_der.clone()),
@@ -1052,8 +1055,15 @@ mod tests {
                 now_ts,
             )
             .expect("valid leaf with sole Hub Admin CA intermediate must pass");
+        verifier
+            .verify_client_cert(
+                &CertificateDer::from(issued.cert_der.clone()),
+                &[CertificateDer::from(issued.cert_der.clone())],
+                now_ts,
+            )
+            .expect("valid leaf with duplicated leaf intermediate must pass");
 
-        // Revoking the leaf in live_crl must still reject [leaf, ca.cert_der] immediately.
+        // Revoking the leaf in live_crl must still reject both forms immediately.
         let revoked_crl = ca
             .issue_crl(
                 2,
@@ -1070,7 +1080,7 @@ mod tests {
         *live_crl.write().expect("write live crl") = Some(revoked_crl);
         let err = verifier
             .verify_client_cert(
-                &CertificateDer::from(issued.cert_der),
+                &CertificateDer::from(issued.cert_der.clone()),
                 &[CertificateDer::from(ca.cert_der)],
                 now_ts,
             )
@@ -1078,6 +1088,20 @@ mod tests {
         assert!(
             matches!(err, rustls::Error::InvalidCertificate(CertificateError::Revoked)),
             "expected Revoked when leaf revoked in live CRL, got {err:?}"
+        );
+        let err_dup = verifier
+            .verify_client_cert(
+                &CertificateDer::from(issued.cert_der.clone()),
+                &[CertificateDer::from(issued.cert_der)],
+                now_ts,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_dup,
+                rustls::Error::InvalidCertificate(CertificateError::Revoked)
+            ),
+            "expected Revoked for duplicated-leaf chain when revoked in live CRL, got {err_dup:?}"
         );
     }
 
