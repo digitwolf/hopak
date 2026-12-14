@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hopak Ubuntu/Debian APT Repository</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 2.5rem auto; padding: 0 1rem; line-height: 1.6; color: #1f2328; }
+    pre { background: #f6f8fa; padding: 1rem; border-radius: 6px; overflow-x: auto; font-size: 0.9rem; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .note { background: #ddf4ff; border-left: 4px solid #0969da; padding: 0.75rem 1rem; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>Hopak APT Repository</h1>
+  <p>Official GPG-signed Debian/Ubuntu package repository for <strong>Hopak</strong> (<code>amd64</code>, <code>arm64</code>).</p>
+  <p><strong>Signing key fingerprint:</strong> <code>D78787E4FDA3D63EF66DF1A65FFFAD8D9C1DE323</code></p>
+
+  <h2>Install on Ubuntu (24.04 / 26.04)</h2>
+  <pre><code>sudo install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://digitwolf.github.io/hopak/apt/hopak-archive-keyring.gpg | sudo tee /usr/share/keyrings/hopak-archive-keyring.gpg &gt;/dev/null
+curl -fsSL https://digitwolf.github.io/hopak/apt/hopak.sources | sudo tee /etc/apt/sources.list.d/hopak.sources &gt;/dev/null
+sudo apt-get update
+sudo apt-get install -y hopak</code></pre>
+
+  <div class="note">
+    <strong>Automatic updates:</strong> The <code>hopak</code> package installs
+    <code>/etc/apt/apt.conf.d/52-hopak-unattended-upgrades</code> so Ubuntu's
+    <code>unattended-upgrades</code> service automatically keeps Hopak up to date
+    from <code>origin=Hopak,label=Hopak</code>. Verify with
+    <code>sudo unattended-upgrade --dry-run --debug</code>.
+  </div>
+
+  <h2>Artifacts</h2>
+  <ul>
+    <li><a href="hopak-archive-keyring.gpg">hopak-archive-keyring.gpg</a> (binary keyring)</li>
+    <li><a href="hopak-archive-keyring.asc">hopak-archive-keyring.asc</a> (ASCII-armored key)</li>
+    <li><a href="hopak.sources">hopak.sources</a> (DEB822 APT source definition)</li>
+    <li><a href="dists/stable/InRelease">dists/stable/InRelease</a></li>
+  </ul>
+</body>
+</html>

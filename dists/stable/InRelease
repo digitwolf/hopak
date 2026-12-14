@@ -1,0 +1,42 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Mon, 14 Dec 2026 00:39:55 +0000
+Description: Hopak Official Signed APT Repository
+Label: Hopak
+Origin: Hopak
+Suite: stable
+MD5Sum:
+ 9acff730dc752dcebc39479942b35fe8              190 Release
+ 2c95229119ca19b1c68a89beb26984c6             4328 main/binary-amd64/Packages
+ b58474aaa2ad2c693b6efd11e6456e11             1059 main/binary-amd64/Packages.gz
+ 0f0a117f68c966eec6cc9a877322c99b             4326 main/binary-arm64/Packages
+ 43399e8379ac9468cdf78e79679273f9             1062 main/binary-arm64/Packages.gz
+SHA1:
+ 38e60dd90f8ce6864a772e27b271520b84ae2665              190 Release
+ 4603a9b3708c943e9fa4b6721fd58e6c27f2414f             4328 main/binary-amd64/Packages
+ 9e723d93908c380bbaf5c7e7e5b0fa226836b080             1059 main/binary-amd64/Packages.gz
+ af01d346a36e4462737815a54d7a9a8af0262c10             4326 main/binary-arm64/Packages
+ 893ad69ab7dbbbf75b53fa9a1b86c9320e6c588c             1062 main/binary-arm64/Packages.gz
+SHA256:
+ a35a5d4b31b9d43ba78c8afd1cf2f431689890a6be55dbefe30440eef849221d              190 Release
+ 6a5c7c98443c44d59327ea689a05c1d1847edf83d3e445aef6dcad9e75180405             4328 main/binary-amd64/Packages
+ 6e0a1942919c503f18c2adf758acfbfbe4f947c056f4a6d6f605f221c741e968             1059 main/binary-amd64/Packages.gz
+ 3a4694df369a17482fdb41e2fa9ac4a0179ad17451fe525ee3686025390150ad             4326 main/binary-arm64/Packages
+ 7e742407a8d811efb2d296c82eb7b29ad34d61f3b6889fc924706fa785980c64             1062 main/binary-arm64/Packages.gz
+SHA512:
+ 12d9ee601e9fedf932180b0e52234a1a4808f9ba654485d02e869f4606c5bfbeb94668d4dbe8eb7adb5103188e402baa7c1738f6836a8bf29f34c39f13160a85              190 Release
+ 6dbe172b5481ca8f720ec8f3bf635f59d66da6e2985ac6c611aac497e99a2bf3406caff5c104c431179ef128aa1c13242a81171513cbb44d7b2f6515242b4308             4328 main/binary-amd64/Packages
+ 826793dcf08677fd9e52c1218499c4389c71e1bf2ef61cf0ba5ec47ebadf1e0173c2401dad16d0cae12bf2a355405c9d94c41a4e3c212545956648aa69e58305             1059 main/binary-amd64/Packages.gz
+ 1a7a1cc5e1d5e07283d168a1103afd3fc3facede4d26ab61528cf412477bc481aa9bc441533d754fa2d8feaefaf49149cc5f5c079ceafe9eef32bda0fcfb5eed             4326 main/binary-arm64/Packages
+ 189dd6974a34c304c6ad8ccaac13e45bd7e1eea76fea9c6db934e46f7bf414cddb4d3317a3cc09dfd04f4fb0123468858e9bc2887cd2fbf80b6de0a25a7d5c1a             1062 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQTXh4fk/aPWPvZt8aZf/62NnB3jIwUCax862wAKCRBf/62NnB3j
+I5TLAQCfN0TmkFT7EH9HvfVaMRWouCoHpeiNUhve6isGMUkgNgD7BUCf/e5ugc6E
+GTKmITPBNSWibNXGNlxZR7dSbcQuMg0=
+=/VgD
+-----END PGP SIGNATURE-----
